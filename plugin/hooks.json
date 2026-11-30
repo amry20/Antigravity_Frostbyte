@@ -1,0 +1,16 @@
+{
+  "super-rtk": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|view_file|read_url_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/hook_entry.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

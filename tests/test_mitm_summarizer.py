@@ -1,0 +1,130 @@
+"""Tests for the MITM prefix summarizer: determinism, protocol safety, cache stability."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import tests._path  # noqa: F401
+from rtk2.mitm_summarizer import (
+    FrozenPrefixStore,
+    PrefixRewriter,
+    prefix_hashes,
+    summarize_segment,
+)
+
+
+def fixed_history(n_turns: int = 25) -> list[dict]:
+    msgs: list[dict] = [{"role": "user", "parts": [{"text": "Fix the failing test"}]}]
+    for i in range(n_turns):
+        noise = "\n".join(f"noise line {j} " + "a" * 30 for j in range(120))
+        msgs.append({"role": "model", "parts": [
+            {"text": f"Step {i}: running the build now to check for regressions. " * 6},
+            {"functionCall": {"name": "run_command", "args": {"CommandLine": f"make step{i}", "thoughtSignature": "sig_secret"}}},
+        ]})
+        msgs.append({"role": "user", "parts": [
+            {"functionResponse": {"name": "run_command", "response": {"output": noise}}},
+        ]})
+        msgs.append({"role": "model", "parts": [{"text": f"Step {i} done. " * 3}]})
+    return msgs
+
+
+class TestSummarizeSegment(unittest.TestCase):
+    def setUp(self) -> None:
+        self.orig = fixed_history()
+        self.rewritten, self.raw, self.out = summarize_segment(self.orig)
+
+    def test_deterministic(self) -> None:
+        again, _, _ = summarize_segment(self.orig)
+        self.assertEqual(json.dumps(self.rewritten), json.dumps(again))
+
+    def test_head_shrinks(self) -> None:
+        self.assertLess(self.out, self.raw * 0.5)
+
+    def test_function_call_verbatim(self) -> None:
+        orig_calls = [p for m in self.orig for p in m.get("parts", []) if p.get("functionCall") is not None]
+        new_calls = [p for m in self.rewritten for p in m.get("parts", []) if p.get("functionCall") is not None]
+        self.assertEqual(len(orig_calls), len(new_calls))
+        for o, n in zip(orig_calls, new_calls):
+            self.assertEqual(o, n)
+        self.assertIn("sig_secret", json.dumps(new_calls[0]))
+
+    def test_function_response_pairing_and_name(self) -> None:
+        orig_names = [p["functionResponse"]["name"] for m in self.orig for p in m.get("parts", []) if p.get("functionResponse")]
+        new_names = [p["functionResponse"]["name"] for m in self.rewritten for p in m.get("parts", []) if p.get("functionResponse")]
+        self.assertEqual(orig_names, new_names)
+        fr = [p for m in self.rewritten for p in m.get("parts", []) if p.get("functionResponse")][0]
+        self.assertTrue(fr["functionResponse"]["response"].get("rtk2_mitm_summary"))
+        self.assertLess(len(fr["functionResponse"]["response"]["output"]), 500)
+
+    def test_short_text_untouched(self) -> None:
+        short = [{"role": "user", "parts": [{"text": "keep me"}]}]
+        out, raw, outc = summarize_segment(short)
+        self.assertEqual(out, short)
+        self.assertEqual(raw, outc)
+
+
+class TestPrefixStability(unittest.TestCase):
+    def _rewriter(self, tmp: str, **kw) -> PrefixRewriter:
+        return PrefixRewriter(FrozenPrefixStore(Path(tmp) / "frozen.json"), **kw)
+
+    def test_prefix_hash_stable_when_appended(self) -> None:
+        hist = fixed_history(5)
+        h1 = prefix_hashes(hist[:-2])
+        h2 = prefix_hashes(hist[:-2] + [{"role": "user", "parts": [{"text": "new turn"}]}])
+        self.assertEqual(h1, h2[: len(h1)])
+
+    def test_rewrite_frozen_across_growing_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, tail_keep=4, min_messages=6, extend_min=999)
+            hist = fixed_history(10)
+            r1 = rw.apply(hist)
+            # Append a few new turns: prefix served must be byte-identical.
+            for extra in range(3):
+                hist = hist + fixed_history(1)[1:]
+                rN = rw.apply(hist)
+                self.assertEqual(
+                    json.dumps(r1["contents"][: r1["boundary"]]),
+                    json.dumps(rN["contents"][: r1["boundary"]]),
+                )
+                self.assertFalse(rN["fresh"] and rN["extended"])
+            # Tail beyond boundary is raw history.
+            self.assertEqual(rN["contents"][rN["boundary"]:], hist[rN["boundary"]:])
+            self.assertLess(rN["boundary"], len(hist))
+
+    def test_boundary_extends_only_after_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, tail_keep=2, min_messages=6, extend_min=10)
+            hist = fixed_history(8)
+            b1 = rw.apply(hist)["boundary"]
+            # +2 turns: below extend_min -> boundary must not move.
+            hist += fixed_history(2)[1:]
+            r2 = rw.apply(hist)
+            self.assertEqual(r2["boundary"], b1)
+            # +8 more turns: boundary must advance.
+            hist += fixed_history(8)[1:]
+            r3 = rw.apply(hist)
+            self.assertGreater(r3["boundary"], b1)
+
+    def test_store_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, tail_keep=4, min_messages=6)
+            hist = fixed_history(8)
+            r1 = rw.apply(hist)
+            rw2 = PrefixRewriter(FrozenPrefixStore(Path(tmp) / "frozen.json"), tail_keep=4, min_messages=6)
+            r2 = rw2.apply(hist)
+            self.assertEqual(json.dumps(r1["contents"]), json.dumps(r2["contents"]))
+
+    def test_small_history_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp)
+            small = fixed_history(3)
+            r = rw.apply(small)
+            self.assertTrue(r.get("skipped"))
+            self.assertEqual(r["contents"], small)
+
+
+if __name__ == "__main__":
+    unittest.main()

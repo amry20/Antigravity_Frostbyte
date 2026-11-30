@@ -1,0 +1,193 @@
+"""End-to-end CLI and plugin-bundle tests for Super RTK (`rtk2`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import tests._path  # noqa: F401
+from rtk2.plugin_installer import install_plugin, validate_plugin_dir
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestCLIEndToEnd(unittest.TestCase):
+    def _env(self, data_dir: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["RTK2_DATA_DIR"] = str(data_dir)
+        env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        return env
+
+    def test_hook_to_exec_preserves_exit_code_and_condenses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(Path(tmp) / "data")
+            env["RTK2_MAX_BYTES"] = "1200"
+
+            # Emit 200 noisy lines + explicit failure and exit with code 3
+            exe_prefix = f'& "{sys.executable}"' if os.name == "nt" else f'"{sys.executable}"'
+            raw_cmd = (
+                f"{exe_prefix} -c \""
+                "import sys; "
+                "[print(f'noise line {i} ' + 'a'*40) for i in range(200)]; "
+                "print('ERROR: critical failure in test_x'); "
+                "sys.exit(3)"
+                '"'
+            )
+            hook_event = {
+                "conversationId": "e2e-sess-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "toolu_e2e",
+                    "name": "run_command",
+                    "args": {"CommandLine": raw_cmd},
+                },
+            }
+            hook_script = REPO_ROOT / "plugin" / "scripts" / "hook_entry.py"
+            t0 = time.perf_counter()
+            hook_proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps(hook_event),
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            hook_ms = (time.perf_counter() - t0) * 1000
+            self.assertEqual(hook_proc.returncode, 0)
+            self.assertLess(hook_ms, 2000)
+
+            decision = json.loads(hook_proc.stdout)
+            self.assertEqual(decision["decision"], "allow")
+            rewritten = decision["overwrite"]["CommandLine"]
+            b64_cmd = rewritten.split("--b64 ", 1)[1]
+
+            exec_proc = subprocess.run(
+                [sys.executable, str(hook_script), "exec", "--sid", "e2e-sess-1", "--b64", b64_cmd],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(exec_proc.returncode, 3)
+            self.assertIn("[rtk2: condensed", exec_proc.stdout)
+            self.assertIn("ERROR: critical failure in test_x", exec_proc.stdout)
+
+            # Stats must reflect recorded execution
+            stats_proc = subprocess.run(
+                [sys.executable, "-m", "rtk2", "stats", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(stats_proc.returncode, 0)
+            stats = json.loads(stats_proc.stdout)
+            self.assertEqual(stats["total_commands"], 1)
+            self.assertGreater(stats["total_est_tokens_saved"], 0)
+
+    def test_read_bypass_and_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._env(tmp_path / "data")
+            env["RTK2_MAX_BYTES"] = "1000"
+            sample_file = tmp_path / "sample.log"
+            sample_file.write_text(
+                "\n".join(f"log line {i} " + ("z" * 40) for i in range(150)),
+                encoding="utf-8",
+            )
+
+            read_proc = subprocess.run(
+                [sys.executable, "-m", "rtk2", "read", str(sample_file)],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(read_proc.returncode, 0)
+            self.assertIn("[rtk2: condensed", read_proc.stdout)
+
+            exe_prefix = f'& "{sys.executable}"' if os.name == "nt" else f'"{sys.executable}"'
+            bypass_proc = subprocess.run(
+                [sys.executable, "-m", "rtk2", "bypass", "--", f'{exe_prefix} -c "print(42)"'],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(bypass_proc.returncode, 0)
+            self.assertEqual(bypass_proc.stdout.strip(), "42")
+
+            flush_proc = subprocess.run(
+                [sys.executable, "-m", "rtk2", "flush"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(flush_proc.returncode, 0)
+            self.assertIn("rtk2 flush:", flush_proc.stdout)
+
+    def test_idempotent_command_caches_and_records_hit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(Path(tmp) / "data")
+            for _ in range(2):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "rtk2", "exec", "--", "python", "--version"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Python", proc.stdout)
+
+            stats_proc = subprocess.run(
+                [sys.executable, "-m", "rtk2", "stats", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            stats = json.loads(stats_proc.stdout)
+            self.assertEqual(stats["total_commands"], 2)
+            self.assertEqual(stats["cache_hits"], 1)
+
+    def test_plugin_bundle_install_and_self_contained_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "super-rtk"
+            install_plugin(source_root=REPO_ROOT, target_dir=dest)
+            self.assertEqual(validate_plugin_dir(dest), [])
+
+            # Run hook_entry.py WITHOUT PYTHONPATH pointing to REPO_ROOT/src
+            clean_env = os.environ.copy()
+            clean_env.pop("PYTHONPATH", None)
+            hook_event = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "git status"},
+                },
+            }
+            proc = subprocess.run(
+                [sys.executable, "./scripts/hook_entry.py"],
+                cwd=str(dest),
+                input=json.dumps(hook_event),
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["decision"], "allow")
+            self.assertIn("overwrite", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

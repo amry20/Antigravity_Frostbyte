@@ -1,0 +1,117 @@
+"""mitmproxy addon: intercept Gemini generateContent requests and serve a
+frozen, summarized history prefix (see rtk2.mitm_summarizer for the rules).
+
+Run:
+    mitmdump -s tools/mitm/rtk2_mitm_addon.py --set confdir=%LOCALAPPDATA%\rtk2\mitm
+Point Antigravity at the proxy via HTTPS_PROXY / HTTP_PROXY env vars.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from mitmproxy import http
+
+from rtk2.mitm_summarizer import (
+    DEFAULT_EXTEND_MIN,
+    DEFAULT_MIN_MESSAGES,
+    DEFAULT_TAIL_KEEP,
+    FrozenPrefixStore,
+    PrefixRewriter,
+)
+
+TARGET_HOSTS = {
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+}
+# RPC paths that carry conversation history (Antigravity/CloudCode uses
+# v1internal:generateContent / :streamGenerateContent on cloudcode-pa hosts).
+CONTENT_PATH_HINTS = ("generateContent", "sendMessage")
+
+
+def _data_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app) / "rtk2" if local_app else Path.home() / ".local" / "share" / "rtk2"
+    return base / "mitm"
+
+
+class Rtk2MitmAddon:
+    def __init__(self) -> None:
+        d = _data_dir()
+        self.rewriter = PrefixRewriter(
+            FrozenPrefixStore(d / "frozen_prefixes.json"),
+            tail_keep=int(os.environ.get("RTK2_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
+            min_messages=int(os.environ.get("RTK2_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
+            extend_min=int(os.environ.get("RTK2_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+        )
+        self.ledger_path = d / "ledger.jsonl"
+        self.stats = {"requests": 0, "rewritten": 0, "frozen_hits": 0, "raw_chars": 0, "out_chars": 0}
+
+    def _record(self, entry: dict) -> None:
+        try:
+            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def request(self, flow: http.HTTPFlow) -> None:
+        host = flow.request.pretty_host
+        if host not in TARGET_HOSTS:
+            return
+        path = flow.request.path
+        if not any(hint in path for hint in CONTENT_PATH_HINTS):
+            return
+        ctype = flow.request.headers.get("content-type", "")
+        if "json" not in ctype:
+            return
+        try:
+            body = json.loads(flow.request.get_text())
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(body, dict):
+            return
+        # Antigravity/CloudCode wraps the payload under `request` (per 9router
+        # src/mitm: format detection via body.request.contents); Gemini API
+        # puts contents at top level. Support both.
+        wrapper = body.get("request") if isinstance(body.get("request"), dict) else body
+        contents = wrapper.get("contents")
+        if not isinstance(contents, list) or not contents:
+            return
+
+        result = self.rewriter.apply(contents)
+        if result.get("skipped"):
+            return
+
+        self.stats["requests"] += 1
+        raw_chars, out_chars = result["raw_chars"], result["out_chars"]
+        if result["fresh"] or result["extended"]:
+            self.stats["rewritten"] += 1
+            self.stats["raw_chars"] += raw_chars
+            self.stats["out_chars"] += out_chars
+        else:
+            self.stats["frozen_hits"] += 1
+
+        self._record({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": host,
+            "path": path.split("?")[0],
+            "messages": result["messages"],
+            "boundary": result["boundary"],
+            "fresh": result["fresh"],
+            "extended": result["extended"],
+            "raw_chars": raw_chars,
+            "out_chars": out_chars,
+        })
+        wrapper["contents"] = result["contents"]
+        flow.request.set_text(json.dumps(body))
+        flow.metadata["rtk2_mitm"] = True
+
+
+addons = [Rtk2MitmAddon()]

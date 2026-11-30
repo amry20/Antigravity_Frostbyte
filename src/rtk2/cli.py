@@ -1,0 +1,181 @@
+"""Command-line interface for Super RTK (`rtk2`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+from . import __version__
+from .cache import CommandCache
+from .config import Config
+from .hook import main as hook_main
+from .ledger import SavingsLedger, format_stats_report
+from .plugin_installer import (
+    default_plugin_target_dir,
+    install_plugin,
+    validate_plugin_dir,
+)
+from .runner import (
+    condense_file,
+    decode_command_b64,
+    run_bypass_command,
+    run_wrapped_command,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rtk2",
+        description="Super RTK: token-saving PreToolUse condenser, cache, and savings ledger.",
+    )
+    parser.add_argument("--version", action="version", version=f"rtk2 {__version__}")
+
+    sub = parser.add_subparsers(dest="subcommand")
+
+    sub.add_parser("hook", help="Run as Antigravity PreToolUse hook (stdin/stdout JSON)")
+
+    p_exec = sub.add_parser("exec", help="Execute a command and condense its output")
+    p_exec.add_argument("--b64", help="Base64-encoded UTF-8 command line")
+    p_exec.add_argument("--cwd", help="Working directory override")
+    p_exec.add_argument("--shell", default="auto", help="Shell mode: auto, powershell, pwsh, cmd, sh")
+    p_exec.add_argument("--sid", default="", help="Session/conversation ID for ledger")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
+
+    p_bypass = sub.add_parser("bypass", help="Execute command directly without condensation")
+    p_bypass.add_argument("--cwd", help="Working directory override")
+    p_bypass.add_argument("--shell", default="auto", help="Shell mode")
+    p_bypass.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
+
+    p_read = sub.add_parser("read", help="Read and condense a file")
+    p_read.add_argument("path", help="Path to file")
+    p_read.add_argument("--start", type=int, help="1-based start line")
+    p_read.add_argument("--end", type=int, help="1-based end line")
+    p_read.add_argument("--sid", default="", help="Session ID for ledger")
+
+    p_stats = sub.add_parser("stats", help="Show token savings aggregated from ledger")
+    p_stats.add_argument("--top", type=int, default=10, help="Number of top commands to list")
+    p_stats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary")
+
+    sub.add_parser("flush", help="Clear cached command outputs")
+
+    p_install = sub.add_parser("install-plugin", help="Install super-rtk plugin to ~/.gemini/config/plugins/super-rtk")
+    p_install.add_argument("--target", help="Custom plugin destination directory")
+
+    sub.add_parser("doctor", help="Check rtk2 environment and plugin status")
+
+    return parser
+
+
+def _join_remainder(tokens: list[str]) -> str:
+    if tokens and tokens[0] == "--":
+        tokens = tokens[1:]
+    return " ".join(tokens).strip()
+
+
+def _force_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so header markers (→, …) survive Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if reconf:
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not args.subcommand:
+        parser.print_help()
+        return 0
+
+    if args.subcommand == "hook":
+        return hook_main()
+
+    cfg = Config.from_env()
+
+    if args.subcommand == "exec":
+        cmd = decode_command_b64(args.b64) if args.b64 else _join_remainder(args.cmd)
+        if not cmd:
+            sys.stderr.write("rtk2 exec: no command provided\n")
+            return 2
+        exit_code, output = run_wrapped_command(
+            cmd,
+            config=cfg,
+            cwd=args.cwd,
+            shell_mode=args.shell,
+            session_id=args.sid,
+        )
+        if output:
+            sys.stdout.write(output)
+            if not output.endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
+        return exit_code
+
+    if args.subcommand == "bypass":
+        cmd = _join_remainder(args.cmd)
+        if not cmd:
+            sys.stderr.write("rtk2 bypass: no command provided\n")
+            return 2
+        return run_bypass_command(cmd, cwd=args.cwd, shell_mode=args.shell)
+
+    if args.subcommand == "read":
+        exit_code, output = condense_file(
+            Path(args.path),
+            config=cfg,
+            start_line=args.start,
+            end_line=args.end,
+            session_id=args.sid,
+        )
+        sys.stdout.write(output)
+        if output and not output.endswith("\n"):
+            sys.stdout.write("\n")
+        return exit_code
+
+    if args.subcommand == "stats":
+        summary = SavingsLedger(cfg.ledger_path).summarize(top_n=args.top)
+        if args.as_json:
+            sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(format_stats_report(summary) + "\n")
+        return 0
+
+    if args.subcommand == "flush":
+        removed = CommandCache(cfg.cache_dir, ttl_seconds=cfg.cache_ttl_seconds).flush()
+        sys.stdout.write(f"rtk2 flush: removed {removed} cached entries from {cfg.cache_dir}\n")
+        return 0
+
+    if args.subcommand == "install-plugin":
+        target = Path(args.target).expanduser() if args.target else None
+        dest = install_plugin(target_dir=target)
+        issues = validate_plugin_dir(dest)
+        if issues:
+            sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
+            return 1
+        sys.stdout.write(f"Installed super-rtk plugin to {dest}\n")
+        return 0
+
+    if args.subcommand == "doctor":
+        target = default_plugin_target_dir()
+        installed = target.is_dir()
+        issues = validate_plugin_dir(target) if installed else ["Plugin not yet installed"]
+        report = {
+            "version": __version__,
+            "python": sys.version.split()[0],
+            "rtk2_on_path": bool(shutil.which("rtk2")),
+            "data_dir": str(cfg.data_dir),
+            "ledger_exists": cfg.ledger_path.is_file(),
+            "plugin_target": str(target),
+            "plugin_installed": installed,
+            "plugin_issues": issues,
+        }
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        return 0
+
+    return 1

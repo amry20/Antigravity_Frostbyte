@@ -1,0 +1,202 @@
+"""Subprocess runner with cache, condenser, and ledger integration for rtk2."""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from .cache import CommandCache
+from .config import Config
+from .ledger import SavingsLedger
+from .llm_condenser import condense_with_optional_llm
+
+
+def encode_command_b64(cmd: str) -> str:
+    """Encode a shell command string as ASCII-safe UTF-8 base64."""
+    return base64.b64encode(cmd.encode("utf-8")).decode("ascii")
+
+
+def decode_command_b64(token: str) -> str:
+    """Decode a base64-encoded UTF-8 command string."""
+    return base64.b64decode(token.encode("ascii")).decode("utf-8")
+
+
+def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
+    if os.name == "nt":
+        if shell_mode == "cmd":
+            return ["cmd.exe", "/c", cmd]
+        ps_exe = (
+            shutil.which("pwsh") if shell_mode == "pwsh" else None
+        ) or shutil.which("powershell.exe") or "powershell.exe"
+        script = (
+            "$global:LASTEXITCODE = 0\n"
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            f"{cmd}\n"
+            "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            "if (-not $?) { exit 1 }\n"
+        )
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        return [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+
+    sh_exe = shutil.which("bash") or "/bin/sh"
+    if shell_mode not in {"auto", "sh", "bash"} and shutil.which(shell_mode):
+        sh_exe = shutil.which(shell_mode) or sh_exe
+    return [sh_exe, "-c", cmd]
+
+
+def execute_raw_command(
+    cmd: str,
+    *,
+    cwd: str | None = None,
+    shell_mode: str = "auto",
+) -> tuple[int, str]:
+    """Execute a command and return (exit_code, combined_output)."""
+    argv = _build_shell_argv(cmd, shell_mode=shell_mode)
+    proc = subprocess.run(
+        argv,
+        cwd=cwd or None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode, proc.stdout or ""
+
+
+def run_wrapped_command(
+    cmd: str,
+    *,
+    config: Config,
+    cwd: str | None = None,
+    shell_mode: str = "auto",
+    session_id: str = "",
+) -> tuple[int, str]:
+    """Run command through cache + condenser + ledger pipeline."""
+    effective_cwd = str(Path(cwd).resolve()) if cwd else str(Path.cwd())
+
+    if config.bypass:
+        exit_code, raw_output = execute_raw_command(
+            cmd, cwd=effective_cwd, shell_mode=shell_mode
+        )
+        raw_bytes = len(raw_output.encode("utf-8"))
+        SavingsLedger(config.ledger_path).record(
+            cmd=cmd,
+            cwd=effective_cwd,
+            raw_bytes=raw_bytes,
+            out_bytes=raw_bytes,
+            est_tokens_saved=0,
+            exit_code=exit_code,
+            cached=False,
+            strategy="bypass",
+            session_id=session_id,
+        )
+        return exit_code, raw_output
+
+    cache = CommandCache(config.cache_dir, ttl_seconds=config.cache_ttl_seconds)
+    cached = cache.get(cmd, effective_cwd)
+    if cached is not None:
+        est_saved = max(0, (cached.raw_bytes - cached.out_bytes) // 4)
+        SavingsLedger(config.ledger_path).record(
+            cmd=cmd,
+            cwd=effective_cwd,
+            raw_bytes=cached.raw_bytes,
+            out_bytes=cached.out_bytes,
+            est_tokens_saved=est_saved,
+            exit_code=cached.exit_code,
+            cached=True,
+            strategy=f"cache:{cached.strategy}",
+            session_id=session_id,
+        )
+        return cached.exit_code, cached.output
+
+    exit_code, raw_output = execute_raw_command(
+        cmd, cwd=effective_cwd, shell_mode=shell_mode
+    )
+    result = condense_with_optional_llm(
+        raw_output,
+        cmd=cmd,
+        max_bytes=config.max_bytes,
+        llm_enabled=config.llm_enabled,
+        llm_min_bytes=config.llm_min_bytes,
+        llm_timeout_seconds=config.llm_timeout_seconds,
+        llm_model=config.llm_model,
+    )
+
+    cache.put(
+        cmd,
+        effective_cwd,
+        output=result.text,
+        exit_code=exit_code,
+        raw_bytes=result.raw_bytes,
+        out_bytes=result.out_bytes,
+        strategy=result.strategy,
+    )
+    SavingsLedger(config.ledger_path).record(
+        cmd=cmd,
+        cwd=effective_cwd,
+        raw_bytes=result.raw_bytes,
+        out_bytes=result.out_bytes,
+        est_tokens_saved=result.est_tokens_saved,
+        exit_code=exit_code,
+        cached=False,
+        strategy=result.strategy,
+        session_id=session_id,
+    )
+    return exit_code, result.text
+
+
+def run_bypass_command(
+    cmd: str,
+    *,
+    cwd: str | None = None,
+    shell_mode: str = "auto",
+) -> int:
+    """Execute command directly inheriting stdio without condensation."""
+    argv = _build_shell_argv(cmd, shell_mode=shell_mode)
+    proc = subprocess.run(argv, cwd=cwd or None)
+    return proc.returncode
+
+
+def condense_file(
+    path: Path,
+    *,
+    config: Config,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    session_id: str = "",
+) -> tuple[int, str]:
+    """Read and condense a local file for token-efficient inspection."""
+    if not path.is_file():
+        return 1, f"rtk2 read: file not found: {path}"
+    content = path.read_text(encoding="utf-8", errors="replace")
+    if start_line is not None or end_line is not None:
+        lines = content.splitlines()
+        s = max(1, start_line or 1)
+        e = min(len(lines), end_line or len(lines))
+        content = "\n".join(lines[s - 1 : e])
+    result = condense_with_optional_llm(
+        content,
+        cmd=f"read {path}",
+        max_bytes=config.max_bytes,
+        llm_enabled=config.llm_enabled,
+        llm_min_bytes=config.llm_min_bytes,
+        llm_timeout_seconds=config.llm_timeout_seconds,
+        llm_model=config.llm_model,
+    )
+    SavingsLedger(config.ledger_path).record(
+        cmd=f"rtk2 read {path.name}",
+        cwd=str(path.parent),
+        raw_bytes=result.raw_bytes,
+        out_bytes=result.out_bytes,
+        est_tokens_saved=result.est_tokens_saved,
+        exit_code=0,
+        cached=False,
+        strategy=result.strategy,
+        session_id=session_id,
+    )
+    return 0, result.text

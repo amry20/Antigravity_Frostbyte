@@ -1,0 +1,105 @@
+"""Synthetic PreToolUse hook contract tests."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import tests._path  # noqa: F401
+from rtk2.config import Config
+from rtk2.hook import handle_hook_stdin, process_hook_payload
+from rtk2.runner import decode_command_b64
+
+
+class TestHookContract(unittest.TestCase):
+    def test_rewrites_run_command_with_overwrite(self) -> None:
+        payload = {
+            "conversationId": "conv-1234",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {"CommandLine": "npm test -- --verbose"},
+            },
+            "stepIdx": 3,
+        }
+        res = process_hook_payload(payload, runner_prefix="rtk2")
+        self.assertEqual(res["decision"], "allow")
+        cmd_out = res["overwrite"]["CommandLine"]
+        self.assertTrue(cmd_out.startswith("rtk2 exec --sid conv-1234 --b64 "))
+        b64_part = cmd_out.split("--b64 ", 1)[1]
+        self.assertEqual(decode_command_b64(b64_part), "npm test -- --verbose")
+
+    def test_skips_persistent_already_wrapped_and_interactive(self) -> None:
+        for cmd, persistent in [
+            ("rtk2 stats", False),
+            ("python -m rtk2 exec -- ls", False),
+            ("vim README.md", False),
+            ("tail -f app.log", False),
+            ("npm run dev", True),
+        ]:
+            payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": cmd, "RunPersistent": persistent},
+                },
+            }
+            res = process_hook_payload(payload, runner_prefix="rtk2")
+            self.assertEqual(res, {"decision": "allow"}, f"Failed skip for {cmd}")
+
+    def test_view_file_guard_optional_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            big_file = Path(tmp) / "big.log"
+            big_file.write_text("\n".join(f"line {i}" for i in range(250)), encoding="utf-8")
+
+            payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "view_file",
+                    "args": {"AbsolutePath": str(big_file)},
+                },
+            }
+            # Default: allow
+            res_default = process_hook_payload(
+                payload, config=Config(data_dir=Path(tmp), guard_reads=False)
+            )
+            self.assertEqual(res_default, {"decision": "allow"})
+
+            # Guard enabled without StartLine/EndLine: deny with rtk2 read hint
+            res_guard = process_hook_payload(
+                payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_guard["decision"], "deny")
+            self.assertIn("rtk2 read", res_guard["reason"])
+
+            # Guard enabled with bounded StartLine/EndLine: allow
+            payload["toolCall"]["args"]["StartLine"] = 1
+            payload["toolCall"]["args"]["EndLine"] = 50
+            res_ranged = process_hook_payload(
+                payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_ranged, {"decision": "allow"})
+
+    def test_bom_and_malformed_stdin_fail_open(self) -> None:
+        bom_payload = "\ufeff" + json.dumps(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }
+        )
+        out = json.loads(handle_hook_stdin(bom_payload))
+        self.assertEqual(out["decision"], "allow")
+        self.assertIn("overwrite", out)
+
+        bad_out = json.loads(handle_hook_stdin("{not valid json"))
+        self.assertEqual(bad_out, {"decision": "allow"})
+
+        empty_out = json.loads(handle_hook_stdin("   "))
+        self.assertEqual(empty_out, {"decision": "allow"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,5 @@
+{
+  "name": "super-rtk",
+  "version": "0.1.0",
+  "description": "Token-saving PreToolUse condenser with deterministic & optional semantic compression, cache, and savings ledger."
+}
