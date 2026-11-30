@@ -14,6 +14,7 @@ from typing import Any
 from . import __version__
 from .config import Config
 from .ledger import SavingsLedger
+from .mitm_telemetry import is_ide_helper_turn
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
 
 
@@ -90,22 +91,84 @@ def collect_metrics(
 
     usage_events = _read_jsonl(m_dir / "usage.jsonl")
     u_turns = len(usage_events)
-    u_prompt = sum(int(ev.get("prompt_tokens", 0)) for ev in usage_events)
-    u_cached = sum(int(ev.get("cached_tokens", 0)) for ev in usage_events)
-    u_candidates = sum(int(ev.get("candidates_tokens", 0)) for ev in usage_events)
-    u_thoughts = sum(int(ev.get("thoughts_tokens", 0)) for ev in usage_events)
-    u_output = sum(
-        int(ev.get("output_tokens", int(ev.get("candidates_tokens", 0)) + int(ev.get("thoughts_tokens", 0))))
-        for ev in usage_events
-    )
-    u_total = sum(int(ev.get("total_tokens", 0)) for ev in usage_events)
-    u_shaped = sum(1 for ev in usage_events if ev.get("budget_shaped"))
+    u_prompt = 0
+    u_cached = 0
+    u_candidates = 0
+    u_thoughts = 0
+    u_output = 0
+    u_total = 0
+    u_shaped = 0
+    m_turns = 0
+    m_prompt = 0
+    m_cached = 0
+    m_candidates = 0
+    m_thoughts = 0
+    m_output = 0
+    helper_turns = 0
+    cache_drops = 0
+    high_thought_turns = 0
+    prev_main_cached = 0
+
+    annotated_usage: list[dict[str, Any]] = []
+    for ev in usage_events:
+        pt = int(ev.get("prompt_tokens", 0))
+        ct = int(ev.get("cached_tokens", 0))
+        cand = int(ev.get("candidates_tokens", 0))
+        th = int(ev.get("thoughts_tokens", 0))
+        out_tok = int(ev.get("output_tokens", cand + th))
+        tot_tok = int(ev.get("total_tokens", 0))
+        shaped = bool(ev.get("budget_shaped"))
+        helper = bool(
+            ev.get("is_helper")
+            if "is_helper" in ev
+            else is_ide_helper_turn(
+                int(ev.get("messages", 0)),
+                str(ev.get("model", "")),
+                ev.get("thinking_level_req"),
+            )
+        )
+        cache_drop = (not helper) and prev_main_cached >= 10_000 and ct < int(prev_main_cached * 0.7)
+        high_thoughts = th > max(300, cand * 2)
+
+        u_prompt += pt
+        u_cached += ct
+        u_candidates += cand
+        u_thoughts += th
+        u_output += out_tok
+        u_total += tot_tok
+        if shaped:
+            u_shaped += 1
+        if cache_drop:
+            cache_drops += 1
+        if high_thoughts:
+            high_thought_turns += 1
+
+        if helper:
+            helper_turns += 1
+        else:
+            m_turns += 1
+            m_prompt += pt
+            m_cached += ct
+            m_candidates += cand
+            m_thoughts += th
+            m_output += out_tok
+            if ct > 0:
+                prev_main_cached = ct
+
+        annotated_usage.append({
+            **ev,
+            "is_helper": helper,
+            "cache_drop": cache_drop,
+            "high_thoughts": high_thoughts,
+        })
+
     shaping_cfg = {
-        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower()
+        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
         "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0")),
-        "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "0")),
+        "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "32768")),
     }
 
     frozen_count = 0
@@ -167,8 +230,22 @@ def collect_metrics(
                 "thoughts_share_pct": round((u_thoughts / u_output) * 100.0, 1) if u_output > 0 else 0.0,
                 "cache_hit_pct": round((u_cached / u_prompt) * 100.0, 1) if u_prompt > 0 else 0.0,
                 "budget_shaped_turns": u_shaped,
+                "helper_turns": helper_turns,
+                "cache_drops": cache_drops,
+                "high_thought_turns": high_thought_turns,
+                "main": {
+                    "turns": m_turns,
+                    "prompt_tokens": m_prompt,
+                    "cached_tokens": m_cached,
+                    "candidates_tokens": m_candidates,
+                    "thoughts_tokens": m_thoughts,
+                    "output_tokens": m_output,
+                    "avg_output_per_turn": (m_output // m_turns) if m_turns else 0,
+                    "thoughts_share_pct": round((m_thoughts / m_output) * 100.0, 1) if m_output > 0 else 0.0,
+                    "cache_hit_pct": round((m_cached / m_prompt) * 100.0, 1) if m_prompt > 0 else 0.0,
+                },
                 "shaping_config": shaping_cfg,
-                "recent": list(reversed(usage_events[-25:])),
+                "recent": list(reversed(annotated_usage[-40:])),
             },
         },
     }
@@ -1364,7 +1441,14 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
           <h2>Output &amp; Thinking Tokens</h2>
           <span id="usage-count" class="panel-meta">0 turns</span>
         </div>
-        <span id="shaping-badge" class="pill">Shaping: OFF</span>
+        <div class="toolbar">
+          <div class="chip-group" role="group" aria-label="Filter usage model scope">
+            <button type="button" class="chip active" data-usage="main" aria-pressed="true" onclick="setUsageScope('main', this)">Main Model</button>
+            <button type="button" class="chip" data-usage="all" aria-pressed="false" onclick="setUsageScope('all', this)">All (+Helper)</button>
+            <button type="button" class="chip" data-usage="anomalies" aria-pressed="false" onclick="setUsageScope('anomalies', this)">Anomalies</button>
+          </div>
+          <span id="shaping-badge" class="pill">Shaping: OFF</span>
+        </div>
       </div>
       <div class="panel-body" style="padding-bottom:8px;">
         <div class="usage-stats">
@@ -1405,6 +1489,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 let autoRefresh = true;
 let cliModeFilter = 'all';
 let logModeFilter = 'all';
+let usageScopeFilter = 'main';
 let activeTab = 'overview';
 let latestData = null;
 let plainLogLines = [];
@@ -1536,6 +1621,16 @@ function setLogMode(mode, el) {
   applyFilters();
 }
 
+function setUsageScope(scope, el) {
+  usageScopeFilter = scope;
+  document.querySelectorAll('.chip[data-usage]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  if (latestData) renderOutputUsage(latestData);
+}
+
 function toggleLogWrap() {
   const box = document.getElementById('mitm-debug');
   const btn = document.getElementById('btn-wrap');
@@ -1627,6 +1722,71 @@ function renderSparkline(cliRows) {
   svg.innerHTML = grid + `<line x1="0" y1="${h - botPad}" x2="${w}" y2="${h - botPad}" stroke="var(--border)" stroke-width="1"/>` + bars;
 }
 
+function renderOutputUsage(d) {
+  const mitm = (d && d.mitm) || {};
+  const outU = mitm.output_usage || {};
+  const mainU = outU.main || outU;
+  const sc = outU.shaping_config || {};
+  const shapeParts = [];
+  if (sc.adaptive_thinking) shapeParts.push(`adaptive:${sc.routine_thinking_level || 'LOW'}`);
+  if (sc.thinking_budget_cap > 0) shapeParts.push(`thinkCap:${sc.thinking_budget_cap}`);
+  if (sc.max_output_tokens_cap > 0) shapeParts.push(`maxOut:${sc.max_output_tokens_cap}`);
+  const sb = document.getElementById('shaping-badge');
+  if (shapeParts.length) {
+    sb.className = 'pill green';
+    sb.textContent = `Shaping: ${shapeParts.join(' · ')} (${fmtNum(outU.budget_shaped_turns || 0)}x)`;
+  } else {
+    sb.className = 'pill';
+    sb.textContent = `Shaping: OFF (${fmtNum(outU.budget_shaped_turns || 0)} shaped)`;
+  }
+
+  const useAll = usageScopeFilter === 'all';
+  const stat = useAll ? outU : mainU;
+  const mainTurns = Number(mainU.turns || 0);
+  const helperTurns = Number(outU.helper_turns || 0);
+  const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
+  document.getElementById('usage-count').textContent =
+    `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
+    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '');
+
+  document.getElementById('u-output-tok').textContent =
+    `${fmtNum(stat.output_tokens || 0)} (${fmtNum(stat.candidates_tokens || 0)} text)`;
+  document.getElementById('u-think-tok').textContent =
+    `${fmtNum(stat.thoughts_tokens || 0)} (${stat.thoughts_share_pct || 0}%)`;
+  document.getElementById('u-avg-out').textContent = fmtNum(stat.avg_output_per_turn || 0);
+  document.getElementById('u-cache-pct').textContent = `${stat.cache_hit_pct || 0}%`;
+
+  const allRows = outU.recent || [];
+  const usageRows = allRows.filter(r => {
+    if (usageScopeFilter === 'main') return !r.is_helper;
+    if (usageScopeFilter === 'anomalies') return Boolean(r.cache_drop || r.high_thoughts || r.turn_kind === 'tool_error');
+    return true;
+  });
+
+  document.getElementById('tbl-usage').innerHTML = usageRows.map(r => {
+    const tk = String(r.turn_kind || 'reasoning');
+    let turnPill = r.is_helper
+      ? '<span class="pill">helper</span>'
+      : `<span class="pill blue">${esc(tk)}</span>`;
+    if (!r.is_helper && tk === 'routine_tool') turnPill = '<span class="pill green">routine_tool</span>';
+    else if (!r.is_helper && tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
+    if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
+    if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
+    if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
+    const mdl = String(r.model || '-').replace(/^models\//, '');
+    const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}</span>`;
+    const outCell = `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
+    return `<tr>
+      <td class="mono">${esc(shortTime(r.ts))}</td>
+      <td>${turnPill}</td>
+      <td class="mono cmd-cell" title="${esc(mdl)}">${esc(mdl)}</td>
+      <td class="mono num">${promptCell}</td>
+      <td class="mono num">${outCell}</td>
+      <td class="mono num">${fmtNum(r.elapsed_ms)}ms</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="empty-cell">No matching LLM turns recorded yet.</td></tr>';
+}
+
 function render(d) {
   document.getElementById('app-version').textContent = 'v' + (d.version || '-');
   const rt = d.runtime || {};
@@ -1687,49 +1847,7 @@ function render(d) {
 
   renderSparkline((d.cli && d.cli.recent) || []);
 
-  // Output & Thinking usage telemetry
-  const outU = mitm.output_usage || {};
-  const sc = outU.shaping_config || {};
-  const shapeParts = [];
-  if (sc.adaptive_thinking) shapeParts.push(`adaptive:${sc.routine_thinking_budget || 1024}t`);
-  if (sc.thinking_budget_cap > 0) shapeParts.push(`thinkCap:${sc.thinking_budget_cap}`);
-  if (sc.max_output_tokens_cap > 0) shapeParts.push(`maxOut:${sc.max_output_tokens_cap}`);
-  const sb = document.getElementById('shaping-badge');
-  if (shapeParts.length) {
-    sb.className = 'pill green';
-    sb.textContent = 'Shaping: ' + shapeParts.join(' · ');
-  } else {
-    sb.className = 'pill';
-    sb.textContent = `Shaping: OFF (${fmtNum(outU.budget_shaped_turns || 0)} shaped)`;
-  }
-
-  document.getElementById('usage-count').textContent = `${fmtNum(outU.turns || 0)} turns`;
-  document.getElementById('u-output-tok').textContent =
-    `${fmtNum(outU.output_tokens || 0)} (${fmtNum(outU.candidates_tokens || 0)} text)`;
-  document.getElementById('u-think-tok').textContent =
-    `${fmtNum(outU.thoughts_tokens || 0)} (${outU.thoughts_share_pct || 0}%)`;
-  document.getElementById('u-avg-out').textContent = fmtNum(outU.avg_output_per_turn || 0);
-  document.getElementById('u-cache-pct').textContent = `${outU.cache_hit_pct || 0}%`;
-
-  const usageRows = outU.recent || [];
-  document.getElementById('tbl-usage').innerHTML = usageRows.map(r => {
-    const tk = String(r.turn_kind || 'reasoning');
-    let turnPill = `<span class="pill blue">${esc(tk)}</span>`;
-    if (tk === 'routine_tool') turnPill = '<span class="pill green">routine_tool</span>';
-    else if (tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
-    if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
-    const mdl = String(r.model || '-').replace(/^models\//, '');
-    const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}</span>`;
-    const outCell = `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
-    return `<tr>
-      <td class="mono">${esc(shortTime(r.ts))}</td>
-      <td>${turnPill}</td>
-      <td class="mono cmd-cell" title="${esc(mdl)}">${esc(mdl)}</td>
-      <td class="mono num">${promptCell}</td>
-      <td class="mono num">${outCell}</td>
-      <td class="mono num">${fmtNum(r.elapsed_ms)}ms</td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="6" class="empty-cell">No LLM usage recorded yet.</td></tr>';
+  renderOutputUsage(d);
 
   // MITM recent
   const mitmRows = mitm.recent || [];

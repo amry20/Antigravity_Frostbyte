@@ -27,7 +27,9 @@ from frostbyte.mitm_summarizer import (
 )
 from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
+    classify_turn_kind,
     inspect_generation_config,
+    is_ide_helper_turn,
     shape_generation_config,
 )
 
@@ -63,15 +65,17 @@ class FrostByteMitmAddon:
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"
-        self.adaptive_thinking = os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower() in {
+        self.adaptive_thinking = os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "1").strip().lower() in {
             "1",
             "true",
             "yes",
             "on",
         }
+        self.routine_thinking_level = os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper()
         self.routine_thinking_budget = int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024"))
         self.thinking_budget_cap = int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0"))
-        self.max_output_tokens_cap = int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "0"))
+        self.max_output_tokens_cap = int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "32768"))
+        self._shaping_disabled_reason = ""
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -147,23 +151,35 @@ class FrostByteMitmAddon:
 
         gen_cfg_before = inspect_generation_config(wrapper)
         model_name = str(body.get("model") or wrapper.get("model") or "")
+        is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_before["thinking_level"])
         self._debug(
             flow,
-            f"model={model_name or '-'} gen_cfg keys={gen_cfg_before['keys']} "
+            f"model={model_name or '-'} helper={is_helper} gen_cfg keys={gen_cfg_before['keys']} "
             f"tb={gen_cfg_before['thinking_budget']} tl={gen_cfg_before['thinking_level']} "
             f"maxOut={gen_cfg_before['max_output_tokens']}",
         )
 
-        shaping = shape_generation_config(
-            wrapper,
-            contents,
-            adaptive_thinking=self.adaptive_thinking,
-            routine_thinking_budget=self.routine_thinking_budget,
-            thinking_budget_cap=self.thinking_budget_cap,
-            max_output_tokens_cap=self.max_output_tokens_cap,
-        )
-        if shaping["shaped"]:
-            self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
+        if is_helper or self._shaping_disabled_reason:
+            shaping = {
+                "shaped": False,
+                "turn_kind": classify_turn_kind(contents),
+                "reason": self._shaping_disabled_reason,
+                "thinking_budget": gen_cfg_before["thinking_budget"],
+                "thinking_level": gen_cfg_before["thinking_level"],
+                "max_output_tokens": gen_cfg_before["max_output_tokens"],
+            }
+        else:
+            shaping = shape_generation_config(
+                wrapper,
+                contents,
+                adaptive_thinking=self.adaptive_thinking,
+                routine_thinking_budget=self.routine_thinking_budget,
+                routine_thinking_level=self.routine_thinking_level,
+                thinking_budget_cap=self.thinking_budget_cap,
+                max_output_tokens_cap=self.max_output_tokens_cap,
+            )
+            if shaping["shaped"]:
+                self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
         result = self.rewriter.apply(contents)
         rewritten_applied = not result.get("skipped")
@@ -204,6 +220,7 @@ class FrostByteMitmAddon:
             "host": host,
             "path": path.split("?")[0],
             "model": model_name,
+            "is_helper": is_helper,
             "messages": len(contents),
             "req_bytes": req_bytes,
             "turn_kind": shaping["turn_kind"],
@@ -239,12 +256,18 @@ class FrostByteMitmAddon:
             usage = SSEUsageCollector(content_encoding=cenc).feed_json_bytes(flow.response.raw_content or b"")
 
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
+        status_code = int(flow.response.status_code)
+        if req_meta["budget_shaped"] and status_code == 400 and not self._shaping_disabled_reason:
+            self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+            self._debug(flow, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
+
         entry = {
             "ts": req_meta["ts"],
             "host": req_meta["host"],
             "path": req_meta["path"],
             "model": usage.get("model_version") or req_meta["model"],
-            "status_code": int(flow.response.status_code),
+            "is_helper": bool(req_meta.get("is_helper")),
+            "status_code": status_code,
             "elapsed_ms": elapsed_ms,
             "messages": req_meta["messages"],
             "turn_kind": req_meta["turn_kind"],

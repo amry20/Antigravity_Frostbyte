@@ -49,23 +49,63 @@ class TestDashboard(unittest.TestCase):
         (mitm_dir / "debug.jsonl").write_text("22:00:00 POST test :: ok\n", encoding="utf-8")
         (mitm_dir / "frozen_prefixes.json").write_text(json.dumps({"abc": {"len": 28, "messages": []}}), encoding="utf-8")
         (mitm_dir / "usage.jsonl").write_text(
-            json.dumps({
-                "ts": "2026-11-30T15:00:05Z",
-                "host": "daily-cloudcode-pa.googleapis.com",
-                "path": "/v1internal:streamGenerateContent",
-                "model": "gemini-2.5-pro",
-                "status_code": 200,
-                "elapsed_ms": 950,
-                "turn_kind": "routine_tool",
-                "budget_shaped": True,
-                "prompt_tokens": 10000,
-                "cached_tokens": 8000,
-                "candidates_tokens": 200,
-                "thoughts_tokens": 600,
-                "output_tokens": 800,
-                "total_tokens": 10800,
-                "finish_reason": "STOP",
-            }) + "\n",
+            "\n".join([
+                json.dumps({
+                    "ts": "2026-11-30T15:00:05Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-hydrogen",
+                    "messages": 20,
+                    "status_code": 200,
+                    "elapsed_ms": 950,
+                    "turn_kind": "routine_tool",
+                    "budget_shaped": True,
+                    "prompt_tokens": 20000,
+                    "cached_tokens": 18000,
+                    "candidates_tokens": 200,
+                    "thoughts_tokens": 600,
+                    "output_tokens": 800,
+                    "total_tokens": 20800,
+                    "finish_reason": "STOP",
+                }),
+                json.dumps({
+                    "ts": "2026-11-30T15:00:06Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-3.5-flash-lite",
+                    "messages": 1,
+                    "thinking_level_req": "MINIMAL",
+                    "status_code": 200,
+                    "elapsed_ms": 500,
+                    "turn_kind": "reasoning",
+                    "budget_shaped": False,
+                    "prompt_tokens": 2000,
+                    "cached_tokens": 0,
+                    "candidates_tokens": 40,
+                    "thoughts_tokens": 0,
+                    "output_tokens": 40,
+                    "total_tokens": 2040,
+                    "finish_reason": "STOP",
+                }),
+                json.dumps({
+                    "ts": "2026-11-30T15:00:10Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-hydrogen",
+                    "messages": 25,
+                    "status_code": 200,
+                    "elapsed_ms": 1100,
+                    "turn_kind": "reasoning",
+                    "budget_shaped": False,
+                    "prompt_tokens": 20000,
+                    "cached_tokens": 4000,
+                    "candidates_tokens": 160,
+                    "thoughts_tokens": 200,
+                    "output_tokens": 360,
+                    "total_tokens": 20360,
+                    "finish_reason": "STOP",
+                }),
+            ]) + "\n",
             encoding="utf-8",
         )
         return cfg, mitm_dir
@@ -82,11 +122,14 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(len(metrics["cli"]["recent"]), 1)
             self.assertEqual(len(metrics["mitm"]["debug_tail"]), 1)
             out_u = metrics["mitm"]["output_usage"]
-            self.assertEqual(out_u["turns"], 1)
-            self.assertEqual(out_u["output_tokens"], 800)
-            self.assertEqual(out_u["thoughts_tokens"], 600)
-            self.assertEqual(out_u["thoughts_share_pct"], 75.0)
-            self.assertEqual(out_u["cache_hit_pct"], 80.0)
+            self.assertEqual(out_u["turns"], 3)
+            self.assertEqual(out_u["helper_turns"], 1)
+            self.assertEqual(out_u["main"]["turns"], 2)
+            self.assertEqual(out_u["main"]["cache_hit_pct"], 55.0)
+            self.assertEqual(out_u["cache_drops"], 1)
+            self.assertEqual(out_u["high_thought_turns"], 1)
+            self.assertEqual(out_u["output_tokens"], 1200)
+            self.assertEqual(out_u["thoughts_tokens"], 800)
             self.assertEqual(out_u["budget_shaped_turns"], 1)
 
     def test_http_server_serves_html_and_json(self) -> None:
@@ -116,6 +159,8 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('id="tbl-usage"', html)
                     self.assertIn('id="u-output-tok"', html)
                     self.assertIn('id="u-think-tok"', html)
+                    self.assertIn('data-usage="main"', html)
+                    self.assertIn('data-usage="anomalies"', html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)

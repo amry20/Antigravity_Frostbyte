@@ -12,6 +12,7 @@ from frostbyte.mitm_telemetry import (
     classify_turn_kind,
     extract_usage_from_payload,
     inspect_generation_config,
+    is_ide_helper_turn,
     shape_generation_config,
 )
 
@@ -163,6 +164,12 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertFalse(res2["shaped"])
         self.assertEqual(w2["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8192)
 
+    def test_is_ide_helper_turn(self) -> None:
+        self.assertTrue(is_ide_helper_turn(1, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen", "MINIMAL"))
+        self.assertFalse(is_ide_helper_turn(1, "gemini-4-hydrogen-high", "HIGH"))
+        self.assertFalse(is_ide_helper_turn(5, "gemini-3.5-flash-lite", "MINIMAL"))
+
     def test_adaptive_thinking_steps_down_thinking_level_and_caps_max_output(self) -> None:
         contents = [{"role": "user", "parts": [{"functionResponse": {"name": "grep", "response": {"matches": 2}}}]}]
         wrapper = {"generationConfig": {"maxOutputTokens": 16384, "thinkingConfig": {"thinkingLevel": "HIGH"}}}
@@ -174,11 +181,24 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             max_output_tokens_cap=4096,
         )
         self.assertTrue(res["shaped"])
-        self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM")
+        self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
         self.assertEqual(wrapper["generationConfig"]["maxOutputTokens"], 4096)
         meta = inspect_generation_config(wrapper)
-        self.assertEqual(meta["thinking_level"], "MEDIUM")
+        self.assertEqual(meta["thinking_level"], "LOW")
         self.assertEqual(meta["max_output_tokens"], 4096)
+
+        # Custom MEDIUM target & does not inject maxOutputTokens when omitted
+        wrapper2 = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+        res2 = shape_generation_config(
+            wrapper2,
+            contents,
+            adaptive_thinking=True,
+            routine_thinking_level="MEDIUM",
+            max_output_tokens_cap=32768,
+        )
+        self.assertTrue(res2["shaped"])
+        self.assertEqual(wrapper2["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM")
+        self.assertNotIn("maxOutputTokens", wrapper2["generationConfig"])
 
 
 if __name__ == "__main__":

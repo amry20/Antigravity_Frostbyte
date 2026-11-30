@@ -10,6 +10,16 @@ from typing import Any
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
 )
+_THINKING_LEVEL_RANK = {"MINIMAL": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
+
+
+def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
+    """Detect short single-turn IDE helper calls (e.g. flash-lite MINIMAL status summaries)."""
+    if messages > 1:
+        return False
+    m = (model or "").lower()
+    tl = (thinking_level or "").upper()
+    return "flash-lite" in m or tl == "MINIMAL"
 
 
 def _int_or_zero(val: Any) -> int:
@@ -272,6 +282,7 @@ def shape_generation_config(
     *,
     adaptive_thinking: bool = False,
     routine_thinking_budget: int = 1024,
+    routine_thinking_level: str = "LOW",
     thinking_budget_cap: int = 0,
     max_output_tokens_cap: int = 0,
 ) -> dict[str, Any]:
@@ -311,17 +322,23 @@ def shape_generation_config(
                 else routine_thinking_budget
             )
 
-    if target_budget is not None:
-        cur_budget = tc_dict.get("thinkingBudget")
-        cur_level = tc_dict.get("thinkingLevel")
+    target_level = (routine_thinking_level or "LOW").strip().upper()
+    if target_level not in _THINKING_LEVEL_RANK:
+        target_level = "LOW"
+
+    cur_budget = tc_dict.get("thinkingBudget")
+    cur_level = tc_dict.get("thinkingLevel")
+    if isinstance(cur_level, str) and adaptive_thinking and turn_kind == "routine_tool":
+        cur_upper = cur_level.strip().upper()
+        if cur_upper in _THINKING_LEVEL_RANK and _THINKING_LEVEL_RANK[cur_upper] > _THINKING_LEVEL_RANK[target_level]:
+            tc_dict["thinkingLevel"] = target_level
+            reasons.append(f"thinkingLevel:{cur_upper}->{target_level}")
+            gc_dict["thinkingConfig"] = tc_dict
+    elif target_budget is not None:
         if isinstance(cur_budget, int):
             if cur_budget > target_budget:
                 tc_dict["thinkingBudget"] = target_budget
                 reasons.append(f"thinkingBudget:{cur_budget}->{target_budget}")
-        elif isinstance(cur_level, str) and adaptive_thinking and turn_kind == "routine_tool":
-            if cur_level.upper() == "HIGH":
-                tc_dict["thinkingLevel"] = "MEDIUM"
-                reasons.append("thinkingLevel:HIGH->MEDIUM")
         elif not isinstance(cur_level, str):
             tc_dict["thinkingBudget"] = target_budget
             reasons.append(f"thinkingBudget:set->{target_budget}")
@@ -329,16 +346,12 @@ def shape_generation_config(
         if reasons:
             gc_dict["thinkingConfig"] = tc_dict
 
-    # 2. Max output tokens guardrail
+    # 2. Max output tokens guardrail (only caps requests that already specify a higher limit)
     if max_output_tokens_cap > 0:
         cur_max = gc_dict.get("maxOutputTokens")
-        if isinstance(cur_max, int) and cur_max > 0:
-            if cur_max > max_output_tokens_cap:
-                gc_dict["maxOutputTokens"] = max_output_tokens_cap
-                reasons.append(f"maxOutputTokens:{cur_max}->{max_output_tokens_cap}")
-        else:
+        if isinstance(cur_max, int) and cur_max > max_output_tokens_cap:
             gc_dict["maxOutputTokens"] = max_output_tokens_cap
-            reasons.append(f"maxOutputTokens:set->{max_output_tokens_cap}")
+            reasons.append(f"maxOutputTokens:{cur_max}->{max_output_tokens_cap}")
 
     if reasons:
         wrapper["generationConfig"] = gc_dict
