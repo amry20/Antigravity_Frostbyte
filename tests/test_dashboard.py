@@ -84,6 +84,7 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('class="grid-12"', html)
                     self.assertIn("prefers-reduced-motion", html)
                     self.assertIn('aria-live="polite"', html)
+                    self.assertIn("[CACHE HIT]", html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)

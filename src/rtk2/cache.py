@@ -19,6 +19,8 @@ _IDEMPOTENT_RE = re.compile(
     r"|where(?:\.exe)?\s+"
     r"|rg(?:\s|$)"
     r"|grep(?:\s|$)"
+    r"|findstr(?:\s|$)"
+    r"|Select-String(?:\s|$)"
     r"|cat(?:\s|$)"
     r"|head(?:\s|$)"
     r"|tail(?:\s|$)"
@@ -30,8 +32,45 @@ _IDEMPOTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject caching if command contains shell chaining, redirects, or command substitution
+# Reject caching if command contains unquoted shell chaining, redirects, or command substitution
 _UNSAFE_SHELL_OP_RE = re.compile(r"[;&|`$<>]")
+_DOUBLE_QUOTE_UNSAFE_RE = re.compile(r"(?<!\\)[$`]")
+
+
+def _strip_safe_quoted(cmd: str) -> str | None:
+    """Replace safe quoted arguments with spaces; return None on unclosed quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "'":
+            end = cmd.find("'", i + 1)
+            if end == -1:
+                return None
+            out.append(" ")
+            i = end + 1
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                if cmd[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if cmd[j] == '"':
+                    break
+                j += 1
+            if j >= n:
+                return None
+            inner = cmd[i + 1 : j]
+            if _DOUBLE_QUOTE_UNSAFE_RE.search(inner):
+                out.append(cmd[i : j + 1])
+            else:
+                out.append(" ")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def is_idempotent_command(cmd: str) -> bool:
@@ -39,7 +78,8 @@ def is_idempotent_command(cmd: str) -> bool:
     stripped = cmd.strip()
     if not stripped or "\n" in stripped:
         return False
-    if _UNSAFE_SHELL_OP_RE.search(stripped):
+    unquoted = _strip_safe_quoted(stripped)
+    if unquoted is None or _UNSAFE_SHELL_OP_RE.search(unquoted):
         return False
     return bool(_IDEMPOTENT_RE.match(stripped))
 

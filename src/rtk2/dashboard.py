@@ -1476,9 +1476,10 @@ function showBanner(msg, danger) {
   b.classList.toggle('visible', Boolean(msg));
 }
 
-function inspectPulse(cmd, tokens, pct) {
+function inspectPulse(cmd, tokens, pct, cached) {
   const el = document.getElementById('spark-hover');
-  if (el) el.textContent = `${cmd} — ~${fmtNum(tokens)} tokens (${pct}% saved)`;
+  const tag = cached ? ' [CACHE HIT]' : '';
+  if (el) el.textContent = `${cmd}${tag} — ~${fmtNum(tokens)} tokens (${pct}% saved)`;
 }
 
 function renderSparkline(cliRows) {
@@ -1497,13 +1498,16 @@ function renderSparkline(cliRows) {
   }
 
   const vals = pts.map(r => Number(r.est_tokens_saved || 0));
+  const cacheCount = pts.filter(r => Boolean(r.cached)).length;
   const maxVal = Math.max(1, ...vals);
   const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
   avgEl.textContent = '~' + fmtNum(avg);
   peakEl.textContent = '~' + fmtNum(Math.max(...vals));
-  rangeEl.textContent = `last ${pts.length} runs`;
+  rangeEl.textContent = cacheCount > 0
+    ? `last ${pts.length} runs · ${cacheCount} cache`
+    : `last ${pts.length} runs`;
 
-  const w = 680, h = 104, padX = 6, topPad = 8, botPad = 8;
+  const w = 680, h = 104, padX = 6, topPad = 10, botPad = 8;
   const plotH = h - topPad - botPad;
   const grid = [0.25, 0.5, 0.75, 1].map(f => {
     const gy = (topPad + plotH * (1 - f)).toFixed(1);
@@ -1514,15 +1518,20 @@ function renderSparkline(cliRows) {
   const barW = Math.max(8, Math.min(24, slot - 4));
 
   const bars = vals.map((v, i) => {
-    const bh = Math.max(4, Math.round((plotH * v) / maxVal));
+    const isCached = Boolean(pts[i].cached);
+    const bh = Math.max(isCached ? 8 : 4, Math.round((plotH * v) / maxVal));
     const x = padX + i * slot + (slot - barW) / 2;
     const y = h - botPad - bh;
-    const fill = pts[i].cached ? 'var(--accent)' : (pts[i].exit_code !== 0 ? 'var(--red)' : 'var(--green)');
+    const fill = isCached ? 'var(--accent)' : (pts[i].exit_code !== 0 ? 'var(--red)' : 'var(--green)');
     const raw = Number(pts[i].raw_bytes || 0);
     const out = Number(pts[i].out_bytes || 0);
     const pct = raw > 0 ? Math.max(0, Math.round(((raw - out) / raw) * 100)) : 0;
     const cmdAttr = esc(pts[i].cmd || '(cmd)');
-    return `<rect class="spark-bar" tabindex="0" x="${x.toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${bh}" rx="3" fill="${fill}" opacity="0.86" onmouseenter="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct})" onfocus="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct})"><title>${cmdAttr}: ~${fmtNum(v)} tokens (${pct}%)</title></rect>`;
+    const modeTag = isCached ? ' [CACHE HIT]' : '';
+    const marker = isCached
+      ? `<circle cx="${(x + barW / 2).toFixed(1)}" cy="${Math.max(4, y - 4)}" r="2.5" fill="var(--accent)" />`
+      : '';
+    return `<rect class="spark-bar" tabindex="0" x="${x.toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${bh}" rx="3" fill="${fill}" opacity="${isCached ? '0.96' : '0.86'}" onmouseenter="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct}, ${isCached})" onfocus="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct}, ${isCached})"><title>${cmdAttr}${modeTag}: ~${fmtNum(v)} tokens (${pct}%)</title></rect>${marker}`;
   }).join('');
 
   svg.innerHTML = grid + `<line x1="0" y1="${h - botPad}" x2="${w}" y2="${h - botPad}" stroke="var(--border)" stroke-width="1"/>` + bars;

@@ -17,10 +17,16 @@ class TestCache(unittest.TestCase):
         self.assertTrue(is_idempotent_command("ls -la"))
         self.assertTrue(is_idempotent_command("Get-ChildItem -Force"))
         self.assertTrue(is_idempotent_command("rg foo src/"))
+        self.assertTrue(is_idempotent_command('rg -n "foo|bar;baz" src/'))
+        self.assertTrue(is_idempotent_command("rg -n 'foo|bar|$baz' src/"))
+        self.assertTrue(is_idempotent_command('findstr /s "foo" src\\*'))
         self.assertTrue(is_idempotent_command("cat pyproject.toml"))
         self.assertTrue(is_idempotent_command("Get-Content README.md"))
         self.assertFalse(is_idempotent_command("git commit -m test"))
         self.assertFalse(is_idempotent_command("git status && rm -rf tmp"))
+        self.assertFalse(is_idempotent_command("rg foo src/ | head -n 5"))
+        self.assertFalse(is_idempotent_command('rg "$HOME" src/'))
+        self.assertFalse(is_idempotent_command('rg "unclosed src/'))
         self.assertFalse(is_idempotent_command("ls > out.txt"))
 
     def test_put_get_ttl_and_flush(self) -> None:
