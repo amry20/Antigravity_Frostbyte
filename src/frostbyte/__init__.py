@@ -1,4 +1,4 @@
-"""AntigravityFrozenByte: PreToolUse condenser, cache, and token savings ledger."""
+"""AntigravityFrostByte: PreToolUse condenser, cache, and token savings ledger."""
 
 __version__ = "0.1.0"
 

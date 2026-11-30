@@ -11,9 +11,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from frozenbyte.config import Config
-from frozenbyte.dashboard import collect_metrics, make_handler
-from frozenbyte.ledger import SavingsLedger
+from frostbyte.config import Config
+from frostbyte.dashboard import collect_metrics, make_handler
+from frostbyte.ledger import SavingsLedger
 
 
 class TestDashboard(unittest.TestCase):
@@ -73,7 +73,7 @@ class TestDashboard(unittest.TestCase):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
-                    self.assertIn("AntigravityFrozenByte Monitor", html)
+                    self.assertIn("AntigravityFrostByte Monitor", html)
                     self.assertIn('href="#main"', html)
                     self.assertIn("Savings Breakdown", html)
                     self.assertIn("Recent CLI Savings Pulse", html)

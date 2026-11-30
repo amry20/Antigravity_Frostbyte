@@ -1,6 +1,6 @@
 <div align="center">
 
-# AntigravityFrozenByte
+# AntigravityFrostByte
 
 **Keep the prefix frozen. Cut the token burn.**
 
@@ -17,14 +17,14 @@ A zero-dependency CLI condenser, `PreToolUse` hook, and cache-stable MITM prefix
 
 ---
 
-## Why AntigravityFrozenByte?
+## Why AntigravityFrostByte?
 
 Agentic coding sessions burn tokens in two places:
 
 1. **Noisy tool outputs** (test logs, directory trees, ANSI spinners, verbose build dumps) bloat the conversation immediately.
 2. **Cumulative history replay** re-sends every previous turn on every new model step — turning long debugging sessions into an exponential token tax.
 
-**AntigravityFrozenByte (`frozenbyte`)** attacks both layers without touching server-side prompt caching:
+**AntigravityFrostByte (`frostbyte`)** attacks both layers without touching server-side prompt caching:
 
 - **Layer 1 (`PreToolUse` Hook + CLI Condenser)** intercepts `run_command` before execution and shrinks noisy output *before* it ever enters the conversation context, backed by a read-only TTL cache.
 - **Layer 2 (MITM Prefix Summarizer)** intercepts outgoing `generateContent` / `streamGenerateContent` payloads, freezes summarized older turns into a byte-identical prefix (`FrozenPrefixStore`), and leaves the active tail (`12` messages) untouched.
@@ -35,20 +35,20 @@ Agentic coding sessions burn tokens in two places:
 
 ```mermaid
 flowchart LR
-    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frozenbyte hook"]
-    HOOK -->|overwrite CommandLine| EXEC["frozenbyte exec"]
+    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frostbyte hook"]
+    HOOK -->|overwrite CommandLine| EXEC["frostbyte exec"]
     EXEC -->|hit| CACHE["TTL Cache (300s)"]
     EXEC -->|miss| COND["Level 1 Condenser"]
     COND --> LEDGER["Savings Ledger (JSONL)"]
     CACHE --> LEDGER
 
-    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + FrozenByteMitmAddon"]
+    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + FrostByteMitmAddon"]
     MITM --> REW["PrefixRewriter (V1)"]
     REW <--> STORE["FrozenPrefixStore"]
     REW -->|select_key_lines| API["Gemini / CloudCode API"]
     MITM --> LEDGER
 
-    SUP["Single-Window Supervisor (frozenbyte serve)"] -->|Windows Job Object| MITM
+    SUP["Single-Window Supervisor (frostbyte serve)"] -->|Windows Job Object| MITM
     SUP -->|in-process HTTP| UI["Live Monitor UI :8787"]
     LEDGER --> UI
 ```
@@ -60,10 +60,10 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 ## Key Features
 
 ### Layer 1 — `PreToolUse` Hook & Deterministic Condenser
-- **Zero-friction `run_command` interception**: Rewrites shell commands via `PreToolUse` `overwrite.CommandLine` to `frozenbyte exec --b64 ...`, preserving original exit codes and stderr/stdout streams.
+- **Zero-friction `run_command` interception**: Rewrites shell commands via `PreToolUse` `overwrite.CommandLine` to `frostbyte exec --b64 ...`, preserving original exit codes and stderr/stdout streams.
 - **Smart deterministic condensation**: Strips ANSI escapes, carriage-return spinners, and PowerShell CLIXML noise; deduplicates repeated lines; summarizes JSON/JSONL while keeping error entries; and truncates with head+tail retention that preserves tracebacks, assertions, and test summaries.
 - **Safe TTL caching (`CommandCache`)**: Caches single read-only commands (`git status`, `git diff`, `rg`, `grep`, `ls`, `Get-ChildItem`, etc.) by `SHA-256(cmd + cwd)` — safely allowing quoted regex alternation (`rg -n "foo|bar"`) while blocking unquoted pipes, redirects, and chaining.
-- **Optional semantic fallback**: Enable `FROZENBYTE_LLM=1` with `GEMINI_API_KEY` for Gemini Flash fallback on oversized unstructured dumps (strict timeout + fail-open).
+- **Optional semantic fallback**: Enable `FROSTBYTE_LLM=1` with `GEMINI_API_KEY` for Gemini Flash fallback on oversized unstructured dumps (strict timeout + fail-open).
 
 ### Layer 2 — MITM Prefix Summarizer
 - **Byte-identical prompt cache preservation**: Chain-hashes conversation prefixes (`0..k`) and freezes rewritten segments in `frozen_prefixes.json`. Boundaries advance in batches (`extend_min = 8`), yielding repeated **`frozen hit`** responses so upstream prompt caching stays hot.
@@ -72,7 +72,7 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
 
 ### Operations & Live Telemetry
-- **Single-window Windows supervisor (`frozenbyte serve`)**: Runs the MITM proxy (hidden via `CREATE_NO_WINDOW`) and the live web monitor in one process bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Closing the console window cleanly terminates all child processes with zero orphans.
+- **Single-window Windows supervisor (`frostbyte serve`)**: Runs the MITM proxy (hidden via `CREATE_NO_WINDOW`) and the live web monitor in one process bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Closing the console window cleanly terminates all child processes with zero orphans.
 - **Built-in Web Dashboard (`http://127.0.0.1:8787/`)**: Zero-dependency live observability UI with CLI + MITM token savings KPIs, savings breakdown chart, filterable command/log tables, cache-hit pulse sparkline, and dark/light theme support.
 
 ---
@@ -98,14 +98,14 @@ Measured with [tools/bench_mitm.py](tools/bench_mitm.py) replaying a real 519-st
 # Clone & install in editable mode (Python 3.11+, zero runtime deps)
 pip install -e .
 
-# Install the self-contained Antigravity / Gemini CLI plugin to ~/.gemini/config/plugins/frozenbyte
-frozenbyte install-plugin
+# Install the self-contained Antigravity / Gemini CLI plugin to ~/.gemini/config/plugins/frostbyte
+frostbyte install-plugin
 
 # Verify environment and plugin health
-frozenbyte doctor
+frostbyte doctor
 ```
 
-> **Note:** Reload Antigravity IDE / Gemini CLI once after running `frozenbyte install-plugin` to activate the `PreToolUse` hook.
+> **Note:** Reload Antigravity IDE / Gemini CLI once after running `frostbyte install-plugin` to activate the `PreToolUse` hook.
 
 ### 2. Launch All-in-One Monitor & MITM Proxy (Optional Layer 2)
 
@@ -113,10 +113,10 @@ For MITM history summarization, install [`mitmproxy`](https://mitmproxy.org/) (`
 
 ```powershell
 # Single-window supervisor (MITM :8082 + Web UI :8787 + Antigravity IDE)
-.\Start-FrozenByte.bat
+.\Start-FrostByte.bat
 
 # Or invoke the supervisor CLI directly
-frozenbyte serve --port 8787 --mitm-port 8082 --launch-ide
+frostbyte serve --port 8787 --mitm-port 8082 --launch-ide
 ```
 
 Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy and Web UI cleanly.
@@ -127,16 +127,16 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 
 | Command | Description |
 |---|---|
-| `frozenbyte hook` | Run as an Antigravity / Gemini CLI `PreToolUse` stdin/stdout JSON hook |
-| `frozenbyte exec -- <cmd>` | Execute a shell command through the cache, condenser, and ledger |
-| `frozenbyte bypass -- <cmd>` | Execute a command directly without condensation |
-| `frozenbyte read <path> [--start N] [--end M]` | Read and condense a local file |
-| `frozenbyte stats [--json]` | Print token savings aggregated from the JSONL ledger |
-| `frozenbyte ui [--port 8787]` | Start only the local Web Monitor UI (`http://127.0.0.1:8787/`) |
-| `frozenbyte serve [--launch-ide]` | Start MITM proxy + Web UI in a single supervised console window |
-| `frozenbyte flush` | Clear the idempotent command TTL cache |
-| `frozenbyte install-plugin` | Bundle & install the plugin into `~/.gemini/config/plugins/frozenbyte/` |
-| `frozenbyte doctor` | Inspect CLI, ledger, and plugin health |
+| `frostbyte hook` | Run as an Antigravity / Gemini CLI `PreToolUse` stdin/stdout JSON hook |
+| `frostbyte exec -- <cmd>` | Execute a shell command through the cache, condenser, and ledger |
+| `frostbyte bypass -- <cmd>` | Execute a command directly without condensation |
+| `frostbyte read <path> [--start N] [--end M]` | Read and condense a local file |
+| `frostbyte stats [--json]` | Print token savings aggregated from the JSONL ledger |
+| `frostbyte ui [--port 8787]` | Start only the local Web Monitor UI (`http://127.0.0.1:8787/`) |
+| `frostbyte serve [--launch-ide]` | Start MITM proxy + Web UI in a single supervised console window |
+| `frostbyte flush` | Clear the idempotent command TTL cache |
+| `frostbyte install-plugin` | Bundle & install the plugin into `~/.gemini/config/plugins/frostbyte/` |
+| `frostbyte doctor` | Inspect CLI, ledger, and plugin health |
 
 ---
 
@@ -146,26 +146,26 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 
 | Variable | Default | Description |
 |---|---|---|
-| `FROZENBYTE_MAX_BYTES` | `4096` | Target output ceiling in bytes for Level 1 condensation |
-| `FROZENBYTE_CACHE_TTL` | `300` | TTL in seconds for idempotent command caching |
-| `FROZENBYTE_DATA_DIR` | `%LOCALAPPDATA%\frozenbyte` | Directory for `cache/`, `ledger.jsonl`, and `mitm/` |
-| `FROZENBYTE_BYPASS` | `0` | Set to `1` to bypass condensation globally |
-| `FROZENBYTE_GUARD_READS` | `0` | Set to `1` to block un-ranged file reads exceeding line limit |
-| `FROZENBYTE_GUARD_READ_MAX_LINES` | `200` | Line threshold when `FROZENBYTE_GUARD_READS=1` |
-| `FROZENBYTE_GUARD_URLS` | `0` | Set to `1` to guard direct `read_url_content` calls |
-| `FROZENBYTE_LLM` | `0` | Set to `1` to enable optional Gemini Flash Level 2 condensation |
-| `FROZENBYTE_LLM_MIN_BYTES` | `8192` | Minimum raw output bytes required before invoking Level 2 |
-| `FROZENBYTE_LLM_TIMEOUT` | `3.0` | Timeout in seconds for Level 2 requests |
+| `FROSTBYTE_MAX_BYTES` | `4096` | Target output ceiling in bytes for Level 1 condensation |
+| `FROSTBYTE_CACHE_TTL` | `300` | TTL in seconds for idempotent command caching |
+| `FROSTBYTE_DATA_DIR` | `%LOCALAPPDATA%\frostbyte` | Directory for `cache/`, `ledger.jsonl`, and `mitm/` |
+| `FROSTBYTE_BYPASS` | `0` | Set to `1` to bypass condensation globally |
+| `FROSTBYTE_GUARD_READS` | `0` | Set to `1` to block un-ranged file reads exceeding line limit |
+| `FROSTBYTE_GUARD_READ_MAX_LINES` | `200` | Line threshold when `FROSTBYTE_GUARD_READS=1` |
+| `FROSTBYTE_GUARD_URLS` | `0` | Set to `1` to guard direct `read_url_content` calls |
+| `FROSTBYTE_LLM` | `0` | Set to `1` to enable optional Gemini Flash Level 2 condensation |
+| `FROSTBYTE_LLM_MIN_BYTES` | `8192` | Minimum raw output bytes required before invoking Level 2 |
+| `FROSTBYTE_LLM_TIMEOUT` | `3.0` | Timeout in seconds for Level 2 requests |
 
 ### MITM Prefix Summarizer
 
 | Variable | Default | Description |
 |---|---|---|
-| `FROZENBYTE_MITM_TAIL_KEEP` | `12` | Number of newest messages preserved verbatim |
-| `FROZENBYTE_MITM_MIN_MESSAGES` | `20` | Minimum message count before prefix rewriting activates |
-| `FROZENBYTE_MITM_MIN_CHARS` | `24000` | Minimum payload size to trigger dynamic rewriting even when `n < 20` |
-| `FROZENBYTE_MITM_EXTEND_MIN` | `8` | Minimum new messages before advancing the frozen prefix boundary |
-| `FROZENBYTE_MITM_RESPONSE_BUDGET` | `400` | Max condensed chars for non-read tool responses (`900` for file-read tools) |
+| `FROSTBYTE_MITM_TAIL_KEEP` | `12` | Number of newest messages preserved verbatim |
+| `FROSTBYTE_MITM_MIN_MESSAGES` | `20` | Minimum message count before prefix rewriting activates |
+| `FROSTBYTE_MITM_MIN_CHARS` | `24000` | Minimum payload size to trigger dynamic rewriting even when `n < 20` |
+| `FROSTBYTE_MITM_EXTEND_MIN` | `8` | Minimum new messages before advancing the frozen prefix boundary |
+| `FROSTBYTE_MITM_RESPONSE_BUDGET` | `400` | Max condensed chars for non-read tool responses (`900` for file-read tools) |
 
 ---
 
@@ -182,8 +182,8 @@ python tools/bench_mitm.py "<path-to-transcript.jsonl>" --mode compare
 ### Project Structure
 
 ```text
-├── src/frozenbyte/
-│   ├── cli.py               # CLI entrypoint (`frozenbyte`)
+├── src/frostbyte/
+│   ├── cli.py               # CLI entrypoint (`frostbyte`)
 │   ├── hook.py              # PreToolUse stdin/stdout JSON protocol handler
 │   ├── runner.py            # Subprocess execution, cache & ledger integration
 │   ├── condenser.py         # Level 1 deterministic condenser
@@ -198,9 +198,9 @@ python tools/bench_mitm.py "<path-to-transcript.jsonl>" --mode compare
 ├── tools/
 │   ├── bench_mitm.py        # Offline transcript replay benchmark
 │   └── mitm/
-│       ├── frozenbyte_mitm_addon.py
-│       └── Start-FrozenByte-mitm.bat
+│       ├── frostbyte_mitm_addon.py
+│       └── Start-FrostByte-mitm.bat
 ├── tests/                   # Unit & end-to-end test suite
-├── Start-FrozenByte.bat     # All-in-one Windows launcher
+├── Start-FrostByte.bat     # All-in-one Windows launcher
 └── Architecture.md          # Detailed system architecture
 ```

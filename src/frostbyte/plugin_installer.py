@@ -1,4 +1,4 @@
-"""Plugin installer and diagnostics for AntigravityFrozenByte."""
+"""Plugin installer and diagnostics for AntigravityFrostByte."""
 
 from __future__ import annotations
 
@@ -8,15 +8,15 @@ from pathlib import Path
 
 
 def default_plugin_target_dir() -> Path:
-    """Return global Antigravity / Gemini CLI plugin directory for frozenbyte."""
-    return Path.home() / ".gemini" / "config" / "plugins" / "frozenbyte"
+    """Return global Antigravity / Gemini CLI plugin directory for frostbyte."""
+    return Path.home() / ".gemini" / "config" / "plugins" / "frostbyte"
 
 
 def find_repo_root(start: Path | None = None) -> Path | None:
-    """Locate project root containing `plugin/plugin.json` and `src/frozenbyte`."""
+    """Locate project root containing `plugin/plugin.json` and `src/frostbyte`."""
     cur = (start or Path(__file__).resolve()).resolve()
     for parent in [cur, *cur.parents]:
-        if (parent / "plugin" / "plugin.json").is_file() and (parent / "src" / "frozenbyte").is_dir():
+        if (parent / "plugin" / "plugin.json").is_file() and (parent / "src" / "frostbyte").is_dir():
             return parent
     return None
 
@@ -26,13 +26,13 @@ def install_plugin(
     source_root: Path | None = None,
     target_dir: Path | None = None,
 ) -> Path:
-    """Install a self-contained frozenbyte plugin bundle into ~/.gemini/config/plugins/frozenbyte/."""
+    """Install a self-contained frostbyte plugin bundle into ~/.gemini/config/plugins/frostbyte/."""
     repo_root = source_root or find_repo_root()
     if repo_root is None:
-        raise FileNotFoundError("Could not locate frozenbyte repository root containing plugin/ and src/frozenbyte/")
+        raise FileNotFoundError("Could not locate frostbyte repository root containing plugin/ and src/frostbyte/")
 
     plugin_src = repo_root / "plugin"
-    pkg_src = repo_root / "src" / "frozenbyte"
+    pkg_src = repo_root / "src" / "frostbyte"
     dest = target_dir or default_plugin_target_dir()
 
     dest.mkdir(parents=True, exist_ok=True)
@@ -47,8 +47,8 @@ def install_plugin(
     scripts_dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(plugin_src / "scripts" / "hook_entry.py", scripts_dest / "hook_entry.py")
 
-    # Bundle a copy of frozenbyte inside scripts/_pkg so the plugin works even without global pip install
-    bundled_pkg = scripts_dest / "_pkg" / "frozenbyte"
+    # Bundle a copy of frostbyte inside scripts/_pkg so the plugin works even without global pip install
+    bundled_pkg = scripts_dest / "_pkg" / "frostbyte"
     if bundled_pkg.exists():
         shutil.rmtree(bundled_pkg)
     shutil.copytree(

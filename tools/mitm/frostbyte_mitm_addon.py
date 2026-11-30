@@ -1,8 +1,8 @@
 """mitmproxy addon: intercept Gemini generateContent requests and serve a
-frozen, summarized history prefix (see frozenbyte.mitm_summarizer for the rules).
+frozen, summarized history prefix (see frostbyte.mitm_summarizer for the rules).
 
 Run:
-    mitmdump -s tools/mitm/frozenbyte_mitm_addon.py --set confdir=%LOCALAPPDATA%\frozenbyte\mitm
+    mitmdump -s tools/mitm/frostbyte_mitm_addon.py --set confdir=%LOCALAPPDATA%\frostbyte\mitm
 Point Antigravity at the proxy via HTTPS_PROXY / HTTP_PROXY env vars.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 from mitmproxy import http
 
-from frozenbyte.mitm_summarizer import (
+from frostbyte.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
@@ -39,20 +39,20 @@ CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
 
 def _data_dir() -> Path:
     local_app = os.environ.get("LOCALAPPDATA")
-    base = Path(local_app) / "frozenbyte" if local_app else Path.home() / ".local" / "share" / "frozenbyte"
+    base = Path(local_app) / "frostbyte" if local_app else Path.home() / ".local" / "share" / "frostbyte"
     return base / "mitm"
 
 
-class FrozenByteMitmAddon:
+class FrostByteMitmAddon:
     def __init__(self) -> None:
         d = _data_dir()
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
-            tail_keep=int(os.environ.get("FROZENBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
-            min_messages=int(os.environ.get("FROZENBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
-            min_chars=int(os.environ.get("FROZENBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
-            extend_min=int(os.environ.get("FROZENBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
-            response_budget=int(os.environ.get("FROZENBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
+            tail_keep=int(os.environ.get("FROSTBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
+            min_messages=int(os.environ.get("FROSTBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
+            min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
+            extend_min=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+            response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.stats = {
@@ -152,7 +152,7 @@ class FrozenByteMitmAddon:
         })
         wrapper["contents"] = result["contents"]
         flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
-        flow.metadata["frozenbyte_mitm"] = True
+        flow.metadata["frostbyte_mitm"] = True
 
 
-addons = [FrozenByteMitmAddon()]
+addons = [FrostByteMitmAddon()]

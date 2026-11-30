@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from frozenbyte.ledger import SavingsLedger, format_stats_report
+from frostbyte.ledger import SavingsLedger, format_stats_report
 
 
 class TestLedger(unittest.TestCase):
@@ -52,7 +52,7 @@ class TestLedger(unittest.TestCase):
             self.assertEqual(summary["total_est_tokens_saved"], 1000)
 
             report = format_stats_report(summary)
-            self.assertIn("AntigravityFrozenByte Savings Summary", report)
+            self.assertIn("AntigravityFrostByte Savings Summary", report)
             self.assertIn("pytest", report)
 
 

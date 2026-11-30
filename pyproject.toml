@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "frozenbyte"
+name = "frostbyte"
 version = "0.1.0"
-description = "AntigravityFrozenByte: PreToolUse condenser and MITM prefix summarizer for Antigravity and Gemini CLI"
+description = "AntigravityFrostByte: PreToolUse condenser and MITM prefix summarizer for Antigravity and Gemini CLI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -14,7 +14,7 @@ dependencies = []
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-frozenbyte = "frozenbyte.cli:main"
+frostbyte = "frostbyte.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

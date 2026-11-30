@@ -1,4 +1,4 @@
-"""JSONL token-savings ledger and stats aggregator for AntigravityFrozenByte."""
+"""JSONL token-savings ledger and stats aggregator for AntigravityFrostByte."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class SavingsLedger:
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": ts or _utc_now_iso(),
-            "session_id": session_id or os.environ.get("FROZENBYTE_SESSION_ID", ""),
+            "session_id": session_id or os.environ.get("FROSTBYTE_SESSION_ID", ""),
             "cmd": cmd,
             "cwd": cwd,
             "raw_bytes": raw_bytes,
@@ -137,10 +137,10 @@ class SavingsLedger:
 def format_stats_report(summary: dict[str, Any]) -> str:
     """Format ledger summary as a compact human-readable report."""
     if summary["total_commands"] == 0:
-        return "frozenbyte stats: no recorded executions yet."
+        return "frostbyte stats: no recorded executions yet."
 
     lines = [
-        "AntigravityFrozenByte Savings Summary",
+        "AntigravityFrostByte Savings Summary",
         f"  Commands : {summary['total_commands']} (cache hits: {summary['cache_hits']})",
         f"  Bytes    : {summary['total_raw_bytes']} -> {summary['total_out_bytes']} "
         f"(saved {summary['total_bytes_saved']} bytes, {summary['savings_percent']}%)",

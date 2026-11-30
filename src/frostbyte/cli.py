@@ -1,4 +1,4 @@
-"""Command-line interface for AntigravityFrozenByte."""
+"""Command-line interface for AntigravityFrostByte."""
 
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ from .runner import (
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="frozenbyte",
-        description="AntigravityFrozenByte: token-saving PreToolUse condenser, cache, and savings ledger.",
+        prog="frostbyte",
+        description="AntigravityFrostByte: token-saving PreToolUse condenser, cache, and savings ledger.",
     )
-    parser.add_argument("--version", action="version", version=f"frozenbyte {__version__}")
+    parser.add_argument("--version", action="version", version=f"frostbyte {__version__}")
 
     sub = parser.add_subparsers(dest="subcommand")
 
@@ -63,10 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("flush", help="Clear cached command outputs")
 
-    p_install = sub.add_parser("install-plugin", help="Install frozenbyte plugin to ~/.gemini/config/plugins/frozenbyte")
+    p_install = sub.add_parser("install-plugin", help="Install frostbyte plugin to ~/.gemini/config/plugins/frostbyte")
     p_install.add_argument("--target", help="Custom plugin destination directory")
 
-    sub.add_parser("doctor", help="Check frozenbyte environment and plugin status")
+    sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
 
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "exec":
         cmd = decode_command_b64(args.b64) if args.b64 else _join_remainder(args.cmd)
         if not cmd:
-            sys.stderr.write("frozenbyte exec: no command provided\n")
+            sys.stderr.write("frostbyte exec: no command provided\n")
             return 2
         exit_code, output = run_wrapped_command(
             cmd,
@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "bypass":
         cmd = _join_remainder(args.cmd)
         if not cmd:
-            sys.stderr.write("frozenbyte bypass: no command provided\n")
+            sys.stderr.write("frostbyte bypass: no command provided\n")
             return 2
         return run_bypass_command(cmd, cwd=args.cwd, shell_mode=args.shell)
 
@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "flush":
         removed = CommandCache(cfg.cache_dir, ttl_seconds=cfg.cache_ttl_seconds).flush()
-        sys.stdout.write(f"frozenbyte flush: removed {removed} cached entries from {cfg.cache_dir}\n")
+        sys.stdout.write(f"frostbyte flush: removed {removed} cached entries from {cfg.cache_dir}\n")
         return 0
 
     if args.subcommand == "install-plugin":
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         if issues:
             sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
             return 1
-        sys.stdout.write(f"Installed frozenbyte plugin to {dest}\n")
+        sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
         return 0
 
     if args.subcommand == "doctor":
@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "version": __version__,
             "python": sys.version.split()[0],
-            "frozenbyte_on_path": bool(shutil.which("frozenbyte")),
+            "frostbyte_on_path": bool(shutil.which("frostbyte")),
             "data_dir": str(cfg.data_dir),
             "ledger_exists": cfg.ledger_path.is_file(),
             "plugin_target": str(target),

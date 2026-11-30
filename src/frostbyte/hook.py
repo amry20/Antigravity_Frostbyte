@@ -15,8 +15,8 @@ from .runner import encode_command_b64
 
 _SKIP_CMD_RE = re.compile(
     r"^\s*(?:"
-    r"frozenbyte(?:\.exe)?\b"
-    r"|python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+frozenbyte\b"
+    r"frostbyte(?:\.exe)?\b"
+    r"|python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+frostbyte\b"
     r"|(?:vim|nvim|vi|nano|emacs|less|more|top|htop|btop|ssh|watch)\b"
     r"|(?:python|python3|node|irb|ghci|pwsh|powershell|cmd|bash|sh|zsh)\s*$"
     r"|cd(?:\s|$)"
@@ -25,7 +25,7 @@ _SKIP_CMD_RE = re.compile(
 )
 
 _INTERACTIVE_FLAG_RE = re.compile(
-    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROZENBYTE_BYPASS\s*=\s*1\b)"
+    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROSTBYTE_BYPASS\s*=\s*1\b)"
 )
 
 
@@ -36,14 +36,14 @@ def _quote_cmd_token(token: str) -> str:
 
 
 def resolve_runner_prefix(runner_override: str | None = None) -> str:
-    """Resolve invocation prefix for `frozenbyte exec` in overwritten CommandLine."""
+    """Resolve invocation prefix for `frostbyte exec` in overwritten CommandLine."""
     if runner_override:
         return runner_override
-    found = shutil.which("frozenbyte")
+    found = shutil.which("frostbyte")
     if found:
-        return "frozenbyte"
+        return "frostbyte"
     exe = sys.executable
-    cli_script = os.environ.get("FROZENBYTE_CLI_SCRIPT", "").strip()
+    cli_script = os.environ.get("FROSTBYTE_CLI_SCRIPT", "").strip()
     if cli_script and Path(cli_script).is_file():
         exe_tok = _quote_cmd_token(exe)
         script_tok = _quote_cmd_token(cli_script)
@@ -52,13 +52,13 @@ def resolve_runner_prefix(runner_override: str | None = None) -> str:
         return f"{exe_tok} {script_tok}"
     if " " in exe:
         if os.name == "nt":
-            return f'& "{exe}" -m frozenbyte'
-        return f'"{exe}" -m frozenbyte'
-    return f"{exe} -m frozenbyte"
+            return f'& "{exe}" -m frostbyte'
+        return f'"{exe}" -m frostbyte'
+    return f"{exe} -m frostbyte"
 
 
 def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
-    """Return True if the command must not be wrapped by frozenbyte."""
+    """Return True if the command must not be wrapped by frostbyte."""
     if args.get("RunPersistent"):
         return True
     stripped = cmd.strip()
@@ -135,7 +135,7 @@ def process_hook_payload(
                     "decision": "deny",
                     "reason": (
                         f"File exceeds {cfg.guard_read_max_lines} lines. "
-                        f'Use `frozenbyte read "{abs_path}"` via run_command for condensed output, '
+                        f'Use `frostbyte read "{abs_path}"` via run_command for condensed output, '
                         "or specify StartLine/EndLine."
                     ),
                 }
@@ -145,7 +145,7 @@ def process_hook_payload(
         return {
             "decision": "deny",
             "reason": (
-                f"Direct read_url_content blocked by frozenbyte guard for `{url}`. "
+                f"Direct read_url_content blocked by frostbyte guard for `{url}`. "
                 "Fetch and condense via `run_command` instead."
             ),
         }

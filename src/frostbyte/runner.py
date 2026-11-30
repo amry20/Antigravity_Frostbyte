@@ -1,4 +1,4 @@
-"""Subprocess runner with cache, condenser, and ledger integration for frozenbyte."""
+"""Subprocess runner with cache, condenser, and ledger integration for frostbyte."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def execute_raw_command(
         return proc.returncode, proc.stdout or ""
     except subprocess.TimeoutExpired as exc:
         partial = exc.stdout or "" if isinstance(exc.stdout, str) else ""
-        timeout_msg = f"\n[frozenbyte: command timed out after {timeout} seconds]\n"
+        timeout_msg = f"\n[frostbyte: command timed out after {timeout} seconds]\n"
         return 124, partial + timeout_msg
 
 
@@ -179,7 +179,7 @@ def condense_file(
 ) -> tuple[int, str]:
     """Read and condense a local file for token-efficient inspection."""
     if not path.is_file():
-        return 1, f"frozenbyte read: file not found: {path}"
+        return 1, f"frostbyte read: file not found: {path}"
     content = path.read_text(encoding="utf-8", errors="replace")
     if start_line is not None or end_line is not None:
         lines = content.splitlines()
@@ -196,7 +196,7 @@ def condense_file(
         llm_model=config.llm_model,
     )
     SavingsLedger(config.ledger_path).record(
-        cmd=f"frozenbyte read {path.name}",
+        cmd=f"frostbyte read {path.name}",
         cwd=str(path.parent),
         raw_bytes=result.raw_bytes,
         out_bytes=result.out_bytes,

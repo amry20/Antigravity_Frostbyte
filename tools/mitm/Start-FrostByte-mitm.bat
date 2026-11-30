@@ -3,10 +3,10 @@ setlocal
 set "PROJ=%~dp0..\.."
 for %%I in ("%PROJ%") do set "PROJ=%%~fI"
 set PYTHONPATH=%PROJ%\src
-set CONFDIR=%LOCALAPPDATA%\frozenbyte\mitm
+set CONFDIR=%LOCALAPPDATA%\frostbyte\mitm
 set PORT=8082
 
-echo === AntigravityFrozenByte MITM context summarizer ===
+echo === AntigravityFrostByte MITM context summarizer ===
 echo proxy   : http://127.0.0.1:%PORT%
 echo ledger  : %CONFDIR%\ledger.jsonl
 echo.
@@ -16,7 +16,7 @@ if %errorlevel%==0 (
     echo [ok] Proxy already listening on port %PORT%.
 ) else (
     echo [..] Starting mitmdump...
-    start "frozenbyte-mitm-proxy" /min mitmdump -s "%PROJ%\tools\mitm\frozenbyte_mitm_addon.py" --set "confdir=%CONFDIR%" --listen-port %PORT% --set termlog_verbosity=warn --allow-hosts "(.*\.)?googleapis\.com"
+    start "frostbyte-mitm-proxy" /min mitmdump -s "%PROJ%\tools\mitm\frostbyte_mitm_addon.py" --set "confdir=%CONFDIR%" --listen-port %PORT% --set termlog_verbosity=warn --allow-hosts "(.*\.)?googleapis\.com"
     timeout /t 4 /nobreak >nul
 )
 

@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from frozenbyte import condenser
-from frozenbyte.mitm_summarizer import (
+from frostbyte import condenser
+from frostbyte.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
@@ -36,9 +36,9 @@ from frozenbyte.mitm_summarizer import (
 
 
 def _legacy_condense(text: str, budget: int) -> str:
-    """Pre-V1 baseline: condenser.condense() stripping [frozenbyte:...] header."""
+    """Pre-V1 baseline: condenser.condense() stripping [frostbyte:...] header."""
     lines = condenser.condense(text, max_bytes=budget).text.splitlines()
-    if lines and lines[0].startswith("[frozenbyte:"):
+    if lines and lines[0].startswith("[frostbyte:"):
         lines = lines[1:]
     out = "\n".join(lines).strip()
     if len(out) > budget:

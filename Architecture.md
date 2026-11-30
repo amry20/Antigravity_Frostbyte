@@ -1,6 +1,6 @@
-# Architecture — AntigravityFrozenByte (`frozenbyte`)
+# Architecture — AntigravityFrostByte (`frostbyte`)
 
-**AntigravityFrozenByte** (internal CLI/package: `frozenbyte`) is a two-layer token-reduction and telemetry system for **Antigravity IDE** and **Gemini CLI**:
+**AntigravityFrostByte** (internal CLI/package: `frostbyte`) is a two-layer token-reduction and telemetry system for **Antigravity IDE** and **Gemini CLI**:
 
 1. **Layer 1 — CLI Hook Condenser (`PreToolUse`)**: condenses verbose shell/command output *before* it enters the conversation context, backed by an idempotent TTL cache.
 2. **Layer 2 — MITM Prefix Summarizer (`streamGenerateContent`)**: intercepts outgoing LLM payloads, deterministically condenses older history segments using `select_key_lines()` (V1), and freezes rewritten prefixes (`FrozenPrefixStore`) so server-side **prompt caching** stays hot across turns.
@@ -11,20 +11,20 @@
 
 ```mermaid
 flowchart LR
-    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frozenbyte hook (hook.py)"]
-    HOOK -->|overwrite CommandLine| EXEC["frozenbyte exec (runner.py)"]
+    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frostbyte hook (hook.py)"]
+    HOOK -->|overwrite CommandLine| EXEC["frostbyte exec (runner.py)"]
     EXEC -->|hit| CACHE["CommandCache (cache.py, TTL 300s)"]
     EXEC -->|miss| COND["Level 1 Condenser (condenser.py)"]
     COND --> LEDGER["SavingsLedger (ledger.jsonl)"]
     CACHE --> LEDGER
 
-    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + Rtk2MitmAddon (frozenbyte_mitm_addon.py)"]
+    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + Rtk2MitmAddon (frostbyte_mitm_addon.py)"]
     MITM --> REW["PrefixRewriter (mitm_summarizer.py)"]
     REW <--> STORE["FrozenPrefixStore (frozen_prefixes.json)"]
     REW -->|select_key_lines V1| LLM["Upstream Gemini / CloudCode API"]
     MITM --> LEDGER
 
-    SUP["Single-Window Supervisor (supervisor.py / frozenbyte serve)"] -->|Job Object KILL_ON_JOB_CLOSE| MITM
+    SUP["Single-Window Supervisor (supervisor.py / frostbyte serve)"] -->|Job Object KILL_ON_JOB_CLOSE| MITM
     SUP -->|in-process ThreadingHTTPServer| UI["Web Monitor UI :8787 (dashboard.py)"]
     LEDGER --> UI
 ```
@@ -35,19 +35,19 @@ flowchart LR
 
 | Component | File | Responsibility |
 |---|---|---|
-| Hook handler | `src/frozenbyte/hook.py` | Reads `PreToolUse` JSON on `stdin`. Rewrites `run_command` arguments (`overwrite.CommandLine`) to `frozenbyte exec --b64 ...`. Optionally guards oversized `view_file` (`FROZENBYTE_GUARD_READS=1`) and `read_url_content` (`FROZENBYTE_GUARD_URLS=1`). |
-| Command runner | `src/frozenbyte/runner.py` | Decodes the wrapped command, checks `CommandCache`, executes the shell command if missed, condenses output, and appends a CLI event to `ledger.jsonl`. |
-| Level 1 condenser | `src/frozenbyte/condenser.py` | Deterministic compression (`FROZENBYTE_MAX_BYTES=4096`): strips ANSI/carriage-return spinners, deduplicates consecutive lines, summarizes JSON/JSONL while preserving errors, and applies head+tail truncation keeping exit codes, errors, and test summaries. Optional Level 2 (`FROZENBYTE_LLM=1`) with 3s timeout and fail-open fallback. |
-| TTL cache | `src/frozenbyte/cache.py` | `CommandCache` caches read-only single commands (`is_idempotent_command`, key = SHA-256 of `cmd + cwd`, default TTL `300s`). `_strip_safe_quoted()` permits regex operators like `|` inside quotes (e.g. `rg -n "a\|b"`) while still rejecting unquoted chaining, pipes, redirects, and double-quoted `$` / backticks. |
-| Ledger & stats | `src/frozenbyte/ledger.py` | `SavingsLedger` persists per-command byte/token savings in `ledger.jsonl` and powers `frozenbyte stats`. |
+| Hook handler | `src/frostbyte/hook.py` | Reads `PreToolUse` JSON on `stdin`. Rewrites `run_command` arguments (`overwrite.CommandLine`) to `frostbyte exec --b64 ...`. Optionally guards oversized `view_file` (`FROSTBYTE_GUARD_READS=1`) and `read_url_content` (`FROSTBYTE_GUARD_URLS=1`). |
+| Command runner | `src/frostbyte/runner.py` | Decodes the wrapped command, checks `CommandCache`, executes the shell command if missed, condenses output, and appends a CLI event to `ledger.jsonl`. |
+| Level 1 condenser | `src/frostbyte/condenser.py` | Deterministic compression (`FROSTBYTE_MAX_BYTES=4096`): strips ANSI/carriage-return spinners, deduplicates consecutive lines, summarizes JSON/JSONL while preserving errors, and applies head+tail truncation keeping exit codes, errors, and test summaries. Optional Level 2 (`FROSTBYTE_LLM=1`) with 3s timeout and fail-open fallback. |
+| TTL cache | `src/frostbyte/cache.py` | `CommandCache` caches read-only single commands (`is_idempotent_command`, key = SHA-256 of `cmd + cwd`, default TTL `300s`). `_strip_safe_quoted()` permits regex operators like `|` inside quotes (e.g. `rg -n "a\|b"`) while still rejecting unquoted chaining, pipes, redirects, and double-quoted `$` / backticks. |
+| Ledger & stats | `src/frostbyte/ledger.py` | `SavingsLedger` persists per-command byte/token savings in `ledger.jsonl` and powers `frostbyte stats`. |
 
 ---
 
 ## Layer 2: MITM Prefix Summarizer (V1)
 
-`tools/mitm/frozenbyte_mitm_addon.py` (`Rtk2MitmAddon`) runs inside `mitmdump` on port `8082` and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
+`tools/mitm/frostbyte_mitm_addon.py` (`Rtk2MitmAddon`) runs inside `mitmdump` on port `8082` and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
 
-### Protocol Safety Rules (`src/frozenbyte/mitm_summarizer.py`)
+### Protocol Safety Rules (`src/frostbyte/mitm_summarizer.py`)
 - **`functionCall` parts**: passed through **verbatim** (preserves tool call IDs and `thoughtSignature`).
 - **`thought` / `thoughtSignature` parts**: passed through **verbatim**.
 - **`functionResponse` parts**: keep `name` intact; only payloads exceeding budget are condensed (`DEFAULT_RESPONSE_BUDGET = 400`, or `DEFAULT_READ_RESPONSE_BUDGET = 900` for `read_file`, `view_file`, `sqz_read_file`, `get_code_snippet` to prevent re-read loops).
@@ -73,12 +73,12 @@ Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
 
 ## Single-Window Supervisor & Live Web Monitor
 
-- **Supervisor (`src/frozenbyte/supervisor.py`, `frozenbyte serve`)**: launched by `Start-FrozenByte.bat` in a single console window. Runs the Web Monitor UI in-process, spawns `mitmdump` hidden (`CREATE_NO_WINDOW`) attached to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `SetConsoleCtrlHandler`, so closing the console window (`X` or `Ctrl+C`) terminates all background child processes cleanly. Optionally launches Antigravity IDE detached with `HTTP_PROXY`/`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
-- **Dashboard (`src/frozenbyte/dashboard.py`, `127.0.0.1:8787`)**: zero-dependency `ThreadingHTTPServer` serving the dark observability UI and `/api/metrics` (combined CLI + MITM token savings, `frozen_chars_saved`, CLI filterable table, savings pulse chart, and MITM live debug tail).
+- **Supervisor (`src/frostbyte/supervisor.py`, `frostbyte serve`)**: launched by `Start-FrostByte.bat` in a single console window. Runs the Web Monitor UI in-process, spawns `mitmdump` hidden (`CREATE_NO_WINDOW`) attached to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `SetConsoleCtrlHandler`, so closing the console window (`X` or `Ctrl+C`) terminates all background child processes cleanly. Optionally launches Antigravity IDE detached with `HTTP_PROXY`/`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
+- **Dashboard (`src/frostbyte/dashboard.py`, `127.0.0.1:8787`)**: zero-dependency `ThreadingHTTPServer` serving the dark observability UI and `/api/metrics` (combined CLI + MITM token savings, `frozen_chars_saved`, CLI filterable table, savings pulse chart, and MITM live debug tail).
 
 ---
 
 ## Plugin Bundle, Diagnostics & Offline Benchmark
 
-- **Plugin installer (`src/frozenbyte/plugin_installer.py`)**: `frozenbyte install-plugin` and `frozenbyte doctor` deploy and verify the self-contained hook/rule bundle in `~/.gemini/config/plugins/frozenbyte/`.
+- **Plugin installer (`src/frostbyte/plugin_installer.py`)**: `frostbyte install-plugin` and `frostbyte doctor` deploy and verify the self-contained hook/rule bundle in `~/.gemini/config/plugins/frostbyte/`.
 - **Offline replay benchmark (`tools/bench_mitm.py`)**: replays Antigravity `transcript.jsonl` (+ `transcript_full.jsonl`) step-by-step through `PrefixRewriter.apply()` to compare baseline vs V1 per-category reduction (`read_tools`, `log_and_cli`, `model_text`) and `p50`/`p95`/`max` latency.

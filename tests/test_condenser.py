@@ -6,7 +6,7 @@ import json
 import unittest
 
 import tests._path  # noqa: F401
-from frozenbyte.condenser import condense, strip_ansi
+from frostbyte.condenser import condense, strip_ansi
 
 
 class TestCondenser(unittest.TestCase):
@@ -56,7 +56,7 @@ class TestCondenser(unittest.TestCase):
         res = condense(raw, max_bytes=1500)
         self.assertTrue(res.condensed)
         self.assertLessEqual(res.out_bytes, 1500)
-        self.assertIn("[frozenbyte: condensed", res.text)
+        self.assertIn("[frostbyte: condensed", res.text)
         self.assertIn("lines omitted", res.text)
         self.assertIn("ERROR: failed to compile module_150.py at line 42", res.text)
         self.assertIn("=== 299 passed, 1 failed ===", res.text)

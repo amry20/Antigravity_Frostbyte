@@ -1,4 +1,4 @@
-# AntigravityFrozenByte (`frozenbyte`) — Project Memory
+# AntigravityFrostByte (`frostbyte`) — Project Memory
 
 Diperbarui: 2026-12-01. Status: aktif & teruji (`42/42` pytest pass).
 
@@ -19,7 +19,7 @@ Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** unt
 
 ## Desain inti (disepakati)
 ```
-hook PreToolUse (frozenbyte) → tangkap run_command, view_file, read_url_content
+hook PreToolUse (frostbyte) → tangkap run_command, view_file, read_url_content
   Level 1: kondenser deterministik (dedup baris, potong ANSI, collapse whitespace, head/tail)
   Level 2 (belakangan): kondenser semantik LLM flash untuk output > N KB pola tak dikenal
   Cache: hash(cmd+cwd+size) → hasil, TTL
@@ -27,10 +27,10 @@ hook PreToolUse (frozenbyte) → tangkap run_command, view_file, read_url_conten
 ```
 
 ## Keputusan teknis
-- Bahasa: **Python 3.11** (single-window supervisor `frozenbyte serve` memakai Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` untuk mematikan `mitmdump` & Web UI saat CMD ditutup).
+- Bahasa: **Python 3.11** (single-window supervisor `frostbyte serve` memakai Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` untuk mematikan `mitmdump` & Web UI saat CMD ditutup).
 - **MITM Prefix Summarizer (V1)**: `mitm_summarizer.py` memakai `select_key_lines()` (template dedup `[×N]` + TF-IDF/signal + MMR `λ=0.7`), frozen prefix `FrozenPrefixStore` (mendukung `n < 3` per-part & cache JSON per-entry), budget `900` chars untuk read-code tools (`read_file`/`view_file`/`sqz_read_file`/`get_code_snippet`), serta `tools/bench_mitm.py` untuk replay benchmark offline (`-78.0%` Log/CLI/Text, `p95=38.34ms`).
 - **CLI Cache & UI**: `cache.py` mendukung regex/argumen berkutip (`_strip_safe_quoted`); `dashboard.py` (`127.0.0.1:8787`) menampilkan CLI + MITM metrics, breakdown, dan Savings Pulse.
-- Hook plugin ditaruh di `~\.gemini\config\plugins\frozenbyte\` (format hook + rules standar, client-agnostic: Gemini CLI & Antigravity).
+- Hook plugin ditaruh di `~\.gemini\config\plugins\frostbyte\` (format hook + rules standar, client-agnostic: Gemini CLI & Antigravity).
 - `rtk.exe` lama (winget rtk-ai) masih ada di mesin dan tidak dihapus — bisa jadi pembanding benchmark.
 
 ## Referensi

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from frozenbyte.cache import CommandCache, is_idempotent_command
+from frostbyte.cache import CommandCache, is_idempotent_command
 
 
 class TestCache(unittest.TestCase):
