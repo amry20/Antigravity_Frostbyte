@@ -7,8 +7,8 @@ import subprocess
 import sys
 import unittest
 
-from rtk2.cli import _build_parser
-from rtk2.supervisor import (
+from frozenbyte.cli import _build_parser
+from frozenbyte.supervisor import (
     assign_process_to_job,
     close_job_handle,
     create_kill_on_close_job,

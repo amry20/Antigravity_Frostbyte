@@ -1,0 +1,84 @@
+# Architecture — AntigravityFrozenByte (`frozenbyte`)
+
+**AntigravityFrozenByte** (internal CLI/package: `frozenbyte`) is a two-layer token-reduction and telemetry system for **Antigravity IDE** and **Gemini CLI**:
+
+1. **Layer 1 — CLI Hook Condenser (`PreToolUse`)**: condenses verbose shell/command output *before* it enters the conversation context, backed by an idempotent TTL cache.
+2. **Layer 2 — MITM Prefix Summarizer (`streamGenerateContent`)**: intercepts outgoing LLM payloads, deterministically condenses older history segments using `select_key_lines()` (V1), and freezes rewritten prefixes (`FrozenPrefixStore`) so server-side **prompt caching** stays hot across turns.
+
+---
+
+## High-Level System Diagram
+
+```mermaid
+flowchart LR
+    IDE["Antigravity IDE / Gemini CLI"] -->|PreToolUse stdin JSON| HOOK["frozenbyte hook (hook.py)"]
+    HOOK -->|overwrite CommandLine| EXEC["frozenbyte exec (runner.py)"]
+    EXEC -->|hit| CACHE["CommandCache (cache.py, TTL 300s)"]
+    EXEC -->|miss| COND["Level 1 Condenser (condenser.py)"]
+    COND --> LEDGER["SavingsLedger (ledger.jsonl)"]
+    CACHE --> LEDGER
+
+    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + Rtk2MitmAddon (frozenbyte_mitm_addon.py)"]
+    MITM --> REW["PrefixRewriter (mitm_summarizer.py)"]
+    REW <--> STORE["FrozenPrefixStore (frozen_prefixes.json)"]
+    REW -->|select_key_lines V1| LLM["Upstream Gemini / CloudCode API"]
+    MITM --> LEDGER
+
+    SUP["Single-Window Supervisor (supervisor.py / frozenbyte serve)"] -->|Job Object KILL_ON_JOB_CLOSE| MITM
+    SUP -->|in-process ThreadingHTTPServer| UI["Web Monitor UI :8787 (dashboard.py)"]
+    LEDGER --> UI
+```
+
+---
+
+## Layer 1: CLI Hook & Deterministic Condenser
+
+| Component | File | Responsibility |
+|---|---|---|
+| Hook handler | `src/frozenbyte/hook.py` | Reads `PreToolUse` JSON on `stdin`. Rewrites `run_command` arguments (`overwrite.CommandLine`) to `frozenbyte exec --b64 ...`. Optionally guards oversized `view_file` (`FROZENBYTE_GUARD_READS=1`) and `read_url_content` (`FROZENBYTE_GUARD_URLS=1`). |
+| Command runner | `src/frozenbyte/runner.py` | Decodes the wrapped command, checks `CommandCache`, executes the shell command if missed, condenses output, and appends a CLI event to `ledger.jsonl`. |
+| Level 1 condenser | `src/frozenbyte/condenser.py` | Deterministic compression (`FROZENBYTE_MAX_BYTES=4096`): strips ANSI/carriage-return spinners, deduplicates consecutive lines, summarizes JSON/JSONL while preserving errors, and applies head+tail truncation keeping exit codes, errors, and test summaries. Optional Level 2 (`FROZENBYTE_LLM=1`) with 3s timeout and fail-open fallback. |
+| TTL cache | `src/frozenbyte/cache.py` | `CommandCache` caches read-only single commands (`is_idempotent_command`, key = SHA-256 of `cmd + cwd`, default TTL `300s`). `_strip_safe_quoted()` permits regex operators like `|` inside quotes (e.g. `rg -n "a\|b"`) while still rejecting unquoted chaining, pipes, redirects, and double-quoted `$` / backticks. |
+| Ledger & stats | `src/frozenbyte/ledger.py` | `SavingsLedger` persists per-command byte/token savings in `ledger.jsonl` and powers `frozenbyte stats`. |
+
+---
+
+## Layer 2: MITM Prefix Summarizer (V1)
+
+`tools/mitm/frozenbyte_mitm_addon.py` (`Rtk2MitmAddon`) runs inside `mitmdump` on port `8082` and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
+
+### Protocol Safety Rules (`src/frozenbyte/mitm_summarizer.py`)
+- **`functionCall` parts**: passed through **verbatim** (preserves tool call IDs and `thoughtSignature`).
+- **`thought` / `thoughtSignature` parts**: passed through **verbatim**.
+- **`functionResponse` parts**: keep `name` intact; only payloads exceeding budget are condensed (`DEFAULT_RESPONSE_BUDGET = 400`, or `DEFAULT_READ_RESPONSE_BUDGET = 900` for `read_file`, `view_file`, `sqz_read_file`, `get_code_snippet` to prevent re-read loops).
+- **Plain `text` parts**: condensed only when above `DEFAULT_TEXT_THRESHOLD = 600` and compression saves at least 15%.
+- **Recent tail**: the newest `tail_keep = 12` messages are always sent unmodified.
+
+### V1 Summarization Pipeline (`select_key_lines`)
+Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
+1. **ANSI strip & line split** (with sentence/clause fallback for long single-line blocks; compact JSON delegates to `condenser.condense()`).
+2. **Template deduplication (`_TEMPLATE_NORM_RE`)**: normalizes timestamps, UUIDs, long hex, and numbers into `<N>` so repetitive lines differing only by numbers/IDs collapse into a single representative line annotated with `[×N]`.
+3. **TF-IDF + Signal Scoring**: scores unique lines using rare-term IDF plus boosts for errors/tracebacks/assertions (`+3.2`), test/diff/file-line summaries (`+1.6`), and head/tail anchors (`+1.5` / `+1.4`).
+4. **MMR Selection (`λ = 0.7`)**: picks non-redundant high-signal lines from the top-48 candidates within `budget`, then restores original **chronological order**.
+
+### Frozen Prefix & Prompt Cache Stability (`FrozenPrefixStore` + `PrefixRewriter`)
+- **Content-anchored hashing (`prefix_hashes`)**: SHA-256 chain hash over `contents[0..k-1]`.
+- **Batched boundary extension (`extend_min = 8`)**:
+  - While `target - k < 8`, serves the exact frozen prefix (`frozen hit`) so server-side prompt cache remains hot across turns and records `prefix_saved_chars`.
+  - Once `>= 8` new non-tail messages accumulate, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
+- **Single/two-message large payloads (`n < 3`, `>= 24,000` chars)**: `_apply_parts_frozen()` freezes `parts[:cutoff]` using seeded part hashes (`seed=b"parts\x00"`), keeping `n=1`/`n=2` subagent or giant-turn prefixes byte-stable across growth.
+- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 48`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `Rtk2MitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
+
+---
+
+## Single-Window Supervisor & Live Web Monitor
+
+- **Supervisor (`src/frozenbyte/supervisor.py`, `frozenbyte serve`)**: launched by `Start-FrozenByte.bat` in a single console window. Runs the Web Monitor UI in-process, spawns `mitmdump` hidden (`CREATE_NO_WINDOW`) attached to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `SetConsoleCtrlHandler`, so closing the console window (`X` or `Ctrl+C`) terminates all background child processes cleanly. Optionally launches Antigravity IDE detached with `HTTP_PROXY`/`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
+- **Dashboard (`src/frozenbyte/dashboard.py`, `127.0.0.1:8787`)**: zero-dependency `ThreadingHTTPServer` serving the dark observability UI and `/api/metrics` (combined CLI + MITM token savings, `frozen_chars_saved`, CLI filterable table, savings pulse chart, and MITM live debug tail).
+
+---
+
+## Plugin Bundle, Diagnostics & Offline Benchmark
+
+- **Plugin installer (`src/frozenbyte/plugin_installer.py`)**: `frozenbyte install-plugin` and `frozenbyte doctor` deploy and verify the self-contained hook/rule bundle in `~/.gemini/config/plugins/frozenbyte/`.
+- **Offline replay benchmark (`tools/bench_mitm.py`)**: replays Antigravity `transcript.jsonl` (+ `transcript_full.jsonl`) step-by-step through `PrefixRewriter.apply()` to compare baseline vs V1 per-category reduction (`read_tools`, `log_and_cli`, `model_text`) and `p50`/`p95`/`max` latency.

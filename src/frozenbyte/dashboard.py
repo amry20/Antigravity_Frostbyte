@@ -1,4 +1,4 @@
-"""Lightweight local web dashboard for monitoring Super RTK (`rtk2`) & MITM proxy."""
+"""Lightweight local web dashboard for monitoring AntigravityFrozenByte & MITM proxy."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Super RTK (rtk2) Monitor</title>
+<title>AntigravityFrozenByte Monitor</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -1051,7 +1051,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         </svg>
       </div>
       <div class="brand-title">
-        <h1>Super RTK (rtk2) Monitor</h1>
+        <h1>AntigravityFrozenByte Monitor</h1>
         <span id="app-version" class="version-tag">v-</span>
       </div>
     </div>
@@ -1315,7 +1315,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 </main>
 
 <footer class="footer">
-  <span>Super RTK Local Telemetry · Auto-pauses when tab is hidden</span>
+  <span>AntigravityFrozenByte Local Telemetry · Auto-pauses when tab is hidden</span>
   <span>Shortcuts: <span class="kbd">/</span> filter commands · <span class="kbd">r</span> refresh now</span>
 </footer>
 
@@ -1329,7 +1329,7 @@ let plainLogLines = [];
 
 (function initTheme() {
   try {
-    if (localStorage.getItem('rtk2_theme') === 'light') {
+    if (localStorage.getItem('frozenbyte_theme') === 'light') {
       document.documentElement.setAttribute('data-theme', 'light');
     }
   } catch (e) {}
@@ -1339,10 +1339,10 @@ function toggleTheme() {
   const isLight = document.documentElement.getAttribute('data-theme') === 'light';
   if (isLight) {
     document.documentElement.removeAttribute('data-theme');
-    try { localStorage.setItem('rtk2_theme', 'dark'); } catch (e) {}
+    try { localStorage.setItem('frozenbyte_theme', 'dark'); } catch (e) {}
   } else {
     document.documentElement.setAttribute('data-theme', 'light');
-    try { localStorage.setItem('rtk2_theme', 'light'); } catch (e) {}
+    try { localStorage.setItem('frozenbyte_theme', 'light'); } catch (e) {}
   }
 }
 
@@ -1774,7 +1774,7 @@ def serve_dashboard(
     """Start the blocking HTTP dashboard server until interrupted."""
     server = ThreadingHTTPServer((host, port), make_handler(config, mitm_port=mitm_port))
     url = f"http://{host}:{server.server_port}/"
-    print(f"Super RTK Monitor running at {url} (Press Ctrl+C to stop)", flush=True)
+    print(f"AntigravityFrozenByte Monitor running at {url} (Press Ctrl+C to stop)", flush=True)
     if open_browser:
         try:
             webbrowser.open(url)

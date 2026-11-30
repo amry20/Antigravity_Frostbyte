@@ -1,13 +1,13 @@
-# Rencana Optimasi Summarizer MITM (V1/V2) — rtk2 frost
+# Rencana Optimasi Summarizer MITM (V1/V2) — AntigravityFrozenByte
 
 > Status: **REV.2 — sudah direview developer (feedback 4 poin, terintegrasi di bawah)**
 > Penulis: QwenWork (sesi 2026-12-01). Dasar: hasil pengukuran live 2026-11-30.
 > Review: developer agent (rev.2: template-dedup pipeline, budget per-jenis-tool, sync status repo, harness benchmark)
-> File terkait: `src/rtk2/mitm_summarizer.py`, `tools/mitm/rtk2_mitm_addon.py`, `tests/test_mitm_summarizer.py`, `tools/analyze_transcript.py`
+> File terkait: `src/frozenbyte/mitm_summarizer.py`, `tools/mitm/frozenbyte_mitm_addon.py`, `tests/test_mitm_summarizer.py`, `tools/analyze_transcript.py`
 
 ## 1. Konteks & baseline terukur
 
-- MITM summarizer sudah LIVE di Antigravity (ledger `%LOCALAPPDATA%\rtk2\mitm\ledger.jsonl`).
+- MITM summarizer sudah LIVE di Antigravity (ledger `%LOCALAPPDATA%\frozenbyte\mitm\ledger.jsonl`).
 - Hasil live 2026-11-30 (sesi chat nyata):
   - Fresh rewrite: 216.671 → 101.712 chars (**−53%**)
   - Boundary extension: 23.862 → 16.929 chars
@@ -46,10 +46,10 @@ apalagi multi `functionResponse` per request. Pipeline pengganti, semua O(n·K):
    - (TextRank graph = hanya opsional eksperimen di K kecil, bukan jalur utama.)
 4. Output: N baris terpilih (N proporsional budget; 25% chars untuk kategori log,
    budget 900 tetap untuk kategori read), diurut **sesuai posisi asli**, digabung header
-   `[rtk2: condensed N→M bytes, kept K key lines]`.
+   `[frozenbyte: condensed N→M bytes, kept K key lines]`.
 3. Output: N kalimat terpilih (N proporsional budget, mis. 25% chars), diurut **sesuai
    posisi asli** (jaga koherensi kronologis), digabung dengan header metadata
-   `[rtk2: condensed N→M bytes, kept K key lines]`.
+   `[frozenbyte: condensed N→M bytes, kept K key lines]`.
 4. **Deterministik**: sort ties by (score, posisi) — tidak ada tie-break acak.
 5. Tetap di modul `mitm_summarizer.py` sebagai fungsi murni `select_key_lines(text, budget) -> list[str]`
    supaya unit-testable tanpa proxy.
@@ -88,7 +88,7 @@ apalagi multi `functionResponse` per request. Pipeline pengganti, semua O(n·K):
 
 - **LLMLingua (microsoft)** — pakai small language model: bukan deterministik murni,
   latensi detik-an, dan berat di proxy path. Tidak untuk jalur MITM. (Boleh jadi
-  eksperimen Level-2 offline di rtk2 hook sesuai PLAN.md fase 3 — lain jalur.)
+  eksperimen Level-2 offline di frozenbyte hook sesuai PLAN.md fase 3 — lain jalur.)
 - Statistik naif (word freq threshold) — terlalu lossy.
 - Random sampling / time-based selection — merusak prefix stability.
 

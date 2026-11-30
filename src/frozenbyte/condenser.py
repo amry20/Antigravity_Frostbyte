@@ -1,4 +1,4 @@
-"""Level 1 deterministic output condenser for Super RTK (`rtk2`)."""
+"""Level 1 deterministic output condenser for AntigravityFrozenByte."""
 
 from __future__ import annotations
 
@@ -364,16 +364,16 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
 
 
 def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
-    """Prepend the rtk2 summary header and compute exact out_bytes and est_tokens_saved."""
+    """Prepend the frozenbyte summary header and compute exact out_bytes and est_tokens_saved."""
     body_bytes = len(body.encode("utf-8"))
     # Two-pass header measurement so header byte count reflects final out_bytes
     est_saved = max(0, (raw_bytes - body_bytes) // 4)
-    header = f"[rtk2: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved)]"
+    header = f"[frozenbyte: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved)]"
     for _ in range(2):
         full = f"{header}\n{body}" if body else header
         out_bytes = len(full.encode("utf-8"))
         est_saved = max(0, (raw_bytes - out_bytes) // 4)
-        header = f"[rtk2: condensed {raw_bytes}→{out_bytes} bytes (~{est_saved} tokens saved)]"
+        header = f"[frozenbyte: condensed {raw_bytes}→{out_bytes} bytes (~{est_saved} tokens saved)]"
     full = f"{header}\n{body}" if body else header
     out_bytes = len(full.encode("utf-8"))
     est_saved = max(0, (raw_bytes - out_bytes) // 4)

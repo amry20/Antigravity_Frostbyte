@@ -1,4 +1,4 @@
-"""Single-window supervisor for Super RTK (MITM proxy + Web UI + optional IDE launch).
+"""Single-window supervisor for AntigravityFrozenByte (MITM proxy + Web UI + optional IDE launch).
 
 On Windows, child processes (such as mitmdump) are attached to a Job Object
 configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the single
@@ -117,12 +117,12 @@ def close_job_handle(job_handle: int | None) -> None:
 def _default_mitm_confdir() -> Path:
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return base / "rtk2" / "mitm"
-    return Path.home() / ".local" / "share" / "rtk2" / "mitm"
+        return base / "frozenbyte" / "mitm"
+    return Path.home() / ".local" / "share" / "frozenbyte" / "mitm"
 
 
 def _default_mitm_addon() -> Path:
-    return Path(__file__).resolve().parents[2] / "tools" / "mitm" / "rtk2_mitm_addon.py"
+    return Path(__file__).resolve().parents[2] / "tools" / "mitm" / "frozenbyte_mitm_addon.py"
 
 
 def _default_ide_path() -> Path:
@@ -226,7 +226,7 @@ def run_supervisor(
 
     atexit.register(_cleanup)
 
-    print("=== Super RTK (rtk2) Single-Window Supervisor ===", flush=True)
+    print("=== AntigravityFrozenByte Single-Window Supervisor ===", flush=True)
 
     try:
         # 1. Start MITM Proxy (hidden, bound to Job Object)

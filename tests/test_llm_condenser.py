@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 import tests._path  # noqa: F401
-from rtk2.llm_condenser import condense_with_optional_llm
+from frozenbyte.llm_condenser import condense_with_optional_llm
 
 
 class TestLLMCondenser(unittest.TestCase):

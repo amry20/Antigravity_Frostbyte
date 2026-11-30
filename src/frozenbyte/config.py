@@ -1,4 +1,4 @@
-"""Configuration resolution for Super RTK (`rtk2`)."""
+"""Configuration resolution for AntigravityFrozenByte."""
 
 from __future__ import annotations
 
@@ -36,22 +36,22 @@ def _env_float(name: str, default: float) -> float:
 
 def default_data_dir() -> Path:
     """Resolve persistent data directory for cache and ledger."""
-    explicit = os.environ.get("RTK2_DATA_DIR") or os.environ.get("PLUGIN_DATA")
+    explicit = os.environ.get("FROZENBYTE_DATA_DIR") or os.environ.get("PLUGIN_DATA")
     if explicit:
         return Path(explicit).expanduser()
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
-            return Path(local_app) / "rtk2"
+            return Path(local_app) / "frozenbyte"
     xdg_data = os.environ.get("XDG_DATA_HOME")
     if xdg_data:
-        return Path(xdg_data).expanduser() / "rtk2"
-    return Path.home() / ".local" / "share" / "rtk2"
+        return Path(xdg_data).expanduser() / "frozenbyte"
+    return Path.home() / ".local" / "share" / "frozenbyte"
 
 
 @dataclass(frozen=True)
 class Config:
-    """Runtime settings for rtk2."""
+    """Runtime settings for frozenbyte."""
 
     data_dir: Path
     max_bytes: int = 4096
@@ -77,14 +77,14 @@ class Config:
     def from_env(cls) -> "Config":
         return cls(
             data_dir=default_data_dir(),
-            max_bytes=max(256, _env_int("RTK2_MAX_BYTES", 4096)),
-            cache_ttl_seconds=max(0, _env_int("RTK2_CACHE_TTL", 300)),
-            bypass=_env_bool("RTK2_BYPASS", False),
-            guard_reads=_env_bool("RTK2_GUARD_READS", False),
-            guard_read_max_lines=max(20, _env_int("RTK2_GUARD_READ_MAX_LINES", 200)),
-            guard_urls=_env_bool("RTK2_GUARD_URLS", False),
-            llm_enabled=_env_bool("RTK2_LLM", False),
-            llm_min_bytes=max(1024, _env_int("RTK2_LLM_MIN_BYTES", 8192)),
-            llm_timeout_seconds=max(0.5, _env_float("RTK2_LLM_TIMEOUT", 3.0)),
-            llm_model=os.environ.get("RTK2_LLM_MODEL", "gemini-2.5-flash"),
+            max_bytes=max(256, _env_int("FROZENBYTE_MAX_BYTES", 4096)),
+            cache_ttl_seconds=max(0, _env_int("FROZENBYTE_CACHE_TTL", 300)),
+            bypass=_env_bool("FROZENBYTE_BYPASS", False),
+            guard_reads=_env_bool("FROZENBYTE_GUARD_READS", False),
+            guard_read_max_lines=max(20, _env_int("FROZENBYTE_GUARD_READ_MAX_LINES", 200)),
+            guard_urls=_env_bool("FROZENBYTE_GUARD_URLS", False),
+            llm_enabled=_env_bool("FROZENBYTE_LLM", False),
+            llm_min_bytes=max(1024, _env_int("FROZENBYTE_LLM_MIN_BYTES", 8192)),
+            llm_timeout_seconds=max(0.5, _env_float("FROZENBYTE_LLM_TIMEOUT", 3.0)),
+            llm_model=os.environ.get("FROZENBYTE_LLM_MODEL", "gemini-2.5-flash"),
         )

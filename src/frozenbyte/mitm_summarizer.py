@@ -32,7 +32,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
-from rtk2.condenser import condense
+from frozenbyte.condenser import condense
 
 DEFAULT_TAIL_KEEP = 12
 DEFAULT_MIN_MESSAGES = 20
@@ -235,7 +235,7 @@ def _default_condense(text: str, max_bytes: int) -> str:
     if stripped.startswith(("{", "[")) and text.count("\n") <= 3:
         result = condense(text, max_bytes=max_bytes)
         lines = result.text.splitlines()
-        if lines and lines[0].startswith("[rtk2:"):
+        if lines and lines[0].startswith("[frozenbyte:"):
             lines = lines[1:]
         out = "\n".join(lines).strip()
         if len(out) <= max_bytes:
@@ -282,7 +282,7 @@ def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budge
         if len(condensed) >= len(rendered):
             return part
         fr["response"] = {
-            "rtk2_mitm_summary": True,
+            "frozenbyte_mitm_summary": True,
             "original_bytes": len(rendered.encode("utf-8")),
             "output": condensed,
         }

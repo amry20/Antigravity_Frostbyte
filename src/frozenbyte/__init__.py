@@ -1,4 +1,4 @@
-"""Super RTK (rtk2): PreToolUse condenser, cache, and token savings ledger."""
+"""AntigravityFrozenByte: PreToolUse condenser, cache, and token savings ledger."""
 
 __version__ = "0.1.0"
 

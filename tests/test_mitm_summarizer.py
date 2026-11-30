@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from rtk2.mitm_summarizer import (
+from frozenbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
     prefix_hashes,
@@ -58,7 +58,7 @@ class TestSummarizeSegment(unittest.TestCase):
         new_names = [p["functionResponse"]["name"] for m in self.rewritten for p in m.get("parts", []) if p.get("functionResponse")]
         self.assertEqual(orig_names, new_names)
         fr = [p for m in self.rewritten for p in m.get("parts", []) if p.get("functionResponse")][0]
-        self.assertTrue(fr["functionResponse"]["response"].get("rtk2_mitm_summary"))
+        self.assertTrue(fr["functionResponse"]["response"].get("frozenbyte_mitm_summary"))
         self.assertLess(len(fr["functionResponse"]["response"]["output"]), 500)
 
     def test_short_text_untouched(self) -> None:
@@ -160,7 +160,7 @@ class TestPrefixStability(unittest.TestCase):
             self.assertEqual(parts[1]["functionCall"]["thoughtSignature"], "keep_sig")
             self.assertEqual(parts[-1]["text"], "recent tail message 2")
             self.assertEqual(parts[-2]["text"], "recent tail message 1")
-            self.assertTrue(parts[2]["functionResponse"]["response"].get("rtk2_mitm_summary"))
+            self.assertTrue(parts[2]["functionResponse"]["response"].get("frozenbyte_mitm_summary"))
 
     def test_single_message_parts_frozen_across_growth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,7 +222,7 @@ class TestSelectKeyLines(unittest.TestCase):
             "unrelated config loaded from pyproject.toml",
             "2026-12-01T00:10:02Z INFO Worker 3 processed item 103 in 11ms",
             "Traceback (most recent call last):",
-            "AssertionError: expected status 200 got 500 in src/rtk2/hook.py:42",
+            "AssertionError: expected status 200 got 500 in src/frozenbyte/hook.py:42",
             "1 failed, 39 passed in 2.45s",
         ]
         # Repeat non-adjacent worker spam to inflate input

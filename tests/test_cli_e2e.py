@@ -1,4 +1,4 @@
-"""End-to-end CLI and plugin-bundle tests for Super RTK (`rtk2`)."""
+"""End-to-end CLI and plugin-bundle tests for AntigravityFrozenByte."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from rtk2.plugin_installer import install_plugin, validate_plugin_dir
+from frozenbyte.plugin_installer import install_plugin, validate_plugin_dir
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -20,14 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class TestCLIEndToEnd(unittest.TestCase):
     def _env(self, data_dir: Path) -> dict[str, str]:
         env = os.environ.copy()
-        env["RTK2_DATA_DIR"] = str(data_dir)
+        env["FROZENBYTE_DATA_DIR"] = str(data_dir)
         env["PYTHONPATH"] = str(REPO_ROOT / "src")
         return env
 
     def test_hook_to_exec_preserves_exit_code_and_condenses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = self._env(Path(tmp) / "data")
-            env["RTK2_MAX_BYTES"] = "1200"
+            env["FROZENBYTE_MAX_BYTES"] = "1200"
 
             # Emit 200 noisy lines + explicit failure and exit with code 3
             exe_prefix = f'& "{sys.executable}"' if os.name == "nt" else f'"{sys.executable}"'
@@ -75,12 +75,12 @@ class TestCLIEndToEnd(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(exec_proc.returncode, 3)
-            self.assertIn("[rtk2: condensed", exec_proc.stdout)
+            self.assertIn("[frozenbyte: condensed", exec_proc.stdout)
             self.assertIn("ERROR: critical failure in test_x", exec_proc.stdout)
 
             # Stats must reflect recorded execution
             stats_proc = subprocess.run(
-                [sys.executable, "-m", "rtk2", "stats", "--json"],
+                [sys.executable, "-m", "frozenbyte", "stats", "--json"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -95,7 +95,7 @@ class TestCLIEndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env = self._env(tmp_path / "data")
-            env["RTK2_MAX_BYTES"] = "1000"
+            env["FROZENBYTE_MAX_BYTES"] = "1000"
             sample_file = tmp_path / "sample.log"
             sample_file.write_text(
                 "\n".join(f"log line {i} " + ("z" * 40) for i in range(150)),
@@ -103,18 +103,18 @@ class TestCLIEndToEnd(unittest.TestCase):
             )
 
             read_proc = subprocess.run(
-                [sys.executable, "-m", "rtk2", "read", str(sample_file)],
+                [sys.executable, "-m", "frozenbyte", "read", str(sample_file)],
                 capture_output=True,
                 text=True,
                 env=env,
                 encoding="utf-8",
             )
             self.assertEqual(read_proc.returncode, 0)
-            self.assertIn("[rtk2: condensed", read_proc.stdout)
+            self.assertIn("[frozenbyte: condensed", read_proc.stdout)
 
             exe_prefix = f'& "{sys.executable}"' if os.name == "nt" else f'"{sys.executable}"'
             bypass_proc = subprocess.run(
-                [sys.executable, "-m", "rtk2", "bypass", "--", f'{exe_prefix} -c "print(42)"'],
+                [sys.executable, "-m", "frozenbyte", "bypass", "--", f'{exe_prefix} -c "print(42)"'],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -124,21 +124,21 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(bypass_proc.stdout.strip(), "42")
 
             flush_proc = subprocess.run(
-                [sys.executable, "-m", "rtk2", "flush"],
+                [sys.executable, "-m", "frozenbyte", "flush"],
                 capture_output=True,
                 text=True,
                 env=env,
                 encoding="utf-8",
             )
             self.assertEqual(flush_proc.returncode, 0)
-            self.assertIn("rtk2 flush:", flush_proc.stdout)
+            self.assertIn("frozenbyte flush:", flush_proc.stdout)
 
     def test_idempotent_command_caches_and_records_hit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = self._env(Path(tmp) / "data")
             for _ in range(2):
                 proc = subprocess.run(
-                    [sys.executable, "-m", "rtk2", "exec", "--", "python", "--version"],
+                    [sys.executable, "-m", "frozenbyte", "exec", "--", "python", "--version"],
                     capture_output=True,
                     text=True,
                     env=env,
@@ -148,7 +148,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                 self.assertIn("Python", proc.stdout)
 
             stats_proc = subprocess.run(
-                [sys.executable, "-m", "rtk2", "stats", "--json"],
+                [sys.executable, "-m", "frozenbyte", "stats", "--json"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -160,7 +160,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
     def test_plugin_bundle_install_and_self_contained_hook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "super-rtk"
+            dest = Path(tmp) / "frozenbyte"
             install_plugin(source_root=REPO_ROOT, target_dir=dest)
             self.assertEqual(validate_plugin_dir(dest), [])
 

@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from rtk2.config import Config
-from rtk2.hook import handle_hook_stdin, process_hook_payload
-from rtk2.runner import decode_command_b64
+from frozenbyte.config import Config
+from frozenbyte.hook import handle_hook_stdin, process_hook_payload
+from frozenbyte.runner import decode_command_b64
 
 
 class TestHookContract(unittest.TestCase):
@@ -25,17 +25,17 @@ class TestHookContract(unittest.TestCase):
             },
             "stepIdx": 3,
         }
-        res = process_hook_payload(payload, runner_prefix="rtk2")
+        res = process_hook_payload(payload, runner_prefix="frozenbyte")
         self.assertEqual(res["decision"], "allow")
         cmd_out = res["overwrite"]["CommandLine"]
-        self.assertTrue(cmd_out.startswith("rtk2 exec --sid conv-1234 --b64 "))
+        self.assertTrue(cmd_out.startswith("frozenbyte exec --sid conv-1234 --b64 "))
         b64_part = cmd_out.split("--b64 ", 1)[1]
         self.assertEqual(decode_command_b64(b64_part), "npm test -- --verbose")
 
     def test_skips_persistent_already_wrapped_and_interactive(self) -> None:
         for cmd, persistent in [
-            ("rtk2 stats", False),
-            ("python -m rtk2 exec -- ls", False),
+            ("frozenbyte stats", False),
+            ("python -m frozenbyte exec -- ls", False),
             ("vim README.md", False),
             ("tail -f app.log", False),
             ("python", False),
@@ -50,7 +50,7 @@ class TestHookContract(unittest.TestCase):
                     "args": {"CommandLine": cmd, "RunPersistent": persistent},
                 },
             }
-            res = process_hook_payload(payload, runner_prefix="rtk2")
+            res = process_hook_payload(payload, runner_prefix="frozenbyte")
             self.assertEqual(res, {"decision": "allow"}, f"Failed skip for {cmd}")
 
     def test_view_file_guard_optional_behavior(self) -> None:
@@ -71,12 +71,12 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_default, {"decision": "allow"})
 
-            # Guard enabled without StartLine/EndLine: deny with rtk2 read hint
+            # Guard enabled without StartLine/EndLine: deny with frozenbyte read hint
             res_guard = process_hook_payload(
                 payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
             )
             self.assertEqual(res_guard["decision"], "deny")
-            self.assertIn("rtk2 read", res_guard["reason"])
+            self.assertIn("frozenbyte read", res_guard["reason"])
 
             # Guard enabled with bounded StartLine/EndLine: allow
             payload["toolCall"]["args"]["StartLine"] = 1
@@ -86,7 +86,7 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_ranged, {"decision": "allow"})
 
-            # Guard enabled on read_file with Path arg: deny with rtk2 read hint
+            # Guard enabled on read_file with Path arg: deny with frozenbyte read hint
             read_payload = {
                 "hookEventName": "PreToolUse",
                 "toolCall": {
@@ -98,7 +98,7 @@ class TestHookContract(unittest.TestCase):
                 read_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
             )
             self.assertEqual(res_read_file["decision"], "deny")
-            self.assertIn("rtk2 read", res_read_file["reason"])
+            self.assertIn("frozenbyte read", res_read_file["reason"])
 
     def test_bom_and_malformed_stdin_fail_open(self) -> None:
         bom_payload = "\ufeff" + json.dumps(

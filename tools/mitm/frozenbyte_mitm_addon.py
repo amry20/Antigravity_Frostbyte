@@ -1,8 +1,8 @@
 """mitmproxy addon: intercept Gemini generateContent requests and serve a
-frozen, summarized history prefix (see rtk2.mitm_summarizer for the rules).
+frozen, summarized history prefix (see frozenbyte.mitm_summarizer for the rules).
 
 Run:
-    mitmdump -s tools/mitm/rtk2_mitm_addon.py --set confdir=%LOCALAPPDATA%\rtk2\mitm
+    mitmdump -s tools/mitm/frozenbyte_mitm_addon.py --set confdir=%LOCALAPPDATA%\frozenbyte\mitm
 Point Antigravity at the proxy via HTTPS_PROXY / HTTP_PROXY env vars.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 from mitmproxy import http
 
-from rtk2.mitm_summarizer import (
+from frozenbyte.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
@@ -39,20 +39,20 @@ CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
 
 def _data_dir() -> Path:
     local_app = os.environ.get("LOCALAPPDATA")
-    base = Path(local_app) / "rtk2" if local_app else Path.home() / ".local" / "share" / "rtk2"
+    base = Path(local_app) / "frozenbyte" if local_app else Path.home() / ".local" / "share" / "frozenbyte"
     return base / "mitm"
 
 
-class Rtk2MitmAddon:
+class FrozenByteMitmAddon:
     def __init__(self) -> None:
         d = _data_dir()
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
-            tail_keep=int(os.environ.get("RTK2_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
-            min_messages=int(os.environ.get("RTK2_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
-            min_chars=int(os.environ.get("RTK2_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
-            extend_min=int(os.environ.get("RTK2_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
-            response_budget=int(os.environ.get("RTK2_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
+            tail_keep=int(os.environ.get("FROZENBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
+            min_messages=int(os.environ.get("FROZENBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
+            min_chars=int(os.environ.get("FROZENBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
+            extend_min=int(os.environ.get("FROZENBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+            response_budget=int(os.environ.get("FROZENBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.stats = {
@@ -152,7 +152,7 @@ class Rtk2MitmAddon:
         })
         wrapper["contents"] = result["contents"]
         flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
-        flow.metadata["rtk2_mitm"] = True
+        flow.metadata["frozenbyte_mitm"] = True
 
 
-addons = [Rtk2MitmAddon()]
+addons = [FrozenByteMitmAddon()]

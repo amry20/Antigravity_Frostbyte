@@ -1,4 +1,4 @@
-"""Idempotent command TTL cache for Super RTK (`rtk2`)."""
+"""Idempotent command TTL cache for AntigravityFrozenByte."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ _IDEMPOTENT_RE = re.compile(
     r"|Get-ChildItem(?:\s|$)"
     r"|Get-Location(?:\s|$)"
     r"|Get-Content(?:\s|$)"
-    r"|(?:python|python3|node|uv|rtk|rtk2|git|rustc|cargo|go)\s+--version"
+    r"|(?:python|python3|node|uv|rtk|frozenbyte|git|rustc|cargo|go)\s+--version"
     r")",
     re.IGNORECASE,
 )

@@ -1,4 +1,4 @@
-"""Module entrypoint for `python -m rtk2`."""
+"""Module entrypoint for `python -m frozenbyte`."""
 
 import sys
 
