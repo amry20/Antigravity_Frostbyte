@@ -125,6 +125,41 @@ class TestPrefixStability(unittest.TestCase):
             self.assertTrue(r.get("skipped"))
             self.assertEqual(r["contents"], small)
 
+    def test_size_triggered_below_min_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 16 messages (< DEFAULT_MIN_MESSAGES=20), but > 24k chars
+            rw = self._rewriter(tmp, min_messages=20, min_chars=20_000)
+            hist = fixed_history(5)
+            r = rw.apply(hist)
+            self.assertFalse(r.get("skipped"))
+            self.assertTrue(r["fresh"])
+            self.assertLess(r["out_chars"], r["raw_chars"])
+
+    def test_single_message_large_parts_condensed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, min_messages=20, min_chars=2_000)
+            noise = "\n".join(f"log line {i} " + "x" * 40 for i in range(100))
+            single = [{
+                "role": "user",
+                "parts": [
+                    {"text": "A" * 1500},
+                    {"functionCall": {"name": "run_command", "args": {"CommandLine": "ls"}, "thoughtSignature": "keep_sig"}},
+                    {"functionResponse": {"name": "run_command", "response": {"output": noise}}},
+                    {"text": "recent tail message 1"},
+                    {"text": "recent tail message 2"},
+                ],
+            }]
+            r = rw.apply(single)
+            self.assertFalse(r.get("skipped"))
+            self.assertTrue(r["fresh"])
+            self.assertLess(r["out_chars"], r["raw_chars"])
+            parts = r["contents"][0]["parts"]
+            # thoughtSignature and tail parts must remain intact
+            self.assertEqual(parts[1]["functionCall"]["thoughtSignature"], "keep_sig")
+            self.assertEqual(parts[-1]["text"], "recent tail message 2")
+            self.assertEqual(parts[-2]["text"], "recent tail message 1")
+            self.assertTrue(parts[2]["functionResponse"]["response"].get("rtk2_mitm_summary"))
+
 
 if __name__ == "__main__":
     unittest.main()

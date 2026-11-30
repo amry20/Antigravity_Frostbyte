@@ -17,6 +17,7 @@ from mitmproxy import http
 
 from rtk2.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
+    DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
     DEFAULT_TAIL_KEEP,
     FrozenPrefixStore,
@@ -48,6 +49,7 @@ class Rtk2MitmAddon:
             FrozenPrefixStore(d / "frozen_prefixes.json"),
             tail_keep=int(os.environ.get("RTK2_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
             min_messages=int(os.environ.get("RTK2_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
+            min_chars=int(os.environ.get("RTK2_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
             extend_min=int(os.environ.get("RTK2_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
         )
         self.ledger_path = d / "ledger.jsonl"
@@ -106,12 +108,14 @@ class Rtk2MitmAddon:
         # puts contents at top level. Support both.
         wrapper = body.get("request") if isinstance(body.get("request"), dict) else body
         contents = wrapper.get("contents")
-        self._debug(flow, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'}")
+        c_chars = sum(len(json.dumps(m)) for m in contents) if isinstance(contents, list) else 0
+        self._debug(flow, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'} chars={c_chars}")
         if not isinstance(contents, list) or not contents:
             return
 
         result = self.rewriter.apply(contents)
         if result.get("skipped"):
+            self._debug(flow, f"skipped (n={result.get('messages')}, chars={c_chars})")
             return
 
         self.stats["requests"] += 1

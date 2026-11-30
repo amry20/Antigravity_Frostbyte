@@ -33,6 +33,8 @@ from rtk2.condenser import condense
 
 DEFAULT_TAIL_KEEP = 12
 DEFAULT_MIN_MESSAGES = 20
+DEFAULT_MIN_CHARS = 24_000
+DEFAULT_TAIL_PARTS = 2
 DEFAULT_EXTEND_MIN = 8
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
@@ -175,6 +177,7 @@ class PrefixRewriter:
         *,
         tail_keep: int = DEFAULT_TAIL_KEEP,
         min_messages: int = DEFAULT_MIN_MESSAGES,
+        min_chars: int = DEFAULT_MIN_CHARS,
         extend_min: int = DEFAULT_EXTEND_MIN,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         response_budget: int = DEFAULT_RESPONSE_BUDGET,
@@ -183,6 +186,7 @@ class PrefixRewriter:
         self.store = store
         self.tail_keep = tail_keep
         self.min_messages = min_messages
+        self.min_chars = min_chars
         self.extend_min = extend_min
         self.text_threshold = text_threshold
         self.response_budget = response_budget
@@ -196,13 +200,52 @@ class PrefixRewriter:
             condense_fn=self.condense_fn,
         )
 
+    def _summarize_parts_tail(self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS) -> Any:
+        if not isinstance(msg, dict):
+            return msg
+        parts = msg.get("parts")
+        if not isinstance(parts, list) or not parts:
+            return msg
+        condense_fn = self.condense_fn or _default_condense
+        cutoff = max(0, len(parts) - tail_parts) if len(parts) > tail_parts else len(parts)
+        new_parts = []
+        for idx, p in enumerate(parts):
+            if not isinstance(p, dict):
+                new_parts.append(p)
+                continue
+            if idx < cutoff:
+                new_parts.append(
+                    _summarize_part(
+                        p,
+                        text_threshold=self.text_threshold,
+                        response_budget=self.response_budget,
+                        condense_fn=condense_fn,
+                    )
+                )
+            else:
+                # Only condense oversized tail parts if the whole message is huge
+                part_len = len(_dumps(p))
+                if part_len > max(self.min_chars // 2, self.response_budget * 2):
+                    new_parts.append(
+                        _summarize_part(
+                            p,
+                            text_threshold=self.text_threshold,
+                            response_budget=self.response_budget,
+                            condense_fn=condense_fn,
+                        )
+                    )
+                else:
+                    new_parts.append(p)
+        return {**msg, "parts": new_parts}
+
     def apply(self, contents: list[Any]) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
 
-        The rewritten prefix is byte-stable across calls as the history grows.
+        The rewritten prefix is byte-stable across calls as the history grows,
+        and also triggers dynamically when payload size exceeds ``min_chars``
+        even if ``len(contents) < min_messages``.
         """
         n = len(contents)
-        hashes = prefix_hashes(contents)
         stats = {
             "messages": n,
             "boundary": 0,
@@ -211,11 +254,39 @@ class PrefixRewriter:
             "raw_chars": 0,
             "out_chars": 0,
         }
-        if n < self.min_messages:
+        if n == 0:
             stats["skipped"] = True
             return {"contents": contents, **stats}
 
-        target = max(0, n - self.tail_keep)
+        size_triggered = False
+        if n < self.min_messages:
+            total_chars = sum(len(_dumps(m)) for m in contents)
+            if total_chars < self.min_chars:
+                stats["skipped"] = True
+                return {"contents": contents, **stats}
+            size_triggered = True
+
+        # Dynamic parts-level condensation when there are very few messages (e.g. n=1 or n=2)
+        if size_triggered and n < 3:
+            raw_chars = sum(len(_dumps(m)) for m in contents)
+            if n == 1:
+                out_contents = [self._summarize_parts_tail(contents[0])]
+            else:
+                head_rewritten, _, _ = self._rewrite(contents[:1])
+                out_contents = head_rewritten + [self._summarize_parts_tail(contents[1])]
+            out_chars = sum(len(_dumps(m)) for m in out_contents)
+            if out_chars >= raw_chars:
+                stats["skipped"] = True
+                return {"contents": contents, **stats}
+            stats.update(boundary=n, fresh=True, raw_chars=raw_chars, out_chars=out_chars)
+            return {"contents": out_contents, **stats}
+
+        hashes = prefix_hashes(contents)
+        effective_tail = min(self.tail_keep, max(2, n // 3)) if size_triggered else self.tail_keep
+        target = max(0, n - effective_tail)
+        if target == 0:
+            stats["skipped"] = True
+            return {"contents": contents, **stats}
 
         # Longest stored rewrite whose key equals the chain hash of this
         # history's prefix of the same length (content-anchored match).

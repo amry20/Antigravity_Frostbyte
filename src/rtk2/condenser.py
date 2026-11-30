@@ -285,8 +285,8 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
     if n == 0:
         return [], 0
 
-    head_count = min(20, max(5, n // 5))
-    tail_count = min(30, max(8, n // 4))
+    head_count = min(n, min(20, max(5, n // 5)))
+    tail_count = min(n, min(30, max(8, n // 4)))
 
     selected: set[int] = set(range(0, head_count))
     selected.update(range(max(0, n - tail_count), n))
