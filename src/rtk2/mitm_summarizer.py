@@ -38,6 +38,8 @@ DEFAULT_TAIL_PARTS = 2
 DEFAULT_EXTEND_MIN = 8
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
+DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
+_READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 
 Condenser = Callable[[str, int], str]
 
@@ -55,10 +57,12 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def prefix_hashes(messages: list[Any]) -> list[str]:
+def prefix_hashes(messages: list[Any], *, seed: bytes = b"") -> list[str]:
     """Chain hashes: element i = sha256 of serialized messages[0..i]. O(n)."""
     hashes: list[str] = []
     h = hashlib.sha256()
+    if seed:
+        h.update(seed)
     for msg in messages:
         h.update(_dumps(msg).encode("utf-8"))
         h.update(b"\x00")
@@ -76,14 +80,17 @@ def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budge
 
     if part.get("functionResponse") is not None:
         fr = dict(part["functionResponse"])
-        name = fr.get("name", "")
+        name = str(fr.get("name", ""))
         resp = fr.get("response")
         rendered = resp if isinstance(resp, str) else _dumps(resp)
-        if len(rendered) <= response_budget:
+        budget = max(response_budget, DEFAULT_READ_RESPONSE_BUDGET) if name in _READ_TOOL_NAMES else response_budget
+        if len(rendered) <= budget:
             return part
-        condensed = condense_fn(rendered, response_budget)
+        condensed = condense_fn(rendered, budget)
         if not condensed:
-            condensed = rendered[: response_budget - 1] + "…"
+            condensed = rendered[: budget - 1] + "…"
+        if len(condensed) >= len(rendered):
+            return part
         fr["response"] = {
             "rtk2_mitm_summary": True,
             "original_bytes": len(rendered.encode("utf-8")),
@@ -94,7 +101,7 @@ def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budge
     text = part.get("text")
     if isinstance(text, str) and len(text) > text_threshold:
         condensed = condense_fn(text, text_threshold)
-        if condensed:
+        if condensed and len(condensed) < int(len(text) * 0.85):
             return {"text": condensed}
     return part
 
@@ -136,11 +143,15 @@ def summarize_segment(
 class FrozenPrefixStore:
     """Persisted prefix rewrites: prefix_hash -> {"len": k, "messages": [...]}."""
 
-    def __init__(self, path: Path, max_entries: int = 200) -> None:
+    def __init__(self, path: Path, max_entries: int = 120) -> None:
         self.path = path
         self.max_entries = max_entries
         self._data: dict[str, dict] = {}
+        self._sorted_desc: list[dict] = []
         self._load()
+
+    def _rebuild_index(self) -> None:
+        self._sorted_desc = sorted(self._data.values(), key=lambda e: -int(e.get("len", 0)))
 
     def _load(self) -> None:
         if self.path.is_file():
@@ -151,20 +162,39 @@ class FrozenPrefixStore:
             if isinstance(data, dict):
                 self._data = data
         self._data = {k: v for k, v in self._data.items() if isinstance(v, dict) and isinstance(v.get("messages"), list)}
+        self._rebuild_index()
 
     def entries(self) -> list[dict]:
-        return list(self._data.values())
+        return self._sorted_desc
 
     def get(self, prefix_hash: str) -> dict | None:
         return self._data.get(prefix_hash)
 
-    def put(self, prefix_hash: str, length: int, messages: list[Any]) -> None:
-        self._data[prefix_hash] = {"hash": prefix_hash, "len": length, "messages": messages}
+    def put(
+        self,
+        prefix_hash: str,
+        length: int,
+        messages: list[Any],
+        *,
+        raw_chars: int = 0,
+        out_chars: int = 0,
+    ) -> None:
+        existing = self._data.get(prefix_hash)
+        if existing is not None and existing.get("len") == length and existing.get("messages") == messages:
+            return
+        self._data[prefix_hash] = {
+            "hash": prefix_hash,
+            "len": length,
+            "messages": messages,
+            "raw_chars": raw_chars,
+            "out_chars": out_chars,
+        }
         while len(self._data) > self.max_entries:
             self._data.pop(next(iter(self._data)))
+        self._rebuild_index()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         tmp.replace(self.path)
 
 
@@ -200,21 +230,37 @@ class PrefixRewriter:
             condense_fn=self.condense_fn,
         )
 
-    def _summarize_parts_tail(self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS) -> Any:
-        if not isinstance(msg, dict):
-            return msg
-        parts = msg.get("parts")
-        if not isinstance(parts, list) or not parts:
-            return msg
+    def _find_best(self, hashes: list[str], limit: int) -> dict | None:
+        for entry in self.store.entries():
+            k = entry["len"]
+            if 0 < k <= limit and entry.get("hash") == hashes[k - 1]:
+                return entry
+        return None
+
+    def _summarize_parts_list(self, parts: list[Any]) -> tuple[list[Any], int, int]:
         condense_fn = self.condense_fn or _default_condense
-        cutoff = max(0, len(parts) - tail_parts) if len(parts) > tail_parts else len(parts)
-        new_parts = []
-        for idx, p in enumerate(parts):
-            if not isinstance(p, dict):
-                new_parts.append(p)
-                continue
-            if idx < cutoff:
-                new_parts.append(
+        raw_chars = sum(len(_dumps(p)) for p in parts)
+        out_parts = [
+            _summarize_part(
+                p,
+                text_threshold=self.text_threshold,
+                response_budget=self.response_budget,
+                condense_fn=condense_fn,
+            )
+            if isinstance(p, dict)
+            else p
+            for p in parts
+        ]
+        out_chars = sum(len(_dumps(p)) for p in out_parts)
+        return out_parts, raw_chars, out_chars
+
+    def _summarize_tail_oversized(self, parts: list[Any]) -> list[Any]:
+        condense_fn = self.condense_fn or _default_condense
+        threshold = max(self.min_chars // 2, self.response_budget * 2)
+        out: list[Any] = []
+        for p in parts:
+            if isinstance(p, dict) and len(_dumps(p)) > threshold:
+                out.append(
                     _summarize_part(
                         p,
                         text_threshold=self.text_threshold,
@@ -223,20 +269,71 @@ class PrefixRewriter:
                     )
                 )
             else:
-                # Only condense oversized tail parts if the whole message is huge
-                part_len = len(_dumps(p))
-                if part_len > max(self.min_chars // 2, self.response_budget * 2):
-                    new_parts.append(
-                        _summarize_part(
-                            p,
-                            text_threshold=self.text_threshold,
-                            response_budget=self.response_budget,
-                            condense_fn=condense_fn,
-                        )
-                    )
-                else:
-                    new_parts.append(p)
-        return {**msg, "parts": new_parts}
+                out.append(p)
+        return out
+
+    def _apply_parts_frozen(
+        self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS
+    ) -> tuple[Any, dict[str, Any]]:
+        """Freeze rewritten parts[:cutoff] in FrozenPrefixStore for n < 3 payloads."""
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list) or not msg["parts"]:
+            return msg, {"boundary": 0, "fresh": False, "extended": False, "raw_chars": 0, "out_chars": 0, "prefix_saved_chars": 0}
+        parts = msg["parts"]
+        cutoff = max(0, len(parts) - tail_parts) if len(parts) > tail_parts else len(parts)
+        if cutoff == 0:
+            new_tail = self._summarize_tail_oversized(parts)
+            raw_c = sum(len(_dumps(p)) for p in parts)
+            out_c = sum(len(_dumps(p)) for p in new_tail)
+            return {**msg, "parts": new_tail}, {
+                "boundary": 0,
+                "fresh": out_c < raw_c,
+                "extended": False,
+                "raw_chars": raw_c if out_c < raw_c else 0,
+                "out_chars": out_c if out_c < raw_c else 0,
+                "prefix_saved_chars": 0,
+            }
+
+        p_hashes = prefix_hashes(parts, seed=b"parts\x00")
+        best = self._find_best(p_hashes, len(parts))
+        if best is None:
+            head_parts, raw_c, out_c = self._summarize_parts_list(parts[:cutoff])
+            self.store.put(p_hashes[cutoff - 1], cutoff, head_parts, raw_chars=raw_c, out_chars=out_c)
+            tail_out = self._summarize_tail_oversized(parts[cutoff:])
+            return {**msg, "parts": head_parts + tail_out}, {
+                "boundary": cutoff,
+                "fresh": True,
+                "extended": False,
+                "raw_chars": raw_c,
+                "out_chars": out_c,
+                "prefix_saved_chars": 0,
+            }
+
+        k = best["len"]
+        if k >= cutoff or (cutoff - k < self.extend_min):
+            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+            return {**msg, "parts": best["messages"] + parts[k:]}, {
+                "boundary": k,
+                "fresh": False,
+                "extended": False,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "prefix_saved_chars": saved,
+            }
+
+        seg, raw_c, out_c = self._summarize_parts_list(parts[k:cutoff])
+        combined = best["messages"] + seg
+        total_raw = int(best.get("raw_chars", 0)) + raw_c
+        total_out = int(best.get("out_chars", 0)) + out_c
+        self.store.put(p_hashes[cutoff - 1], cutoff, combined, raw_chars=total_raw, out_chars=total_out)
+        tail_out = self._summarize_tail_oversized(parts[cutoff:])
+        return {**msg, "parts": combined + tail_out}, {
+            "boundary": cutoff,
+            "fresh": False,
+            "extended": True,
+            "raw_chars": raw_c,
+            "out_chars": out_c,
+            "prefix_saved_chars": 0,
+        }
 
     def apply(self, contents: list[Any]) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
@@ -246,19 +343,21 @@ class PrefixRewriter:
         even if ``len(contents) < min_messages``.
         """
         n = len(contents)
-        stats = {
+        stats: dict[str, Any] = {
             "messages": n,
             "boundary": 0,
             "extended": False,
             "fresh": False,
             "raw_chars": 0,
             "out_chars": 0,
+            "prefix_saved_chars": 0,
         }
         if n == 0:
             stats["skipped"] = True
             return {"contents": contents, **stats}
 
         size_triggered = False
+        total_chars = 0
         if n < self.min_messages:
             total_chars = sum(len(_dumps(m)) for m in contents)
             if total_chars < self.min_chars:
@@ -266,20 +365,41 @@ class PrefixRewriter:
                 return {"contents": contents, **stats}
             size_triggered = True
 
-        # Dynamic parts-level condensation when there are very few messages (e.g. n=1 or n=2)
+        # Frozen parts-level condensation when there are very few messages (n=1 or n=2)
         if size_triggered and n < 3:
-            raw_chars = sum(len(_dumps(m)) for m in contents)
             if n == 1:
-                out_contents = [self._summarize_parts_tail(contents[0])]
+                new_msg, pstats = self._apply_parts_frozen(contents[0])
+                out_contents = [new_msg]
+                if not pstats["fresh"] and not pstats["extended"] and pstats["boundary"] == 0:
+                    stats["skipped"] = True
+                    return {"contents": contents, **stats}
+                stats.update(pstats)
+                return {"contents": out_contents, **stats}
+
+            # n == 2: freeze message 0 via message-level hash + freeze message 1 parts prefix
+            m0_hashes = prefix_hashes(contents[:1])
+            best0 = self._find_best(m0_hashes, 1)
+            raw0 = out0 = 0
+            saved0 = 0
+            fresh0 = False
+            if best0 is None:
+                head0, raw0, out0 = self._rewrite(contents[:1])
+                self.store.put(m0_hashes[0], 1, head0, raw_chars=raw0, out_chars=out0)
+                fresh0 = True
             else:
-                head_rewritten, _, _ = self._rewrite(contents[:1])
-                out_contents = head_rewritten + [self._summarize_parts_tail(contents[1])]
-            out_chars = sum(len(_dumps(m)) for m in out_contents)
-            if out_chars >= raw_chars:
-                stats["skipped"] = True
-                return {"contents": contents, **stats}
-            stats.update(boundary=n, fresh=True, raw_chars=raw_chars, out_chars=out_chars)
-            return {"contents": out_contents, **stats}
+                head0 = best0["messages"]
+                saved0 = max(0, int(best0.get("raw_chars", 0)) - int(best0.get("out_chars", 0)))
+
+            new_m1, pstats = self._apply_parts_frozen(contents[1])
+            stats.update(
+                boundary=max(1, int(pstats["boundary"])),
+                fresh=fresh0 or pstats["fresh"],
+                extended=pstats["extended"],
+                raw_chars=raw0 + pstats["raw_chars"],
+                out_chars=out0 + pstats["out_chars"],
+                prefix_saved_chars=saved0 + pstats["prefix_saved_chars"],
+            )
+            return {"contents": head0 + [new_m1], **stats}
 
         hashes = prefix_hashes(contents)
         effective_tail = min(self.tail_keep, max(2, n // 3)) if size_triggered else self.tail_keep
@@ -290,36 +410,29 @@ class PrefixRewriter:
 
         # Longest stored rewrite whose key equals the chain hash of this
         # history's prefix of the same length (content-anchored match).
-        best: dict | None = None
-        for entry in sorted(self.store.entries(), key=lambda e: -e["len"]):
-            k = entry["len"]
-            if 0 < k <= n and entry.get("hash") == hashes[k - 1]:
-                best = entry
-                break
+        best = self._find_best(hashes, n)
 
         if best is None:
             rewritten, raw, out = self._rewrite(contents[:target])
-            self.store.put(_hash_of(contents, target), target, rewritten)
+            self.store.put(hashes[target - 1], target, rewritten, raw_chars=raw, out_chars=out)
             stats.update(boundary=target, fresh=True, raw_chars=raw, out_chars=out)
             return {"contents": rewritten + contents[target:], **stats}
 
         k = best["len"]
-        if k >= target:
-            # Already covered; serve frozen rewrite + untouched tail.
-            stats.update(boundary=k, raw_chars=0, out_chars=0)
+        if k >= target or (target - k < self.extend_min):
+            # Already covered or below extend_min: keep frozen boundary (cache stays hot).
+            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
             return {"contents": best["messages"] + contents[k:], **stats}
 
         # Boundary can advance only in extend_min-sized steps (one cache miss each).
-        if target - k >= self.extend_min:
-            seg, raw, out = self._rewrite(contents[k:target])
-            combined = best["messages"] + seg
-            self.store.put(_hash_of(contents, target), target, combined)
-            stats.update(boundary=target, extended=True, raw_chars=raw, out_chars=out)
-            return {"contents": combined + contents[target:], **stats}
-
-        # Not enough new material: keep the old boundary (cache stays hot).
-        stats.update(boundary=k, raw_chars=0, out_chars=0)
-        return {"contents": best["messages"] + contents[k:], **stats}
+        seg, raw, out = self._rewrite(contents[k:target])
+        combined = best["messages"] + seg
+        total_raw = int(best.get("raw_chars", 0)) + raw
+        total_out = int(best.get("out_chars", 0)) + out
+        self.store.put(hashes[target - 1], target, combined, raw_chars=total_raw, out_chars=total_out)
+        stats.update(boundary=target, extended=True, raw_chars=raw, out_chars=out)
+        return {"contents": combined + contents[target:], **stats}
 
 
 def _hash_of(messages: list[Any], k: int) -> str:

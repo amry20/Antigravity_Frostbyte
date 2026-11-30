@@ -160,6 +160,57 @@ class TestPrefixStability(unittest.TestCase):
             self.assertEqual(parts[-2]["text"], "recent tail message 1")
             self.assertTrue(parts[2]["functionResponse"]["response"].get("rtk2_mitm_summary"))
 
+    def test_single_message_parts_frozen_across_growth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rewriter = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "p.json"),
+                min_messages=3,
+                min_chars=1000,
+                extend_min=4,
+            )
+            base_parts = [
+                {"text": "A" * 1500},
+                {"functionCall": {"name": "run_command", "args": {"cmd": "ls"}, "thoughtSignature": "sig1"}},
+                {"functionResponse": {"name": "run_command", "response": {"output": "\n".join(f"line {i}" for i in range(60))}}},
+                {"text": "tail 1"},
+                {"text": "tail 2"},
+            ]
+            r1 = rewriter.apply([{"role": "user", "parts": list(base_parts)}])
+            self.assertTrue(r1["fresh"])
+            frozen_prefix_1 = r1["contents"][0]["parts"][: r1["boundary"]]
+
+            # Append 2 new parts -> must hit frozen prefix (byte-identical!) without rewriting
+            r2 = rewriter.apply([{"role": "user", "parts": list(base_parts) + [{"text": "tail 3"}, {"text": "tail 4"}]}])
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertGreater(r2["prefix_saved_chars"], 0)
+            self.assertEqual(r2["contents"][0]["parts"][: len(frozen_prefix_1)], frozen_prefix_1)
+
+    def test_read_tool_preserves_higher_budget(self) -> None:
+        content = "\n".join(f"{i}: def fn_{i}(): pass" for i in range(25))  # ~540 chars (>400, <=900)
+        seg = [
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"output": content}}},
+                ],
+            }
+        ]
+        out, _, _ = summarize_segment(seg)
+        # ~550 chars <= DEFAULT_READ_RESPONSE_BUDGET (900), so read_file output stays intact
+        self.assertEqual(out[0]["parts"][0]["functionResponse"]["response"]["output"], content)
+
+    def test_frozen_hit_reports_prefix_saved_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rewriter = PrefixRewriter(FrozenPrefixStore(Path(tmp) / "p.json"))
+            h1 = fixed_history(12)
+            r1 = rewriter.apply(h1)
+            self.assertTrue(r1["fresh"])
+            r2 = rewriter.apply(h1 + [{"role": "user", "parts": [{"text": "extra 1"}]}, {"role": "model", "parts": [{"text": "extra 2"}]}])
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertGreater(r2["prefix_saved_chars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

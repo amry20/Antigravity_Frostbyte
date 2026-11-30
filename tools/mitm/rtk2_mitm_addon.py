@@ -19,6 +19,7 @@ from rtk2.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
+    DEFAULT_RESPONSE_BUDGET,
     DEFAULT_TAIL_KEEP,
     FrozenPrefixStore,
     PrefixRewriter,
@@ -51,9 +52,17 @@ class Rtk2MitmAddon:
             min_messages=int(os.environ.get("RTK2_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
             min_chars=int(os.environ.get("RTK2_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
             extend_min=int(os.environ.get("RTK2_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+            response_budget=int(os.environ.get("RTK2_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"
-        self.stats = {"requests": 0, "rewritten": 0, "frozen_hits": 0, "raw_chars": 0, "out_chars": 0}
+        self.stats = {
+            "requests": 0,
+            "rewritten": 0,
+            "frozen_hits": 0,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "frozen_chars_saved": 0,
+        }
 
     def _record(self, entry: dict) -> None:
         try:
@@ -108,24 +117,26 @@ class Rtk2MitmAddon:
         # puts contents at top level. Support both.
         wrapper = body.get("request") if isinstance(body.get("request"), dict) else body
         contents = wrapper.get("contents")
-        c_chars = sum(len(json.dumps(m)) for m in contents) if isinstance(contents, list) else 0
-        self._debug(flow, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'} chars={c_chars}")
+        req_bytes = len(flow.request.raw_content)
+        self._debug(flow, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'} bytes={req_bytes}")
         if not isinstance(contents, list) or not contents:
             return
 
         result = self.rewriter.apply(contents)
         if result.get("skipped"):
-            self._debug(flow, f"skipped (n={result.get('messages')}, chars={c_chars})")
+            self._debug(flow, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
             return
 
         self.stats["requests"] += 1
         raw_chars, out_chars = result["raw_chars"], result["out_chars"]
+        prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
         if result["fresh"] or result["extended"]:
             self.stats["rewritten"] += 1
             self.stats["raw_chars"] += raw_chars
             self.stats["out_chars"] += out_chars
         else:
             self.stats["frozen_hits"] += 1
+            self.stats["frozen_chars_saved"] += prefix_saved_chars
 
         self._record({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -137,9 +148,10 @@ class Rtk2MitmAddon:
             "extended": result["extended"],
             "raw_chars": raw_chars,
             "out_chars": out_chars,
+            "prefix_saved_chars": prefix_saved_chars,
         })
         wrapper["contents"] = result["contents"]
-        flow.request.set_text(json.dumps(body))
+        flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
         flow.metadata["rtk2_mitm"] = True
 
 

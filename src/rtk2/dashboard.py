@@ -78,6 +78,11 @@ def collect_metrics(
     mitm_frozen_hits = sum(
         1 for ev in mitm_events if not ev.get("fresh") and not ev.get("extended")
     )
+    mitm_frozen_chars_saved = sum(
+        int(ev.get("prefix_saved_chars", 0))
+        for ev in mitm_events
+        if not ev.get("fresh") and not ev.get("extended")
+    )
     mitm_rewrites = sum(
         1 for ev in mitm_events if ev.get("fresh") or ev.get("extended")
     )
@@ -124,6 +129,7 @@ def collect_metrics(
             "raw_chars": mitm_raw_chars,
             "out_chars": mitm_out_chars,
             "chars_saved": mitm_chars_saved,
+            "frozen_chars_saved": mitm_frozen_chars_saved,
             "est_tokens_saved": mitm_tokens_saved,
             "recent": list(reversed(mitm_events[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
@@ -1606,7 +1612,7 @@ function render(d) {
     else if (r.extended) badge = '<span class="pill amber">extended</span>';
     const chars = (r.raw_chars || r.out_chars)
       ? `<span class="bytes-flow">${fmtNum(r.raw_chars)}<span class="bytes-arrow">→</span>${fmtNum(r.out_chars)}</span>`
-      : '<span class="muted">cached prefix</span>';
+      : (r.prefix_saved_chars ? `<span class="muted">reused −${fmtNum(r.prefix_saved_chars)}c</span>` : '<span class="muted">cached prefix</span>');
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
       <td class="mono num">${fmtNum(r.messages)} / ${fmtNum(r.boundary)}</td>
