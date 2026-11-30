@@ -1,0 +1,185 @@
+"""Tests for MITM response usage telemetry and request generationConfig shaping."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import unittest
+
+import tests._path  # noqa: F401
+from frostbyte.mitm_telemetry import (
+    SSEUsageCollector,
+    classify_turn_kind,
+    extract_usage_from_payload,
+    inspect_generation_config,
+    shape_generation_config,
+)
+
+
+class TestExtractUsage(unittest.TestCase):
+    def test_extracts_cloudcode_wrapped_usage_and_parts(self) -> None:
+        payload = {
+            "response": {
+                "modelVersion": "gemini-2.5-pro",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "thinking..."},
+                                {"functionCall": {"name": "read_file", "args": {"Path": "x"}}},
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 12000,
+                    "cachedContentTokenCount": 9500,
+                    "candidatesTokenCount": 140,
+                    "thoughtsTokenCount": 860,
+                    "totalTokenCount": 13000,
+                },
+            }
+        }
+        u = extract_usage_from_payload(payload)
+        self.assertIsNotNone(u)
+        assert u is not None
+        self.assertEqual(u["prompt_tokens"], 12000)
+        self.assertEqual(u["cached_tokens"], 9500)
+        self.assertEqual(u["candidates_tokens"], 140)
+        self.assertEqual(u["thoughts_tokens"], 860)
+        self.assertEqual(u["output_tokens"], 1000)
+        self.assertEqual(u["total_tokens"], 13000)
+        self.assertEqual(u["model_version"], "gemini-2.5-pro")
+        self.assertEqual(u["finish_reason"], "STOP")
+        self.assertTrue(u["has_function_call"])
+        self.assertTrue(u["has_thought_parts"])
+
+
+class TestSSEUsageCollector(unittest.TestCase):
+    def test_streams_plain_sse_chunks_without_mutation(self) -> None:
+        chunk1_obj = {
+            "response": {
+                "candidates": [{"content": {"parts": [{"thought": True, "text": "step 1"}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 10, "thoughtsTokenCount": 50},
+            }
+        }
+        chunk2_obj = {
+            "response": {
+                "modelVersion": "gemini-2.5-flash",
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "done"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "cachedContentTokenCount": 400,
+                    "candidatesTokenCount": 35,
+                    "thoughtsTokenCount": 120,
+                    "totalTokenCount": 655,
+                },
+            }
+        }
+        raw = (
+            f"data: {json.dumps(chunk1_obj)}\n\n"
+            f"data: {json.dumps(chunk2_obj)}\n\n"
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+
+        # Split arbitrarily mid-JSON line
+        parts = [raw[:27], raw[27:110], raw[110:]]
+        collector = SSEUsageCollector()
+        out = b"".join(collector.feed(p) for p in parts) + collector.feed(b"")
+        self.assertEqual(out, raw)
+
+        s = collector.summary()
+        self.assertEqual(s["prompt_tokens"], 500)
+        self.assertEqual(s["cached_tokens"], 400)
+        self.assertEqual(s["candidates_tokens"], 35)
+        self.assertEqual(s["thoughts_tokens"], 120)
+        self.assertEqual(s["output_tokens"], 155)
+        self.assertEqual(s["total_tokens"], 655)
+        self.assertEqual(s["finish_reason"], "STOP")
+        self.assertTrue(s["has_thought_parts"])
+
+    def test_streams_gzip_sse_passthrough_verbatim(self) -> None:
+        sse = (
+            b'data: {"usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 40, "thoughtsTokenCount": 200}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        compressed = gzip.compress(sse)
+        parts = [compressed[:15], compressed[15:35], compressed[35:]]
+        collector = SSEUsageCollector(content_encoding="gzip")
+        out = b"".join(collector.feed(p) for p in parts) + collector.feed(b"")
+        self.assertEqual(out, compressed)
+
+        s = collector.summary()
+        self.assertEqual(s["prompt_tokens"], 1000)
+        self.assertEqual(s["candidates_tokens"], 40)
+        self.assertEqual(s["thoughts_tokens"], 200)
+        self.assertEqual(s["output_tokens"], 240)
+
+    def test_non_streaming_json_response(self) -> None:
+        body = json.dumps({
+            "usageMetadata": {
+                "promptTokenCount": 300,
+                "candidatesTokenCount": 25,
+                "thoughtsTokenCount": 0,
+                "totalTokenCount": 325,
+            }
+        }).encode("utf-8")
+        s = SSEUsageCollector().feed_json_bytes(body)
+        self.assertEqual(s["prompt_tokens"], 300)
+        self.assertEqual(s["output_tokens"], 25)
+
+
+class TestTurnClassificationAndShaping(unittest.TestCase):
+    def test_classify_turn_kind(self) -> None:
+        self.assertEqual(classify_turn_kind([{"role": "user", "parts": [{"text": "fix bug"}]}]), "reasoning")
+        self.assertEqual(
+            classify_turn_kind([{"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"output": "ok"}}}]}]),
+            "routine_tool",
+        )
+        self.assertEqual(
+            classify_turn_kind([{"role": "user", "parts": [{"functionResponse": {"name": "run", "response": {"error": "exit code 1"}}}]}]),
+            "tool_error",
+        )
+
+    def test_shape_generation_config_noop_when_disabled(self) -> None:
+        wrapper = {"generationConfig": {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingBudget": 8192}}}
+        contents = [{"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"output": "ok"}}}]}]
+        res = shape_generation_config(wrapper, contents)
+        self.assertFalse(res["shaped"])
+        self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8192)
+
+    def test_adaptive_thinking_caps_routine_tool_only(self) -> None:
+        contents_routine = [{"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"output": "1: ok"}}}]}]
+        contents_user = [{"role": "user", "parts": [{"text": "design architecture"}]}]
+
+        w1 = {"generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}}
+        res1 = shape_generation_config(w1, contents_routine, adaptive_thinking=True, routine_thinking_budget=1024)
+        self.assertTrue(res1["shaped"])
+        self.assertEqual(w1["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1024)
+
+        w2 = {"generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}}
+        res2 = shape_generation_config(w2, contents_user, adaptive_thinking=True, routine_thinking_budget=1024)
+        self.assertFalse(res2["shaped"])
+        self.assertEqual(w2["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8192)
+
+    def test_adaptive_thinking_steps_down_thinking_level_and_caps_max_output(self) -> None:
+        contents = [{"role": "user", "parts": [{"functionResponse": {"name": "grep", "response": {"matches": 2}}}]}]
+        wrapper = {"generationConfig": {"maxOutputTokens": 16384, "thinkingConfig": {"thinkingLevel": "HIGH"}}}
+        res = shape_generation_config(
+            wrapper,
+            contents,
+            adaptive_thinking=True,
+            routine_thinking_budget=1024,
+            max_output_tokens_cap=4096,
+        )
+        self.assertTrue(res["shaped"])
+        self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM")
+        self.assertEqual(wrapper["generationConfig"]["maxOutputTokens"], 4096)
+        meta = inspect_generation_config(wrapper)
+        self.assertEqual(meta["thinking_level"], "MEDIUM")
+        self.assertEqual(meta["max_output_tokens"], 4096)
+
+
+if __name__ == "__main__":
+    unittest.main()

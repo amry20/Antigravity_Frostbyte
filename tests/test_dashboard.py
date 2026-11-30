@@ -48,6 +48,26 @@ class TestDashboard(unittest.TestCase):
         )
         (mitm_dir / "debug.jsonl").write_text("22:00:00 POST test :: ok\n", encoding="utf-8")
         (mitm_dir / "frozen_prefixes.json").write_text(json.dumps({"abc": {"len": 28, "messages": []}}), encoding="utf-8")
+        (mitm_dir / "usage.jsonl").write_text(
+            json.dumps({
+                "ts": "2026-11-30T15:00:05Z",
+                "host": "daily-cloudcode-pa.googleapis.com",
+                "path": "/v1internal:streamGenerateContent",
+                "model": "gemini-2.5-pro",
+                "status_code": 200,
+                "elapsed_ms": 950,
+                "turn_kind": "routine_tool",
+                "budget_shaped": True,
+                "prompt_tokens": 10000,
+                "cached_tokens": 8000,
+                "candidates_tokens": 200,
+                "thoughts_tokens": 600,
+                "output_tokens": 800,
+                "total_tokens": 10800,
+                "finish_reason": "STOP",
+            }) + "\n",
+            encoding="utf-8",
+        )
         return cfg, mitm_dir
 
     def test_collect_metrics_combines_cli_and_mitm(self) -> None:
@@ -61,6 +81,13 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(metrics["mitm"]["frozen_prefixes"], 1)
             self.assertEqual(len(metrics["cli"]["recent"]), 1)
             self.assertEqual(len(metrics["mitm"]["debug_tail"]), 1)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["turns"], 1)
+            self.assertEqual(out_u["output_tokens"], 800)
+            self.assertEqual(out_u["thoughts_tokens"], 600)
+            self.assertEqual(out_u["thoughts_share_pct"], 75.0)
+            self.assertEqual(out_u["cache_hit_pct"], 80.0)
+            self.assertEqual(out_u["budget_shaped_turns"], 1)
 
     def test_http_server_serves_html_and_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -85,6 +112,10 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn("prefers-reduced-motion", html)
                     self.assertIn('aria-live="polite"', html)
                     self.assertIn("[CACHE HIT]", html)
+                    self.assertIn('id="panel-output-usage"', html)
+                    self.assertIn('id="tbl-usage"', html)
+                    self.assertIn('id="u-output-tok"', html)
+                    self.assertIn('id="u-think-tok"', html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)

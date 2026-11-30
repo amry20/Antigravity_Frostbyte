@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import webbrowser
 from http import HTTPStatus
@@ -87,6 +88,26 @@ def collect_metrics(
         1 for ev in mitm_events if ev.get("fresh") or ev.get("extended")
     )
 
+    usage_events = _read_jsonl(m_dir / "usage.jsonl")
+    u_turns = len(usage_events)
+    u_prompt = sum(int(ev.get("prompt_tokens", 0)) for ev in usage_events)
+    u_cached = sum(int(ev.get("cached_tokens", 0)) for ev in usage_events)
+    u_candidates = sum(int(ev.get("candidates_tokens", 0)) for ev in usage_events)
+    u_thoughts = sum(int(ev.get("thoughts_tokens", 0)) for ev in usage_events)
+    u_output = sum(
+        int(ev.get("output_tokens", int(ev.get("candidates_tokens", 0)) + int(ev.get("thoughts_tokens", 0))))
+        for ev in usage_events
+    )
+    u_total = sum(int(ev.get("total_tokens", 0)) for ev in usage_events)
+    u_shaped = sum(1 for ev in usage_events if ev.get("budget_shaped"))
+    shaping_cfg = {
+        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
+        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0")),
+        "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "0")),
+    }
+
     frozen_count = 0
     frozen_path = m_dir / "frozen_prefixes.json"
     if frozen_path.is_file():
@@ -133,6 +154,22 @@ def collect_metrics(
             "est_tokens_saved": mitm_tokens_saved,
             "recent": list(reversed(mitm_events[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
+            "output_usage": {
+                "turns": u_turns,
+                "prompt_tokens": u_prompt,
+                "cached_tokens": u_cached,
+                "candidates_tokens": u_candidates,
+                "thoughts_tokens": u_thoughts,
+                "output_tokens": u_output,
+                "total_tokens": u_total,
+                "avg_output_per_turn": (u_output // u_turns) if u_turns else 0,
+                "avg_thoughts_per_turn": (u_thoughts // u_turns) if u_turns else 0,
+                "thoughts_share_pct": round((u_thoughts / u_output) * 100.0, 1) if u_output > 0 else 0.0,
+                "cache_hit_pct": round((u_cached / u_prompt) * 100.0, 1) if u_prompt > 0 else 0.0,
+                "budget_shaped_turns": u_shaped,
+                "shaping_config": shaping_cfg,
+                "recent": list(reversed(usage_events[-25:])),
+            },
         },
     }
 
@@ -698,6 +735,14 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   .swatch.cli { background: var(--accent); }
   .swatch.mitm { background: var(--purple); }
   .swatch.eff { background: var(--green); }
+  .swatch.think { background: var(--amber); }
+
+  .usage-stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
 
   .stat-tile-val {
     font-family: var(--mono);
@@ -1026,6 +1071,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
     .footer { padding: 12px 14px; }
     .span-3, .span-6 { grid-column: span 12; }
     .breakdown-stats { grid-template-columns: 1fr; }
+    .usage-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .v-sep { display: none; }
     .search-input, .search-input:focus { width: 140px; }
   }
@@ -1311,6 +1357,42 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="mitm-debug" class="logs mono" tabindex="0" aria-label="MITM debug log output">No debug logs yet.</div>
     </article>
+
+    <article id="panel-output-usage" class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Output &amp; Thinking Tokens</h2>
+          <span id="usage-count" class="panel-meta">0 turns</span>
+        </div>
+        <span id="shaping-badge" class="pill">Shaping: OFF</span>
+      </div>
+      <div class="panel-body" style="padding-bottom:8px;">
+        <div class="usage-stats">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch mitm"></span>Output Tokens</span>
+            <span id="u-output-tok" class="stat-tile-val">0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch think"></span>Thinking Tokens</span>
+            <span id="u-think-tok" class="stat-tile-val">0 (0%)</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch cli"></span>Avg Output / Turn</span>
+            <span id="u-avg-out" class="stat-tile-val">0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch eff"></span>Prompt Cache Read</span>
+            <span id="u-cache-pct" class="stat-tile-val">0%</span>
+          </div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Turn</th><th>Model</th><th class="num">Prompt / Cached</th><th class="num">Output (Text + Think)</th><th class="num">Latency</th></tr></thead>
+          <tbody id="tbl-usage"></tbody>
+        </table>
+      </div>
+    </article>
   </section>
 </main>
 
@@ -1371,8 +1453,9 @@ function setTab(tab, el) {
   const pCliTop = document.getElementById('panel-cli-top');
   const pMitmRec = document.getElementById('panel-mitm-recent');
   const pMitmLog = document.getElementById('panel-mitm-logs');
+  const pOutUsage = document.getElementById('panel-output-usage');
 
-  [pCliRec, pCliTop, pMitmRec, pMitmLog].forEach(p => {
+  [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => {
     p.classList.remove('is-hidden', 'span-4', 'span-5', 'span-7', 'span-8');
   });
 
@@ -1390,6 +1473,7 @@ function setTab(tab, el) {
     insights.classList.add('is-hidden');
     pMitmRec.classList.add('is-hidden');
     pMitmLog.classList.add('is-hidden');
+    pOutUsage.classList.add('is-hidden');
     pCliRec.classList.add('span-8');
     pCliTop.classList.add('span-4');
   } else {
@@ -1602,6 +1686,50 @@ function render(d) {
     `CLI ${cliSum.savings_percent || 0}% · MITM ${mitmEff}%`;
 
   renderSparkline((d.cli && d.cli.recent) || []);
+
+  // Output & Thinking usage telemetry
+  const outU = mitm.output_usage || {};
+  const sc = outU.shaping_config || {};
+  const shapeParts = [];
+  if (sc.adaptive_thinking) shapeParts.push(`adaptive:${sc.routine_thinking_budget || 1024}t`);
+  if (sc.thinking_budget_cap > 0) shapeParts.push(`thinkCap:${sc.thinking_budget_cap}`);
+  if (sc.max_output_tokens_cap > 0) shapeParts.push(`maxOut:${sc.max_output_tokens_cap}`);
+  const sb = document.getElementById('shaping-badge');
+  if (shapeParts.length) {
+    sb.className = 'pill green';
+    sb.textContent = 'Shaping: ' + shapeParts.join(' · ');
+  } else {
+    sb.className = 'pill';
+    sb.textContent = `Shaping: OFF (${fmtNum(outU.budget_shaped_turns || 0)} shaped)`;
+  }
+
+  document.getElementById('usage-count').textContent = `${fmtNum(outU.turns || 0)} turns`;
+  document.getElementById('u-output-tok').textContent =
+    `${fmtNum(outU.output_tokens || 0)} (${fmtNum(outU.candidates_tokens || 0)} text)`;
+  document.getElementById('u-think-tok').textContent =
+    `${fmtNum(outU.thoughts_tokens || 0)} (${outU.thoughts_share_pct || 0}%)`;
+  document.getElementById('u-avg-out').textContent = fmtNum(outU.avg_output_per_turn || 0);
+  document.getElementById('u-cache-pct').textContent = `${outU.cache_hit_pct || 0}%`;
+
+  const usageRows = outU.recent || [];
+  document.getElementById('tbl-usage').innerHTML = usageRows.map(r => {
+    const tk = String(r.turn_kind || 'reasoning');
+    let turnPill = `<span class="pill blue">${esc(tk)}</span>`;
+    if (tk === 'routine_tool') turnPill = '<span class="pill green">routine_tool</span>';
+    else if (tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
+    if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
+    const mdl = String(r.model || '-').replace(/^models\//, '');
+    const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}</span>`;
+    const outCell = `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
+    return `<tr>
+      <td class="mono">${esc(shortTime(r.ts))}</td>
+      <td>${turnPill}</td>
+      <td class="mono cmd-cell" title="${esc(mdl)}">${esc(mdl)}</td>
+      <td class="mono num">${promptCell}</td>
+      <td class="mono num">${outCell}</td>
+      <td class="mono num">${fmtNum(r.elapsed_ms)}ms</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="empty-cell">No LLM usage recorded yet.</td></tr>';
 
   // MITM recent
   const mitmRows = mitm.recent || [];

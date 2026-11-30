@@ -1,6 +1,6 @@
 # AntigravityFrostByte (`frostbyte`) — Project Memory
 
-Diperbarui: 2026-12-01. Status: aktif & teruji (`42/42` pytest pass).
+Diperbarui: 2026-12-01. Status: aktif & teruji (`51/51` pytest pass).
 
 ## Apa ini
 Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** untuk agent Antigravity/Gemini CLI. Tujuan: menahan pertumbuhan token context dengan mengondensasi output tool **sebelum** masuk context, bukan memangkas rules.
@@ -29,7 +29,8 @@ hook PreToolUse (frostbyte) → tangkap run_command, view_file, read_url_content
 ## Keputusan teknis
 - Bahasa: **Python 3.11** (single-window supervisor `frostbyte serve` memakai Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` untuk mematikan `mitmdump` & Web UI saat CMD ditutup).
 - **MITM Prefix Summarizer (V1)**: `mitm_summarizer.py` memakai `select_key_lines()` (template dedup `[×N]` + TF-IDF/signal + MMR `λ=0.7`), frozen prefix `FrozenPrefixStore` (`max_entries=24`, mendukung `n < 3` per-part & cache JSON per-entry), batching anti-cache-miss (`extend_min=28`, `extend_min_chars=24000`), budget `900` chars untuk read-code tools (`read_file`/`view_file`/`sqz_read_file`/`get_code_snippet`), serta `tools/bench_mitm.py`.
-- **CLI Cache & UI**: `cache.py` mendukung regex/argumen berkutip (`_strip_safe_quoted`); `dashboard.py` (`127.0.0.1:8787`) menampilkan CLI + MITM metrics, breakdown, dan Savings Pulse.
+- **CLI Cache & UI**: `cache.py` mendukung regex/argumen berkutip (`_strip_safe_quoted`); `dashboard.py` (`127.0.0.1:8787`) menampilkan CLI + MITM metrics, breakdown, Savings Pulse, dan **Output & Thinking Tokens** (`usage.jsonl`).
+- **Output & Thinking Token Controls**: `mitm_telemetry.py` + `frostbyte_mitm_addon.py` menangkap `usageMetadata` secara pass-through (`response.stream` SSE / JSON) ke `%LOCALAPPDATA%\frostbyte\mitm\usage.jsonl`, melakukan klasifikasi turn (`routine_tool` / `tool_error` / `reasoning`), serta menyediakan budget shaping opt-in (`FROSTBYTE_MITM_ADAPTIVE_THINKING`, `FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET`, `FROSTBYTE_MITM_THINKING_BUDGET`, `FROSTBYTE_MITM_MAX_OUTPUT_TOKENS`); `plugin/rules/AGENTS.md` menambahkan pedoman output ringkas & batching tool call.
 - Hook plugin ditaruh di `~\.gemini\config\plugins\frostbyte\` (format hook + rules standar, client-agnostic: Gemini CLI & Antigravity).
 - `rtk.exe` lama (winget rtk-ai) masih ada di mesin dan tidak dihapus — bisa jadi pembanding benchmark.
 

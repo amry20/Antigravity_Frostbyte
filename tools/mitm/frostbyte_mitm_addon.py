@@ -25,6 +25,11 @@ from frostbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
 )
+from frostbyte.mitm_telemetry import (
+    SSEUsageCollector,
+    inspect_generation_config,
+    shape_generation_config,
+)
 
 TARGET_HOSTS = {
     "generativelanguage.googleapis.com",
@@ -57,6 +62,16 @@ class FrostByteMitmAddon:
             response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"
+        self.usage_path = d / "usage.jsonl"
+        self.adaptive_thinking = os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self.routine_thinking_budget = int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024"))
+        self.thinking_budget_cap = int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0"))
+        self.max_output_tokens_cap = int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "0"))
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -66,13 +81,19 @@ class FrostByteMitmAddon:
             "frozen_chars_saved": 0,
         }
 
-    def _record(self, entry: dict) -> None:
+    def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
-            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.ledger_path.open("a", encoding="utf-8") as fh:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+    def _record(self, entry: dict) -> None:
+        self._append_jsonl(self.ledger_path, entry)
+
+    def _record_usage(self, entry: dict) -> None:
+        self._append_jsonl(self.usage_path, entry)
 
     def _debug(self, flow: http.HTTPFlow, msg: str) -> None:
         try:
@@ -124,37 +145,134 @@ class FrostByteMitmAddon:
         if not isinstance(contents, list) or not contents:
             return
 
+        gen_cfg_before = inspect_generation_config(wrapper)
+        model_name = str(body.get("model") or wrapper.get("model") or "")
+        self._debug(
+            flow,
+            f"model={model_name or '-'} gen_cfg keys={gen_cfg_before['keys']} "
+            f"tb={gen_cfg_before['thinking_budget']} tl={gen_cfg_before['thinking_level']} "
+            f"maxOut={gen_cfg_before['max_output_tokens']}",
+        )
+
+        shaping = shape_generation_config(
+            wrapper,
+            contents,
+            adaptive_thinking=self.adaptive_thinking,
+            routine_thinking_budget=self.routine_thinking_budget,
+            thinking_budget_cap=self.thinking_budget_cap,
+            max_output_tokens_cap=self.max_output_tokens_cap,
+        )
+        if shaping["shaped"]:
+            self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
+
         result = self.rewriter.apply(contents)
-        if result.get("skipped"):
+        rewritten_applied = not result.get("skipped")
+        if not rewritten_applied:
             self._debug(flow, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
-            return
-
-        self.stats["requests"] += 1
-        raw_chars, out_chars = result["raw_chars"], result["out_chars"]
-        prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
-        if result["fresh"] or result["extended"]:
-            self.stats["rewritten"] += 1
-            self.stats["raw_chars"] += raw_chars
-            self.stats["out_chars"] += out_chars
         else:
-            self.stats["frozen_hits"] += 1
-            self.stats["frozen_chars_saved"] += prefix_saved_chars
+            self.stats["requests"] += 1
+            raw_chars, out_chars = result["raw_chars"], result["out_chars"]
+            prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
+            if result["fresh"] or result["extended"]:
+                self.stats["rewritten"] += 1
+                self.stats["raw_chars"] += raw_chars
+                self.stats["out_chars"] += out_chars
+            else:
+                self.stats["frozen_hits"] += 1
+                self.stats["frozen_chars_saved"] += prefix_saved_chars
 
-        self._record({
+            self._record({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": host,
+                "path": path.split("?")[0],
+                "messages": result["messages"],
+                "boundary": result["boundary"],
+                "fresh": result["fresh"],
+                "extended": result["extended"],
+                "raw_chars": raw_chars,
+                "out_chars": out_chars,
+                "prefix_saved_chars": prefix_saved_chars,
+            })
+            wrapper["contents"] = result["contents"]
+            flow.metadata["frostbyte_mitm"] = True
+
+        if rewritten_applied or shaping["shaped"]:
+            flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+
+        flow.metadata["frostbyte_req"] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "host": host,
             "path": path.split("?")[0],
-            "messages": result["messages"],
-            "boundary": result["boundary"],
-            "fresh": result["fresh"],
-            "extended": result["extended"],
-            "raw_chars": raw_chars,
-            "out_chars": out_chars,
-            "prefix_saved_chars": prefix_saved_chars,
-        })
-        wrapper["contents"] = result["contents"]
-        flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
-        flow.metadata["frostbyte_mitm"] = True
+            "model": model_name,
+            "messages": len(contents),
+            "req_bytes": req_bytes,
+            "turn_kind": shaping["turn_kind"],
+            "budget_shaped": shaping["shaped"],
+            "shaping_reason": shaping["reason"],
+            "thinking_budget_req": shaping["thinking_budget"],
+            "thinking_level_req": shaping["thinking_level"],
+            "max_output_tokens_req": shaping["max_output_tokens"],
+            "mitm_rewritten": rewritten_applied,
+            "start_mono": time.monotonic(),
+        }
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        req_meta = flow.metadata.get("frostbyte_req")
+        if not isinstance(req_meta, dict) or flow.response is None:
+            return
+        ctype = flow.response.headers.get("content-type", "").lower()
+        cenc = flow.response.headers.get("content-encoding", "")
+        if "text/event-stream" in ctype or "streamgeneratecontent" in req_meta["path"].lower():
+            collector = SSEUsageCollector(content_encoding=cenc)
+            flow.metadata["frostbyte_sse"] = collector
+            flow.response.stream = collector.feed
+
+    def response(self, flow: http.HTTPFlow) -> None:
+        req_meta = flow.metadata.get("frostbyte_req")
+        if not isinstance(req_meta, dict) or flow.response is None:
+            return
+        collector = flow.metadata.get("frostbyte_sse")
+        if isinstance(collector, SSEUsageCollector):
+            usage = collector.summary()
+        else:
+            cenc = flow.response.headers.get("content-encoding", "")
+            usage = SSEUsageCollector(content_encoding=cenc).feed_json_bytes(flow.response.raw_content or b"")
+
+        elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
+        entry = {
+            "ts": req_meta["ts"],
+            "host": req_meta["host"],
+            "path": req_meta["path"],
+            "model": usage.get("model_version") or req_meta["model"],
+            "status_code": int(flow.response.status_code),
+            "elapsed_ms": elapsed_ms,
+            "messages": req_meta["messages"],
+            "turn_kind": req_meta["turn_kind"],
+            "budget_shaped": req_meta["budget_shaped"],
+            "shaping_reason": req_meta["shaping_reason"],
+            "thinking_budget_req": req_meta["thinking_budget_req"],
+            "thinking_level_req": req_meta["thinking_level_req"],
+            "max_output_tokens_req": req_meta["max_output_tokens_req"],
+            "mitm_rewritten": req_meta["mitm_rewritten"],
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": usage["cached_tokens"],
+            "candidates_tokens": usage["candidates_tokens"],
+            "thoughts_tokens": usage["thoughts_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "total_tokens": usage["total_tokens"],
+            "finish_reason": usage["finish_reason"],
+            "has_function_call": usage["has_function_call"],
+            "has_thought_parts": usage["has_thought_parts"],
+            "response_bytes": usage["response_bytes"],
+        }
+        self._record_usage(entry)
+        self._debug(
+            flow,
+            f"usage status={entry['status_code']} turn={entry['turn_kind']} "
+            f"prompt={entry['prompt_tokens']} cached={entry['cached_tokens']} "
+            f"out={entry['candidates_tokens']} thoughts={entry['thoughts_tokens']} "
+            f"ms={elapsed_ms}",
+        )
 
 
 addons = [FrostByteMitmAddon()]
