@@ -28,7 +28,7 @@ hook PreToolUse (frostbyte) → tangkap run_command, view_file, read_url_content
 
 ## Keputusan teknis
 - Bahasa: **Python 3.11** (single-window supervisor `frostbyte serve` memakai Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` untuk mematikan `mitmdump` & Web UI saat CMD ditutup).
-- **MITM Prefix Summarizer (V1)**: `mitm_summarizer.py` memakai `select_key_lines()` (template dedup `[×N]` + TF-IDF/signal + MMR `λ=0.7`), frozen prefix `FrozenPrefixStore` (mendukung `n < 3` per-part & cache JSON per-entry), budget `900` chars untuk read-code tools (`read_file`/`view_file`/`sqz_read_file`/`get_code_snippet`), serta `tools/bench_mitm.py` untuk replay benchmark offline (`-78.0%` Log/CLI/Text, `p95=38.34ms`).
+- **MITM Prefix Summarizer (V1)**: `mitm_summarizer.py` memakai `select_key_lines()` (template dedup `[×N]` + TF-IDF/signal + MMR `λ=0.7`), frozen prefix `FrozenPrefixStore` (`max_entries=24`, mendukung `n < 3` per-part & cache JSON per-entry), batching anti-cache-miss (`extend_min=28`, `extend_min_chars=24000`), budget `900` chars untuk read-code tools (`read_file`/`view_file`/`sqz_read_file`/`get_code_snippet`), serta `tools/bench_mitm.py`.
 - **CLI Cache & UI**: `cache.py` mendukung regex/argumen berkutip (`_strip_safe_quoted`); `dashboard.py` (`127.0.0.1:8787`) menampilkan CLI + MITM metrics, breakdown, dan Savings Pulse.
 - Hook plugin ditaruh di `~\.gemini\config\plugins\frostbyte\` (format hook + rules standar, client-agnostic: Gemini CLI & Antigravity).
 - `rtk.exe` lama (winget rtk-ai) masih ada di mesin dan tidak dihapus — bisa jadi pembanding benchmark.

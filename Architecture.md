@@ -63,11 +63,11 @@ Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
 
 ### Frozen Prefix & Prompt Cache Stability (`FrozenPrefixStore` + `PrefixRewriter`)
 - **Content-anchored hashing (`prefix_hashes`)**: SHA-256 chain hash over `contents[0..k-1]`.
-- **Batched boundary extension (`extend_min = 8`)**:
-  - While `target - k < 8`, serves the exact frozen prefix (`frozen hit`) so server-side prompt cache remains hot across turns and records `prefix_saved_chars`.
-  - Once `>= 8` new non-tail messages accumulate, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
+- **Batched boundary extension (`extend_min = 28`, `extend_min_chars = 24,000`)**:
+  - While `target - k < 28` or the raw delta in `contents[k:target]` is below `24,000` chars, serves the exact frozen prefix (`frozen hit`) so server-side prompt cache remains hot across turns and records `prefix_saved_chars`.
+  - Once `>= 28` new non-tail messages and `>= 24,000` delta chars accumulate, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
 - **Single/two-message large payloads (`n < 3`, `>= 24,000` chars)**: `_apply_parts_frozen()` freezes `parts[:cutoff]` using seeded part hashes (`seed=b"parts\x00"`), keeping `n=1`/`n=2` subagent or giant-turn prefixes byte-stable across growth.
-- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 48`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `Rtk2MitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
+- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 24`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `FrozenByteMitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
 
 ---
 

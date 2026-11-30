@@ -66,7 +66,7 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Optional semantic fallback**: Enable `FROSTBYTE_LLM=1` with `GEMINI_API_KEY` for Gemini Flash fallback on oversized unstructured dumps (strict timeout + fail-open).
 
 ### Layer 2 — MITM Prefix Summarizer
-- **Byte-identical prompt cache preservation**: Chain-hashes conversation prefixes (`0..k`) and freezes rewritten segments in `frozen_prefixes.json`. Boundaries advance in batches (`extend_min = 8`), yielding repeated **`frozen hit`** responses so upstream prompt caching stays hot.
+- **Byte-identical prompt cache preservation**: Chain-hashes conversation prefixes (`0..k`) and freezes rewritten segments in `frozen_prefixes.json`. Boundaries advance in batches (`extend_min = 28`, `extend_min_chars = 24000`), yielding repeated **`frozen hit`** responses so upstream prompt caching stays hot.
 - **Single/two-turn large payload support (`n < 3`)**: Seeded part-level prefix freezing keeps giant single-turn payloads stable across appended parts.
 - **V1 `select_key_lines()` pipeline (`O(n·K)`)**: Normalizes timestamps, UUIDs, hex tokens, and numbers to fold `"differ-by-one-number"` spam into `[×N]`, scores rare terms + error/summary signals, and packs non-redundant lines via deterministic MMR (`λ = 0.7`) in chronological order.
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
@@ -164,7 +164,8 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 | `FROSTBYTE_MITM_TAIL_KEEP` | `12` | Number of newest messages preserved verbatim |
 | `FROSTBYTE_MITM_MIN_MESSAGES` | `20` | Minimum message count before prefix rewriting activates |
 | `FROSTBYTE_MITM_MIN_CHARS` | `24000` | Minimum payload size to trigger dynamic rewriting even when `n < 20` |
-| `FROSTBYTE_MITM_EXTEND_MIN` | `8` | Minimum new messages before advancing the frozen prefix boundary |
+| `FROSTBYTE_MITM_EXTEND_MIN` | `28` | Minimum new messages before advancing the frozen prefix boundary |
+| `FROSTBYTE_MITM_EXTEND_MIN_CHARS` | `24000` | Minimum raw delta chars required before invalidating the frozen prefix cache |
 | `FROSTBYTE_MITM_RESPONSE_BUDGET` | `400` | Max condensed chars for non-read tool responses (`900` for file-read tools) |
 
 ---

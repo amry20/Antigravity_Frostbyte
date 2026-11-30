@@ -38,7 +38,8 @@ DEFAULT_TAIL_KEEP = 12
 DEFAULT_MIN_MESSAGES = 20
 DEFAULT_MIN_CHARS = 24_000
 DEFAULT_TAIL_PARTS = 2
-DEFAULT_EXTEND_MIN = 8
+DEFAULT_EXTEND_MIN = 28
+DEFAULT_EXTEND_MIN_CHARS = 24_000  # minimum raw delta chars before invalidating frozen prefix cache
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
@@ -333,7 +334,7 @@ def summarize_segment(
 class FrozenPrefixStore:
     """Persisted prefix rewrites: prefix_hash -> {"len": k, "messages": [...]}."""
 
-    def __init__(self, path: Path, max_entries: int = 48) -> None:
+    def __init__(self, path: Path, max_entries: int = 24) -> None:
         self.path = path
         self.max_entries = max_entries
         self._data: dict[str, dict] = {}
@@ -406,6 +407,7 @@ class PrefixRewriter:
         min_messages: int = DEFAULT_MIN_MESSAGES,
         min_chars: int = DEFAULT_MIN_CHARS,
         extend_min: int = DEFAULT_EXTEND_MIN,
+        extend_min_chars: int = DEFAULT_EXTEND_MIN_CHARS,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         response_budget: int = DEFAULT_RESPONSE_BUDGET,
         condense_fn: Condenser | None = None,
@@ -415,6 +417,7 @@ class PrefixRewriter:
         self.min_messages = min_messages
         self.min_chars = min_chars
         self.extend_min = extend_min
+        self.extend_min_chars = extend_min_chars
         self.text_threshold = text_threshold
         self.response_budget = response_budget
         self.condense_fn = condense_fn
@@ -622,7 +625,14 @@ class PrefixRewriter:
             stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
             return {"contents": best["messages"] + contents[k:], **stats}
 
-        # Boundary can advance only in extend_min-sized steps (one cache miss each).
+        if self.extend_min_chars > 0:
+            delta_raw = sum(len(_dumps(m)) for m in contents[k:target])
+            if delta_raw < self.extend_min_chars:
+                saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+                stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
+                return {"contents": best["messages"] + contents[k:], **stats}
+
+        # Boundary advances only when both message count and char delta exceed thresholds.
         seg, raw, out = self._rewrite(contents[k:target])
         combined = best["messages"] + seg
         total_raw = int(best.get("raw_chars", 0)) + raw

@@ -17,6 +17,7 @@ from mitmproxy import http
 
 from frostbyte.mitm_summarizer import (
     DEFAULT_EXTEND_MIN,
+    DEFAULT_EXTEND_MIN_CHARS,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
     DEFAULT_RESPONSE_BUDGET,
@@ -52,6 +53,7 @@ class FrostByteMitmAddon:
             min_messages=int(os.environ.get("FROSTBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
             min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
             extend_min=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+            extend_min_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN_CHARS", DEFAULT_EXTEND_MIN_CHARS)),
             response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"

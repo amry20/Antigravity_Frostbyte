@@ -98,7 +98,7 @@ class TestPrefixStability(unittest.TestCase):
 
     def test_boundary_extends_only_after_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw = self._rewriter(tmp, tail_keep=2, min_messages=6, extend_min=10)
+            rw = self._rewriter(tmp, tail_keep=2, min_messages=6, extend_min=10, extend_min_chars=0)
             hist = fixed_history(8)
             b1 = rw.apply(hist)["boundary"]
             # +2 turns: below extend_min -> boundary must not move.
@@ -109,6 +109,19 @@ class TestPrefixStability(unittest.TestCase):
             hist += fixed_history(8)[1:]
             r3 = rw.apply(hist)
             self.assertGreater(r3["boundary"], b1)
+
+    def test_boundary_holds_below_extend_min_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, tail_keep=2, min_messages=6, extend_min=4, extend_min_chars=24_000)
+            hist = fixed_history(8)
+            r1 = rw.apply(hist)
+            b1 = r1["boundary"]
+            # Append 6 small messages (>= extend_min=4, but total delta < 24k chars)
+            small_extra = [{"role": "user", "parts": [{"text": "ok"}]} for _ in range(6)]
+            r2 = rw.apply(hist + small_extra)
+            self.assertEqual(r2["boundary"], b1)
+            self.assertFalse(r2["extended"])
+            self.assertFalse(r2["fresh"])
 
     def test_store_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
