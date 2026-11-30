@@ -18,13 +18,14 @@ _SKIP_CMD_RE = re.compile(
     r"rtk2(?:\.exe)?\b"
     r"|python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+rtk2\b"
     r"|(?:vim|nvim|vi|nano|emacs|less|more|top|htop|btop|ssh|watch)\b"
+    r"|(?:python|python3|node|irb|ghci|pwsh|powershell|cmd|bash|sh|zsh)\s*$"
     r"|cd(?:\s|$)"
     r")",
     re.IGNORECASE,
 )
 
 _INTERACTIVE_FLAG_RE = re.compile(
-    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bRTK2_BYPASS\s*=\s*1\b)"
+    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bRTK2_BYPASS\s*=\s*1\b)"
 )
 
 
@@ -120,10 +121,10 @@ def process_hook_payload(
             },
         }
 
-    if tool_name == "view_file" and cfg.guard_reads:
-        abs_path = str(args.get("AbsolutePath", "")).strip()
-        start_line = args.get("StartLine")
-        end_line = args.get("EndLine")
+    if tool_name in {"view_file", "read_file", "open_file", "sqz_read_file"} and cfg.guard_reads:
+        abs_path = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
+        start_line = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+        end_line = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
         if isinstance(start_line, int) and isinstance(end_line, int):
             if end_line - start_line + 1 <= cfg.guard_read_max_lines:
                 return {"decision": "allow"}

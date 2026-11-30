@@ -53,19 +53,26 @@ def execute_raw_command(
     *,
     cwd: str | None = None,
     shell_mode: str = "auto",
+    timeout: float | None = None,
 ) -> tuple[int, str]:
     """Execute a command and return (exit_code, combined_output)."""
     argv = _build_shell_argv(cmd, shell_mode=shell_mode)
-    proc = subprocess.run(
-        argv,
-        cwd=cwd or None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return proc.returncode, proc.stdout or ""
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=cwd or None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or "" if isinstance(exc.stdout, str) else ""
+        timeout_msg = f"\n[rtk2: command timed out after {timeout} seconds]\n"
+        return 124, partial + timeout_msg
 
 
 def run_wrapped_command(

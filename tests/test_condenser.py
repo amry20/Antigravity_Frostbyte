@@ -23,6 +23,21 @@ class TestCondenser(unittest.TestCase):
         raw = "\x1b[32mBuilding\x1b[0m\n10%\r50%\r100% done\n"
         self.assertEqual(strip_ansi(raw), "Building\n100% done\n")
 
+    def test_strip_powershell_clixml(self) -> None:
+        raw = (
+            "Directory: D:\\test\n"
+            "#< CLIXML\n"
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">"
+            "<Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Object</T></TN><MS><PR N=\"Record\"><AV>Preparing</AV></PR></MS></Obj>"
+            "<S S=\"Error\">ParserError: syntax error_x000D__x000A_</S>"
+            "</Objs>"
+        )
+        cleaned = strip_ansi(raw)
+        self.assertNotIn("CLIXML", cleaned)
+        self.assertNotIn("<Objs", cleaned)
+        self.assertIn("ParserError: syntax error", cleaned)
+        self.assertIn("Directory: D:\\test", cleaned)
+
     def test_dedup_consecutive_lines_and_whitespace(self) -> None:
         lines = ["tick"] * 25 + ["", "", "", "", "finished"]
         raw = "\n".join(lines)

@@ -14,6 +14,12 @@ _ANSI_RE = re.compile(
     r"|\x1b[@-Z\\-_]"
 )
 
+# PowerShell CLIXML stream pattern
+_CLIXML_HEADER_RE = re.compile(r"^#<\s*CLIXML\b", re.IGNORECASE)
+_CLIXML_TAG_RE = re.compile(r"<[^>]+>")
+_CLIXML_HEX_ESCAPE_RE = re.compile(r"_x[0-9a-fA-F]{4}_")
+
+
 _SIGNAL_RE = re.compile(
     r"(?i)"
     r"(?:\b(?:error|err|fatal|panic|exception|traceback|failed|failure|assert(?:ion)?error|"
@@ -46,8 +52,52 @@ class CondenseResult:
     condensed: bool
 
 
+def _decode_clixml_escapes(match: re.Match[str]) -> str:
+    code = int(match.group(0)[2:6], 16)
+    return chr(code)
+
+
+def strip_clixml(text: str) -> str:
+    """Extract human-readable error/output streams from PowerShell CLIXML XML wrappers."""
+    if "#< CLIXML" not in text and "#<CLIXML" not in text:
+        return text
+
+    lines: list[str] = []
+    in_clixml = False
+    for line in text.splitlines():
+        if _CLIXML_HEADER_RE.match(line.strip()):
+            in_clixml = True
+            continue
+        if in_clixml:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # Extract text from error strings <S S="Error">...</S> or warning <S S="Warning">
+            error_matches = re.findall(r'<S\s+S="(?:Error|Warning|Information)">([^<]*)</S>', line, re.IGNORECASE)
+            if error_matches:
+                for chunk in error_matches:
+                    decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, chunk)
+                    for sub in decoded.splitlines():
+                        if sub.strip():
+                            lines.append(sub.strip())
+                continue
+            # If line is purely XML tags or progress records, discard
+            if line.startswith("<") and line.endswith(">"):
+                continue
+            # Strip residual tags if any mixed content
+            cleaned = _CLIXML_TAG_RE.sub("", line).strip()
+            if cleaned:
+                decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, cleaned)
+                lines.append(decoded)
+        else:
+            lines.append(line)
+
+    return "\n".join(lines)
+
+
 def strip_ansi(text: str) -> str:
     """Strip ANSI escape sequences and collapse carriage-return progress overwrites."""
+    text = strip_clixml(text)
     no_ansi = _ANSI_RE.sub("", text)
     normalized = no_ansi.replace("\r\n", "\n")
     if "\r" not in normalized:

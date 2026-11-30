@@ -38,6 +38,9 @@ class TestHookContract(unittest.TestCase):
             ("python -m rtk2 exec -- ls", False),
             ("vim README.md", False),
             ("tail -f app.log", False),
+            ("python", False),
+            ("node", False),
+            ("docker run -it ubuntu bash", False),
             ("npm run dev", True),
         ]:
             payload = {
@@ -82,6 +85,20 @@ class TestHookContract(unittest.TestCase):
                 payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
             )
             self.assertEqual(res_ranged, {"decision": "allow"})
+
+            # Guard enabled on read_file with Path arg: deny with rtk2 read hint
+            read_payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": str(big_file)},
+                },
+            }
+            res_read_file = process_hook_payload(
+                read_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_read_file["decision"], "deny")
+            self.assertIn("rtk2 read", res_read_file["reason"])
 
     def test_bom_and_malformed_stdin_fail_open(self) -> None:
         bom_payload = "\ufeff" + json.dumps(

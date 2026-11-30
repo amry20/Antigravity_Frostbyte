@@ -61,6 +61,16 @@ class Rtk2MitmAddon:
         except OSError:
             pass
 
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        """Log every request host+path for diagnostics (small, append-only)."""
+        try:
+            seen = _data_dir() / "seen_paths.jsonl"
+            seen.parent.mkdir(parents=True, exist_ok=True)
+            with seen.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%H:%M:%S')} {flow.request.method} {flow.request.pretty_host}{flow.request.path.split('?')[0]}\n")
+        except OSError:
+            pass
+
     def request(self, flow: http.HTTPFlow) -> None:
         host = flow.request.pretty_host
         if host not in TARGET_HOSTS:
@@ -69,19 +79,24 @@ class Rtk2MitmAddon:
         if not any(hint in path for hint in CONTENT_PATH_HINTS):
             return
         ctype = flow.request.headers.get("content-type", "")
+        self._debug(flow, f"matched host+path ctype={ctype!r} len={len(flow.request.raw_content)}")
         if "json" not in ctype:
             return
         try:
             body = json.loads(flow.request.get_text())
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError) as e:
+            self._debug(flow, f"json parse failed: {e}")
             return
         if not isinstance(body, dict):
+            self._debug(flow, f"body not dict: {type(body)}")
             return
+        self._debug(flow, f"body keys: {sorted(body.keys())[:15]}")
         # Antigravity/CloudCode wraps the payload under `request` (per 9router
         # src/mitm: format detection via body.request.contents); Gemini API
         # puts contents at top level. Support both.
         wrapper = body.get("request") if isinstance(body.get("request"), dict) else body
         contents = wrapper.get("contents")
+        self._debug(flow, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'}")
         if not isinstance(contents, list) or not contents:
             return
 

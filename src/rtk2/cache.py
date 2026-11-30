@@ -17,8 +17,14 @@ _IDEMPOTENT_RE = re.compile(
     r"|pwd(?:\s|$)"
     r"|which\s+"
     r"|where(?:\.exe)?\s+"
+    r"|rg(?:\s|$)"
+    r"|grep(?:\s|$)"
+    r"|cat(?:\s|$)"
+    r"|head(?:\s|$)"
+    r"|tail(?:\s|$)"
     r"|Get-ChildItem(?:\s|$)"
     r"|Get-Location(?:\s|$)"
+    r"|Get-Content(?:\s|$)"
     r"|(?:python|python3|node|uv|rtk|rtk2|git|rustc|cargo|go)\s+--version"
     r")",
     re.IGNORECASE,
