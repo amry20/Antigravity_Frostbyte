@@ -32,7 +32,7 @@ TARGET_HOSTS = {
 }
 # RPC paths that carry conversation history (Antigravity/CloudCode uses
 # v1internal:generateContent / :streamGenerateContent on cloudcode-pa hosts).
-CONTENT_PATH_HINTS = ("generateContent", "sendMessage")
+CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
 
 
 def _data_dir() -> Path:
@@ -61,6 +61,15 @@ class Rtk2MitmAddon:
         except OSError:
             pass
 
+    def _debug(self, flow: http.HTTPFlow, msg: str) -> None:
+        try:
+            dbg = _data_dir() / "debug.jsonl"
+            dbg.parent.mkdir(parents=True, exist_ok=True)
+            with dbg.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%H:%M:%S')} {flow.request.method} {flow.request.pretty_host}{flow.request.path.split('?')[0][:60]} :: {msg}\n")
+        except OSError:
+            pass
+
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         """Log every request host+path for diagnostics (small, append-only)."""
         try:
@@ -76,11 +85,12 @@ class Rtk2MitmAddon:
         if host not in TARGET_HOSTS:
             return
         path = flow.request.path
-        if not any(hint in path for hint in CONTENT_PATH_HINTS):
+        path_lower = path.lower()
+        if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
             return
         ctype = flow.request.headers.get("content-type", "")
         self._debug(flow, f"matched host+path ctype={ctype!r} len={len(flow.request.raw_content)}")
-        if "json" not in ctype:
+        if "json" not in ctype.lower():
             return
         try:
             body = json.loads(flow.request.get_text())
