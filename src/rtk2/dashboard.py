@@ -131,188 +131,1214 @@ def collect_metrics(
     }
 
 
-_DASHBOARD_HTML = """<!DOCTYPE html>
+_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Super RTK (rtk2) — Live Monitor</title>
+<title>Super RTK (rtk2) Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <style>
   :root {
-    --bg: #0b1020;
-    --panel: #131a2e;
-    --panel-alt: #18223d;
-    --border: #253256;
-    --text: #e6ecff;
-    --muted: #93a3c8;
+    color-scheme: dark;
+    --bg: #090d16;
+    --bg-topbar: rgba(9, 13, 22, 0.88);
+    --surface: #0f1523;
+    --surface-2: #151e30;
+    --surface-hover: rgba(148, 163, 184, 0.06);
+    --surface-inset: #0b101b;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
     --accent: #38bdf8;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --red: #f87171;
+    --accent-soft: rgba(56, 189, 248, 0.12);
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.12);
     --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.12);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.12);
+    --red: #ef4444;
+    --red-soft: rgba(239, 68, 68, 0.12);
+    --grid-line: rgba(148, 163, 184, 0.10);
+    --ring: rgba(56, 189, 248, 0.45);
+    --radius: 10px;
+    --radius-sm: 7px;
+    --sans: 'Fira Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --mono: 'Fira Code', ui-monospace, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
   }
-  * { box-sizing: border-box; }
-  body {
+
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fa;
+    --bg-topbar: rgba(255, 255, 255, 0.90);
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --surface-hover: rgba(15, 23, 42, 0.035);
+    --surface-inset: #f8fafc;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --accent: #0284c7;
+    --accent-soft: rgba(2, 132, 199, 0.10);
+    --green: #16a34a;
+    --green-soft: rgba(22, 163, 74, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --grid-line: rgba(15, 23, 42, 0.08);
+    --ring: rgba(2, 132, 199, 0.35);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    padding: 0;
+    width: 100%;
+    min-height: 100%;
     background: var(--bg);
     color: var(--text);
-    line-height: 1.45;
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }
-  .wrap { max-width: 1280px; margin: 0 auto; padding: 20px; }
-  header {
-    display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
-    justify-content: space-between; margin-bottom: 20px;
-    padding-bottom: 14px; border-bottom: 1px solid var(--border);
-  }
-  .title { display: flex; align-items: center; gap: 12px; }
-  .title h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
-  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted);
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.off { background: var(--red); }
-  .controls { display: flex; gap: 8px; align-items: center; }
-  button {
-    background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
-    padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
-  }
-  button:hover { border-color: var(--accent); }
-  button.active { background: rgba(56,189,248,0.14); border-color: var(--accent); color: var(--accent); }
 
-  .kpis {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 14px; margin-bottom: 20px;
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 100;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--accent);
+    color: #06121e;
+    font-weight: 600;
+    text-decoration: none;
   }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  .skip-link:focus { left: 16px; }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
   }
-  .card-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .card-val { font-size: 28px; font-weight: 700; margin: 6px 0 4px; color: var(--text); }
-  .card-sub { font-size: 12px; color: var(--muted); }
-  .val-accent { color: var(--accent); }
-  .val-green { color: var(--green); }
-  .val-purple { color: var(--purple); }
 
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+  .mono {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
 
+  /* Full-width Sticky Top Command Bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    width: 100%;
+    min-height: 56px;
+    padding: 8px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    background: var(--bg-topbar);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent-soft);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .brand-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brand-title h1 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .version-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .v-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border);
+    flex-shrink: 0;
+  }
+
+  /* View Tabs */
+  .nav-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+  }
+
+  .nav-tab {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active {
+    background: var(--surface-2);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .health-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.on {
+    background: var(--green);
+    box-shadow: 0 0 0 3px var(--green-soft);
+  }
+  .dot.off {
+    background: var(--red);
+    box-shadow: 0 0 0 3px var(--red-soft);
+  }
+
+  .status-text {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .status-text.err { color: var(--red); }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+  .btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .btn.active {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.36);
+    color: var(--accent);
+  }
+  .btn-icon {
+    width: 30px;
+    padding: 0;
+  }
+  .btn svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin { animation: spin 0.75s linear infinite; }
+
+  /* Full-Width Workspace Container */
+  .workspace {
+    width: 100%;
+    padding: 18px 24px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .alert-banner {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .alert-banner.visible { display: flex; }
+  .alert-banner.danger {
+    border-color: rgba(239, 68, 68, 0.35);
+    background: var(--red-soft);
+    color: var(--red);
+  }
+
+  /* 12-Column Responsive Grid */
+  .grid-12 {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 14px;
+    width: 100%;
+  }
+
+  .span-3 { grid-column: span 3; }
+  .span-4 { grid-column: span 4; }
+  .span-5 { grid-column: span 5; }
+  .span-6 { grid-column: span 6; }
+  .span-7 { grid-column: span 7; }
+  .span-8 { grid-column: span 8; }
+  .span-12 { grid-column: span 12; }
+
+  /* KPI Telemetry Cards */
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.16s ease;
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi-card:hover { border-color: var(--border-strong); }
+
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .kpi-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .kpi-icon.accent { background: var(--accent-soft); color: var(--accent); }
+  .kpi-icon.green { background: var(--green-soft); color: var(--green); }
+  .kpi-icon.purple { background: var(--purple-soft); color: var(--purple); }
+  .kpi-icon.amber { background: var(--amber-soft); color: var(--amber); }
+
+  .kpi-body {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 600;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .kpi-val.accent { color: var(--accent); }
+  .kpi-val.green { color: var(--green); }
+  .kpi-val.purple { color: var(--purple); }
+
+  .kpi-badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+  .kpi-badge.accent { border-color: rgba(56, 189, 248, 0.26); background: var(--accent-soft); color: var(--accent); }
+  .kpi-badge.green { border-color: rgba(34, 197, 94, 0.26); background: var(--green-soft); color: var(--green); }
+  .kpi-badge.purple { border-color: rgba(167, 139, 250, 0.26); background: var(--purple-soft); color: var(--purple); }
+  .kpi-badge.amber { border-color: rgba(245, 158, 11, 0.26); background: var(--amber-soft); color: var(--amber); }
+
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Panels */
   .panel {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 16px; overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow: hidden;
   }
-  .panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; display: flex; justify-content: space-between; }
-  .panel h2 span { font-size: 12px; font-weight: 400; color: var(--muted); }
 
-  .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
-  td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .cmd-cell { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panel-head {
+    min-height: 46px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: var(--surface);
+  }
+
+  .panel-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .panel-head h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .panel-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .panel-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Breakdown Panel */
+  .share-track {
+    height: 9px;
+    width: 100%;
+    border-radius: 999px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    display: flex;
+    gap: 2px;
+    padding: 1px;
+  }
+  .share-cli {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.3s ease;
+  }
+  .share-mitm {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--purple);
+    transition: width 0.3s ease;
+  }
+
+  .breakdown-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .stat-tile {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .stat-tile-lbl {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .swatch.cli { background: var(--accent); }
+  .swatch.mitm { background: var(--purple); }
+  .swatch.eff { background: var(--green); }
+
+  .stat-tile-val {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* Sparkline Pulse Panel */
+  .spark-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .spark-kv {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .spark-kv strong {
+    font-family: var(--mono);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .spark-box {
+    position: relative;
+    width: 100%;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px 8px;
+  }
+
+  .spark-svg {
+    width: 100%;
+    height: 104px;
+    display: block;
+    overflow: visible;
+  }
+
+  .spark-bar {
+    cursor: pointer;
+    transition: opacity 0.12s ease;
+  }
+  .spark-bar:hover, .spark-bar:focus { opacity: 1 !important; }
+
+  .spark-foot {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .spark-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .spark-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .spark-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 2px;
+  }
+
+  .spark-hover {
+    font-family: var(--mono);
+    color: var(--text-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  /* Toolbar & Inputs */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .search-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .search-input {
+    height: 28px;
+    width: 176px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    transition: border-color 0.14s ease, width 0.14s ease;
+  }
+  .search-input::placeholder { color: var(--muted); }
+  .search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    width: 210px;
+  }
+
+  .chip-group {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .chip {
+    height: 22px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+  .chip:hover { color: var(--text); }
+  .chip.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* Tables */
+  .table-wrap {
+    width: 100%;
+    max-height: 360px;
+    overflow: auto;
+  }
+
+  .workspace.focused .table-wrap {
+    max-height: calc(100vh - 230px);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    text-align: left;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  thead th.num { text-align: right; }
+
+  tbody td {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-2);
+    vertical-align: middle;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--surface-hover); }
+
+  .cmd-cell {
+    max-width: 420px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+
+  .bytes-flow {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .bytes-arrow { color: var(--muted); }
+
+  .top-save-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+  }
+  .top-bar-track {
+    width: 72px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--surface-inset);
+    overflow: hidden;
+  }
+  .top-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--green);
+  }
+
   .pill {
-    display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
-    background: var(--panel-alt); border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    white-space: nowrap;
   }
-  .pill.green { color: var(--green); border-color: rgba(52,211,153,0.35); }
-  .pill.amber { color: var(--amber); border-color: rgba(251,191,36,0.35); }
-  .pill.red { color: var(--red); border-color: rgba(248,113,113,0.35); }
-  .pill.blue { color: var(--accent); border-color: rgba(56,189,248,0.35); }
+  .pill.green { background: var(--green-soft); color: var(--green); border-color: rgba(34, 197, 94, 0.24); }
+  .pill.blue { background: var(--accent-soft); color: var(--accent); border-color: rgba(56, 189, 248, 0.24); }
+  .pill.amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.24); }
+  .pill.red { background: var(--red-soft); color: var(--red); border-color: rgba(239, 68, 68, 0.24); }
+  .pill.purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167, 139, 250, 0.24); }
 
+  .empty-cell {
+    text-align: center;
+    padding: 28px 16px !important;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  /* Debug Terminal Log Viewer */
   .logs {
-    background: #080c18; border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px; max-height: 220px; overflow-y: auto; font-size: 11.5px; color: #b9c6e4;
-    white-space: pre-wrap; word-break: break-word;
+    height: 360px;
+    overflow: auto;
+    background: var(--surface-inset);
+    padding: 10px 14px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--text-2);
+    white-space: pre;
+  }
+  .logs.wrap { white-space: pre-wrap; word-break: break-word; }
+  .workspace.focused .logs { height: calc(100vh - 230px); }
+
+  .log-line {
+    padding: 2px 6px;
+    border-radius: 4px;
+    border-left: 2px solid transparent;
+  }
+  .log-line:hover { background: var(--surface-hover); }
+  .log-line.warn { border-left-color: var(--amber); color: var(--amber); }
+  .log-line.err { border-left-color: var(--red); color: var(--red); background: var(--red-soft); }
+  .log-line.hit { border-left-color: var(--accent); }
+
+  /* Subtle Scrollbars */
+  .table-wrap::-webkit-scrollbar,
+  .logs::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  .table-wrap::-webkit-scrollbar-thumb,
+  .logs::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+  .table-wrap::-webkit-scrollbar-track,
+  .logs::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* Footer */
+  .footer {
+    width: 100%;
+    padding: 12px 24px 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .kbd {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+  }
+
+  .is-hidden { display: none !important; }
+
+  @media (max-width: 1200px) {
+    .span-3 { grid-column: span 6; }
+    .span-4, .span-5, .span-7, .span-8 { grid-column: span 12; }
+  }
+
+  @media (max-width: 720px) {
+    .topbar { padding: 10px 14px; }
+    .workspace { padding: 14px; }
+    .footer { padding: 12px 14px; }
+    .span-3, .span-6 { grid-column: span 12; }
+    .breakdown-stats { grid-template-columns: 1fr; }
+    .v-sep { display: none; }
+    .search-input, .search-input:focus { width: 140px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="title">
-      <h1>Super RTK (rtk2) Monitor</h1>
-      <div class="badges">
-        <span class="badge"><span id="dot-plugin" class="dot"></span><span id="lbl-plugin">Plugin</span></span>
-        <span class="badge"><span id="dot-mitm" class="dot"></span><span id="lbl-mitm">MITM :8082</span></span>
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+        </svg>
+      </div>
+      <div class="brand-title">
+        <h1>Super RTK (rtk2) Monitor</h1>
+        <span id="app-version" class="version-tag">v-</span>
       </div>
     </div>
-    <div class="controls">
-      <span id="last-updated" class="card-sub">Loading...</span>
-      <button id="btn-auto" class="active" onclick="toggleAuto()">Auto 3s: ON</button>
-      <button onclick="refreshNow()">Refresh</button>
-    </div>
-  </header>
 
-  <section class="kpis">
-    <div class="card">
-      <div class="card-label">Total Est. Tokens Saved</div>
-      <div id="kpi-total-tokens" class="card-val val-accent">0</div>
-      <div id="kpi-total-sub" class="card-sub">CLI + MITM combined</div>
+    <span class="v-sep" aria-hidden="true"></span>
+
+    <nav class="nav-tabs" role="tablist" aria-label="Dashboard sections">
+      <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="overview" onclick="setTab('overview', this)">Overview</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
+    </nav>
+  </div>
+
+  <div class="topbar-right">
+    <div class="health-strip" aria-label="Runtime health">
+      <span class="status-pill"><span id="dot-plugin" class="dot" aria-hidden="true"></span><span id="lbl-plugin">Plugin</span></span>
+      <span class="status-pill"><span id="dot-mitm" class="dot" aria-hidden="true"></span><span id="lbl-mitm">MITM :8082</span></span>
     </div>
-    <div class="card">
-      <div class="card-label">CLI Hook Condenser</div>
-      <div id="kpi-cli-tokens" class="card-val val-green">0</div>
-      <div id="kpi-cli-sub" class="card-sub">0 commands</div>
-    </div>
-    <div class="card">
-      <div class="card-label">MITM Context Summarizer</div>
-      <div id="kpi-mitm-tokens" class="card-val val-purple">0</div>
-      <div id="kpi-mitm-sub" class="card-sub">0 requests</div>
-    </div>
-    <div class="card">
-      <div class="card-label">Cache & Frozen Hits</div>
-      <div id="kpi-hits" class="card-val">0</div>
-      <div id="kpi-hits-sub" class="card-sub">CLI cache + MITM prefix hits</div>
-    </div>
+
+    <span class="v-sep" aria-hidden="true"></span>
+
+    <span id="last-updated" class="status-text" role="status" aria-live="polite" aria-atomic="true">Loading...</span>
+
+    <button id="btn-auto" type="button" class="btn active" aria-pressed="true" onclick="toggleAuto()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+      </svg>
+      <span id="btn-auto-lbl">Auto 3s: ON</span>
+    </button>
+
+    <button id="btn-refresh" type="button" class="btn" onclick="refreshNow()">
+      <svg id="ico-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <polyline points="23 4 23 10 17 10"></polyline>
+        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+      </svg>
+      <span>Refresh</span>
+    </button>
+
+    <button id="btn-theme" type="button" class="btn btn-icon" onclick="toggleTheme()" title="Toggle dark/light theme" aria-label="Toggle dark or light theme">
+      <svg id="ico-theme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="12" cy="12" r="5"></circle>
+        <line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line>
+        <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+        <line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line>
+        <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main id="main" class="workspace">
+  <div id="alert-banner" class="alert-banner" role="alert">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+      <line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line>
+    </svg>
+    <span id="alert-text"></span>
+  </div>
+
+  <!-- KPI Strip -->
+  <section id="sec-kpis" class="grid-12" aria-label="Key metrics">
+    <article class="kpi-card span-3">
+      <div class="kpi-head">
+        <span class="kpi-label">Total Est. Tokens Saved</span>
+        <span class="kpi-icon accent" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
+          </svg>
+        </span>
+      </div>
+      <div class="kpi-body">
+        <div id="kpi-total-tokens" class="kpi-val accent">0</div>
+        <span id="kpi-total-badge" class="kpi-badge accent">combined</span>
+      </div>
+      <div id="kpi-total-sub" class="kpi-sub">CLI + MITM combined</div>
+    </article>
+
+    <article class="kpi-card span-3">
+      <div class="kpi-head">
+        <span class="kpi-label">CLI Hook Condenser</span>
+        <span class="kpi-icon green" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+        </span>
+      </div>
+      <div class="kpi-body">
+        <div id="kpi-cli-tokens" class="kpi-val green">0</div>
+        <span id="kpi-cli-badge" class="kpi-badge green">0% saved</span>
+      </div>
+      <div id="kpi-cli-sub" class="kpi-sub">0 commands</div>
+    </article>
+
+    <article class="kpi-card span-3">
+      <div class="kpi-head">
+        <span class="kpi-label">MITM Context Summarizer</span>
+        <span class="kpi-icon purple" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle><path d="M2 12h20"></path><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+          </svg>
+        </span>
+      </div>
+      <div class="kpi-body">
+        <div id="kpi-mitm-tokens" class="kpi-val purple">0</div>
+        <span id="kpi-mitm-badge" class="kpi-badge purple">0% reduced</span>
+      </div>
+      <div id="kpi-mitm-sub" class="kpi-sub">0 requests</div>
+    </article>
+
+    <article class="kpi-card span-3">
+      <div class="kpi-head">
+        <span class="kpi-label">Cache &amp; Frozen Hits</span>
+        <span class="kpi-icon amber" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+        </span>
+      </div>
+      <div class="kpi-body">
+        <div id="kpi-hits" class="kpi-val">0</div>
+        <span id="kpi-hits-badge" class="kpi-badge amber">prefix hits</span>
+      </div>
+      <div id="kpi-hits-sub" class="kpi-sub">CLI cache + MITM prefix hits</div>
+    </article>
   </section>
 
-  <section class="grid-2">
-    <div class="panel">
-      <h2>Recent CLI Commands <span id="cli-count"></span></h2>
+  <!-- Insights Strip -->
+  <section id="sec-insights" class="grid-12" aria-label="Savings distribution and trend">
+    <article class="panel span-5">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Savings Breakdown</h2>
+        </div>
+        <span id="breakdown-eff" class="panel-meta">0% overall reduction</span>
+      </div>
+      <div class="panel-body">
+        <div class="share-track" role="img" aria-label="Token savings share between CLI and MITM">
+          <div id="bar-cli" class="share-cli" style="width: 50%"></div>
+          <div id="bar-mitm" class="share-mitm" style="width: 50%"></div>
+        </div>
+        <div class="breakdown-stats">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch cli"></span>CLI Condenser</span>
+            <span id="leg-cli" class="stat-tile-val">0% (0)</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch mitm"></span>MITM Proxy</span>
+            <span id="leg-mitm" class="stat-tile-val">0% (0)</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch eff"></span>MITM Reduction</span>
+            <span id="leg-mitm-eff" class="stat-tile-val">0.0%</span>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <article class="panel span-7">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Recent CLI Savings Pulse</h2>
+          <span id="spark-range" class="panel-meta">0 runs</span>
+        </div>
+        <div class="spark-meta-row">
+          <span class="spark-kv">Avg <strong id="spark-avg">~0</strong> tok/cmd</span>
+          <span class="spark-kv">Peak <strong id="spark-peak">~0</strong></span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="spark-box">
+          <svg id="cli-spark" class="spark-svg" viewBox="0 0 680 104" preserveAspectRatio="none" role="img" aria-label="Recent CLI token savings trend"></svg>
+          <div class="spark-foot">
+            <div class="spark-legend">
+              <span><span class="spark-dot" style="background:var(--green)"></span>Condensed</span>
+              <span><span class="spark-dot" style="background:var(--accent)"></span>Cache hit</span>
+              <span><span class="spark-dot" style="background:var(--red)"></span>Non-zero exit</span>
+            </div>
+            <span id="spark-hover" class="spark-hover">Hover or focus a bar to inspect command</span>
+          </div>
+        </div>
+      </div>
+    </article>
+  </section>
+
+  <!-- Data Tables & Logs -->
+  <section class="grid-12" aria-label="Activity tables and live logs">
+    <article id="panel-cli-recent" class="panel span-7">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Recent CLI Commands</h2>
+          <span id="cli-count" class="panel-meta">0</span>
+        </div>
+        <div class="toolbar">
+          <div class="search-wrap">
+            <input id="cli-filter" class="search-input" type="search" placeholder="Filter command... (/)" aria-label="Filter recent CLI commands" oninput="applyFilters()" />
+          </div>
+          <div class="chip-group" role="group" aria-label="Filter CLI mode">
+            <button type="button" class="chip active" data-mode="all" aria-pressed="true" onclick="setCliMode('all', this)">All</button>
+            <button type="button" class="chip" data-mode="cached" aria-pressed="false" onclick="setCliMode('cached', this)">Cache</button>
+            <button type="button" class="chip" data-mode="err" aria-pressed="false" onclick="setCliMode('err', this)">Errors</button>
+          </div>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Time</th><th>Command</th><th>Bytes</th><th>Saved</th><th>Mode</th></tr></thead>
+          <thead><tr><th>Time</th><th>Command</th><th class="num">Bytes</th><th class="num">Saved</th><th>Mode</th></tr></thead>
           <tbody id="tbl-cli"></tbody>
         </table>
       </div>
-    </div>
+    </article>
 
-    <div class="panel">
-      <h2>Recent MITM Intercepts <span id="mitm-count"></span></h2>
+    <article id="panel-mitm-recent" class="panel span-5">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Recent MITM Intercepts</h2>
+          <span id="mitm-count" class="panel-meta">0</span>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Time</th><th>Msgs / Bnd</th><th>Chars</th><th>Status</th></tr></thead>
+          <thead><tr><th>Time</th><th class="num">Msgs / Bnd</th><th class="num">Chars</th><th>Status</th></tr></thead>
           <tbody id="tbl-mitm"></tbody>
         </table>
       </div>
-    </div>
-  </section>
+    </article>
 
-  <section class="grid-2">
-    <div class="panel">
-      <h2>Top Token-Saving Commands</h2>
+    <article id="panel-cli-top" class="panel span-5">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Top Token-Saving Commands</h2>
+          <span id="top-count" class="panel-meta">top 10</span>
+        </div>
+      </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Command</th><th>Runs</th><th>Bytes</th><th>Est. Saved</th></tr></thead>
+          <thead><tr><th>Command</th><th class="num">Runs</th><th class="num">Bytes</th><th class="num">Est. Saved</th></tr></thead>
           <tbody id="tbl-top"></tbody>
         </table>
       </div>
-    </div>
+    </article>
 
-    <div class="panel">
-      <h2>MITM Live Debug Log <span>latest 30 lines</span></h2>
-      <div id="mitm-debug" class="logs mono">No debug logs yet.</div>
-    </div>
+    <article id="panel-mitm-logs" class="panel span-7">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>MITM Live Debug Log</h2>
+          <span id="log-count" class="panel-meta">latest 30 lines</span>
+        </div>
+        <div class="toolbar">
+          <input id="log-filter" class="search-input" type="search" placeholder="Filter logs..." aria-label="Filter MITM debug logs" oninput="applyFilters()" />
+          <div class="chip-group" role="group" aria-label="Filter log level">
+            <button type="button" class="chip active" data-log="all" aria-pressed="true" onclick="setLogMode('all', this)">All</button>
+            <button type="button" class="chip" data-log="warn" aria-pressed="false" onclick="setLogMode('warn', this)">Warn/Err</button>
+          </div>
+          <button id="btn-wrap" type="button" class="btn" aria-pressed="false" onclick="toggleLogWrap()" title="Toggle line wrap">Wrap</button>
+          <button id="btn-copy-logs" type="button" class="btn" onclick="copyLogs()" title="Copy visible debug logs">Copy</button>
+        </div>
+      </div>
+      <div id="mitm-debug" class="logs mono" tabindex="0" aria-label="MITM debug log output">No debug logs yet.</div>
+    </article>
   </section>
-</div>
+</main>
+
+<footer class="footer">
+  <span>Super RTK Local Telemetry · Auto-pauses when tab is hidden</span>
+  <span>Shortcuts: <span class="kbd">/</span> filter commands · <span class="kbd">r</span> refresh now</span>
+</footer>
 
 <script>
 let autoRefresh = true;
-let timer = null;
+let cliModeFilter = 'all';
+let logModeFilter = 'all';
+let activeTab = 'overview';
+let latestData = null;
+let plainLogLines = [];
+
+(function initTheme() {
+  try {
+    if (localStorage.getItem('rtk2_theme') === 'light') {
+      document.documentElement.setAttribute('data-theme', 'light');
+    }
+  } catch (e) {}
+})();
+
+function toggleTheme() {
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  if (isLight) {
+    document.documentElement.removeAttribute('data-theme');
+    try { localStorage.setItem('rtk2_theme', 'dark'); } catch (e) {}
+  } else {
+    document.documentElement.setAttribute('data-theme', 'light');
+    try { localStorage.setItem('rtk2_theme', 'light'); } catch (e) {}
+  }
+}
 
 function fmtNum(n) { return Number(n || 0).toLocaleString(); }
 function esc(s) {
@@ -324,99 +1350,360 @@ function shortTime(ts) {
   return t !== -1 ? ts.slice(t + 1, t + 9) : ts.slice(0, 19);
 }
 
+function setTab(tab, el) {
+  activeTab = tab;
+  document.querySelectorAll('.nav-tab').forEach(b => {
+    const on = b === el;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+
+  const ws = document.getElementById('main');
+  const kpis = document.getElementById('sec-kpis');
+  const insights = document.getElementById('sec-insights');
+  const pCliRec = document.getElementById('panel-cli-recent');
+  const pCliTop = document.getElementById('panel-cli-top');
+  const pMitmRec = document.getElementById('panel-mitm-recent');
+  const pMitmLog = document.getElementById('panel-mitm-logs');
+
+  [pCliRec, pCliTop, pMitmRec, pMitmLog].forEach(p => {
+    p.classList.remove('is-hidden', 'span-4', 'span-5', 'span-7', 'span-8');
+  });
+
+  if (tab === 'overview') {
+    ws.classList.remove('focused');
+    kpis.classList.remove('is-hidden');
+    insights.classList.remove('is-hidden');
+    pCliRec.classList.add('span-7');
+    pMitmRec.classList.add('span-5');
+    pCliTop.classList.add('span-5');
+    pMitmLog.classList.add('span-7');
+  } else if (tab === 'cli') {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    pMitmRec.classList.add('is-hidden');
+    pMitmLog.classList.add('is-hidden');
+    pCliRec.classList.add('span-8');
+    pCliTop.classList.add('span-4');
+  } else {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    pCliRec.classList.add('is-hidden');
+    pCliTop.classList.add('is-hidden');
+    pMitmRec.classList.add('span-5');
+    pMitmLog.classList.add('span-7');
+  }
+}
+
 async function refreshNow() {
+  const ico = document.getElementById('ico-refresh');
+  const statusEl = document.getElementById('last-updated');
+  ico.classList.add('spin');
   try {
-    const res = await fetch('/api/metrics');
+    const res = await fetch('/api/metrics', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    latestData = data;
     render(data);
-    document.getElementById('last-updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    statusEl.className = 'status-text';
+    statusEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
   } catch (e) {
-    document.getElementById('last-updated').textContent = 'Disconnected';
+    statusEl.className = 'status-text err';
+    statusEl.textContent = 'Disconnected';
+    showBanner('Lost connection to /api/metrics. Retrying every 3 seconds...', true);
+  } finally {
+    ico.classList.remove('spin');
   }
 }
 
 function toggleAuto() {
   autoRefresh = !autoRefresh;
   const btn = document.getElementById('btn-auto');
-  btn.textContent = autoRefresh ? 'Auto 3s: ON' : 'Auto 3s: OFF';
+  document.getElementById('btn-auto-lbl').textContent = autoRefresh ? 'Auto 3s: ON' : 'Auto 3s: OFF';
   btn.classList.toggle('active', autoRefresh);
+  btn.setAttribute('aria-pressed', String(autoRefresh));
+}
+
+function setCliMode(mode, el) {
+  cliModeFilter = mode;
+  document.querySelectorAll('.chip[data-mode]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  applyFilters();
+}
+
+function setLogMode(mode, el) {
+  logModeFilter = mode;
+  document.querySelectorAll('.chip[data-log]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  applyFilters();
+}
+
+function toggleLogWrap() {
+  const box = document.getElementById('mitm-debug');
+  const btn = document.getElementById('btn-wrap');
+  const on = box.classList.toggle('wrap');
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', String(on));
+}
+
+function applyFilters() {
+  if (latestData) renderFilteredTables(latestData);
+}
+
+function copyLogs() {
+  const text = plainLogLines.join('\n') || document.getElementById('mitm-debug').textContent || '';
+  const btn = document.getElementById('btn-copy-logs');
+  if (navigator.clipboard && text) {
+    navigator.clipboard.writeText(text).then(() => {
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+    }).catch(() => {});
+  }
+}
+
+function showBanner(msg, danger) {
+  const b = document.getElementById('alert-banner');
+  document.getElementById('alert-text').textContent = msg;
+  b.classList.toggle('danger', Boolean(danger));
+  b.classList.toggle('visible', Boolean(msg));
+}
+
+function inspectPulse(cmd, tokens, pct) {
+  const el = document.getElementById('spark-hover');
+  if (el) el.textContent = `${cmd} — ~${fmtNum(tokens)} tokens (${pct}% saved)`;
+}
+
+function renderSparkline(cliRows) {
+  const svg = document.getElementById('cli-spark');
+  const avgEl = document.getElementById('spark-avg');
+  const peakEl = document.getElementById('spark-peak');
+  const rangeEl = document.getElementById('spark-range');
+  const pts = (cliRows || []).slice(0, 24).reverse();
+
+  if (!pts.length) {
+    svg.innerHTML = '<line x1="0" y1="88" x2="680" y2="88" stroke="var(--grid-line)" stroke-width="1"/><text x="340" y="54" text-anchor="middle" fill="var(--muted)" font-size="12">No CLI runs recorded yet</text>';
+    avgEl.textContent = '~0';
+    peakEl.textContent = '~0';
+    rangeEl.textContent = '0 runs';
+    return;
+  }
+
+  const vals = pts.map(r => Number(r.est_tokens_saved || 0));
+  const maxVal = Math.max(1, ...vals);
+  const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+  avgEl.textContent = '~' + fmtNum(avg);
+  peakEl.textContent = '~' + fmtNum(Math.max(...vals));
+  rangeEl.textContent = `last ${pts.length} runs`;
+
+  const w = 680, h = 104, padX = 6, topPad = 8, botPad = 8;
+  const plotH = h - topPad - botPad;
+  const grid = [0.25, 0.5, 0.75, 1].map(f => {
+    const gy = (topPad + plotH * (1 - f)).toFixed(1);
+    return `<line x1="0" y1="${gy}" x2="${w}" y2="${gy}" stroke="var(--grid-line)" stroke-dasharray="3 4" stroke-width="1"/>`;
+  }).join('');
+
+  const slot = (w - padX * 2) / pts.length;
+  const barW = Math.max(8, Math.min(24, slot - 4));
+
+  const bars = vals.map((v, i) => {
+    const bh = Math.max(4, Math.round((plotH * v) / maxVal));
+    const x = padX + i * slot + (slot - barW) / 2;
+    const y = h - botPad - bh;
+    const fill = pts[i].cached ? 'var(--accent)' : (pts[i].exit_code !== 0 ? 'var(--red)' : 'var(--green)');
+    const raw = Number(pts[i].raw_bytes || 0);
+    const out = Number(pts[i].out_bytes || 0);
+    const pct = raw > 0 ? Math.max(0, Math.round(((raw - out) / raw) * 100)) : 0;
+    const cmdAttr = esc(pts[i].cmd || '(cmd)');
+    return `<rect class="spark-bar" tabindex="0" x="${x.toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${bh}" rx="3" fill="${fill}" opacity="0.86" onmouseenter="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct})" onfocus="inspectPulse('${cmdAttr.replace(/'/g, '&#39;')}', ${v}, ${pct})"><title>${cmdAttr}: ~${fmtNum(v)} tokens (${pct}%)</title></rect>`;
+  }).join('');
+
+  svg.innerHTML = grid + `<line x1="0" y1="${h - botPad}" x2="${w}" y2="${h - botPad}" stroke="var(--border)" stroke-width="1"/>` + bars;
 }
 
 function render(d) {
+  document.getElementById('app-version').textContent = 'v' + (d.version || '-');
   const rt = d.runtime || {};
   document.getElementById('dot-plugin').className = 'dot ' + (rt.plugin_healthy ? 'on' : 'off');
   document.getElementById('lbl-plugin').textContent = rt.plugin_healthy ? 'Plugin OK' : 'Plugin Issue';
   document.getElementById('dot-mitm').className = 'dot ' + (rt.mitm_active ? 'on' : 'off');
   document.getElementById('lbl-mitm').textContent = `MITM :${rt.mitm_port || 8082} ` + (rt.mitm_active ? 'ON' : 'OFF');
 
+  if (!rt.plugin_healthy && Array.isArray(rt.plugin_issues) && rt.plugin_issues.length) {
+    showBanner('Plugin issue: ' + rt.plugin_issues.join('; '), false);
+  } else {
+    showBanner('', false);
+  }
+
   const totals = d.totals || {};
   const cliSum = (d.cli && d.cli.summary) || {};
   const mitm = d.mitm || {};
 
+  const cliTok = Number(totals.cli_tokens_saved || 0);
+  const mitmTok = Number(totals.mitm_tokens_saved || 0);
+  const allTok = Math.max(0, cliTok + mitmTok);
+
   document.getElementById('kpi-total-tokens').textContent = fmtNum(totals.est_tokens_saved);
+  document.getElementById('kpi-total-badge').textContent = `${fmtNum(allTok)} tok`;
   document.getElementById('kpi-total-sub').textContent =
-    `CLI: ${fmtNum(totals.cli_tokens_saved)} | MITM: ${fmtNum(totals.mitm_tokens_saved)}`;
+    `CLI: ${fmtNum(cliTok)} tok · MITM: ${fmtNum(mitmTok)} tok`;
 
   document.getElementById('kpi-cli-tokens').textContent = fmtNum(cliSum.total_est_tokens_saved);
+  document.getElementById('kpi-cli-badge').textContent = `${cliSum.savings_percent || 0}% saved`;
   document.getElementById('kpi-cli-sub').textContent =
-    `${fmtNum(cliSum.total_commands)} cmds (${cliSum.savings_percent || 0}% byte reduction)`;
+    `${fmtNum(cliSum.total_commands)} commands condensed`;
+
+  const mitmRaw = Number(mitm.raw_chars || 0);
+  const mitmSaved = Number(mitm.chars_saved || 0);
+  const mitmEff = mitmRaw > 0 ? ((mitmSaved / mitmRaw) * 100).toFixed(1) : '0.0';
 
   document.getElementById('kpi-mitm-tokens').textContent = fmtNum(mitm.est_tokens_saved);
+  document.getElementById('kpi-mitm-badge').textContent = `${mitmEff}% reduced`;
   document.getElementById('kpi-mitm-sub').textContent =
-    `${fmtNum(mitm.requests)} reqs (${fmtNum(mitm.rewrites)} rewrites, ${fmtNum(mitm.frozen_prefixes)} frozen)`;
+    `${fmtNum(mitm.requests)} reqs · ${fmtNum(mitm.rewrites)} rewrites · ${fmtNum(mitm.frozen_prefixes)} frozen`;
 
   const totalHits = Number(cliSum.cache_hits || 0) + Number(mitm.frozen_hits || 0);
   document.getElementById('kpi-hits').textContent = fmtNum(totalHits);
+  document.getElementById('kpi-hits-badge').textContent = `${fmtNum(mitm.frozen_prefixes)} prefixes`;
   document.getElementById('kpi-hits-sub').textContent =
-    `CLI cache: ${fmtNum(cliSum.cache_hits)} | MITM frozen: ${fmtNum(mitm.frozen_hits)}`;
+    `CLI cache: ${fmtNum(cliSum.cache_hits)} · MITM frozen: ${fmtNum(mitm.frozen_hits)}`;
 
-  // CLI recent
-  const cliRows = (d.cli && d.cli.recent) || [];
-  document.getElementById('cli-count').textContent = `latest ${cliRows.length}`;
-  document.getElementById('tbl-cli').innerHTML = cliRows.map(r => {
+  // Breakdown bar
+  const cliPct = allTok > 0 ? Math.round((cliTok / allTok) * 100) : 50;
+  const mitmPct = allTok > 0 ? (100 - cliPct) : 50;
+  document.getElementById('bar-cli').style.width = cliPct + '%';
+  document.getElementById('bar-mitm').style.width = mitmPct + '%';
+  document.getElementById('leg-cli').textContent = `${allTok > 0 ? cliPct : 0}% (${fmtNum(cliTok)})`;
+  document.getElementById('leg-mitm').textContent = `${allTok > 0 ? mitmPct : 0}% (${fmtNum(mitmTok)})`;
+  document.getElementById('leg-mitm-eff').textContent = `${mitmEff}%`;
+  document.getElementById('breakdown-eff').textContent =
+    `CLI ${cliSum.savings_percent || 0}% · MITM ${mitmEff}%`;
+
+  renderSparkline((d.cli && d.cli.recent) || []);
+
+  // MITM recent
+  const mitmRows = mitm.recent || [];
+  document.getElementById('mitm-count').textContent = `${mitmRows.length} recent`;
+  document.getElementById('tbl-mitm').innerHTML = mitmRows.map(r => {
+    let badge = '<span class="pill blue">frozen hit</span>';
+    if (r.fresh) badge = '<span class="pill green">fresh</span>';
+    else if (r.extended) badge = '<span class="pill amber">extended</span>';
+    const chars = (r.raw_chars || r.out_chars)
+      ? `<span class="bytes-flow">${fmtNum(r.raw_chars)}<span class="bytes-arrow">→</span>${fmtNum(r.out_chars)}</span>`
+      : '<span class="muted">cached prefix</span>';
+    return `<tr>
+      <td class="mono">${esc(shortTime(r.ts))}</td>
+      <td class="mono num">${fmtNum(r.messages)} / ${fmtNum(r.boundary)}</td>
+      <td class="mono num">${chars}</td>
+      <td>${badge}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="empty-cell">No MITM intercepts recorded yet.</td></tr>';
+
+  // Top commands
+  const topRows = cliSum.top_commands || [];
+  const maxTopTok = Math.max(1, ...topRows.map(r => Number(r.est_tokens_saved || 0)));
+  document.getElementById('top-count').textContent = `top ${topRows.length}`;
+  document.getElementById('tbl-top').innerHTML = topRows.map(r => {
+    const tok = Number(r.est_tokens_saved || 0);
+    const barW = Math.max(4, Math.round((tok / maxTopTok) * 100));
+    return `<tr>
+      <td class="mono cmd-cell" title="${esc(r.cmd)}">${esc(r.cmd)}</td>
+      <td class="mono num">${fmtNum(r.count)}x</td>
+      <td class="mono num"><span class="bytes-flow">${fmtNum(r.raw_bytes)}<span class="bytes-arrow">→</span>${fmtNum(r.out_bytes)}</span></td>
+      <td class="mono num">
+        <div class="top-save-wrap">
+          <span>~${fmtNum(tok)}</span>
+          <div class="top-bar-track"><div class="top-bar-fill" style="width:${barW}%"></div></div>
+        </div>
+      </td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="empty-cell">No command savings recorded yet.</td></tr>';
+
+  renderFilteredTables(d);
+}
+
+function renderFilteredTables(d) {
+  const q = (document.getElementById('cli-filter').value || '').trim().toLowerCase();
+  const allCli = (d.cli && d.cli.recent) || [];
+  const filteredCli = allCli.filter(r => {
+    if (cliModeFilter === 'cached' && !r.cached) return false;
+    if (cliModeFilter === 'err' && r.exit_code === 0) return false;
+    if (q && !String(r.cmd || '').toLowerCase().includes(q) && !String(r.strategy || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  document.getElementById('cli-count').textContent =
+    filteredCli.length === allCli.length ? `${allCli.length} recent` : `${filteredCli.length} / ${allCli.length}`;
+
+  document.getElementById('tbl-cli').innerHTML = filteredCli.map(r => {
     const strat = r.cached ? '<span class="pill blue">cache</span>' :
       (r.exit_code !== 0 ? `<span class="pill red">${esc(r.strategy)} (${r.exit_code})</span>` :
       `<span class="pill green">${esc(r.strategy)}</span>`);
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
       <td class="mono cmd-cell" title="${esc(r.cmd)}">${esc(r.cmd)}</td>
-      <td class="mono">${fmtNum(r.raw_bytes)}→${fmtNum(r.out_bytes)}</td>
-      <td class="mono">~${fmtNum(r.est_tokens_saved)}</td>
+      <td class="mono num"><span class="bytes-flow">${fmtNum(r.raw_bytes)}<span class="bytes-arrow">→</span>${fmtNum(r.out_bytes)}</span></td>
+      <td class="mono num">~${fmtNum(r.est_tokens_saved)}</td>
       <td>${strat}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="5" style="color:var(--muted)">No CLI events yet.</td></tr>';
+  }).join('') || '<tr><td colspan="5" class="empty-cell">No matching CLI commands.</td></tr>';
 
-  // MITM recent
-  const mitmRows = mitm.recent || [];
-  document.getElementById('mitm-count').textContent = `latest ${mitmRows.length}`;
-  document.getElementById('tbl-mitm').innerHTML = mitmRows.map(r => {
-    let badge = '<span class="pill blue">frozen hit</span>';
-    if (r.fresh) badge = '<span class="pill green">fresh</span>';
-    else if (r.extended) badge = '<span class="pill amber">extended</span>';
-    const chars = (r.raw_chars || r.out_chars) ? `${fmtNum(r.raw_chars)}→${fmtNum(r.out_chars)}` : 'cached prefix';
-    return `<tr>
-      <td class="mono">${esc(shortTime(r.ts))}</td>
-      <td class="mono">${fmtNum(r.messages)} / ${fmtNum(r.boundary)}</td>
-      <td class="mono">${chars}</td>
-      <td>${badge}</td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="4" style="color:var(--muted)">No MITM intercepts yet.</td></tr>';
+  const logQ = (document.getElementById('log-filter').value || '').trim().toLowerCase();
+  const rawLines = (d.mitm && d.mitm.debug_tail) || [];
+  const lines = rawLines.filter(l => {
+    const low = l.toLowerCase();
+    if (logModeFilter === 'warn' && !low.includes('err') && !low.includes('warn') && !low.includes('fail')) return false;
+    if (logQ && !low.includes(logQ)) return false;
+    return true;
+  });
 
-  // Top commands
-  const topRows = cliSum.top_commands || [];
-  document.getElementById('tbl-top').innerHTML = topRows.map(r => `<tr>
-    <td class="mono cmd-cell" title="${esc(r.cmd)}">${esc(r.cmd)}</td>
-    <td class="mono">${fmtNum(r.count)}x</td>
-    <td class="mono">${fmtNum(r.raw_bytes)}→${fmtNum(r.out_bytes)}</td>
-    <td class="mono">~${fmtNum(r.est_tokens_saved)}</td>
-  </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No data yet.</td></tr>';
-
-  const dbg = (mitm.debug_tail || []).join('\\n');
-  document.getElementById('mitm-debug').textContent = dbg || 'No debug logs yet.';
+  plainLogLines = lines;
+  document.getElementById('log-count').textContent = `${lines.length} lines`;
+  const logBox = document.getElementById('mitm-debug');
+  if (!lines.length) {
+    logBox.textContent = 'No matching debug logs.';
+    return;
+  }
+  logBox.innerHTML = lines.map(l => {
+    const low = l.toLowerCase();
+    let cls = 'log-line';
+    if (low.includes('error') || low.includes('fail') || low.includes('exception')) cls += ' err';
+    else if (low.includes('warn')) cls += ' warn';
+    else if (low.includes('frozen') || low.includes('rewrite')) cls += ' hit';
+    return `<div class="${cls}">${esc(l)}</div>`;
+  }).join('');
 }
 
+document.addEventListener('keydown', e => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (e.key === 'Escape') e.target.blur();
+    return;
+  }
+  if (e.key === '/') {
+    e.preventDefault();
+    const el = document.getElementById('cli-filter');
+    if (el) el.focus();
+  } else if (e.key === 'r' || e.key === 'R') {
+    refreshNow();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && autoRefresh) refreshNow();
+});
+
 refreshNow();
-timer = setInterval(() => { if (autoRefresh) refreshNow(); }, 3000);
+setInterval(() => {
+  if (autoRefresh && !document.hidden) refreshNow();
+}, 3000);
 </script>
 </body>
 </html>

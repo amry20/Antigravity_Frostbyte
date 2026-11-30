@@ -74,6 +74,16 @@ class TestDashboard(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
                     self.assertIn("Super RTK (rtk2) Monitor", html)
+                    self.assertIn('href="#main"', html)
+                    self.assertIn("Savings Breakdown", html)
+                    self.assertIn("Recent CLI Savings Pulse", html)
+                    self.assertIn('id="cli-filter"', html)
+                    self.assertIn('id="log-filter"', html)
+                    self.assertIn('role="tablist"', html)
+                    self.assertIn('id="btn-theme"', html)
+                    self.assertIn('class="grid-12"', html)
+                    self.assertIn("prefers-reduced-motion", html)
+                    self.assertIn('aria-live="polite"', html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)

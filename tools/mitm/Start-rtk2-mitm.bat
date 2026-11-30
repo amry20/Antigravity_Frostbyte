@@ -16,7 +16,10 @@ if %errorlevel%==0 (
     echo [ok] Proxy sudah berjalan di port %PORT% - tidak memulai duplikat.
 ) else (
     echo [..] Memulai mitmdump...
-    start "rtk2-mitm-proxy" /min mitmdump -s "%PROJ%\tools\mitm\rtk2_mitm_addon.py" --set "confdir=%CONFDIR%" --listen-port %PORT% --set termlog_verbosity=warn
+    rem --allow-hosts: hanya host googleapis yang dibongkar (MITM). Sisanya
+    rem (pypi.org, npm, github, telemetry) lewat sebagai tunnel biasa, jadi
+    rem pip/certifi tidak lagi menolak sertifikat CA mitmproxy.
+    start "rtk2-mitm-proxy" /min mitmdump -s "%PROJ%\tools\mitm\rtk2_mitm_addon.py" --set "confdir=%CONFDIR%" --listen-port %PORT% --set termlog_verbosity=warn --allow-hosts "(.*\.)?googleapis\.com"
     timeout /t 4 /nobreak >nul
 )
 
