@@ -1,0 +1,333 @@
+"""Single-window supervisor for Super RTK (MITM proxy + Web UI + optional IDE launch).
+
+On Windows, child processes (such as mitmdump) are attached to a Job Object
+configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the single
+console window (X button or Ctrl+C) terminates all background processes cleanly.
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+from threading import Event, Thread
+import time
+import webbrowser
+from http.server import ThreadingHTTPServer
+
+from .config import Config
+from .dashboard import _is_port_open, make_handler
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_CREATE_NO_WINDOW = 0x08000000
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def create_kill_on_close_job() -> int | None:
+    """Create an anonymous Windows Job Object that kills assigned children on handle close."""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def assign_process_to_job(job_handle: int | None, proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> bool:
+    """Assign a child Popen process to the Windows Job Object."""
+    if os.name != "nt" or not job_handle:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            return False
+        return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), wintypes.HANDLE(int(proc_handle))))
+    except Exception:
+        return False
+
+
+def close_job_handle(job_handle: int | None) -> None:
+    if os.name == "nt" and job_handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+        except Exception:
+            pass
+
+
+def _default_mitm_confdir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "rtk2" / "mitm"
+    return Path.home() / ".local" / "share" / "rtk2" / "mitm"
+
+
+def _default_mitm_addon() -> Path:
+    return Path(__file__).resolve().parents[2] / "tools" / "mitm" / "rtk2_mitm_addon.py"
+
+
+def _default_ide_path() -> Path:
+    local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    return local / "Programs" / "Antigravity IDE" / "Antigravity IDE.exe"
+
+
+def _is_process_running(exe_name: str) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {exe_name}"],
+            capture_output=True,
+            text=True,
+            creationflags=_CREATE_NO_WINDOW,
+            timeout=3,
+        )
+        return exe_name.lower() in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_supervisor(
+    config: Config,
+    *,
+    host: str = "127.0.0.1",
+    ui_port: int = 8787,
+    mitm_port: int = 8082,
+    confdir: Path | None = None,
+    addon_path: Path | None = None,
+    open_browser: bool = True,
+    launch_ide: bool = False,
+) -> int:
+    """Run MITM proxy + Web UI in a single foreground console window."""
+    stop_event = Event()
+    mitm_dir = confdir or _default_mitm_confdir()
+    addon = addon_path or _default_mitm_addon()
+    job_handle = create_kill_on_close_job()
+
+    mitm_proc: subprocess.Popen[bytes] | None = None
+    ui_server: ThreadingHTTPServer | None = None
+    ui_thread: Thread | None = None
+    ctrl_handler_ref = None
+
+    def _request_stop(*_args: object) -> None:
+        stop_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_stop)
+            except Exception:
+                pass
+
+    if os.name == "nt":
+        try:
+            handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+            def _console_ctrl(ctrl_type: int) -> bool:
+                if ctrl_type in (0, 1, 2, 5, 6):  # CTRL_C, CTRL_BREAK, CTRL_CLOSE, LOGOFF, SHUTDOWN
+                    stop_event.set()
+                    _terminate_proc(mitm_proc)
+                    if ui_server is not None:
+                        try:
+                            ui_server.shutdown()
+                        except Exception:
+                            pass
+                    close_job_handle(job_handle)
+                    return True
+                return False
+
+            ctrl_handler_ref = handler_type(_console_ctrl)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_handler_ref, True)
+        except Exception:
+            ctrl_handler_ref = None
+
+    def _cleanup() -> None:
+        _terminate_proc(mitm_proc)
+        if ui_server is not None:
+            try:
+                ui_server.shutdown()
+                ui_server.server_close()
+            except Exception:
+                pass
+        close_job_handle(job_handle)
+
+    atexit.register(_cleanup)
+
+    print("=== Super RTK (rtk2) Single-Window Supervisor ===", flush=True)
+
+    try:
+        # 1. Start MITM Proxy (hidden, bound to Job Object)
+        if _is_port_open(host, mitm_port):
+            print(f"[ok] MITM Proxy already listening on {host}:{mitm_port}", flush=True)
+        else:
+            mitmdump_exe = shutil.which("mitmdump")
+            if not mitmdump_exe:
+                print("[warn] mitmdump not found on PATH; skipping MITM proxy.", flush=True)
+            elif not addon.is_file():
+                print(f"[warn] MITM addon not found at {addon}; skipping MITM proxy.", flush=True)
+            else:
+                mitm_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    mitmdump_exe,
+                    "-s",
+                    str(addon),
+                    "--set",
+                    f"confdir={mitm_dir}",
+                    "--listen-port",
+                    str(mitm_port),
+                    "--set",
+                    "termlog_verbosity=warn",
+                ]
+                kwargs: dict[str, object] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = _CREATE_NO_WINDOW
+                mitm_proc = subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+                assign_process_to_job(job_handle, mitm_proc)
+                for _ in range(25):
+                    if _is_port_open(host, mitm_port, timeout=0.15) or mitm_proc.poll() is not None:
+                        break
+                    time.sleep(0.15)
+                if mitm_proc.poll() is not None:
+                    print(f"[err] MITM Proxy exited early with code {mitm_proc.returncode}", flush=True)
+                else:
+                    print(f"[ok] MITM Proxy started on http://{host}:{mitm_port} (no extra window)", flush=True)
+
+        # 2. Start Web Monitor UI in-process
+        if _is_port_open(host, ui_port):
+            url = f"http://{host}:{ui_port}/"
+            print(f"[ok] Web Monitor UI already listening at {url}", flush=True)
+        else:
+            ui_server = ThreadingHTTPServer(
+                (host, ui_port),
+                make_handler(config, mitm_dir=mitm_dir, mitm_port=mitm_port),
+            )
+            ui_thread = Thread(target=ui_server.serve_forever, daemon=True)
+            ui_thread.start()
+            url = f"http://{host}:{ui_server.server_port}/"
+            print(f"[ok] Web Monitor UI running at {url}", flush=True)
+
+        if open_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        # 3. Optionally launch Antigravity IDE detached (not killed when this window closes)
+        if launch_ide:
+            ide_exe = _default_ide_path()
+            if ide_exe.is_file():
+                if _is_process_running(ide_exe.name):
+                    print(f"[ok] {ide_exe.name} is already running.", flush=True)
+                else:
+                    env = os.environ.copy()
+                    env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
+                    env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
+                    env["NO_PROXY"] = "localhost,127.0.0.1"
+                    env["NODE_EXTRA_CA_CERTS"] = str(mitm_dir / "mitmproxy-ca-cert.pem")
+                    ide_kwargs: dict[str, object] = {
+                        "env": env,
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                    }
+                    if os.name == "nt":
+                        ide_kwargs["creationflags"] = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
+                    else:
+                        ide_kwargs["start_new_session"] = True
+                    subprocess.Popen([str(ide_exe)], **ide_kwargs)  # type: ignore[arg-type]
+                    print(f"[ok] Launched {ide_exe.name} with proxy env.", flush=True)
+            else:
+                print(f"[info] Antigravity IDE not found at {ide_exe}", flush=True)
+
+        print("Running in single window. Close this window (X) or press Ctrl+C to stop MITM & UI.", flush=True)
+        while not stop_event.is_set():
+            if mitm_proc is not None and mitm_proc.poll() is not None:
+                print(f"[warn] MITM Proxy stopped (code {mitm_proc.returncode}).", flush=True)
+                mitm_proc = None
+            stop_event.wait(0.5)
+    finally:
+        _cleanup()
+        if os.name == "nt" and ctrl_handler_ref is not None:
+            try:
+                ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_handler_ref, False)
+            except Exception:
+                pass
+
+    return 0

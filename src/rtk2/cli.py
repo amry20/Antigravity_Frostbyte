@@ -13,6 +13,7 @@ from .cache import CommandCache
 from .config import Config
 from .dashboard import serve_dashboard
 from .hook import main as hook_main
+from .supervisor import run_supervisor
 from .ledger import SavingsLedger, format_stats_report
 from .plugin_installer import (
     default_plugin_target_dir,
@@ -72,6 +73,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
     p_ui.add_argument("--mitm-port", type=int, default=8082, help="MITM proxy port to probe (default: 8082)")
     p_ui.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+
+    p_serve = sub.add_parser("serve", help="Run MITM proxy + Web UI in a single window (kills children on close)")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8787, help="Web UI port (default: 8787)")
+    p_serve.add_argument("--mitm-port", type=int, default=8082, help="MITM proxy port (default: 8082)")
+    p_serve.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+    p_serve.add_argument("--launch-ide", action="store_true", help="Launch Antigravity IDE with proxy env")
 
     return parser
 
@@ -192,6 +200,16 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             mitm_port=args.mitm_port,
             open_browser=not args.no_open,
+        )
+
+    if args.subcommand == "serve":
+        return run_supervisor(
+            cfg,
+            host=args.host,
+            ui_port=args.port,
+            mitm_port=args.mitm_port,
+            open_browser=not args.no_open,
+            launch_ide=args.launch_ide,
         )
 
     return 1
