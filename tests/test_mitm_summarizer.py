@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from rtk2.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
     prefix_hashes,
+    select_key_lines,
     summarize_segment,
 )
 
@@ -210,6 +212,44 @@ class TestPrefixStability(unittest.TestCase):
             self.assertFalse(r2["fresh"])
             self.assertFalse(r2["extended"])
             self.assertGreater(r2["prefix_saved_chars"], 0)
+
+
+class TestSelectKeyLines(unittest.TestCase):
+    def test_template_dedup_and_error_signal_preservation(self) -> None:
+        lines = [
+            "2026-12-01T00:10:00Z INFO Worker 1 processed item 101 in 12ms",
+            "2026-12-01T00:10:01Z INFO Worker 2 processed item 102 in 14ms",
+            "unrelated config loaded from pyproject.toml",
+            "2026-12-01T00:10:02Z INFO Worker 3 processed item 103 in 11ms",
+            "Traceback (most recent call last):",
+            "AssertionError: expected status 200 got 500 in src/rtk2/hook.py:42",
+            "1 failed, 39 passed in 2.45s",
+        ]
+        # Repeat non-adjacent worker spam to inflate input
+        text = "\n".join(lines[:4] * 15 + lines[4:])
+        out = select_key_lines(text, budget=450)
+        self.assertLessEqual(len(out), 450)
+        self.assertIn("[×", out)
+        self.assertIn("AssertionError", out)
+        self.assertIn("1 failed, 39 passed", out)
+
+    def test_determinism_and_latency_2000_lines(self) -> None:
+        text = "\n".join(
+            [f"2026-12-01T00:00:{i % 60:02d}Z step {i} processed id {i * 17}" for i in range(1995)]
+            + [
+                "ERROR: connection refused on port 8082",
+                "FAIL tests/test_hook.py::test_rewrite",
+                "summary: 1 failed, 40 passed",
+            ]
+        )
+        t0 = time.perf_counter()
+        out1 = select_key_lines(text, budget=500)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        out2 = select_key_lines(text, budget=500)
+        self.assertEqual(out1, out2)
+        self.assertLessEqual(len(out1), 500)
+        self.assertLess(dt_ms, 50.0)
+        self.assertIn("ERROR: connection refused", out1)
 
 
 if __name__ == "__main__":

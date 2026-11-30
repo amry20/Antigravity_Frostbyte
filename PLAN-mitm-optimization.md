@@ -55,20 +55,20 @@ apalagi multi `functionResponse` per request. Pipeline pengganti, semua O(n·K):
    supaya unit-testable tanpa proxy.
 
 ### Task list
-- [ ] Tulis `select_key_lines()` (pipeline template-dedup → top-K → TF/signal + MMR)
+- [x] Tulis `select_key_lines()` (pipeline template-dedup → top-K → TF/signal + MMR)
       + unit test (input sintetis: log pytest, noise repetitif "beda 1 angka", output JSON
       panjang; assert: sinyal `ANSWER:/ERROR/exit code` terpilih, dedup `[×N]` benar,
       determinisme 2x run = output identik, latensi < 50ms untuk 2000 baris).
-- [ ] **Tulis harness benchmark replay** (`tools/bench_mitm.py`, baru — review developer
+- [x] **Tulis harness benchmark replay** (`tools/bench_mitm.py`, baru — review developer
       benar: `analyze_transcript.py` hanya komposisi, belum mengukur susut/latency):
       replay `transcript.jsonl` sesi nyata → konstruksi contents per PLANNER step →
       jalankan `PrefixRewriter.apply()` baseline vs V1 → laporkan % susut per kategori
       tool + p50/p95 latency per request.
-- [ ] Integrasikan ke jalur ringkas `functionResponse` (ganti truncate head/tail untuk
+- [x] Integrasikan ke jalur ringkas `functionResponse` (ganti truncate head/tail untuk
       pesan di luar tail). Pertahankan budget 900 untuk kategori read-code.
 - [ ] Uji live 30+ turn di Antigravity → cek ledger + `cache_read_tokens` di transcript
       baru tetap tinggi (bukti cache tidak rusak).
-- [ ] Regression: `python -m pytest tests -q` (semua pass + test baru).
+- [x] Regression: `python -m pytest tests -q` (semua pass + test baru).
 
 ### Risk & mitigasi
 - Input aneh (baris sangat panjang / non-teks) → chunk + fallback head/tail lama.

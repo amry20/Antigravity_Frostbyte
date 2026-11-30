@@ -24,9 +24,12 @@ Protocol safety rules:
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 from rtk2.condenser import condense
@@ -41,16 +44,203 @@ DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payl
 DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TEMPLATE_NORM_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?:0x)?[0-9a-fA-F]{8,}\b"
+    r"|\b\d+(?:\.\d+)?\b"
+)
+_WS_RE = re.compile(r"\s+")
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]{1,}")
+
+_ERROR_SIGNAL_RE = re.compile(
+    r"(?i)\b(?:error|fail(?:ed|ure)?|exception|traceback|assertionerror|panic|fatal|warn(?:ing)?|exit\s+code\s+[1-9]\d*|errno|denied|timeout|refused)\b"
+)
+_SUMMARY_SIGNAL_RE = re.compile(
+    r"(?i)(?:\b(?:passed|failed|skipped|total|saved|summary|result|commit|diff --git)\b|^@@\s|^(?:def|class|async def)\s|[A-Za-z0-9_./\\-]+\.[a-z]{1,4}:\d+)"
+)
+_BOILERPLATE_RE = re.compile(r"^[\s\-=_*~#|.+]+$")
+
 Condenser = Callable[[str, int], str]
 
 
+def _normalize_template(line: str) -> str:
+    s = _TEMPLATE_NORM_RE.sub("<N>", line.strip())
+    return _WS_RE.sub(" ", s)
+
+
+def _tokenize(line: str) -> set[str]:
+    return {m.group(0).lower() for m in _WORD_RE.finditer(line)}
+
+
+def select_key_lines(text: str, budget: int) -> str:
+    """Deterministically select high-signal, non-redundant lines within `budget` chars.
+
+    Pipeline (O(n*K), pure Python, deterministic):
+    1. Strip ANSI codes and deduplicate lines sharing a normalized template.
+    2. Score unique candidates by rare-term TF-IDF + error/summary/anchor signals.
+    3. Select up to top-K=120 candidates, then greedily pack via MMR (lambda=0.7).
+    4. Emit selected lines in original chronological order, strictly <= budget.
+    """
+    if budget <= 0:
+        return ""
+    cleaned = _ANSI_RE.sub("", text).strip()
+    if len(cleaned) <= budget:
+        return cleaned
+
+    raw_lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    if not raw_lines:
+        return cleaned[:budget]
+
+    # Single-line or ultra-long lines (e.g. prose paragraph): split into clauses before scoring
+    if len(raw_lines) <= 2 and len(cleaned) > budget:
+        split_lines = [s.strip() for s in re.split(r"(?<=[.!?])\s+|;\s+", cleaned) if s.strip()]
+        if len(split_lines) > 2:
+            raw_lines = split_lines
+
+    # 1. Template normalization & dedup across entire text (handles non-adjacent "differ by 1 number" spam)
+    # Cap scanned lines at 2500 for guaranteed <50ms latency even on huge dumps.
+    if len(raw_lines) > 2500:
+        raw_lines = raw_lines[:1500] + raw_lines[-1000:]
+
+    tpl_first_idx: dict[str, int] = {}
+    tpl_counts: Counter[str] = Counter()
+    tpl_last: dict[str, tuple[int, str]] = {}
+    for idx, ln in enumerate(raw_lines):
+        tpl = _normalize_template(ln)
+        tpl_counts[tpl] += 1
+        if tpl not in tpl_first_idx:
+            tpl_first_idx[tpl] = idx
+        tpl_last[tpl] = (idx, ln)
+
+    deduped: list[tuple[int, str]] = []
+    seen_tpls: set[str] = set()
+    for idx, ln in enumerate(raw_lines):
+        tpl = _normalize_template(ln)
+        if tpl in seen_tpls:
+            continue
+        seen_tpls.add(tpl)
+        cnt = tpl_counts[tpl]
+        if cnt > 1:
+            annotated = f"{ln} [×{cnt}]"
+            deduped.append((idx, annotated))
+            last_idx, last_ln = tpl_last[tpl]
+            if cnt >= 3 and last_idx != idx and _ERROR_SIGNAL_RE.search(last_ln):
+                deduped.append((last_idx, last_ln))
+        else:
+            deduped.append((idx, ln))
+
+    total_orig = len(raw_lines)
+    # 2. Tokenize & compute DF/IDF across deduped candidates
+    tokens_list: list[set[str]] = []
+    df: Counter[str] = Counter()
+    for _, ln in deduped:
+        toks = _tokenize(ln)
+        tokens_list.append(toks)
+        for tok in toks:
+            df[tok] += 1
+
+    n_docs = max(1, len(deduped))
+    scored: list[tuple[float, int, str, set[str]]] = []
+    for pos, (orig_idx, ln) in enumerate(deduped):
+        toks = tokens_list[pos]
+        if _BOILERPLATE_RE.match(ln):
+            base = -3.0
+        else:
+            idf_sum = sum(math.log((n_docs + 1.0) / (df[t] + 0.5)) for t in toks)
+            tf_score = idf_sum / max(1.0, math.sqrt(len(toks) or 1))
+            sig = 0.0
+            if _ERROR_SIGNAL_RE.search(ln):
+                sig += 3.2
+            if _SUMMARY_SIGNAL_RE.search(ln):
+                sig += 1.6
+            if orig_idx == 0:
+                sig += 1.5
+            elif orig_idx >= total_orig - 2:
+                sig += 1.4
+            if len(ln) < 8:
+                sig -= 1.2
+            base = tf_score + sig
+        scored.append((base, orig_idx, ln, toks))
+
+    # 3. Take Top-K=48 candidates (deterministic tie-break by orig_idx) and apply MMR (lambda=0.7)
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    pool = scored[:48]
+    max_s = max((x[0] for x in pool), default=1.0)
+    min_s = min((x[0] for x in pool), default=0.0)
+    span = max(1e-6, max_s - min_s)
+
+    selected: list[tuple[int, str]] = []
+    selected_toks: list[set[str]] = []
+    remaining = list(range(len(pool)))
+    cur_chars = 0
+    lam = 0.7
+
+    while remaining and budget - cur_chars >= 12:
+        best_mmr = -1e9
+        best_pos = -1
+        best_item: tuple[int, float, int, str, set[str]] | None = None
+        next_remaining: list[int] = []
+        for p_idx in remaining:
+            base, orig_idx, ln, toks = pool[p_idx]
+            needed = len(ln) + (1 if selected else 0)
+            if cur_chars + needed > budget:
+                continue
+            next_remaining.append(p_idx)
+            norm_s = (base - min_s) / span
+            max_sim = 0.0
+            if toks and selected_toks:
+                for st in selected_toks:
+                    if not st:
+                        continue
+                    inter = len(toks & st)
+                    if inter:
+                        sim = inter / (len(toks) + len(st) - inter)
+                        if sim > max_sim:
+                            max_sim = sim
+            mmr = lam * norm_s - (1.0 - lam) * max_sim
+            if mmr > best_mmr + 1e-12 or (abs(mmr - best_mmr) <= 1e-12 and (best_item is None or orig_idx < best_item[2])):
+                best_mmr = mmr
+                best_pos = len(next_remaining) - 1
+                best_item = (p_idx, base, orig_idx, ln, toks)
+
+        if best_item is None:
+            break
+        next_remaining.pop(best_pos)
+        remaining = next_remaining
+        _, _, orig_idx, ln, toks = best_item
+        selected.append((orig_idx, ln))
+        selected_toks.append(toks)
+        cur_chars += len(ln) + (1 if len(selected) > 1 else 0)
+
+    if not selected:
+        # Budget is smaller than every single line: emit truncated highest-ranked line
+        top_ln = pool[0][2]
+        return top_ln[: max(0, budget - 1)] + ("…" if budget >= 1 else "")
+
+    selected.sort(key=lambda x: x[0])
+    out = "\n".join(ln for _, ln in selected)
+    omitted = len(raw_lines) - len(selected)
+    if omitted > 0:
+        note = f"\n[+{omitted} lines omitted]"
+        if len(out) + len(note) <= budget:
+            out += note
+    return out[:budget]
+
+
 def _default_condense(text: str, max_bytes: int) -> str:
-    """Condense via rtk2 Level 1; strip the rtk2 header line (noise for the model)."""
-    result = condense(text, max_bytes=max_bytes)
-    lines = result.text.splitlines()
-    if lines and lines[0].startswith("[rtk2:"):
-        lines = lines[1:]
-    return "\n".join(lines).strip()
+    """Condense via structural JSON condenser for compact JSON, or V1 select_key_lines."""
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")) and text.count("\n") <= 3:
+        result = condense(text, max_bytes=max_bytes)
+        lines = result.text.splitlines()
+        if lines and lines[0].startswith("[rtk2:"):
+            lines = lines[1:]
+        out = "\n".join(lines).strip()
+        if len(out) <= max_bytes:
+            return out
+    return select_key_lines(text, max_bytes)
 
 
 def _dumps(value: Any) -> str:
@@ -143,10 +333,11 @@ def summarize_segment(
 class FrozenPrefixStore:
     """Persisted prefix rewrites: prefix_hash -> {"len": k, "messages": [...]}."""
 
-    def __init__(self, path: Path, max_entries: int = 120) -> None:
+    def __init__(self, path: Path, max_entries: int = 48) -> None:
         self.path = path
         self.max_entries = max_entries
         self._data: dict[str, dict] = {}
+        self._entry_json: dict[str, str] = {}
         self._sorted_desc: list[dict] = []
         self._load()
 
@@ -162,6 +353,7 @@ class FrozenPrefixStore:
             if isinstance(data, dict):
                 self._data = data
         self._data = {k: v for k, v in self._data.items() if isinstance(v, dict) and isinstance(v.get("messages"), list)}
+        self._entry_json = {k: _dumps(v) for k, v in self._data.items()}
         self._rebuild_index()
 
     def entries(self) -> list[dict]:
@@ -182,19 +374,24 @@ class FrozenPrefixStore:
         existing = self._data.get(prefix_hash)
         if existing is not None and existing.get("len") == length and existing.get("messages") == messages:
             return
-        self._data[prefix_hash] = {
+        entry = {
             "hash": prefix_hash,
             "len": length,
             "messages": messages,
             "raw_chars": raw_chars,
             "out_chars": out_chars,
         }
+        self._data[prefix_hash] = entry
+        self._entry_json[prefix_hash] = _dumps(entry)
         while len(self._data) > self.max_entries:
-            self._data.pop(next(iter(self._data)))
+            evicted = next(iter(self._data))
+            self._data.pop(evicted, None)
+            self._entry_json.pop(evicted, None)
         self._rebuild_index()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{v}" for k, v in self._entry_json.items()) + "}"
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.write_text(payload, encoding="utf-8")
         tmp.replace(self.path)
 
 

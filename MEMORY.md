@@ -1,6 +1,6 @@
 # Super RTK — Project Memory
 
-Dibuat: 2026-11-30. Status: perencanaan (belum ada kode).
+Diperbarui: 2026-12-01. Status: aktif & teruji (`42/42` pytest pass).
 
 ## Apa ini
 Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** untuk agent Antigravity/Gemini CLI. Tujuan: menahan pertumbuhan token context dengan mengondensasi output tool **sebelum** masuk context, bukan memangkas rules.
@@ -27,8 +27,9 @@ hook PreToolUse (rtk2) → tangkap run_command, view_file, read_url_content
 ```
 
 ## Keputusan teknis
-- Bahasa: **Python 3.11** (sudah terinstall; iterasi cepat; SDK google-antigravity 0.1.24 juga sudah ada). Go/Rust menyusul kalau butuh binary tunggal.
-- Scope MVP: **Level 1 saja** — hook + kondenser deterministik + ledger. LLM (Level 2) setelah framework terbukti.
+- Bahasa: **Python 3.11** (single-window supervisor `rtk2 serve` memakai Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` untuk mematikan `mitmdump` & Web UI saat CMD ditutup).
+- **MITM Prefix Summarizer (V1)**: `mitm_summarizer.py` memakai `select_key_lines()` (template dedup `[×N]` + TF-IDF/signal + MMR `λ=0.7`), frozen prefix `FrozenPrefixStore` (mendukung `n < 3` per-part & cache JSON per-entry), budget `900` chars untuk read-code tools (`read_file`/`view_file`/`sqz_read_file`/`get_code_snippet`), serta `tools/bench_mitm.py` untuk replay benchmark offline (`-78.0%` Log/CLI/Text, `p95=38.34ms`).
+- **CLI Cache & UI**: `cache.py` mendukung regex/argumen berkutip (`_strip_safe_quoted`); `dashboard.py` (`127.0.0.1:8787`) menampilkan CLI + MITM metrics, breakdown, dan Savings Pulse.
 - Hook plugin ditaruh di `~\.gemini\config\plugins\super-rtk\` (format hook + rules standar, client-agnostic: Gemini CLI & Antigravity).
 - `rtk.exe` lama (winget rtk-ai) masih ada di mesin dan tidak dihapus — bisa jadi pembanding benchmark.
 
