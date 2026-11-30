@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .cache import CommandCache
 from .config import Config
+from .dashboard import serve_dashboard
 from .hook import main as hook_main
 from .ledger import SavingsLedger, format_stats_report
 from .plugin_installer import (
@@ -65,6 +66,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--target", help="Custom plugin destination directory")
 
     sub.add_parser("doctor", help="Check rtk2 environment and plugin status")
+
+    p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    p_ui.add_argument("--mitm-port", type=int, default=8082, help="MITM proxy port to probe (default: 8082)")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
 
     return parser
 
@@ -177,5 +184,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
         return 0
+
+    if args.subcommand == "ui":
+        return serve_dashboard(
+            cfg,
+            host=args.host,
+            port=args.port,
+            mitm_port=args.mitm_port,
+            open_browser=not args.no_open,
+        )
 
     return 1
