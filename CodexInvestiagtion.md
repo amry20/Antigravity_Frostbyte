@@ -19,12 +19,22 @@ Tanggal: 2026-12-01.
 - Dashboard menampilkan `uncached_tokens = max(0, prompt_tokens - cached_tokens)` untuk model utama, semua model, dan tiap permintaan. Penghematan karakter ekor ikut masuk estimasi MITM. Estimasi ini tetap bukan hitungan biaya aktual.
 - README dan Architecture.md diselaraskan dengan default kode serta perilaku ekor yang baru.
 
+## Temuan setelah uji langsung
+
+Pengguna melaporkan `Get-Content ledger.jsonl -Tail 8` menghasilkan 3.116 byte. Respons terbaru langsung diringkas menjadi `[+8 lines omitted]`, lalu agent menjalankan command yang sama sekali lagi. Pemeriksaan kode mengonfirmasi penyebabnya: loop ekor sebelumnya memproses `idx == len(contents) - 1`. Jalur khusus riwayat 1–2 pesan juga bisa meringkas respons terbaru.
+
+Perbaikan: loop ekor berhenti sebelum pesan terakhir. Jalur 1–2 pesan melindungi `functionResponse` terakhir dari peringkasan pada permintaan pertama. Respons itu dapat diringkas pada turn berikutnya. Jika cache part-level lama sudah berisi ringkasan, output terakhir dipulihkan dari input mentah tanpa mengubah entri beku; ledger menandai `legacy_latest_restored`. Tes memastikan panggilan bertanda `thoughtSignature` dan prefiks beku tetap identik.
+
+Trade-off cache: saat respons berubah dari mentah menjadi ringkas pada turn berikutnya, byte ekor yang sudah pernah dikirim ikut berubah. Prefiks beku tetap identik, tetapi cache penyedia untuk bagian ekor itu mungkin miss sekali. Jumlah hit server perlu diperiksa dari `cached_tokens` pada sesi live; tes lokal hanya membuktikan kestabilan prefiks, bukan hit server.
+
 ## Verifikasi
 
-- `uv run --no-project --python 3.11 --with pytest python -m pytest tests -q`: **62 lulus**.
+- `uv run --no-project --python 3.11 --with pytest python -m pytest tests -q`: **64 lulus**.
 - Python 3.11 `compileall -q src tools tests`: lulus.
 - Tes baru memeriksa respons command besar pada ekor, pelestarian `functionCall` bertanda `thoughtSignature`, `exit_code`, dan `AssertionError`, kestabilan byte saat history bertambah, hasil baca kode yang tetap mentah, metrik token tanpa cache, serta hash konfigurasi.
 - Replay sintetis 31 pesan dengan 15 respons command, 20 kali pemanggilan `apply()`: p95 sekitar **2,09 ms** sesudah cache memori ekor. Sebelum cache memori, p95 sekitar **30,56 ms** pada replay yang sama. Angka ini bukan p95 proxy lengkap atau beban produksi.
+- Tes regresi baru membuktikan respons command terbaru masih mentah, baru diringkas pada turn berikutnya, dan prefiks beku tetap identik. Tes mencakup jalur riwayat dua pesan.
+- Tes migrasi memastikan entri part-level lama yang sudah merangkum hasil terbaru tidak menyembunyikan respons mentah pada permintaan berikutnya.
 
 ## Batas dan langkah ukur live
 

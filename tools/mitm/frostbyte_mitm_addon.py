@@ -241,6 +241,7 @@ class FrostByteMitmAddon:
                     "tail_rewritten": bool(result.get("tail_rewritten")),
                     "tail_raw_chars": int(result.get("tail_raw_chars", 0)),
                     "tail_out_chars": int(result.get("tail_out_chars", 0)),
+                    "legacy_latest_restored": bool(result.get("legacy_latest_restored")),
                 })
                 wrapper["contents"] = result["contents"]
                 flow.metadata["frostbyte_mitm"] = True

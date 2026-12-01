@@ -52,7 +52,7 @@ flowchart LR
 - **`thought` / `thoughtSignature` parts**: passed through **verbatim**.
 - **`functionResponse` parts**: keep `name` intact; only payloads exceeding budget are condensed (`DEFAULT_RESPONSE_BUDGET = 400`, or `DEFAULT_READ_RESPONSE_BUDGET = 900` for `read_file`, `view_file`, `sqz_read_file`, `get_code_snippet` to prevent re-read loops).
 - **Plain `text` parts**: condensed only when above `DEFAULT_TEXT_THRESHOLD = 600` and compression saves at least 15%.
-- **Recent tail**: the newest `tail_keep = 12` messages stay outside the frozen prefix. Oversized `run_command`, `exec_command`, and `shell_command` responses are condensed deterministically; file-read responses stay raw while in the tail.
+- **Recent tail**: the newest `tail_keep = 12` messages stay outside the frozen prefix. The latest tool response stays raw for one model turn. Older oversized `run_command`, `exec_command`, and `shell_command` responses are condensed deterministically; file-read responses stay raw while in the tail. Delayed condensation changes the tail once, while the frozen prefix remains byte-identical.
 
 ### V1 Summarization Pipeline (`select_key_lines`)
 Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):

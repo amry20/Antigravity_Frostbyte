@@ -155,9 +155,9 @@ class TestPrefixStability(unittest.TestCase):
             self.assertTrue(r.get("skipped"))
             self.assertEqual(r["contents"], small)
 
-    def test_active_command_response_is_stable_before_prefix_threshold(self) -> None:
+    def test_latest_command_response_is_read_before_tail_condensation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw = self._rewriter(tmp)
+            rw = self._rewriter(tmp, min_messages=3, tail_keep=2)
             noise = "\n".join(f"build line {i}: " + "x" * 40 for i in range(100)) + "\nAssertionError: expected 2 got 3"
             call = {"functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}, "thoughtSignature": "sig"}}
             history = [
@@ -166,17 +166,24 @@ class TestPrefixStability(unittest.TestCase):
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"exit_code": 1, "output": noise}}}]},
             ]
             first = rw.apply(history)
-            self.assertFalse(first.get("skipped"))
-            self.assertTrue(first["tail_rewritten"])
-            self.assertGreater(first["tail_raw_chars"], first["tail_out_chars"])
+            self.assertFalse(first.get("tail_rewritten"))
             self.assertEqual(first["contents"][1]["parts"][0], call)
-            response = first["contents"][2]["parts"][0]["functionResponse"]
+            self.assertEqual(first["contents"][2], history[2])
+            second = rw.apply(history + [{"role": "model", "parts": [{"text": "Next step"}]}])
+            self.assertTrue(second["tail_rewritten"])
+            self.assertGreater(second["tail_raw_chars"], second["tail_out_chars"])
+            self.assertEqual(first["contents"][: first["boundary"]], second["contents"][: first["boundary"]])
+            self.assertNotEqual(first["contents"][2], second["contents"][2])
+            response = second["contents"][2]["parts"][0]["functionResponse"]
             self.assertEqual(response["name"], "run_command")
             self.assertTrue(response["response"]["frostbyte_mitm_summary"])
             self.assertIn("exit_code=1", response["response"]["output"])
             self.assertIn("AssertionError", response["response"]["output"])
-            second = rw.apply(history + [{"role": "model", "parts": [{"text": "Next step"}]}])
-            self.assertEqual(first["contents"], second["contents"][:3])
+            third = rw.apply(history + [
+                {"role": "model", "parts": [{"text": "Next step"}]},
+                {"role": "user", "parts": [{"text": "Continue"}]},
+            ])
+            self.assertEqual(second["contents"], third["contents"][:4])
 
     def test_active_read_response_is_not_condensed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +231,38 @@ class TestPrefixStability(unittest.TestCase):
             self.assertEqual(parts[1]["functionCall"]["thoughtSignature"], "keep_sig")
             self.assertEqual(parts[-1]["text"], "recent tail message 2")
             self.assertEqual(parts[-2]["text"], "recent tail message 1")
-            self.assertTrue(parts[2]["functionResponse"]["response"].get("frostbyte_mitm_summary"))
+            self.assertEqual(parts[2]["functionResponse"]["response"], {"output": noise})
+
+    def test_two_message_latest_response_stays_raw_until_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp, min_messages=20, min_chars=2_000)
+            noise = "\n".join(f"result line {i} " + "x" * 30 for i in range(100))
+            history = [
+                {"role": "user", "parts": [{"text": "A" * 2_500}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": noise}}}]},
+            ]
+            first = rw.apply(history)
+            self.assertEqual(first["contents"][1], history[1])
+            second = rw.apply(history + [{"role": "model", "parts": [{"text": "Continue"}]}])
+            self.assertEqual(first["contents"][0], second["contents"][0])
+            self.assertTrue(second["contents"][1]["parts"][0]["functionResponse"]["response"]["frostbyte_mitm_summary"])
+
+    def test_existing_parts_cache_cannot_hide_latest_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "frozen.json"
+            noise = "\n".join(f"log line {i} " + "x" * 40 for i in range(100))
+            message = {"role": "user", "parts": [
+                {"text": "A" * 1_500},
+                {"functionResponse": {"name": "run_command", "response": {"output": noise}}},
+                {"text": "tail one"},
+                {"text": "tail two"},
+            ]}
+            legacy = PrefixRewriter(FrozenPrefixStore(store_path), min_messages=20, min_chars=2_000)
+            old, _ = legacy._apply_parts_frozen(message)
+            self.assertTrue(old["parts"][1]["functionResponse"]["response"]["frostbyte_mitm_summary"])
+            current = PrefixRewriter(FrozenPrefixStore(store_path), min_messages=20, min_chars=2_000)
+            result = current.apply([message])
+            self.assertEqual(result["contents"][0]["parts"][1], message["parts"][1])
 
     def test_single_message_parts_frozen_across_growth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

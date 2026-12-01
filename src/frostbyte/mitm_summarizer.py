@@ -617,7 +617,9 @@ class PrefixRewriter:
                 return entry
         return None
 
-    def _summarize_parts_list(self, parts: list[Any]) -> tuple[list[Any], int, int]:
+    def _summarize_parts_list(
+        self, parts: list[Any], *, protected_part: Any = None
+    ) -> tuple[list[Any], int, int]:
         condense_fn = self.condense_fn or _default_condense
         raw_chars = sum(len(_dumps(p)) for p in parts)
         out_parts = [
@@ -629,19 +631,21 @@ class PrefixRewriter:
                 call_arg_tier=self.call_arg_tier,
                 condense_fn=condense_fn,
             )
-            if isinstance(p, dict)
+            if isinstance(p, dict) and p is not protected_part
             else p
             for p in parts
         ]
         out_chars = sum(len(_dumps(p)) for p in out_parts)
         return out_parts, raw_chars, out_chars
 
-    def _summarize_tail_oversized(self, parts: list[Any]) -> list[Any]:
+    def _summarize_tail_oversized(
+        self, parts: list[Any], *, protected_part: Any = None
+    ) -> list[Any]:
         condense_fn = self.condense_fn or _default_condense
         threshold = max(self.min_chars // 2, self.response_budget * 2)
         out: list[Any] = []
         for p in parts:
-            if isinstance(p, dict) and len(_dumps(p)) > threshold:
+            if p is not protected_part and isinstance(p, dict) and len(_dumps(p)) > threshold:
                 out.append(
                     _summarize_part(
                         p,
@@ -657,15 +661,19 @@ class PrefixRewriter:
         return out
 
     def _apply_parts_frozen(
-        self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS
+        self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS, protect_latest_response: bool = False
     ) -> tuple[Any, dict[str, Any]]:
         """Freeze rewritten parts[:cutoff] in FrozenPrefixStore for n < 3 payloads."""
         if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list) or not msg["parts"]:
             return msg, {"boundary": 0, "fresh": False, "extended": False, "raw_chars": 0, "out_chars": 0, "prefix_saved_chars": 0}
         parts = msg["parts"]
+        protected_part = next(
+            (p for p in reversed(parts) if isinstance(p, dict) and "functionResponse" in p),
+            None,
+        ) if protect_latest_response else None
         if len(parts) <= tail_parts:
             # One-shot 1-2 part payload: condense without polluting FrozenPrefixStore.
-            new_parts, raw_c, out_c = self._summarize_parts_list(parts)
+            new_parts, raw_c, out_c = self._summarize_parts_list(parts, protected_part=protected_part)
             changed = out_c < raw_c
             return {**msg, "parts": new_parts if changed else parts}, {
                 "boundary": len(parts) if changed else 0,
@@ -677,7 +685,7 @@ class PrefixRewriter:
             }
         cutoff = max(0, len(parts) - tail_parts)
         if cutoff == 0:
-            new_tail = self._summarize_tail_oversized(parts)
+            new_tail = self._summarize_tail_oversized(parts, protected_part=protected_part)
             raw_c = sum(len(_dumps(p)) for p in parts)
             out_c = sum(len(_dumps(p)) for p in new_tail)
             return {**msg, "parts": new_tail}, {
@@ -692,9 +700,9 @@ class PrefixRewriter:
         p_hashes = prefix_hashes(parts, seed=b"parts\x00")
         best = self._find_best(p_hashes, len(parts))
         if best is None:
-            head_parts, raw_c, out_c = self._summarize_parts_list(parts[:cutoff])
+            head_parts, raw_c, out_c = self._summarize_parts_list(parts[:cutoff], protected_part=protected_part)
             self.store.put(p_hashes[cutoff - 1], cutoff, head_parts, raw_chars=raw_c, out_chars=out_c)
-            tail_out = self._summarize_tail_oversized(parts[cutoff:])
+            tail_out = self._summarize_tail_oversized(parts[cutoff:], protected_part=protected_part)
             return {**msg, "parts": head_parts + tail_out}, {
                 "boundary": cutoff,
                 "fresh": True,
@@ -716,12 +724,12 @@ class PrefixRewriter:
                 "prefix_saved_chars": saved,
             }
 
-        seg, raw_c, out_c = self._summarize_parts_list(parts[k:cutoff])
+        seg, raw_c, out_c = self._summarize_parts_list(parts[k:cutoff], protected_part=protected_part)
         combined = best["messages"] + seg
         total_raw = int(best.get("raw_chars", 0)) + raw_c
         total_out = int(best.get("out_chars", 0)) + out_c
         self.store.put(p_hashes[cutoff - 1], cutoff, combined, raw_chars=total_raw, out_chars=total_out)
-        tail_out = self._summarize_tail_oversized(parts[cutoff:])
+        tail_out = self._summarize_tail_oversized(parts[cutoff:], protected_part=protected_part)
         return {**msg, "parts": combined + tail_out}, {
             "boundary": cutoff,
             "fresh": False,
@@ -735,6 +743,29 @@ class PrefixRewriter:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         result = self._apply_prefix(contents)
         if len(contents) < 3:
+            # Old persisted part-level entries may already have condensed the
+            # newest result. Restore it without mutating the frozen entry.
+            if contents and isinstance(contents[-1], dict):
+                raw_parts = contents[-1].get("parts")
+                out_msg = result["contents"][-1]
+                out_parts = out_msg.get("parts") if isinstance(out_msg, dict) else None
+                if isinstance(raw_parts, list) and isinstance(out_parts, list):
+                    response_idx = next(
+                        (i for i in range(len(raw_parts) - 1, -1, -1)
+                         if isinstance(raw_parts[i], dict) and "functionResponse" in raw_parts[i]),
+                        None,
+                    )
+                    if response_idx is not None and response_idx < len(out_parts):
+                        if out_parts[response_idx] != raw_parts[response_idx]:
+                            new_parts = list(out_parts)
+                            new_parts[response_idx] = raw_parts[response_idx]
+                            out_contents = list(result["contents"])
+                            out_contents[-1] = {**out_msg, "parts": new_parts}
+                            result["contents"] = out_contents
+                            result["legacy_latest_restored"] = True
+                            result["raw_chars"] = 0
+                            result["out_chars"] = 0
+                            result["prefix_saved_chars"] = 0
             return result
 
         start = max(0, min(len(contents), int(result["boundary"])))
@@ -742,7 +773,8 @@ class PrefixRewriter:
         out_contents: list[Any] | None = None
         raw_chars = out_chars = 0
         condense_fn = self.condense_fn or _default_condense
-        for idx in range(start, len(contents)):
+        # The newest tool result must reach the model once before any condensation.
+        for idx in range(start, len(contents) - 1):
             msg = rewritten[idx]
             if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
                 continue
@@ -827,7 +859,7 @@ class PrefixRewriter:
         # Frozen parts-level condensation when there are very few messages (n=1 or n=2)
         if size_triggered and n < 3:
             if n == 1:
-                new_msg, pstats = self._apply_parts_frozen(contents[0])
+                new_msg, pstats = self._apply_parts_frozen(contents[0], protect_latest_response=True)
                 out_contents = [new_msg]
                 if not pstats["fresh"] and not pstats["extended"] and pstats["boundary"] == 0:
                     stats["skipped"] = True
@@ -849,7 +881,7 @@ class PrefixRewriter:
                 head0 = best0["messages"]
                 saved0 = max(0, int(best0.get("raw_chars", 0)) - int(best0.get("out_chars", 0)))
 
-            new_m1, pstats = self._apply_parts_frozen(contents[1])
+            new_m1, pstats = self._apply_parts_frozen(contents[1], protect_latest_response=True)
             stats.update(
                 boundary=max(1, int(pstats["boundary"])),
                 fresh=fresh0 or pstats["fresh"],
