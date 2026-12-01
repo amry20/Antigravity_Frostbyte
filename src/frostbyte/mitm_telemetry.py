@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SHAPING_CONFIG_FILENAME = "shaping_config.json"
+_CONTEXT_CONFIG_KEYS = ("systemInstruction", "tools", "toolConfig", "generationConfig")
 
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
@@ -31,6 +33,13 @@ def _int_or_zero(val: Any) -> int:
         return max(0, int(val))
     except (TypeError, ValueError):
         return 0
+
+
+def hash_context_config(wrapper: dict[str, Any]) -> str:
+    """Fingerprint cache-relevant request settings without recording their contents."""
+    config = {key: wrapper[key] for key in _CONTEXT_CONFIG_KEYS if key in wrapper}
+    encoded = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
 def _unwrap_response(payload: dict[str, Any]) -> dict[str, Any]:

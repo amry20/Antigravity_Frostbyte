@@ -33,6 +33,7 @@ from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
     default_shaping_config,
+    hash_context_config,
     inspect_generation_config,
     is_ide_helper_turn,
     load_shaping_config,
@@ -87,6 +88,8 @@ class FrostByteMitmAddon:
             "raw_chars": 0,
             "out_chars": 0,
             "frozen_chars_saved": 0,
+            "tail_rewrites": 0,
+            "tail_chars_saved": 0,
         }
 
     def _refresh_shaping_config(self, *, force: bool = False) -> None:
@@ -217,9 +220,12 @@ class FrostByteMitmAddon:
                     self.stats["rewritten"] += 1
                     self.stats["raw_chars"] += raw_chars
                     self.stats["out_chars"] += out_chars
-                else:
+                elif result["boundary"] > 0:
                     self.stats["frozen_hits"] += 1
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
+                if result.get("tail_rewritten"):
+                    self.stats["tail_rewrites"] += 1
+                    self.stats["tail_chars_saved"] += result["tail_raw_chars"] - result["tail_out_chars"]
 
                 self._record({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -232,12 +238,17 @@ class FrostByteMitmAddon:
                     "raw_chars": raw_chars,
                     "out_chars": out_chars,
                     "prefix_saved_chars": prefix_saved_chars,
+                    "tail_rewritten": bool(result.get("tail_rewritten")),
+                    "tail_raw_chars": int(result.get("tail_raw_chars", 0)),
+                    "tail_out_chars": int(result.get("tail_out_chars", 0)),
                 })
                 wrapper["contents"] = result["contents"]
                 flow.metadata["frostbyte_mitm"] = True
 
         if rewritten_applied or shaping["shaped"]:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+
+        context_config_hash = hash_context_config(wrapper)
 
         flow.metadata["frostbyte_req"] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -254,6 +265,7 @@ class FrostByteMitmAddon:
             "thinking_level_req": shaping["thinking_level"],
             "max_output_tokens_req": shaping["max_output_tokens"],
             "mitm_rewritten": rewritten_applied,
+            "context_config_hash": context_config_hash,
             "start_mono": time.monotonic(),
         }
 
@@ -301,6 +313,7 @@ class FrostByteMitmAddon:
             "thinking_level_req": req_meta["thinking_level_req"],
             "max_output_tokens_req": req_meta["max_output_tokens_req"],
             "mitm_rewritten": req_meta["mitm_rewritten"],
+            "context_config_hash": req_meta["context_config_hash"],
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage["cached_tokens"],
             "candidates_tokens": usage["candidates_tokens"],

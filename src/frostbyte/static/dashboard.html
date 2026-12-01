@@ -1215,14 +1215,14 @@
             <span id="u-avg-out" class="stat-tile-val">0</span>
           </div>
           <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch eff"></span>Prompt Cache Read</span>
-            <span id="u-cache-pct" class="stat-tile-val">0%</span>
+            <span class="stat-tile-lbl"><span class="swatch eff"></span>Uncached Input / Cache Read</span>
+            <span id="u-cache-pct" class="stat-tile-val">0 / 0%</span>
           </div>
         </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Time</th><th>Turn</th><th>Model</th><th class="num">Prompt / Cached</th><th class="num">Output (Text + Think)</th><th class="num">Latency</th></tr></thead>
+          <thead><tr><th>Time</th><th>Turn</th><th>Model</th><th class="num">Prompt / Cached / Uncached</th><th class="num">Output (Text + Think)</th><th class="num">Latency</th></tr></thead>
           <tbody id="tbl-usage"></tbody>
         </table>
       </div>
@@ -1536,7 +1536,7 @@ function renderOutputUsage(d) {
   document.getElementById('u-think-tok').textContent =
     `${fmtNum(stat.thoughts_tokens || 0)} (${stat.thoughts_share_pct || 0}%)`;
   document.getElementById('u-avg-out').textContent = fmtNum(stat.avg_output_per_turn || 0);
-  document.getElementById('u-cache-pct').textContent = `${stat.cache_hit_pct || 0}%`;
+  document.getElementById('u-cache-pct').textContent = `${fmtNum(stat.uncached_tokens || 0)} / ${stat.cache_hit_pct || 0}%`;
 
   const allRows = outU.recent || [];
   const usageRows = allRows.filter(r => {
@@ -1556,7 +1556,7 @@ function renderOutputUsage(d) {
     if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
     if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     const mdl = String(r.model || '-').replace(/^models\//, '');
-    const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}</span>`;
+    const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.uncached_tokens)}</span>`;
     const outCell = `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
@@ -1608,7 +1608,7 @@ function render(d) {
   document.getElementById('kpi-mitm-tokens').textContent = fmtNum(mitm.est_tokens_saved);
   document.getElementById('kpi-mitm-badge').textContent = `${mitmEff}% reduced`;
   document.getElementById('kpi-mitm-sub').textContent =
-    `${fmtNum(mitm.requests)} reqs · ${fmtNum(mitm.rewrites)} rewrites · ${fmtNum(mitm.frozen_prefixes)} frozen`;
+    `${fmtNum(mitm.requests)} reqs · ${fmtNum(mitm.rewrites)} prefix · ${fmtNum(mitm.tail_rewrites)} tail · ${fmtNum(mitm.frozen_prefixes)} frozen`;
 
   const totalHits = Number(cliSum.cache_hits || 0) + Number(mitm.frozen_hits || 0);
   document.getElementById('kpi-hits').textContent = fmtNum(totalHits);

@@ -24,7 +24,7 @@ Protocol safety rules:
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 import hashlib
 import json
 import math
@@ -48,6 +48,7 @@ DEFAULT_CALL_ARG_BUDGET = 260  # max chars per string arg inside unsigned functi
 DEFAULT_CALL_CONTENT_BUDGET = 400  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
+_EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
 _CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
 _CALL_ARG_CONTENT_KEYS = frozenset({"content"})
@@ -594,6 +595,7 @@ class PrefixRewriter:
         self.call_arg_budget = call_arg_budget
         self.call_arg_tier = call_arg_tier
         self.condense_fn = condense_fn
+        self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
 
     def _rewrite(self, messages: list[Any]) -> tuple[list[Any], int, int]:
         return summarize_segment(
@@ -730,6 +732,69 @@ class PrefixRewriter:
         }
 
     def apply(self, contents: list[Any]) -> dict[str, Any]:
+        """Rewrite the frozen prefix and newly visible noisy tool responses."""
+        result = self._apply_prefix(contents)
+        if len(contents) < 3:
+            return result
+
+        start = max(0, min(len(contents), int(result["boundary"])))
+        rewritten = result["contents"]
+        out_contents: list[Any] | None = None
+        raw_chars = out_chars = 0
+        condense_fn = self.condense_fn or _default_condense
+        for idx in range(start, len(contents)):
+            msg = rewritten[idx]
+            if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+                continue
+            new_parts: list[Any] | None = None
+            for part_idx, part in enumerate(msg["parts"]):
+                if not isinstance(part, dict) or set(part) != {"functionResponse"}:
+                    continue
+                fr = part["functionResponse"]
+                if not isinstance(fr, dict) or fr.get("name") not in _EAGER_RESPONSE_TOOL_NAMES:
+                    continue
+                raw_rendered = _dumps(part)
+                if len(raw_rendered) < max(2_000, self.response_budget * 4):
+                    continue
+                cache_key = hashlib.sha256(raw_rendered.encode("utf-8")).digest()
+                cached = self._tail_response_cache.get(cache_key)
+                if cached is None:
+                    new_part = _summarize_part(
+                        part,
+                        text_threshold=self.text_threshold,
+                        response_budget=self.response_budget,
+                        condense_fn=condense_fn,
+                        call_arg_budget=self.call_arg_budget,
+                        call_arg_tier=self.call_arg_tier,
+                    )
+                    if new_part == part:
+                        continue
+                    cached = (new_part, len(raw_rendered), len(_dumps(new_part)))
+                    self._tail_response_cache[cache_key] = cached
+                    if len(self._tail_response_cache) > 128:
+                        self._tail_response_cache.popitem(last=False)
+                else:
+                    self._tail_response_cache.move_to_end(cache_key)
+                new_part, raw_len, out_len = cached
+                if new_parts is None:
+                    new_parts = list(msg["parts"])
+                new_parts[part_idx] = new_part
+                raw_chars += raw_len
+                out_chars += out_len
+            if new_parts is not None:
+                if out_contents is None:
+                    out_contents = list(rewritten)
+                out_contents[idx] = {**msg, "parts": new_parts}
+
+        if out_contents is not None:
+            result["contents"] = out_contents
+            result["tail_rewritten"] = True
+            result["tail_raw_chars"] = raw_chars
+            result["tail_out_chars"] = out_chars
+            result.pop("skipped", None)
+        return result
+
+    def _apply_prefix(self, contents: list[Any]) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
 
         The rewritten prefix is byte-stable across calls as the history grows,

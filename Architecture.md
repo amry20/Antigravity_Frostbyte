@@ -52,7 +52,7 @@ flowchart LR
 - **`thought` / `thoughtSignature` parts**: passed through **verbatim**.
 - **`functionResponse` parts**: keep `name` intact; only payloads exceeding budget are condensed (`DEFAULT_RESPONSE_BUDGET = 400`, or `DEFAULT_READ_RESPONSE_BUDGET = 900` for `read_file`, `view_file`, `sqz_read_file`, `get_code_snippet` to prevent re-read loops).
 - **Plain `text` parts**: condensed only when above `DEFAULT_TEXT_THRESHOLD = 600` and compression saves at least 15%.
-- **Recent tail**: the newest `tail_keep = 12` messages are always sent unmodified.
+- **Recent tail**: the newest `tail_keep = 12` messages stay outside the frozen prefix. Oversized `run_command`, `exec_command`, and `shell_command` responses are condensed deterministically; file-read responses stay raw while in the tail.
 
 ### V1 Summarization Pipeline (`select_key_lines`)
 Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
@@ -63,11 +63,11 @@ Pure Python, deterministic, `O(n·K)` (`< 50ms` even on 2,000-line inputs):
 
 ### Frozen Prefix & Prompt Cache Stability (`FrozenPrefixStore` + `PrefixRewriter`)
 - **Content-anchored hashing (`prefix_hashes`)**: SHA-256 chain hash over `contents[0..k-1]`.
-- **Batched boundary extension (`extend_min = 28`, `extend_min_chars = 24,000`)**:
-  - While `target - k < 28` or the raw delta in `contents[k:target]` is below `24,000` chars, serves the exact frozen prefix (`frozen hit`) so server-side prompt cache remains hot across turns and records `prefix_saved_chars`.
-  - Once `>= 28` new non-tail messages and `>= 24,000` delta chars accumulate, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
+- **Batched boundary extension (`extend_min = 12`, `extend_min_chars = 36,000`, `extend_force_chars = 64,000`)**:
+  - While the message count or raw delta remains below its threshold, serves the exact frozen prefix and records `prefix_saved_chars`.
+  - Once both thresholds are met, or the force threshold is met, summarizes only the delta `contents[k:target]` (`extended`) and locks the new frozen prefix.
 - **Single/two-message large payloads (`n < 3`, `>= 24,000` chars)**: `_apply_parts_frozen()` freezes `parts[:cutoff]` using seeded part hashes (`seed=b"parts\x00"`), keeping `n=1`/`n=2` subagent or giant-turn prefixes byte-stable across growth.
-- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 24`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `FrozenByteMitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
+- **Persistence**: `FrozenPrefixStore` (`frozen_prefixes.json`, `max_entries = 64`) caches per-entry JSON strings (`_entry_json`) to avoid re-serializing older histories on disk writes, and `FrostByteMitmAddon` serializes outgoing requests with compact `separators=(",", ":")`.
 
 ---
 

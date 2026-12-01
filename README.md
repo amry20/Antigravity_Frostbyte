@@ -27,7 +27,7 @@ Agentic coding sessions burn tokens in two places:
 **AntigravityFrostByte (`frostbyte`)** attacks both layers without touching server-side prompt caching:
 
 - **Layer 1 (`PreToolUse` Hook + CLI Condenser)** intercepts `run_command` before execution and shrinks noisy output *before* it ever enters the conversation context, backed by a read-only TTL cache.
-- **Layer 2 (MITM Prefix Summarizer)** intercepts outgoing `generateContent` / `streamGenerateContent` payloads, freezes summarized older turns into a byte-identical prefix (`FrozenPrefixStore`), and leaves the active tail (`12` messages) untouched.
+- **Layer 2 (MITM Prefix Summarizer)** intercepts outgoing `generateContent` / `streamGenerateContent` payloads, freezes summarized older turns into a byte-identical prefix (`FrozenPrefixStore`), and condenses oversized command results in the active tail deterministically.
 
 ---
 
@@ -66,10 +66,11 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Optional semantic fallback**: Enable `FROSTBYTE_LLM=1` with `GEMINI_API_KEY` for Gemini Flash fallback on oversized unstructured dumps (strict timeout + fail-open).
 
 ### Layer 2 — MITM Prefix Summarizer
-- **Byte-identical prompt cache preservation**: Chain-hashes conversation prefixes (`0..k`) and freezes rewritten segments in `frozen_prefixes.json`. Boundaries advance in batches (`extend_min = 28`, `extend_min_chars = 24000`), yielding repeated **`frozen hit`** responses so upstream prompt caching stays hot.
+- **Byte-identical prompt prefix preservation**: Chain-hashes conversation prefixes (`0..k`) and freezes rewritten segments in `frozen_prefixes.json`. Boundaries advance in batches (`extend_min = 12`, `extend_min_chars = 36000`, forced at `64000` chars). Oversized command results in the active tail are condensed deterministically across replay. Provider cache reads are measured separately from internal frozen-prefix hits.
 - **Single/two-turn large payload support (`n < 3`)**: Seeded part-level prefix freezing keeps giant single-turn payloads stable across appended parts.
 - **V1 `select_key_lines()` pipeline (`O(n·K)`)**: Normalizes timestamps, UUIDs, hex tokens, and numbers to fold `"differ-by-one-number"` spam into `[×N]`, scores rare terms + error/summary signals, and packs non-redundant lines via deterministic MMR (`λ = 0.7`) in chronological order.
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
+- **Actual cache telemetry**: Displays prompt, cached, and uncached input tokens from `usageMetadata`; logs a short hash of request configuration without logging its content.
 
 ### Operations & Live Telemetry
 - **Single-window Windows supervisor (`frostbyte serve`)**: Runs the MITM proxy (hidden via `CREATE_NO_WINDOW`) and the live web monitor in one process bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Closing the console window cleanly terminates all child processes with zero orphans.

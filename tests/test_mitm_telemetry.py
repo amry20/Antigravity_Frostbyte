@@ -11,6 +11,7 @@ from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
     extract_usage_from_payload,
+    hash_context_config,
     inspect_generation_config,
     is_ide_helper_turn,
     shape_generation_config,
@@ -18,6 +19,15 @@ from frostbyte.mitm_telemetry import (
 
 
 class TestExtractUsage(unittest.TestCase):
+    def test_context_fingerprint_ignores_contents_and_detects_config_changes(self) -> None:
+        config = {"systemInstruction": {"parts": [{"text": "private rule"}]}, "tools": [{"name": "run_command"}]}
+        first = hash_context_config({**config, "contents": [{"parts": [{"text": "first"}]}]})
+        replay = hash_context_config({**config, "contents": [{"parts": [{"text": "second"}]}]})
+        changed = hash_context_config({**config, "tools": [{"name": "read_file"}]})
+        self.assertEqual(first, replay)
+        self.assertNotEqual(first, changed)
+        self.assertNotIn("private rule", first)
+
     def test_extracts_cloudcode_wrapped_usage_and_parts(self) -> None:
         payload = {
             "response": {

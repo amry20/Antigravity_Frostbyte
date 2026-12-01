@@ -84,6 +84,7 @@ class TestPrefixStability(unittest.TestCase):
             rw = self._rewriter(tmp, tail_keep=4, min_messages=6, extend_min=999)
             hist = fixed_history(10)
             r1 = rw.apply(hist)
+            previous_contents = r1["contents"]
             # Append a few new turns: prefix served must be byte-identical.
             for extra in range(3):
                 hist = hist + fixed_history(1)[1:]
@@ -92,9 +93,18 @@ class TestPrefixStability(unittest.TestCase):
                     json.dumps(r1["contents"][: r1["boundary"]]),
                     json.dumps(rN["contents"][: r1["boundary"]]),
                 )
+                self.assertEqual(previous_contents, rN["contents"][: len(previous_contents)])
+                previous_contents = rN["contents"]
                 self.assertFalse(rN["fresh"] and rN["extended"])
-            # Tail beyond boundary is raw history.
-            self.assertEqual(rN["contents"][rN["boundary"]:], hist[rN["boundary"]:])
+            # Active command results shrink, while the frozen prefix stays identical.
+            tail_responses = [
+                p["functionResponse"]["response"]
+                for m in rN["contents"][rN["boundary"]:]
+                for p in m.get("parts", [])
+                if "functionResponse" in p
+            ]
+            self.assertTrue(tail_responses)
+            self.assertTrue(all(r.get("frostbyte_mitm_summary") for r in tail_responses))
             self.assertLess(rN["boundary"], len(hist))
 
     def test_boundary_extends_only_after_threshold(self) -> None:
@@ -136,10 +146,50 @@ class TestPrefixStability(unittest.TestCase):
     def test_small_history_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rw = self._rewriter(tmp)
-            small = fixed_history(3)
+            small = [
+                {"role": "user", "parts": [{"text": "question"}]},
+                {"role": "model", "parts": [{"text": "answer"}]},
+                {"role": "user", "parts": [{"text": "thanks"}]},
+            ]
             r = rw.apply(small)
             self.assertTrue(r.get("skipped"))
             self.assertEqual(r["contents"], small)
+
+    def test_active_command_response_is_stable_before_prefix_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp)
+            noise = "\n".join(f"build line {i}: " + "x" * 40 for i in range(100)) + "\nAssertionError: expected 2 got 3"
+            call = {"functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}, "thoughtSignature": "sig"}}
+            history = [
+                {"role": "user", "parts": [{"text": "Run tests"}]},
+                {"role": "model", "parts": [call]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"exit_code": 1, "output": noise}}}]},
+            ]
+            first = rw.apply(history)
+            self.assertFalse(first.get("skipped"))
+            self.assertTrue(first["tail_rewritten"])
+            self.assertGreater(first["tail_raw_chars"], first["tail_out_chars"])
+            self.assertEqual(first["contents"][1]["parts"][0], call)
+            response = first["contents"][2]["parts"][0]["functionResponse"]
+            self.assertEqual(response["name"], "run_command")
+            self.assertTrue(response["response"]["frostbyte_mitm_summary"])
+            self.assertIn("exit_code=1", response["response"]["output"])
+            self.assertIn("AssertionError", response["response"]["output"])
+            second = rw.apply(history + [{"role": "model", "parts": [{"text": "Next step"}]}])
+            self.assertEqual(first["contents"], second["contents"][:3])
+
+    def test_active_read_response_is_not_condensed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = self._rewriter(tmp)
+            response = {"functionResponse": {"name": "read_file", "response": {"output": "code\n" * 1000}}}
+            history = [
+                {"role": "user", "parts": [{"text": "Inspect file"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.py"}}}]},
+                {"role": "user", "parts": [response]},
+            ]
+            result = rw.apply(history)
+            self.assertTrue(result.get("skipped"))
+            self.assertEqual(result["contents"][2]["parts"][0], response)
 
     def test_size_triggered_below_min_messages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

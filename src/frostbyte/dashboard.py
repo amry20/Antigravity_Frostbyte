@@ -76,10 +76,12 @@ def collect_metrics(
     mitm_events = _read_jsonl(m_dir / "ledger.jsonl")
     mitm_raw_chars = sum(int(ev.get("raw_chars", 0)) for ev in mitm_events)
     mitm_out_chars = sum(int(ev.get("out_chars", 0)) for ev in mitm_events)
-    mitm_chars_saved = max(0, mitm_raw_chars - mitm_out_chars)
+    mitm_tail_raw_chars = sum(int(ev.get("tail_raw_chars", 0)) for ev in mitm_events)
+    mitm_tail_out_chars = sum(int(ev.get("tail_out_chars", 0)) for ev in mitm_events)
+    mitm_chars_saved = max(0, mitm_raw_chars - mitm_out_chars + mitm_tail_raw_chars - mitm_tail_out_chars)
     mitm_tokens_saved = mitm_chars_saved // 4
     mitm_frozen_hits = sum(
-        1 for ev in mitm_events if not ev.get("fresh") and not ev.get("extended")
+        1 for ev in mitm_events if ev.get("boundary", 0) > 0 and not ev.get("fresh") and not ev.get("extended")
     )
     mitm_frozen_chars_saved = sum(
         int(ev.get("prefix_saved_chars", 0))
@@ -89,11 +91,13 @@ def collect_metrics(
     mitm_rewrites = sum(
         1 for ev in mitm_events if ev.get("fresh") or ev.get("extended")
     )
+    mitm_tail_rewrites = sum(1 for ev in mitm_events if ev.get("tail_rewritten"))
 
     usage_events = _read_jsonl(m_dir / "usage.jsonl")
     u_turns = len(usage_events)
     u_prompt = 0
     u_cached = 0
+    u_uncached = 0
     u_candidates = 0
     u_thoughts = 0
     u_output = 0
@@ -102,6 +106,7 @@ def collect_metrics(
     m_turns = 0
     m_prompt = 0
     m_cached = 0
+    m_uncached = 0
     m_candidates = 0
     m_thoughts = 0
     m_output = 0
@@ -114,6 +119,7 @@ def collect_metrics(
     for ev in usage_events:
         pt = int(ev.get("prompt_tokens", 0))
         ct = int(ev.get("cached_tokens", 0))
+        uncached = max(0, pt - ct)
         cand = int(ev.get("candidates_tokens", 0))
         th = int(ev.get("thoughts_tokens", 0))
         out_tok = int(ev.get("output_tokens", cand + th))
@@ -133,6 +139,7 @@ def collect_metrics(
 
         u_prompt += pt
         u_cached += ct
+        u_uncached += uncached
         u_candidates += cand
         u_thoughts += th
         u_output += out_tok
@@ -150,6 +157,7 @@ def collect_metrics(
             m_turns += 1
             m_prompt += pt
             m_cached += ct
+            m_uncached += uncached
             m_candidates += cand
             m_thoughts += th
             m_output += out_tok
@@ -158,6 +166,7 @@ def collect_metrics(
 
         annotated_usage.append({
             **ev,
+            "uncached_tokens": uncached,
             "is_helper": helper,
             "cache_drop": cache_drop,
             "high_thoughts": high_thoughts,
@@ -202,10 +211,13 @@ def collect_metrics(
         "mitm": {
             "requests": len(mitm_events),
             "rewrites": mitm_rewrites,
+            "tail_rewrites": mitm_tail_rewrites,
             "frozen_hits": mitm_frozen_hits,
             "frozen_prefixes": frozen_count,
             "raw_chars": mitm_raw_chars,
             "out_chars": mitm_out_chars,
+            "tail_raw_chars": mitm_tail_raw_chars,
+            "tail_out_chars": mitm_tail_out_chars,
             "chars_saved": mitm_chars_saved,
             "frozen_chars_saved": mitm_frozen_chars_saved,
             "est_tokens_saved": mitm_tokens_saved,
@@ -215,6 +227,7 @@ def collect_metrics(
                 "turns": u_turns,
                 "prompt_tokens": u_prompt,
                 "cached_tokens": u_cached,
+                "uncached_tokens": u_uncached,
                 "candidates_tokens": u_candidates,
                 "thoughts_tokens": u_thoughts,
                 "output_tokens": u_output,
@@ -231,6 +244,7 @@ def collect_metrics(
                     "turns": m_turns,
                     "prompt_tokens": m_prompt,
                     "cached_tokens": m_cached,
+                    "uncached_tokens": m_uncached,
                     "candidates_tokens": m_candidates,
                     "thoughts_tokens": m_thoughts,
                     "output_tokens": m_output,
