@@ -12,6 +12,7 @@ import tests._path  # noqa: F401
 from frostbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
+    measure_reread_rate,
     prefix_hashes,
     select_key_lines,
     summarize_segment,
@@ -355,6 +356,109 @@ class TestSelectKeyLines(unittest.TestCase):
             self.assertTrue(r["fresh"])
             self.assertLess(r["out_chars"], r["raw_chars"])
             self.assertEqual(len(store.entries()), 0)
+
+    def test_function_call_args_condensed_without_signature_and_preserved_with_signature(self) -> None:
+        long_target = "\n".join(f"line {i}: val = {i}" for i in range(60))
+        long_repl = "\n".join(f"new_line {i}: val = {i * 2}" for i in range(60)) + "\nAssertionError: guard"
+        long_content = "\n".join(f"def fn_{i}(): return {i}" for i in range(70))
+        long_code = "\n".join(f"print('item', {i})" for i in range(80))
+        seg = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "write_file",
+                            "args": {
+                                "Path": "src/new_mod.py",
+                                "Content": long_content,
+                            },
+                        }
+                    },
+                    {
+                        "functionCall": {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": "src/app.py",
+                                "Target": long_target,
+                                "Replacement": long_repl,
+                            },
+                        }
+                    },
+                    {
+                        "functionCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "context-mode",
+                                "ToolName": "ctx_execute",
+                                "Arguments": {"language": "python", "code": long_code},
+                            },
+                        }
+                    },
+                    {
+                        "thoughtSignature": "sig_abc",
+                        "functionCall": {
+                            "name": "edit_file",
+                            "args": {"Path": "src/signed.py", "Replacement": long_repl},
+                        },
+                    },
+                ],
+            }
+        ]
+        # Default tier='content': condenses code & write_file.Content with semantic anchor, keeps edit_file.Target/Replacement intact
+        out_content, raw_c, out_c = summarize_segment(seg, call_arg_budget=260, call_arg_tier="content")
+        self.assertLess(out_c, raw_c * 0.75)
+        parts_c = out_content[0]["parts"]
+        wf0 = parts_c[0]["functionCall"]
+        self.assertIn("[frostbyte: condensed path=new_mod.py", wf0["args"]["Content"])
+        self.assertIn("sha256:", wf0["args"]["Content"])
+        self.assertLessEqual(len(wf0["args"]["Content"]), 400)
+        # edit_file Target/Replacement preserved in tier='content'
+        self.assertEqual(parts_c[1]["functionCall"]["args"]["Target"], long_target)
+        self.assertEqual(parts_c[1]["functionCall"]["args"]["Replacement"], long_repl)
+        # Unsigned nested call_mcp_tool.Arguments.code condensed <= 260 with anchor
+        fc_code = parts_c[2]["functionCall"]["args"]["Arguments"]["code"]
+        self.assertIn("[frostbyte: condensed", fc_code)
+        self.assertIn("sha256:", fc_code)
+        self.assertLessEqual(len(fc_code), 260)
+        # Signed functionCall untouched
+        self.assertEqual(parts_c[3], seg[0]["parts"][3])
+
+        # Determinism check (2x run byte-identical)
+        out_content_2, _, _ = summarize_segment(seg, call_arg_budget=260, call_arg_tier="content")
+        self.assertEqual(json.dumps(out_content), json.dumps(out_content_2))
+
+        # Tier='safe': leaves Content & Target/Replacement untouched, condenses code only
+        out_safe, _, _ = summarize_segment(seg, call_arg_budget=260, call_arg_tier="safe")
+        self.assertEqual(out_safe[0]["parts"][0]["functionCall"]["args"]["Content"], long_content)
+        self.assertLessEqual(len(out_safe[0]["parts"][2]["functionCall"]["args"]["Arguments"]["code"]), 260)
+
+        # Tier='all': condenses Target & Replacement with semantic anchor as well
+        out_all, _, _ = summarize_segment(seg, call_arg_budget=260, call_arg_tier="all")
+        fc_edit_all = out_all[0]["parts"][1]["functionCall"]
+        self.assertIn("[frostbyte: condensed path=app.py", fc_edit_all["args"]["Target"])
+        self.assertLessEqual(len(fc_edit_all["args"]["Target"]), 400)
+        self.assertLessEqual(len(fc_edit_all["args"]["Replacement"]), 400)
+        self.assertIn("AssertionError", fc_edit_all["args"]["Replacement"])
+
+        # Tier='off' or call_arg_budget=0 disables condensation
+        out_off, _, _ = summarize_segment(seg, call_arg_budget=260, call_arg_tier="off")
+        self.assertEqual(out_off, seg)
+        out_disabled, _, _ = summarize_segment(seg, call_arg_budget=0)
+        self.assertEqual(out_disabled, seg)
+
+    def test_measure_reread_rate(self) -> None:
+        contents = [
+            {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "src/a.py"}}}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "write_file", "args": {"Path": "src/b.py", "Content": "x"}}}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "src\\b.py"}}}]},
+        ]
+        m = measure_reread_rate(contents)
+        self.assertEqual(m["written_files"], 1)
+        self.assertEqual(m["total_reads"], 2)
+        self.assertEqual(m["rereads_after_write"], 1)
+        self.assertEqual(m["reread_rate"], 0.5)
+        self.assertEqual(m["reread_paths"], ["src/b.py"])
 
 
 if __name__ == "__main__":

@@ -109,3 +109,23 @@ apalagi multi `functionResponse` per request. Pipeline pengganti, semua O(n·K):
 - Latensi p95 proxy path < 50ms (dibuktikan harness `bench_mitm.py`, bukan asumsi).
 - Cache: entry ledger `extended:false` tetap dominan; `cache_read_tokens` sesi live
   tidak anjlok dibanding baseline `2f9cfb0d`.
+
+## 8. V1.5 — Kondensasi `functionCall.args` Tanpa `thoughtSignature`
+
+- **Batas protokol**: hanya `functionCall` tanpa `thoughtSignature` (baik di level part
+  maupun di dalam `functionCall`/`args`) yang boleh dimodifikasi; part bertanda
+  `thoughtSignature` wajib dikembalikan verbatim agar bebas HTTP 400.
+- **Semantic anchor deterministik**: setiap argumen yang dipangkas harus diganti stub
+  murni deterministik (tanpa waktu/random) berisi path (jika ada), jumlah baris, ukuran
+  byte asli, dan `sha256:` 8-hex (`[frostbyte: condensed path=<name> <N>L/<B>B sha256:<h8>]`)
+  ditambah cuplikan head/key-lines agar model tahu konten diringkas dan tidak menganggapnya
+  isi file utuh.
+- **Rollout 3-tier bertahap (`FROSTBYTE_MITM_CALL_ARG_TIER`)**:
+  1. `safe`: `code`, `plan`, `CommandLine`, `Prompt`, `Brief`, `script`, `query`, `message`.
+  2. `content` *(default)*: + `write_file.Content` / `content` dengan semantic anchor (`budget=400`).
+  3. `all` *(opt-in)*: + `edit_file.Target` / `Replacement` (`budget=400`), diaktifkan hanya
+     jika `re-read rate` terbukti tetap sehat.
+- **DoD tambahan (`re-read rate`)**: `measure_reread_rate(contents)` tidak boleh menunjukkan
+  lonjakan signifikan `read_file`/`view_file`/`sqz_read_file` pada file yang sebelumnya
+  sudah ditulis/diedit. Key `FrozenPrefixStore` tetap berbasis hash konten mentah sehingga
+  entry lama tetap utuh tanpa cache miss massal.

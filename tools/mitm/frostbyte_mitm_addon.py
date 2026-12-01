@@ -16,6 +16,8 @@ from pathlib import Path
 from mitmproxy import http
 
 from frostbyte.mitm_summarizer import (
+    DEFAULT_CALL_ARG_BUDGET,
+    DEFAULT_CALL_ARG_TIER,
     DEFAULT_EXTEND_FORCE_CHARS,
     DEFAULT_EXTEND_MIN,
     DEFAULT_EXTEND_MIN_CHARS,
@@ -67,6 +69,8 @@ class FrostByteMitmAddon:
             extend_min_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN_CHARS", DEFAULT_EXTEND_MIN_CHARS)),
             extend_force_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_FORCE_CHARS", DEFAULT_EXTEND_FORCE_CHARS)),
             response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
+            call_arg_budget=int(os.environ.get("FROSTBYTE_MITM_CALL_ARG_BUDGET", DEFAULT_CALL_ARG_BUDGET)),
+            call_arg_tier=os.environ.get("FROSTBYTE_MITM_CALL_ARG_TIER", DEFAULT_CALL_ARG_TIER),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"

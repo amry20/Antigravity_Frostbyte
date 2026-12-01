@@ -44,7 +44,14 @@ DEFAULT_EXTEND_FORCE_CHARS = 64_000  # force boundary extension when delta chars
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
+DEFAULT_CALL_ARG_BUDGET = 260  # max chars per string arg inside unsigned functionCall.args
+DEFAULT_CALL_CONTENT_BUDGET = 400  # larger budget for file Content/Target/Replacement anchors
+DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
+_WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
+_CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
+_CALL_ARG_CONTENT_KEYS = frozenset({"content"})
+_CALL_ARG_EDIT_KEYS = frozenset({"target", "replacement"})
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TEMPLATE_NORM_RE = re.compile(
@@ -291,13 +298,129 @@ def _extract_response_text(resp: Any, *, budget: int) -> str:
     return _dumps(resp)
 
 
-def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budget: int, condense_fn: Condenser) -> dict[str, Any]:
-    if part.get("functionCall") is not None:
-        return part
+def _basename_hint(path_val: str) -> str:
+    parts = [p for p in path_val.replace("\\", "/").split("/") if p]
+    return parts[-1] if parts else ""
+
+
+def _make_semantic_arg_stub(
+    value: str,
+    *,
+    budget: int,
+    condense_fn: Condenser,
+    path_hint: str = "",
+) -> str:
+    """Build a deterministic stub with semantic anchor (path, lines, bytes, sha256) + key preview."""
+    lines = value.splitlines()
+    raw_bytes = len(value.encode("utf-8"))
+    sha8 = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    path_part = f" path={path_hint}" if path_hint else ""
+    header = f"[frostbyte: condensed{path_part} {len(lines)}L/{raw_bytes}B sha256:{sha8}]"
+    body_budget = max(80, budget - len(header) - 1)
+    body = condense_fn(value, body_budget)
+    if not body:
+        body = value[: body_budget - 1] + "…"
+    if len(lines) >= 3:
+        first_line = next((ln.strip() for ln in lines if ln.strip()), "")
+        if first_line and first_line not in body and len(first_line) + 20 < body_budget:
+            trimmed = condense_fn(value, max(40, body_budget - len(first_line) - 1))
+            if trimmed and len(first_line) + 1 + len(trimmed) <= body_budget:
+                body = f"{first_line}\n{trimmed}"
+    return f"{header}\n{body}"
+
+
+def _condense_call_args(
+    obj: Any,
+    *,
+    budget: int,
+    condense_fn: Condenser,
+    tier: str = DEFAULT_CALL_ARG_TIER,
+    path_hint: str = "",
+    depth: int = 0,
+) -> tuple[Any, bool]:
+    """Deterministically condense oversized string args in unsigned functionCall dicts per rollout tier."""
+    norm_tier = (tier or "off").strip().lower()
+    if norm_tier == "off" or depth > 2 or not isinstance(obj, dict) or "thoughtSignature" in obj:
+        return obj, False
+    cur_path = path_hint
+    if not cur_path:
+        for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file"):
+            pv = obj.get(pk)
+            if isinstance(pv, str) and pv.strip() and len(pv) <= 400:
+                cur_path = _basename_hint(pv.strip())
+                break
+    out: dict[str, Any] = {}
+    changed = False
+    for k, v in obj.items():
+        kl = k.lower()
+        eff_budget = 0
+        if kl in _CALL_ARG_SAFE_KEYS:
+            eff_budget = budget
+        elif norm_tier in {"content", "all"} and kl in _CALL_ARG_CONTENT_KEYS:
+            eff_budget = max(budget, DEFAULT_CALL_CONTENT_BUDGET)
+        elif norm_tier == "all" and kl in _CALL_ARG_EDIT_KEYS:
+            eff_budget = max(budget, DEFAULT_CALL_CONTENT_BUDGET)
+
+        if eff_budget > 0 and isinstance(v, str) and len(v) > eff_budget:
+            stub = _make_semantic_arg_stub(
+                v,
+                budget=eff_budget,
+                condense_fn=condense_fn,
+                path_hint=cur_path if kl in (_CALL_ARG_CONTENT_KEYS | _CALL_ARG_EDIT_KEYS) else "",
+            )
+            if len(stub) < len(v):
+                out[k] = stub
+                changed = True
+                continue
+        elif isinstance(v, dict):
+            sub, sub_changed = _condense_call_args(
+                v,
+                budget=budget,
+                condense_fn=condense_fn,
+                tier=norm_tier,
+                path_hint=cur_path,
+                depth=depth + 1,
+            )
+            if sub_changed:
+                out[k] = sub
+                changed = True
+                continue
+        out[k] = v
+    return (out, True) if changed else (obj, False)
+
+
+def _summarize_part(
+    part: dict[str, Any],
+    *,
+    text_threshold: int,
+    response_budget: int,
+    condense_fn: Condenser,
+    call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
+    call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
+) -> dict[str, Any]:
     if part.get("thought") or part.get("thoughtSignature"):
         return part
     if part.get("inlineData") is not None or part.get("fileData") is not None:
         return part
+
+    if part.get("functionCall") is not None:
+        if call_arg_budget <= 0 or (call_arg_tier or "off").strip().lower() == "off":
+            return part
+        fc = part["functionCall"]
+        if not isinstance(fc, dict) or "thoughtSignature" in fc:
+            return part
+        args = fc.get("args")
+        if not isinstance(args, dict):
+            return part
+        new_args, changed = _condense_call_args(
+            args,
+            budget=call_arg_budget,
+            condense_fn=condense_fn,
+            tier=call_arg_tier,
+        )
+        if not changed:
+            return part
+        return {**part, "functionCall": {**fc, "args": new_args}}
 
     if part.get("functionResponse") is not None:
         fr = dict(part["functionResponse"])
@@ -333,6 +456,8 @@ def summarize_segment(
     *,
     text_threshold: int = DEFAULT_TEXT_THRESHOLD,
     response_budget: int = DEFAULT_RESPONSE_BUDGET,
+    call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
+    call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
     condense_fn: Condenser | None = None,
 ) -> tuple[list[Any], int, int]:
     """Summarize a message segment; deterministic for identical input."""
@@ -352,6 +477,8 @@ def summarize_segment(
                 p,
                 text_threshold=text_threshold,
                 response_budget=response_budget,
+                call_arg_budget=call_arg_budget,
+                call_arg_tier=call_arg_tier,
                 condense_fn=condense_fn,
             )
             if isinstance(p, dict) else p
@@ -451,6 +578,8 @@ class PrefixRewriter:
         extend_force_chars: int = DEFAULT_EXTEND_FORCE_CHARS,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         response_budget: int = DEFAULT_RESPONSE_BUDGET,
+        call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
+        call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
         condense_fn: Condenser | None = None,
     ) -> None:
         self.store = store
@@ -462,6 +591,8 @@ class PrefixRewriter:
         self.extend_force_chars = extend_force_chars
         self.text_threshold = text_threshold
         self.response_budget = response_budget
+        self.call_arg_budget = call_arg_budget
+        self.call_arg_tier = call_arg_tier
         self.condense_fn = condense_fn
 
     def _rewrite(self, messages: list[Any]) -> tuple[list[Any], int, int]:
@@ -469,6 +600,8 @@ class PrefixRewriter:
             messages,
             text_threshold=self.text_threshold,
             response_budget=self.response_budget,
+            call_arg_budget=self.call_arg_budget,
+            call_arg_tier=self.call_arg_tier,
             condense_fn=self.condense_fn,
         )
 
@@ -490,6 +623,8 @@ class PrefixRewriter:
                 p,
                 text_threshold=self.text_threshold,
                 response_budget=self.response_budget,
+                call_arg_budget=self.call_arg_budget,
+                call_arg_tier=self.call_arg_tier,
                 condense_fn=condense_fn,
             )
             if isinstance(p, dict)
@@ -510,6 +645,8 @@ class PrefixRewriter:
                         p,
                         text_threshold=self.text_threshold,
                         response_budget=self.response_budget,
+                        call_arg_budget=self.call_arg_budget,
+                        call_arg_tier=self.call_arg_tier,
                         condense_fn=condense_fn,
                     )
                 )
@@ -708,6 +845,51 @@ class PrefixRewriter:
         self.store.put(hashes[target - 1], target, combined, raw_chars=total_raw, out_chars=total_out)
         stats.update(boundary=target, extended=True, raw_chars=raw, out_chars=out)
         return {"contents": combined + contents[target:], **stats}
+
+
+def measure_reread_rate(contents: list[Any]) -> dict[str, Any]:
+    """Measure how often read tools re-read files previously written/edited in history."""
+    written: set[str] = set()
+    reread_paths: set[str] = set()
+    total_reads = 0
+    rereads_after_write = 0
+
+    for msg in contents:
+        if not isinstance(msg, dict):
+            continue
+        for p in msg.get("parts") or []:
+            if not isinstance(p, dict):
+                continue
+            fc = p.get("functionCall")
+            if not isinstance(fc, dict):
+                continue
+            name = str(fc.get("name", ""))
+            args = fc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_path = ""
+            for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file"):
+                pv = args.get(pk)
+                if isinstance(pv, str) and pv.strip():
+                    raw_path = pv.strip().replace("\\", "/").lower()
+                    break
+            if not raw_path:
+                continue
+            if name in _WRITE_TOOL_NAMES:
+                written.add(raw_path)
+            elif name in _READ_TOOL_NAMES:
+                total_reads += 1
+                if raw_path in written:
+                    rereads_after_write += 1
+                    reread_paths.add(raw_path)
+
+    return {
+        "written_files": len(written),
+        "total_reads": total_reads,
+        "rereads_after_write": rereads_after_write,
+        "reread_rate": round(rereads_after_write / total_reads, 4) if total_reads else 0.0,
+        "reread_paths": sorted(reread_paths),
+    }
 
 
 def _hash_of(messages: list[Any], k: int) -> str:
