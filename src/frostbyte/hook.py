@@ -140,6 +140,25 @@ def process_hook_payload(
                     ),
                 }
 
+    if tool_name == "write_file" and cfg.guard_writes:
+        if args.get("Overwrite") and not args.get("Append") and not args.get("ArtifactMetadata"):
+            target_path = str(
+                args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("path") or ""
+            ).strip()
+            if target_path:
+                p = Path(target_path)
+                if p.is_file():
+                    line_count = _count_file_lines_up_to(p, cfg.guard_write_max_lines)
+                    if line_count is not None and line_count > cfg.guard_write_max_lines:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"Existing file exceeds {cfg.guard_write_max_lines} lines. "
+                                "Use `edit_file` for targeted changes instead of full-file `write_file` overwrite "
+                                "(saves output & replay tokens)."
+                            ),
+                        }
+
     if tool_name == "read_url_content" and cfg.guard_urls:
         url = str(args.get("Url", "")).strip()
         return {

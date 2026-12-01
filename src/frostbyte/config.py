@@ -59,6 +59,8 @@ class Config:
     bypass: bool = False
     guard_reads: bool = False
     guard_read_max_lines: int = 200
+    guard_writes: bool = True
+    guard_write_max_lines: int = 100
     guard_urls: bool = False
     llm_enabled: bool = False
     llm_min_bytes: int = 8192
@@ -82,6 +84,8 @@ class Config:
             bypass=_env_bool("FROSTBYTE_BYPASS", False),
             guard_reads=_env_bool("FROSTBYTE_GUARD_READS", False),
             guard_read_max_lines=max(20, _env_int("FROSTBYTE_GUARD_READ_MAX_LINES", 200)),
+            guard_writes=_env_bool("FROSTBYTE_GUARD_WRITES", True),
+            guard_write_max_lines=max(20, _env_int("FROSTBYTE_GUARD_WRITE_MAX_LINES", 100)),
             guard_urls=_env_bool("FROSTBYTE_GUARD_URLS", False),
             llm_enabled=_env_bool("FROSTBYTE_LLM", False),
             llm_min_bytes=max(1024, _env_int("FROSTBYTE_LLM_MIN_BYTES", 8192)),

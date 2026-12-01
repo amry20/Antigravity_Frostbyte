@@ -18,12 +18,15 @@ from frostbyte.supervisor import (
 class SupervisorTests(unittest.TestCase):
     def test_cli_serve_subcommand_parses(self) -> None:
         parser = _build_parser()
-        args = parser.parse_args(["serve", "--port", "8787", "--mitm-port", "8082", "--no-open", "--launch-ide"])
+        args = parser.parse_args(
+            ["serve", "--port", "8787", "--mitm-port", "8082", "--no-open", "--launch-ide", "--kill-ide-on-exit"]
+        )
         self.assertEqual(args.subcommand, "serve")
         self.assertEqual(args.port, 8787)
         self.assertEqual(args.mitm_port, 8082)
         self.assertTrue(args.no_open)
         self.assertTrue(args.launch_ide)
+        self.assertTrue(args.kill_ide_on_exit)
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object test")
     def test_job_object_kills_child_on_close(self) -> None:

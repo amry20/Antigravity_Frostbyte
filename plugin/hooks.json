@@ -2,7 +2,7 @@
   "frostbyte": {
     "PreToolUse": [
       {
-        "matcher": "run_command|view_file|read_file|sqz_read_file|read_url_content",
+        "matcher": "run_command|view_file|read_file|sqz_read_file|read_url_content|write_file",
         "hooks": [
           {
             "type": "command",

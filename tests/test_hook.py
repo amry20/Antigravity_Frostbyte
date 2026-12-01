@@ -100,6 +100,59 @@ class TestHookContract(unittest.TestCase):
             self.assertEqual(res_read_file["decision"], "deny")
             self.assertIn("frostbyte read", res_read_file["reason"])
 
+    def test_write_file_overwrite_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_writes=True, guard_write_max_lines=100)
+            new_file = Path(tmp) / "new.py"
+            small_file = Path(tmp) / "small.py"
+            big_file = Path(tmp) / "big.py"
+            small_file.write_text("\n".join(f"x = {i}" for i in range(40)), encoding="utf-8")
+            big_file.write_text("\n".join(f"x = {i}" for i in range(150)), encoding="utf-8")
+
+            # New file: allow
+            res_new = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(new_file), "Overwrite": True}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_new, {"decision": "allow"})
+
+            # Small existing file: allow
+            res_small = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(small_file), "Overwrite": True}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_small, {"decision": "allow"})
+
+            # Large existing file with Overwrite=True: deny with edit_file hint
+            res_big = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(big_file), "Overwrite": True}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_big["decision"], "deny")
+            self.assertIn("edit_file", res_big["reason"])
+
+            # Append or ArtifactMetadata or guard_writes=False: allow
+            for extra, use_cfg in [
+                ({"Append": True, "Overwrite": False}, cfg),
+                ({"Overwrite": True, "ArtifactMetadata": {"Summary": "ok"}}, cfg),
+                ({"Overwrite": True}, Config(data_dir=Path(tmp), guard_writes=False)),
+            ]:
+                args = {"Path": str(big_file), **extra}
+                res = process_hook_payload(
+                    {"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": args}},
+                    config=use_cfg,
+                )
+                self.assertEqual(res, {"decision": "allow"})
+
     def test_bom_and_malformed_stdin_fail_open(self) -> None:
         bom_payload = "\ufeff" + json.dumps(
             {

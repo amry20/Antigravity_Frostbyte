@@ -80,6 +80,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--mitm-port", type=int, default=8082, help="MITM proxy port (default: 8082)")
     p_serve.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
     p_serve.add_argument("--launch-ide", action="store_true", help="Launch Antigravity IDE with proxy env")
+    p_serve.add_argument(
+        "--kill-ide-on-exit",
+        action="store_true",
+        help="Also terminate launched Antigravity IDE when supervisor exits",
+    )
 
     return parser
 
@@ -210,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             mitm_port=args.mitm_port,
             open_browser=not args.no_open,
             launch_ide=args.launch_ide,
+            kill_ide_on_exit=args.kill_ide_on_exit,
         )
 
     return 1

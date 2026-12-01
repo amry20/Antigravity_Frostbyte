@@ -169,6 +169,7 @@ def run_supervisor(
     addon_path: Path | None = None,
     open_browser: bool = True,
     launch_ide: bool = False,
+    kill_ide_on_exit: bool = False,
 ) -> int:
     """Run MITM proxy + Web UI in a single foreground console window."""
     stop_event = Event()
@@ -177,6 +178,7 @@ def run_supervisor(
     job_handle = create_kill_on_close_job()
 
     mitm_proc: subprocess.Popen[bytes] | None = None
+    ide_proc: subprocess.Popen[bytes] | None = None
     ui_server: ThreadingHTTPServer | None = None
     ui_thread: Thread | None = None
     ctrl_handler_ref = None
@@ -200,6 +202,8 @@ def run_supervisor(
                 if ctrl_type in (0, 1, 2, 5, 6):  # CTRL_C, CTRL_BREAK, CTRL_CLOSE, LOGOFF, SHUTDOWN
                     stop_event.set()
                     _terminate_proc(mitm_proc)
+                    if kill_ide_on_exit:
+                        _terminate_proc(ide_proc)
                     if ui_server is not None:
                         try:
                             ui_server.shutdown()
@@ -216,6 +220,8 @@ def run_supervisor(
 
     def _cleanup() -> None:
         _terminate_proc(mitm_proc)
+        if kill_ide_on_exit:
+            _terminate_proc(ide_proc)
         if ui_server is not None:
             try:
                 ui_server.shutdown()
@@ -289,7 +295,7 @@ def run_supervisor(
             except Exception:
                 pass
 
-        # 3. Optionally launch Antigravity IDE detached (not killed when this window closes)
+        # 3. Optionally launch Antigravity IDE (detached unless kill_ide_on_exit is set)
         if launch_ide:
             ide_exe = _default_ide_path()
             if ide_exe.is_file():
@@ -309,11 +315,14 @@ def run_supervisor(
                         "stdout": subprocess.DEVNULL,
                         "stderr": subprocess.DEVNULL,
                     }
-                    if os.name == "nt":
-                        ide_kwargs["creationflags"] = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
-                    else:
-                        ide_kwargs["start_new_session"] = True
-                    subprocess.Popen([str(ide_exe)], **ide_kwargs)  # type: ignore[arg-type]
+                    if not kill_ide_on_exit:
+                        if os.name == "nt":
+                            ide_kwargs["creationflags"] = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
+                        else:
+                            ide_kwargs["start_new_session"] = True
+                    ide_proc = subprocess.Popen([str(ide_exe)], **ide_kwargs)  # type: ignore[arg-type]
+                    if kill_ide_on_exit:
+                        assign_process_to_job(job_handle, ide_proc)
                     if mitm_listening:
                         print(f"[ok] Launched {ide_exe.name} with proxy env.", flush=True)
                     else:
@@ -321,7 +330,8 @@ def run_supervisor(
             else:
                 print(f"[info] Antigravity IDE not found at {ide_exe}", flush=True)
 
-        print("Running in single window. Close this window (X) or press Ctrl+C to stop MITM & UI.", flush=True)
+        targets = "MITM, UI & IDE" if kill_ide_on_exit else "MITM & UI"
+        print(f"Running in single window. Close this window (X) or press Ctrl+C to stop {targets}.", flush=True)
         while not stop_event.is_set():
             if mitm_proc is not None and mitm_proc.poll() is not None:
                 print(f"[warn] MITM Proxy stopped (code {mitm_proc.returncode}).", flush=True)
