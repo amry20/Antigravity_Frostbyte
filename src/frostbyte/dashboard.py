@@ -92,6 +92,16 @@ def collect_metrics(
         1 for ev in mitm_events if ev.get("fresh") or ev.get("extended")
     )
     mitm_tail_rewrites = sum(1 for ev in mitm_events if ev.get("tail_rewritten"))
+    mitm_compactions = sum(
+        1 for ev in mitm_events if ev.get("compact_fresh") or ev.get("compact_extended")
+    )
+    sig_values = [
+        int(ev.get("thought_signature_chars", 0))
+        for ev in mitm_events
+        if int(ev.get("thought_signature_chars", 0)) > 0
+    ]
+    mitm_thought_sig_chars_latest = sig_values[-1] if sig_values else 0
+    mitm_thought_sig_chars_max = max(sig_values) if sig_values else 0
 
     usage_events = _read_jsonl(m_dir / "usage.jsonl")
     u_turns = len(usage_events)
@@ -103,6 +113,7 @@ def collect_metrics(
     u_output = 0
     u_total = 0
     u_shaped = 0
+    compacted_turns = 0
     m_turns = 0
     m_prompt = 0
     m_cached = 0
@@ -146,6 +157,8 @@ def collect_metrics(
         u_total += tot_tok
         if shaped:
             u_shaped += 1
+        if ev.get("compacted"):
+            compacted_turns += 1
         if cache_drop:
             cache_drops += 1
         if high_thoughts:
@@ -170,6 +183,8 @@ def collect_metrics(
             "is_helper": helper,
             "cache_drop": cache_drop,
             "high_thoughts": high_thoughts,
+            "compacted": bool(ev.get("compacted")),
+            "thought_signature_chars": int(ev.get("thought_signature_chars", 0)),
         })
 
     shaping_cfg = load_shaping_config(m_dir)
@@ -212,6 +227,9 @@ def collect_metrics(
             "requests": len(mitm_events),
             "rewrites": mitm_rewrites,
             "tail_rewrites": mitm_tail_rewrites,
+            "compactions": mitm_compactions,
+            "thought_sig_chars_latest": mitm_thought_sig_chars_latest,
+            "thought_sig_chars_max": mitm_thought_sig_chars_max,
             "frozen_hits": mitm_frozen_hits,
             "frozen_prefixes": frozen_count,
             "raw_chars": mitm_raw_chars,
@@ -237,6 +255,7 @@ def collect_metrics(
                 "thoughts_share_pct": round((u_thoughts / u_output) * 100.0, 1) if u_output > 0 else 0.0,
                 "cache_hit_pct": round((u_cached / u_prompt) * 100.0, 1) if u_prompt > 0 else 0.0,
                 "budget_shaped_turns": u_shaped,
+                "compacted_turns": compacted_turns,
                 "helper_turns": helper_turns,
                 "cache_drops": cache_drops,
                 "high_thought_turns": high_thought_turns,
@@ -320,9 +339,24 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             if not isinstance(body, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
                 return
-            if "adaptive_thinking" in body and not isinstance(body["adaptive_thinking"], bool):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "adaptive_thinking must be boolean"})
-                return
+            for bool_key in ("adaptive_thinking", "auto_compact"):
+                if bool_key in body and not isinstance(body[bool_key], bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
+                    return
+            compact_bounds = {
+                "compact_min_messages": 10,
+                "compact_min_chars": 20_000,
+                "compact_summary_budget": 2_000,
+            }
+            for int_key, minimum in compact_bounds.items():
+                if int_key in body:
+                    val = body[int_key]
+                    if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": f"{int_key} must be integer >= {minimum}"},
+                        )
+                        return
             saved = save_shaping_config(m_dir, body)
             self._send_json(HTTPStatus.OK, {"ok": True, "shaping_config": saved})
 

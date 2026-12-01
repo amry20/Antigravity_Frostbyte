@@ -389,6 +389,11 @@ def default_shaping_config() -> dict[str, Any]:
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
         "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0")),
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "32768")),
+        "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "0").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "80"))),
+        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "280000"))),
+        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "12000"))),
     }
 
 
@@ -396,12 +401,23 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     cfg = dict(base)
     if isinstance(raw.get("adaptive_thinking"), bool):
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
+    if isinstance(raw.get("auto_compact"), bool):
+        cfg["auto_compact"] = raw["auto_compact"]
     level = raw.get("routine_thinking_level")
     if isinstance(level, str) and level.strip():
         cfg["routine_thinking_level"] = level.strip().upper()
     for int_key in ("routine_thinking_budget", "thinking_budget_cap", "max_output_tokens_cap"):
         val = raw.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            cfg[int_key] = val
+    compact_bounds = {
+        "compact_min_messages": 10,
+        "compact_min_chars": 20_000,
+        "compact_summary_budget": 2_000,
+    }
+    for int_key, minimum in compact_bounds.items():
+        val = raw.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
             cfg[int_key] = val
     return cfg
 

@@ -1198,6 +1198,10 @@
             <span id="shaping-dot" class="dot" aria-hidden="true"></span>
             <span id="shaping-badge">Shaping: OFF</span>
           </button>
+          <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle Opt-In Auto-Compact V2 (live, no restart)">
+            <span id="compact-dot" class="dot" aria-hidden="true"></span>
+            <span id="compact-badge">Auto-Compact: OFF</span>
+          </button>
         </div>
       </div>
       <div class="panel-body" style="padding-bottom:8px;">
@@ -1245,6 +1249,8 @@ let latestData = null;
 let plainLogLines = [];
 let shapingEnabled = false;
 let shapingBusy = false;
+let compactEnabled = false;
+let compactBusy = false;
 
 (function initTheme() {
   try {
@@ -1371,6 +1377,28 @@ async function toggleShaping() {
     showBanner('Failed to toggle Thinking Shaping: ' + e.message, true);
   } finally {
     shapingBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleCompact() {
+  if (compactBusy) return;
+  compactBusy = true;
+  const btn = document.getElementById('btn-compact');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/shaping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_compact: !compactEnabled }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showBanner('', false);
+    await refreshNow();
+  } catch (e) {
+    showBanner('Failed to toggle Auto-Compact V2: ' + e.message, true);
+  } finally {
+    compactBusy = false;
     if (btn) btn.disabled = false;
   }
 }
@@ -1522,6 +1550,24 @@ function renderOutputUsage(d) {
     sb.textContent = `Shaping: OFF (${fmtNum(outU.budget_shaped_turns || 0)} shaped)`;
   }
 
+  compactEnabled = Boolean(sc.auto_compact);
+  const btnCompact = document.getElementById('btn-compact');
+  const dotCompact = document.getElementById('compact-dot');
+  const cb = document.getElementById('compact-badge');
+  const epochs = Number(mitm.compactions || 0);
+  if (btnCompact) {
+    btnCompact.classList.toggle('active', compactEnabled);
+    btnCompact.setAttribute('aria-pressed', String(compactEnabled));
+  }
+  if (dotCompact) {
+    dotCompact.className = compactEnabled ? 'dot on' : 'dot off';
+  }
+  if (cb) {
+    cb.textContent = compactEnabled
+      ? `Auto-Compact: ON (${fmtNum(epochs)}x)`
+      : `Auto-Compact: OFF (${fmtNum(epochs)} epochs)`;
+  }
+
   const useAll = usageScopeFilter === 'all';
   const stat = useAll ? outU : mainU;
   const mainTurns = Number(mainU.turns || 0);
@@ -1553,6 +1599,7 @@ function renderOutputUsage(d) {
     if (!r.is_helper && tk === 'routine_tool') turnPill = '<span class="pill green">routine_tool</span>';
     else if (!r.is_helper && tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
     if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
+    if (r.compacted) turnPill += ' <span class="pill blue">compact</span>';
     if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
     if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     const mdl = String(r.model || '-').replace(/^models\//, '');

@@ -10,10 +10,13 @@ import tests._path  # noqa: F401
 from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
+    default_shaping_config,
     extract_usage_from_payload,
     hash_context_config,
     inspect_generation_config,
     is_ide_helper_turn,
+    load_shaping_config,
+    save_shaping_config,
     shape_generation_config,
 )
 
@@ -209,6 +212,45 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertTrue(res2["shaped"])
         self.assertEqual(wrapper2["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM")
         self.assertNotIn("maxOutputTokens", wrapper2["generationConfig"])
+
+    def test_auto_compact_config_defaults_and_validation(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+
+        prev = os.environ.pop("FROSTBYTE_MITM_AUTO_COMPACT", None)
+        try:
+            defaults = default_shaping_config()
+            self.assertFalse(defaults["auto_compact"])
+            self.assertEqual(defaults["compact_min_messages"], 80)
+            self.assertEqual(defaults["compact_min_chars"], 280_000)
+            self.assertEqual(defaults["compact_summary_budget"], 12_000)
+        finally:
+            if prev is not None:
+                os.environ["FROSTBYTE_MITM_AUTO_COMPACT"] = prev
+
+        with tempfile.TemporaryDirectory() as tmp:
+            m_dir = Path(tmp)
+            saved = save_shaping_config(
+                m_dir,
+                {
+                    "auto_compact": True,
+                    "compact_min_messages": 100,
+                    "compact_min_chars": 350_000,
+                    "compact_summary_budget": 10_000,
+                },
+            )
+            self.assertTrue(saved["auto_compact"])
+            self.assertEqual(saved["compact_min_messages"], 100)
+            # Out-of-bounds / boolean ints should be ignored safely
+            rejected = save_shaping_config(
+                m_dir,
+                {"auto_compact": "yes", "compact_min_messages": True, "compact_min_chars": 100, "compact_summary_budget": 100},
+            )
+            self.assertTrue(rejected["auto_compact"])
+            self.assertEqual(rejected["compact_min_messages"], 100)
+            self.assertEqual(rejected["compact_min_chars"], 350_000)
+            self.assertEqual(load_shaping_config(m_dir)["compact_summary_budget"], 10_000)
 
 
 if __name__ == "__main__":

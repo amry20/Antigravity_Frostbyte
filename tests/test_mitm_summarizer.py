@@ -12,6 +12,8 @@ import tests._path  # noqa: F401
 from frostbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
+    is_fresh_user_text_turn,
+    measure_contents_breakdown,
     measure_reread_rate,
     prefix_hashes,
     select_key_lines,
@@ -547,6 +549,203 @@ class TestSelectKeyLines(unittest.TestCase):
         self.assertEqual(m["rereads_after_write"], 1)
         self.assertEqual(m["reread_rate"], 0.5)
         self.assertEqual(m["reread_paths"], ["src/b.py"])
+
+
+class TestAutoCompactV2(unittest.TestCase):
+    def _long_signed_history(self, n_cycles: int = 8) -> list[dict]:
+        msgs: list[dict] = []
+        sig = "sig_" + ("x" * 2000)
+        noisy = "\n".join(f"compiling item {j} ... ok" for j in range(90)) + "\nAssertionError: keep_me\n"
+        for i in range(n_cycles):
+            msgs.append({"role": "user", "parts": [{"text": f"User task {i}: edit src/f{i}.py and test."}]})
+            msgs.append({"role": "model", "parts": [
+                {"text": f"Thinking {i}", "thought": True, "thoughtSignature": sig},
+                {"functionCall": {"id": f"c_{i}_w", "name": "write_file", "args": {"Path": f"src/f{i}.py", "Content": f"def fn_{i}():\n    return {i}\n"}}},
+            ]})
+            msgs.append({"role": "user", "parts": [
+                {"functionResponse": {"id": f"c_{i}_w", "name": "write_file", "response": {"output": "ok"}}},
+            ]})
+            msgs.append({"role": "model", "parts": [
+                {"text": f"Thinking cmd {i}", "thought": True, "thoughtSignature": sig},
+                {"functionCall": {"id": f"c_{i}_r", "name": "run_command", "args": {"CommandLine": f"pytest tests/t{i}.py"}}},
+            ]})
+            msgs.append({"role": "user", "parts": [
+                {"functionResponse": {"id": f"c_{i}_r", "name": "run_command", "response": {"output": noisy}}},
+            ]})
+            msgs.append({"role": "model", "parts": [{"text": f"Task {i} verified: tests passed with 1 note."}]})
+        return msgs
+
+    def test_measure_contents_breakdown_and_fresh_user_turn(self) -> None:
+        contents = [
+            {"role": "user", "parts": [{"text": "hello"}]},
+            {"role": "model", "parts": [
+                {"text": "ponder", "thought": True, "thoughtSignature": "abc123"},
+                {"thought_signature": "xyz", "functionCall": {"name": "read_file", "args": {"Path": "a.py"}}},
+            ]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "1234"}}}]},
+        ]
+        bd = measure_contents_breakdown(contents)
+        self.assertEqual(bd["thought_signature_count"], 2)
+        self.assertEqual(bd["thought_signature_chars"], 9)
+        self.assertEqual(bd["thought_text_chars"], 6)
+        self.assertEqual(bd["text_chars"], 5)
+        self.assertGreater(bd["function_call_chars"], 0)
+        self.assertGreater(bd["function_response_chars"], 0)
+
+        self.assertTrue(is_fresh_user_text_turn({"role": "user", "parts": [{"text": "next task"}]}))
+        self.assertFalse(is_fresh_user_text_turn({"role": "user", "parts": [{"text": "   "}]}))
+        self.assertFalse(is_fresh_user_text_turn({"role": "model", "parts": [{"text": "reply"}]}))
+        self.assertFalse(is_fresh_user_text_turn({"role": "user", "parts": [{"functionResponse": {"name": "x", "response": {}}}]}))
+
+    def test_auto_compact_off_by_default_even_with_compact_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            hist = self._long_signed_history(5) + [{"role": "user", "parts": [{"text": "final ask"}]}]
+            res = rw.apply(
+                hist,
+                auto_compact=False,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=10,
+                compact_min_chars=1000,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertEqual(res["compact_boundary"], 0)
+
+    def test_auto_compact_waits_for_fresh_user_turn_and_preserves_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            base = self._long_signed_history(4)  # 24 msgs, ends on model text
+            # Append incomplete tool loop (model call + user functionResponse): MUST NOT compact mid-loop!
+            mid_loop = base + [
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "a.py"}}}]},
+            ]
+            r_mid = rw.apply(
+                mid_loop,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=10,
+                compact_min_chars=5000,
+            )
+            self.assertFalse(r_mid["compacted"])
+
+            # Complete that turn, then start a new fresh user text turn -> triggers Epoch 1!
+            done_turn = mid_loop + [{"role": "model", "parts": [{"text": "Listed a.py."}]}]
+            fresh_req = done_turn + [{"role": "user", "parts": [{"text": "Now implement feature X"}]}]
+            r1 = rw.apply(
+                fresh_req,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=10,
+                compact_min_chars=5000,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            out1 = r1["contents"]
+            self.assertEqual(len(out1), 3)
+            self.assertEqual([m["role"] for m in out1], ["user", "model", "user"])
+            self.assertIn("[FROSTBYTE_AUTO_COMPACT", out1[0]["parts"][0]["text"])
+            self.assertIn("## Files Modified & Read", out1[0]["parts"][0]["text"])
+            self.assertEqual(measure_contents_breakdown(out1)["thought_signature_count"], 0)
+            pair_snapshot = json.dumps(out1[:2])
+
+            # Subsequent tool loop turns reuse frozen Epoch 1 verbatim and condense post-epoch noisy run_command
+            big_noise = "\n".join(f"log line {k}: compiling step_module" for k in range(120)) + "\nAssertionError: boom"
+            step2 = fresh_req + [
+                {"role": "model", "parts": [{"thoughtSignature": "sig_new", "functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big_noise}}}]},
+            ]
+            r2 = rw.apply(
+                step2,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=10,
+                compact_min_chars=5000,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_fresh"])
+            self.assertEqual(json.dumps(r2["contents"][:2]), pair_snapshot)
+            # Latest tool result (contents[-1]) must arrive raw on first turn
+            self.assertEqual(r2["contents"][-1]["parts"][0]["functionResponse"]["response"]["output"], big_noise)
+
+            step3 = step2 + [
+                {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "src/x.py"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x=1"}}}]},
+            ]
+            r3 = rw.apply(
+                step3,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=10,
+                compact_min_chars=5000,
+            )
+            self.assertTrue(r3["compacted"])
+            self.assertTrue(r3.get("tail_rewritten"))
+            self.assertEqual(json.dumps(r3["contents"][:2]), pair_snapshot)
+            # Old run_command output in post-epoch tail (idx 4: summary=0, ack=1, req=2, model=3, fr=4) is condensed
+            condensed_out = r3["contents"][4]["parts"][0]["functionResponse"]["response"]["output"]
+            self.assertLess(len(condensed_out), len(big_noise))
+            self.assertIn("AssertionError", condensed_out)
+
+    def test_auto_compact_composite_key_isolation_and_multi_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            h1 = self._long_signed_history(3) + [{"role": "user", "parts": [{"text": "turn A"}]}]  # 19 msgs
+            r_a = rw.apply(
+                h1,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfgA",
+                compact_min_messages=12,
+                compact_min_chars=999_999,
+            )
+            self.assertTrue(r_a["compacted"])
+            self.assertEqual(r_a["compact_boundary"], 18)
+
+            # Mid-tool-loop config hash drift safely falls back without corrupting active tool loop
+            mid_drift = h1 + [
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "pwd"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "/tmp"}}}]},
+            ]
+            r_drift = rw.apply(
+                mid_drift,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfgB",
+                compact_min_messages=12,
+                compact_min_chars=999_999,
+            )
+            self.assertFalse(r_drift["compacted"])
+
+            # Advancing >= compact_min_messages past Epoch 1 on a fresh user text turn triggers Epoch 2
+            h2 = mid_drift + [
+                {"role": "model", "parts": [{"text": "done pwd"}]},
+            ] + self._long_signed_history(2) + [{"role": "user", "parts": [{"text": "turn B"}]}]
+            r_epoch2 = rw.apply(
+                h2,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfgA",
+                compact_min_messages=12,
+                compact_min_chars=999_999,
+            )
+            self.assertTrue(r_epoch2["compacted"])
+            self.assertTrue(r_epoch2["compact_extended"])
+            self.assertGreater(r_epoch2["compact_boundary"], 18)
 
 
 if __name__ == "__main__":

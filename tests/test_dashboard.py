@@ -168,6 +168,8 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('data-usage="anomalies"', html)
                     self.assertIn('id="btn-shaping"', html)
                     self.assertIn("toggleShaping()", html)
+                    self.assertIn('id="btn-compact"', html)
+                    self.assertIn("toggleCompact()", html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
@@ -215,6 +217,39 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_req, timeout=3)
                 self.assertEqual(ctx.exception.code, 400)
+
+                # Toggle auto_compact cleanly without disturbing adaptive_thinking
+                compact_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"auto_compact": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(compact_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    cbody = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(cbody["shaping_config"]["auto_compact"])
+                    self.assertTrue(cbody["shaping_config"]["adaptive_thinking"])
+
+                bad_compact = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"auto_compact": "invalid"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(bad_compact, timeout=3)
+                self.assertEqual(ctx2.exception.code, 400)
+
+                bad_thresh = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"compact_min_messages": 2}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(bad_thresh, timeout=3)
+                self.assertEqual(ctx3.exception.code, 400)
             finally:
                 server.shutdown()
                 server.server_close()
