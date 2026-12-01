@@ -6,6 +6,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -161,11 +162,55 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('id="u-think-tok"', html)
                     self.assertIn('data-usage="main"', html)
                     self.assertIn('data-usage="anomalies"', html)
+                    self.assertIn('id="btn-shaping"', html)
+                    self.assertIn("toggleShaping()", html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
                     data = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(data["totals"]["est_tokens_saved"], 10000)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_post_api_shaping_toggles_live_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            cfg, mitm_dir = self._seed_data(Path(tmp_str))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_port
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                for expected in (False, True):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/shaping",
+                        data=json.dumps({"adaptive_thinking": expected}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(body["shaping_config"]["adaptive_thinking"], expected)
+
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
+                        metrics = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(
+                            metrics["mitm"]["output_usage"]["shaping_config"]["adaptive_thinking"],
+                            expected,
+                        )
+                    self.assertTrue((mitm_dir / "shaping_config.json").is_file())
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=b"{not-json",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=3)
+                self.assertEqual(ctx.exception.code, 400)
             finally:
                 server.shutdown()
                 server.server_close()

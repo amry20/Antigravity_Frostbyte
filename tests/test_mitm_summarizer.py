@@ -264,6 +264,98 @@ class TestSelectKeyLines(unittest.TestCase):
         self.assertLess(dt_ms, 50.0)
         self.assertIn("ERROR: connection refused", out1)
 
+    def test_function_response_dict_unwraps_output_for_select_key_lines(self) -> None:
+        log_lines = [
+            f"2026-12-01T00:00:{i % 60:02d}Z INFO Worker {i} processed item {i * 3}"
+            for i in range(40)
+        ] + [
+            "AssertionError: expected 200 got 500 in src/frostbyte/hook.py:42",
+            "1 failed, 39 passed in 1.2s",
+        ]
+        seg = [
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "run_command", "response": {"output": "\n".join(log_lines)}}},
+                ],
+            }
+        ]
+        out, _, _ = summarize_segment(seg, response_budget=400)
+        summary_out = out[0]["parts"][0]["functionResponse"]["response"]["output"]
+        self.assertFalse(summary_out.startswith("JSON object (1 keys):"))
+        self.assertIn("AssertionError", summary_out)
+        self.assertIn("[×", summary_out)
+
+        # Multi-key dict with scalar metadata + large output
+        seg_multi = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "run_command",
+                            "response": {"exit_code": 1, "output": "\n".join(log_lines)},
+                        }
+                    },
+                ],
+            }
+        ]
+        out_multi, _, _ = summarize_segment(seg_multi, response_budget=400)
+        summary_multi = out_multi[0]["parts"][0]["functionResponse"]["response"]["output"]
+        self.assertIn("exit_code=1", summary_multi)
+        self.assertIn("AssertionError", summary_multi)
+
+    def test_boundary_force_extends_on_large_char_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "p.json"),
+                tail_keep=2,
+                min_messages=6,
+                extend_min=48,
+                extend_min_chars=1_000,
+                extend_force_chars=5_000,
+            )
+            hist = fixed_history(6)
+            r1 = rw.apply(hist)
+            b1 = r1["boundary"]
+            # Append 2 turns (6 msgs < extend_min=48) but > extend_force_chars=5000
+            r2 = rw.apply(hist + fixed_history(2)[1:])
+            self.assertTrue(r2["extended"])
+            self.assertGreater(r2["boundary"], b1)
+
+    def test_lru_eviction_preserves_hot_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FrozenPrefixStore(Path(tmp) / "p.json", max_entries=2)
+            rw = PrefixRewriter(store, tail_keep=2, min_messages=4)
+            h_hot = fixed_history(4)
+            h_cold = fixed_history(5)
+            h_new = fixed_history(6)
+            rw.apply(h_hot)
+            rw.apply(h_cold)
+            # Touch h_hot so h_cold becomes LRU
+            rw.apply(h_hot)
+            # Insert h_new -> should evict h_cold, keeping h_hot
+            rw.apply(h_new)
+            hot_hash = prefix_hashes(h_hot)[len(h_hot) - 2 - 1]
+            cold_hash = prefix_hashes(h_cold)[len(h_cold) - 2 - 1]
+            self.assertIsNotNone(store.get(hot_hash))
+            self.assertIsNone(store.get(cold_hash))
+
+    def test_single_part_oneshot_does_not_pollute_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FrozenPrefixStore(Path(tmp) / "p.json", max_entries=4)
+            rw = PrefixRewriter(store, min_messages=20, min_chars=1_000)
+            oneshot = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "\n".join(f"line {i} " + "x" * 30 for i in range(60))}],
+                }
+            ]
+            r = rw.apply(oneshot)
+            self.assertTrue(r["fresh"])
+            self.assertLess(r["out_chars"], r["raw_chars"])
+            self.assertEqual(len(store.entries()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

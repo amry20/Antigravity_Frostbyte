@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import zlib
+from pathlib import Path
 from typing import Any
+
+SHAPING_CONFIG_FILENAME = "shaping_config.json"
 
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
@@ -365,3 +369,60 @@ def shape_generation_config(
         )
 
     return result
+
+
+def default_shaping_config() -> dict[str, Any]:
+    """Return baseline shaping config from environment variables."""
+    return {
+        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
+        "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
+        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0")),
+        "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "32768")),
+    }
+
+
+def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    cfg = dict(base)
+    if isinstance(raw.get("adaptive_thinking"), bool):
+        cfg["adaptive_thinking"] = raw["adaptive_thinking"]
+    level = raw.get("routine_thinking_level")
+    if isinstance(level, str) and level.strip():
+        cfg["routine_thinking_level"] = level.strip().upper()
+    for int_key in ("routine_thinking_budget", "thinking_budget_cap", "max_output_tokens_cap"):
+        val = raw.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            cfg[int_key] = val
+    return cfg
+
+
+def load_shaping_config(mitm_dir: Path, *, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load shaping config from ``mitm_dir/shaping_config.json`` with env defaults."""
+    cfg = dict(defaults) if defaults is not None else default_shaping_config()
+    cfg_path = mitm_dir / SHAPING_CONFIG_FILENAME
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg = _merge_shaping_overrides(cfg, raw)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return cfg
+
+
+def save_shaping_config(
+    mitm_dir: Path,
+    updates: dict[str, Any],
+    *,
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist validated shaping config updates atomically to ``mitm_dir/shaping_config.json``."""
+    current = load_shaping_config(mitm_dir, defaults=defaults)
+    updated = _merge_shaping_overrides(current, updates)
+    mitm_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = mitm_dir / SHAPING_CONFIG_FILENAME
+    tmp_path = mitm_dir / f".{SHAPING_CONFIG_FILENAME}.tmp.{os.getpid()}"
+    tmp_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, cfg_path)
+    return updated

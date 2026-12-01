@@ -16,6 +16,7 @@ from pathlib import Path
 from mitmproxy import http
 
 from frostbyte.mitm_summarizer import (
+    DEFAULT_EXTEND_FORCE_CHARS,
     DEFAULT_EXTEND_MIN,
     DEFAULT_EXTEND_MIN_CHARS,
     DEFAULT_MIN_CHARS,
@@ -26,10 +27,13 @@ from frostbyte.mitm_summarizer import (
     PrefixRewriter,
 )
 from frostbyte.mitm_telemetry import (
+    SHAPING_CONFIG_FILENAME,
     SSEUsageCollector,
     classify_turn_kind,
+    default_shaping_config,
     inspect_generation_config,
     is_ide_helper_turn,
+    load_shaping_config,
     shape_generation_config,
 )
 
@@ -61,20 +65,16 @@ class FrostByteMitmAddon:
             min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
             extend_min=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
             extend_min_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN_CHARS", DEFAULT_EXTEND_MIN_CHARS)),
+            extend_force_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_FORCE_CHARS", DEFAULT_EXTEND_FORCE_CHARS)),
             response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"
-        self.adaptive_thinking = os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "1").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        self.routine_thinking_level = os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper()
-        self.routine_thinking_budget = int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024"))
-        self.thinking_budget_cap = int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "0"))
-        self.max_output_tokens_cap = int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "32768"))
+        self._mitm_dir = d
+        self._shaping_defaults = default_shaping_config()
+        self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
+        self._shaping_cfg_mtime: float = -1.0
+        self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self.stats = {
             "requests": 0,
@@ -84,6 +84,21 @@ class FrostByteMitmAddon:
             "out_chars": 0,
             "frozen_chars_saved": 0,
         }
+
+    def _refresh_shaping_config(self, *, force: bool = False) -> None:
+        try:
+            mtime = self._shaping_cfg_path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        if not force and mtime == self._shaping_cfg_mtime:
+            return
+        self._shaping_cfg_mtime = mtime
+        cfg = load_shaping_config(self._mitm_dir, defaults=self._shaping_defaults)
+        self.adaptive_thinking = bool(cfg["adaptive_thinking"])
+        self.routine_thinking_level = str(cfg["routine_thinking_level"])
+        self.routine_thinking_budget = int(cfg["routine_thinking_budget"])
+        self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
+        self.max_output_tokens_cap = int(cfg["max_output_tokens_cap"])
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
@@ -159,6 +174,7 @@ class FrostByteMitmAddon:
             f"maxOut={gen_cfg_before['max_output_tokens']}",
         )
 
+        self._refresh_shaping_config()
         if is_helper or self._shaping_disabled_reason:
             shaping = {
                 "shaped": False,
@@ -181,36 +197,40 @@ class FrostByteMitmAddon:
             if shaping["shaped"]:
                 self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
-        result = self.rewriter.apply(contents)
-        rewritten_applied = not result.get("skipped")
-        if not rewritten_applied:
-            self._debug(flow, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
+        if is_helper:
+            rewritten_applied = False
+            self._debug(flow, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
         else:
-            self.stats["requests"] += 1
-            raw_chars, out_chars = result["raw_chars"], result["out_chars"]
-            prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
-            if result["fresh"] or result["extended"]:
-                self.stats["rewritten"] += 1
-                self.stats["raw_chars"] += raw_chars
-                self.stats["out_chars"] += out_chars
+            result = self.rewriter.apply(contents)
+            rewritten_applied = not result.get("skipped")
+            if not rewritten_applied:
+                self._debug(flow, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
             else:
-                self.stats["frozen_hits"] += 1
-                self.stats["frozen_chars_saved"] += prefix_saved_chars
+                self.stats["requests"] += 1
+                raw_chars, out_chars = result["raw_chars"], result["out_chars"]
+                prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
+                if result["fresh"] or result["extended"]:
+                    self.stats["rewritten"] += 1
+                    self.stats["raw_chars"] += raw_chars
+                    self.stats["out_chars"] += out_chars
+                else:
+                    self.stats["frozen_hits"] += 1
+                    self.stats["frozen_chars_saved"] += prefix_saved_chars
 
-            self._record({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "host": host,
-                "path": path.split("?")[0],
-                "messages": result["messages"],
-                "boundary": result["boundary"],
-                "fresh": result["fresh"],
-                "extended": result["extended"],
-                "raw_chars": raw_chars,
-                "out_chars": out_chars,
-                "prefix_saved_chars": prefix_saved_chars,
-            })
-            wrapper["contents"] = result["contents"]
-            flow.metadata["frostbyte_mitm"] = True
+                self._record({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "host": host,
+                    "path": path.split("?")[0],
+                    "messages": result["messages"],
+                    "boundary": result["boundary"],
+                    "fresh": result["fresh"],
+                    "extended": result["extended"],
+                    "raw_chars": raw_chars,
+                    "out_chars": out_chars,
+                    "prefix_saved_chars": prefix_saved_chars,
+                })
+                wrapper["contents"] = result["contents"]
+                flow.metadata["frostbyte_mitm"] = True
 
         if rewritten_applied or shaping["shaped"]:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))

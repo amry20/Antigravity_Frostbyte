@@ -38,8 +38,9 @@ DEFAULT_TAIL_KEEP = 12
 DEFAULT_MIN_MESSAGES = 20
 DEFAULT_MIN_CHARS = 24_000
 DEFAULT_TAIL_PARTS = 2
-DEFAULT_EXTEND_MIN = 48
-DEFAULT_EXTEND_MIN_CHARS = 120_000  # minimum raw delta chars (~30k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_MIN = 12
+DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_FORCE_CHARS = 64_000  # force boundary extension when delta chars grow past ~16k tokens
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
@@ -261,6 +262,35 @@ def prefix_hashes(messages: list[Any], *, seed: bytes = b"") -> list[str]:
     return hashes
 
 
+def _extract_response_text(resp: Any, *, budget: int) -> str:
+    """Unwrap primary text payload from functionResponse dicts so line-level summarization runs."""
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        if len(resp) == 1:
+            val = next(iter(resp.values()))
+            if isinstance(val, str):
+                return val
+        elif len(resp) > 1:
+            raw_json = _dumps(resp)
+            for key in ("output", "content", "result", "stdout", "text", "error"):
+                val = resp.get(key)
+                if isinstance(val, str) and (len(val) > budget or len(val) >= int(len(raw_json) * 0.7)):
+                    meta_items: list[str] = []
+                    for mk, mv in resp.items():
+                        if mk == key:
+                            continue
+                        if isinstance(mv, (str, int, float, bool)):
+                            sv = str(mv)
+                            if sv and len(sv) <= 120:
+                                meta_items.append(f"{mk}={sv}")
+                    if meta_items:
+                        return f"[meta: {', '.join(meta_items)}]\n{val}"
+                    return val
+            return raw_json
+    return _dumps(resp)
+
+
 def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budget: int, condense_fn: Condenser) -> dict[str, Any]:
     if part.get("functionCall") is not None:
         return part
@@ -273,18 +303,19 @@ def _summarize_part(part: dict[str, Any], *, text_threshold: int, response_budge
         fr = dict(part["functionResponse"])
         name = str(fr.get("name", ""))
         resp = fr.get("response")
-        rendered = resp if isinstance(resp, str) else _dumps(resp)
+        raw_rendered = resp if isinstance(resp, str) else _dumps(resp)
         budget = max(response_budget, DEFAULT_READ_RESPONSE_BUDGET) if name in _READ_TOOL_NAMES else response_budget
+        rendered = _extract_response_text(resp, budget=budget)
         if len(rendered) <= budget:
             return part
         condensed = condense_fn(rendered, budget)
         if not condensed:
             condensed = rendered[: budget - 1] + "…"
-        if len(condensed) >= len(rendered):
+        if len(condensed) >= len(raw_rendered):
             return part
         fr["response"] = {
             "frostbyte_mitm_summary": True,
-            "original_bytes": len(rendered.encode("utf-8")),
+            "original_bytes": len(raw_rendered.encode("utf-8")),
             "output": condensed,
         }
         return {"functionResponse": fr}
@@ -334,7 +365,7 @@ def summarize_segment(
 class FrozenPrefixStore:
     """Persisted prefix rewrites: prefix_hash -> {"len": k, "messages": [...]}."""
 
-    def __init__(self, path: Path, max_entries: int = 24) -> None:
+    def __init__(self, path: Path, max_entries: int = 64) -> None:
         self.path = path
         self.max_entries = max_entries
         self._data: dict[str, dict] = {}
@@ -362,6 +393,15 @@ class FrozenPrefixStore:
 
     def get(self, prefix_hash: str) -> dict | None:
         return self._data.get(prefix_hash)
+
+    def touch(self, prefix_hash: str) -> None:
+        """Promote an existing entry to most-recently-used in memory."""
+        entry = self._data.pop(prefix_hash, None)
+        if entry is not None:
+            self._data[prefix_hash] = entry
+        entry_json = self._entry_json.pop(prefix_hash, None)
+        if entry_json is not None:
+            self._entry_json[prefix_hash] = entry_json
 
     def put(
         self,
@@ -408,6 +448,7 @@ class PrefixRewriter:
         min_chars: int = DEFAULT_MIN_CHARS,
         extend_min: int = DEFAULT_EXTEND_MIN,
         extend_min_chars: int = DEFAULT_EXTEND_MIN_CHARS,
+        extend_force_chars: int = DEFAULT_EXTEND_FORCE_CHARS,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         response_budget: int = DEFAULT_RESPONSE_BUDGET,
         condense_fn: Condenser | None = None,
@@ -418,6 +459,7 @@ class PrefixRewriter:
         self.min_chars = min_chars
         self.extend_min = extend_min
         self.extend_min_chars = extend_min_chars
+        self.extend_force_chars = extend_force_chars
         self.text_threshold = text_threshold
         self.response_budget = response_budget
         self.condense_fn = condense_fn
@@ -434,6 +476,9 @@ class PrefixRewriter:
         for entry in self.store.entries():
             k = entry["len"]
             if 0 < k <= limit and entry.get("hash") == hashes[k - 1]:
+                h = entry.get("hash")
+                if isinstance(h, str):
+                    self.store.touch(h)
                 return entry
         return None
 
@@ -479,7 +524,19 @@ class PrefixRewriter:
         if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list) or not msg["parts"]:
             return msg, {"boundary": 0, "fresh": False, "extended": False, "raw_chars": 0, "out_chars": 0, "prefix_saved_chars": 0}
         parts = msg["parts"]
-        cutoff = max(0, len(parts) - tail_parts) if len(parts) > tail_parts else len(parts)
+        if len(parts) <= tail_parts:
+            # One-shot 1-2 part payload: condense without polluting FrozenPrefixStore.
+            new_parts, raw_c, out_c = self._summarize_parts_list(parts)
+            changed = out_c < raw_c
+            return {**msg, "parts": new_parts if changed else parts}, {
+                "boundary": len(parts) if changed else 0,
+                "fresh": changed,
+                "extended": False,
+                "raw_chars": raw_c if changed else 0,
+                "out_chars": out_c if changed else 0,
+                "prefix_saved_chars": 0,
+            }
+        cutoff = max(0, len(parts) - tail_parts)
         if cutoff == 0:
             new_tail = self._summarize_tail_oversized(parts)
             raw_c = sum(len(_dumps(p)) for p in parts)
@@ -619,18 +676,29 @@ class PrefixRewriter:
             return {"contents": rewritten + contents[target:], **stats}
 
         k = best["len"]
-        if k >= target or (target - k < self.extend_min):
-            # Already covered or below extend_min: keep frozen boundary (cache stays hot).
+        if k >= target:
             saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
             stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
             return {"contents": best["messages"] + contents[k:], **stats}
 
-        if self.extend_min_chars > 0:
-            delta_raw = sum(len(_dumps(m)) for m in contents[k:target])
-            if delta_raw < self.extend_min_chars:
-                saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
-                stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
-                return {"contents": best["messages"] + contents[k:], **stats}
+        delta_raw = (
+            sum(len(_dumps(m)) for m in contents[k:target])
+            if (self.extend_min_chars > 0 or self.extend_force_chars > 0)
+            else 0
+        )
+        force_by_size = (
+            self.extend_force_chars > 0
+            and self.extend_min_chars > 0
+            and delta_raw >= self.extend_force_chars
+        )
+        if not force_by_size and (
+            (target - k < self.extend_min)
+            or (self.extend_min_chars > 0 and delta_raw < self.extend_min_chars)
+        ):
+            # Below extend thresholds: keep frozen boundary (cache stays hot).
+            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
+            return {"contents": best["messages"] + contents[k:], **stats}
 
         # Boundary advances only when both message count and char delta exceed thresholds.
         seg, raw, out = self._rewrite(contents[k:target])
