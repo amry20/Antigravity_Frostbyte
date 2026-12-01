@@ -12,11 +12,14 @@ from frostbyte.mitm_telemetry import (
     classify_turn_kind,
     default_shaping_config,
     extract_usage_from_payload,
+    guard_native_checkpoint_request,
     hash_context_config,
     hash_context_parts,
     inspect_generation_config,
     is_ide_helper_turn,
+    is_native_checkpoint_request,
     load_shaping_config,
+    resolve_generate_model_id,
     rewrite_native_checkpoint_config,
     save_shaping_config,
     shape_generation_config,
@@ -439,6 +442,121 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertEqual(cc["strategy"], "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL")
         self.assertFalse(cc["useLastPlannerModel"])
         self.assertEqual(cc["checkpointModel"], "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE")
+
+    def test_resolve_generate_model_id(self):
+        self.assertEqual(
+            resolve_generate_model_id("MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"),
+            "gemini-2.5-flash-lite",
+        )
+        self.assertEqual(
+            resolve_generate_model_id("MODEL_GEMINI_3_1_FLASH_LITE"),
+            "gemini-3.1-flash-lite",
+        )
+        self.assertEqual(resolve_generate_model_id("gemini-2.5-flash-lite"), "gemini-2.5-flash-lite")
+        self.assertEqual(resolve_generate_model_id(""), "gemini-2.5-flash-lite")
+
+    def test_is_native_checkpoint_request(self):
+        checkpoint_contents = [
+            {"role": "user", "parts": [{"text": "Some conversation"}]},
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "You have been working on the task described above but have not yet completed it.\n"
+                            "Write a continuation summary.\n"
+                            "Wrap your response in <summary></summary> tags."
+                        )
+                    }
+                ],
+            },
+        ]
+        self.assertTrue(is_native_checkpoint_request(checkpoint_contents))
+
+        user_prompt_contents = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "<USER_REQUEST>\n"
+                            "Write a continuation summary and wrap your response in <summary></summary> tags.\n"
+                            "</USER_REQUEST>"
+                        )
+                    }
+                ],
+            }
+        ]
+        self.assertFalse(is_native_checkpoint_request(user_prompt_contents))
+        self.assertFalse(is_native_checkpoint_request([{"role": "user", "parts": [{"text": "hello"}]}]))
+        self.assertFalse(is_native_checkpoint_request([]))
+
+    def test_guard_native_checkpoint_request(self):
+        checkpoint_contents = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "You have been working on the task described above.\n"
+                            "Write a continuation summary.\n"
+                            "Wrap your response in <summary></summary> tags."
+                        )
+                    }
+                ],
+            }
+        ]
+
+        # Forces heavy model on both body and wrapper
+        body = {"model": "claude-opus-4-6-thinking"}
+        wrapper = {"model": "claude-opus-4-6-thinking", "request": {"contents": checkpoint_contents}}
+        res = guard_native_checkpoint_request(
+            body,
+            wrapper,
+            checkpoint_contents,
+            target_model="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+        )
+        self.assertEqual(
+            res,
+            {
+                "is_checkpoint": True,
+                "forced": True,
+                "orig_model": "claude-opus-4-6-thinking",
+                "model": "gemini-2.5-flash-lite",
+            },
+        )
+        self.assertEqual(body["model"], "gemini-2.5-flash-lite")
+        self.assertEqual(wrapper["model"], "gemini-2.5-flash-lite")
+
+        # Already flash-lite -> not forced
+        body_fl = {"model": "gemini-2.5-flash-lite"}
+        res_fl = guard_native_checkpoint_request(
+            body_fl,
+            body_fl,
+            checkpoint_contents,
+            target_model="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+        )
+        self.assertEqual(
+            res_fl,
+            {
+                "is_checkpoint": True,
+                "forced": False,
+                "orig_model": "gemini-2.5-flash-lite",
+                "model": "gemini-2.5-flash-lite",
+            },
+        )
+
+        # Non-checkpoint request -> untouched
+        body_norm = {"model": "claude-opus-4-6-thinking"}
+        res_norm = guard_native_checkpoint_request(
+            body_norm,
+            body_norm,
+            [{"role": "user", "parts": [{"text": "fix the bug"}]}],
+            target_model="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+        )
+        self.assertFalse(res_norm["is_checkpoint"])
+        self.assertFalse(res_norm["forced"])
+        self.assertEqual(body_norm["model"], "claude-opus-4-6-thinking")
 
 
 if __name__ == "__main__":

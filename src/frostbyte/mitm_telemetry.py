@@ -780,3 +780,65 @@ def rewrite_native_checkpoint_config(
         "token_threshold": eff_threshold,
         "checkpoint_model": eff_model,
     }
+
+
+def resolve_generate_model_id(checkpoint_model: str, fallback: str = "gemini-2.5-flash-lite") -> str:
+    """Convert an Antigravity checkpoint enum (e.g. MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE) to a generateContent model ID."""
+    raw = (checkpoint_model or "").strip()
+    if not raw:
+        return fallback
+    upper = raw.upper()
+    if upper.startswith("MODEL_GOOGLE_"):
+        slug = upper[len("MODEL_GOOGLE_") :].lower().replace("_", "-")
+        return re.sub(r"(?<=\d)-(?=\d)", ".", slug)
+    if upper.startswith("MODEL_"):
+        slug = upper[len("MODEL_") :].lower().replace("_", "-")
+        return re.sub(r"(?<=\d)-(?=\d)", ".", slug)
+    return raw
+
+
+def is_native_checkpoint_request(contents: list[Any]) -> bool:
+    """Detect whether the outgoing request is Antigravity's native session-summary checkpoint call."""
+    if not isinstance(contents, list) or not contents:
+        return False
+    last = contents[-1]
+    if not isinstance(last, dict):
+        return False
+    parts = last.get("parts")
+    if not isinstance(parts, list):
+        return False
+    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+    if not texts:
+        return False
+    last_lower = "\n".join(texts).lower()
+    if "<user_request>" in last_lower:
+        return False
+    if "write a continuation summary" not in last_lower:
+        return False
+    return (
+        "you have been working on the task described above" in last_lower
+        or "wrap your response in <summary></summary> tags" in last_lower
+    )
+
+
+def guard_native_checkpoint_request(
+    body: dict[str, Any],
+    wrapper: dict[str, Any],
+    contents: list[Any],
+    *,
+    target_model: str,
+) -> dict[str, Any]:
+    """Force native checkpoint requests onto a Flash-Lite model if the IDE still requests a heavy model."""
+    orig_model = str(body.get("model") or wrapper.get("model") or "")
+    if not is_native_checkpoint_request(contents):
+        return {"is_checkpoint": False, "forced": False, "orig_model": orig_model, "model": orig_model}
+
+    eff_target = resolve_generate_model_id(target_model)
+    if "flash-lite" in orig_model.lower() or not eff_target:
+        return {"is_checkpoint": True, "forced": False, "orig_model": orig_model, "model": orig_model}
+
+    if "model" in body or wrapper is body:
+        body["model"] = eff_target
+    if "model" in wrapper and wrapper is not body:
+        wrapper["model"] = eff_target
+    return {"is_checkpoint": True, "forced": True, "orig_model": orig_model, "model": eff_target}

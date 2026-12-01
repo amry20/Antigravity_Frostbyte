@@ -47,6 +47,7 @@ from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
     default_shaping_config,
+    guard_native_checkpoint_request,
     hash_context_config,
     hash_context_parts,
     inspect_generation_config,
@@ -230,8 +231,24 @@ class FrostByteMitmAddon:
         if not isinstance(contents, list) or not contents:
             return
 
+        self._refresh_shaping_config()
         gen_cfg_before = inspect_generation_config(wrapper)
-        model_name = str(body.get("model") or wrapper.get("model") or "")
+        cp_guard = guard_native_checkpoint_request(
+            body,
+            wrapper,
+            contents,
+            target_model=self.native_checkpoint_model or self.compact_llm_model,
+        )
+        model_forced = bool(cp_guard["forced"])
+        model_name = str(cp_guard["model"] or body.get("model") or wrapper.get("model") or "")
+        if cp_guard["is_checkpoint"]:
+            if model_forced:
+                self._debug(
+                    flow,
+                    f"NATIVE-CHECKPOINT-GUARD forced model {cp_guard['orig_model']!r} -> {model_name!r}",
+                )
+            else:
+                self._debug(flow, f"NATIVE-CHECKPOINT-CALL model={model_name or '-'!r} (ok)")
         is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_before["thinking_level"])
         self._debug(
             flow,
@@ -239,8 +256,6 @@ class FrostByteMitmAddon:
             f"tb={gen_cfg_before['thinking_budget']} tl={gen_cfg_before['thinking_level']} "
             f"maxOut={gen_cfg_before['max_output_tokens']}",
         )
-
-        self._refresh_shaping_config()
         if is_helper:
             if self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
                 shaping = shape_helper_generation_config(wrapper)
@@ -439,7 +454,7 @@ class FrostByteMitmAddon:
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
 
-        if rewritten_applied or shaping["shaped"]:
+        if rewritten_applied or shaping["shaped"] or model_forced:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
         flow.metadata["frostbyte_req"] = {
