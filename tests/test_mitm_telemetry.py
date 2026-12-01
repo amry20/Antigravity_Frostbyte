@@ -13,6 +13,7 @@ from frostbyte.mitm_telemetry import (
     default_shaping_config,
     extract_usage_from_payload,
     hash_context_config,
+    hash_context_parts,
     inspect_generation_config,
     is_ide_helper_turn,
     load_shaping_config,
@@ -30,6 +31,16 @@ class TestExtractUsage(unittest.TestCase):
         self.assertEqual(first, replay)
         self.assertNotEqual(first, changed)
         self.assertNotIn("private rule", first)
+
+        # Changing generationConfig (e.g. thinkingLevel) must NOT invalidate context_config_hash
+        gen_changed = hash_context_config({**config, "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}})
+        self.assertEqual(first, gen_changed)
+
+        p1 = hash_context_parts({**config, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}})
+        p2 = hash_context_parts({**config, "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}})
+        self.assertEqual(p1["sys_hash"], p2["sys_hash"])
+        self.assertEqual(p1["tools_hash"], p2["tools_hash"])
+        self.assertNotEqual(p1["gen_hash"], p2["gen_hash"])
 
     def test_extracts_cloudcode_wrapped_usage_and_parts(self) -> None:
         payload = {
@@ -216,6 +227,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
     def test_is_ide_helper_turn(self) -> None:
         self.assertTrue(is_ide_helper_turn(1, "gemini-3.5-flash-lite", "MINIMAL"))
         self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen", "MINIMAL"))
+        self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen-sonar", None))
         self.assertFalse(is_ide_helper_turn(1, "gemini-4-hydrogen-high", "HIGH"))
         self.assertFalse(is_ide_helper_turn(5, "gemini-3.5-flash-lite", "MINIMAL"))
 
@@ -255,6 +267,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         from pathlib import Path
 
         env_keys = (
+            "FROSTBYTE_MITM_ADAPTIVE_THINKING",
             "FROSTBYTE_MITM_AUTO_COMPACT",
             "FROSTBYTE_MITM_COMPACT_MODE",
             "FROSTBYTE_MITM_COMPACT_LLM_MODEL",
@@ -267,14 +280,15 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         saved_env = {k: os.environ.pop(k, None) for k in env_keys}
         try:
             defaults = default_shaping_config()
+            self.assertFalse(defaults["adaptive_thinking"])
             self.assertTrue(defaults["auto_compact"])
             self.assertEqual(defaults["compact_mode"], "deterministic")
             self.assertEqual(defaults["compact_llm_model"], "gemini-3.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 4096)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
-            self.assertEqual(defaults["compact_min_messages"], 40)
-            self.assertEqual(defaults["compact_min_chars"], 140_000)
-            self.assertEqual(defaults["compact_summary_budget"], 8_000)
+            self.assertEqual(defaults["compact_min_messages"], 56)
+            self.assertEqual(defaults["compact_min_chars"], 160_000)
+            self.assertEqual(defaults["compact_summary_budget"], 5_000)
         finally:
             for k, v in saved_env.items():
                 if v is not None:

@@ -34,24 +34,25 @@ from typing import Any, Callable
 
 from frostbyte.condenser import condense
 
-DEFAULT_TAIL_KEEP = 12
-DEFAULT_MIN_MESSAGES = 20
-DEFAULT_MIN_CHARS = 24_000
+DEFAULT_TAIL_KEEP = 8
+DEFAULT_MIN_MESSAGES = 14
+DEFAULT_MIN_CHARS = 14_000
 DEFAULT_TAIL_PARTS = 2
-DEFAULT_EXTEND_MIN = 20
-DEFAULT_EXTEND_MIN_CHARS = 60_000  # minimum raw delta chars (~15k tokens) before invalidating frozen prefix cache
-DEFAULT_EXTEND_FORCE_CHARS = 120_000  # force boundary extension when delta chars grow past ~30k tokens
-DEFAULT_TAIL_EAGER_MIN_CHARS = 12_000  # only rewrite oversized tail command responses to preserve tail cache
-DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
-DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
-DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
-DEFAULT_CALL_ARG_BUDGET = 260  # max chars per string arg inside unsigned functionCall.args
-DEFAULT_CALL_CONTENT_BUDGET = 400  # larger budget for file Content/Target/Replacement anchors
+DEFAULT_EXTEND_MIN = 14
+DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_FORCE_CHARS = 72_000  # force boundary extension when delta chars grow past ~18k tokens
+DEFAULT_TAIL_EAGER_MIN_CHARS = 6_000  # only rewrite oversized tail command responses to preserve tail cache
+DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 8_000  # minimum actual chars removed (~2k tok) to justify a non-compact cache bust
+DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
+DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
+DEFAULT_READ_RESPONSE_BUDGET = 600  # preserve more context for file-read tools to avoid re-reads
+DEFAULT_CALL_ARG_BUDGET = 200  # max chars per string arg inside unsigned functionCall.args
+DEFAULT_CALL_CONTENT_BUDGET = 300  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
 COMPACT_FORMAT_VERSION = "v2.1"
-DEFAULT_COMPACT_MIN_MESSAGES = 40
-DEFAULT_COMPACT_MIN_CHARS = 140_000
-DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
+DEFAULT_COMPACT_MIN_MESSAGES = 56
+DEFAULT_COMPACT_MIN_CHARS = 160_000
+DEFAULT_COMPACT_SUMMARY_BUDGET = 5_000
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
@@ -988,6 +989,7 @@ class PrefixRewriter:
         call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
         call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
         tail_eager_min_chars: int = DEFAULT_TAIL_EAGER_MIN_CHARS,
+        min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
         condense_fn: Condenser | None = None,
     ) -> None:
         self.store = store
@@ -1003,6 +1005,7 @@ class PrefixRewriter:
         self.call_arg_budget = call_arg_budget
         self.call_arg_tier = call_arg_tier
         self.tail_eager_min_chars = max(0, int(tail_eager_min_chars))
+        self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
         self.condense_fn = condense_fn
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
 
@@ -1185,7 +1188,12 @@ class PrefixRewriter:
                     )
                     if new_part == part:
                         continue
-                    cached = (new_part, len(raw_rendered), len(_dumps(new_part)))
+                    out_len = len(_dumps(new_part))
+                    if (raw_rendered_len := len(raw_rendered)) - out_len < max(
+                        self.tail_eager_min_chars // 2, raw_rendered_len // 2
+                    ):
+                        continue
+                    cached = (new_part, raw_rendered_len, out_len)
                     self._tail_response_cache[cache_key] = cached
                     if len(self._tail_response_cache) > 128:
                         self._tail_response_cache.popitem(last=False)
@@ -1328,6 +1336,7 @@ class PrefixRewriter:
         compact_summary_budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
+        defer_prefix = False
         if auto_compact:
             compacted_res = self._apply_epoch_compaction(
                 contents,
@@ -1339,8 +1348,25 @@ class PrefixRewriter:
             )
             if compacted_res is not None:
                 return compacted_res
+            if self.compact_store is not None and len(contents) >= 3:
+                has_frozen = self._find_best(prefix_hashes(contents), len(contents)) is not None
+                if not has_frozen and sum(len(_dumps(m)) for m in contents) < int(compact_min_chars * 1.5):
+                    defer_prefix = True
 
-        result = self._apply_prefix(contents)
+        if defer_prefix:
+            result = {
+                "contents": contents,
+                "messages": len(contents),
+                "boundary": 0,
+                "extended": False,
+                "fresh": False,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "prefix_saved_chars": 0,
+                "skipped": True,
+            }
+        else:
+            result = self._apply_prefix(contents)
         result.setdefault("compacted", False)
         result.setdefault("compact_boundary", 0)
         result.setdefault("compact_raw_chars", 0)
@@ -1461,6 +1487,10 @@ class PrefixRewriter:
 
         if best is None:
             rewritten, raw, out = self._rewrite(contents[:target])
+            saved = raw - out
+            if saved <= 0 or (self.min_rewrite_savings_chars > 0 and saved < self.min_rewrite_savings_chars):
+                stats["skipped"] = True
+                return {"contents": contents, **stats}
             self.store.put(hashes[target - 1], target, rewritten, raw_chars=raw, out_chars=out)
             stats.update(boundary=target, fresh=True, raw_chars=raw, out_chars=out)
             return {"contents": rewritten + contents[target:], **stats}
@@ -1492,6 +1522,11 @@ class PrefixRewriter:
 
         # Boundary advances only when both message count and char delta exceed thresholds.
         seg, raw, out = self._rewrite(contents[k:target])
+        seg_saved = raw - out
+        if seg_saved <= 0 or (self.min_rewrite_savings_chars > 0 and seg_saved < self.min_rewrite_savings_chars):
+            prev_saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=prev_saved)
+            return {"contents": best["messages"] + contents[k:], **stats}
         combined = best["messages"] + seg
         total_raw = int(best.get("raw_chars", 0)) + raw
         total_out = int(best.get("out_chars", 0)) + out
@@ -1551,3 +1586,58 @@ def _hash_of(messages: list[Any], k: int) -> str:
         h.update(_dumps(msg).encode("utf-8"))
         h.update(b"\x00")
     return h.hexdigest()
+
+
+DEFAULT_HELPER_MAX_BYTES = 12_288
+
+
+def condense_helper_contents(
+    contents: list[Any],
+    *,
+    max_bytes: int = DEFAULT_HELPER_MAX_BYTES,
+    min_savings_chars: int = 2_048,
+) -> tuple[list[Any], int, int]:
+    """Condense oversized single-turn IDE helper prompts (e.g. sonar) while keeping head+tail."""
+    if max_bytes <= 0 or len(contents) != 1 or not isinstance(contents[0], dict):
+        return contents, 0, 0
+    parts = contents[0].get("parts")
+    if not isinstance(parts, list) or not parts:
+        return contents, 0, 0
+
+    text_indices: list[tuple[int, int]] = []
+    total_text_bytes = 0
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        if "thoughtSignature" in part or "functionCall" in part or "functionResponse" in part:
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            b = len(text.encode("utf-8"))
+            text_indices.append((idx, b))
+            total_text_bytes += b
+
+    if total_text_bytes <= max_bytes or not text_indices:
+        return contents, 0, 0
+
+    new_parts = list(parts)
+    raw_chars = 0
+    out_chars = 0
+    for idx, b in text_indices:
+        if b <= 1024:
+            continue
+        part_budget = max(1024, int(max_bytes * (b / total_text_bytes)))
+        if b <= part_budget:
+            continue
+        orig = parts[idx]["text"]
+        res = condense(orig, max_bytes=part_budget)
+        if res.condensed and len(res.text) < len(orig):
+            new_parts[idx] = {**parts[idx], "text": res.text}
+            raw_chars += len(orig)
+            out_chars += len(res.text)
+
+    if raw_chars - out_chars < min_savings_chars:
+        return contents, 0, 0
+
+    new_contents = [{**contents[0], "parts": new_parts}]
+    return new_contents, raw_chars, out_chars

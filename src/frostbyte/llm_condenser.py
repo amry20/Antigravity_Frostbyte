@@ -57,7 +57,7 @@ def condense_with_optional_llm(
     text: str,
     *,
     cmd: str = "",
-    max_bytes: int = 4096,
+    max_bytes: int = 2048,
     llm_enabled: bool = False,
     llm_min_bytes: int = 8192,
     llm_timeout_seconds: float = 3.0,

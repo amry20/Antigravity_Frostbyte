@@ -27,8 +27,10 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_EXTEND_FORCE_CHARS,
     DEFAULT_EXTEND_MIN,
     DEFAULT_EXTEND_MIN_CHARS,
+    DEFAULT_HELPER_MAX_BYTES,
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
+    DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
     DEFAULT_RESPONSE_BUDGET,
     DEFAULT_TAIL_EAGER_MIN_CHARS,
     DEFAULT_TAIL_KEEP,
@@ -36,6 +38,7 @@ from frostbyte.mitm_summarizer import (
     PrefixRewriter,
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
+    condense_helper_contents,
     measure_contents_breakdown,
 )
 from frostbyte.mitm_telemetry import (
@@ -44,6 +47,7 @@ from frostbyte.mitm_telemetry import (
     classify_turn_kind,
     default_shaping_config,
     hash_context_config,
+    hash_context_parts,
     inspect_generation_config,
     is_ide_helper_turn,
     load_shaping_config,
@@ -86,6 +90,9 @@ class FrostByteMitmAddon:
             tail_eager_min_chars=int(
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
+            min_rewrite_savings_chars=int(
+                os.environ.get("FROSTBYTE_MITM_MIN_REWRITE_SAVINGS_CHARS", DEFAULT_MIN_REWRITE_SAVINGS_CHARS)
+            ),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"
@@ -96,6 +103,8 @@ class FrostByteMitmAddon:
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
+        self._helper_disabled_reason = ""
+        self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_inflight: set[str] = set()
         self._llm_compact_done: set[str] = set()
@@ -231,6 +240,8 @@ class FrostByteMitmAddon:
                 self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
         context_config_hash = hash_context_config(wrapper)
+        context_parts = hash_context_parts(wrapper)
+        cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
         compacted_applied = False
         compact_boundary = 0
         breakdown = (
@@ -239,9 +250,52 @@ class FrostByteMitmAddon:
             else {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
         )
 
+        helper_condensed = False
         if is_helper:
             rewritten_applied = False
-            self._debug(flow, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
+            if self.helper_max_bytes > 0 and not self._helper_disabled_reason:
+                new_contents, h_raw, h_out = condense_helper_contents(
+                    contents, max_bytes=self.helper_max_bytes
+                )
+                if h_raw > h_out:
+                    wrapper["contents"] = new_contents
+                    rewritten_applied = True
+                    helper_condensed = True
+                    flow.metadata["frostbyte_mitm"] = True
+                    self.stats["requests"] += 1
+                    self.stats["rewritten"] += 1
+                    self.stats["raw_chars"] += h_raw
+                    self.stats["out_chars"] += h_out
+                    self._debug(flow, f"condensed helper ({model_name or '-'}): {h_raw}->{h_out} chars")
+                    self._record({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "host": host,
+                        "path": path.split("?")[0],
+                        "messages": len(contents),
+                        "boundary": 0,
+                        "fresh": False,
+                        "extended": False,
+                        "raw_chars": h_raw,
+                        "out_chars": h_out,
+                        "prefix_saved_chars": 0,
+                        "tail_rewritten": False,
+                        "tail_raw_chars": 0,
+                        "tail_out_chars": 0,
+                        "legacy_latest_restored": False,
+                        "context_config_hash": context_config_hash,
+                        "thought_signature_chars": 0,
+                        "thought_signature_count": 0,
+                        "thought_text_chars": 0,
+                        "compacted": False,
+                        "compact_fresh": False,
+                        "compact_extended": False,
+                        "compact_boundary": 0,
+                        "compact_raw_chars": 0,
+                        "compact_out_chars": 0,
+                        "helper_condensed": True,
+                    })
+            if not rewritten_applied:
+                self._debug(flow, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
         else:
             auto_compact_active = bool(self.auto_compact) and not self._compact_disabled_reason
             result = self.rewriter.apply(
@@ -330,6 +384,11 @@ class FrostByteMitmAddon:
                 })
                 wrapper["contents"] = result["contents"]
                 flow.metadata["frostbyte_mitm"] = True
+                cache_events = {
+                    "prefix_advanced": bool(result["fresh"] or result["extended"]),
+                    "tail_rewritten": bool(result.get("tail_rewritten")),
+                    "compact_new_epoch": bool(compact_fresh or compact_extended),
+                }
 
         if rewritten_applied or shaping["shaped"]:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
@@ -349,11 +408,14 @@ class FrostByteMitmAddon:
             "thinking_level_req": shaping["thinking_level"],
             "max_output_tokens_req": shaping["max_output_tokens"],
             "mitm_rewritten": rewritten_applied,
+            "helper_condensed": helper_condensed,
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
             "thought_signature_chars": breakdown["thought_signature_chars"],
             "thought_signature_count": breakdown["thought_signature_count"],
             "context_config_hash": context_config_hash,
+            **context_parts,
+            **cache_events,
             "start_mono": time.monotonic(),
         }
 
@@ -387,6 +449,9 @@ class FrostByteMitmAddon:
         if req_meta.get("compacted") and status_code == 400 and not self._compact_disabled_reason:
             self._compact_disabled_reason = f"upstream 400 at compact_boundary={req_meta.get('compact_boundary', 0)}"
             self._debug(flow, f"AUTO-DISABLED auto_compact: {self._compact_disabled_reason}")
+        if req_meta.get("helper_condensed") and status_code == 400 and not self._helper_disabled_reason:
+            self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
+            self._debug(flow, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
 
         entry = {
             "ts": req_meta["ts"],
@@ -409,6 +474,9 @@ class FrostByteMitmAddon:
             "thought_signature_chars": int(req_meta.get("thought_signature_chars", 0)),
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],
+            **{k: req_meta.get(k) for k in (
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+            )},
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage["cached_tokens"],
             "candidates_tokens": usage["candidates_tokens"],

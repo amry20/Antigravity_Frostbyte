@@ -15,6 +15,7 @@ from frostbyte.mitm_summarizer import (
     build_compaction_pair,
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
+    condense_helper_contents,
     is_fresh_user_text_turn,
     measure_contents_breakdown,
     measure_reread_rate,
@@ -443,6 +444,7 @@ class TestSelectKeyLines(unittest.TestCase):
                 extend_min=48,
                 extend_min_chars=1_000,
                 extend_force_chars=5_000,
+                min_rewrite_savings_chars=0,
             )
             hist = fixed_history(6)
             r1 = rw.apply(hist)
@@ -882,6 +884,91 @@ class TestAutoCompactV2(unittest.TestCase):
         self.assertIn("[FROSTBYTE_AUTO_COMPACT format=v2.1 mode=llm", pair[0]["parts"][0]["text"])
         self.assertIn("Narrative summary of state.", pair[0]["parts"][0]["text"])
         self.assertGreater(stats["raw_chars"], stats["out_chars"])
+
+    def test_min_rewrite_savings_skips_small_and_zero_savings_rewrites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                tail_keep=2,
+                min_messages=4,
+            )
+            # Small history whose rewrite saves < 16k chars must be skipped to preserve server cache
+            small_hist = fixed_history(2)  # 7 messages (>= min_messages=4), saves < 16k chars
+            r_small = rw.apply(small_hist)
+            self.assertTrue(r_small.get("skipped"))
+            self.assertFalse(r_small["fresh"])
+            self.assertEqual(r_small["contents"], small_hist)
+
+            # Large history (>=16k savings) freezes once, then small extension (<16k savings) holds boundary
+            large_hist = fixed_history(12)
+            r_large = rw.apply(large_hist)
+            self.assertTrue(r_large["fresh"])
+            b1 = r_large["boundary"]
+            r_ext = rw.apply(
+                large_hist + [{"role": "user", "parts": [{"text": "ok"}]} for _ in range(25)]
+            )
+            self.assertFalse(r_ext["extended"])
+            self.assertEqual(r_ext["boundary"], b1)
+
+    def test_pre_compact_defers_prefix_rewrite_until_compact_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=2,
+                min_messages=4,
+                min_rewrite_savings_chars=0,
+            )
+            # Mid-tool-loop (< compact_min_messages=40, < 1.5 * compact_min_chars=150_000):
+            # auto_compact cannot fire yet, and _apply_prefix is deferred so server cache stays unbroken.
+            hist = fixed_history(8)  # 25 messages, ends with functionResponse
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=40,
+                compact_min_chars=100_000,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertTrue(res.get("skipped"))
+            self.assertFalse(res["fresh"])
+            self.assertEqual(res["contents"], hist)
+
+    def test_tail_eager_skips_low_reduction_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Custom condenser shrinks only ~10% (< 50% required) -> tail_rewritten must stay False
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                min_messages=3,
+                tail_keep=2,
+                condense_fn=lambda text, _b: text[: int(len(text) * 0.9)],
+            )
+            big = "x" * 14_000
+            hist = [
+                {"role": "user", "parts": [{"text": "Run"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "t"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big}}}]},
+                {"role": "model", "parts": [{"text": "Next"}]},
+            ]
+            res = rw.apply(hist)
+            self.assertFalse(res.get("tail_rewritten"))
+            self.assertEqual(res["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], big)
+
+    def test_condense_helper_contents_trims_oversized_single_turn(self) -> None:
+        small = [{"role": "user", "parts": [{"text": "short helper prompt"}]}]
+        out_s, raw_s, outc_s = condense_helper_contents(small, max_bytes=32_768)
+        self.assertEqual((out_s, raw_s, outc_s), (small, 0, 0))
+
+        head = "SYSTEM_INSTRUCTIONS: classify trajectory\n"
+        middle = "\n".join(f"turn {i}: verbose log payload " + ("x" * 80) for i in range(600))
+        tail = "\nQUESTION: return JSON {ok: bool}"
+        big = [{"role": "user", "parts": [{"text": head + middle + tail}]}]
+        out_b, raw_b, outc_b = condense_helper_contents(big, max_bytes=8_192)
+        self.assertGreater(raw_b, outc_b)
+        self.assertLessEqual(len(out_b[0]["parts"][0]["text"].encode("utf-8")), 8_192)
+        self.assertIn("SYSTEM_INSTRUCTIONS", out_b[0]["parts"][0]["text"])
+        self.assertIn("QUESTION: return JSON", out_b[0]["parts"][0]["text"])
 
 
 if __name__ == "__main__":

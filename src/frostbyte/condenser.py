@@ -380,7 +380,7 @@ def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
     return full, out_bytes, est_saved
 
 
-def condense(text: str, max_bytes: int = 4096) -> CondenseResult:
+def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
     """Condense raw tool/command text deterministically while preserving signals."""
     raw_bytes = len(text.encode("utf-8"))
     raw_lines_list = text.splitlines()

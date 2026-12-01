@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SHAPING_CONFIG_FILENAME = "shaping_config.json"
-_CONTEXT_CONFIG_KEYS = ("systemInstruction", "tools", "toolConfig", "generationConfig")
+_CONTEXT_CONFIG_KEYS = ("systemInstruction", "tools", "toolConfig")
 
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
@@ -27,12 +27,12 @@ _CONTENT_READ_TOOL_NAMES = frozenset({
 
 
 def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
-    """Detect short single-turn IDE helper calls (e.g. flash-lite MINIMAL status summaries)."""
+    """Detect short single-turn IDE helper calls (e.g. flash-lite MINIMAL or sonar)."""
     if messages > 1:
         return False
     m = (model or "").lower()
     tl = (thinking_level or "").upper()
-    return "flash-lite" in m or tl == "MINIMAL"
+    return "flash-lite" in m or "sonar" in m or tl == "MINIMAL"
 
 
 def _int_or_zero(val: Any) -> int:
@@ -42,11 +42,28 @@ def _int_or_zero(val: Any) -> int:
         return 0
 
 
-def hash_context_config(wrapper: dict[str, Any]) -> str:
-    """Fingerprint cache-relevant request settings without recording their contents."""
-    config = {key: wrapper[key] for key in _CONTEXT_CONFIG_KEYS if key in wrapper}
+def _hash_keys(wrapper: dict[str, Any], keys: tuple[str, ...]) -> str:
+    config = {key: wrapper[key] for key in keys if isinstance(wrapper, dict) and key in wrapper}
     encoded = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+def hash_context_config(wrapper: dict[str, Any]) -> str:
+    """Fingerprint prompt-shaping request settings (system/tools) without recording contents.
+
+    ``generationConfig`` is deliberately excluded: thinking/output caps vary per turn and
+    must not invalidate compact-epoch keys (which would re-compact and bust the cache).
+    """
+    return _hash_keys(wrapper, _CONTEXT_CONFIG_KEYS)
+
+
+def hash_context_parts(wrapper: dict[str, Any]) -> dict[str, str]:
+    """Per-component fingerprints for cache-miss attribution (tools/system/generation)."""
+    return {
+        "sys_hash": _hash_keys(wrapper, ("systemInstruction",))[:8],
+        "tools_hash": _hash_keys(wrapper, ("tools", "toolConfig"))[:8],
+        "gen_hash": _hash_keys(wrapper, ("generationConfig",))[:8],
+    }
 
 
 def _unwrap_response(payload: dict[str, Any]) -> dict[str, Any]:
@@ -396,7 +413,9 @@ def shape_generation_config(
 def default_shaping_config() -> dict[str, Any]:
     """Return baseline shaping config from environment variables."""
     return {
-        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "1").strip().lower()
+        # OFF by default: flipping thinkingLevel per turn changes generationConfig and
+        # measurably busts the server prompt cache (see tools/analyze_cache.py).
+        "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
@@ -411,9 +430,9 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-3.5-flash-lite").strip()
         or "gemini-3.5-flash-lite",
-        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "40"))),
-        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "140000"))),
-        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
+        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "56"))),
+        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "160000"))),
+        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "5000"))),
     }
 
 
