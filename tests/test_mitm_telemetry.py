@@ -156,6 +156,42 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             "tool_error",
         )
 
+    def test_read_file_content_with_error_words_stays_routine_tool(self) -> None:
+        for tool_name in ("read_file", "view_file", "default_api:read_file"):
+            contents = [{
+                "role": "user",
+                "parts": [{"functionResponse": {"name": tool_name, "response": {"output": "1: raise Exception('error failed timeout')"}}}],
+            }]
+            self.assertEqual(classify_turn_kind(contents), "routine_tool")
+            wrapper = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+            res = shape_generation_config(wrapper, contents, adaptive_thinking=True)
+            self.assertTrue(res["shaped"])
+            self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+
+        for err_resp in (
+            {"error": "Encountered error in tool execution: file does not exist"},
+            {"is_error": True},
+            {"status": "error"},
+        ):
+            err_contents = [{"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": err_resp}}]}]
+            self.assertEqual(classify_turn_kind(err_contents), "tool_error")
+            wrapper = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+            res = shape_generation_config(wrapper, err_contents, adaptive_thinking=True)
+            self.assertFalse(res["shaped"])
+            self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+
+        cmd_err = [{"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "AssertionError: failed"}}}]}]
+        self.assertEqual(classify_turn_kind(cmd_err), "tool_error")
+
+        mixed = [{
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": "error handling doc"}}},
+                {"functionResponse": {"name": "run_command", "response": {"output": "Traceback (most recent call last):"}}},
+            ],
+        }]
+        self.assertEqual(classify_turn_kind(mixed), "tool_error")
+
     def test_shape_generation_config_noop_when_disabled(self) -> None:
         wrapper = {"generationConfig": {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingBudget": 8192}}}
         contents = [{"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"output": "ok"}}}]}]

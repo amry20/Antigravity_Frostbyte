@@ -17,6 +17,13 @@ _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
 )
 _THINKING_LEVEL_RANK = {"MINIMAL": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
+_CONTENT_READ_TOOL_NAMES = frozenset({
+    "read_file",
+    "view_file",
+    "sqz_read_file",
+    "get_code_snippet",
+    "read_resource",
+})
 
 
 def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
@@ -253,17 +260,23 @@ def classify_turn_kind(contents: list[Any]) -> str:
             continue
         has_tool_resp = True
         fr = p.get("functionResponse")
+        tool_name = str(fr.get("name") or "").strip().lower() if isinstance(fr, dict) else ""
+        if ":" in tool_name:
+            tool_name = tool_name.rsplit(":", 1)[-1]
+        is_content_read = tool_name in _CONTENT_READ_TOOL_NAMES
         resp = fr.get("response") if isinstance(fr, dict) else None
         if isinstance(resp, dict):
             if resp.get("error") or resp.get("is_error") or str(resp.get("status", "")).lower() == "error":
                 return "tool_error"
+            if is_content_read:
+                continue
             try:
                 serialized = json.dumps(resp, ensure_ascii=False)[:4000]
             except (TypeError, ValueError):
                 serialized = str(resp)[:4000]
             if _ERROR_TEXT_RE.search(serialized):
                 return "tool_error"
-        elif isinstance(resp, str) and _ERROR_TEXT_RE.search(resp[:4000]):
+        elif isinstance(resp, str) and not is_content_read and _ERROR_TEXT_RE.search(resp[:4000]):
             return "tool_error"
 
     return "routine_tool" if has_tool_resp else "reasoning"
