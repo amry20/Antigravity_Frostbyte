@@ -1588,14 +1588,14 @@ def _hash_of(messages: list[Any], k: int) -> str:
     return h.hexdigest()
 
 
-DEFAULT_HELPER_MAX_BYTES = 12_288
+DEFAULT_HELPER_MAX_BYTES = 6_144
 
 
 def condense_helper_contents(
     contents: list[Any],
     *,
     max_bytes: int = DEFAULT_HELPER_MAX_BYTES,
-    min_savings_chars: int = 2_048,
+    min_savings_chars: int = 1_024,
 ) -> tuple[list[Any], int, int]:
     """Condense oversized single-turn IDE helper prompts (e.g. sonar) while keeping head+tail."""
     if max_bytes <= 0 or len(contents) != 1 or not isinstance(contents[0], dict):

@@ -970,6 +970,15 @@ class TestAutoCompactV2(unittest.TestCase):
         self.assertIn("SYSTEM_INSTRUCTIONS", out_b[0]["parts"][0]["text"])
         self.assertIn("QUESTION: return JSON", out_b[0]["parts"][0]["text"])
 
+    def test_condense_helper_contents_default_catches_medium_helper(self) -> None:
+        head = "SYSTEM_INSTRUCTIONS: summarize\n"
+        middle = "\n".join(f"line {i}: " + ("y" * 90) for i in range(110))  # ~11 KB
+        tail = "\nRETURN: title"
+        med = [{"role": "user", "parts": [{"text": head + middle + tail}]}]
+        out_m, raw_m, outc_m = condense_helper_contents(med)
+        self.assertGreater(raw_m - outc_m, 1_024)
+        self.assertLessEqual(len(out_m[0]["parts"][0]["text"].encode("utf-8")), 6_144)
+
 
 if __name__ == "__main__":
     unittest.main()

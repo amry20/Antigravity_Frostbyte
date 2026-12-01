@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from mitmproxy import http
@@ -161,14 +162,17 @@ class FrostByteMitmAddon:
     def _record_usage(self, entry: dict) -> None:
         self._append_jsonl(self.usage_path, entry)
 
-    def _debug(self, flow: http.HTTPFlow, msg: str) -> None:
+    def _log_debug(self, msg: str) -> None:
         try:
             dbg = _data_dir() / "debug.jsonl"
             dbg.parent.mkdir(parents=True, exist_ok=True)
             with dbg.open("a", encoding="utf-8") as fh:
-                fh.write(f"{time.strftime('%H:%M:%S')} {flow.request.method} {flow.request.pretty_host}{flow.request.path.split('?')[0][:60]} :: {msg}\n")
+                fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
         except OSError:
             pass
+
+    def _debug(self, flow: http.HTTPFlow, msg: str) -> None:
+        self._log_debug(f"{flow.request.method} {flow.request.pretty_host}{flow.request.path.split('?')[0][:60]} :: {msg}")
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         """Log every request host+path for diagnostics (small, append-only)."""
@@ -552,6 +556,8 @@ class FrostByteMitmAddon:
                     payload = dict(wrapper_template)
                     payload["model"] = model
                     payload["request"] = inner_req
+                    if "requestId" in payload:
+                        payload["requestId"] = f"compact-{uuid.uuid4()}"
                 else:
                     payload = inner_req
 
@@ -567,7 +573,8 @@ class FrostByteMitmAddon:
                     headers=fwd_headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=15) as resp:
                     raw_resp = json.loads(resp.read().decode("utf-8"))
                 resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
                 cands = resp_obj.get("candidates") or []
@@ -588,9 +595,15 @@ class FrostByteMitmAddon:
                         self._llm_compact_done.add(epoch_key)
                         if len(self._llm_compact_done) > 128:
                             self._llm_compact_done.clear()
-            except Exception:
+                    self._log_debug(
+                        f"LLM-COMPACT ok epoch={epoch_key[:12]} model={model} "
+                        f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
+                    )
+                else:
+                    self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} reason=empty_summary")
+            except Exception as exc:
                 # Seamless fallback: keep the deterministic pair already stored in compact_store.
-                pass
+                self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
             finally:
                 with self._llm_compact_lock:
                     self._llm_compact_inflight.discard(epoch_key)
