@@ -1577,7 +1577,23 @@ function toggleAuto() {
   btn.setAttribute('aria-pressed', String(autoRefresh));
 }
 
-async function saveShapingPatch(patch, statusMsg) {
+const dirtyConfigInputs = new Set();
+
+function initConfigDirtyTracking() {
+  const sec = document.getElementById('sec-config');
+  if (!sec) return;
+  sec.addEventListener('input', (ev) => {
+    if (ev.target && ev.target.id) dirtyConfigInputs.add(ev.target.id);
+  });
+  sec.addEventListener('change', (ev) => {
+    if (ev.target && ev.target.id && ev.target.id !== 'cfg-compactor-priority' && ev.target.id !== 'cfg-compact-mode') {
+      dirtyConfigInputs.add(ev.target.id);
+    }
+  });
+}
+initConfigDirtyTracking();
+
+async function saveShapingPatch(patch, statusMsg, clearDirty = false) {
   const statusEl = document.getElementById('cfg-save-status');
   try {
     const res = await fetch('/api/shaping', {
@@ -1587,6 +1603,7 @@ async function saveShapingPatch(patch, statusMsg) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    if (clearDirty) dirtyConfigInputs.clear();
     showBanner('', false);
     if (statusEl) {
       statusEl.className = 'status-text';
@@ -1656,7 +1673,7 @@ async function saveAllConfig() {
       thinking_budget_cap: parseInt(document.getElementById('cfg-think-cap').value, 10) || 0,
       max_output_tokens_cap: parseInt(document.getElementById('cfg-max-out-cap').value, 10) || 0,
     };
-    await saveShapingPatch(patch, 'All settings saved at ' + new Date().toLocaleTimeString());
+    await saveShapingPatch(patch, 'All settings saved at ' + new Date().toLocaleTimeString(), true);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1806,7 +1823,7 @@ function updatePriorityCallout(priority) {
 
 function setInputIfIdle(id, val) {
   const el = document.getElementById(id);
-  if (el && document.activeElement !== el && val !== undefined && val !== null) {
+  if (el && !dirtyConfigInputs.has(id) && document.activeElement !== el && val !== undefined && val !== null) {
     el.value = String(val);
   }
 }
