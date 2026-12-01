@@ -256,6 +256,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
         env_keys = (
             "FROSTBYTE_MITM_AUTO_COMPACT",
+            "FROSTBYTE_MITM_COMPACT_MODE",
+            "FROSTBYTE_MITM_COMPACT_LLM_MODEL",
             "FROSTBYTE_MITM_THINKING_BUDGET",
             "FROSTBYTE_MITM_MAX_OUTPUT_TOKENS",
             "FROSTBYTE_MITM_COMPACT_MIN_MESSAGES",
@@ -266,6 +268,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         try:
             defaults = default_shaping_config()
             self.assertTrue(defaults["auto_compact"])
+            self.assertEqual(defaults["compact_mode"], "deterministic")
+            self.assertEqual(defaults["compact_llm_model"], "gemini-3.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 4096)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
             self.assertEqual(defaults["compact_min_messages"], 40)
@@ -282,19 +286,22 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 m_dir,
                 {
                     "auto_compact": True,
+                    "compact_mode": "llm_fallback",
                     "compact_min_messages": 100,
                     "compact_min_chars": 350_000,
                     "compact_summary_budget": 10_000,
                 },
             )
             self.assertTrue(saved["auto_compact"])
+            self.assertEqual(saved["compact_mode"], "llm_fallback")
             self.assertEqual(saved["compact_min_messages"], 100)
             # Out-of-bounds / boolean ints should be ignored safely
             rejected = save_shaping_config(
                 m_dir,
-                {"auto_compact": "yes", "compact_min_messages": True, "compact_min_chars": 100, "compact_summary_budget": 100},
+                {"auto_compact": "yes", "compact_mode": "bogus", "compact_min_messages": True, "compact_min_chars": 100, "compact_summary_budget": 100},
             )
             self.assertTrue(rejected["auto_compact"])
+            self.assertEqual(rejected["compact_mode"], "llm_fallback")
             self.assertEqual(rejected["compact_min_messages"], 100)
             self.assertEqual(rejected["compact_min_chars"], 350_000)
             self.assertEqual(load_shaping_config(m_dir)["compact_summary_budget"], 10_000)

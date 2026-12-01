@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from mitmproxy import http
@@ -31,6 +34,8 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_TAIL_KEEP,
     FrozenPrefixStore,
     PrefixRewriter,
+    build_llm_compaction_pair,
+    build_llm_compaction_prompt,
     measure_contents_breakdown,
 )
 from frostbyte.mitm_telemetry import (
@@ -91,6 +96,9 @@ class FrostByteMitmAddon:
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
+        self._llm_compact_lock = threading.Lock()
+        self._llm_compact_inflight: set[str] = set()
+        self._llm_compact_done: set[str] = set()
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -119,6 +127,8 @@ class FrostByteMitmAddon:
         self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
         self.max_output_tokens_cap = int(cfg["max_output_tokens_cap"])
         self.auto_compact = bool(cfg.get("auto_compact", False))
+        self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
+        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
@@ -272,6 +282,22 @@ class FrostByteMitmAddon:
                         f"({compact_raw_chars}->{compact_out_chars} chars, "
                         f"sigs={breakdown['thought_signature_chars']}c)",
                     )
+                epoch_key = result.get("compact_epoch_key")
+                if (
+                    isinstance(epoch_key, str)
+                    and epoch_key
+                    and self.compact_mode == "llm_fallback"
+                ):
+                    self._schedule_llm_compact(
+                        epoch_key=epoch_key,
+                        target=compact_boundary,
+                        segment=list(contents[:compact_boundary]),
+                        upstream_url=flow.request.pretty_url,
+                        headers=dict(flow.request.headers),
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                        model=self.compact_llm_model,
+                        budget=self.compact_summary_budget,
+                    )
                 if result.get("tail_rewritten"):
                     self.stats["tail_rewrites"] += 1
                     self.stats["tail_chars_saved"] += result["tail_raw_chars"] - result["tail_out_chars"]
@@ -402,6 +428,83 @@ class FrostByteMitmAddon:
             f"out={entry['candidates_tokens']} thoughts={entry['thoughts_tokens']} "
             f"ms={elapsed_ms}",
         )
+
+
+    def _schedule_llm_compact(
+        self,
+        *,
+        epoch_key: str,
+        target: int,
+        segment: list,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+    ) -> None:
+        if self.rewriter.compact_store is None:
+            return
+        with self._llm_compact_lock:
+            if epoch_key in self._llm_compact_inflight or epoch_key in self._llm_compact_done:
+                return
+            self._llm_compact_inflight.add(epoch_key)
+
+        def _worker() -> None:
+            try:
+                prompt = build_llm_compaction_prompt(segment, budget=budget)
+                url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+                inner_req = {
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": max(512, budget // 3)},
+                }
+                if wrapper_template is not None:
+                    payload = dict(wrapper_template)
+                    payload["model"] = model
+                    payload["request"] = inner_req
+                else:
+                    payload = inner_req
+
+                fwd_headers = {
+                    k: v
+                    for k, v in headers.items()
+                    if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+                }
+                fwd_headers["Content-Type"] = "application/json"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers=fwd_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw_resp = json.loads(resp.read().decode("utf-8"))
+                resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+                cands = resp_obj.get("candidates") or []
+                parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                summary_text = "\n".join(
+                    p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+                ).strip()
+                if summary_text and self.rewriter.compact_store is not None:
+                    pair, cstats = build_llm_compaction_pair(summary_text, segment, budget=budget)
+                    self.rewriter.compact_store.put(
+                        epoch_key,
+                        target,
+                        pair,
+                        raw_chars=int(cstats["raw_chars"]),
+                        out_chars=int(cstats["out_chars"]),
+                    )
+                    with self._llm_compact_lock:
+                        self._llm_compact_done.add(epoch_key)
+                        if len(self._llm_compact_done) > 128:
+                            self._llm_compact_done.clear()
+            except Exception:
+                # Seamless fallback: keep the deterministic pair already stored in compact_store.
+                pass
+            finally:
+                with self._llm_compact_lock:
+                    self._llm_compact_inflight.discard(epoch_key)
+
+        threading.Thread(target=_worker, name="frostbyte-llm-compact", daemon=True).start()
 
 
 addons = [FrostByteMitmAddon()]

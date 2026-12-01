@@ -897,6 +897,78 @@ def build_compaction_pair(
     return pair, stats
 
 
+def build_llm_compaction_prompt(
+    segment: list[Any],
+    *,
+    budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+    max_input_chars: int = 48_000,
+) -> str:
+    """Build a compact prompt for a small LLM to summarize ``segment`` into a structured handoff."""
+    budget = max(512, int(budget))
+    det_pair, _ = build_compaction_pair(segment, budget=min(budget, 4_000))
+    det_summary = det_pair[0]["parts"][0]["text"]
+
+    snippets: list[str] = []
+    used = 0
+    for idx, msg in enumerate(segment):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role", "user")
+        for part in msg.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            txt = part.get("text")
+            if isinstance(txt, str) and txt.strip() and not part.get("thought"):
+                line = f"[{idx}:{role}] {txt.strip()[:600]}"
+                if used + len(line) > max_input_chars:
+                    break
+                snippets.append(line)
+                used += len(line) + 1
+        if used >= max_input_chars:
+            break
+
+    transcript = "\n".join(snippets)
+    return (
+        "Summarize this coding conversation segment into a concise, factual state handoff "
+        f"(strictly under {budget} characters). Preserve: user goals, key architectural decisions, "
+        "exact file paths/symbols modified or verified, command/test outcomes, and open tasks. "
+        "Do not invent details.\n\n"
+        f"### Extracted Signals\n{det_summary}\n\n"
+        f"### Conversation Excerpts\n{transcript}"
+    )
+
+
+def build_llm_compaction_pair(
+    summary_text: str,
+    raw_segment: list[Any],
+    *,
+    budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair."""
+    budget = max(512, int(budget))
+    breakdown = measure_contents_breakdown(raw_segment)
+    header = (
+        f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} mode=llm "
+        f"compacted_messages={len(raw_segment)} raw_chars={breakdown['total_chars']} "
+        f"thought_sig_chars={breakdown['thought_signature_chars']}]\n"
+    )
+    body = (summary_text or "").strip()
+    max_body = max(128, budget - len(header))
+    if len(body) > max_body:
+        body = body[: max(0, max_body - 1)] + "…"
+    pair = [
+        {"role": "user", "parts": [{"text": header + body}]},
+        {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
+    ]
+    out_chars = len(_dumps(pair[0])) + len(_dumps(pair[1]))
+    return pair, {
+        "raw_chars": breakdown["total_chars"],
+        "out_chars": out_chars,
+        "thought_signature_chars": breakdown["thought_signature_chars"],
+        "thought_signature_count": breakdown["thought_signature_count"],
+    }
+
+
 class PrefixRewriter:
     """Serves stable rewrites of history prefixes, extending the boundary lazily."""
 
@@ -1197,6 +1269,7 @@ class PrefixRewriter:
                     "messages": n,
                     "boundary": target,
                     "compact_boundary": target,
+                    "compact_epoch_key": epoch_key,
                     "compacted": True,
                     "compact_fresh": best is None,
                     "compact_extended": best is not None,

@@ -343,6 +343,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
                     return
+            if "compact_mode" in body:
+                cm = body["compact_mode"]
+                if not isinstance(cm, str) or cm.strip().lower() not in {"deterministic", "llm_fallback"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "compact_mode must be 'deterministic' or 'llm_fallback'"},
+                    )
+                    return
+            if "compact_llm_model" in body:
+                clm = body["compact_llm_model"]
+                if not isinstance(clm, str) or not clm.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "compact_llm_model must be a non-empty string"},
+                    )
+                    return
             compact_bounds = {
                 "compact_min_messages": 10,
                 "compact_min_chars": 20_000,

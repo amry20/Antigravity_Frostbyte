@@ -404,6 +404,13 @@ def default_shaping_config() -> dict[str, Any]:
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
         "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "compact_mode": (
+            "llm_fallback"
+            if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "deterministic").strip().lower() == "llm_fallback"
+            else "deterministic"
+        ),
+        "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite",
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "40"))),
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "140000"))),
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
@@ -416,6 +423,12 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
     if isinstance(raw.get("auto_compact"), bool):
         cfg["auto_compact"] = raw["auto_compact"]
+    compact_mode = raw.get("compact_mode")
+    if isinstance(compact_mode, str) and compact_mode.strip().lower() in {"deterministic", "llm_fallback"}:
+        cfg["compact_mode"] = compact_mode.strip().lower()
+    compact_llm_model = raw.get("compact_llm_model")
+    if isinstance(compact_llm_model, str) and compact_llm_model.strip():
+        cfg["compact_llm_model"] = compact_llm_model.strip()
     level = raw.get("routine_thinking_level")
     if isinstance(level, str) and level.strip():
         cfg["routine_thinking_level"] = level.strip().upper()

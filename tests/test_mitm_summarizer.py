@@ -13,6 +13,8 @@ from frostbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
     build_compaction_pair,
+    build_llm_compaction_pair,
+    build_llm_compaction_prompt,
     is_fresh_user_text_turn,
     measure_contents_breakdown,
     measure_reread_rate,
@@ -869,6 +871,17 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertTrue(r_epoch2["compacted"])
             self.assertTrue(r_epoch2["compact_extended"])
             self.assertGreater(r_epoch2["compact_boundary"], 18)
+
+    def test_llm_compaction_prompt_and_pair_helpers(self) -> None:
+        seg = self._long_signed_history(2)
+        prompt = build_llm_compaction_prompt(seg, budget=2_000)
+        self.assertIn("Extracted Signals", prompt)
+        self.assertIn("Conversation Excerpts", prompt)
+        pair, stats = build_llm_compaction_pair("Narrative summary of state.", seg, budget=2_000)
+        self.assertEqual([m["role"] for m in pair], ["user", "model"])
+        self.assertIn("[FROSTBYTE_AUTO_COMPACT format=v2.1 mode=llm", pair[0]["parts"][0]["text"])
+        self.assertIn("Narrative summary of state.", pair[0]["parts"][0]["text"])
+        self.assertGreater(stats["raw_chars"], stats["out_chars"])
 
 
 if __name__ == "__main__":

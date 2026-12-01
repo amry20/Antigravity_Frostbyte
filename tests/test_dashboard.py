@@ -250,6 +250,27 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx3:
                     urllib.request.urlopen(bad_thresh, timeout=3)
                 self.assertEqual(ctx3.exception.code, 400)
+
+                mode_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"compact_mode": "llm_fallback"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(mode_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    mbody = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(mbody["shaping_config"]["compact_mode"], "llm_fallback")
+
+                bad_mode = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"compact_mode": "unknown_mode"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx4:
+                    urllib.request.urlopen(bad_mode, timeout=3)
+                self.assertEqual(ctx4.exception.code, 400)
             finally:
                 server.shutdown()
                 server.server_close()

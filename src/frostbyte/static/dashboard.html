@@ -1198,9 +1198,13 @@
             <span id="shaping-dot" class="dot" aria-hidden="true"></span>
             <span id="shaping-badge">Shaping: OFF</span>
           </button>
-          <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle Opt-In Auto-Compact V2 (live, no restart)">
+          <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle Auto-Compact V2 ON/OFF (live, no restart)">
             <span id="compact-dot" class="dot" aria-hidden="true"></span>
             <span id="compact-badge">Auto-Compact: OFF</span>
+          </button>
+          <button id="btn-compact-mode" type="button" class="btn" aria-pressed="false" onclick="toggleCompactMode()" title="Switch Auto-Compact summarizer: Deterministic only vs LLM + Deterministic Fallback (live, no restart)">
+            <span id="compact-mode-dot" class="dot" aria-hidden="true"></span>
+            <span id="compact-mode-badge">Compact: Deterministic</span>
           </button>
         </div>
       </div>
@@ -1251,6 +1255,8 @@ let shapingEnabled = false;
 let shapingBusy = false;
 let compactEnabled = false;
 let compactBusy = false;
+let compactMode = 'deterministic';
+let compactModeBusy = false;
 
 (function initTheme() {
   try {
@@ -1399,6 +1405,29 @@ async function toggleCompact() {
     showBanner('Failed to toggle Auto-Compact V2: ' + e.message, true);
   } finally {
     compactBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleCompactMode() {
+  if (compactModeBusy) return;
+  compactModeBusy = true;
+  const btn = document.getElementById('btn-compact-mode');
+  if (btn) btn.disabled = true;
+  const nextMode = compactMode === 'llm_fallback' ? 'deterministic' : 'llm_fallback';
+  try {
+    const res = await fetch('/api/shaping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ compact_mode: nextMode }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showBanner('', false);
+    await refreshNow();
+  } catch (e) {
+    showBanner('Failed to switch Compact mode: ' + e.message, true);
+  } finally {
+    compactModeBusy = false;
     if (btn) btn.disabled = false;
   }
 }
@@ -1566,6 +1595,24 @@ function renderOutputUsage(d) {
     cb.textContent = compactEnabled
       ? `Auto-Compact: ON (${fmtNum(epochs)}x)`
       : `Auto-Compact: OFF (${fmtNum(epochs)} epochs)`;
+  }
+
+  compactMode = sc.compact_mode === 'llm_fallback' ? 'llm_fallback' : 'deterministic';
+  const isLlmMode = compactMode === 'llm_fallback';
+  const btnCompactMode = document.getElementById('btn-compact-mode');
+  const dotCompactMode = document.getElementById('compact-mode-dot');
+  const cmb = document.getElementById('compact-mode-badge');
+  if (btnCompactMode) {
+    btnCompactMode.classList.toggle('active', isLlmMode);
+    btnCompactMode.setAttribute('aria-pressed', String(isLlmMode));
+  }
+  if (dotCompactMode) {
+    dotCompactMode.className = isLlmMode ? 'dot on' : 'dot off';
+  }
+  if (cmb) {
+    cmb.textContent = isLlmMode
+      ? `Compact: LLM (${sc.compact_llm_model || 'flash-lite'}) + Fallback`
+      : 'Compact: Deterministic';
   }
 
   const useAll = usageScopeFilter === 'all';
