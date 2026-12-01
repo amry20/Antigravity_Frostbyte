@@ -84,7 +84,7 @@ class TestPrefixStability(unittest.TestCase):
 
     def test_rewrite_frozen_across_growing_turns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw = self._rewriter(tmp, tail_keep=4, min_messages=6, extend_min=999)
+            rw = self._rewriter(tmp, tail_keep=4, min_messages=6, extend_min=999, tail_eager_min_chars=2_000)
             hist = fixed_history(10)
             r1 = rw.apply(hist)
             previous_contents = r1["contents"]
@@ -160,7 +160,7 @@ class TestPrefixStability(unittest.TestCase):
 
     def test_latest_command_response_is_read_before_tail_condensation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw = self._rewriter(tmp, min_messages=3, tail_keep=2)
+            rw = self._rewriter(tmp, min_messages=3, tail_keep=2, tail_eager_min_chars=2_000)
             noise = "\n".join(f"build line {i}: " + "x" * 40 for i in range(100)) + "\nAssertionError: expected 2 got 3"
             call = {"functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}, "thoughtSignature": "sig"}}
             history = [
@@ -238,7 +238,7 @@ class TestPrefixStability(unittest.TestCase):
 
     def test_two_message_latest_response_stays_raw_until_next_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw = self._rewriter(tmp, min_messages=20, min_chars=2_000)
+            rw = self._rewriter(tmp, min_messages=20, min_chars=2_000, tail_eager_min_chars=2_000)
             noise = "\n".join(f"result line {i} " + "x" * 30 for i in range(100))
             history = [
                 {"role": "user", "parts": [{"text": "A" * 2_500}]},
@@ -317,6 +317,41 @@ class TestPrefixStability(unittest.TestCase):
             self.assertFalse(r2["fresh"])
             self.assertFalse(r2["extended"])
             self.assertGreater(r2["prefix_saved_chars"], 0)
+
+    def test_tail_eager_min_chars_preserves_medium_responses_and_zero_disables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw_default = self._rewriter(tmp, min_messages=3, tail_keep=2)
+            medium = "\n".join(f"line {i}: " + "x" * 40 for i in range(100))
+            huge = "\n".join(f"line {i}: " + "x" * 40 for i in range(300)) + "\nAssertionError: fail"
+            hist_med = [
+                {"role": "user", "parts": [{"text": "Run"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "t"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": medium}}}]},
+                {"role": "model", "parts": [{"text": "Next"}]},
+            ]
+            r_med = rw_default.apply(hist_med)
+            self.assertFalse(r_med.get("tail_rewritten"))
+            self.assertEqual(r_med["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], medium)
+
+            hist_huge = [
+                {"role": "user", "parts": [{"text": "Run"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "t"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}]},
+                {"role": "model", "parts": [{"text": "Next"}]},
+            ]
+            r_huge = rw_default.apply(hist_huge)
+            self.assertTrue(r_huge.get("tail_rewritten"))
+            self.assertLess(len(r_huge["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]), len(huge))
+
+            rw_off = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen_off.json"),
+                min_messages=3,
+                tail_keep=2,
+                tail_eager_min_chars=0,
+            )
+            r_off = rw_off.apply(hist_huge)
+            self.assertFalse(r_off.get("tail_rewritten"))
+            self.assertEqual(r_off["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], huge)
 
 
 class TestSelectKeyLines(unittest.TestCase):
@@ -660,7 +695,7 @@ class TestAutoCompactV2(unittest.TestCase):
             pair_snapshot = json.dumps(out1[:2])
 
             # Subsequent tool loop turns reuse frozen Epoch 1 verbatim and condense post-epoch noisy run_command
-            big_noise = "\n".join(f"log line {k}: compiling step_module" for k in range(120)) + "\nAssertionError: boom"
+            big_noise = "\n".join(f"log line {k}: compiling step_module" for k in range(400)) + "\nAssertionError: boom"
             step2 = fresh_req + [
                 {"role": "model", "parts": [{"thoughtSignature": "sig_new", "functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}}]},
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big_noise}}}]},

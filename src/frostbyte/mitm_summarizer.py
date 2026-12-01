@@ -38,9 +38,10 @@ DEFAULT_TAIL_KEEP = 12
 DEFAULT_MIN_MESSAGES = 20
 DEFAULT_MIN_CHARS = 24_000
 DEFAULT_TAIL_PARTS = 2
-DEFAULT_EXTEND_MIN = 12
-DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
-DEFAULT_EXTEND_FORCE_CHARS = 64_000  # force boundary extension when delta chars grow past ~16k tokens
+DEFAULT_EXTEND_MIN = 20
+DEFAULT_EXTEND_MIN_CHARS = 60_000  # minimum raw delta chars (~15k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_FORCE_CHARS = 120_000  # force boundary extension when delta chars grow past ~30k tokens
+DEFAULT_TAIL_EAGER_MIN_CHARS = 12_000  # only rewrite oversized tail command responses to preserve tail cache
 DEFAULT_TEXT_THRESHOLD = 600  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 400  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 900  # preserve more context for file-read tools to avoid re-reads
@@ -48,9 +49,9 @@ DEFAULT_CALL_ARG_BUDGET = 260  # max chars per string arg inside unsigned functi
 DEFAULT_CALL_CONTENT_BUDGET = 400  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
 COMPACT_FORMAT_VERSION = "v2.1"
-DEFAULT_COMPACT_MIN_MESSAGES = 80
-DEFAULT_COMPACT_MIN_CHARS = 280_000
-DEFAULT_COMPACT_SUMMARY_BUDGET = 12_000
+DEFAULT_COMPACT_MIN_MESSAGES = 40
+DEFAULT_COMPACT_MIN_CHARS = 140_000
+DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
@@ -914,6 +915,7 @@ class PrefixRewriter:
         response_budget: int = DEFAULT_RESPONSE_BUDGET,
         call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
         call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
+        tail_eager_min_chars: int = DEFAULT_TAIL_EAGER_MIN_CHARS,
         condense_fn: Condenser | None = None,
     ) -> None:
         self.store = store
@@ -928,6 +930,7 @@ class PrefixRewriter:
         self.response_budget = response_budget
         self.call_arg_budget = call_arg_budget
         self.call_arg_tier = call_arg_tier
+        self.tail_eager_min_chars = max(0, int(tail_eager_min_chars))
         self.condense_fn = condense_fn
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
 
@@ -1077,6 +1080,8 @@ class PrefixRewriter:
         self, rewritten: list[Any], start: int
     ) -> tuple[list[Any], bool, int, int]:
         """Condense large command responses in ``rewritten[start:-1]`` while protecting ``rewritten[-1]``."""
+        if self.tail_eager_min_chars <= 0:
+            return rewritten, False, 0, 0
         out_contents: list[Any] | None = None
         raw_chars = out_chars = 0
         condense_fn = self.condense_fn or _default_condense
@@ -1093,7 +1098,7 @@ class PrefixRewriter:
                 if not isinstance(fr, dict) or fr.get("name") not in _EAGER_RESPONSE_TOOL_NAMES:
                     continue
                 raw_rendered = _dumps(part)
-                if len(raw_rendered) < max(2_000, self.response_budget * 4):
+                if len(raw_rendered) < self.tail_eager_min_chars:
                     continue
                 cache_key = hashlib.sha256(raw_rendered.encode("utf-8")).digest()
                 cached = self._tail_response_cache.get(cache_key)

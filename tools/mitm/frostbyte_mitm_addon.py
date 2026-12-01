@@ -27,6 +27,7 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
     DEFAULT_RESPONSE_BUDGET,
+    DEFAULT_TAIL_EAGER_MIN_CHARS,
     DEFAULT_TAIL_KEEP,
     FrozenPrefixStore,
     PrefixRewriter,
@@ -77,6 +78,9 @@ class FrostByteMitmAddon:
             response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
             call_arg_budget=int(os.environ.get("FROSTBYTE_MITM_CALL_ARG_BUDGET", DEFAULT_CALL_ARG_BUDGET)),
             call_arg_tier=os.environ.get("FROSTBYTE_MITM_CALL_ARG_TIER", DEFAULT_CALL_ARG_TIER),
+            tail_eager_min_chars=int(
+                os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
+            ),
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"

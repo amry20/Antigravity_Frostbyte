@@ -254,16 +254,27 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        prev = os.environ.pop("FROSTBYTE_MITM_AUTO_COMPACT", None)
+        env_keys = (
+            "FROSTBYTE_MITM_AUTO_COMPACT",
+            "FROSTBYTE_MITM_THINKING_BUDGET",
+            "FROSTBYTE_MITM_MAX_OUTPUT_TOKENS",
+            "FROSTBYTE_MITM_COMPACT_MIN_MESSAGES",
+            "FROSTBYTE_MITM_COMPACT_MIN_CHARS",
+            "FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET",
+        )
+        saved_env = {k: os.environ.pop(k, None) for k in env_keys}
         try:
             defaults = default_shaping_config()
-            self.assertFalse(defaults["auto_compact"])
-            self.assertEqual(defaults["compact_min_messages"], 80)
-            self.assertEqual(defaults["compact_min_chars"], 280_000)
-            self.assertEqual(defaults["compact_summary_budget"], 12_000)
+            self.assertTrue(defaults["auto_compact"])
+            self.assertEqual(defaults["thinking_budget_cap"], 4096)
+            self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
+            self.assertEqual(defaults["compact_min_messages"], 40)
+            self.assertEqual(defaults["compact_min_chars"], 140_000)
+            self.assertEqual(defaults["compact_summary_budget"], 8_000)
         finally:
-            if prev is not None:
-                os.environ["FROSTBYTE_MITM_AUTO_COMPACT"] = prev
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
 
         with tempfile.TemporaryDirectory() as tmp:
             m_dir = Path(tmp)
