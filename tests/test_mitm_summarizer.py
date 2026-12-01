@@ -12,6 +12,7 @@ import tests._path  # noqa: F401
 from frostbyte.mitm_summarizer import (
     FrozenPrefixStore,
     PrefixRewriter,
+    build_compaction_pair,
     is_fresh_user_text_turn,
     measure_contents_breakdown,
     measure_reread_rate,
@@ -697,6 +698,93 @@ class TestAutoCompactV2(unittest.TestCase):
             condensed_out = r3["contents"][4]["parts"][0]["functionResponse"]["response"]["output"]
             self.assertLess(len(condensed_out), len(big_noise))
             self.assertIn("AssertionError", condensed_out)
+
+    def test_auto_compact_rejects_unfinished_tool_turn_before_new_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            base = self._long_signed_history(3)
+            call = {"role": "model", "parts": [
+                {"thoughtSignature": "active_sig", "functionCall": {"id": "pending", "name": "run_command", "args": {"CommandLine": "pytest"}}}
+            ]}
+            response = {"role": "user", "parts": [
+                {"functionResponse": {"id": "pending", "name": "run_command", "response": {"output": "done"}}}
+            ]}
+            new_user = {"role": "user", "parts": [{"text": "New task"}]}
+            interrupted = rw.apply(
+                base + [call, response, new_user],
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=999_999,
+            )
+            self.assertFalse(interrupted["compacted"])
+            unpaired = rw.apply(
+                base + [call, {"role": "model", "parts": [{"text": "Done"}]}, new_user],
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=999_999,
+            )
+            self.assertFalse(unpaired["compacted"])
+            mismatched = rw.apply(
+                base + [call, {"role": "user", "parts": [{"functionResponse": {
+                    "id": "other", "name": "run_command", "response": {"output": "done"}
+                }}]}, {"role": "model", "parts": [{"text": "Done"}]}, new_user],
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=999_999,
+            )
+            self.assertFalse(mismatched["compacted"])
+
+    def test_auto_compact_keeps_latest_write_anchor_when_budget_is_full(self) -> None:
+        segment = []
+        for i in range(100):
+            path = f"src/file_{i:03}.py"
+            segment.extend([
+                {"role": "user", "parts": [{"text": f"Edit {path}"}]},
+                {"role": "model", "parts": [{"functionCall": {
+                    "name": "write_file", "args": {"Path": path, "Content": "x" * 200}
+                }}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "write_file", "response": {"output": "ok"}}}]},
+                {"role": "model", "parts": [{"text": "Done"}]},
+            ])
+        pair, _ = build_compaction_pair(segment, budget=12_000)
+        files_section = pair[0]["parts"][0]["text"].split("## Files Modified & Read", 1)[1]
+        self.assertIn("src/file_099.py", files_section)
+        self.assertIn("sha256:", next(line for line in files_section.splitlines() if "src/file_099.py" in line))
+
+    def test_auto_compact_keeps_latest_command_outcome_when_budget_is_full(self) -> None:
+        segment = []
+        for i in range(30):
+            segment.extend([
+                {"role": "user", "parts": [{"text": f"Run check {i}"}]},
+                {"role": "model", "parts": [{"functionCall": {
+                    "name": "run_command", "args": {"CommandLine": f"check-{i:02}"}
+                }}]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "name": "run_command", "response": {"output": f"RESULT-{i:02} " + "x" * 300}
+                }}]},
+                {"role": "model", "parts": [{"text": "Done"}]},
+            ])
+        pair, _ = build_compaction_pair(segment, budget=12_000)
+        commands_section = pair[0]["parts"][0]["text"].split("## Commands & Outcomes", 1)[1]
+        self.assertIn("check-29", commands_section)
+
+    def test_auto_compact_keeps_latest_user_request_when_budget_is_full(self) -> None:
+        segment = [
+            {"role": "user", "parts": [{"text": f"Task {i:02}: " + "x" * 240}]}
+            for i in range(100)
+        ]
+        pair, _ = build_compaction_pair(segment, budget=2_000)
+        requests_section = pair[0]["parts"][0]["text"].split("## User Requests", 1)[1]
+        self.assertIn("Task 99", requests_section)
 
     def test_auto_compact_composite_key_isolation_and_multi_epoch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

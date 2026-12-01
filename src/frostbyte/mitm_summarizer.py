@@ -626,6 +626,63 @@ def is_fresh_user_text_turn(msg: Any) -> bool:
     return has_text
 
 
+def is_complete_compaction_boundary(contents: list[Any]) -> bool:
+    """Require a finished model answer and paired tool calls before a new user turn."""
+    if len(contents) < 3 or not is_fresh_user_text_turn(contents[-1]):
+        return False
+    previous = contents[-2]
+    if not isinstance(previous, dict) or previous.get("role") != "model":
+        return False
+    final_parts = previous.get("parts")
+    if not isinstance(final_parts, list) or not any(
+        isinstance(part, dict)
+        and not part.get("thought")
+        and isinstance(part.get("text"), str)
+        and part["text"].strip()
+        for part in final_parts
+    ):
+        return False
+    if any(
+        isinstance(part, dict) and ("functionCall" in part or "functionResponse" in part)
+        for part in final_parts
+    ):
+        return False
+
+    pending: list[tuple[str, str]] = []
+    for msg in contents[:-1]:
+        if not isinstance(msg, dict):
+            return False
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            return False
+        for part in parts:
+            if not isinstance(part, dict):
+                return False
+            if "functionCall" in part:
+                call = part["functionCall"]
+                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                    return False
+                call_id = call.get("id")
+                pending.append((call_id if isinstance(call_id, str) else "", call["name"]))
+            if "functionResponse" in part:
+                response = part["functionResponse"]
+                if not isinstance(response, dict) or not isinstance(response.get("name"), str):
+                    return False
+                response_id = response.get("id")
+                match = next(
+                    (
+                        idx for idx, (call_id, name) in enumerate(pending)
+                        if name == response["name"]
+                        and (not isinstance(response_id, str) or response_id == call_id)
+                    ),
+                    None,
+                )
+                if match is None:
+                    return False
+                pending.pop(match)
+    return not pending
+
+
 def _epoch_cache_key(
     raw_prefix_hash: str,
     model: str,
@@ -793,13 +850,15 @@ def build_compaction_pair(
     reqs = signals["user_requests"]
     if len(reqs) > 10:
         reqs = [reqs[0], *reqs[-9:]]
+    if len(reqs) > 1:
+        reqs = [reqs[-1], reqs[0], *reversed(reqs[1:-1])]
     req_items = [f"- {r}" for r in reqs]
 
-    write_items = signals["writes"]
+    write_items = list(reversed(signals["writes"]))
     if signals["reads"]:
         write_items = [*write_items, "- Read files: " + ", ".join(f"`{p}`" for p in signals["reads"][-20:])]
 
-    cmd_items = [f"- `{cmd}` -> {out}" for cmd, out in signals["commands"][-15:]]
+    cmd_items = [f"- `{cmd}` -> {out}" for cmd, out in reversed(signals["commands"][-15:])]
     conc_items = [f"- {c}" for c in signals["assistant_conclusions"][-3:]]
 
     rem = max(0, budget - len(header))
@@ -1104,7 +1163,7 @@ class PrefixRewriter:
         hashes = prefix_hashes(contents)
         best = self._find_best_compact_epoch(hashes, n, model, context_config_hash)
 
-        if is_fresh_user_text_turn(contents[-1]):
+        if is_complete_compaction_boundary(contents):
             target = n - 1
             should_compact = False
             if best is None:
