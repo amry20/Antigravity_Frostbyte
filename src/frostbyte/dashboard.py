@@ -343,6 +343,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
                     return
+            if "compactor_priority" in body:
+                cp = body["compactor_priority"]
+                valid_priorities = {"frostbyte_first", "native_first", "frostbyte_only", "native_only", "off"}
+                if not isinstance(cp, str) or cp.strip().lower() not in valid_priorities:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "compactor_priority must be one of: " + ", ".join(sorted(valid_priorities))},
+                    )
+                    return
             if "compact_mode" in body:
                 cm = body["compact_mode"]
                 if not isinstance(cm, str) or cm.strip().lower() not in {"deterministic", "llm_fallback"}:
@@ -359,6 +368,42 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         {"ok": False, "error": "compact_llm_model must be a non-empty string"},
                     )
                     return
+            if "routine_thinking_level" in body:
+                rtl = body["routine_thinking_level"]
+                if not isinstance(rtl, str) or not rtl.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "routine_thinking_level must be a non-empty string"},
+                    )
+                    return
+            if "native_checkpoint_model" in body and not isinstance(body["native_checkpoint_model"], str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "native_checkpoint_model must be a string"},
+                )
+                return
+            for int_key in ("routine_thinking_budget", "thinking_budget_cap", "max_output_tokens_cap"):
+                if int_key in body:
+                    val = body[int_key]
+                    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": f"{int_key} must be integer >= 0"},
+                        )
+                        return
+            native_bounds = {
+                "native_checkpoint_max_tokens": 16_000,
+                "native_checkpoint_token_threshold": 8_000,
+            }
+            for int_key, minimum in native_bounds.items():
+                if int_key in body:
+                    val = body[int_key]
+                    if not isinstance(val, int) or isinstance(val, bool) or (val != 0 and val < minimum):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": f"{int_key} must be 0 or integer >= {minimum}"},
+                        )
+                        return
             compact_bounds = {
                 "compact_min_messages": 10,
                 "compact_min_chars": 20_000,

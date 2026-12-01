@@ -271,6 +271,38 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx4:
                     urllib.request.urlopen(bad_mode, timeout=3)
                 self.assertEqual(ctx4.exception.code, 400)
+
+                prio_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({
+                        "compactor_priority": "native_first",
+                        "native_checkpoint_model": "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+                        "native_checkpoint_max_tokens": 90000,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(prio_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    pbody = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(pbody["shaping_config"]["compactor_priority"], "native_first")
+                    self.assertEqual(pbody["shaping_config"]["native_checkpoint_max_tokens"], 90000)
+
+                bad_prio = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"compactor_priority": "invalid_priority"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx5:
+                    urllib.request.urlopen(bad_prio, timeout=3)
+                self.assertEqual(ctx5.exception.code, 400)
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    html = resp.read().decode("utf-8")
+                    self.assertIn('data-tab="config"', html)
+                    self.assertIn('id="sec-config"', html)
+                    self.assertIn('id="cfg-compactor-priority"', html)
             finally:
                 server.shutdown()
                 server.server_close()

@@ -473,6 +473,12 @@ def default_shaping_config() -> dict[str, Any]:
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
         "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "compactor_priority": (
+            os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
+            if os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
+            in {"frostbyte_first", "native_first", "frostbyte_only", "native_only", "off"}
+            else "frostbyte_first"
+        ),
         "compact_mode": (
             "llm_fallback"
             if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "deterministic").strip().lower() == "llm_fallback"
@@ -501,6 +507,15 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
     if isinstance(raw.get("auto_compact"), bool):
         cfg["auto_compact"] = raw["auto_compact"]
+    priority = raw.get("compactor_priority")
+    if isinstance(priority, str) and priority.strip().lower() in {
+        "frostbyte_first",
+        "native_first",
+        "frostbyte_only",
+        "native_only",
+        "off",
+    }:
+        cfg["compactor_priority"] = priority.strip().lower()
     compact_mode = raw.get("compact_mode")
     if isinstance(compact_mode, str) and compact_mode.strip().lower() in {"deterministic", "llm_fallback"}:
         cfg["compact_mode"] = compact_mode.strip().lower()

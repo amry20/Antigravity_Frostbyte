@@ -146,6 +146,7 @@ class FrostByteMitmAddon:
         self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
         self.max_output_tokens_cap = int(cfg["max_output_tokens_cap"])
         self.auto_compact = bool(cfg.get("auto_compact", False))
+        self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
         self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
@@ -199,7 +200,9 @@ class FrostByteMitmAddon:
         path_lower = path.lower()
         if any(hint in path_lower for hint in CONFIG_PATH_HINTS):
             self._refresh_shaping_config()
-            if self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model:
+            if self.compactor_priority not in {"frostbyte_only", "off"} and (
+                self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model
+            ):
                 flow.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
             return
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
@@ -332,14 +335,25 @@ class FrostByteMitmAddon:
             if not rewritten_applied:
                 self._debug(flow, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
         else:
-            auto_compact_active = bool(self.auto_compact) and not self._compact_disabled_reason
+            priority = self.compactor_priority
+            auto_compact_active = (
+                bool(self.auto_compact)
+                and not self._compact_disabled_reason
+                and priority not in {"native_only", "off"}
+            )
+            eff_min_messages = (
+                max(self.compact_min_messages, 120) if priority == "native_first" else self.compact_min_messages
+            )
+            eff_min_chars = (
+                max(self.compact_min_chars, 400_000) if priority == "native_first" else self.compact_min_chars
+            )
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,
                 model=model_name,
                 context_config_hash=context_config_hash,
-                compact_min_messages=self.compact_min_messages,
-                compact_min_chars=self.compact_min_chars,
+                compact_min_messages=eff_min_messages,
+                compact_min_chars=eff_min_chars,
                 compact_summary_budget=self.compact_summary_budget,
             )
             rewritten_applied = not result.get("skipped")
