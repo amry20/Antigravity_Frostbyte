@@ -410,6 +410,56 @@ def shape_generation_config(
     return result
 
 
+def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
+    """Minimize thinking cost on single-turn IDE helper calls without triggering 400 on MINIMAL-unsupported models."""
+    info = inspect_generation_config(wrapper)
+    result: dict[str, Any] = {
+        "shaped": False,
+        "turn_kind": "helper",
+        "reason": "",
+        "thinking_budget": info["thinking_budget"],
+        "thinking_level": info["thinking_level"],
+        "max_output_tokens": info["max_output_tokens"],
+    }
+    if not isinstance(wrapper, dict):
+        return result
+    gc = wrapper.get("generationConfig")
+    if not isinstance(gc, dict):
+        return result
+    tc = gc.get("thinkingConfig")
+    if not isinstance(tc, dict):
+        return result
+
+    gc_dict = dict(gc)
+    tc_dict = dict(tc)
+    reasons: list[str] = []
+
+    cur_level = tc_dict.get("thinkingLevel")
+    cur_budget = tc_dict.get("thinkingBudget")
+    if isinstance(cur_level, str):
+        cur_upper = cur_level.strip().upper()
+        # Gemini 4 Hydrogen (e.g. sonar) rejects MINIMAL with HTTP 400; step down HIGH/MEDIUM -> LOW only.
+        if cur_upper in _THINKING_LEVEL_RANK and _THINKING_LEVEL_RANK[cur_upper] > _THINKING_LEVEL_RANK["LOW"]:
+            tc_dict["thinkingLevel"] = "LOW"
+            reasons.append(f"helperThinkingLevel:{cur_upper}->LOW")
+    elif isinstance(cur_budget, int) and not isinstance(cur_budget, bool) and cur_budget > 0:
+        tc_dict["thinkingBudget"] = 0
+        reasons.append(f"helperThinkingBudget:{cur_budget}->0")
+
+    if reasons:
+        gc_dict["thinkingConfig"] = tc_dict
+        wrapper["generationConfig"] = gc_dict
+        updated = inspect_generation_config(wrapper)
+        result.update(
+            shaped=True,
+            reason=", ".join(reasons),
+            thinking_budget=updated["thinking_budget"],
+            thinking_level=updated["thinking_level"],
+            max_output_tokens=updated["max_output_tokens"],
+        )
+    return result
+
+
 def default_shaping_config() -> dict[str, Any]:
     """Return baseline shaping config from environment variables."""
     return {

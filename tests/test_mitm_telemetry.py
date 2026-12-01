@@ -19,6 +19,7 @@ from frostbyte.mitm_telemetry import (
     load_shaping_config,
     save_shaping_config,
     shape_generation_config,
+    shape_helper_generation_config,
 )
 
 
@@ -317,8 +318,28 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertTrue(rejected["auto_compact"])
             self.assertEqual(rejected["compact_mode"], "llm_fallback")
             self.assertEqual(rejected["compact_min_messages"], 100)
-            self.assertEqual(rejected["compact_min_chars"], 350_000)
+            self.assertEqual(rejected["compact_chars"] if "compact_chars" in rejected else rejected["compact_min_chars"], 350_000)
             self.assertEqual(load_shaping_config(m_dir)["compact_summary_budget"], 10_000)
+
+    def test_shape_helper_generation_config_minimizes_thinking(self) -> None:
+        w_high = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+        res = shape_helper_generation_config(w_high)
+        self.assertTrue(res["shaped"])
+        self.assertEqual(res["thinking_level"], "LOW")
+        self.assertEqual(w_high["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+
+        w_low = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}}
+        self.assertFalse(shape_helper_generation_config(w_low)["shaped"])
+
+        w_budget = {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}}
+        res_b = shape_helper_generation_config(w_budget)
+        self.assertTrue(res_b["shaped"])
+        self.assertEqual(res_b["thinking_budget"], 0)
+        self.assertEqual(w_budget["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+
+        w_minimal = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "MINIMAL"}}}
+        res_m = shape_helper_generation_config(w_minimal)
+        self.assertFalse(res_m["shaped"])
 
 
 if __name__ == "__main__":

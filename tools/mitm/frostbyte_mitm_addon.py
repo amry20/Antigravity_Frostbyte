@@ -52,6 +52,7 @@ from frostbyte.mitm_telemetry import (
     is_ide_helper_turn,
     load_shaping_config,
     shape_generation_config,
+    shape_helper_generation_config,
 )
 
 TARGET_HOSTS = {
@@ -104,7 +105,11 @@ class FrostByteMitmAddon:
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
         self._helper_disabled_reason = ""
+        self._helper_shaping_disabled_reason = ""
         self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
+        self.helper_thinking_shape = (
+            os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
+        )
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_inflight: set[str] = set()
         self._llm_compact_done: set[str] = set()
@@ -217,7 +222,21 @@ class FrostByteMitmAddon:
         )
 
         self._refresh_shaping_config()
-        if is_helper or self._shaping_disabled_reason:
+        if is_helper:
+            if self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
+                shaping = shape_helper_generation_config(wrapper)
+                if shaping["shaped"]:
+                    self._debug(flow, f"helper budget shaped ({model_name or '-'}): {shaping['reason']}")
+            else:
+                shaping = {
+                    "shaped": False,
+                    "turn_kind": "helper",
+                    "reason": self._helper_shaping_disabled_reason,
+                    "thinking_budget": gen_cfg_before["thinking_budget"],
+                    "thinking_level": gen_cfg_before["thinking_level"],
+                    "max_output_tokens": gen_cfg_before["max_output_tokens"],
+                }
+        elif self._shaping_disabled_reason:
             shaping = {
                 "shaped": False,
                 "turn_kind": classify_turn_kind(contents),
@@ -443,13 +462,17 @@ class FrostByteMitmAddon:
 
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
         status_code = int(flow.response.status_code)
-        if req_meta["budget_shaped"] and status_code == 400 and not self._shaping_disabled_reason:
-            self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
-            self._debug(flow, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
+        if req_meta["budget_shaped"] and status_code == 400:
+            if req_meta.get("is_helper") and not self._helper_shaping_disabled_reason:
+                self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                self._debug(flow, f"AUTO-DISABLED helper budget shaping: {self._helper_shaping_disabled_reason}")
+            elif not req_meta.get("is_helper") and not self._shaping_disabled_reason:
+                self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                self._debug(flow, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
         if req_meta.get("compacted") and status_code == 400 and not self._compact_disabled_reason:
             self._compact_disabled_reason = f"upstream 400 at compact_boundary={req_meta.get('compact_boundary', 0)}"
             self._debug(flow, f"AUTO-DISABLED auto_compact: {self._compact_disabled_reason}")
-        if req_meta.get("helper_condensed") and status_code == 400 and not self._helper_disabled_reason:
+        if req_meta.get("helper_condensed") and status_code == 400 and not (req_meta.get("is_helper") and req_meta.get("budget_shaped")) and not self._helper_disabled_reason:
             self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
             self._debug(flow, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
 
