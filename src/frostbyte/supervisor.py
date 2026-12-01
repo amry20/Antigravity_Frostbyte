@@ -297,10 +297,12 @@ def run_supervisor(
                     print(f"[ok] {ide_exe.name} is already running.", flush=True)
                 else:
                     env = os.environ.copy()
-                    env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
-                    env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
-                    env["NO_PROXY"] = "localhost,127.0.0.1"
-                    env["NODE_EXTRA_CA_CERTS"] = str(mitm_dir / "mitmproxy-ca-cert.pem")
+                    mitm_listening = _is_port_open(host, mitm_port)
+                    if mitm_listening:
+                        env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
+                        env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
+                        env["NO_PROXY"] = "localhost,127.0.0.1"
+                        env["NODE_EXTRA_CA_CERTS"] = str(mitm_dir / "mitmproxy-ca-cert.pem")
                     ide_kwargs: dict[str, object] = {
                         "env": env,
                         "stdin": subprocess.DEVNULL,
@@ -312,7 +314,10 @@ def run_supervisor(
                     else:
                         ide_kwargs["start_new_session"] = True
                     subprocess.Popen([str(ide_exe)], **ide_kwargs)  # type: ignore[arg-type]
-                    print(f"[ok] Launched {ide_exe.name} with proxy env.", flush=True)
+                    if mitm_listening:
+                        print(f"[ok] Launched {ide_exe.name} with proxy env.", flush=True)
+                    else:
+                        print(f"[ok] Launched {ide_exe.name} without proxy env (MITM inactive).", flush=True)
             else:
                 print(f"[info] Antigravity IDE not found at {ide_exe}", flush=True)
 

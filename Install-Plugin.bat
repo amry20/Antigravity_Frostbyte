@@ -12,7 +12,7 @@ echo  AntigravityFrostByte (frostbyte) Plugin Installer
 echo ==================================================
 echo.
 
-echo [1/3] Checking/installing frostbyte package (editable mode)...
+echo [1/4] Checking/installing frostbyte package (editable mode)...
 python -m pip show frostbyte >nul 2>&1
 if errorlevel 1 (
     python -m pip install --no-build-isolation -e "%PROJ%"
@@ -30,7 +30,22 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/3] Installing plugin to %%USERPROFILE%%\.gemini\config\plugins\frostbyte...
+echo [2/4] Checking/installing mitmproxy (mitmdump)...
+where mitmdump >nul 2>&1
+if errorlevel 1 (
+    echo       mitmdump not found on PATH. Installing mitmproxy...
+    python -m pip install mitmproxy
+    if errorlevel 1 (
+        echo.
+        echo [WARNING] Failed to install mitmproxy automatically.
+        echo           MITM proxy will be skipped unless mitmdump is installed and on PATH.
+    )
+) else (
+    echo       mitmdump is already available on PATH.
+)
+
+echo.
+echo [3/4] Installing plugin to %%USERPROFILE%%\.gemini\config\plugins\frostbyte...
 python -m frostbyte install-plugin
 if errorlevel 1 (
     echo.
@@ -40,7 +55,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/3] Running frostbyte doctor...
+echo [4/4] Running frostbyte doctor...
 python -m frostbyte doctor
 if errorlevel 1 (
     echo.
