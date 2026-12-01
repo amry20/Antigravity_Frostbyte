@@ -52,6 +52,7 @@ from frostbyte.mitm_telemetry import (
     inspect_generation_config,
     is_ide_helper_turn,
     load_shaping_config,
+    rewrite_native_checkpoint_config,
     shape_generation_config,
     shape_helper_generation_config,
 )
@@ -66,6 +67,8 @@ TARGET_HOSTS = {
 # RPC paths that carry conversation history (Antigravity/CloudCode uses
 # v1internal:generateContent / :streamGenerateContent on cloudcode-pa hosts).
 CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
+# CloudCode / AICode config endpoints that may carry native checkpointer limits.
+CONFIG_PATH_HINTS = ("fetchavailablemodels", "listexperiments", "loadcodeassist", "fetchconfig")
 
 
 def _data_dir() -> Path:
@@ -125,6 +128,7 @@ class FrostByteMitmAddon:
             "tail_chars_saved": 0,
             "compactions": 0,
             "compact_chars_saved": 0,
+            "native_checkpoint_rewrites": 0,
         }
 
     def _refresh_shaping_config(self, *, force: bool = False) -> None:
@@ -147,6 +151,9 @@ class FrostByteMitmAddon:
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
+        self.native_checkpoint_max_tokens = int(cfg.get("native_checkpoint_max_tokens", 0))
+        self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
+        self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
@@ -190,6 +197,11 @@ class FrostByteMitmAddon:
             return
         path = flow.request.path
         path_lower = path.lower()
+        if any(hint in path_lower for hint in CONFIG_PATH_HINTS):
+            self._refresh_shaping_config()
+            if self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model:
+                flow.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
+            return
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
             return
         ctype = flow.request.headers.get("content-type", "")
@@ -454,6 +466,34 @@ class FrostByteMitmAddon:
             flow.response.stream = collector.feed
 
     def response(self, flow: http.HTTPFlow) -> None:
+        cfg_endpoint = flow.metadata.get("frostbyte_cfg_endpoint")
+        if cfg_endpoint and flow.response is not None:
+            if int(flow.response.status_code) == 200 and "json" in flow.response.headers.get("content-type", "").lower():
+                try:
+                    data = json.loads(flow.response.get_text())
+                    _, res = rewrite_native_checkpoint_config(
+                        data,
+                        max_token_limit=self.native_checkpoint_max_tokens,
+                        token_threshold=self.native_checkpoint_token_threshold,
+                        checkpoint_model=self.native_checkpoint_model,
+                    )
+                    if res["rewritten"]:
+                        flow.response.set_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+                        self.stats["native_checkpoint_rewrites"] += 1
+                        orig_preview = json.dumps(res.get("originals", [])[:4], ensure_ascii=False, separators=(",", ":"))
+                        self._debug(
+                            flow,
+                            f"NATIVE-CHECKPOINT rewrite targets={res['targets'][:8]} "
+                            f"max={res['max_token_limit']} thresh={res['token_threshold']} "
+                            f"model={res.get('checkpoint_model', '')!r} orig={orig_preview}",
+                        )
+                    else:
+                        keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
+                        self._debug(flow, f"NATIVE-CHECKPOINT no match keys={keys_preview}")
+                except (ValueError, UnicodeDecodeError) as exc:
+                    self._debug(flow, f"NATIVE-CHECKPOINT parse err={exc}")
+            return
+
         req_meta = flow.metadata.get("frostbyte_req")
         if not isinstance(req_meta, dict) or flow.response is None:
             return

@@ -483,6 +483,15 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "56"))),
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "160000"))),
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "5000"))),
+        "native_checkpoint_max_tokens": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "0"))
+        ),
+        "native_checkpoint_token_threshold": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_TOKEN_THRESHOLD", "0"))
+        ),
+        "native_checkpoint_model": os.environ.get(
+            "FROSTBYTE_MITM_NATIVE_CHECKPOINT_MODEL", "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
+        ).strip(),
     }
 
 
@@ -514,6 +523,17 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         val = raw.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
             cfg[int_key] = val
+    native_bounds = {
+        "native_checkpoint_max_tokens": 16_000,
+        "native_checkpoint_token_threshold": 8_000,
+    }
+    for int_key, minimum in native_bounds.items():
+        val = raw.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and (val == 0 or val >= minimum):
+            cfg[int_key] = val
+    nc_model = raw.get("native_checkpoint_model")
+    if isinstance(nc_model, str):
+        cfg["native_checkpoint_model"] = nc_model.strip()
     return cfg
 
 
@@ -546,3 +566,202 @@ def save_shaping_config(
     tmp_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp_path, cfg_path)
     return updated
+
+
+_CHECKPOINTER_FLAG_NAMES = {"CASCADE_USE_EXPERIMENT_CHECKPOINTER"}
+_CHECKPOINTER_KEY_NAMES = {"checkpointconfig", "checkpointerconfig"}
+_EXPERIMENT_NAME_FIELDS = ("name", "key", "id", "flag", "experimentName", "experimentKey")
+_EXPERIMENT_VALUE_FIELDS = ("value", "jsonValue", "stringValue", "config", "payload", "params")
+_MAX_LIMIT_KEYS = ("max_token_limit", "maxTokenLimit", "max_token_ceiling", "maxTokenCeiling")
+_THRESHOLD_KEYS = ("token_threshold", "tokenThreshold")
+_CHECKPOINT_MODEL_KEYS = ("checkpoint_model", "checkpointModel")
+_USE_LAST_PLANNER_KEYS = ("use_last_planner_model", "useLastPlannerModel")
+_MAX_OUTPUT_KEYS = ("max_output_tokens", "maxOutputTokens")
+_CAMEL_HINT_KEYS = ("maxTokenLimit", "maxTokenCeiling", "tokenThreshold", "checkpointModel", "useLastPlannerModel", "maxOutputTokens")
+_CHECKPOINT_STRATEGY_MODEL = "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL"
+_CHECKPOINT_MODEL_MAX_OUTPUT_CAP = 8192
+
+
+def _coerce_pos_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+def _patch_checkpointer_block(
+    block: dict[str, Any],
+    max_token_limit: int,
+    eff_threshold: int,
+    checkpoint_model: str = "",
+    originals: list[dict[str, Any]] | None = None,
+) -> bool:
+    snapshot = dict(block)
+    changed = False
+    if max_token_limit > 0:
+        has_limit_key = False
+        for key in _MAX_LIMIT_KEYS:
+            raw = block.get(key)
+            num = _coerce_pos_int(raw)
+            if num is not None:
+                has_limit_key = True
+                if num <= 0 or num > max_token_limit:
+                    block[key] = str(max_token_limit) if isinstance(raw, str) else max_token_limit
+                    changed = True
+        if not has_limit_key:
+            block["max_token_limit"] = max_token_limit
+            changed = True
+        for key in _THRESHOLD_KEYS:
+            raw = block.get(key)
+            num = _coerce_pos_int(raw)
+            if num is not None and (num <= 0 or num > eff_threshold):
+                block[key] = str(eff_threshold) if isinstance(raw, str) else eff_threshold
+                changed = True
+
+    if checkpoint_model:
+        use_camel = any(k in block for k in _CAMEL_HINT_KEYS)
+        if block.get("strategy") != _CHECKPOINT_STRATEGY_MODEL:
+            block["strategy"] = _CHECKPOINT_STRATEGY_MODEL
+            changed = True
+
+        ulp_key = next((k for k in _USE_LAST_PLANNER_KEYS if k in block), None)
+        if ulp_key is None:
+            ulp_key = "useLastPlannerModel" if use_camel else "use_last_planner_model"
+        if block.get(ulp_key) is not False:
+            block[ulp_key] = False
+            changed = True
+
+        cm_key = next((k for k in _CHECKPOINT_MODEL_KEYS if k in block), None)
+        if cm_key is None:
+            cm_key = "checkpointModel" if use_camel else "checkpoint_model"
+        if block.get(cm_key) != checkpoint_model:
+            block[cm_key] = checkpoint_model
+            changed = True
+
+        # Prevent agy.exe error: config.MaxOutputTokens > checkpointModelInfo.MaxOutputTokens
+        for key in _MAX_OUTPUT_KEYS:
+            raw = block.get(key)
+            num = _coerce_pos_int(raw)
+            if num is not None and num > _CHECKPOINT_MODEL_MAX_OUTPUT_CAP:
+                block[key] = str(_CHECKPOINT_MODEL_MAX_OUTPUT_CAP) if isinstance(raw, str) else _CHECKPOINT_MODEL_MAX_OUTPUT_CAP
+                changed = True
+
+    if changed and originals is not None:
+        originals.append(snapshot)
+    return changed
+
+
+def _patch_checkpointer_value(
+    val: Any,
+    max_token_limit: int,
+    eff_threshold: int,
+    checkpoint_model: str = "",
+    originals: list[dict[str, Any]] | None = None,
+) -> tuple[Any, bool]:
+    if isinstance(val, dict):
+        # Handle protobuf Value / experiment wrapper dicts like {"stringValue": "{...}"}
+        known_keys = (*_MAX_LIMIT_KEYS, *_THRESHOLD_KEYS, *_CHECKPOINT_MODEL_KEYS, *_USE_LAST_PLANNER_KEYS, "strategy")
+        if not any(k in val for k in known_keys):
+            for vf in _EXPERIMENT_VALUE_FIELDS:
+                if vf in val:
+                    new_inner, patched = _patch_checkpointer_value(
+                        val[vf], max_token_limit, eff_threshold, checkpoint_model, originals
+                    )
+                    if patched:
+                        val[vf] = new_inner
+                        return val, True
+                    return val, False
+        return val, _patch_checkpointer_block(val, max_token_limit, eff_threshold, checkpoint_model, originals)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return val, False
+            if isinstance(parsed, dict) and _patch_checkpointer_block(
+                parsed, max_token_limit, eff_threshold, checkpoint_model, originals
+            ):
+                return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), True
+    return val, False
+
+
+def rewrite_native_checkpoint_config(
+    payload: Any,
+    *,
+    max_token_limit: int,
+    token_threshold: int = 0,
+    checkpoint_model: str = "",
+) -> tuple[Any, dict[str, Any]]:
+    """Clamp native Antigravity checkpointer token limits and model inside CloudCode responses.
+
+    Rewrites ``CASCADE_USE_EXPERIMENT_CHECKPOINTER`` (dict or JSON string) and
+    ``checkpointConfig`` / ``checkpointerConfig`` blocks in-place so the IDE's
+    native checkpointer triggers ``/compact`` at ``max_token_limit`` and
+    optionally uses ``checkpoint_model`` via ``CHECKPOINT_STRATEGY_CHECKPOINT_MODEL``.
+    """
+    eff_model = checkpoint_model.strip()
+    if (max_token_limit <= 0 and not eff_model) or not isinstance(payload, (dict, list)):
+        return payload, {
+            "rewritten": False,
+            "targets": [],
+            "originals": [],
+            "max_token_limit": max_token_limit,
+            "token_threshold": token_threshold,
+            "checkpoint_model": eff_model,
+        }
+
+    eff_threshold = (
+        token_threshold
+        if token_threshold > 0
+        else (max(8_000, int(max_token_limit * 0.75)) if max_token_limit > 0 else 0)
+    )
+    targets: list[str] = []
+    originals: list[dict[str, Any]] = []
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            # Experiment entry form: {"name": "CASCADE_USE_EXPERIMENT_CHECKPOINTER", "value": ...}
+            if any(node.get(f) in _CHECKPOINTER_FLAG_NAMES for f in _EXPERIMENT_NAME_FIELDS):
+                for vf in _EXPERIMENT_VALUE_FIELDS:
+                    if vf in node:
+                        new_val, patched = _patch_checkpointer_value(
+                            node[vf], max_token_limit, eff_threshold, eff_model, originals
+                        )
+                        if patched:
+                            node[vf] = new_val
+                            targets.append(f"{path}.{vf}")
+            for k, v in list(node.items()):
+                k_str = str(k)
+                if k_str in _CHECKPOINTER_FLAG_NAMES or k_str.lower() in _CHECKPOINTER_KEY_NAMES:
+                    new_val, patched = _patch_checkpointer_value(
+                        v, max_token_limit, eff_threshold, eff_model, originals
+                    )
+                    if patched:
+                        node[k] = new_val
+                        targets.append(f"{path}.{k_str}")
+                if isinstance(v, (dict, list)):
+                    _walk(v, f"{path}.{k_str}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                if isinstance(item, (dict, list)):
+                    _walk(item, f"{path}[{idx}]")
+
+    _walk(payload, "$")
+    # Deduplicate original snapshots while preserving order for concise audit logging
+    unique_originals: list[dict[str, Any]] = []
+    seen_orig: set[str] = set()
+    for orig in originals:
+        sig = json.dumps(orig, sort_keys=True, ensure_ascii=False)
+        if sig not in seen_orig:
+            seen_orig.add(sig)
+            unique_originals.append(orig)
+    return payload, {
+        "rewritten": bool(targets),
+        "targets": targets,
+        "originals": unique_originals,
+        "max_token_limit": max_token_limit,
+        "token_threshold": eff_threshold,
+        "checkpoint_model": eff_model,
+    }

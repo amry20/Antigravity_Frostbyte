@@ -17,6 +17,7 @@ from frostbyte.mitm_telemetry import (
     inspect_generation_config,
     is_ide_helper_turn,
     load_shaping_config,
+    rewrite_native_checkpoint_config,
     save_shaping_config,
     shape_generation_config,
     shape_helper_generation_config,
@@ -340,6 +341,104 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         w_minimal = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "MINIMAL"}}}
         res_m = shape_helper_generation_config(w_minimal)
         self.assertFalse(res_m["shaped"])
+
+    def test_rewrite_native_checkpoint_config_clamps_limits(self) -> None:
+        payload = {
+            "models": {
+                "gemini-3.5-pro": {
+                    "modelExperiments": {
+                        "experiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": json.dumps({"max_token_limit": 256000, "token_threshold": 200000})
+                            }
+                        }
+                    }
+                }
+            },
+            "experiments": [
+                {
+                    "name": "CASCADE_USE_EXPERIMENT_CHECKPOINTER",
+                    "jsonValue": json.dumps({"maxTokenLimit": 512000, "tokenThreshold": 400000}),
+                }
+            ],
+            "checkpointConfig": {"maxTokenLimit": 180000},
+            "strCheckpointer": {"CASCADE_USE_EXPERIMENT_CHECKPOINTER": json.dumps({"max_token_limit": "256000"})},
+        }
+        _, res = rewrite_native_checkpoint_config(payload, max_token_limit=120000)
+        self.assertTrue(res["rewritten"])
+        self.assertEqual(len(res["targets"]), 4)
+        self.assertEqual(
+            json.loads(payload["strCheckpointer"]["CASCADE_USE_EXPERIMENT_CHECKPOINTER"])["max_token_limit"],
+            "120000",
+        )
+        m_cfg = json.loads(
+            payload["models"]["gemini-3.5-pro"]["modelExperiments"]["experiments"]["CASCADE_USE_EXPERIMENT_CHECKPOINTER"]["stringValue"]
+        )
+        self.assertEqual(m_cfg["max_token_limit"], 120000)
+        self.assertEqual(m_cfg["token_threshold"], 90000)
+        e_cfg = json.loads(payload["experiments"][0]["jsonValue"])
+        self.assertEqual(e_cfg["maxTokenLimit"], 120000)
+        self.assertEqual(e_cfg["tokenThreshold"], 90000)
+        self.assertEqual(payload["checkpointConfig"]["maxTokenLimit"], 120000)
+
+        # Disabled (<= 0) is a no-op
+        _, noop = rewrite_native_checkpoint_config(payload, max_token_limit=0)
+        self.assertFalse(noop["rewritten"])
+
+    def test_rewrite_native_checkpoint_config_sets_strategy_and_model(self) -> None:
+        payload = {
+            "availableExperiences": [
+                {
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": json.dumps(
+                                    {
+                                        "max_token_limit": 256000,
+                                        "token_threshold": 200000,
+                                        "max_output_tokens": "32768",
+                                        "strategy": "CHECKPOINT_STRATEGY_SAME_MODEL",
+                                        "use_last_planner_model": True,
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            ],
+            "checkpointConfig": {
+                "maxTokenLimit": 180000,
+                "useLastPlannerModel": True,
+            },
+        }
+        _, res = rewrite_native_checkpoint_config(
+            payload,
+            max_token_limit=120000,
+            checkpoint_model="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+        )
+        self.assertTrue(res["rewritten"])
+        self.assertEqual(res["checkpoint_model"], "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE")
+        self.assertEqual(len(res["originals"]), 2)
+        self.assertEqual(res["originals"][0]["strategy"], "CHECKPOINT_STRATEGY_SAME_MODEL")
+        self.assertTrue(res["originals"][0]["use_last_planner_model"])
+
+        exp_cfg = json.loads(
+            payload["availableExperiences"][0]["surfaceConfig"]["modelExperiments"]["CASCADE_USE_EXPERIMENT_CHECKPOINTER"][
+                "stringValue"
+            ]
+        )
+        self.assertEqual(exp_cfg["max_token_limit"], 120000)
+        self.assertEqual(exp_cfg["token_threshold"], 90000)
+        self.assertEqual(exp_cfg["strategy"], "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL")
+        self.assertFalse(exp_cfg["use_last_planner_model"])
+        self.assertEqual(exp_cfg["checkpoint_model"], "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE")
+        self.assertEqual(exp_cfg["max_output_tokens"], "8192")
+
+        cc = payload["checkpointConfig"]
+        self.assertEqual(cc["maxTokenLimit"], 120000)
+        self.assertEqual(cc["strategy"], "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL")
+        self.assertFalse(cc["useLastPlannerModel"])
+        self.assertEqual(cc["checkpointModel"], "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE")
 
 
 if __name__ == "__main__":
