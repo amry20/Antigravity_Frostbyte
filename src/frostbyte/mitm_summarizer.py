@@ -41,7 +41,7 @@ DEFAULT_TAIL_PARTS = 2
 DEFAULT_EXTEND_MIN = 14
 DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
 DEFAULT_EXTEND_FORCE_CHARS = 72_000  # force boundary extension when delta chars grow past ~18k tokens
-DEFAULT_TAIL_EAGER_MIN_CHARS = 20_000  # only rewrite oversized tail command responses to preserve tail cache
+DEFAULT_TAIL_EAGER_MIN_CHARS = 6_000  # only rewrite oversized tail command responses to preserve tail cache
 DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 8_000  # minimum actual chars removed (~2k tok) to justify a non-compact cache bust
 DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
@@ -50,18 +50,16 @@ DEFAULT_CALL_ARG_BUDGET = 200  # max chars per string arg inside unsigned functi
 DEFAULT_CALL_CONTENT_BUDGET = 300  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
 COMPACT_FORMAT_VERSION = "v2.1"
-DEFAULT_COMPACT_MIN_MESSAGES = 36
-DEFAULT_COMPACT_MIN_CHARS = 96_000
-DEFAULT_COMPACT_MIN_SIG_CHARS = 30_000
-DEFAULT_COMPACT_SUMMARY_BUDGET = 3_500
-DEFAULT_STRIP_NON_FC_SIGNATURES = True
+DEFAULT_COMPACT_MIN_MESSAGES = 56
+DEFAULT_COMPACT_MIN_CHARS = 160_000
+DEFAULT_COMPACT_SUMMARY_BUDGET = 5_000
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
 _CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
-_CALL_ARG_CONTENT_KEYS = frozenset({"content", "codecontent"})
-_CALL_ARG_EDIT_KEYS = frozenset({"target", "replacement", "targetcontent", "replacementcontent"})
+_CALL_ARG_CONTENT_KEYS = frozenset({"content"})
+_CALL_ARG_EDIT_KEYS = frozenset({"target", "replacement"})
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TEMPLATE_NORM_RE = re.compile(
@@ -399,43 +397,6 @@ def _condense_call_args(
     return (out, True) if changed else (obj, False)
 
 
-def _is_function_call_part(part: dict[str, Any]) -> bool:
-    return part.get("functionCall") is not None or part.get("function_call") is not None
-
-
-def _part_sig_chars(part: dict[str, Any]) -> int:
-    total = 0
-    for sig_key in ("thoughtSignature", "thought_signature"):
-        sig = part.get(sig_key)
-        if isinstance(sig, str) and sig:
-            total += len(sig)
-    return total
-
-
-def _segment_sig_chars(segment: list[Any]) -> int:
-    """Count total thoughtSignature characters across all parts in a segment."""
-    total = 0
-    for msg in segment:
-        if not isinstance(msg, dict):
-            continue
-        for part in msg.get("parts") or ():
-            if isinstance(part, dict):
-                total += _part_sig_chars(part)
-    return total
-
-
-def _count_non_fc_sig_parts(messages: list[Any]) -> int:
-    """Count parts carrying a thoughtSignature without a functionCall."""
-    count = 0
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        for part in msg.get("parts") or ():
-            if isinstance(part, dict) and not _is_function_call_part(part) and _part_sig_chars(part) > 0:
-                count += 1
-    return count
-
-
 def _summarize_part(
     part: dict[str, Any],
     *,
@@ -444,24 +405,8 @@ def _summarize_part(
     condense_fn: Condenser,
     call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
     call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
-    prune_thought: bool = False,
-    strip_non_fc_signatures: bool = False,
-    condense_signed_fc_args: bool = False,
-    read_response_budget: int | None = None,
 ) -> dict[str, Any]:
-    if part.get("thoughtSignature") or part.get("thought_signature"):
-        if _is_function_call_part(part):
-            if not condense_signed_fc_args:
-                return part
-        elif not strip_non_fc_signatures:
-            return part
-        else:
-            part = {k: v for k, v in part.items() if k not in {"thoughtSignature", "thought_signature"}}
-            if not part:
-                return {}
-    if part.get("thought"):
-        if prune_thought and isinstance(part.get("text"), str) and part["text"]:
-            return {**part, "text": ""}
+    if part.get("thought") or part.get("thoughtSignature"):
         return part
     if part.get("inlineData") is not None or part.get("fileData") is not None:
         return part
@@ -490,8 +435,7 @@ def _summarize_part(
         name = str(fr.get("name", ""))
         resp = fr.get("response")
         raw_rendered = resp if isinstance(resp, str) else _dumps(resp)
-        read_floor = DEFAULT_READ_RESPONSE_BUDGET if read_response_budget is None else read_response_budget
-        budget = max(response_budget, read_floor) if name in _READ_TOOL_NAMES else response_budget
+        budget = max(response_budget, DEFAULT_READ_RESPONSE_BUDGET) if name in _READ_TOOL_NAMES else response_budget
         rendered = _extract_response_text(resp, budget=budget)
         if len(rendered) <= budget:
             return part
@@ -515,43 +459,6 @@ def _summarize_part(
     return part
 
 
-def _summarize_parts_with_policy(
-    parts: list[Any],
-    *,
-    text_threshold: int,
-    response_budget: int,
-    call_arg_budget: int,
-    call_arg_tier: str,
-    prune_thought: bool,
-    strip_non_fc_signatures: bool,
-    condense_signed_fc_args: bool = False,
-    read_response_budget: int | None = None,
-    condense_fn: Condenser,
-    protected_part: Any = None,
-) -> list[Any]:
-    """Summarize parts while omitting empty standalone signature-only shells unless all parts vanish."""
-    mapped: list[tuple[Any, Any]] = []
-    for p in parts:
-        if isinstance(p, dict) and p is not protected_part:
-            sp = _summarize_part(
-                p,
-                text_threshold=text_threshold,
-                response_budget=response_budget,
-                call_arg_budget=call_arg_budget,
-                call_arg_tier=call_arg_tier,
-                prune_thought=prune_thought,
-                strip_non_fc_signatures=strip_non_fc_signatures,
-                condense_signed_fc_args=condense_signed_fc_args,
-                read_response_budget=read_response_budget,
-                condense_fn=condense_fn,
-            )
-            mapped.append((p, sp))
-        else:
-            mapped.append((p, p))
-    kept = [sp for _, sp in mapped if sp != {}]
-    return kept if kept else [orig for orig, _ in mapped]
-
-
 def summarize_segment(
     messages: list[Any],
     *,
@@ -559,10 +466,6 @@ def summarize_segment(
     response_budget: int = DEFAULT_RESPONSE_BUDGET,
     call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
     call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
-    prune_thought: bool = True,
-    strip_non_fc_signatures: bool = False,
-    condense_signed_fc_args: bool = False,
-    read_response_budget: int | None = None,
     condense_fn: Condenser | None = None,
 ) -> tuple[list[Any], int, int]:
     """Summarize a message segment; deterministic for identical input."""
@@ -577,111 +480,21 @@ def summarize_segment(
         if not isinstance(parts, list):
             out_messages.append(msg)
             continue
-        new_parts = _summarize_parts_with_policy(
-            parts,
-            text_threshold=text_threshold,
-            response_budget=response_budget,
-            call_arg_budget=call_arg_budget,
-            call_arg_tier=call_arg_tier,
-            prune_thought=prune_thought,
-            strip_non_fc_signatures=strip_non_fc_signatures,
-            condense_signed_fc_args=condense_signed_fc_args,
-            read_response_budget=read_response_budget,
-            condense_fn=condense_fn,
-        )
+        new_parts = [
+            _summarize_part(
+                p,
+                text_threshold=text_threshold,
+                response_budget=response_budget,
+                call_arg_budget=call_arg_budget,
+                call_arg_tier=call_arg_tier,
+                condense_fn=condense_fn,
+            )
+            if isinstance(p, dict) else p
+            for p in parts
+        ]
         out_messages.append({**msg, "parts": new_parts})
     out_chars = sum(len(_dumps(m)) for m in out_messages)
     return out_messages, raw_chars, out_chars
-
-
-def condense_checkpoint_contents(
-    contents: list[Any],
-    *,
-    text_threshold: int = 400,
-    response_budget: int = 350,
-    call_arg_budget: int = 250,
-    call_arg_tier: str = "all",
-    condense_signed_fc_args: bool = True,
-    read_response_budget: int | None = None,
-    min_savings_chars: int = 512,
-    condense_fn: Condenser | None = None,
-) -> tuple[list[Any], int, int]:
-    """Condense uncached native checkpoint payloads while preserving the summary prompt."""
-    if not isinstance(contents, list) or not contents:
-        return contents, 0, 0
-
-    raw_chars = sum(len(_dumps(m)) for m in contents)
-    condense_fn = condense_fn or _default_condense
-    eff_read_budget = response_budget if read_response_budget is None else read_response_budget
-
-    if len(contents) == 1:
-        msg = contents[0]
-        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
-            return contents, 0, 0
-        parts = msg["parts"]
-        protected = None
-        for p in parts:
-            if (
-                isinstance(p, dict)
-                and isinstance(p.get("text"), str)
-                and "write a continuation summary" in p["text"].lower()
-            ):
-                protected = p
-                break
-        if len(parts) <= 1 or protected is None:
-            return contents, 0, 0
-        new_parts = _summarize_parts_with_policy(
-            parts,
-            text_threshold=text_threshold,
-            response_budget=response_budget,
-            call_arg_budget=call_arg_budget,
-            call_arg_tier=call_arg_tier,
-            prune_thought=True,
-            strip_non_fc_signatures=True,
-            condense_signed_fc_args=condense_signed_fc_args,
-            read_response_budget=eff_read_budget,
-            condense_fn=condense_fn,
-            protected_part=protected,
-        )
-        out_contents = [{**msg, "parts": new_parts}]
-    else:
-        hist_condensed, _, _ = summarize_segment(
-            contents[:-1],
-            text_threshold=text_threshold,
-            response_budget=response_budget,
-            call_arg_budget=call_arg_budget,
-            call_arg_tier=call_arg_tier,
-            prune_thought=True,
-            strip_non_fc_signatures=True,
-            condense_signed_fc_args=condense_signed_fc_args,
-            read_response_budget=eff_read_budget,
-            condense_fn=condense_fn,
-        )
-        last = contents[-1]
-        if isinstance(last, dict) and isinstance(last.get("parts"), list):
-            clean_last_parts: list[Any] = []
-            for p in last["parts"]:
-                if (
-                    isinstance(p, dict)
-                    and not _is_function_call_part(p)
-                    and ("thoughtSignature" in p or "thought_signature" in p)
-                ):
-                    cleaned = {
-                        k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}
-                    }
-                    if cleaned:
-                        clean_last_parts.append(cleaned)
-                else:
-                    clean_last_parts.append(p)
-            last_msg = {**last, "parts": clean_last_parts or last["parts"]}
-        else:
-            last_msg = last
-        out_contents = [*hist_condensed, last_msg]
-
-    out_chars = sum(len(_dumps(m)) for m in out_contents)
-    if raw_chars - out_chars < max(1, min_savings_chars):
-        return contents, 0, 0
-    return out_contents, raw_chars, out_chars
 
 
 class FrozenPrefixStore:
@@ -712,17 +525,6 @@ class FrozenPrefixStore:
 
     def entries(self) -> list[dict]:
         return self._sorted_desc
-
-    def clear(self) -> None:
-        """Drop all cached entries in memory and on disk."""
-        self._data.clear()
-        self._entry_json.clear()
-        self._sorted_desc = []
-        if self.path.is_file():
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
 
     def get(self, prefix_hash: str) -> dict | None:
         return self._data.get(prefix_hash)
@@ -1188,7 +990,6 @@ class PrefixRewriter:
         call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
         tail_eager_min_chars: int = DEFAULT_TAIL_EAGER_MIN_CHARS,
         min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
-        strip_non_fc_signatures: bool = DEFAULT_STRIP_NON_FC_SIGNATURES,
         condense_fn: Condenser | None = None,
     ) -> None:
         self.store = store
@@ -1205,7 +1006,6 @@ class PrefixRewriter:
         self.call_arg_tier = call_arg_tier
         self.tail_eager_min_chars = max(0, int(tail_eager_min_chars))
         self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
-        self.strip_non_fc_signatures = bool(strip_non_fc_signatures)
         self.condense_fn = condense_fn
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
 
@@ -1216,7 +1016,6 @@ class PrefixRewriter:
             response_budget=self.response_budget,
             call_arg_budget=self.call_arg_budget,
             call_arg_tier=self.call_arg_tier,
-            strip_non_fc_signatures=self.strip_non_fc_signatures,
             condense_fn=self.condense_fn,
         )
 
@@ -1235,17 +1034,19 @@ class PrefixRewriter:
     ) -> tuple[list[Any], int, int]:
         condense_fn = self.condense_fn or _default_condense
         raw_chars = sum(len(_dumps(p)) for p in parts)
-        out_parts = _summarize_parts_with_policy(
-            parts,
-            text_threshold=self.text_threshold,
-            response_budget=self.response_budget,
-            call_arg_budget=self.call_arg_budget,
-            call_arg_tier=self.call_arg_tier,
-            prune_thought=False,
-            strip_non_fc_signatures=self.strip_non_fc_signatures,
-            condense_fn=condense_fn,
-            protected_part=protected_part,
-        )
+        out_parts = [
+            _summarize_part(
+                p,
+                text_threshold=self.text_threshold,
+                response_budget=self.response_budget,
+                call_arg_budget=self.call_arg_budget,
+                call_arg_tier=self.call_arg_tier,
+                condense_fn=condense_fn,
+            )
+            if isinstance(p, dict) and p is not protected_part
+            else p
+            for p in parts
+        ]
         out_chars = sum(len(_dumps(p)) for p in out_parts)
         return out_parts, raw_chars, out_chars
 
@@ -1439,7 +1240,6 @@ class PrefixRewriter:
         context_config_hash: str,
         compact_min_messages: int,
         compact_min_chars: int,
-        compact_min_sig_chars: int,
         compact_summary_budget: int,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
@@ -1452,21 +1252,13 @@ class PrefixRewriter:
             target = n - 1
             should_compact = False
             if best is None:
-                if (
-                    target >= compact_min_messages
-                    or sum(len(_dumps(m)) for m in contents[:target]) >= compact_min_chars
-                    or (compact_min_sig_chars > 0 and _segment_sig_chars(contents[:target]) >= compact_min_sig_chars)
-                ):
+                if target >= compact_min_messages or sum(len(_dumps(m)) for m in contents[:target]) >= compact_min_chars:
                     should_compact = True
             else:
                 prev_k = int(best["len"])
                 if target > prev_k and (
                     (target - prev_k) >= compact_min_messages
                     or sum(len(_dumps(m)) for m in contents[prev_k:target]) >= compact_min_chars
-                    or (
-                        compact_min_sig_chars > 0
-                        and _segment_sig_chars(contents[prev_k:target]) >= compact_min_sig_chars
-                    )
                 ):
                     should_compact = True
 
@@ -1541,7 +1333,6 @@ class PrefixRewriter:
         context_config_hash: str = "",
         compact_min_messages: int = DEFAULT_COMPACT_MIN_MESSAGES,
         compact_min_chars: int = DEFAULT_COMPACT_MIN_CHARS,
-        compact_min_sig_chars: int = DEFAULT_COMPACT_MIN_SIG_CHARS,
         compact_summary_budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
@@ -1553,19 +1344,13 @@ class PrefixRewriter:
                 context_config_hash=context_config_hash,
                 compact_min_messages=compact_min_messages,
                 compact_min_chars=compact_min_chars,
-                compact_min_sig_chars=compact_min_sig_chars,
                 compact_summary_budget=compact_summary_budget,
             )
             if compacted_res is not None:
-                compacted_res.setdefault("non_fc_sigs_stripped", 0)
                 return compacted_res
             if self.compact_store is not None and len(contents) >= 3:
                 has_frozen = self._find_best(prefix_hashes(contents), len(contents)) is not None
-                if (
-                    not has_frozen
-                    and sum(len(_dumps(m)) for m in contents) < int(compact_min_chars * 1.5)
-                    and (compact_min_sig_chars <= 0 or _segment_sig_chars(contents) < int(compact_min_sig_chars * 1.5))
-                ):
+                if not has_frozen and sum(len(_dumps(m)) for m in contents) < int(compact_min_chars * 1.5):
                     defer_prefix = True
 
         if defer_prefix:
@@ -1586,11 +1371,6 @@ class PrefixRewriter:
         result.setdefault("compact_boundary", 0)
         result.setdefault("compact_raw_chars", 0)
         result.setdefault("compact_out_chars", 0)
-        result["non_fc_sigs_stripped"] = (
-            max(0, _count_non_fc_sig_parts(contents) - _count_non_fc_sig_parts(result["contents"]))
-            if not result.get("skipped")
-            else 0
-        )
         if len(contents) < 3:
             # Old persisted part-level entries may already have condensed the
             # newest result. Restore it without mutating the frozen entry.
@@ -1808,204 +1588,7 @@ def _hash_of(messages: list[Any], k: int) -> str:
     return h.hexdigest()
 
 
-_MULTI_BLANK_RE = re.compile(r"\n{3,}")
-_TRAILING_SPACE_RE = re.compile(r"[ \t]+(?=\n|$)")
-_NORM_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-
-
-def _minify_prose(text: str) -> str:
-    """Trim trailing spaces and excessive blank lines while preserving markdown structure."""
-    norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    norm = _TRAILING_SPACE_RE.sub("", norm)
-    norm = _MULTI_BLANK_RE.sub("\n\n", norm)
-    return norm.strip()
-
-
-def minify_system_instruction(system_instruction: Any) -> tuple[Any, int, int]:
-    """Deterministically compact whitespace in systemInstruction parts."""
-    raw_chars = len(_dumps(system_instruction))
-    if isinstance(system_instruction, str):
-        minified = _minify_prose(system_instruction)
-        out_chars = len(_dumps(minified))
-        return (
-            (minified, raw_chars, out_chars)
-            if out_chars < raw_chars
-            else (system_instruction, raw_chars, raw_chars)
-        )
-    if not isinstance(system_instruction, dict):
-        return system_instruction, raw_chars, raw_chars
-    parts = system_instruction.get("parts")
-    if not isinstance(parts, list):
-        return system_instruction, raw_chars, raw_chars
-    changed = False
-    new_parts: list[Any] = []
-    for p in parts:
-        if isinstance(p, dict) and isinstance(p.get("text"), str):
-            trimmed = _minify_prose(p["text"])
-            if trimmed != p["text"]:
-                new_parts.append({**p, "text": trimmed})
-                changed = True
-                continue
-        new_parts.append(p)
-    if not changed:
-        return system_instruction, raw_chars, raw_chars
-    out_obj = {**system_instruction, "parts": new_parts}
-    out_chars = len(_dumps(out_obj))
-    if out_chars >= raw_chars:
-        return system_instruction, raw_chars, raw_chars
-    return out_obj, raw_chars, out_chars
-
-
-def _minify_schema_node(node: Any, *, prop_name: str = "") -> tuple[Any, bool]:
-    """Compact parameter schema whitespace and drop redundant auto-generated titles."""
-    if not isinstance(node, dict):
-        return node, False
-    out: dict[str, Any] = {}
-    changed = False
-    prop_norm = _NORM_ALNUM_RE.sub("", prop_name.lower()) if prop_name else ""
-    for k, v in node.items():
-        if k == "$comment":
-            changed = True
-            continue
-        if k == "title" and prop_norm and isinstance(v, str):
-            if _NORM_ALNUM_RE.sub("", v.lower()) == prop_norm:
-                changed = True
-                continue
-        if k == "description" and isinstance(v, str):
-            compact = " ".join(v.split())
-            if not compact:
-                changed = True
-                continue
-            if compact != v:
-                out[k] = compact
-                changed = True
-                continue
-        elif k == "properties" and isinstance(v, dict):
-            new_props: dict[str, Any] = {}
-            props_changed = False
-            for pk, pv in v.items():
-                nv, nc = _minify_schema_node(pv, prop_name=str(pk))
-                new_props[pk] = nv
-                if nc:
-                    props_changed = True
-            if props_changed:
-                out[k] = new_props
-                changed = True
-                continue
-        elif k in {"items", "additionalProperties"} and isinstance(v, dict):
-            nv, nc = _minify_schema_node(v)
-            if nc:
-                out[k] = nv
-                changed = True
-                continue
-        elif k in {"anyOf", "oneOf", "allOf"} and isinstance(v, list):
-            new_list: list[Any] = []
-            list_changed = False
-            for item in v:
-                ni, ic = _minify_schema_node(item)
-                new_list.append(ni)
-                if ic:
-                    list_changed = True
-            if list_changed:
-                out[k] = new_list
-                changed = True
-                continue
-        out[k] = v
-    return (out, True) if changed else (node, False)
-
-
-def minify_tools(tools: Any) -> tuple[Any, int, int]:
-    """Deterministically compact tool descriptions and JSON parameter schemas."""
-    if not isinstance(tools, list):
-        raw_chars = len(_dumps(tools))
-        return tools, raw_chars, raw_chars
-    raw_chars = len(_dumps(tools))
-    changed = False
-    new_tools: list[Any] = []
-    for entry in tools:
-        if not isinstance(entry, dict) or not isinstance(entry.get("functionDeclarations"), list):
-            new_tools.append(entry)
-            continue
-        new_decls: list[Any] = []
-        entry_changed = False
-        for decl in entry["functionDeclarations"]:
-            if not isinstance(decl, dict):
-                new_decls.append(decl)
-                continue
-            new_decl = dict(decl)
-            decl_changed = False
-            desc = decl.get("description")
-            if isinstance(desc, str):
-                trimmed = _minify_prose(desc)
-                if trimmed != desc:
-                    new_decl["description"] = trimmed
-                    decl_changed = True
-            for schema_key in ("parameters", "parametersJsonSchema"):
-                schema_val = decl.get(schema_key)
-                if isinstance(schema_val, dict):
-                    new_schema, sc = _minify_schema_node(schema_val)
-                    if sc:
-                        new_decl[schema_key] = new_schema
-                        decl_changed = True
-            if decl_changed:
-                entry_changed = True
-                new_decls.append(new_decl)
-            else:
-                new_decls.append(decl)
-        if entry_changed:
-            changed = True
-            new_tools.append({**entry, "functionDeclarations": new_decls})
-        else:
-            new_tools.append(entry)
-    if not changed:
-        return tools, raw_chars, raw_chars
-    out_chars = len(_dumps(new_tools))
-    if out_chars >= raw_chars:
-        return tools, raw_chars, raw_chars
-    return new_tools, raw_chars, out_chars
-
-
-def minify_static_context(
-    wrapper: dict[str, Any],
-    *,
-    min_savings_chars: int = 64,
-) -> dict[str, Any]:
-    """Deterministically minify static `tools` and `systemInstruction` on a request wrapper."""
-    tools_saved = 0
-    sys_saved = 0
-    raw_total = 0
-    out_total = 0
-
-    if "tools" in wrapper:
-        new_tools, t_raw, t_out = minify_tools(wrapper["tools"])
-        raw_total += t_raw
-        if t_raw - t_out >= min_savings_chars or (min_savings_chars == 0 and t_out < t_raw):
-            wrapper["tools"] = new_tools
-            tools_saved = t_raw - t_out
-            out_total += t_out
-        else:
-            out_total += t_raw
-
-    if "systemInstruction" in wrapper:
-        new_sys, s_raw, s_out = minify_system_instruction(wrapper["systemInstruction"])
-        raw_total += s_raw
-        if s_raw - s_out >= min_savings_chars or (min_savings_chars == 0 and s_out < s_raw):
-            wrapper["systemInstruction"] = new_sys
-            sys_saved = s_raw - s_out
-            out_total += s_out
-        else:
-            out_total += s_raw
-
-    return {
-        "minified": (tools_saved + sys_saved) > 0,
-        "raw_chars": raw_total,
-        "out_chars": out_total,
-        "tools_saved_chars": tools_saved,
-        "sys_saved_chars": sys_saved,
-    }
-
-
-DEFAULT_HELPER_MAX_BYTES = 3_000
+DEFAULT_HELPER_MAX_BYTES = 6_144
 
 
 def condense_helper_contents(

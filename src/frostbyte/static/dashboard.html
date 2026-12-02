@@ -1260,12 +1260,6 @@
           <span id="usage-count" class="panel-meta">0 turns</span>
         </div>
         <div class="toolbar">
-          <div class="chip-group" role="group" aria-label="Filter usage time window">
-            <button type="button" class="chip active" data-since="all" aria-pressed="true" onclick="setUsageSince('all', this)">All Time</button>
-            <button type="button" class="chip" data-since="today" aria-pressed="false" onclick="setUsageSince('today', this)">Today</button>
-            <button type="button" class="chip" data-since="restart" aria-pressed="false" onclick="setUsageSince('restart', this)">Since Restart</button>
-            <button type="button" class="chip" data-since="1h" aria-pressed="false" onclick="setUsageSince('1h', this)">1h</button>
-          </div>
           <div class="chip-group" role="group" aria-label="Filter usage model scope">
             <button type="button" class="chip active" data-usage="main" aria-pressed="true" onclick="setUsageScope('main', this)">Main Model</button>
             <button type="button" class="chip" data-usage="all" aria-pressed="false" onclick="setUsageScope('all', this)">All (+Helper)</button>
@@ -1453,7 +1447,6 @@ let autoRefresh = true;
 let cliModeFilter = 'all';
 let logModeFilter = 'all';
 let usageScopeFilter = 'main';
-let usageTimeFilter = 'all';
 let activeTab = 'overview';
 let latestData = null;
 let plainLogLines = [];
@@ -1560,7 +1553,7 @@ async function refreshNow() {
   const statusEl = document.getElementById('last-updated');
   ico.classList.add('spin');
   try {
-    const res = await fetch('/api/metrics?since=' + encodeURIComponent(usageTimeFilter), { cache: 'no-store' });
+    const res = await fetch('/api/metrics', { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     latestData = data;
@@ -1714,16 +1707,6 @@ function setUsageScope(scope, el) {
     c.setAttribute('aria-pressed', String(active));
   });
   if (latestData) renderOutputUsage(latestData);
-}
-
-function setUsageSince(since, el) {
-  usageTimeFilter = since;
-  document.querySelectorAll('.chip[data-since]').forEach(c => {
-    const active = c === el;
-    c.classList.toggle('active', active);
-    c.setAttribute('aria-pressed', String(active));
-  });
-  refreshNow();
 }
 
 function toggleLogWrap() {
@@ -1924,13 +1907,9 @@ function renderOutputUsage(d) {
   const mainTurns = Number(mainU.turns || 0);
   const helperTurns = Number(outU.helper_turns || 0);
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
-  const sinceLabel = outU.since && outU.since !== 'all'
-    ? ` · ${outU.since}${outU.since_ts ? ' (' + shortTime(outU.since_ts) + ')' : ''}`
-    : '';
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
-    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '') +
-    sinceLabel;
+    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '');
 
   document.getElementById('u-output-tok').textContent =
     `${fmtNum(stat.output_tokens || 0)} (${fmtNum(stat.candidates_tokens || 0)} text)`;

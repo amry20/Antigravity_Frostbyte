@@ -24,7 +24,6 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_CALL_ARG_TIER,
     DEFAULT_COMPACT_MIN_CHARS,
     DEFAULT_COMPACT_MIN_MESSAGES,
-    DEFAULT_COMPACT_MIN_SIG_CHARS,
     DEFAULT_COMPACT_SUMMARY_BUDGET,
     DEFAULT_EXTEND_FORCE_CHARS,
     DEFAULT_EXTEND_MIN,
@@ -40,16 +39,13 @@ from frostbyte.mitm_summarizer import (
     PrefixRewriter,
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
-    condense_checkpoint_contents,
     condense_helper_contents,
     measure_contents_breakdown,
-    minify_static_context,
 )
 from frostbyte.mitm_telemetry import (
     SHAPING_CONFIG_FILENAME,
     SSEUsageCollector,
     classify_turn_kind,
-    compute_session_key,
     default_shaping_config,
     guard_native_checkpoint_request,
     hash_context_config,
@@ -107,15 +103,6 @@ class FrostByteMitmAddon:
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"
         self._mitm_dir = d
-        self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "mitm_session.json").write_text(
-                json.dumps({"started_at": self.started_at, "pid": os.getpid()}),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
         self._shaping_defaults = default_shaping_config()
         self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
         self._shaping_cfg_mtime: float = -1.0
@@ -124,18 +111,13 @@ class FrostByteMitmAddon:
         self._compact_disabled_reason = ""
         self._helper_disabled_reason = ""
         self._helper_shaping_disabled_reason = ""
-        self._checkpoint_disabled_reason = ""
         self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
         self.helper_thinking_shape = (
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
         )
-        self.checkpoint_condense = (
-            os.environ.get("FROSTBYTE_MITM_CHECKPOINT_CONDENSE", "1").strip().lower() in {"1", "true", "yes", "on"}
-        )
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_inflight: set[str] = set()
         self._llm_compact_done: set[str] = set()
-        self._session_thinking_pins: dict[str, dict] = {}
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -160,7 +142,6 @@ class FrostByteMitmAddon:
         self._shaping_cfg_mtime = mtime
         cfg = load_shaping_config(self._mitm_dir, defaults=self._shaping_defaults)
         self.adaptive_thinking = bool(cfg["adaptive_thinking"])
-        self.pin_thinking_level = bool(cfg.get("pin_thinking_level", True))
         self.routine_thinking_level = str(cfg["routine_thinking_level"])
         self.routine_thinking_budget = int(cfg["routine_thinking_budget"])
         self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
@@ -171,7 +152,6 @@ class FrostByteMitmAddon:
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
-        self.compact_min_sig_chars = int(cfg.get("compact_min_sig_chars", DEFAULT_COMPACT_MIN_SIG_CHARS))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.native_checkpoint_max_tokens = int(cfg.get("native_checkpoint_max_tokens", 0))
         self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
@@ -190,55 +170,6 @@ class FrostByteMitmAddon:
 
     def _record_usage(self, entry: dict) -> None:
         self._append_jsonl(self.usage_path, entry)
-
-    def _record_one_shot_rewrite(
-        self,
-        flow: http.HTTPFlow,
-        *,
-        host: str,
-        path: str,
-        messages: int,
-        raw_chars: int,
-        out_chars: int,
-        context_config_hash: str,
-        kind: str,
-        model_name: str,
-    ) -> None:
-        """Record stats, debug line, and ledger entry for one-shot helper/checkpoint condensation."""
-        flow.metadata["frostbyte_mitm"] = True
-        self.stats["requests"] += 1
-        self.stats["rewritten"] += 1
-        self.stats["raw_chars"] += raw_chars
-        self.stats["out_chars"] += out_chars
-        self._debug(flow, f"condensed {kind} ({model_name or '-'}): {raw_chars}->{out_chars} chars")
-        self._record({
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "host": host,
-            "path": path.split("?")[0],
-            "messages": messages,
-            "boundary": 0,
-            "fresh": False,
-            "extended": False,
-            "raw_chars": raw_chars,
-            "out_chars": out_chars,
-            "prefix_saved_chars": 0,
-            "tail_rewritten": False,
-            "tail_raw_chars": 0,
-            "tail_out_chars": 0,
-            "legacy_latest_restored": False,
-            "context_config_hash": context_config_hash,
-            "thought_signature_chars": 0,
-            "thought_signature_count": 0,
-            "thought_text_chars": 0,
-            "compacted": False,
-            "compact_fresh": False,
-            "compact_extended": False,
-            "compact_boundary": 0,
-            "compact_raw_chars": 0,
-            "compact_out_chars": 0,
-            "helper_condensed": kind == "helper",
-            "checkpoint_condensed": kind == "checkpoint",
-        })
 
     def _log_debug(self, msg: str) -> None:
         try:
@@ -310,8 +241,7 @@ class FrostByteMitmAddon:
         )
         model_forced = bool(cp_guard["forced"])
         model_name = str(cp_guard["model"] or body.get("model") or wrapper.get("model") or "")
-        is_checkpoint = bool(cp_guard["is_checkpoint"])
-        if is_checkpoint:
+        if cp_guard["is_checkpoint"]:
             if model_forced:
                 self._debug(
                     flow,
@@ -319,10 +249,7 @@ class FrostByteMitmAddon:
                 )
             else:
                 self._debug(flow, f"NATIVE-CHECKPOINT-CALL model={model_name or '-'!r} (ok)")
-        is_helper = (not is_checkpoint) and is_ide_helper_turn(
-            len(contents), model_name, gen_cfg_before["thinking_level"]
-        )
-        session_key = "" if (is_helper or is_checkpoint) else compute_session_key(wrapper, contents, model=model_name)
+        is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_before["thinking_level"])
         self._debug(
             flow,
             f"model={model_name or '-'} helper={is_helper} gen_cfg keys={gen_cfg_before['keys']} "
@@ -361,23 +288,10 @@ class FrostByteMitmAddon:
                 routine_thinking_level=self.routine_thinking_level,
                 thinking_budget_cap=self.thinking_budget_cap,
                 max_output_tokens_cap=self.max_output_tokens_cap,
-                session_key=session_key,
-                session_pins=self._session_thinking_pins,
-                pin_thinking_level=self.pin_thinking_level,
             )
             if shaping["shaped"]:
                 self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
-        static_min = (
-            minify_static_context(wrapper)
-            if not self._shaping_disabled_reason
-            else {"minified": False, "tools_saved_chars": 0, "sys_saved_chars": 0}
-        )
-        if static_min["minified"]:
-            self._debug(
-                flow,
-                f"minified static context (tools=-{static_min['tools_saved_chars']}c, sys=-{static_min['sys_saved_chars']}c)",
-            )
         context_config_hash = hash_context_config(wrapper)
         context_parts = hash_context_parts(wrapper)
         cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
@@ -390,7 +304,6 @@ class FrostByteMitmAddon:
         )
 
         helper_condensed = False
-        checkpoint_condensed = False
         if is_helper:
             rewritten_applied = False
             if self.helper_max_bytes > 0 and not self._helper_disabled_reason:
@@ -401,40 +314,41 @@ class FrostByteMitmAddon:
                     wrapper["contents"] = new_contents
                     rewritten_applied = True
                     helper_condensed = True
-                    self._record_one_shot_rewrite(
-                        flow,
-                        host=host,
-                        path=path,
-                        messages=len(contents),
-                        raw_chars=h_raw,
-                        out_chars=h_out,
-                        context_config_hash=context_config_hash,
-                        kind="helper",
-                        model_name=model_name,
-                    )
+                    flow.metadata["frostbyte_mitm"] = True
+                    self.stats["requests"] += 1
+                    self.stats["rewritten"] += 1
+                    self.stats["raw_chars"] += h_raw
+                    self.stats["out_chars"] += h_out
+                    self._debug(flow, f"condensed helper ({model_name or '-'}): {h_raw}->{h_out} chars")
+                    self._record({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "host": host,
+                        "path": path.split("?")[0],
+                        "messages": len(contents),
+                        "boundary": 0,
+                        "fresh": False,
+                        "extended": False,
+                        "raw_chars": h_raw,
+                        "out_chars": h_out,
+                        "prefix_saved_chars": 0,
+                        "tail_rewritten": False,
+                        "tail_raw_chars": 0,
+                        "tail_out_chars": 0,
+                        "legacy_latest_restored": False,
+                        "context_config_hash": context_config_hash,
+                        "thought_signature_chars": 0,
+                        "thought_signature_count": 0,
+                        "thought_text_chars": 0,
+                        "compacted": False,
+                        "compact_fresh": False,
+                        "compact_extended": False,
+                        "compact_boundary": 0,
+                        "compact_raw_chars": 0,
+                        "compact_out_chars": 0,
+                        "helper_condensed": True,
+                    })
             if not rewritten_applied:
                 self._debug(flow, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
-        elif is_checkpoint:
-            rewritten_applied = False
-            if self.checkpoint_condense and not self._checkpoint_disabled_reason:
-                new_contents, c_raw, c_out = condense_checkpoint_contents(contents)
-                if c_raw > c_out:
-                    wrapper["contents"] = new_contents
-                    rewritten_applied = True
-                    checkpoint_condensed = True
-                    self._record_one_shot_rewrite(
-                        flow,
-                        host=host,
-                        path=path,
-                        messages=len(contents),
-                        raw_chars=c_raw,
-                        out_chars=c_out,
-                        context_config_hash=context_config_hash,
-                        kind="checkpoint",
-                        model_name=model_name,
-                    )
-            if not rewritten_applied:
-                self._debug(flow, f"skipped (checkpoint, n={len(contents)}, bytes={req_bytes})")
         else:
             priority = self.compactor_priority
             auto_compact_active = (
@@ -448,11 +362,6 @@ class FrostByteMitmAddon:
             eff_min_chars = (
                 max(self.compact_min_chars, 400_000) if priority == "native_first" else self.compact_min_chars
             )
-            eff_min_sig_chars = (
-                max(self.compact_min_sig_chars, 120_000)
-                if priority == "native_first" and self.compact_min_sig_chars > 0
-                else self.compact_min_sig_chars
-            )
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,
@@ -460,7 +369,6 @@ class FrostByteMitmAddon:
                 context_config_hash=context_config_hash,
                 compact_min_messages=eff_min_messages,
                 compact_min_chars=eff_min_chars,
-                compact_min_sig_chars=eff_min_sig_chars,
                 compact_summary_budget=self.compact_summary_budget,
             )
             rewritten_applied = not result.get("skipped")
@@ -546,7 +454,7 @@ class FrostByteMitmAddon:
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
 
-        if rewritten_applied or shaping["shaped"] or model_forced or static_min["minified"]:
+        if rewritten_applied or shaping["shaped"] or model_forced:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
         flow.metadata["frostbyte_req"] = {
@@ -554,12 +462,10 @@ class FrostByteMitmAddon:
             "host": host,
             "path": path.split("?")[0],
             "model": model_name,
-            "session_key": session_key,
             "is_helper": is_helper,
-            "is_checkpoint": is_checkpoint,
             "messages": len(contents),
             "req_bytes": req_bytes,
-            "turn_kind": "checkpoint" if is_checkpoint else shaping["turn_kind"],
+            "turn_kind": shaping["turn_kind"],
             "budget_shaped": shaping["shaped"],
             "shaping_reason": shaping["reason"],
             "thinking_budget_req": shaping["thinking_budget"],
@@ -567,7 +473,6 @@ class FrostByteMitmAddon:
             "max_output_tokens_req": shaping["max_output_tokens"],
             "mitm_rewritten": rewritten_applied,
             "helper_condensed": helper_condensed,
-            "checkpoint_condensed": checkpoint_condensed,
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
             "thought_signature_chars": breakdown["thought_signature_chars"],
@@ -643,9 +548,6 @@ class FrostByteMitmAddon:
         if req_meta.get("helper_condensed") and status_code == 400 and not (req_meta.get("is_helper") and req_meta.get("budget_shaped")) and not self._helper_disabled_reason:
             self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
             self._debug(flow, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
-        if req_meta.get("checkpoint_condensed") and status_code == 400 and not req_meta.get("budget_shaped") and not self._checkpoint_disabled_reason:
-            self._checkpoint_disabled_reason = f"upstream 400 on checkpoint condense ({req_meta.get('model') or '-'})"
-            self._debug(flow, f"AUTO-DISABLED checkpoint condense: {self._checkpoint_disabled_reason}")
 
         entry = {
             "ts": req_meta["ts"],
@@ -653,7 +555,6 @@ class FrostByteMitmAddon:
             "path": req_meta["path"],
             "model": usage.get("model_version") or req_meta["model"],
             "is_helper": bool(req_meta.get("is_helper")),
-            "is_checkpoint": bool(req_meta.get("is_checkpoint")),
             "status_code": status_code,
             "elapsed_ms": elapsed_ms,
             "messages": req_meta["messages"],
@@ -670,7 +571,7 @@ class FrostByteMitmAddon:
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],
             **{k: req_meta.get(k) for k in (
-                "session_key", "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
             )},
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage["cached_tokens"],

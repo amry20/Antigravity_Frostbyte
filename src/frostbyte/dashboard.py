@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import socket
 import webbrowser
-from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import Config
@@ -62,88 +60,11 @@ def _read_tail_lines(path: Path, limit: int = 30) -> list[str]:
     return lines[-limit:]
 
 
-def _parse_iso_epoch(ts: Any) -> float | None:
-    """Parse an ISO-8601 timestamp (including trailing 'Z') into POSIX epoch seconds."""
-    if not isinstance(ts, str):
-        return None
-    raw = ts.strip()
-    if not raw:
-        return None
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
-def _load_mitm_session(m_dir: Path) -> dict[str, Any]:
-    path = m_dir / "mitm_session.json"
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _resolve_since_cutoff(
-    since: str | None,
-    *,
-    session_info: dict[str, Any],
-) -> tuple[str, float | None, str | None]:
-    """Resolve a ``since`` filter ('all', 'today', 'restart', '1h', '24h', or ISO ts)."""
-    mode = (since or "").strip()
-    if not mode or mode.lower() == "all":
-        return "all", None, None
-
-    low = mode.lower()
-    if low == "restart":
-        started = session_info.get("started_at")
-        ep = _parse_iso_epoch(started)
-        return ("restart", ep, str(started)) if ep is not None else ("restart", None, None)
-
-    if low == "today":
-        local_midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-        return (
-            "today",
-            local_midnight.timestamp(),
-            local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        )
-
-    if low in {"1h", "24h"}:
-        hours = 1 if low == "1h" else 24
-        cutoff_ep = datetime.now(timezone.utc).timestamp() - (hours * 3600)
-        cutoff_iso = datetime.fromtimestamp(cutoff_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return low, cutoff_ep, cutoff_iso
-
-    ep = _parse_iso_epoch(mode)
-    if ep is not None:
-        return mode, ep, mode
-    return "all", None, None
-
-
-def _filter_events_since(events: list[dict[str, Any]], cutoff_epoch: float | None) -> list[dict[str, Any]]:
-    if cutoff_epoch is None:
-        return events
-    filtered: list[dict[str, Any]] = []
-    for ev in events:
-        ep = _parse_iso_epoch(ev.get("ts"))
-        if ep is not None and ep >= cutoff_epoch:
-            filtered.append(ev)
-    return filtered
-
-
 def collect_metrics(
     config: Config,
     *,
     mitm_dir: Path | None = None,
     mitm_port: int = 8082,
-    since: str | None = None,
 ) -> dict[str, Any]:
     """Collect CLI ledger, MITM proxy ledger/debug, and runtime health metrics."""
     ledger = SavingsLedger(config.ledger_path)
@@ -152,10 +73,7 @@ def collect_metrics(
     recent_cli = list(reversed(cli_events[-25:]))
 
     m_dir = mitm_dir or (config.data_dir / "mitm")
-    session_info = _load_mitm_session(m_dir)
-    since_mode, cutoff_epoch, cutoff_iso = _resolve_since_cutoff(since, session_info=session_info)
-
-    mitm_events = _filter_events_since(_read_jsonl(m_dir / "ledger.jsonl"), cutoff_epoch)
+    mitm_events = _read_jsonl(m_dir / "ledger.jsonl")
     mitm_raw_chars = sum(int(ev.get("raw_chars", 0)) for ev in mitm_events)
     mitm_out_chars = sum(int(ev.get("out_chars", 0)) for ev in mitm_events)
     mitm_tail_raw_chars = sum(int(ev.get("tail_raw_chars", 0)) for ev in mitm_events)
@@ -185,7 +103,7 @@ def collect_metrics(
     mitm_thought_sig_chars_latest = sig_values[-1] if sig_values else 0
     mitm_thought_sig_chars_max = max(sig_values) if sig_values else 0
 
-    usage_events = _filter_events_since(_read_jsonl(m_dir / "usage.jsonl"), cutoff_epoch)
+    usage_events = _read_jsonl(m_dir / "usage.jsonl")
     u_turns = len(usage_events)
     u_prompt = 0
     u_cached = 0
@@ -292,7 +210,6 @@ def collect_metrics(
         "runtime": {
             "mitm_active": _is_port_open("127.0.0.1", mitm_port),
             "mitm_port": mitm_port,
-            "mitm_started_at": session_info.get("started_at"),
             "plugin_installed": plugin_installed,
             "plugin_healthy": plugin_installed and len(plugin_issues) == 0,
             "plugin_issues": plugin_issues,
@@ -355,8 +272,6 @@ def collect_metrics(
                     "cache_hit_pct": round((m_cached / m_prompt) * 100.0, 1) if m_prompt > 0 else 0.0,
                 },
                 "shaping_config": shaping_cfg,
-                "since": since_mode,
-                "since_ts": cutoff_iso,
                 "recent": list(reversed(annotated_usage[-40:])),
             },
         },
@@ -392,15 +307,12 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             )
 
         def do_GET(self) -> None:  # noqa: N802
-            parsed = urlsplit(self.path)
-            path = parsed.path
+            path = self.path.split("?", 1)[0]
             if path in {"/", "/index.html"}:
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_dashboard_html().encode("utf-8"))
                 return
             if path == "/api/metrics":
-                qs = parse_qs(parsed.query)
-                since = (qs.get("since") or [None])[0]
-                payload = collect_metrics(config, mitm_dir=m_dir, mitm_port=mitm_port, since=since)
+                payload = collect_metrics(config, mitm_dir=m_dir, mitm_port=mitm_port)
                 self._send_json(HTTPStatus.OK, payload)
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
@@ -427,7 +339,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             if not isinstance(body, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
                 return
-            for bool_key in ("adaptive_thinking", "pin_thinking_level", "auto_compact"):
+            for bool_key in ("adaptive_thinking", "auto_compact"):
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
                     return
@@ -482,7 +394,6 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             native_bounds = {
                 "native_checkpoint_max_tokens": 16_000,
                 "native_checkpoint_token_threshold": 8_000,
-                "compact_min_sig_chars": 5_000,
             }
             for int_key, minimum in native_bounds.items():
                 if int_key in body:

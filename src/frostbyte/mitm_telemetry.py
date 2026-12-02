@@ -66,25 +66,6 @@ def hash_context_parts(wrapper: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def compute_session_key(wrapper: dict[str, Any], contents: list[Any], *, model: str = "") -> str:
-    """Compute a stable 16-char conversation session fingerprint without storing prompt text.
-
-    Anchored on normalized model name, system/tool context config hash (excluding
-    ``generationConfig``), and the serialized first message ``contents[0]``.
-    """
-    first_msg = contents[0] if isinstance(contents, list) and contents else None
-    payload = {
-        "model": (model or "").strip().lower(),
-        "ctx": hash_context_config(wrapper) if isinstance(wrapper, dict) else "",
-        "first": first_msg,
-    }
-    try:
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    except (TypeError, ValueError):
-        encoded = f"{payload['model']}|{payload['ctx']}|{len(contents) if isinstance(contents, list) else 0}"
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
-
-
 def _unwrap_response(payload: dict[str, Any]) -> dict[str, Any]:
     inner = payload.get("response")
     return inner if isinstance(inner, dict) else payload
@@ -347,16 +328,10 @@ def shape_generation_config(
     routine_thinking_level: str = "LOW",
     thinking_budget_cap: int = 0,
     max_output_tokens_cap: int = 0,
-    session_key: str = "",
-    session_pins: dict[str, dict[str, Any]] | None = None,
-    pin_thinking_level: bool = False,
-    max_session_pins: int = 256,
 ) -> dict[str, Any]:
     """Optionally cap thinking/output budgets on ``wrapper['generationConfig']`` without touching ``contents``.
 
-    When ``pin_thinking_level`` is enabled with a ``session_key`` and ``session_pins`` store,
-    the session's initial ``thinkingConfig`` (``thinkingLevel`` / ``thinkingBudget``) is pinned
-    across all turns of that session to prevent mid-session prompt-cache invalidation.
+    Disabled (no-op) unless ``adaptive_thinking`` or a positive cap is configured.
     """
     turn_kind = classify_turn_kind(contents)
     info = inspect_generation_config(wrapper)
@@ -378,77 +353,41 @@ def shape_generation_config(
     has_tc = isinstance(tc, dict)
     tc_dict = dict(tc) if has_tc else {}
 
-    pin_active = bool(pin_thinking_level and session_pins is not None and session_key)
-    pinned = session_pins.get(session_key) if pin_active else None
+    # 1. Thinking budget / level shaping
+    target_budget: int | None = None
+    if thinking_budget_cap > 0:
+        target_budget = thinking_budget_cap
+    if adaptive_thinking and turn_kind == "routine_tool" and routine_thinking_budget > 0:
+        if has_tc or thinking_budget_cap > 0:
+            target_budget = (
+                min(target_budget, routine_thinking_budget)
+                if target_budget is not None
+                else routine_thinking_budget
+            )
+
+    target_level = (routine_thinking_level or "LOW").strip().upper()
+    if target_level not in _THINKING_LEVEL_RANK:
+        target_level = "LOW"
 
     cur_budget = tc_dict.get("thinkingBudget")
     cur_level = tc_dict.get("thinkingLevel")
-
-    # 1. Thinking budget / level shaping (or session-pinned lock to preserve server prompt cache)
-    if pinned is not None:
-        pinned_level = pinned.get("thinking_level")
-        pinned_budget = pinned.get("thinking_budget")
-        if isinstance(pinned_level, str) and isinstance(cur_level, str):
-            cur_upper = cur_level.strip().upper()
-            if cur_upper != pinned_level:
-                tc_dict["thinkingLevel"] = pinned_level
-                reasons.append(f"pinThinkingLevel:{cur_upper}->{pinned_level}")
-                gc_dict["thinkingConfig"] = tc_dict
-        if isinstance(pinned_budget, int) and isinstance(cur_budget, int) and not isinstance(cur_budget, bool):
-            if cur_budget != pinned_budget:
-                tc_dict["thinkingBudget"] = pinned_budget
-                reasons.append(f"pinThinkingBudget:{cur_budget}->{pinned_budget}")
-                gc_dict["thinkingConfig"] = tc_dict
-    else:
-        target_budget: int | None = None
-        if thinking_budget_cap > 0:
-            target_budget = thinking_budget_cap
-        if adaptive_thinking and turn_kind == "routine_tool" and routine_thinking_budget > 0:
-            if has_tc or thinking_budget_cap > 0:
-                target_budget = (
-                    min(target_budget, routine_thinking_budget)
-                    if target_budget is not None
-                    else routine_thinking_budget
-                )
-
-        target_level = (routine_thinking_level or "LOW").strip().upper()
-        if target_level not in _THINKING_LEVEL_RANK:
-            target_level = "LOW"
-
-        if isinstance(cur_level, str) and adaptive_thinking and turn_kind == "routine_tool":
-            cur_upper = cur_level.strip().upper()
-            if cur_upper in _THINKING_LEVEL_RANK and _THINKING_LEVEL_RANK[cur_upper] > _THINKING_LEVEL_RANK[target_level]:
-                tc_dict["thinkingLevel"] = target_level
-                reasons.append(f"thinkingLevel:{cur_upper}->{target_level}")
-                gc_dict["thinkingConfig"] = tc_dict
-        elif target_budget is not None:
-            if isinstance(cur_budget, int):
-                if cur_budget > target_budget:
-                    tc_dict["thinkingBudget"] = target_budget
-                    reasons.append(f"thinkingBudget:{cur_budget}->{target_budget}")
-            elif not isinstance(cur_level, str):
+    if isinstance(cur_level, str) and adaptive_thinking and turn_kind == "routine_tool":
+        cur_upper = cur_level.strip().upper()
+        if cur_upper in _THINKING_LEVEL_RANK and _THINKING_LEVEL_RANK[cur_upper] > _THINKING_LEVEL_RANK[target_level]:
+            tc_dict["thinkingLevel"] = target_level
+            reasons.append(f"thinkingLevel:{cur_upper}->{target_level}")
+            gc_dict["thinkingConfig"] = tc_dict
+    elif target_budget is not None:
+        if isinstance(cur_budget, int):
+            if cur_budget > target_budget:
                 tc_dict["thinkingBudget"] = target_budget
-                reasons.append(f"thinkingBudget:set->{target_budget}")
+                reasons.append(f"thinkingBudget:{cur_budget}->{target_budget}")
+        elif not isinstance(cur_level, str):
+            tc_dict["thinkingBudget"] = target_budget
+            reasons.append(f"thinkingBudget:set->{target_budget}")
 
-            if reasons:
-                gc_dict["thinkingConfig"] = tc_dict
-
-    if pin_active:
-        if pinned is None:
-            pin_entry: dict[str, Any] = {}
-            final_level = tc_dict.get("thinkingLevel")
-            final_budget = tc_dict.get("thinkingBudget")
-            if isinstance(final_level, str) and final_level.strip():
-                pin_entry["thinking_level"] = final_level.strip().upper()
-            if isinstance(final_budget, int) and not isinstance(final_budget, bool):
-                pin_entry["thinking_budget"] = final_budget
-            if pin_entry:
-                if len(session_pins) >= max(1, max_session_pins):
-                    oldest_key = next(iter(session_pins))
-                    session_pins.pop(oldest_key, None)
-                session_pins[session_key] = pin_entry
-        else:
-            session_pins[session_key] = session_pins.pop(session_key)
+        if reasons:
+            gc_dict["thinkingConfig"] = tc_dict
 
     # 2. Max output tokens guardrail (only caps requests that already specify a higher limit)
     if max_output_tokens_cap > 0:
@@ -528,10 +467,6 @@ def default_shaping_config() -> dict[str, Any]:
         # measurably busts the server prompt cache (see tools/analyze_cache.py).
         "adaptive_thinking": os.environ.get("FROSTBYTE_MITM_ADAPTIVE_THINKING", "0").strip().lower()
         in {"1", "true", "yes", "on"},
-        # ON by default: pins each session's initial thinkingLevel/thinkingBudget so
-        # mid-session shifts do not invalidate the cached conversation prefix.
-        "pin_thinking_level": os.environ.get("FROSTBYTE_MITM_PIN_THINKING_LEVEL", "1").strip().lower()
-        in {"1", "true", "yes", "on"},
         "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
         "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "4096")),
@@ -551,14 +486,9 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-3.5-flash-lite").strip()
         or "gemini-3.5-flash-lite",
-        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "36"))),
-        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "96000"))),
-        "compact_min_sig_chars": (
-            0
-            if int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_SIG_CHARS", "30000")) <= 0
-            else max(5_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_SIG_CHARS", "30000")))
-        ),
-        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "3500"))),
+        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "56"))),
+        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "160000"))),
+        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "5000"))),
         "native_checkpoint_max_tokens": max(
             0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "0"))
         ),
@@ -575,8 +505,6 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     cfg = dict(base)
     if isinstance(raw.get("adaptive_thinking"), bool):
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
-    if isinstance(raw.get("pin_thinking_level"), bool):
-        cfg["pin_thinking_level"] = raw["pin_thinking_level"]
     if isinstance(raw.get("auto_compact"), bool):
         cfg["auto_compact"] = raw["auto_compact"]
     priority = raw.get("compactor_priority")
@@ -613,7 +541,6 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     native_bounds = {
         "native_checkpoint_max_tokens": 16_000,
         "native_checkpoint_token_threshold": 8_000,
-        "compact_min_sig_chars": 5_000,
     }
     for int_key, minimum in native_bounds.items():
         val = raw.get(int_key)

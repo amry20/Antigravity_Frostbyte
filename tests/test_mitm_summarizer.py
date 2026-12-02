@@ -15,14 +15,10 @@ from frostbyte.mitm_summarizer import (
     build_compaction_pair,
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
-    condense_checkpoint_contents,
     condense_helper_contents,
     is_fresh_user_text_turn,
     measure_contents_breakdown,
     measure_reread_rate,
-    minify_static_context,
-    minify_system_instruction,
-    minify_tools,
     prefix_hashes,
     select_key_lines,
     summarize_segment,
@@ -328,8 +324,8 @@ class TestPrefixStability(unittest.TestCase):
     def test_tail_eager_min_chars_preserves_medium_responses_and_zero_disables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rw_default = self._rewriter(tmp, min_messages=3, tail_keep=2)
-            medium = "\n".join(f"line {i}: " + "x" * 40 for i in range(200))
-            huge = "\n".join(f"line {i}: " + "x" * 40 for i in range(500)) + "\nAssertionError: fail"
+            medium = "\n".join(f"line {i}: " + "x" * 40 for i in range(100))
+            huge = "\n".join(f"line {i}: " + "x" * 40 for i in range(300)) + "\nAssertionError: fail"
             hist_med = [
                 {"role": "user", "parts": [{"text": "Run"}]},
                 {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "t"}}}]},
@@ -703,7 +699,7 @@ class TestAutoCompactV2(unittest.TestCase):
             pair_snapshot = json.dumps(out1[:2])
 
             # Subsequent tool loop turns reuse frozen Epoch 1 verbatim and condense post-epoch noisy run_command
-            big_noise = "\n".join(f"log line {k}: compiling step_module" for k in range(600)) + "\nAssertionError: boom"
+            big_noise = "\n".join(f"log line {k}: compiling step_module" for k in range(400)) + "\nAssertionError: boom"
             step2 = fresh_req + [
                 {"role": "model", "parts": [{"thoughtSignature": "sig_new", "functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}}]},
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big_noise}}}]},
@@ -981,320 +977,7 @@ class TestAutoCompactV2(unittest.TestCase):
         med = [{"role": "user", "parts": [{"text": head + middle + tail}]}]
         out_m, raw_m, outc_m = condense_helper_contents(med)
         self.assertGreater(raw_m - outc_m, 1_024)
-        self.assertLessEqual(len(out_m[0]["parts"][0]["text"].encode("utf-8")), 3_000)
-
-    def test_historical_unsigned_thought_prose_pruned_while_signed_and_tail_preserved(self) -> None:
-        long_thought = "Internal step-by-step reasoning... " * 200
-        signed_thought = "Signed reasoning... " * 20
-        msgs = [
-            {"role": "user", "parts": [{"text": "Initial task"}]},
-            {
-                "role": "model",
-                "parts": [
-                    {"thought": True, "text": long_thought},
-                    {"thought": True, "text": signed_thought, "thoughtSignature": "sig_keep"},
-                    {"text": "Done step 1."},
-                ],
-            },
-        ]
-        # Outside tail window (summarize_segment): unsigned thought text pruned, signed kept verbatim
-        out_msgs, raw_c, out_c = summarize_segment(msgs)
-        self.assertLess(out_c, raw_c)
-        model_parts = out_msgs[1]["parts"]
-        self.assertEqual(model_parts[0], {"thought": True, "text": ""})
-        self.assertEqual(model_parts[1], {"thought": True, "text": signed_thought, "thoughtSignature": "sig_keep"})
-        self.assertEqual(model_parts[2], {"text": "Done step 1."})
-
-        # Inside tail window (PrefixRewriter keeps active tail unsigned thought prose intact)
-        with tempfile.TemporaryDirectory() as tmp:
-            rw = PrefixRewriter(FrozenPrefixStore(Path(tmp) / "p.json"), min_messages=4, tail_keep=2, min_chars=1_000)
-            tail_hist = [
-                {"role": "user", "parts": [{"text": "u0"}]},
-                {"role": "model", "parts": [{"thought": True, "text": long_thought}, {"text": "m0 " + "a" * 3000}]},
-                {"role": "user", "parts": [{"text": "u1 " + "b" * 12_000}]},
-                {"role": "model", "parts": [{"thought": True, "text": long_thought}, {"text": "tail answer"}]},
-            ]
-            res = rw.apply(tail_hist)
-            self.assertEqual(res["contents"][1]["parts"][0]["text"], "")
-            self.assertEqual(res["contents"][-1]["parts"][0]["text"], long_thought)
-
-    def test_minify_static_context_determinism_and_schema_safety(self) -> None:
-        wrapper = {
-            "systemInstruction": {
-                "role": "user",
-                "parts": [{"text": "Rule 1   \n\n\n\n  Rule 2\t \r\n\r\n\r\nRule 3   "}],
-            },
-            "tools": [
-                {
-                    "functionDeclarations": [
-                        {
-                            "name": "read_file",
-                            "description": "Read a file from disk.   \n\n\n\nReturns lines.  ",
-                            "parameters": {
-                                "$comment": "internal note",
-                                "type": "object",
-                                "properties": {
-                                    "file_path": {
-                                        "type": "string",
-                                        "title": "File Path",
-                                        "description": "Absolute   path\n\n   to read.",
-                                    },
-                                    "empty_desc": {
-                                        "type": "integer",
-                                        "description": "   \n  ",
-                                    },
-                                },
-                                "required": ["file_path"],
-                            },
-                        }
-                    ]
-                }
-            ],
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-        }
-        res1 = minify_static_context(wrapper, min_savings_chars=0)
-        self.assertTrue(res1["minified"])
-        snap1 = json.dumps(wrapper, sort_keys=True)
-        # Re-running is idempotent and byte-identical (cache stability)
-        res2 = minify_static_context(wrapper, min_savings_chars=0)
-        self.assertFalse(res2["minified"])
-        self.assertEqual(json.dumps(wrapper, sort_keys=True), snap1)
-        self.assertEqual(wrapper["systemInstruction"]["parts"][0]["text"], "Rule 1\n\n  Rule 2\n\nRule 3")
-        decl = wrapper["tools"][0]["functionDeclarations"][0]
-        self.assertEqual(decl["description"], "Read a file from disk.\n\nReturns lines.")
-        props = decl["parameters"]["properties"]
-        self.assertNotIn("$comment", decl["parameters"])
-        self.assertNotIn("title", props["file_path"])
-        self.assertEqual(props["file_path"]["description"], "Absolute path to read.")
-        self.assertNotIn("description", props["empty_desc"])
-        self.assertEqual(decl["parameters"]["required"], ["file_path"])
-
-    def test_strip_non_fc_signatures_in_prefix_keeps_fc_and_tail_sigs(self) -> None:
-        non_fc_sig = "S" * 5000
-        fc_sig = "F" * 4000
-        tail_sig = "T" * 3000
-        hist = [
-            {"role": "user", "parts": [{"text": "Start task"}]},
-            {
-                "role": "model",
-                "parts": [
-                    {"thought": True, "text": "thinking", "thoughtSignature": non_fc_sig},
-                    {"functionCall": {"name": "read_file", "args": {"file_path": "/a.py"}}, "thoughtSignature": fc_sig},
-                ],
-            },
-            {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x" * 2000}}}]},
-            {
-                "role": "model",
-                "parts": [
-                    {"text": "Summary answer", "thoughtSignature": non_fc_sig},
-                    {"thoughtSignature": non_fc_sig},
-                ],
-            },
-            {"role": "user", "parts": [{"text": "Next question"}]},
-            {"role": "model", "parts": [{"text": "Tail reply", "thoughtSignature": tail_sig}]},
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            rw = PrefixRewriter(
-                FrozenPrefixStore(Path(tmp) / "p.json"),
-                min_messages=4,
-                tail_keep=2,
-                min_chars=1_000,
-                min_rewrite_savings_chars=0,
-            )
-            res = rw.apply(hist)
-            self.assertFalse(res.get("skipped"))
-            self.assertGreaterEqual(res["non_fc_sigs_stripped"], 3)
-            out = res["contents"]
-            # Frozen prefix keeps FC signature intact, strips non-FC signatures & omits empty sig-only shell
-            self.assertNotIn("thoughtSignature", out[1]["parts"][0])
-            self.assertEqual(out[1]["parts"][1].get("thoughtSignature"), fc_sig)
-            self.assertEqual(len(out[3]["parts"]), 1)
-            self.assertEqual(out[3]["parts"][0], {"text": "Summary answer"})
-            # Active tail preserves non-FC signature verbatim
-            self.assertEqual(out[-1]["parts"][0].get("thoughtSignature"), tail_sig)
-
-    def test_signature_budget_triggers_auto_compact_and_mid_loop_bypass(self) -> None:
-        sig_chunk = "A" * 6_000
-        hist = [{"role": "user", "parts": [{"text": "Initial prompt"}]}]
-        for i in range(6):
-            hist.append(
-                {
-                    "role": "model",
-                    "parts": [{"functionCall": {"name": "read_file", "args": {"file_path": f"/f{i}.py"}}, "thoughtSignature": sig_chunk}],
-                }
-            )
-            hist.append(
-                {
-                    "role": "user",
-                    "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x" * 2_000}}}],
-                }
-            )
-            hist.append({"role": "model", "parts": [{"text": f"step {i}"}]})
-        # Fresh user turn after 19 messages (< compact_min_messages=100, < compact_min_chars=500_000)
-        # Total sig chars = 36_000 >= compact_min_sig_chars=20_000 -> compaction triggers!
-        hist_fresh = [*hist, {"role": "user", "parts": [{"text": "Continue next phase"}]}]
-        with tempfile.TemporaryDirectory() as tmp:
-            rw = PrefixRewriter(
-                FrozenPrefixStore(Path(tmp) / "p.json"),
-                compact_store=FrozenPrefixStore(Path(tmp) / "c.json"),
-                tail_keep=2,
-                min_messages=4,
-            )
-            res = rw.apply(
-                hist_fresh,
-                auto_compact=True,
-                model="gemini-4-neon",
-                context_config_hash="cfg",
-                compact_min_messages=100,
-                compact_min_chars=500_000,
-                compact_min_sig_chars=20_000,
-            )
-            self.assertTrue(res["compacted"])
-            self.assertTrue(res["compact_fresh"])
-
-        # Mid-tool-loop: ends with functionResponse (cannot compact), so prefix rewrite stays deferred
-        # when sig_chars < 1.5 * compact_min_sig_chars, and activates once sig_chars >= 1.5 * compact_min_sig_chars.
-        hist_loop = [
-            *hist,
-            {"role": "model", "parts": [{"thought": True, "text": "reasoning", "thoughtSignature": "B" * 2_000}, {"functionCall": {"name": "read_file", "args": {"file_path": "/last.py"}}}]},
-            {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x" * 2_000}}}]},
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            rw = PrefixRewriter(
-                FrozenPrefixStore(Path(tmp) / "p.json"),
-                compact_store=FrozenPrefixStore(Path(tmp) / "c.json"),
-                tail_keep=2,
-                min_messages=4,
-                min_chars=1_000,
-                min_rewrite_savings_chars=0,
-            )
-            res_deferred = rw.apply(
-                hist_loop,
-                auto_compact=True,
-                model="gemini-4-neon",
-                context_config_hash="cfg",
-                compact_min_messages=100,
-                compact_min_chars=500_000,
-                compact_min_sig_chars=30_000,  # 36_000 < 45_000 -> deferred
-            )
-            self.assertFalse(res_deferred["compacted"])
-            self.assertTrue(res_deferred.get("skipped"))
-
-            res_bypass = rw.apply(
-                hist_loop,
-                auto_compact=True,
-                model="gemini-4-neon",
-                context_config_hash="cfg",
-                compact_min_messages=100,
-                compact_min_chars=500_000,
-                compact_min_sig_chars=20_000,  # 36_000 >= 30_000 -> prefix rewrite activates
-            )
-            self.assertFalse(res_bypass["compacted"])
-            self.assertFalse(res_bypass.get("skipped"))
-            self.assertTrue(res_bypass["fresh"])
-
-    def test_condense_checkpoint_contents_compresses_history_and_keeps_prompt(self) -> None:
-        checkpoint_prompt = (
-            "You have been working on the task described above but have not yet completed it.\n"
-            "Write a continuation summary.\n"
-            "Wrap your response in <summary></summary> tags."
-        )
-        small = [
-            {"role": "user", "parts": [{"text": "short"}]},
-            {"role": "user", "parts": [{"text": checkpoint_prompt}]},
-        ]
-        out_s, raw_s, outc_s = condense_checkpoint_contents(small)
-        self.assertEqual((out_s, raw_s, outc_s), (small, 0, 0))
-
-        big_output = "\n".join(f"line {i}: telemetry data " + ("z" * 80) for i in range(250))
-        msgs = [
-            {"role": "user", "parts": [{"text": "Investigate token waste"}]},
-            {
-                "role": "model",
-                "parts": [
-                    {"thought": True, "text": "Internal draft reasoning " * 120, "thoughtSignature": "NON_FC_SIG_1" * 40},
-                    {"functionCall": {"name": "read_file", "args": {"Path": "/app/main.py"}}, "thoughtSignature": "FC_SIG_KEEP"},
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_output}}}],
-            },
-            {
-                "role": "model",
-                "parts": [{"text": "Done inspecting.\n" + ("details " * 400), "thoughtSignature": "NON_FC_SIG_2" * 30}],
-            },
-            {
-                "role": "user",
-                "parts": [{"text": checkpoint_prompt, "thoughtSignature": "NON_FC_LAST"}],
-            },
-        ]
-        out_msgs, raw_c, out_c = condense_checkpoint_contents(msgs)
-        self.assertGreater(raw_c, out_c * 2)
-        # Checkpoint instruction preserved verbatim and non-FC signature stripped
-        self.assertEqual(out_msgs[-1], {"role": "user", "parts": [{"text": checkpoint_prompt}]})
-        # FC signature kept on functionCall part, non-FC signatures & thought text pruned
-        model_parts = out_msgs[1]["parts"]
-        self.assertEqual(model_parts[0], {"thought": True, "text": ""})
-        self.assertEqual(model_parts[1]["thoughtSignature"], "FC_SIG_KEEP")
-        # Verbose functionResponse condensed
-        resp_out = out_msgs[2]["parts"][0]["functionResponse"]["response"]["output"]
-        self.assertLess(len(resp_out), 2_000)
-
-    def test_condense_checkpoint_contents_single_turn_preserves_prompt_part(self) -> None:
-        checkpoint_prompt = "You have been working on the task described above.\nWrite a continuation summary."
-        single = [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": "Conversation log:\n" + ("log line item\n" * 400)},
-                    {"text": checkpoint_prompt},
-                ],
-            }
-        ]
-        out_msgs, raw_c, out_c = condense_checkpoint_contents(single)
-        self.assertGreater(raw_c, out_c)
-        self.assertEqual(out_msgs[0]["parts"][1]["text"], checkpoint_prompt)
-
-    def test_condense_checkpoint_contents_condenses_signed_fc_and_read_responses(self) -> None:
-        checkpoint_prompt = "You have been working on the task described above. Write a continuation summary."
-        msgs = [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": "read this", "thoughtSignature": "sig-non-fc"},
-                    {
-                        "functionCall": {
-                            "name": "write_file",
-                            "args": {"TargetFile": "a.py", "CodeContent": "x = 1\n" * 200},
-                        },
-                        "thoughtSignature": "sig-fc-keep",
-                    },
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": "read_file",
-                            "response": {"output": "\n".join(f"{i}: line {i} payload" for i in range(120))},
-                        }
-                    }
-                ],
-            },
-            {"role": "user", "parts": [{"text": checkpoint_prompt}]},
-        ]
-        out_msgs, raw_c, out_c = condense_checkpoint_contents(msgs)
-        self.assertGreater(raw_c, out_c)
-        fc_part = out_msgs[0]["parts"][1]
-        self.assertEqual(fc_part["thoughtSignature"], "sig-fc-keep")
-        self.assertNotIn("thoughtSignature", out_msgs[0]["parts"][0])
-        self.assertLess(len(json.dumps(fc_part["functionCall"]["args"])), 450)
-        fr_resp = out_msgs[1]["parts"][0]["functionResponse"]["response"]
-        self.assertTrue(fr_resp.get("frostbyte_mitm_summary"))
-        self.assertLessEqual(len(fr_resp["output"]), 350)
-        self.assertEqual(out_msgs[-1]["parts"][0]["text"], checkpoint_prompt)
+        self.assertLessEqual(len(out_m[0]["parts"][0]["text"].encode("utf-8")), 6_144)
 
 
 if __name__ == "__main__":
