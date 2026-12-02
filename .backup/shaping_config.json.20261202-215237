@@ -1,0 +1,19 @@
+{
+  "adaptive_thinking": false,
+  "pin_thinking_level": true,
+  "routine_thinking_level": "LOW",
+  "routine_thinking_budget": 1024,
+  "thinking_budget_cap": 4096,
+  "max_output_tokens_cap": 16384,
+  "auto_compact": true,
+  "compactor_priority": "native_first",
+  "compact_mode": "llm_fallback",
+  "compact_llm_model": "gemini-3.5-flash-lite",
+  "compact_min_messages": 32,
+  "compact_min_chars": 80000,
+  "compact_min_sig_chars": 30000,
+  "compact_summary_budget": 3500,
+  "native_checkpoint_max_tokens": 120000,
+  "native_checkpoint_token_threshold": 95000,
+  "native_checkpoint_model": "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
+}

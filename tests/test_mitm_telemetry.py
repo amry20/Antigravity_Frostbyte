@@ -10,6 +10,7 @@ import tests._path  # noqa: F401
 from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
+    compute_session_key,
     default_shaping_config,
     extract_usage_from_payload,
     guard_native_checkpoint_request,
@@ -280,6 +281,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             "FROSTBYTE_MITM_MAX_OUTPUT_TOKENS",
             "FROSTBYTE_MITM_COMPACT_MIN_MESSAGES",
             "FROSTBYTE_MITM_COMPACT_MIN_CHARS",
+            "FROSTBYTE_MITM_COMPACT_MIN_SIG_CHARS",
             "FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET",
         )
         saved_env = {k: os.environ.pop(k, None) for k in env_keys}
@@ -291,9 +293,10 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["compact_llm_model"], "gemini-3.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 4096)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
-            self.assertEqual(defaults["compact_min_messages"], 56)
-            self.assertEqual(defaults["compact_min_chars"], 160_000)
-            self.assertEqual(defaults["compact_summary_budget"], 5_000)
+            self.assertEqual(defaults["compact_min_messages"], 36)
+            self.assertEqual(defaults["compact_min_chars"], 96_000)
+            self.assertEqual(defaults["compact_min_sig_chars"], 30_000)
+            self.assertEqual(defaults["compact_summary_budget"], 3_500)
         finally:
             for k, v in saved_env.items():
                 if v is not None:
@@ -308,22 +311,34 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                     "compact_mode": "llm_fallback",
                     "compact_min_messages": 100,
                     "compact_min_chars": 350_000,
+                    "compact_min_sig_chars": 25_000,
                     "compact_summary_budget": 10_000,
                 },
             )
             self.assertTrue(saved["auto_compact"])
             self.assertEqual(saved["compact_mode"], "llm_fallback")
             self.assertEqual(saved["compact_min_messages"], 100)
+            self.assertEqual(saved["compact_min_sig_chars"], 25_000)
             # Out-of-bounds / boolean ints should be ignored safely
             rejected = save_shaping_config(
                 m_dir,
-                {"auto_compact": "yes", "compact_mode": "bogus", "compact_min_messages": True, "compact_min_chars": 100, "compact_summary_budget": 100},
+                {
+                    "auto_compact": "yes",
+                    "compact_mode": "bogus",
+                    "compact_min_messages": True,
+                    "compact_min_chars": 100,
+                    "compact_min_sig_chars": 100,
+                    "compact_summary_budget": 100,
+                },
             )
             self.assertTrue(rejected["auto_compact"])
             self.assertEqual(rejected["compact_mode"], "llm_fallback")
             self.assertEqual(rejected["compact_min_messages"], 100)
             self.assertEqual(rejected["compact_chars"] if "compact_chars" in rejected else rejected["compact_min_chars"], 350_000)
+            self.assertEqual(rejected["compact_min_sig_chars"], 25_000)
             self.assertEqual(load_shaping_config(m_dir)["compact_summary_budget"], 10_000)
+            disabled_sig = save_shaping_config(m_dir, {"compact_min_sig_chars": 0})
+            self.assertEqual(disabled_sig["compact_min_sig_chars"], 0)
 
     def test_shape_helper_generation_config_minimizes_thinking(self) -> None:
         w_high = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
@@ -557,6 +572,56 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertFalse(res_norm["is_checkpoint"])
         self.assertFalse(res_norm["forced"])
         self.assertEqual(body_norm["model"], "claude-opus-4-6-thinking")
+
+    def test_session_thinking_pin_prevents_mid_session_drift_and_isolates_sessions(self) -> None:
+        pins: dict[str, dict] = {}
+        sys_cfg = {"systemInstruction": {"parts": [{"text": "sys"}]}, "tools": [{"name": "read_file"}]}
+        c1 = [{"role": "user", "parts": [{"text": "session one start"}]}]
+        c1_turn2 = c1 + [
+            {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "1: ok"}}}]},
+        ]
+        c2 = [{"role": "user", "parts": [{"text": "session two start"}]}]
+
+        k1 = compute_session_key(sys_cfg, c1, model="gemini-4-hydrogen")
+        k1_turn2 = compute_session_key(sys_cfg, c1_turn2, model="gemini-4-hydrogen")
+        k2 = compute_session_key(sys_cfg, c2, model="gemini-4-hydrogen")
+        self.assertEqual(k1, k1_turn2)
+        self.assertNotEqual(k1, k2)
+
+        # Turn 1 of session 1 establishes HIGH pin (and even with adaptive_thinking=True on turn 2, keeps HIGH)
+        w1 = {**sys_cfg, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+        r1 = shape_generation_config(
+            w1, c1, adaptive_thinking=True, session_key=k1, session_pins=pins, pin_thinking_level=True
+        )
+        self.assertFalse(r1["shaped"])
+        self.assertEqual(pins[k1], {"thinking_level": "HIGH"})
+
+        # Turn 2 is routine_tool: adaptive_thinking must NOT flip HIGH->LOW mid-session
+        w1_t2 = {**sys_cfg, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}
+        r1_t2 = shape_generation_config(
+            w1_t2, c1_turn2, adaptive_thinking=True, session_key=k1_turn2, session_pins=pins, pin_thinking_level=True
+        )
+        self.assertFalse(r1_t2["shaped"])
+        self.assertEqual(w1_t2["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+
+        # If client tries switching MEDIUM mid-session on session 1, pin restores HIGH
+        w1_t3 = {**sys_cfg, "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}}
+        r1_t3 = shape_generation_config(
+            w1_t3, c1_turn2, adaptive_thinking=False, session_key=k1_turn2, session_pins=pins, pin_thinking_level=True
+        )
+        self.assertTrue(r1_t3["shaped"])
+        self.assertEqual(r1_t3["thinking_level"], "HIGH")
+        self.assertEqual(w1_t3["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+
+        # Separate session 2 pins its own MEDIUM level without interfering with session 1
+        w2 = {**sys_cfg, "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}}
+        r2 = shape_generation_config(
+            w2, c2, adaptive_thinking=False, session_key=k2, session_pins=pins, pin_thinking_level=True
+        )
+        self.assertFalse(r2["shaped"])
+        self.assertEqual(pins[k2], {"thinking_level": "MEDIUM"})
+        self.assertEqual(pins[k1], {"thinking_level": "HIGH"})
 
 
 if __name__ == "__main__":

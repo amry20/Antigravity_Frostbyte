@@ -303,6 +303,67 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('data-tab="config"', html)
                     self.assertIn('id="sec-config"', html)
                     self.assertIn('id="cfg-compactor-priority"', html)
+                    self.assertIn('data-since="restart"', html)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_collect_metrics_and_api_support_since_restart_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, mitm_dir = self._seed_data(tmp)
+            (mitm_dir / "mitm_session.json").write_text(
+                json.dumps({"started_at": "2026-12-01T12:00:00Z", "pid": 1234}),
+                encoding="utf-8",
+            )
+            (mitm_dir / "usage.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "ts": "2026-12-01T11:00:00Z",
+                        "model": "models/gemini-3.1-pro",
+                        "messages": 10,
+                        "prompt_tokens": 50000,
+                        "cached_tokens": 0,
+                        "candidates_tokens": 200,
+                        "thoughts_tokens": 300,
+                        "output_tokens": 500,
+                        "total_tokens": 50500,
+                    }),
+                    json.dumps({
+                        "ts": "2026-12-01T12:05:00Z",
+                        "model": "models/gemini-3.1-pro",
+                        "messages": 12,
+                        "prompt_tokens": 8000,
+                        "cached_tokens": 7000,
+                        "candidates_tokens": 100,
+                        "thoughts_tokens": 50,
+                        "output_tokens": 150,
+                        "total_tokens": 8150,
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            all_metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            self.assertEqual(all_metrics["mitm"]["output_usage"]["turns"], 2)
+            self.assertEqual(all_metrics["mitm"]["output_usage"]["uncached_tokens"], 51000)
+
+            restart_metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999, since="restart")
+            self.assertEqual(restart_metrics["runtime"]["mitm_started_at"], "2026-12-01T12:00:00Z")
+            self.assertEqual(restart_metrics["mitm"]["output_usage"]["since"], "restart")
+            self.assertEqual(restart_metrics["mitm"]["output_usage"]["turns"], 1)
+            self.assertEqual(restart_metrics["mitm"]["output_usage"]["uncached_tokens"], 1000)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_port
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics?since=restart", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(payload["mitm"]["output_usage"]["turns"], 1)
+                    self.assertEqual(payload["mitm"]["output_usage"]["uncached_tokens"], 1000)
             finally:
                 server.shutdown()
                 server.server_close()
