@@ -158,6 +158,7 @@ class FrostByteMitmAddon:
         self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
         self.max_output_tokens_cap = int(cfg["max_output_tokens_cap"])
         self.auto_compact = bool(cfg.get("auto_compact", False))
+        self.drop_old_thoughts = bool(cfg.get("drop_old_thoughts", True))
         self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
         self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3.5-flash-lite")
@@ -168,9 +169,20 @@ class FrostByteMitmAddon:
         self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
         self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
         new_disabled = list(cfg.get("disabled_prompt_components") or [])
-        if getattr(self, "disabled_prompt_components", None) != new_disabled:
+        new_minify = bool(cfg.get("minify_tool_schemas", False))
+        new_compact_manifests = bool(cfg.get("compact_manifests", False))
+        new_td_max = int(cfg.get("tool_desc_max_chars", 120))
+        if (
+            getattr(self, "disabled_prompt_components", None) != new_disabled
+            or getattr(self, "minify_tool_schemas", None) != new_minify
+            or getattr(self, "compact_manifests", None) != new_compact_manifests
+            or getattr(self, "tool_desc_max_chars", None) != new_td_max
+        ):
             self._strip_disabled_reason = ""
         self.disabled_prompt_components = new_disabled
+        self.minify_tool_schemas = new_minify
+        self.compact_manifests = new_compact_manifests
+        self.tool_desc_max_chars = new_td_max
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
@@ -310,13 +322,29 @@ class FrostByteMitmAddon:
             if shaping["shaped"]:
                 self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
-        strip_res: dict[str, Any] = {"stripped": False, "stripped_ids": [], "chars_removed": 0, "est_tokens_removed": 0}
+        strip_res: dict[str, Any] = {
+            "stripped": False,
+            "stripped_ids": [],
+            "minified_tools": 0,
+            "compacted_manifests": 0,
+            "chars_removed": 0,
+            "est_tokens_removed": 0,
+        }
         if not is_helper and not is_checkpoint:
             raw_parts = hash_context_parts(wrapper)
             raw_catalog = inspect_prompt_components(wrapper, contents)
-            if self.disabled_prompt_components and not self._strip_disabled_reason:
+            if (
+                self.disabled_prompt_components
+                or self.minify_tool_schemas
+                or self.compact_manifests
+            ) and not self._strip_disabled_reason:
                 strip_res = strip_prompt_components(
-                    wrapper, contents, disabled_ids=self.disabled_prompt_components
+                    wrapper,
+                    contents,
+                    disabled_ids=self.disabled_prompt_components,
+                    minify_tool_schemas=self.minify_tool_schemas,
+                    tool_desc_max_chars=self.tool_desc_max_chars,
+                    compact_manifests=self.compact_manifests,
                 )
                 if strip_res["stripped"]:
                     self.stats["prompt_strips"] += 1
@@ -324,6 +352,8 @@ class FrostByteMitmAddon:
                     self._debug(
                         flow,
                         f"PROMPT-STRIP removed={len(strip_res['stripped_ids'])} "
+                        f"minified={strip_res.get('minified_tools', 0)} "
+                        f"manifests={strip_res.get('compacted_manifests', 0)} "
                         f"(-{strip_res['chars_removed']} chars): {strip_res['stripped_ids'][:6]}",
                     )
 
@@ -419,6 +449,7 @@ class FrostByteMitmAddon:
                 compact_min_messages=eff_min_messages,
                 compact_min_chars=eff_min_chars,
                 compact_summary_budget=self.compact_summary_budget,
+                drop_old_thoughts=self.drop_old_thoughts,
             )
             rewritten_applied = not result.get("skipped")
             if not rewritten_applied:
@@ -535,7 +566,11 @@ class FrostByteMitmAddon:
             "helper_condensed": helper_condensed,
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
-            "stripped_count": len(strip_res["stripped_ids"]),
+            "stripped_count": (
+                len(strip_res["stripped_ids"])
+                + int(strip_res.get("minified_tools", 0))
+                + int(strip_res.get("compacted_manifests", 0))
+            ),
             "stripped_chars": int(strip_res["chars_removed"]),
             "stripped_ids": strip_res["stripped_ids"][:12],
             "thought_signature_chars": breakdown["thought_signature_chars"],

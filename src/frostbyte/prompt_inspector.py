@@ -453,15 +453,19 @@ def inspect_prompt_components(
     }
 
 
-def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
-    if not spans:
+def _apply_text_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
+    if not edits:
         return text
-    ordered = sorted(spans, key=lambda s: s[0])
+    ordered = sorted(edits, key=lambda s: (s[0], s[1]))
     out: list[str] = []
     cursor = 0
-    for start, end in ordered:
+    for start, end, repl in ordered:
+        if start < cursor:
+            continue
         if start > cursor:
             out.append(text[cursor:start])
+        if repl:
+            out.append(repl)
         cursor = max(cursor, end)
     if cursor < len(text):
         out.append(text[cursor:])
@@ -470,12 +474,97 @@ def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return cleaned
 
 
+def _compact_first_sentence(text: str, max_chars: int = 96) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return ""
+    m = re.match(r"^(.{24,}?[.!?])(?:\s|$)", collapsed)
+    if m and len(m.group(1)) <= max_chars:
+        return m.group(1)
+    return _condense_schema_description(collapsed, max_chars)
+
+
+def _compact_skills_inner(
+    inner_text: str,
+    disabled: set[str],
+    stripped_ids: list[str],
+) -> str | None:
+    entries = _parse_bullet_entries(inner_text, _SKILL_LINE_RE, header_hint="Available skills:")
+    if not entries:
+        return None
+    kept_lines: list[str] = []
+    for sname, sdesc, _, _ in entries:
+        cid = f"skill:{sname}"
+        if cid in disabled:
+            if cid not in stripped_ids:
+                stripped_ids.append(cid)
+            continue
+        short_desc = _compact_first_sentence(sdesc, 96)
+        kept_lines.append(f"- {sname}: {short_desc}" if short_desc else f"- {sname}")
+    compacted = ("Available skills:\n" + "\n".join(kept_lines) + "\n") if kept_lines else ""
+    if len(compacted) >= len(inner_text):
+        return None
+    return compacted
+
+
+def _parse_mcp_server_tools(block: str) -> tuple[list[str], list[str]]:
+    eager: list[str] = []
+    lazy: list[str] = []
+    mode = ""
+    for raw_ln in block.splitlines()[1:]:
+        s = raw_ln.strip()
+        if not s or s.startswith("```"):
+            continue
+        if s == "Eager:":
+            mode = "eager"
+        elif s == "Lazy:":
+            mode = "lazy"
+        elif mode == "eager":
+            eager.append(s)
+        elif mode == "lazy":
+            lazy.append(s)
+    return eager, lazy
+
+
+def _compact_mcp_servers_inner(
+    inner_text: str,
+    disabled: set[str],
+    stripped_ids: list[str],
+) -> str | None:
+    entries = _parse_mcp_servers(inner_text)
+    if not entries:
+        return None
+    kept_lines: list[str] = []
+    for mname, _, r_s, r_e in entries:
+        cid = f"mcp_server:{mname}"
+        if cid in disabled:
+            if cid not in stripped_ids:
+                stripped_ids.append(cid)
+            continue
+        eager, lazy = _parse_mcp_server_tools(inner_text[r_s:r_e])
+        parts: list[str] = []
+        if eager:
+            parts.append("eager: " + ", ".join(eager))
+        if lazy:
+            parts.append("lazy: " + ", ".join(lazy))
+        if parts:
+            kept_lines.append(f"- {mname} ({'; '.join(parts)})")
+        else:
+            kept_lines.append(f"- {mname}")
+    compacted = ("MCP servers:\n" + "\n".join(kept_lines) + "\n") if kept_lines else ""
+    if len(compacted) >= len(inner_text):
+        return None
+    return compacted
+
+
 def _strip_text_components(
     text: str,
     disabled: set[str],
     *,
     require_known_tags: bool,
     stripped_ids: list[str],
+    compact_manifests: bool = False,
+    compacted_ids: list[str] | None = None,
 ) -> str:
     blocks = _find_top_level_xml_blocks(text)
     if require_known_tags:
@@ -483,49 +572,66 @@ def _strip_text_components(
         if not blocks:
             return text
 
-    spans: list[tuple[int, int]] = []
+    edits: list[tuple[int, int, str]] = []
     strip_untagged = (not require_known_tags) and ("sys:untagged" in disabled)
     if strip_untagged:
         cursor = 0
+        untagged_added = False
         for _, start, end, _, _ in blocks:
             if start > cursor and text[cursor:start].strip():
-                spans.append((cursor, start))
+                edits.append((cursor, start, ""))
+                untagged_added = True
             cursor = end
         if cursor < len(text) and text[cursor:].strip():
-            spans.append((cursor, len(text)))
-        if spans and "sys:untagged" not in stripped_ids:
+            edits.append((cursor, len(text), ""))
+            untagged_added = True
+        if untagged_added and "sys:untagged" not in stripped_ids:
             stripped_ids.append("sys:untagged")
 
     for tag, start, end, inner_start, inner_end in blocks:
         parent_id = f"sys:{tag}"
         if parent_id in disabled:
-            spans.append((start, end))
+            edits.append((start, end, ""))
             if parent_id not in stripped_ids:
                 stripped_ids.append(parent_id)
             continue
 
         inner_text = text[inner_start:inner_end]
         if tag == "skills":
+            if compact_manifests:
+                compacted = _compact_skills_inner(inner_text, disabled, stripped_ids)
+                if compacted is not None:
+                    edits.append((inner_start, inner_end, compacted))
+                    if compacted_ids is not None and parent_id not in compacted_ids:
+                        compacted_ids.append(parent_id)
+                    continue
             for sname, _, r_s, r_e in _parse_bullet_entries(
                 inner_text, _SKILL_LINE_RE, header_hint="Available skills:"
             ):
                 cid = f"skill:{sname}"
                 if cid in disabled:
-                    spans.append((inner_start + r_s, inner_start + r_e))
+                    edits.append((inner_start + r_s, inner_start + r_e, ""))
                     if cid not in stripped_ids:
                         stripped_ids.append(cid)
         elif tag == "mcp_servers":
+            if compact_manifests:
+                compacted = _compact_mcp_servers_inner(inner_text, disabled, stripped_ids)
+                if compacted is not None:
+                    edits.append((inner_start, inner_end, compacted))
+                    if compacted_ids is not None and parent_id not in compacted_ids:
+                        compacted_ids.append(parent_id)
+                    continue
             for mname, _, r_s, r_e in _parse_mcp_servers(inner_text):
                 cid = f"mcp_server:{mname}"
                 if cid in disabled:
-                    spans.append((inner_start + r_s, inner_start + r_e))
+                    edits.append((inner_start + r_s, inner_start + r_e, ""))
                     if cid not in stripped_ids:
                         stripped_ids.append(cid)
         elif tag == "user_rules":
             for rlabel, r_s, r_e in _parse_user_rules(inner_text):
                 cid = f"rule:{rlabel}"
                 if cid in disabled:
-                    spans.append((inner_start + r_s, inner_start + r_e))
+                    edits.append((inner_start + r_s, inner_start + r_e, ""))
                     if cid not in stripped_ids:
                         stripped_ids.append(cid)
         elif tag == "subagents":
@@ -534,13 +640,132 @@ def _strip_text_components(
             ):
                 cid = f"subagent:{aname}"
                 if cid in disabled:
-                    spans.append((inner_start + r_s, inner_start + r_e))
+                    edits.append((inner_start + r_s, inner_start + r_e, ""))
                     if cid not in stripped_ids:
                         stripped_ids.append(cid)
 
-    if not spans:
+    if not edits:
         return text
-    return _strip_spans(text, spans)
+    return _apply_text_edits(text, edits)
+
+
+_EXAMPLE_TAIL_RE = re.compile(
+    r"\s+(?:Examples?|For example|e\.g\.,)\s*:.*$", re.IGNORECASE
+)
+_DROP_SCHEMA_KEYS = frozenset({"$schema", "$comment", "examples"})
+DEFAULT_TOOL_DESC_MAX_CHARS = 120
+
+
+def _condense_schema_description(text: str, max_chars: int) -> str:
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return ""
+    stripped = _EXAMPLE_TAIL_RE.sub("", collapsed).strip()
+    if len(stripped) >= 24:
+        collapsed = stripped
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cut = collapsed[: max_chars - 1].rstrip()
+    if " " in cut:
+        word_cut = cut.rsplit(" ", 1)[0].rstrip(",;:-")
+        if len(word_cut) >= max_chars // 2:
+            cut = word_cut
+    return cut + "…"
+
+
+def _minify_json_schema(
+    node: Any,
+    *,
+    max_desc_chars: int,
+    inside_properties: bool = False,
+) -> Any:
+    if isinstance(node, list):
+        return [
+            _minify_json_schema(item, max_desc_chars=max_desc_chars, inside_properties=False)
+            for item in node
+        ]
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    param_desc_limit = max(40, min(max_desc_chars, 96))
+    for k, v in node.items():
+        if k in _DROP_SCHEMA_KEYS:
+            continue
+        if k == "title" and inside_properties:
+            continue
+        if k == "description" and isinstance(v, str):
+            condensed = _condense_schema_description(v, param_desc_limit)
+            if condensed:
+                out[k] = condensed
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {
+                pk: _minify_json_schema(pv, max_desc_chars=max_desc_chars, inside_properties=True)
+                for pk, pv in v.items()
+            }
+            continue
+        if k in {"$defs", "definitions"} and isinstance(v, dict):
+            out[k] = {
+                dk: _minify_json_schema(dv, max_desc_chars=max_desc_chars, inside_properties=False)
+                for dk, dv in v.items()
+            }
+            continue
+        if k in {"items", "additionalProperties", "anyOf", "oneOf", "allOf"} and isinstance(v, (dict, list)):
+            out[k] = _minify_json_schema(v, max_desc_chars=max_desc_chars, inside_properties=False)
+            continue
+        out[k] = v
+    return out
+
+
+def minify_tool_declarations(
+    wrapper: dict[str, Any],
+    *,
+    max_desc_chars: int = DEFAULT_TOOL_DESC_MAX_CHARS,
+) -> dict[str, Any]:
+    """Deterministically condense tool/parameter descriptions in ``tools[].functionDeclarations[]``."""
+    if not isinstance(wrapper, dict):
+        return {"minified": False, "tools_minified": 0, "chars_removed": 0, "est_tokens_removed": 0}
+    tools = wrapper.get("tools")
+    if not isinstance(tools, list):
+        return {"minified": False, "tools_minified": 0, "chars_removed": 0, "est_tokens_removed": 0}
+
+    limit = max(40, int(max_desc_chars))
+    tools_minified = 0
+    chars_removed = 0
+
+    for entry in tools:
+        if not isinstance(entry, dict):
+            continue
+        fdecls = entry.get("functionDeclarations")
+        if not isinstance(fdecls, list):
+            continue
+        for idx, decl in enumerate(fdecls):
+            if not isinstance(decl, dict):
+                continue
+            before_len = len(json.dumps(decl, ensure_ascii=False, separators=(",", ":")))
+            new_decl = dict(decl)
+            if isinstance(decl.get("description"), str):
+                new_decl["description"] = _condense_schema_description(decl["description"], limit)
+            for schema_key in ("parameters", "parametersJsonSchema"):
+                if isinstance(decl.get(schema_key), dict):
+                    new_decl[schema_key] = _minify_json_schema(
+                        decl[schema_key],
+                        max_desc_chars=limit,
+                        inside_properties=False,
+                    )
+            after_len = len(json.dumps(new_decl, ensure_ascii=False, separators=(",", ":")))
+            if after_len < before_len:
+                fdecls[idx] = new_decl
+                tools_minified += 1
+                chars_removed += before_len - after_len
+
+    return {
+        "minified": tools_minified > 0,
+        "tools_minified": tools_minified,
+        "chars_removed": chars_removed,
+        "est_tokens_removed": chars_removed // 4,
+    }
 
 
 def strip_prompt_components(
@@ -548,16 +773,27 @@ def strip_prompt_components(
     contents: list[Any] | None = None,
     *,
     disabled_ids: set[str] | list[str] | tuple[str, ...] = (),
+    minify_tool_schemas: bool = False,
+    tool_desc_max_chars: int = DEFAULT_TOOL_DESC_MAX_CHARS,
+    compact_manifests: bool = False,
 ) -> dict[str, Any]:
-    """Strip disabled tools and static system/skill/MCP/rule blocks in-place.
+    """Strip disabled tools/blocks and optionally minify active tool schemas or manifests in-place.
 
     Returns metadata describing what was removed and how many characters were saved.
     """
     disabled = {str(x).strip() for x in disabled_ids if isinstance(x, str) and x.strip()}
-    if not disabled or not isinstance(wrapper, dict):
-        return {"stripped": False, "stripped_ids": [], "chars_removed": 0, "est_tokens_removed": 0}
+    if (not disabled and not minify_tool_schemas and not compact_manifests) or not isinstance(wrapper, dict):
+        return {
+            "stripped": False,
+            "stripped_ids": [],
+            "minified_tools": 0,
+            "compacted_manifests": 0,
+            "chars_removed": 0,
+            "est_tokens_removed": 0,
+        }
 
     stripped_ids: list[str] = []
+    compacted_ids: list[str] = []
     chars_removed = 0
 
     # 1. Strip tools and synchronize toolConfig.functionCallingConfig.allowedFunctionNames
@@ -632,7 +868,12 @@ def strip_prompt_components(
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 orig = part["text"]
                 new_text = _strip_text_components(
-                    orig, disabled, require_known_tags=False, stripped_ids=stripped_ids
+                    orig,
+                    disabled,
+                    require_known_tags=False,
+                    stripped_ids=stripped_ids,
+                    compact_manifests=compact_manifests,
+                    compacted_ids=compacted_ids,
                 ).strip()
                 if len(new_text) < len(orig):
                     chars_removed += max(0, len(orig) - len(new_text))
@@ -658,7 +899,12 @@ def strip_prompt_components(
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         orig = part["text"]
                         new_text = _strip_text_components(
-                            orig, disabled, require_known_tags=True, stripped_ids=stripped_ids
+                            orig,
+                            disabled,
+                            require_known_tags=True,
+                            stripped_ids=stripped_ids,
+                            compact_manifests=compact_manifests,
+                            compacted_ids=compacted_ids,
                         )
                         if len(new_text) < len(orig):
                             chars_removed += max(0, len(orig) - len(new_text))
@@ -671,9 +917,18 @@ def strip_prompt_components(
                 if new_cparts:
                     first["parts"] = new_cparts
 
+    minified_tools = 0
+    if minify_tool_schemas:
+        min_res = minify_tool_declarations(wrapper, max_desc_chars=tool_desc_max_chars)
+        minified_tools = int(min_res["tools_minified"])
+        chars_removed += int(min_res["chars_removed"])
+
+    compacted_manifests = len(compacted_ids)
     return {
-        "stripped": bool(stripped_ids),
+        "stripped": bool(stripped_ids or minified_tools > 0 or compacted_manifests > 0),
         "stripped_ids": stripped_ids,
+        "minified_tools": minified_tools,
+        "compacted_manifests": compacted_manifests,
         "chars_removed": chars_removed,
         "est_tokens_removed": chars_removed // 4,
     }

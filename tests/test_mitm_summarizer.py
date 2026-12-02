@@ -1313,6 +1313,50 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertEqual(mock_ph.call_count, 1)
             self.assertTrue(res["fresh"])
 
+    def test_summarize_segment_dedups_repeated_reads_writes_and_file_blocks(self) -> None:
+        body_a = "\n".join(f"line_{i} = {i}  # padding content here" for i in range(18))
+        body_b = "\n".join(f"other_{i} = {i}  # distinct range content" for i in range(18))
+        seg = [
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "src/app.py", "StartLine": 1, "EndLine": 18}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": body_a}}}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c2", "name": "read_file", "args": {"Path": "src/app.py", "StartLine": 19, "EndLine": 36}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c2", "name": "read_file", "response": {"output": body_b}}}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c3", "name": "read_file", "args": {"Path": "src/app.py", "StartLine": 1, "EndLine": 18}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c3", "name": "read_file", "response": {"output": body_a}}}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c4", "name": "edit_file", "args": {"Path": "src/other.py", "Target": "x", "Replacement": "y"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c4", "name": "edit_file", "response": {"output": "ok"}}}]},
+            {"role": "user", "parts": [{"text": f"File: src/dup.py\n```python\n{body_a}\n```"}]},
+            {"role": "user", "parts": [{"text": f"File: src/dup.py\n```python\n{body_a}\n```"}]},
+        ]
+        # Insert an earlier read of src/other.py before edit_file c4 to verify write invalidation
+        seg.insert(0, {"role": "model", "parts": [{"functionCall": {"id": "c0", "name": "read_file", "args": {"Path": "src/other.py"}}}]})
+        seg.insert(1, {"role": "user", "parts": [{"functionResponse": {"id": "c0", "name": "read_file", "response": {"output": body_b}}}]})
+
+        out, raw_c, out_c = summarize_segment(seg)
+        self.assertLess(out_c, raw_c)
+
+        # c0 (src/other.py) superseded by edit_file c4
+        r0 = out[1]["parts"][0]["functionResponse"]["response"]
+        self.assertTrue(r0.get("frostbyte_mitm_dedup"))
+        self.assertIn("other.py", r0["output"])
+
+        # c1 (src/app.py 1-18) deduped by c3 (src/app.py 1-18)
+        r1 = out[3]["parts"][0]["functionResponse"]["response"]
+        self.assertTrue(r1.get("frostbyte_mitm_dedup"))
+        self.assertIn("app.py", r1["output"])
+
+        # c2 (src/app.py 19-36) has distinct range and was NOT written -> kept
+        r2 = out[5]["parts"][0]["functionResponse"]["response"]
+        self.assertFalse(r2.get("frostbyte_mitm_dedup", False))
+
+        # c3 (latest read of src/app.py 1-18) kept (condensed or verbatim, not deduped)
+        r3 = out[7]["parts"][0]["functionResponse"]["response"]
+        self.assertFalse(r3.get("frostbyte_mitm_dedup", False))
+
+        # Earlier File: src/dup.py block deduped, latest kept
+        self.assertIn("[deduped/superseded: dup.py", out[10]["parts"][0]["text"])
+        self.assertIn("File: src/dup.py", out[11]["parts"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

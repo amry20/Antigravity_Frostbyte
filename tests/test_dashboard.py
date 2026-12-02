@@ -375,6 +375,18 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx6:
                     urllib.request.urlopen(bad_strip, timeout=3)
                 self.assertEqual(ctx6.exception.code, 400)
+
+                min_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"minify_tool_schemas": True, "tool_desc_max_chars": 96}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(min_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    mbody = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(mbody["shaping_config"]["minify_tool_schemas"])
+                    self.assertEqual(mbody["shaping_config"]["tool_desc_max_chars"], 96)
             finally:
                 server.shutdown()
                 server.server_close()

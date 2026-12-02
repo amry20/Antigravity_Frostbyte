@@ -397,6 +397,30 @@ def _condense_call_args(
     return (out, True) if changed else (obj, False)
 
 
+def _has_thought_signature(part: dict[str, Any]) -> bool:
+    if part.get("thoughtSignature") or part.get("thought_signature"):
+        return True
+    fc = part.get("functionCall")
+    if isinstance(fc, dict) and (fc.get("thoughtSignature") or fc.get("thought_signature")):
+        return True
+    return False
+
+
+def _is_droppable_unsigned_thought(part: dict[str, Any]) -> bool:
+    if part.get("thought") is not True:
+        return False
+    if _has_thought_signature(part):
+        return False
+    if (
+        "functionCall" in part
+        or "functionResponse" in part
+        or part.get("inlineData") is not None
+        or part.get("fileData") is not None
+    ):
+        return False
+    return True
+
+
 def _summarize_part(
     part: dict[str, Any],
     *,
@@ -459,6 +483,263 @@ def _summarize_part(
     return part
 
 
+_DEDUP_MIN_CHARS = 120
+_FILE_BLOCK_MIN_CHARS = 200
+_FILE_BLOCK_RE = re.compile(
+    r"(?m)^(?P<label>File|Path):\s*(?P<path>[^\r\n]+)\r?\n```[^\r\n]*\r?\n(?P<body>[\s\S]*?)\r?\n```"
+)
+_SHOWING_LINES_RE = re.compile(r"Showing lines\s+(\d+)-(\d+)")
+
+
+def _norm_dedup_path(raw_path: str) -> str:
+    p = raw_path.strip().strip("`'\"").replace("\\", "/")
+    while "//" in p and not p.startswith("//"):
+        p = p.replace("//", "/")
+    if p.startswith("./"):
+        p = p[2:]
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        p = p.lower()
+    return p
+
+
+def _extract_read_range_from_args(args: dict[str, Any]) -> str:
+    if "offset" in args or "limit" in args:
+        return f"sqz:{args.get('offset')}:{args.get('limit')}"
+    start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+    end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+    s_str = str(start) if isinstance(start, int) and not isinstance(start, bool) else ""
+    e_str = str(end) if isinstance(end, int) and not isinstance(end, bool) else ""
+    return f"{s_str}:{e_str}"
+
+
+def _extract_read_meta_from_response(resp: Any) -> tuple[str, str]:
+    raw_path = ""
+    rng = ""
+    if isinstance(resp, dict):
+        raw_path = _extract_path_from_args(resp)
+        for key in ("output", "content", "result", "text"):
+            val = resp.get(key)
+            if isinstance(val, str):
+                m = _SHOWING_LINES_RE.search(val[:200])
+                if m:
+                    rng = f"{m.group(1)}:{m.group(2)}"
+                break
+    elif isinstance(resp, str):
+        m = _SHOWING_LINES_RE.search(resp[:200])
+        if m:
+            rng = f"{m.group(1)}:{m.group(2)}"
+    return raw_path, rng
+
+
+def _plan_dedup_targets(
+    messages: list[Any],
+    *,
+    msg_offset: int = 0,
+    label_unit: str = "msg",
+) -> tuple[dict[tuple[int, int], tuple[str, str, int]], dict[tuple[int, int, int, int], tuple[str, str]]]:
+    """Identify superseded read responses and duplicate file blocks in a segment.
+
+    Returns:
+      - resp_targets: (msg_idx, part_idx) -> (path_label, ref_label, raw_bytes)
+      - text_block_targets: (msg_idx, part_idx, start_char, end_char) -> (path_label, ref_label)
+    """
+    pending_by_id: dict[str, tuple[str, str, str, str]] = {}
+    pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+    events: list[dict[str, Any]] = []
+
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for p_idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") or part.get("thoughtSignature"):
+                continue
+
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                fc_name = str(fc.get("name", ""))
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                raw_path = _extract_path_from_args(args)
+                norm_path = _norm_dedup_path(raw_path) if raw_path else ""
+                if fc_name in _READ_TOOL_NAMES:
+                    rng = _extract_read_range_from_args(args)
+                    fc_id = fc.get("id")
+                    meta = (fc_name, norm_path, raw_path, rng)
+                    if isinstance(fc_id, str) and fc_id:
+                        pending_by_id[fc_id] = meta
+                    pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                elif fc_name in _WRITE_TOOL_NAMES and norm_path:
+                    events.append(
+                        {
+                            "kind": "write",
+                            "m_idx": m_idx,
+                            "p_idx": p_idx,
+                            "norm_path": norm_path,
+                            "raw_path": raw_path,
+                        }
+                    )
+                continue
+
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                fr_name = str(fr.get("name", ""))
+                if fr_name not in _READ_TOOL_NAMES:
+                    continue
+                norm_path = ""
+                raw_path = ""
+                rng = ":"
+                fr_id = fr.get("id")
+                if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
+                    _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                elif pending_by_name.get(fr_name):
+                    norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
+                resp = fr.get("response")
+                fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                if not raw_path and fb_path:
+                    raw_path = fb_path
+                    norm_path = _norm_dedup_path(raw_path)
+                if rng == ":" and fb_rng:
+                    rng = fb_rng
+                raw_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                sha16 = hashlib.sha256(raw_rendered.encode("utf-8")).hexdigest()[:16]
+                events.append(
+                    {
+                        "kind": "read",
+                        "m_idx": m_idx,
+                        "p_idx": p_idx,
+                        "norm_path": norm_path,
+                        "raw_path": raw_path or fr_name,
+                        "rng": rng or ":",
+                        "sha": sha16,
+                        "raw_len": len(raw_rendered),
+                        "raw_bytes": len(raw_rendered.encode("utf-8")),
+                    }
+                )
+                continue
+
+            text = part.get("text")
+            if isinstance(text, str) and len(text) >= _FILE_BLOCK_MIN_CHARS:
+                for match in _FILE_BLOCK_RE.finditer(text):
+                    block = match.group(0)
+                    if len(block) < _FILE_BLOCK_MIN_CHARS:
+                        continue
+                    raw_path = match.group("path").strip()
+                    norm_path = _norm_dedup_path(raw_path)
+                    body_norm = match.group("body").strip()
+                    sha16 = hashlib.sha256(f"{norm_path}\0{body_norm}".encode("utf-8")).hexdigest()[:16]
+                    events.append(
+                        {
+                            "kind": "text_block",
+                            "m_idx": m_idx,
+                            "p_idx": p_idx,
+                            "span": (match.start(), match.end()),
+                            "norm_path": norm_path,
+                            "raw_path": raw_path,
+                            "sha": sha16,
+                        }
+                    )
+
+    resp_targets: dict[tuple[int, int], tuple[str, str, int]] = {}
+    text_block_targets: dict[tuple[int, int, int, int], tuple[str, str]] = {}
+
+    latest_write_by_path: dict[str, int] = {}
+    latest_full_read_by_path: dict[str, int] = {}
+    latest_read_by_path_rng: dict[tuple[str, str], int] = {}
+    latest_read_by_sha: dict[str, int] = {}
+    latest_block_by_sha: dict[str, int] = {}
+
+    def _ref(ev: dict[str, Any]) -> int:
+        if label_unit == "part":
+            return ev["p_idx"] + 1
+        return msg_offset + ev["m_idx"] + 1
+
+    for ev in reversed(events):
+        kind = ev["kind"]
+        ref_num = _ref(ev)
+        norm_path = ev["norm_path"]
+
+        if kind == "write":
+            latest_write_by_path.setdefault(norm_path, ref_num)
+            continue
+
+        if kind == "read":
+            later_ref: int | None = None
+            if norm_path:
+                for cand in (
+                    latest_write_by_path.get(norm_path),
+                    latest_full_read_by_path.get(norm_path),
+                    latest_read_by_path_rng.get((norm_path, ev["rng"])),
+                    latest_read_by_sha.get(ev["sha"]),
+                ):
+                    if cand is not None:
+                        later_ref = cand
+                        break
+            else:
+                later_ref = latest_read_by_sha.get(ev["sha"])
+
+            if later_ref is not None and ev["raw_len"] > _DEDUP_MIN_CHARS:
+                label = _basename_hint(ev["raw_path"]) or ev["raw_path"]
+                resp_targets[(ev["m_idx"], ev["p_idx"])] = (
+                    label,
+                    f"{label_unit} #{later_ref}",
+                    ev["raw_bytes"],
+                )
+
+            if norm_path:
+                latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
+                if ev["rng"] == ":":
+                    latest_full_read_by_path.setdefault(norm_path, ref_num)
+            latest_read_by_sha.setdefault(ev["sha"], ref_num)
+            continue
+
+        if kind == "text_block":
+            later_ref = None
+            if norm_path and norm_path in latest_write_by_path:
+                later_ref = latest_write_by_path[norm_path]
+            elif ev["sha"] in latest_block_by_sha:
+                later_ref = latest_block_by_sha[ev["sha"]]
+            if later_ref is not None:
+                s, e = ev["span"]
+                label = _basename_hint(ev["raw_path"]) or ev["raw_path"]
+                text_block_targets[(ev["m_idx"], ev["p_idx"], s, e)] = (
+                    label,
+                    f"{label_unit} #{later_ref}",
+                )
+            latest_block_by_sha.setdefault(ev["sha"], ref_num)
+
+    return resp_targets, text_block_targets
+
+
+def _apply_text_block_dedups(
+    text: str,
+    m_idx: int,
+    p_idx: int,
+    targets: dict[tuple[int, int, int, int], tuple[str, str]],
+) -> str:
+    spans = [
+        (s, e, info)
+        for (tm, tp, s, e), info in targets.items()
+        if tm == m_idx and tp == p_idx
+    ]
+    if not spans:
+        return text
+    spans.sort(key=lambda item: item[0])
+    chunks: list[str] = []
+    pos = 0
+    for s, e, (label, ref_label) in spans:
+        if s < pos:
+            continue
+        chunks.append(text[pos:s])
+        chunks.append(f"[deduped/superseded: {label} — latest at {ref_label}]")
+        pos = e
+    chunks.append(text[pos:])
+    return "".join(chunks)
+
+
 def summarize_segment(
     messages: list[Any],
     *,
@@ -467,12 +748,15 @@ def summarize_segment(
     call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
     call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
     condense_fn: Condenser | None = None,
+    msg_offset: int = 0,
+    drop_old_thoughts: bool = False,
 ) -> tuple[list[Any], int, int]:
     """Summarize a message segment; deterministic for identical input."""
     condense_fn = condense_fn or _default_condense
     raw_chars = sum(len(_dumps(m)) for m in messages)
+    resp_targets, text_block_targets = _plan_dedup_targets(messages, msg_offset=msg_offset, label_unit="msg")
     out_messages: list[Any] = []
-    for msg in messages:
+    for m_idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             out_messages.append(msg)
             continue
@@ -480,18 +764,51 @@ def summarize_segment(
         if not isinstance(parts, list):
             out_messages.append(msg)
             continue
-        new_parts = [
-            _summarize_part(
-                p,
-                text_threshold=text_threshold,
-                response_budget=response_budget,
-                call_arg_budget=call_arg_budget,
-                call_arg_tier=call_arg_tier,
-                condense_fn=condense_fn,
+        new_parts: list[Any] = []
+        dropped_thought = False
+        for p_idx, p in enumerate(parts):
+            if not isinstance(p, dict):
+                new_parts.append(p)
+                continue
+            if drop_old_thoughts and _is_droppable_unsigned_thought(p):
+                dropped_thought = True
+                continue
+            dedup_hit = resp_targets.get((m_idx, p_idx))
+            if dedup_hit is not None and isinstance(p.get("functionResponse"), dict):
+                label, ref_label, orig_bytes = dedup_hit
+                fr = dict(p["functionResponse"])
+                fr["response"] = {
+                    "frostbyte_mitm_dedup": True,
+                    "original_bytes": orig_bytes,
+                    "output": f"[deduped/superseded: {label} — latest at {ref_label}]",
+                }
+                candidate = {**p, "functionResponse": fr}
+                if len(_dumps(candidate)) < len(_dumps(p)):
+                    new_parts.append(candidate)
+                    continue
+            cur_part = p
+            if (
+                text_block_targets
+                and not cur_part.get("thought")
+                and not cur_part.get("thoughtSignature")
+                and isinstance(cur_part.get("text"), str)
+            ):
+                deduped_text = _apply_text_block_dedups(cur_part["text"], m_idx, p_idx, text_block_targets)
+                if deduped_text != cur_part["text"]:
+                    cur_part = {**cur_part, "text": deduped_text}
+            new_parts.append(
+                _summarize_part(
+                    cur_part,
+                    text_threshold=text_threshold,
+                    response_budget=response_budget,
+                    call_arg_budget=call_arg_budget,
+                    call_arg_tier=call_arg_tier,
+                    condense_fn=condense_fn,
+                )
             )
-            if isinstance(p, dict) else p
-            for p in parts
-        ]
+        if dropped_thought and not new_parts and parts:
+            omitted = [{"text": "[thought omitted]"}]
+            new_parts = omitted if len(_dumps(omitted)) < len(_dumps(parts)) else list(parts)
         out_messages.append({**msg, "parts": new_parts})
     out_chars = sum(len(_dumps(m)) for m in out_messages)
     return out_messages, raw_chars, out_chars
@@ -1005,6 +1322,7 @@ class PrefixRewriter:
         call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
         tail_eager_min_chars: int = DEFAULT_TAIL_EAGER_MIN_CHARS,
         min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
+        drop_old_thoughts: bool = False,
         condense_fn: Condenser | None = None,
     ) -> None:
         self.store = store
@@ -1021,10 +1339,18 @@ class PrefixRewriter:
         self.call_arg_tier = call_arg_tier
         self.tail_eager_min_chars = max(0, int(tail_eager_min_chars))
         self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
+        self.drop_old_thoughts = bool(drop_old_thoughts)
         self.condense_fn = condense_fn
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
 
-    def _rewrite(self, messages: list[Any]) -> tuple[list[Any], int, int]:
+    def _rewrite(
+        self,
+        messages: list[Any],
+        *,
+        msg_offset: int = 0,
+        drop_old_thoughts: bool | None = None,
+    ) -> tuple[list[Any], int, int]:
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
         return summarize_segment(
             messages,
             text_threshold=self.text_threshold,
@@ -1032,6 +1358,8 @@ class PrefixRewriter:
             call_arg_budget=self.call_arg_budget,
             call_arg_tier=self.call_arg_tier,
             condense_fn=self.condense_fn,
+            msg_offset=msg_offset,
+            drop_old_thoughts=eff_drop,
         )
 
     def _find_best(self, hashes: list[str], limit: int) -> dict | None:
@@ -1045,23 +1373,62 @@ class PrefixRewriter:
         return None
 
     def _summarize_parts_list(
-        self, parts: list[Any], *, protected_part: Any = None
+        self,
+        parts: list[Any],
+        *,
+        protected_part: Any = None,
+        drop_old_thoughts: bool = False,
     ) -> tuple[list[Any], int, int]:
         condense_fn = self.condense_fn or _default_condense
         raw_chars = sum(len(_dumps(p)) for p in parts)
-        out_parts = [
-            _summarize_part(
-                p,
-                text_threshold=self.text_threshold,
-                response_budget=self.response_budget,
-                call_arg_budget=self.call_arg_budget,
-                call_arg_tier=self.call_arg_tier,
-                condense_fn=condense_fn,
+        resp_targets, text_block_targets = _plan_dedup_targets(
+            [{"parts": parts}], msg_offset=0, label_unit="part"
+        )
+        out_parts: list[Any] = []
+        dropped_thought = False
+        for p_idx, p in enumerate(parts):
+            if not isinstance(p, dict) or p is protected_part:
+                out_parts.append(p)
+                continue
+            if drop_old_thoughts and _is_droppable_unsigned_thought(p):
+                dropped_thought = True
+                continue
+            dedup_hit = resp_targets.get((0, p_idx))
+            if dedup_hit is not None and isinstance(p.get("functionResponse"), dict):
+                label, ref_label, orig_bytes = dedup_hit
+                fr = dict(p["functionResponse"])
+                fr["response"] = {
+                    "frostbyte_mitm_dedup": True,
+                    "original_bytes": orig_bytes,
+                    "output": f"[deduped/superseded: {label} — latest at {ref_label}]",
+                }
+                candidate = {**p, "functionResponse": fr}
+                if len(_dumps(candidate)) < len(_dumps(p)):
+                    out_parts.append(candidate)
+                    continue
+            cur_part = p
+            if (
+                text_block_targets
+                and not cur_part.get("thought")
+                and not cur_part.get("thoughtSignature")
+                and isinstance(cur_part.get("text"), str)
+            ):
+                deduped_text = _apply_text_block_dedups(cur_part["text"], 0, p_idx, text_block_targets)
+                if deduped_text != cur_part["text"]:
+                    cur_part = {**cur_part, "text": deduped_text}
+            out_parts.append(
+                _summarize_part(
+                    cur_part,
+                    text_threshold=self.text_threshold,
+                    response_budget=self.response_budget,
+                    call_arg_budget=self.call_arg_budget,
+                    call_arg_tier=self.call_arg_tier,
+                    condense_fn=condense_fn,
+                )
             )
-            if isinstance(p, dict) and p is not protected_part
-            else p
-            for p in parts
-        ]
+        if dropped_thought and not out_parts and parts:
+            omitted = [{"text": "[thought omitted]"}]
+            out_parts = omitted if len(_dumps(omitted)) < len(_dumps(parts)) else list(parts)
         out_chars = sum(len(_dumps(p)) for p in out_parts)
         return out_parts, raw_chars, out_chars
 
@@ -1088,9 +1455,15 @@ class PrefixRewriter:
         return out
 
     def _apply_parts_frozen(
-        self, msg: Any, *, tail_parts: int = DEFAULT_TAIL_PARTS, protect_latest_response: bool = False
+        self,
+        msg: Any,
+        *,
+        tail_parts: int = DEFAULT_TAIL_PARTS,
+        protect_latest_response: bool = False,
+        drop_old_thoughts: bool | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Freeze rewritten parts[:cutoff] in FrozenPrefixStore for n < 3 payloads."""
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
         if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list) or not msg["parts"]:
             return msg, {"boundary": 0, "fresh": False, "extended": False, "raw_chars": 0, "out_chars": 0, "prefix_saved_chars": 0}
         parts = msg["parts"]
@@ -1100,7 +1473,9 @@ class PrefixRewriter:
         ) if protect_latest_response else None
         if len(parts) <= tail_parts:
             # One-shot 1-2 part payload: condense without polluting FrozenPrefixStore.
-            new_parts, raw_c, out_c = self._summarize_parts_list(parts, protected_part=protected_part)
+            new_parts, raw_c, out_c = self._summarize_parts_list(
+                parts, protected_part=protected_part, drop_old_thoughts=eff_drop
+            )
             changed = out_c < raw_c
             return {**msg, "parts": new_parts if changed else parts}, {
                 "boundary": len(parts) if changed else 0,
@@ -1127,7 +1502,9 @@ class PrefixRewriter:
         p_hashes = prefix_hashes(parts, seed=b"parts\x00")
         best = self._find_best(p_hashes, len(parts))
         if best is None:
-            head_parts, raw_c, out_c = self._summarize_parts_list(parts[:cutoff], protected_part=protected_part)
+            head_parts, raw_c, out_c = self._summarize_parts_list(
+                parts[:cutoff], protected_part=protected_part, drop_old_thoughts=eff_drop
+            )
             self.store.put(p_hashes[cutoff - 1], cutoff, head_parts, raw_chars=raw_c, out_chars=out_c)
             tail_out = self._summarize_tail_oversized(parts[cutoff:], protected_part=protected_part)
             return {**msg, "parts": head_parts + tail_out}, {
@@ -1151,7 +1528,9 @@ class PrefixRewriter:
                 "prefix_saved_chars": saved,
             }
 
-        seg, raw_c, out_c = self._summarize_parts_list(parts[k:cutoff], protected_part=protected_part)
+        seg, raw_c, out_c = self._summarize_parts_list(
+            parts[k:cutoff], protected_part=protected_part, drop_old_thoughts=eff_drop
+        )
         combined = best["messages"] + seg
         total_raw = int(best.get("raw_chars", 0)) + raw_c
         total_out = int(best.get("out_chars", 0)) + out_c
@@ -1356,6 +1735,7 @@ class PrefixRewriter:
         compact_min_messages: int = DEFAULT_COMPACT_MIN_MESSAGES,
         compact_min_chars: int = DEFAULT_COMPACT_MIN_CHARS,
         compact_summary_budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+        drop_old_thoughts: bool | None = None,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
@@ -1396,7 +1776,7 @@ class PrefixRewriter:
                 "skipped": True,
             }
         else:
-            result = self._apply_prefix(contents, hashes=shared_hashes)
+            result = self._apply_prefix(contents, hashes=shared_hashes, drop_old_thoughts=drop_old_thoughts)
         result.setdefault("compacted", False)
         result.setdefault("compact_boundary", 0)
         result.setdefault("compact_raw_chars", 0)
@@ -1438,7 +1818,13 @@ class PrefixRewriter:
             result.pop("skipped", None)
         return result
 
-    def _apply_prefix(self, contents: list[Any], *, hashes: list[str] | None = None) -> dict[str, Any]:
+    def _apply_prefix(
+        self,
+        contents: list[Any],
+        *,
+        hashes: list[str] | None = None,
+        drop_old_thoughts: bool | None = None,
+    ) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
 
         The rewritten prefix is byte-stable across calls as the history grows,
@@ -1471,7 +1857,9 @@ class PrefixRewriter:
         # Frozen parts-level condensation when there are very few messages (n=1 or n=2)
         if size_triggered and n < 3:
             if n == 1:
-                new_msg, pstats = self._apply_parts_frozen(contents[0], protect_latest_response=True)
+                new_msg, pstats = self._apply_parts_frozen(
+                    contents[0], protect_latest_response=True, drop_old_thoughts=drop_old_thoughts
+                )
                 out_contents = [new_msg]
                 if not pstats["fresh"] and not pstats["extended"] and pstats["boundary"] == 0:
                     stats["skipped"] = True
@@ -1486,14 +1874,16 @@ class PrefixRewriter:
             saved0 = 0
             fresh0 = False
             if best0 is None:
-                head0, raw0, out0 = self._rewrite(contents[:1])
+                head0, raw0, out0 = self._rewrite(contents[:1], drop_old_thoughts=drop_old_thoughts)
                 self.store.put(m0_hashes[0], 1, head0, raw_chars=raw0, out_chars=out0)
                 fresh0 = True
             else:
                 head0 = best0["messages"]
                 saved0 = max(0, int(best0.get("raw_chars", 0)) - int(best0.get("out_chars", 0)))
 
-            new_m1, pstats = self._apply_parts_frozen(contents[1], protect_latest_response=True)
+            new_m1, pstats = self._apply_parts_frozen(
+                contents[1], protect_latest_response=True, drop_old_thoughts=drop_old_thoughts
+            )
             stats.update(
                 boundary=max(1, int(pstats["boundary"])),
                 fresh=fresh0 or pstats["fresh"],
@@ -1517,7 +1907,7 @@ class PrefixRewriter:
         best = self._find_best(hashes, n)
 
         if best is None:
-            rewritten, raw, out = self._rewrite(contents[:target])
+            rewritten, raw, out = self._rewrite(contents[:target], drop_old_thoughts=drop_old_thoughts)
             saved = raw - out
             if saved <= 0 or (self.min_rewrite_savings_chars > 0 and saved < self.min_rewrite_savings_chars):
                 stats["skipped"] = True
@@ -1552,7 +1942,7 @@ class PrefixRewriter:
             return {"contents": best["messages"] + contents[k:], **stats}
 
         # Boundary advances only when both message count and char delta exceed thresholds.
-        seg, raw, out = self._rewrite(contents[k:target])
+        seg, raw, out = self._rewrite(contents[k:target], msg_offset=k, drop_old_thoughts=drop_old_thoughts)
         seg_saved = raw - out
         if seg_saved <= 0 or (self.min_rewrite_savings_chars > 0 and seg_saved < self.min_rewrite_savings_chars):
             prev_saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))

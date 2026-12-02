@@ -497,6 +497,8 @@ def default_shaping_config() -> dict[str, Any]:
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
         "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "drop_old_thoughts": os.environ.get("FROSTBYTE_MITM_DROP_OLD_THOUGHTS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         "compactor_priority": (
             os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
             if os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
@@ -523,6 +525,13 @@ def default_shaping_config() -> dict[str, Any]:
             "FROSTBYTE_MITM_NATIVE_CHECKPOINT_MODEL", "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
         ).strip(),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
+        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "0").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "0").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "tool_desc_max_chars": max(
+            40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "120"))
+        ),
     }
 
 
@@ -532,6 +541,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
     if isinstance(raw.get("auto_compact"), bool):
         cfg["auto_compact"] = raw["auto_compact"]
+    if isinstance(raw.get("drop_old_thoughts"), bool):
+        cfg["drop_old_thoughts"] = raw["drop_old_thoughts"]
     priority = raw.get("compactor_priority")
     if isinstance(priority, str) and priority.strip().lower() in {
         "frostbyte_first",
@@ -576,6 +587,13 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["native_checkpoint_model"] = nc_model.strip()
     if "disabled_prompt_components" in raw and isinstance(raw.get("disabled_prompt_components"), list):
         cfg["disabled_prompt_components"] = _normalize_disabled_components(raw["disabled_prompt_components"])
+    if isinstance(raw.get("minify_tool_schemas"), bool):
+        cfg["minify_tool_schemas"] = raw["minify_tool_schemas"]
+    if isinstance(raw.get("compact_manifests"), bool):
+        cfg["compact_manifests"] = raw["compact_manifests"]
+    td_max = raw.get("tool_desc_max_chars")
+    if isinstance(td_max, int) and not isinstance(td_max, bool) and td_max >= 40:
+        cfg["tool_desc_max_chars"] = td_max
     return cfg
 
 

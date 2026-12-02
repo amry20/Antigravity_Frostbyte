@@ -224,6 +224,61 @@ class TestHookContract(unittest.TestCase):
         empty_out = json.loads(handle_hook_stdin("   "))
         self.assertEqual(empty_out, {"decision": "allow"})
 
+    def test_session_read_dedup_denies_unchanged_and_invalidates_on_change_or_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_read_dedup=True)
+            f = Path(tmp) / "small.py"
+            f.write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+            read_1 = {
+                "conversationId": "sess-dedup-1",
+                "stepIdx": 1,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 2}},
+            }
+            self.assertEqual(process_hook_payload(read_1, config=cfg), {"decision": "allow"})
+
+            # Exact same range + unchanged mtime/size -> deny
+            read_2 = {
+                "conversationId": "sess-dedup-1",
+                "stepIdx": 2,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 2}},
+            }
+            denied = process_hook_payload(read_2, config=cfg)
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn("Unchanged since earlier read in this session", denied["reason"])
+
+            # Different range or different session -> allow
+            diff_range = {
+                "conversationId": "sess-dedup-1",
+                "stepIdx": 3,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 1}},
+            }
+            self.assertEqual(process_hook_payload(diff_range, config=cfg), {"decision": "allow"})
+
+            other_sess = {**read_2, "conversationId": "sess-dedup-2"}
+            self.assertEqual(process_hook_payload(other_sess, config=cfg), {"decision": "allow"})
+
+            # edit_file invalidates cached reads for that file in same session
+            edit_call = {
+                "conversationId": "sess-dedup-1",
+                "stepIdx": 4,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(f), "Target": "a = 1", "Replacement": "a = 9"}},
+            }
+            self.assertEqual(process_hook_payload(edit_call, config=cfg), {"decision": "allow"})
+            self.assertEqual(process_hook_payload(read_2, config=cfg), {"decision": "allow"})
+
+            # File size/mtime change on disk invalidates automatically
+            f.write_text("a = 100\nb = 200\nc = 300\n", encoding="utf-8")
+            self.assertEqual(process_hook_payload(read_2, config=cfg), {"decision": "allow"})
+
+            # Large step gap (e.g. post-compaction) allows re-read
+            far_step = {**read_2, "stepIdx": 40}
+            self.assertEqual(process_hook_payload(far_step, config=cfg), {"decision": "allow"})
+
 
 if __name__ == "__main__":
     unittest.main()

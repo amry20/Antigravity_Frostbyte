@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -74,10 +75,144 @@ _NON_TEXT_SUFFIXES = frozenset(
 )
 
 _DATA_LOG_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson"})
+_READ_TOOL_NAMES = frozenset({"view_file", "read_file", "open_file", "sqz_read_file"})
+_WRITE_TOOL_NAMES = frozenset(
+    {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"}
+)
+_SESSION_READ_MAX_ENTRIES = 256
+_SESSION_READ_MAX_STEP_GAP = 25
 
 _INTERACTIVE_FLAG_RE = re.compile(
     r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROSTBYTE_BYPASS\s*=\s*1\b)"
 )
+
+
+def _valid_session_id(payload: dict[str, Any]) -> str:
+    conv_id = str(payload.get("conversationId", "")).strip()
+    return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
+
+
+def _normalize_path(raw_path: str) -> str:
+    try:
+        resolved = str(Path(raw_path).expanduser().resolve())
+    except OSError:
+        resolved = os.path.abspath(raw_path)
+    return os.path.normcase(resolved)
+
+
+def _read_range_key(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name == "sqz_read_file":
+        return f"sqz:{args.get('offset')}:{args.get('limit')}"
+    start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+    end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+    byte_off = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
+    return f"{start}:{end}:{byte_off}"
+
+
+def _session_read_cache_path(cfg: Config, sid: str) -> Path:
+    return cfg.cache_dir / "read_sessions" / f"{sid}.json"
+
+
+def _load_session_reads(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return {
+                str(k): v
+                for k, v in data["entries"].items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _save_session_reads(path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    try:
+        if len(entries) > _SESSION_READ_MAX_ENTRIES:
+            ordered = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts", 0.0)))
+            entries = dict(ordered[-_SESSION_READ_MAX_ENTRIES:])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps({"entries": entries}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _invalidate_session_reads(cfg: Config, sid: str, raw_path: str) -> None:
+    if not sid or not raw_path:
+        return
+    cache_path = _session_read_cache_path(cfg, sid)
+    entries = _load_session_reads(cache_path)
+    if not entries:
+        return
+    norm_path = _normalize_path(raw_path)
+    prefix = f"{norm_path}|"
+    kept = {
+        k: v
+        for k, v in entries.items()
+        if v.get("path") != norm_path and not k.startswith(prefix)
+    }
+    if len(kept) != len(entries):
+        _save_session_reads(cache_path, kept)
+
+
+def _check_and_record_session_read(
+    cfg: Config,
+    *,
+    sid: str,
+    tool_name: str,
+    abs_path: str,
+    args: dict[str, Any],
+    step_idx: int | None,
+) -> dict[str, Any] | None:
+    if not (cfg.guard_read_dedup and cfg.guard_read_dedup_ttl_seconds > 0 and sid and abs_path):
+        return None
+    file_path = Path(abs_path)
+    if file_path.suffix.lower() in _NON_TEXT_SUFFIXES:
+        return None
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None
+
+    norm_path = _normalize_path(abs_path)
+    key = f"{norm_path}|{_read_range_key(tool_name, args)}"
+    cache_path = _session_read_cache_path(cfg, sid)
+    entries = _load_session_reads(cache_path)
+    now = time.time()
+    prev = entries.get(key)
+    if isinstance(prev, dict):
+        age = now - float(prev.get("ts", 0.0))
+        prev_step = prev.get("step_idx")
+        step_ok = (
+            step_idx is None
+            or not isinstance(prev_step, int)
+            or abs(step_idx - prev_step) <= _SESSION_READ_MAX_STEP_GAP
+        )
+        if (
+            0.0 <= age <= cfg.guard_read_dedup_ttl_seconds
+            and step_ok
+            and prev.get("mtime_ns") == st.st_mtime_ns
+            and prev.get("size") == st.st_size
+        ):
+            return {
+                "decision": "deny",
+                "reason": "Unchanged since earlier read in this session; reuse prior output.",
+            }
+
+    entries[key] = {
+        "path": norm_path,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "ts": now,
+        "step_idx": step_idx,
+    }
+    _save_session_reads(cache_path, entries)
+    return None
 
 
 def _quote_cmd_token(token: str) -> str:
@@ -157,14 +292,17 @@ def process_hook_payload(
     if not isinstance(args, dict):
         return {"decision": "allow"}
 
+    sid = _valid_session_id(payload)
+    raw_step = payload.get("stepIdx")
+    step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+
     if tool_name == "run_command":
         cmd = str(args.get("CommandLine", ""))
         if should_skip_command(cmd, args):
             return {"decision": "allow"}
         prefix = resolve_runner_prefix(runner_prefix)
         b64 = encode_command_b64(cmd)
-        conv_id = str(payload.get("conversationId", "")).strip()
-        sid_flag = f" --sid {conv_id}" if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
+        sid_flag = f" --sid {sid}" if sid else ""
         return {
             "decision": "allow",
             "overwrite": {
@@ -172,59 +310,76 @@ def process_hook_payload(
             },
         }
 
-    if tool_name in {"view_file", "read_file", "open_file", "sqz_read_file"} and cfg.guard_reads:
+    if tool_name in _READ_TOOL_NAMES:
         abs_path = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
-        start_line = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
-        end_line = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
-        if isinstance(start_line, int) and isinstance(end_line, int):
-            if end_line - start_line + 1 <= cfg.guard_read_max_lines:
-                return {"decision": "allow"}
-        if tool_name == "sqz_read_file":
-            limit = args.get("limit")
-            if isinstance(limit, int) and 0 < limit <= cfg.guard_read_max_lines:
-                return {"decision": "allow"}
-        if abs_path:
-            file_path = Path(abs_path)
-            suffix = file_path.suffix.lower()
-            if suffix in _NON_TEXT_SUFFIXES:
-                return {"decision": "allow"}
-            line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
-            if line_count is not None and line_count > cfg.guard_read_max_lines:
-                if suffix in _DATA_LOG_SUFFIXES:
-                    hint = (
-                        f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
-                        f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
-                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
-                    )
-                else:
-                    hint = (
-                        f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
-                        f'then `frostbyte read "{abs_path}" --symbol <name>` '
-                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
-                    )
-                return {
-                    "decision": "deny",
-                    "reason": f"File exceeds {cfg.guard_read_max_lines} lines. {hint}",
-                }
+        if cfg.guard_reads:
+            bounded = False
+            start_line = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+            end_line = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+            if isinstance(start_line, int) and isinstance(end_line, int):
+                if end_line - start_line + 1 <= cfg.guard_read_max_lines:
+                    bounded = True
+            if not bounded and tool_name == "sqz_read_file":
+                limit = args.get("limit")
+                if isinstance(limit, int) and 0 < limit <= cfg.guard_read_max_lines:
+                    bounded = True
+            if not bounded and abs_path:
+                file_path = Path(abs_path)
+                suffix = file_path.suffix.lower()
+                if suffix in _NON_TEXT_SUFFIXES:
+                    return {"decision": "allow"}
+                line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
+                if line_count is not None and line_count > cfg.guard_read_max_lines:
+                    if suffix in _DATA_LOG_SUFFIXES:
+                        hint = (
+                            f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
+                            f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
+                            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                        )
+                    else:
+                        hint = (
+                            f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
+                            f'then `frostbyte read "{abs_path}" --symbol <name>` '
+                            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                        )
+                    return {
+                        "decision": "deny",
+                        "reason": f"File exceeds {cfg.guard_read_max_lines} lines. {hint}",
+                    }
+        dedup_decision = _check_and_record_session_read(
+            cfg,
+            sid=sid,
+            tool_name=tool_name,
+            abs_path=abs_path,
+            args=args,
+            step_idx=step_idx,
+        )
+        if dedup_decision is not None:
+            return dedup_decision
+        return {"decision": "allow"}
 
-    if tool_name == "write_file" and cfg.guard_writes:
-        if args.get("Overwrite") and not args.get("Append") and not args.get("ArtifactMetadata"):
-            target_path = str(
-                args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("path") or ""
-            ).strip()
-            if target_path:
-                p = Path(target_path)
-                if p.is_file():
-                    line_count = _count_file_lines_up_to(p, cfg.guard_write_max_lines)
-                    if line_count is not None and line_count > cfg.guard_write_max_lines:
-                        return {
-                            "decision": "deny",
-                            "reason": (
-                                f"Existing file exceeds {cfg.guard_write_max_lines} lines. "
-                                "Use `edit_file` for targeted changes instead of full-file `write_file` overwrite "
-                                "(saves output & replay tokens)."
-                            ),
-                        }
+    if tool_name in _WRITE_TOOL_NAMES:
+        target_path = str(
+            args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("path") or ""
+        ).strip()
+        if tool_name == "write_file" and cfg.guard_writes:
+            if args.get("Overwrite") and not args.get("Append") and not args.get("ArtifactMetadata"):
+                if target_path:
+                    p = Path(target_path)
+                    if p.is_file():
+                        line_count = _count_file_lines_up_to(p, cfg.guard_write_max_lines)
+                        if line_count is not None and line_count > cfg.guard_write_max_lines:
+                            return {
+                                "decision": "deny",
+                                "reason": (
+                                    f"Existing file exceeds {cfg.guard_write_max_lines} lines. "
+                                    "Use `edit_file` for targeted changes instead of full-file `write_file` overwrite "
+                                    "(saves output & replay tokens)."
+                                ),
+                            }
+        if cfg.guard_read_dedup and sid and target_path:
+            _invalidate_session_reads(cfg, sid, target_path)
+        return {"decision": "allow"}
 
     if tool_name == "read_url_content" and cfg.guard_urls:
         url = str(args.get("Url", "")).strip()

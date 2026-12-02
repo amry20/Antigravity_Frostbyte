@@ -13,6 +13,7 @@ from frostbyte.prompt_inspector import (
     PromptCatalogStore,
     inspect_prompt_components,
     load_prompt_catalog,
+    minify_tool_declarations,
     strip_prompt_components,
 )
 
@@ -274,6 +275,70 @@ sqz_read_file
         self.assertIn("<identity>\nKeep me\n</identity>", out)
         self.assertNotIn("Header untagged", out)
         self.assertNotIn("Tail untagged", out)
+
+    def test_minify_tool_declarations_preserves_schema_structure(self) -> None:
+        wrapper = {
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "search_files",
+                            "description": (
+                                "Search files across the repository using ripgrep patterns and return matching lines. "
+                                "Examples: search_files(query='foo') or search_files(query='bar', path='src')."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "$schema": "http://json-schema.org/draft-07/schema#",
+                                "required": ["query"],
+                                "properties": {
+                                    "query": {
+                                        "type": "string",
+                                        "title": "Query",
+                                        "description": (
+                                            "Exact regex or plain text pattern to match against file contents across the workspace. "
+                                            "For example: 'def main' or 'class Config'."
+                                        ),
+                                        "examples": ["def main"],
+                                    },
+                                    "mode": {
+                                        "type": "string",
+                                        "enum": ["fast", "full"],
+                                        "default": "fast",
+                                        "description": "Search mode.",
+                                    },
+                                },
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+        res = strip_prompt_components(wrapper, minify_tool_schemas=True, tool_desc_max_chars=80)
+        self.assertTrue(res["stripped"])
+        self.assertEqual(res["minified_tools"], 1)
+        self.assertGreater(res["chars_removed"], 80)
+
+        decl = wrapper["tools"][0]["functionDeclarations"][0]
+        self.assertEqual(decl["name"], "search_files")
+        self.assertLessEqual(len(decl["description"]), 80)
+        self.assertNotIn("Examples:", decl["description"])
+
+        params = decl["parameters"]
+        self.assertNotIn("$schema", params)
+        self.assertEqual(params["required"], ["query"])
+        q_prop = params["properties"]["query"]
+        self.assertNotIn("title", q_prop)
+        self.assertNotIn("examples", q_prop)
+        self.assertLessEqual(len(q_prop["description"]), 80)
+        # Enum and default must survive minification
+        self.assertEqual(params["properties"]["mode"]["enum"], ["fast", "full"])
+        self.assertEqual(params["properties"]["mode"]["default"], "fast")
+
+        # Direct call is deterministic and idempotent
+        res2 = minify_tool_declarations(wrapper, max_desc_chars=80)
+        self.assertFalse(res2["minified"])
+        self.assertEqual(res2["chars_removed"], 0)
 
 
 if __name__ == "__main__":

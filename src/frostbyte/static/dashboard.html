@@ -1352,10 +1352,13 @@
           <h2>Compactor Priority &amp; Auto-Compact</h2>
           <span id="cfg-compact-epochs" class="panel-meta">0 epochs</span>
         </div>
-        <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle FrostByte Auto-Compact ON/OFF (live, no restart)">
-          <span id="compact-dot" class="dot" aria-hidden="true"></span>
-          <span id="compact-badge">Auto-Compact: OFF</span>
-        </button>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="btn-drop-thoughts" type="button" class="btn" aria-pressed="true" onclick="toggleDropThoughts()" title="Drop old unsigned thought=True text in frozen prefix (keeps thoughtSignature intact)">Drop Thoughts: ON</button>
+          <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle FrostByte Auto-Compact ON/OFF (live, no restart)">
+            <span id="compact-dot" class="dot" aria-hidden="true"></span>
+            <span id="compact-badge">Auto-Compact: OFF</span>
+          </button>
+        </div>
       </div>
       <div class="panel-body cfg-stack">
         <div class="cfg-field">
@@ -1490,6 +1493,8 @@
         </div>
         <div class="toolbar">
           <span id="prompt-pending-badge" class="pill amber is-hidden">0 pending</span>
+          <button id="btn-prompt-compact-manifests" type="button" class="btn" aria-pressed="false" onclick="toggleCompactManifests()" title="Compress &lt;skills&gt; and &lt;mcp_servers&gt; into compact 1-line manifests">Compact Manifests: OFF</button>
+          <button id="btn-prompt-minify" type="button" class="btn" aria-pressed="false" onclick="toggleMinifySchemas()" title="Minify active tool &amp; JSON parameter descriptions (cache-stable)">Minify Schemas: OFF</button>
           <button id="btn-prompt-revert" type="button" class="btn is-hidden" onclick="revertPromptDraft()">Revert</button>
           <button id="btn-prompt-disable-all" type="button" class="btn" onclick="disableVisiblePromptComponents()" title="Stage disabling all visible components">Disable All</button>
           <button id="btn-prompt-enable-vis" type="button" class="btn is-hidden" onclick="enableVisiblePromptComponents()" title="Stage re-enabling visible components">Enable Filtered</button>
@@ -1566,6 +1571,8 @@ let shapingEnabled = false;
 let shapingBusy = false;
 let compactEnabled = false;
 let compactBusy = false;
+let dropThoughtsEnabled = true;
+let dropThoughtsBusy = false;
 let compactMode = 'deterministic';
 let compactModeBusy = false;
 let promptCatFilter = 'all';
@@ -1573,6 +1580,10 @@ let promptSavedDisabled = new Set();
 let promptDraftDisabled = new Set();
 let promptDraftDirty = false;
 let promptSaveBusy = false;
+let minifySchemasEnabled = false;
+let minifySchemasBusy = false;
+let compactManifestsEnabled = false;
+let compactManifestsBusy = false;
 
 (function initTheme() {
   try {
@@ -1682,7 +1693,14 @@ async function refreshNow() {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     latestData = data;
-    render(data);
+    try {
+      render(data);
+    } catch (renderErr) {
+      statusEl.className = 'status-text err';
+      statusEl.textContent = 'Render error';
+      showBanner('Dashboard render error: ' + (renderErr && renderErr.message ? renderErr.message : String(renderErr)), true);
+      return;
+    }
     statusEl.className = 'status-text';
     statusEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
   } catch (e) {
@@ -1766,6 +1784,22 @@ async function toggleCompact() {
     await saveShapingPatch({ auto_compact: !compactEnabled });
   } finally {
     compactBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleDropThoughts() {
+  if (dropThoughtsBusy) return;
+  dropThoughtsBusy = true;
+  const btn = document.getElementById('btn-drop-thoughts');
+  if (btn) btn.disabled = true;
+  try {
+    await saveShapingPatch(
+      { drop_old_thoughts: !dropThoughtsEnabled },
+      `Early unsigned thought dropping ${!dropThoughtsEnabled ? 'enabled' : 'disabled'}`
+    );
+  } finally {
+    dropThoughtsBusy = false;
     if (btn) btn.disabled = false;
   }
 }
@@ -1946,6 +1980,38 @@ async function resetPromptDisabled() {
   }
 }
 
+async function toggleMinifySchemas() {
+  if (minifySchemasBusy) return;
+  minifySchemasBusy = true;
+  const btn = document.getElementById('btn-prompt-minify');
+  if (btn) btn.disabled = true;
+  try {
+    await saveShapingPatch(
+      { minify_tool_schemas: !minifySchemasEnabled },
+      `Tool schema minification ${!minifySchemasEnabled ? 'enabled' : 'disabled'}`
+    );
+  } finally {
+    minifySchemasBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleCompactManifests() {
+  if (compactManifestsBusy) return;
+  compactManifestsBusy = true;
+  const btn = document.getElementById('btn-prompt-compact-manifests');
+  if (btn) btn.disabled = true;
+  try {
+    await saveShapingPatch(
+      { compact_manifests: !compactManifestsEnabled },
+      `Skill/MCP manifest compression ${!compactManifestsEnabled ? 'enabled' : 'disabled'}`
+    );
+  } finally {
+    compactManifestsBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 function toggleLogWrap() {
   const box = document.getElementById('mitm-debug');
   const btn = document.getElementById('btn-wrap');
@@ -2096,6 +2162,13 @@ function renderOutputUsage(d) {
   }
 
   compactEnabled = Boolean(sc.auto_compact);
+  dropThoughtsEnabled = sc.drop_old_thoughts !== false;
+  const btnDropThoughts = document.getElementById('btn-drop-thoughts');
+  if (btnDropThoughts) {
+    btnDropThoughts.classList.toggle('active', dropThoughtsEnabled);
+    btnDropThoughts.setAttribute('aria-pressed', String(dropThoughtsEnabled));
+    btnDropThoughts.textContent = dropThoughtsEnabled ? 'Drop Thoughts: ON' : 'Drop Thoughts: OFF';
+  }
   const btnCompact = document.getElementById('btn-compact');
   const dotCompact = document.getElementById('compact-dot');
   const cb = document.getElementById('compact-badge');
@@ -2247,6 +2320,20 @@ function renderPromptInspector(d) {
   }
 
   const pendingBadge = document.getElementById('prompt-pending-badge');
+  const btnCompactManifests = document.getElementById('btn-prompt-compact-manifests');
+  compactManifestsEnabled = Boolean(sc.compact_manifests);
+  if (btnCompactManifests) {
+    btnCompactManifests.classList.toggle('active', compactManifestsEnabled);
+    btnCompactManifests.setAttribute('aria-pressed', String(compactManifestsEnabled));
+    btnCompactManifests.textContent = compactManifestsEnabled ? 'Compact Manifests: ON' : 'Compact Manifests: OFF';
+  }
+  const btnMinify = document.getElementById('btn-prompt-minify');
+  minifySchemasEnabled = Boolean(sc.minify_tool_schemas);
+  if (btnMinify) {
+    btnMinify.classList.toggle('active', minifySchemasEnabled);
+    btnMinify.setAttribute('aria-pressed', String(minifySchemasEnabled));
+    btnMinify.textContent = minifySchemasEnabled ? 'Minify Schemas: ON' : 'Minify Schemas: OFF';
+  }
   const btnApply = document.getElementById('btn-prompt-apply');
   const btnRevert = document.getElementById('btn-prompt-revert');
   const btnDisableAll = document.getElementById('btn-prompt-disable-all');

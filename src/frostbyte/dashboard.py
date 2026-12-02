@@ -352,7 +352,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             if not isinstance(body, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
                 return
-            for bool_key in ("adaptive_thinking", "auto_compact"):
+            for bool_key in (
+                "adaptive_thinking",
+                "auto_compact",
+                "drop_old_thoughts",
+                "minify_tool_schemas",
+                "compact_manifests",
+            ):
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
                     return
@@ -421,6 +427,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "compact_min_messages": 10,
                 "compact_min_chars": 20_000,
                 "compact_summary_budget": 2_000,
+                "tool_desc_max_chars": 40,
             }
             for int_key, minimum in compact_bounds.items():
                 if int_key in body:
