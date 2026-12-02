@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import tests._path  # noqa: F401
 from frostbyte.config import Config
@@ -65,7 +67,14 @@ class TestHookContract(unittest.TestCase):
                     "args": {"AbsolutePath": str(big_file)},
                 },
             }
-            # Default: allow
+            # Default Config.from_env(): guard_reads is enabled by default
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FROSTBYTE_GUARD_READS", None)
+                self.assertTrue(Config.from_env().guard_reads)
+            with mock.patch.dict(os.environ, {"FROSTBYTE_GUARD_READS": "0"}):
+                self.assertFalse(Config.from_env().guard_reads)
+
+            # Opt-out: allow when guard_reads=False
             res_default = process_hook_payload(
                 payload, config=Config(data_dir=Path(tmp), guard_reads=False)
             )
@@ -79,6 +88,25 @@ class TestHookContract(unittest.TestCase):
             self.assertIn("frostbyte read", res_guard["reason"])
             self.assertIn("--outline", res_guard["reason"])
             self.assertIn("--symbol", res_guard["reason"])
+
+            # Guard enabled for JSON/log file: suggests condensed frostbyte read (#TABLE/summary)
+            json_file = Path(tmp) / "big.json"
+            json_file.write_text("\n".join(f'{{"i": {i}}}' for i in range(250)), encoding="utf-8")
+            res_json = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(json_file)}}},
+                config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200),
+            )
+            self.assertEqual(res_json["decision"], "deny")
+            self.assertIn("#TABLE", res_json["reason"])
+
+            # Binary/media files are never blocked by line-count read guard
+            png_file = Path(tmp) / "img.png"
+            png_file.write_bytes(b"\n" * 300)
+            res_png = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(png_file)}}},
+                config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200),
+            )
+            self.assertEqual(res_png, {"decision": "allow"})
 
             # Guard enabled with bounded StartLine/EndLine: allow
             payload["toolCall"]["args"]["StartLine"] = 1
@@ -101,6 +129,30 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_read_file["decision"], "deny")
             self.assertIn("frostbyte read", res_read_file["reason"])
+
+            # sqz_read_file bounded with limit <= max_lines: allow; unbounded: deny
+            sqz_bounded = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "sqz_read_file",
+                    "args": {"path": str(big_file), "offset": 1, "limit": 120},
+                },
+            }
+            self.assertEqual(
+                process_hook_payload(sqz_bounded, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)),
+                {"decision": "allow"},
+            )
+            sqz_unbounded = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "sqz_read_file",
+                    "args": {"path": str(big_file)},
+                },
+            }
+            res_sqz_unbounded = process_hook_payload(
+                sqz_unbounded, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_sqz_unbounded["decision"], "deny")
 
     def test_write_file_overwrite_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

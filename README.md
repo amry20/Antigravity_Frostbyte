@@ -131,7 +131,7 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 | `frostbyte hook` | Run as an Antigravity / Gemini CLI `PreToolUse` stdin/stdout JSON hook |
 | `frostbyte exec -- <cmd>` | Execute a shell command through the cache, condenser, and ledger |
 | `frostbyte bypass -- <cmd>` | Execute a command directly without condensation |
-| `frostbyte read <path> [--start N] [--end M]` | Read and condense a local file |
+| `frostbyte read <path> [--outline \| --symbol NAME \| --start N --end M]` | Read file outline, exact symbol, or condensed summary |
 | `frostbyte stats [--json]` | Print token savings aggregated from the JSONL ledger |
 | `frostbyte ui [--port 8787]` | Start only the local Web Monitor UI (`http://127.0.0.1:8787/`) |
 | `frostbyte serve [--launch-ide]` | Start MITM proxy + Web UI in a single supervised console window |
@@ -151,7 +151,7 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 | `FROSTBYTE_CACHE_TTL` | `300` | TTL in seconds for idempotent command caching |
 | `FROSTBYTE_DATA_DIR` | `%LOCALAPPDATA%\frostbyte` | Directory for `cache/`, `ledger.jsonl`, and `mitm/` |
 | `FROSTBYTE_BYPASS` | `0` | Set to `1` to bypass condensation globally |
-| `FROSTBYTE_GUARD_READS` | `0` | Set to `1` to block un-ranged file reads exceeding line limit |
+| `FROSTBYTE_GUARD_READS` | `1` | Enabled by default (`0` to disable) to block oversized un-ranged file reads and route to `frostbyte read` |
 | `FROSTBYTE_GUARD_READ_MAX_LINES` | `200` | Line threshold when `FROSTBYTE_GUARD_READS=1` |
 | `FROSTBYTE_GUARD_URLS` | `0` | Set to `1` to guard direct `read_url_content` calls |
 | `FROSTBYTE_LLM` | `0` | Set to `1` to enable optional Gemini Flash Level 2 condensation |

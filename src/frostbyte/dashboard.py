@@ -15,6 +15,7 @@ from .config import Config
 from .ledger import SavingsLedger
 from .mitm_telemetry import is_ide_helper_turn, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
+from .prompt_inspector import load_prompt_catalog
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
@@ -191,6 +192,9 @@ def collect_metrics(
         })
 
     shaping_cfg = load_shaping_config(m_dir)
+    prompt_catalog = load_prompt_catalog(m_dir)
+    prompt_strip_turns = sum(1 for ev in usage_events if int(ev.get("stripped_count", 0)) > 0)
+    prompt_strip_chars = sum(int(ev.get("stripped_chars", 0)) for ev in usage_events)
 
     frozen_count = 0
     for store_name in ("frozen_prefixes.json", "compact_epochs.json"):
@@ -245,6 +249,11 @@ def collect_metrics(
             "est_tokens_saved": mitm_tokens_saved,
             "recent": list(reversed(mitm_events[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
+            "prompt_catalog": {
+                **prompt_catalog,
+                "strip_turns": prompt_strip_turns,
+                "strip_chars_total": prompt_strip_chars,
+            },
             "output_usage": {
                 "turns": u_turns,
                 "prompt_tokens": u_prompt,
@@ -331,7 +340,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             except ValueError:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
                 return
-            if content_length < 0 or content_length > 4096:
+            if content_length < 0 or content_length > 65536:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload out of bounds"})
                 return
             raw = self.rfile.read(content_length) if content_length else b"{}"
@@ -422,6 +431,18 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             {"ok": False, "error": f"{int_key} must be integer >= {minimum}"},
                         )
                         return
+            if "disabled_prompt_components" in body:
+                dpc = body["disabled_prompt_components"]
+                if (
+                    not isinstance(dpc, list)
+                    or len(dpc) > 500
+                    or any(not isinstance(x, str) or not x.strip() or len(x) > 256 for x in dpc)
+                ):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "disabled_prompt_components must be a list of <=500 non-empty strings"},
+                    )
+                    return
             saved = save_shaping_config(m_dir, body)
             self._send_json(HTTPStatus.OK, {"ok": True, "shaping_config": saved})
 

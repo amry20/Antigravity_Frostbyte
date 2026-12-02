@@ -57,7 +57,7 @@ class Config:
     max_bytes: int = 2048
     cache_ttl_seconds: int = 300
     bypass: bool = False
-    guard_reads: bool = False
+    guard_reads: bool = True
     guard_read_max_lines: int = 200
     guard_writes: bool = True
     guard_write_max_lines: int = 100
@@ -86,7 +86,7 @@ class Config:
             max_bytes=max(256, _env_int("FROSTBYTE_MAX_BYTES", 2048)),
             cache_ttl_seconds=max(0, _env_int("FROSTBYTE_CACHE_TTL", 300)),
             bypass=_env_bool("FROSTBYTE_BYPASS", False),
-            guard_reads=_env_bool("FROSTBYTE_GUARD_READS", False),
+            guard_reads=_env_bool("FROSTBYTE_GUARD_READS", True),
             guard_read_max_lines=max(20, _env_int("FROSTBYTE_GUARD_READ_MAX_LINES", 200)),
             guard_writes=_env_bool("FROSTBYTE_GUARD_WRITES", True),
             guard_write_max_lines=max(20, _env_int("FROSTBYTE_GUARD_WRITE_MAX_LINES", 100)),

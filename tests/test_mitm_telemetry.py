@@ -561,6 +561,21 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertFalse(res_norm["forced"])
         self.assertEqual(body_norm["model"], "claude-opus-4-6-thinking")
 
+    def test_disabled_prompt_components_config_roundtrip(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            m_dir = Path(tmp_str)
+            self.assertEqual(default_shaping_config()["disabled_prompt_components"], [])
+            saved = save_shaping_config(
+                m_dir,
+                {"disabled_prompt_components": [" sys:featured_plugins ", "skill:caveman", "sys:featured_plugins", ""]},
+            )
+            self.assertEqual(saved["disabled_prompt_components"], ["sys:featured_plugins", "skill:caveman"])
+            reloaded = load_shaping_config(m_dir)
+            self.assertEqual(reloaded["disabled_prompt_components"], ["sys:featured_plugins", "skill:caveman"])
+
 
 if __name__ == "__main__":
     unittest.main()

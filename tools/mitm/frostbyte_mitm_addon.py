@@ -58,6 +58,12 @@ from frostbyte.mitm_telemetry import (
     shape_generation_config,
     shape_helper_generation_config,
 )
+from frostbyte.prompt_inspector import (
+    PROMPT_CATALOG_FILENAME,
+    PromptCatalogStore,
+    inspect_prompt_components,
+    strip_prompt_components,
+)
 
 TARGET_HOSTS = {
     "generativelanguage.googleapis.com",
@@ -107,11 +113,13 @@ class FrostByteMitmAddon:
         self._shaping_defaults = default_shaping_config()
         self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
         self._shaping_cfg_mtime: float = -1.0
+        self.prompt_catalog = PromptCatalogStore(d / PROMPT_CATALOG_FILENAME)
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
         self._helper_disabled_reason = ""
         self._helper_shaping_disabled_reason = ""
+        self._strip_disabled_reason = ""
         self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
         self.helper_thinking_shape = (
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
@@ -131,6 +139,8 @@ class FrostByteMitmAddon:
             "compactions": 0,
             "compact_chars_saved": 0,
             "native_checkpoint_rewrites": 0,
+            "prompt_strips": 0,
+            "prompt_strip_chars_saved": 0,
         }
 
     def _refresh_shaping_config(self, *, force: bool = False) -> None:
@@ -157,6 +167,10 @@ class FrostByteMitmAddon:
         self.native_checkpoint_max_tokens = int(cfg.get("native_checkpoint_max_tokens", 0))
         self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
         self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
+        new_disabled = list(cfg.get("disabled_prompt_components") or [])
+        if getattr(self, "disabled_prompt_components", None) != new_disabled:
+            self._strip_disabled_reason = ""
+        self.disabled_prompt_components = new_disabled
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
@@ -296,8 +310,36 @@ class FrostByteMitmAddon:
             if shaping["shaped"]:
                 self._debug(flow, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
+        strip_res: dict[str, Any] = {"stripped": False, "stripped_ids": [], "chars_removed": 0, "est_tokens_removed": 0}
+        if not is_helper and not is_checkpoint:
+            raw_parts = hash_context_parts(wrapper)
+            raw_catalog = inspect_prompt_components(wrapper, contents)
+            if self.disabled_prompt_components and not self._strip_disabled_reason:
+                strip_res = strip_prompt_components(
+                    wrapper, contents, disabled_ids=self.disabled_prompt_components
+                )
+                if strip_res["stripped"]:
+                    self.stats["prompt_strips"] += 1
+                    self.stats["prompt_strip_chars_saved"] += int(strip_res["chars_removed"])
+                    self._debug(
+                        flow,
+                        f"PROMPT-STRIP removed={len(strip_res['stripped_ids'])} "
+                        f"(-{strip_res['chars_removed']} chars): {strip_res['stripped_ids'][:6]}",
+                    )
+
         context_config_hash = hash_context_config(wrapper)
         context_parts = hash_context_parts(wrapper)
+        if not is_helper and not is_checkpoint:
+            self.prompt_catalog.observe(
+                raw_catalog,
+                model=model_name,
+                raw_sys_hash=raw_parts["sys_hash"],
+                raw_tools_hash=raw_parts["tools_hash"],
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                chars_removed=int(strip_res["chars_removed"]),
+                disabled_ids=self.disabled_prompt_components,
+            )
         cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
         compacted_applied = False
         compact_boundary = 0
@@ -471,7 +513,7 @@ class FrostByteMitmAddon:
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
 
-        if rewritten_applied or shaping["shaped"] or model_forced:
+        if rewritten_applied or shaping["shaped"] or model_forced or strip_res["stripped"]:
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
         flow.metadata["frostbyte_req"] = {
@@ -493,6 +535,9 @@ class FrostByteMitmAddon:
             "helper_condensed": helper_condensed,
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
+            "stripped_count": len(strip_res["stripped_ids"]),
+            "stripped_chars": int(strip_res["chars_removed"]),
+            "stripped_ids": strip_res["stripped_ids"][:12],
             "thought_signature_chars": breakdown["thought_signature_chars"],
             "thought_signature_count": breakdown["thought_signature_count"],
             "context_config_hash": context_config_hash,
@@ -566,6 +611,9 @@ class FrostByteMitmAddon:
         if req_meta.get("helper_condensed") and status_code == 400 and not (req_meta.get("is_helper") and req_meta.get("budget_shaped")) and not self._helper_disabled_reason:
             self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
             self._debug(flow, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
+        if req_meta.get("stripped_count", 0) > 0 and status_code == 400 and not self._strip_disabled_reason:
+            self._strip_disabled_reason = f"upstream 400 on stripped prompt ({req_meta.get('stripped_ids', [])[:4]})"
+            self._debug(flow, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
 
         entry = {
             "ts": req_meta["ts"],
@@ -586,6 +634,8 @@ class FrostByteMitmAddon:
             "mitm_rewritten": req_meta["mitm_rewritten"],
             "compacted": bool(req_meta.get("compacted")),
             "compact_boundary": int(req_meta.get("compact_boundary", 0)),
+            "stripped_count": int(req_meta.get("stripped_count", 0)),
+            "stripped_chars": int(req_meta.get("stripped_chars", 0)),
             "thought_signature_chars": int(req_meta.get("thought_signature_chars", 0)),
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],

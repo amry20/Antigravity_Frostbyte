@@ -352,7 +352,11 @@ def format_outline(
         f"{len(index.symbols)} symbols, cache={cache_label})]"
     )
     if not index.symbols:
-        body = f"{header}\n(no symbols detected; use `frostbyte read \"{path}\" --start 1 --end 120`)"
+        body = (
+            f"{header}\n"
+            f'(no symbols detected; use `frostbyte read "{path}"` for condensed summary/#TABLE '
+            f'or `frostbyte read "{path}" --start 1 --end 120`)'
+        )
         out_bytes = len(body.encode("utf-8"))
         return 0, body, index.raw_bytes, out_bytes, index.cache_hit
 

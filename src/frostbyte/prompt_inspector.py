@@ -1,0 +1,818 @@
+"""Inspect and selectively strip persistent static prompt components in MITM requests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+PROMPT_CATALOG_FILENAME = "prompt_catalog.json"
+
+# Recognized Antigravity / IDE static XML prompt tags (used both for categorization
+# and to avoid touching ordinary user messages in contents[0]).
+KNOWN_STATIC_XML_TAGS = frozenset({
+    "identity",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "mcp_servers",
+    "subagents",
+    "skills",
+    "featured_plugins",
+    "user_rules",
+    "user_information",
+    "workflows",
+    "rules",
+    "memory",
+    "knowledge_items",
+})
+
+_OPEN_TAG_RE = re.compile(r"^[ \t]*<([a-zA-Z][a-zA-Z0-9_-]{1,48})>[ \t]*$", re.MULTILINE)
+_SKILL_LINE_RE = re.compile(r"^- ([a-zA-Z0-9_.:-]+)\s+\(([^)]+)\):\s*(.+)$")
+_SUBAGENT_LINE_RE = re.compile(r"^- ([a-zA-Z0-9_.:-]+):\s*(.+)$")
+_MCP_SERVER_HDR_RE = re.compile(r"^# ([^\r\n]+)$", re.MULTILINE)
+_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_RULE_OPEN_RE = re.compile(r"^[ \t]*<RULE\[([^\]]+)\]>[ \t]*$", re.MULTILINE)
+
+
+def _sha10(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:10]
+
+
+def _short_preview(text: str, max_len: int = 130) -> str:
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _find_top_level_xml_blocks(text: str) -> list[tuple[str, int, int, int, int]]:
+    """Return ``[(tag, start, end, inner_start, inner_end), ...]`` for top-level XML blocks."""
+    if not text or "<" not in text:
+        return []
+    blocks: list[tuple[str, int, int, int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _OPEN_TAG_RE.search(text, pos)
+        if not m:
+            break
+        tag = m.group(1)
+        close_re = re.compile(rf"^[ \t]*</{re.escape(tag)}>[ \t]*(?:\r?\n|$)", re.MULTILINE)
+        inner_start = m.end()
+        if inner_start < n and text[inner_start : inner_start + 1] == "\r":
+            inner_start += 1
+        if inner_start < n and text[inner_start : inner_start + 1] == "\n":
+            inner_start += 1
+        cm = close_re.search(text, inner_start)
+        if not cm:
+            pos = m.end()
+            continue
+        blocks.append((tag, m.start(), cm.end(), inner_start, cm.start()))
+        pos = cm.end()
+    return blocks
+
+
+def _parse_bullet_entries(
+    inner: str,
+    line_re: re.Pattern[str],
+    *,
+    header_hint: str | None = None,
+) -> list[tuple[str, str, int, int]]:
+    """Parse ``- name ...`` multi-line bullet blocks inside ``inner``.
+
+    Returns ``[(name, desc, rel_start, rel_end), ...]``.
+    """
+    lines = inner.splitlines(keepends=True)
+    offsets: list[int] = []
+    cur = 0
+    for ln in lines:
+        offsets.append(cur)
+        cur += len(ln)
+
+    active = header_hint is None
+    entries: list[tuple[str, str, int, int]] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if not active:
+            if header_hint and header_hint in stripped:
+                active = True
+            i += 1
+            continue
+        m = line_re.match(lines[i].rstrip("\r\n"))
+        if not m:
+            i += 1
+            continue
+        name = m.group(1).strip()
+        desc = m.group(m.lastindex or 1).strip()
+        start_off = offsets[i]
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j]
+            nxt_stripped = nxt.strip()
+            if not nxt_stripped:
+                break
+            if line_re.match(nxt.rstrip("\r\n")):
+                break
+            if nxt_stripped.startswith("#") or nxt_stripped.startswith("<"):
+                break
+            j += 1
+        end_off = offsets[j] if j < len(lines) else len(inner)
+        entries.append((name, desc, start_off, end_off))
+        i = j
+    return entries
+
+
+def _parse_mcp_servers(inner: str) -> list[tuple[str, str, int, int]]:
+    """Parse ``# <serverName>`` sections inside ``<mcp_servers>``."""
+    all_matches = list(_MCP_SERVER_HDR_RE.finditer(inner))
+    if not all_matches:
+        return []
+    fences = [(fm.start(), fm.end()) for fm in _FENCE_RE.finditer(inner)]
+
+    def _in_fence(pos: int) -> bool:
+        return any(fs <= pos < fe for fs, fe in fences)
+
+    outside = [m for m in all_matches if not _in_fence(m.start())]
+    if outside:
+        matches = outside
+        limit = len(inner)
+    else:
+        matches = [m for m in all_matches if m.group(1).strip() != "<serverName>"]
+        if not matches:
+            return []
+        fence_end = inner.rfind("```")
+        limit = fence_end if fence_end > matches[-1].start() else len(inner)
+
+    entries: list[tuple[str, str, int, int]] = []
+    for idx, m in enumerate(matches):
+        name = m.group(1).strip()
+        start_off = m.start()
+        end_off = matches[idx + 1].start() if idx + 1 < len(matches) else limit
+        block = inner[start_off:end_off]
+        eager_n = 0
+        lazy_n = 0
+        mode = ""
+        for raw_ln in block.splitlines()[1:]:
+            s = raw_ln.strip()
+            if not s or s.startswith("```"):
+                continue
+            if s == "Eager:":
+                mode = "eager"
+            elif s == "Lazy:":
+                mode = "lazy"
+            elif mode == "eager":
+                eager_n += 1
+            elif mode == "lazy":
+                lazy_n += 1
+        parts_desc = []
+        if eager_n:
+            parts_desc.append(f"{eager_n} eager")
+        if lazy_n:
+            parts_desc.append(f"{lazy_n} lazy")
+        desc = (", ".join(parts_desc) + " tools") if parts_desc else "0 tools listed"
+        entries.append((name, desc, start_off, end_off))
+    return entries
+
+
+def _parse_user_rules(inner: str) -> list[tuple[str, int, int]]:
+    """Parse ``<RULE[label]>...</RULE[label]>`` blocks inside ``<user_rules>``."""
+    entries: list[tuple[str, int, int]] = []
+    pos = 0
+    n = len(inner)
+    while pos < n:
+        m = _RULE_OPEN_RE.search(inner, pos)
+        if not m:
+            break
+        label = m.group(1).strip()
+        close_re = re.compile(rf"^[ \t]*</RULE\[{re.escape(label)}\]>[ \t]*(?:\r?\n|$)", re.MULTILINE)
+        cm = close_re.search(inner, m.end())
+        if not cm:
+            pos = m.end()
+            continue
+        entries.append((label, m.start(), cm.end()))
+        pos = cm.end()
+    return entries
+
+
+def _inspect_text_blocks(
+    text: str,
+    *,
+    source: str,
+    require_known_tags: bool,
+    components: list[dict[str, Any]],
+    seen_ids: set[str],
+) -> int:
+    """Extract top-level XML blocks and nested skills/mcp_servers/rules/subagents."""
+    blocks = _find_top_level_xml_blocks(text)
+    if require_known_tags:
+        blocks = [b for b in blocks if b[0] in KNOWN_STATIC_XML_TAGS]
+        if not blocks:
+            return 0
+
+    def _add(item: dict[str, Any]) -> None:
+        cid = item["id"]
+        if cid in seen_ids:
+            return
+        seen_ids.add(cid)
+        components.append(item)
+
+    covered = 0
+    for tag, start, end, inner_start, inner_end in blocks:
+        block_text = text[start:end]
+        inner_text = text[inner_start:inner_end]
+        covered += len(block_text)
+        parent_id = f"sys:{tag}"
+
+        preview = "(user rules redacted)" if tag == "user_rules" else _short_preview(inner_text)
+        _add({
+            "id": parent_id,
+            "category": "system_block",
+            "name": tag,
+            "source": source,
+            "parent": "",
+            "chars": len(block_text),
+            "est_tokens": max(1, len(block_text) // 4),
+            "hash": _sha10(block_text),
+            "description": preview,
+            "removable": True,
+        })
+
+        if tag == "skills":
+            for sname, sdesc, r_s, r_e in _parse_bullet_entries(
+                inner_text, _SKILL_LINE_RE, header_hint="Available skills:"
+            ):
+                seg = inner_text[r_s:r_e]
+                _add({
+                    "id": f"skill:{sname}",
+                    "category": "skill",
+                    "name": sname,
+                    "source": source,
+                    "parent": parent_id,
+                    "chars": len(seg),
+                    "est_tokens": max(1, len(seg) // 4),
+                    "hash": _sha10(seg),
+                    "description": _short_preview(sdesc),
+                    "removable": True,
+                })
+        elif tag == "mcp_servers":
+            for mname, mdesc, r_s, r_e in _parse_mcp_servers(inner_text):
+                seg = inner_text[r_s:r_e]
+                _add({
+                    "id": f"mcp_server:{mname}",
+                    "category": "mcp_server",
+                    "name": mname,
+                    "source": source,
+                    "parent": parent_id,
+                    "chars": len(seg),
+                    "est_tokens": max(1, len(seg) // 4),
+                    "hash": _sha10(seg),
+                    "description": mdesc,
+                    "removable": True,
+                })
+        elif tag == "user_rules":
+            for rlabel, r_s, r_e in _parse_user_rules(inner_text):
+                seg = inner_text[r_s:r_e]
+                _add({
+                    "id": f"rule:{rlabel}",
+                    "category": "user_rule",
+                    "name": rlabel,
+                    "source": source,
+                    "parent": parent_id,
+                    "chars": len(seg),
+                    "est_tokens": max(1, len(seg) // 4),
+                    "hash": _sha10(seg),
+                    "description": "(redacted user rule)",
+                    "removable": True,
+                })
+        elif tag == "subagents":
+            for aname, adesc, r_s, r_e in _parse_bullet_entries(
+                inner_text, _SUBAGENT_LINE_RE, header_hint="Available subagents:"
+            ):
+                seg = inner_text[r_s:r_e]
+                _add({
+                    "id": f"subagent:{aname}",
+                    "category": "subagent",
+                    "name": aname,
+                    "source": source,
+                    "parent": parent_id,
+                    "chars": len(seg),
+                    "est_tokens": max(1, len(seg) // 4),
+                    "hash": _sha10(seg),
+                    "description": _short_preview(adesc),
+                    "removable": True,
+                })
+
+    if not require_known_tags:
+        untagged_chars = max(0, len(text.strip()) - covered)
+        if untagged_chars > 20:
+            # Build untagged slice by removing matched block spans so hash tracks untagged drift
+            chunks: list[str] = []
+            cursor = 0
+            for _, start, end, _, _ in blocks:
+                if start > cursor:
+                    chunks.append(text[cursor:start])
+                cursor = end
+            if cursor < len(text):
+                chunks.append(text[cursor:])
+            untagged_text = "".join(chunks).strip()
+            if untagged_text:
+                _add({
+                    "id": "sys:untagged",
+                    "category": "system_block",
+                    "name": "untagged_system_text",
+                    "source": source,
+                    "parent": "",
+                    "chars": len(untagged_text),
+                    "est_tokens": max(1, len(untagged_text) // 4),
+                    "hash": _sha10(untagged_text),
+                    "description": _short_preview(untagged_text),
+                    "removable": True,
+                })
+        return len(text)
+
+    return covered
+
+
+def _extract_system_parts(wrapper: dict[str, Any]) -> list[dict[str, Any]]:
+    si = wrapper.get("systemInstruction")
+    if isinstance(si, dict):
+        parts = si.get("parts")
+        if isinstance(parts, list):
+            return [p for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+    return []
+
+
+def inspect_prompt_components(
+    wrapper: dict[str, Any],
+    contents: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect persistent tools, system blocks, skills, MCP servers, rules, and subagents."""
+    components: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    total_raw_chars = 0
+
+    if isinstance(wrapper, dict):
+        tools = wrapper.get("tools")
+        if isinstance(tools, list):
+            for entry in tools:
+                if not isinstance(entry, dict):
+                    continue
+                fdecls = entry.get("functionDeclarations")
+                if isinstance(fdecls, list):
+                    for decl in fdecls:
+                        if not isinstance(decl, dict):
+                            continue
+                        name = str(decl.get("name") or "").strip()
+                        if not name:
+                            continue
+                        serialized = json.dumps(decl, ensure_ascii=False, separators=(",", ":"))
+                        total_raw_chars += len(serialized)
+                        cid = f"tool:{name}"
+                        if cid in seen_ids:
+                            continue
+                        seen_ids.add(cid)
+                        category = "mcp_tool" if name.lower().startswith("mcp_") else "builtin_tool"
+                        components.append({
+                            "id": cid,
+                            "category": category,
+                            "name": name,
+                            "source": "tools",
+                            "parent": "",
+                            "chars": len(serialized),
+                            "est_tokens": max(1, len(serialized) // 4),
+                            "hash": _sha10(serialized),
+                            "description": _short_preview(str(decl.get("description") or "")),
+                            "removable": True,
+                        })
+                else:
+                    for key in entry:
+                        k_str = str(key)
+                        serialized = json.dumps({k_str: entry[key]}, ensure_ascii=False, separators=(",", ":"))
+                        total_raw_chars += len(serialized)
+                        cid = f"tool_entry:{k_str}"
+                        if cid in seen_ids:
+                            continue
+                        seen_ids.add(cid)
+                        components.append({
+                            "id": cid,
+                            "category": "tool_entry",
+                            "name": k_str,
+                            "source": "tools",
+                            "parent": "",
+                            "chars": len(serialized),
+                            "est_tokens": max(1, len(serialized) // 4),
+                            "hash": _sha10(serialized),
+                            "description": f"Built-in Gemini tool capability ({k_str})",
+                            "removable": True,
+                        })
+
+        for part in _extract_system_parts(wrapper):
+            total_raw_chars += _inspect_text_blocks(
+                part["text"],
+                source="systemInstruction",
+                require_known_tags=False,
+                components=components,
+                seen_ids=seen_ids,
+            )
+
+    if isinstance(contents, list) and contents:
+        first = contents[0]
+        if isinstance(first, dict) and str(first.get("role") or "user").lower() in {"user", "system"}:
+            cparts = first.get("parts")
+            if isinstance(cparts, list):
+                for part in cparts:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total_raw_chars += _inspect_text_blocks(
+                            part["text"],
+                            source="contents[0]",
+                            require_known_tags=True,
+                            components=components,
+                            seen_ids=seen_ids,
+                        )
+
+    counts: dict[str, int] = {"total": len(components)}
+    for item in components:
+        cat = item["category"]
+        counts[cat] = counts.get(cat, 0) + 1
+        item["share_pct"] = round((item["chars"] / total_raw_chars) * 100.0, 1) if total_raw_chars > 0 else 0.0
+
+    return {
+        "total_raw_chars": total_raw_chars,
+        "total_raw_est_tokens": total_raw_chars // 4,
+        "counts": counts,
+        "components": components,
+    }
+
+
+def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    ordered = sorted(spans, key=lambda s: s[0])
+    out: list[str] = []
+    cursor = 0
+    for start, end in ordered:
+        if start > cursor:
+            out.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        out.append(text[cursor:])
+    cleaned = "".join(out)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def _strip_text_components(
+    text: str,
+    disabled: set[str],
+    *,
+    require_known_tags: bool,
+    stripped_ids: list[str],
+) -> str:
+    blocks = _find_top_level_xml_blocks(text)
+    if require_known_tags:
+        blocks = [b for b in blocks if b[0] in KNOWN_STATIC_XML_TAGS]
+        if not blocks:
+            return text
+
+    spans: list[tuple[int, int]] = []
+    strip_untagged = (not require_known_tags) and ("sys:untagged" in disabled)
+    if strip_untagged:
+        cursor = 0
+        for _, start, end, _, _ in blocks:
+            if start > cursor and text[cursor:start].strip():
+                spans.append((cursor, start))
+            cursor = end
+        if cursor < len(text) and text[cursor:].strip():
+            spans.append((cursor, len(text)))
+        if spans and "sys:untagged" not in stripped_ids:
+            stripped_ids.append("sys:untagged")
+
+    for tag, start, end, inner_start, inner_end in blocks:
+        parent_id = f"sys:{tag}"
+        if parent_id in disabled:
+            spans.append((start, end))
+            if parent_id not in stripped_ids:
+                stripped_ids.append(parent_id)
+            continue
+
+        inner_text = text[inner_start:inner_end]
+        if tag == "skills":
+            for sname, _, r_s, r_e in _parse_bullet_entries(
+                inner_text, _SKILL_LINE_RE, header_hint="Available skills:"
+            ):
+                cid = f"skill:{sname}"
+                if cid in disabled:
+                    spans.append((inner_start + r_s, inner_start + r_e))
+                    if cid not in stripped_ids:
+                        stripped_ids.append(cid)
+        elif tag == "mcp_servers":
+            for mname, _, r_s, r_e in _parse_mcp_servers(inner_text):
+                cid = f"mcp_server:{mname}"
+                if cid in disabled:
+                    spans.append((inner_start + r_s, inner_start + r_e))
+                    if cid not in stripped_ids:
+                        stripped_ids.append(cid)
+        elif tag == "user_rules":
+            for rlabel, r_s, r_e in _parse_user_rules(inner_text):
+                cid = f"rule:{rlabel}"
+                if cid in disabled:
+                    spans.append((inner_start + r_s, inner_start + r_e))
+                    if cid not in stripped_ids:
+                        stripped_ids.append(cid)
+        elif tag == "subagents":
+            for aname, _, r_s, r_e in _parse_bullet_entries(
+                inner_text, _SUBAGENT_LINE_RE, header_hint="Available subagents:"
+            ):
+                cid = f"subagent:{aname}"
+                if cid in disabled:
+                    spans.append((inner_start + r_s, inner_start + r_e))
+                    if cid not in stripped_ids:
+                        stripped_ids.append(cid)
+
+    if not spans:
+        return text
+    return _strip_spans(text, spans)
+
+
+def strip_prompt_components(
+    wrapper: dict[str, Any],
+    contents: list[Any] | None = None,
+    *,
+    disabled_ids: set[str] | list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Strip disabled tools and static system/skill/MCP/rule blocks in-place.
+
+    Returns metadata describing what was removed and how many characters were saved.
+    """
+    disabled = {str(x).strip() for x in disabled_ids if isinstance(x, str) and x.strip()}
+    if not disabled or not isinstance(wrapper, dict):
+        return {"stripped": False, "stripped_ids": [], "chars_removed": 0, "est_tokens_removed": 0}
+
+    stripped_ids: list[str] = []
+    chars_removed = 0
+
+    # 1. Strip tools and synchronize toolConfig.functionCallingConfig.allowedFunctionNames
+    tools = wrapper.get("tools")
+    removed_tool_names: set[str] = set()
+    if isinstance(tools, list):
+        new_tools: list[Any] = []
+        for entry in tools:
+            if not isinstance(entry, dict):
+                new_tools.append(entry)
+                continue
+            fdecls = entry.get("functionDeclarations")
+            if isinstance(fdecls, list):
+                kept_decls: list[Any] = []
+                for decl in fdecls:
+                    if not isinstance(decl, dict):
+                        kept_decls.append(decl)
+                        continue
+                    name = str(decl.get("name") or "").strip()
+                    cid = f"tool:{name}"
+                    if name and cid in disabled:
+                        chars_removed += len(json.dumps(decl, ensure_ascii=False, separators=(",", ":")))
+                        removed_tool_names.add(name)
+                        if cid not in stripped_ids:
+                            stripped_ids.append(cid)
+                    else:
+                        kept_decls.append(decl)
+                if kept_decls:
+                    updated_entry = dict(entry)
+                    updated_entry["functionDeclarations"] = kept_decls
+                    new_tools.append(updated_entry)
+                elif len(entry) > 1:
+                    updated_entry = {k: v for k, v in entry.items() if k != "functionDeclarations"}
+                    new_tools.append(updated_entry)
+            else:
+                kept_entry: dict[str, Any] = {}
+                for k, v in entry.items():
+                    cid = f"tool_entry:{k}"
+                    if cid in disabled:
+                        chars_removed += len(json.dumps({str(k): v}, ensure_ascii=False, separators=(",", ":")))
+                        if cid not in stripped_ids:
+                            stripped_ids.append(cid)
+                    else:
+                        kept_entry[k] = v
+                if kept_entry:
+                    new_tools.append(kept_entry)
+
+        if new_tools:
+            wrapper["tools"] = new_tools
+        else:
+            wrapper.pop("tools", None)
+
+    if removed_tool_names and isinstance(wrapper.get("toolConfig"), dict):
+        tc = wrapper["toolConfig"]
+        fcc = tc.get("functionCallingConfig")
+        if isinstance(fcc, dict) and isinstance(fcc.get("allowedFunctionNames"), list):
+            kept_names = [n for n in fcc["allowedFunctionNames"] if n not in removed_tool_names]
+            if kept_names:
+                fcc["allowedFunctionNames"] = kept_names
+            else:
+                fcc.pop("allowedFunctionNames", None)
+                if str(fcc.get("mode") or "").upper() == "ANY":
+                    fcc["mode"] = "AUTO"
+        if "tools" not in wrapper:
+            wrapper.pop("toolConfig", None)
+
+    # 2. Strip systemInstruction XML blocks and sub-items
+    si = wrapper.get("systemInstruction")
+    if isinstance(si, dict) and isinstance(si.get("parts"), list):
+        kept_parts: list[Any] = []
+        for part in si["parts"]:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                orig = part["text"]
+                new_text = _strip_text_components(
+                    orig, disabled, require_known_tags=False, stripped_ids=stripped_ids
+                ).strip()
+                if len(new_text) < len(orig):
+                    chars_removed += max(0, len(orig) - len(new_text))
+                if new_text:
+                    updated_part = dict(part)
+                    updated_part["text"] = new_text
+                    kept_parts.append(updated_part)
+            else:
+                kept_parts.append(part)
+        if kept_parts:
+            si["parts"] = kept_parts
+        else:
+            wrapper.pop("systemInstruction", None)
+
+    # 3. Strip tagged static blocks if Antigravity placed them in contents[0]
+    if isinstance(contents, list) and contents:
+        first = contents[0]
+        if isinstance(first, dict) and str(first.get("role") or "user").lower() in {"user", "system"}:
+            cparts = first.get("parts")
+            if isinstance(cparts, list):
+                new_cparts: list[Any] = []
+                for part in cparts:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        orig = part["text"]
+                        new_text = _strip_text_components(
+                            orig, disabled, require_known_tags=True, stripped_ids=stripped_ids
+                        )
+                        if len(new_text) < len(orig):
+                            chars_removed += max(0, len(orig) - len(new_text))
+                        if new_text.strip() or len(cparts) == 1:
+                            updated_part = dict(part)
+                            updated_part["text"] = new_text.strip() if new_text != orig else orig
+                            new_cparts.append(updated_part)
+                    else:
+                        new_cparts.append(part)
+                if new_cparts:
+                    first["parts"] = new_cparts
+
+    return {
+        "stripped": bool(stripped_ids),
+        "stripped_ids": stripped_ids,
+        "chars_removed": chars_removed,
+        "est_tokens_removed": chars_removed // 4,
+    }
+
+
+def load_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
+    """Load persisted prompt component catalog from ``mitm_dir/prompt_catalog.json``."""
+    path = mitm_dir / PROMPT_CATALOG_FILENAME
+    if not path.is_file():
+        return {
+            "updated_at": "",
+            "model": "",
+            "raw_sys_hash": "",
+            "raw_tools_hash": "",
+            "eff_sys_hash": "",
+            "eff_tools_hash": "",
+            "total_raw_chars": 0,
+            "total_raw_est_tokens": 0,
+            "total_eff_chars": 0,
+            "total_eff_est_tokens": 0,
+            "counts": {},
+            "components": [],
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("components"), list):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {
+        "updated_at": "",
+        "model": "",
+        "raw_sys_hash": "",
+        "raw_tools_hash": "",
+        "eff_sys_hash": "",
+        "eff_tools_hash": "",
+        "total_raw_chars": 0,
+        "total_raw_est_tokens": 0,
+        "total_eff_chars": 0,
+        "total_eff_est_tokens": 0,
+        "counts": {},
+        "components": [],
+    }
+
+
+class PromptCatalogStore:
+    """In-memory cached catalog & drift tracker persisted atomically to ``prompt_catalog.json``."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._last_sig: tuple[Any, ...] | None = None
+        self._prev_hashes: dict[str, str] = {}
+        self._drift_counts: dict[str, int] = {}
+        self._last_changed_ts: dict[str, str] = {}
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        for item in data.get("components") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "")
+            if not cid:
+                continue
+            if isinstance(item.get("hash"), str):
+                self._prev_hashes[cid] = item["hash"]
+            if isinstance(item.get("drift_count"), int) and item["drift_count"] > 0:
+                self._drift_counts[cid] = item["drift_count"]
+            if isinstance(item.get("last_changed_ts"), str) and item["last_changed_ts"]:
+                self._last_changed_ts[cid] = item["last_changed_ts"]
+
+    def observe(
+        self,
+        raw_catalog: dict[str, Any],
+        *,
+        model: str,
+        raw_sys_hash: str,
+        raw_tools_hash: str,
+        eff_sys_hash: str,
+        eff_tools_hash: str,
+        chars_removed: int,
+        disabled_ids: list[str] | tuple[str, ...] | set[str],
+    ) -> None:
+        """Update drift stats and persist ``prompt_catalog.json`` only when something changes."""
+        now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        drifted = False
+        components = raw_catalog.get("components") or []
+        for item in components:
+            cid = item["id"]
+            cur_hash = item["hash"]
+            prev_hash = self._prev_hashes.get(cid)
+            if prev_hash is not None and prev_hash != cur_hash:
+                self._drift_counts[cid] = self._drift_counts.get(cid, 0) + 1
+                self._last_changed_ts[cid] = now_ts
+                drifted = True
+            self._prev_hashes[cid] = cur_hash
+            item["drift_count"] = self._drift_counts.get(cid, 0)
+            item["last_changed_ts"] = self._last_changed_ts.get(cid, "")
+
+        sig = (
+            model,
+            raw_sys_hash,
+            raw_tools_hash,
+            eff_sys_hash,
+            eff_tools_hash,
+            int(chars_removed),
+            tuple(sorted(disabled_ids)),
+        )
+        if not drifted and sig == self._last_sig and self.path.is_file():
+            return
+        self._last_sig = sig
+
+        raw_chars = int(raw_catalog.get("total_raw_chars", 0))
+        eff_chars = max(0, raw_chars - max(0, int(chars_removed)))
+        payload = {
+            "updated_at": now_ts,
+            "model": model,
+            "raw_sys_hash": raw_sys_hash,
+            "raw_tools_hash": raw_tools_hash,
+            "eff_sys_hash": eff_sys_hash,
+            "eff_tools_hash": eff_tools_hash,
+            "total_raw_chars": raw_chars,
+            "total_raw_est_tokens": raw_chars // 4,
+            "total_eff_chars": eff_chars,
+            "total_eff_est_tokens": eff_chars // 4,
+            "counts": raw_catalog.get("counts", {}),
+            "components": components,
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass

@@ -952,6 +952,49 @@
     flex-wrap: wrap;
   }
 
+  .btn-strip-toggle {
+    min-width: 64px;
+    justify-content: center;
+    padding: 3px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .btn-strip-toggle.keep {
+    background: var(--green-soft);
+    color: var(--green);
+    border-color: rgba(34, 197, 94, 0.3);
+  }
+  .btn-strip-toggle.stripped {
+    background: var(--red-soft);
+    color: var(--red);
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+  .prompt-row-stripped td {
+    opacity: 0.72;
+  }
+  .prompt-id {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .prompt-desc {
+    max-width: 380px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .prompt-hash-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
   .is-hidden { display: none !important; }
 
   @media (max-width: 1200px) {
@@ -1002,6 +1045,7 @@
       <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="overview" onclick="setTab('overview', this)">Overview</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="prompt" onclick="setTab('prompt', this)">Prompt Inspector</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="config" onclick="setTab('config', this)">Config</button>
     </nav>
   </div>
@@ -1435,6 +1479,74 @@
       </div>
     </article>
   </section>
+
+  <!-- Prompt Inspector Tab Section -->
+  <section id="sec-prompt" class="grid-12 is-hidden" aria-label="Static prompt component inspector">
+    <article id="panel-prompt-inspector" class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Static Prompt Component Inspector &amp; Stripper</h2>
+          <span id="prompt-meta" class="panel-meta">Waiting for main MITM request</span>
+        </div>
+        <div class="toolbar">
+          <span id="prompt-pending-badge" class="pill amber is-hidden">0 pending</span>
+          <button id="btn-prompt-revert" type="button" class="btn is-hidden" onclick="revertPromptDraft()">Revert</button>
+          <button id="btn-prompt-disable-all" type="button" class="btn" onclick="disableVisiblePromptComponents()" title="Stage disabling all visible components">Disable All</button>
+          <button id="btn-prompt-enable-vis" type="button" class="btn is-hidden" onclick="enableVisiblePromptComponents()" title="Stage re-enabling visible components">Enable Filtered</button>
+          <button id="btn-prompt-reset" type="button" class="btn" onclick="resetPromptDisabled()" title="Re-enable all stripped components">Enable All</button>
+          <button id="btn-prompt-apply" type="button" class="btn" onclick="applyPromptDisabled()" disabled>Apply Strip Rules</button>
+        </div>
+      </div>
+      <div class="panel-body cfg-stack" style="padding-bottom:10px;">
+        <div class="usage-stats">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch cli"></span>Raw Static Prefix</span>
+            <span id="prompt-raw-tok" class="stat-tile-val">0 tok</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch mitm"></span>Effective Outgoing</span>
+            <span id="prompt-eff-tok" class="stat-tile-val">0 tok</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch eff"></span>Stripped / Saved</span>
+            <span id="prompt-disabled-cnt" class="stat-tile-val">0 active</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch think"></span>Drifted Components</span>
+            <span id="prompt-drift-cnt" class="stat-tile-val">0 drifted</span>
+          </div>
+        </div>
+
+        <div class="cfg-callout">
+          Inspects persistent built-in tools, MCP tools/servers, skills, rules, and system blocks captured by MITM. Toggling <strong>STRIP</strong> removes those components before upstream forwarding to reduce token overhead and freeze shifting prefixes. Changing strip rules re-seeds the server prompt cache on the very next turn, then keeps subsequent turns cached.
+        </div>
+
+        <div class="toolbar" style="justify-content:space-between;">
+          <div class="toolbar">
+            <input id="prompt-filter" class="search-input" type="search" placeholder="Filter tool, skill, tag..." aria-label="Filter prompt components" oninput="renderPromptInspector(latestData)" />
+            <div class="chip-group" role="group" aria-label="Filter prompt component category">
+              <button type="button" class="chip active" data-pcat="all" aria-pressed="true" onclick="setPromptCat('all', this)">All</button>
+              <button type="button" class="chip" data-pcat="tools" aria-pressed="false" onclick="setPromptCat('tools', this)">Tools</button>
+              <button type="button" class="chip" data-pcat="skill" aria-pressed="false" onclick="setPromptCat('skill', this)">Skills</button>
+              <button type="button" class="chip" data-pcat="mcp_server" aria-pressed="false" onclick="setPromptCat('mcp_server', this)">MCP</button>
+              <button type="button" class="chip" data-pcat="system_block" aria-pressed="false" onclick="setPromptCat('system_block', this)">System</button>
+              <button type="button" class="chip" data-pcat="user_rule" aria-pressed="false" onclick="setPromptCat('user_rule', this)">Rules</button>
+              <button type="button" class="chip" data-pcat="subagent" aria-pressed="false" onclick="setPromptCat('subagent', this)">Subagents</button>
+              <button type="button" class="chip" data-pcat="stripped" aria-pressed="false" onclick="setPromptCat('stripped', this)">Stripped</button>
+              <button type="button" class="chip" data-pcat="drifted" aria-pressed="false" onclick="setPromptCat('drifted', this)">Drifted</button>
+            </div>
+          </div>
+          <div id="prompt-hashes" class="prompt-hash-row mono">sys: - · tools: -</div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Component</th><th>Category</th><th class="num">Size</th><th class="num">Share</th><th>Stability</th><th>Preview</th></tr></thead>
+          <tbody id="tbl-prompt"></tbody>
+        </table>
+      </div>
+    </article>
+  </section>
 </main>
 
 <footer class="footer">
@@ -1456,6 +1568,11 @@ let compactEnabled = false;
 let compactBusy = false;
 let compactMode = 'deterministic';
 let compactModeBusy = false;
+let promptCatFilter = 'all';
+let promptSavedDisabled = new Set();
+let promptDraftDisabled = new Set();
+let promptDraftDirty = false;
+let promptSaveBusy = false;
 
 (function initTheme() {
   try {
@@ -1498,6 +1615,7 @@ function setTab(tab, el) {
   const kpis = document.getElementById('sec-kpis');
   const insights = document.getElementById('sec-insights');
   const secConfig = document.getElementById('sec-config');
+  const secPrompt = document.getElementById('sec-prompt');
   const pCliRec = document.getElementById('panel-cli-recent');
   const pCliTop = document.getElementById('panel-cli-top');
   const pMitmRec = document.getElementById('panel-mitm-recent');
@@ -1508,6 +1626,7 @@ function setTab(tab, el) {
     p.classList.remove('is-hidden', 'span-4', 'span-5', 'span-7', 'span-8');
   });
   if (secConfig) secConfig.classList.add('is-hidden');
+  if (secPrompt) secPrompt.classList.add('is-hidden');
 
   if (tab === 'overview') {
     ws.classList.remove('focused');
@@ -1526,6 +1645,12 @@ function setTab(tab, el) {
     pOutUsage.classList.add('is-hidden');
     pCliRec.classList.add('span-8');
     pCliTop.classList.add('span-4');
+  } else if (tab === 'prompt') {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
+    if (secPrompt) secPrompt.classList.remove('is-hidden');
   } else if (tab === 'config') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -1707,6 +1832,118 @@ function setUsageScope(scope, el) {
     c.setAttribute('aria-pressed', String(active));
   });
   if (latestData) renderOutputUsage(latestData);
+}
+
+function setPromptCat(cat, el) {
+  promptCatFilter = cat;
+  document.querySelectorAll('.chip[data-pcat]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  if (latestData) renderPromptInspector(latestData);
+}
+
+function _setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+function _getVisiblePromptComponents(d) {
+  const comps = Array.isArray((((d || {}).mitm || {}).prompt_catalog || {}).components)
+    ? d.mitm.prompt_catalog.components
+    : [];
+  const q = ((document.getElementById('prompt-filter') || {}).value || '').trim().toLowerCase();
+  return comps.filter(c => {
+    const cid = String(c.id || '');
+    const ccat = String(c.category || '');
+    const isStr = promptDraftDisabled.has(cid) || (c.parent && promptDraftDisabled.has(c.parent));
+    const isDrift = Number(c.drift_count || 0) > 0;
+    if (promptCatFilter === 'tools' && !['builtin_tool', 'mcp_tool', 'tool_entry'].includes(ccat)) return false;
+    else if (promptCatFilter === 'stripped' && !isStr) return false;
+    else if (promptCatFilter === 'drifted' && !isDrift) return false;
+    else if (!['all', 'tools', 'stripped', 'drifted'].includes(promptCatFilter) && ccat !== promptCatFilter) return false;
+    if (q) {
+      const hay = `${cid} ${c.name || ''} ${ccat} ${c.description || ''} ${c.source || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function togglePromptComponent(compId) {
+  if (!compId) return;
+  if (promptDraftDisabled.has(compId)) promptDraftDisabled.delete(compId);
+  else promptDraftDisabled.add(compId);
+  promptDraftDirty = !_setsEqual(promptDraftDisabled, promptSavedDisabled);
+  if (latestData) renderPromptInspector(latestData);
+}
+
+function disableVisiblePromptComponents() {
+  if (!latestData) return;
+  const vis = _getVisiblePromptComponents(latestData);
+  const visIds = new Set(vis.map(c => String(c.id || '')));
+  for (const c of vis) {
+    if (c.removable === false) continue;
+    const cid = String(c.id || '');
+    if (!cid) continue;
+    if (c.parent && visIds.has(String(c.parent))) continue;
+    promptDraftDisabled.add(cid);
+  }
+  promptDraftDirty = !_setsEqual(promptDraftDisabled, promptSavedDisabled);
+  renderPromptInspector(latestData);
+}
+
+function enableVisiblePromptComponents() {
+  if (!latestData) return;
+  const vis = _getVisiblePromptComponents(latestData);
+  for (const c of vis) {
+    const cid = String(c.id || '');
+    if (cid) promptDraftDisabled.delete(cid);
+  }
+  promptDraftDirty = !_setsEqual(promptDraftDisabled, promptSavedDisabled);
+  renderPromptInspector(latestData);
+}
+
+function revertPromptDraft() {
+  promptDraftDisabled = new Set(promptSavedDisabled);
+  promptDraftDirty = false;
+  if (latestData) renderPromptInspector(latestData);
+}
+
+async function applyPromptDisabled() {
+  if (promptSaveBusy) return;
+  promptSaveBusy = true;
+  const btn = document.getElementById('btn-prompt-apply');
+  if (btn) btn.disabled = true;
+  try {
+    const nextList = Array.from(promptDraftDisabled).sort();
+    promptDraftDirty = false;
+    await saveShapingPatch(
+      { disabled_prompt_components: nextList },
+      `Prompt strip rules updated (${nextList.length} disabled)`
+    );
+  } finally {
+    promptSaveBusy = false;
+    if (latestData) renderPromptInspector(latestData);
+  }
+}
+
+async function resetPromptDisabled() {
+  if (promptSaveBusy) return;
+  promptSaveBusy = true;
+  try {
+    promptDraftDisabled = new Set();
+    promptDraftDirty = false;
+    await saveShapingPatch(
+      { disabled_prompt_components: [] },
+      'Re-enabled all prompt components'
+    );
+  } finally {
+    promptSaveBusy = false;
+    if (latestData) renderPromptInspector(latestData);
+  }
 }
 
 function toggleLogWrap() {
@@ -1934,6 +2171,7 @@ function renderOutputUsage(d) {
     else if (!r.is_helper && tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
     if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
     if (r.compacted) turnPill += ' <span class="pill blue">compact</span>';
+    if (r.stripped_count > 0) turnPill += ` <span class="pill purple">-${fmtNum(Math.round((r.stripped_chars || 0) / 4))} stripped</span>`;
     if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
     if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     const mdl = String(r.model || '-').replace(/^models\//, '');
@@ -1948,6 +2186,139 @@ function renderOutputUsage(d) {
       <td class="mono num">${fmtNum(r.elapsed_ms)}ms</td>
     </tr>`;
   }).join('') || '<tr><td colspan="6" class="empty-cell">No matching LLM turns recorded yet.</td></tr>';
+}
+
+const PROMPT_CAT_LABELS = {
+  builtin_tool: ['tool', 'blue'],
+  mcp_tool: ['mcp tool', 'purple'],
+  tool_entry: ['capability', 'blue'],
+  system_block: ['system', 'amber'],
+  skill: ['skill', 'green'],
+  mcp_server: ['mcp server', 'purple'],
+  user_rule: ['rule', 'red'],
+  subagent: ['subagent', 'blue'],
+};
+
+function renderPromptInspector(d) {
+  const mitm = (d && d.mitm) || {};
+  const outU = mitm.output_usage || {};
+  const sc = outU.shaping_config || {};
+  const cat = mitm.prompt_catalog || {};
+  const savedList = Array.isArray(sc.disabled_prompt_components) ? sc.disabled_prompt_components : [];
+  promptSavedDisabled = new Set(savedList);
+  if (!promptDraftDirty) {
+    promptDraftDisabled = new Set(promptSavedDisabled);
+  } else {
+    promptDraftDirty = !_setsEqual(promptDraftDisabled, promptSavedDisabled);
+  }
+
+  const comps = Array.isArray(cat.components) ? cat.components : [];
+  const rawTok = Number(cat.total_raw_est_tokens || 0);
+  const rawChars = Number(cat.total_raw_chars || 0);
+  const effTok = Number(cat.total_eff_est_tokens || 0);
+  const effChars = Number(cat.total_eff_chars || 0);
+  const savedTokTurn = Math.max(0, rawTok - effTok);
+  const driftedList = comps.filter(c => Number(c.drift_count || 0) > 0);
+
+  const metaEl = document.getElementById('prompt-meta');
+  if (metaEl) {
+    metaEl.textContent = cat.updated_at
+      ? `${comps.length} items · ${cat.model || '-'} · ${shortTime(cat.updated_at)}`
+      : 'Waiting for main MITM request';
+  }
+  const rawEl = document.getElementById('prompt-raw-tok');
+  if (rawEl) rawEl.textContent = `~${fmtNum(rawTok)} tok (${fmtNum(rawChars)}c)`;
+  const effEl = document.getElementById('prompt-eff-tok');
+  if (effEl) effEl.textContent = `~${fmtNum(effTok)} tok (-${fmtNum(savedTokTurn)}/turn)`;
+  const disEl = document.getElementById('prompt-disabled-cnt');
+  if (disEl) disEl.textContent = `${promptSavedDisabled.size} active · ${fmtNum(cat.strip_turns || 0)} turns`;
+  const driftEl = document.getElementById('prompt-drift-cnt');
+  if (driftEl) driftEl.textContent = `${driftedList.length} drifted`;
+
+  const hashEl = document.getElementById('prompt-hashes');
+  if (hashEl) {
+    const rSys = cat.raw_sys_hash || '-';
+    const eSys = cat.eff_sys_hash || '-';
+    const rTools = cat.raw_tools_hash || '-';
+    const eTools = cat.eff_tools_hash || '-';
+    const sysTxt = rSys !== eSys ? `${rSys}→${eSys}` : rSys;
+    const toolsTxt = rTools !== eTools ? `${rTools}→${eTools}` : rTools;
+    hashEl.textContent = `sys:${sysTxt} · tools:${toolsTxt}`;
+  }
+
+  const pendingBadge = document.getElementById('prompt-pending-badge');
+  const btnApply = document.getElementById('btn-prompt-apply');
+  const btnRevert = document.getElementById('btn-prompt-revert');
+  const btnDisableAll = document.getElementById('btn-prompt-disable-all');
+  const btnEnableVis = document.getElementById('btn-prompt-enable-vis');
+  const btnReset = document.getElementById('btn-prompt-reset');
+  if (pendingBadge) {
+    pendingBadge.classList.toggle('is-hidden', !promptDraftDirty);
+    if (promptDraftDirty) {
+      let diff = 0;
+      for (const x of promptDraftDisabled) if (!promptSavedDisabled.has(x)) diff++;
+      for (const x of promptSavedDisabled) if (!promptDraftDisabled.has(x)) diff++;
+      pendingBadge.textContent = `${diff} pending`;
+    }
+  }
+  if (btnApply) {
+    btnApply.disabled = !promptDraftDirty || promptSaveBusy;
+    btnApply.classList.toggle('active', promptDraftDirty);
+  }
+  if (btnRevert) btnRevert.classList.toggle('is-hidden', !promptDraftDirty);
+  if (btnReset) btnReset.disabled = (promptSavedDisabled.size === 0 && promptDraftDisabled.size === 0) || promptSaveBusy;
+
+  const q = ((document.getElementById('prompt-filter') || {}).value || '').trim().toLowerCase();
+  const hasFilter = Boolean(q) || promptCatFilter !== 'all';
+  const filtered = _getVisiblePromptComponents(d)
+    .slice()
+    .sort((a, b) => Number(b.chars || 0) - Number(a.chars || 0));
+
+  if (btnDisableAll) {
+    btnDisableAll.textContent = hasFilter ? 'Disable Filtered' : 'Disable All';
+    btnDisableAll.disabled = filtered.length === 0 || promptSaveBusy;
+  }
+  if (btnEnableVis) {
+    const anySelfStr = filtered.some(c => promptDraftDisabled.has(String(c.id || '')));
+    btnEnableVis.classList.toggle('is-hidden', !(hasFilter && anySelfStr));
+    btnEnableVis.disabled = promptSaveBusy;
+  }
+
+  const tbody = document.getElementById('tbl-prompt');
+  if (!tbody) return;
+  tbody.innerHTML = filtered.map(c => {
+    const cid = String(c.id || '');
+    const selfDisabled = promptDraftDisabled.has(cid);
+    const parentDisabled = Boolean(c.parent && promptDraftDisabled.has(c.parent));
+    const isStr = selfDisabled || parentDisabled;
+    const [lbl, tone] = PROMPT_CAT_LABELS[c.category] || [String(c.category || 'item'), 'blue'];
+    const cidAttr = esc(cid).replace(/'/g, '&#39;');
+    let actionCell = '<span class="pill">LOCKED</span>';
+    if (c.removable !== false) {
+      if (selfDisabled) {
+        actionCell = `<button type="button" class="btn btn-strip-toggle stripped" onclick="togglePromptComponent('${cidAttr}')" title="Click to re-enable">STRIP</button>`;
+      } else if (parentDisabled) {
+        actionCell = `<span class="pill red" title="Stripped via parent ${esc(c.parent)}">PARENT</span>`;
+      } else {
+        actionCell = `<button type="button" class="btn btn-strip-toggle keep" onclick="togglePromptComponent('${cidAttr}')" title="Click to stage stripping">KEEP</button>`;
+      }
+    }
+    const driftN = Number(c.drift_count || 0);
+    const stabCell = driftN > 0
+      ? `<span class="pill amber" title="Last changed ${esc(c.last_changed_ts || '-')}">drifted ×${driftN}</span>`
+      : '<span class="pill green">stable</span>';
+    const parentNote = c.parent ? ` <span class="muted">(${esc(c.parent)})</span>` : '';
+    const descText = esc(c.description || '-');
+    return `<tr class="${isStr ? 'prompt-row-stripped' : ''}">
+      <td>${actionCell}</td>
+      <td><strong>${esc(c.name || cid)}</strong><span class="prompt-id mono">${esc(cid)}${parentNote}</span></td>
+      <td><span class="pill ${tone}">${esc(lbl)}</span></td>
+      <td class="mono num">~${fmtNum(c.est_tokens)} <span class="muted">(${fmtNum(c.chars)}c)</span></td>
+      <td class="mono num">${Number(c.share_pct || 0).toFixed(1)}%</td>
+      <td>${stabCell}</td>
+      <td class="prompt-desc" title="${descText}">${descText}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty-cell">No matching prompt components captured yet. Send a main turn through MITM to populate.</td></tr>';
 }
 
 function render(d) {
@@ -2011,6 +2382,7 @@ function render(d) {
   renderSparkline((d.cli && d.cli.recent) || []);
 
   renderOutputUsage(d);
+  renderPromptInspector(d);
 
   // MITM recent
   const mitmRows = mitm.recent || [];

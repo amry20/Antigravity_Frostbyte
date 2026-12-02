@@ -16,13 +16,64 @@ from .runner import encode_command_b64
 _SKIP_CMD_RE = re.compile(
     r"^\s*(?:"
     r"frostbyte(?:\.exe)?\b"
-    r"|python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+frostbyte\b"
+    r"|(?:python(?:\d+(?:\.\d+)?)?|py(?:\s+-\d+(?:\.\d+)?)?)(?:\.exe)?\s+-m\s+frostbyte\b"
     r"|(?:vim|nvim|vi|nano|emacs|less|more|top|htop|btop|ssh|watch)\b"
     r"|(?:python|python3|node|irb|ghci|pwsh|powershell|cmd|bash|sh|zsh)\s*$"
     r"|cd(?:\s|$)"
     r")",
     re.IGNORECASE,
 )
+
+_NON_TEXT_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".tiff",
+        ".tif",
+        ".pdf",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".flac",
+        ".aac",
+        ".m4a",
+        ".mp4",
+        ".webm",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".whl",
+        ".exe",
+        ".dll",
+        ".pyd",
+        ".so",
+        ".dylib",
+        ".pyc",
+        ".pyo",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".bin",
+        ".dat",
+        ".onnx",
+        ".pt",
+        ".safetensors",
+    }
+)
+
+_DATA_LOG_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson"})
 
 _INTERACTIVE_FLAG_RE = re.compile(
     r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROSTBYTE_BYPASS\s*=\s*1\b)"
@@ -128,16 +179,32 @@ def process_hook_payload(
         if isinstance(start_line, int) and isinstance(end_line, int):
             if end_line - start_line + 1 <= cfg.guard_read_max_lines:
                 return {"decision": "allow"}
+        if tool_name == "sqz_read_file":
+            limit = args.get("limit")
+            if isinstance(limit, int) and 0 < limit <= cfg.guard_read_max_lines:
+                return {"decision": "allow"}
         if abs_path:
-            line_count = _count_file_lines_up_to(Path(abs_path), cfg.guard_read_max_lines)
+            file_path = Path(abs_path)
+            suffix = file_path.suffix.lower()
+            if suffix in _NON_TEXT_SUFFIXES:
+                return {"decision": "allow"}
+            line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
             if line_count is not None and line_count > cfg.guard_read_max_lines:
+                if suffix in _DATA_LOG_SUFFIXES:
+                    hint = (
+                        f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
+                        f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
+                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                    )
+                else:
+                    hint = (
+                        f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
+                        f'then `frostbyte read "{abs_path}" --symbol <name>` '
+                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                    )
                 return {
                     "decision": "deny",
-                    "reason": (
-                        f"File exceeds {cfg.guard_read_max_lines} lines. "
-                        f'Use `frostbyte read "{abs_path}" --outline` or `--symbol <name>` via run_command, '
-                        "or specify StartLine/EndLine."
-                    ),
+                    "reason": f"File exceeds {cfg.guard_read_max_lines} lines. {hint}",
                 }
 
     if tool_name == "write_file" and cfg.guard_writes:

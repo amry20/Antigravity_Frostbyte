@@ -462,8 +462,30 @@ def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _normalize_disabled_components(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+            if len(out) >= 500:
+                break
+    return out
+
+
 def default_shaping_config() -> dict[str, Any]:
     """Return baseline shaping config from environment variables."""
+    env_disabled = [
+        x.strip()
+        for x in os.environ.get("FROSTBYTE_MITM_DISABLED_PROMPT_COMPONENTS", "").split(",")
+        if x.strip()
+    ]
     return {
         # OFF by default: flipping thinkingLevel per turn changes generationConfig and
         # measurably busts the server prompt cache (see tools/analyze_cache.py).
@@ -500,6 +522,7 @@ def default_shaping_config() -> dict[str, Any]:
         "native_checkpoint_model": os.environ.get(
             "FROSTBYTE_MITM_NATIVE_CHECKPOINT_MODEL", "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
         ).strip(),
+        "disabled_prompt_components": _normalize_disabled_components(env_disabled),
     }
 
 
@@ -551,6 +574,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     nc_model = raw.get("native_checkpoint_model")
     if isinstance(nc_model, str):
         cfg["native_checkpoint_model"] = nc_model.strip()
+    if "disabled_prompt_components" in raw and isinstance(raw.get("disabled_prompt_components"), list):
+        cfg["disabled_prompt_components"] = _normalize_disabled_components(raw["disabled_prompt_components"])
     return cfg
 
 
