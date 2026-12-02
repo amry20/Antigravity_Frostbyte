@@ -1041,10 +1041,10 @@ class TestAutoCompactV2(unittest.TestCase):
                 min_messages=4,
                 min_rewrite_savings_chars=0,
             )
-            # Mid-tool-loop slightly above compact_min_chars (200k < 320k headroom) stays deferred
+            # Mid-tool-loop slightly above compact_min_chars (100k < 160k headroom) stays deferred
             mid_hist = [
                 {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
-                for i in range(20)
+                for i in range(10)
             ]
             mid_hist.append({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "a.py"}}}]})
             mid_hist.append({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]})
@@ -1053,14 +1053,14 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-neon",
                 context_config_hash="cfg",
-                compact_min_messages=56,
-                compact_min_chars=160_000,
+                compact_min_messages=28,
+                compact_min_chars=80_000,
             )
             self.assertFalse(r_mid["compacted"])
             self.assertTrue(r_mid.get("skipped"))
             self.assertFalse(r_mid["fresh"])
 
-            # Runaway mid-tool-loop (>= 2 * DEFAULT_COMPACT_MIN_CHARS = 320k) falls back to _apply_prefix
+            # Runaway mid-tool-loop (>= 2 * DEFAULT_COMPACT_MIN_CHARS = 160k) falls back to _apply_prefix
             big_hist = [
                 {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
                 for i in range(34)

@@ -139,6 +139,34 @@ class TestSymbolReader(unittest.TestCase):
             self.assertIn("h1|Title|1-4|", out_md)
             self.assertIn("h2|Usage|3-4|", out_md)
 
+    def test_extract_symbol_respects_max_bytes_with_hints(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.runner import condense_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            py_file = tmp_path / "big_cls.py"
+            methods = [
+                f"    def method_{i}(self) -> str:\n        return '{'x' * 180}_{i}'\n"
+                for i in range(30)
+            ]
+            py_file.write_text("class BigClass:\n" + "\n".join(methods), encoding="utf-8")
+
+            code, out, _, out_b, _ = extract_symbol(py_file, "BigClass", max_bytes=700)
+            self.assertEqual(code, 0)
+            self.assertLessEqual(out_b, 700)
+            self.assertIn("truncated", out)
+            self.assertIn("--start", out)
+            self.assertIn("--max-bytes", out)
+            self.assertIn("child symbols", out)
+            self.assertIn("BigClass.method_0", out)
+
+            cfg = Config(data_dir=tmp_path / "data", max_bytes=2048)
+            c_code, c_out = condense_file(py_file, config=cfg, symbol="BigClass")
+            self.assertEqual(c_code, 0)
+            self.assertLessEqual(len(c_out.encode("utf-8")), 4096)
+            self.assertIn("truncated", c_out)
+
 
 if __name__ == "__main__":
     unittest.main()

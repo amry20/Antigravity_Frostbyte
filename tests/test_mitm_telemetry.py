@@ -294,8 +294,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["compact_llm_model"], "gemini-3.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 4096)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
-            self.assertEqual(defaults["compact_min_messages"], 56)
-            self.assertEqual(defaults["compact_min_chars"], 160_000)
+            self.assertEqual(defaults["compact_min_messages"], 28)
+            self.assertEqual(defaults["compact_min_chars"], 80_000)
             self.assertEqual(defaults["compact_summary_budget"], 5_000)
         finally:
             for k, v in saved_env.items():

@@ -279,6 +279,50 @@ class TestHookContract(unittest.TestCase):
             far_step = {**read_2, "stepIdx": 40}
             self.assertEqual(process_hook_payload(far_step, config=cfg), {"decision": "allow"})
 
+    def test_read_guard_enforces_byte_limit_on_short_wide_and_minified_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(
+                data_dir=Path(tmp),
+                guard_reads=True,
+                guard_read_max_lines=200,
+                guard_read_max_bytes=4096,
+            )
+            # Few lines (100 <= 200) but > 4096 bytes (~7 KB) -> unbounded read denied
+            wide_md = Path(tmp) / "wide.md"
+            wide_md.write_text("\n".join(f"line {i}: " + ("a" * 65) for i in range(100)), encoding="utf-8")
+            res_wide = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wide_md)}}},
+                config=cfg,
+            )
+            self.assertEqual(res_wide["decision"], "deny")
+            self.assertIn("4096 bytes", res_wide["reason"])
+            self.assertIn("frostbyte read", res_wide["reason"])
+
+            # Bounded small slice (<= 8192 bytes) of a > 8192 byte multi-line file -> allowed
+            multi_big = Path(tmp) / "multi.py"
+            multi_big.write_text("\n".join(f"v_{i} = '{'x' * 90}'" for i in range(120)), encoding="utf-8")
+            res_small_slice = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(multi_big), "StartLine": 1, "EndLine": 30}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_small_slice, {"decision": "allow"})
+
+            # Bounded slice on a 1-line 12 KB minified blob (> 8192 bytes) -> denied
+            minified = Path(tmp) / "bundle.js"
+            minified.write_text("var a='" + ("z" * 12000) + "';", encoding="utf-8")
+            res_min = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(minified), "StartLine": 1, "EndLine": 5}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_min["decision"], "deny")
+            self.assertIn("8192 bytes", res_min["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

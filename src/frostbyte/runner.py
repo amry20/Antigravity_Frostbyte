@@ -187,14 +187,15 @@ def condense_file(
 
     effective_max = max_bytes if max_bytes and max_bytes > 0 else config.max_bytes
     if symbol or outline:
+        sym_budget = max_bytes if max_bytes and max_bytes > 0 else max(effective_max, 4096)
         if symbol:
             code, output, raw_b, out_b, cache_hit = extract_symbol(
-                path, symbol, index_dir=config.symbol_index_dir
+                path, symbol, index_dir=config.symbol_index_dir, max_bytes=sym_budget
             )
             flag, kind = "--symbol", "symbol"
         else:
             code, output, raw_b, out_b, cache_hit = format_outline(
-                path, index_dir=config.symbol_index_dir, max_bytes=max(effective_max, 4096)
+                path, index_dir=config.symbol_index_dir, max_bytes=sym_budget
             )
             flag, kind = "--outline", "outline"
         if code == 0:

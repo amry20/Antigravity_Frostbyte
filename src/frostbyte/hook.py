@@ -268,6 +268,41 @@ def _count_file_lines_up_to(path: Path, limit: int) -> int | None:
         return None
 
 
+def _file_byte_size(path: Path) -> int | None:
+    """Return file size in bytes, or None if inaccessible."""
+    try:
+        if not path.is_file():
+            return None
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _slice_byte_size_up_to(
+    path: Path,
+    start_line: int,
+    end_line: int,
+    limit_bytes: int,
+) -> int | None:
+    """Return byte size of 1-based [start_line, end_line] up to limit_bytes + 1."""
+    try:
+        if not path.is_file():
+            return None
+        total = 0
+        with path.open("rb") as fh:
+            for lineno, raw_line in enumerate(fh, start=1):
+                if lineno < start_line:
+                    continue
+                if lineno > end_line:
+                    break
+                total += len(raw_line)
+                if total > limit_bytes:
+                    return total
+        return total
+    except OSError:
+        return None
+
+
 def process_hook_payload(
     payload: dict[str, Any],
     *,
@@ -314,38 +349,66 @@ def process_hook_payload(
         abs_path = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
         if cfg.guard_reads:
             bounded = False
+            slice_start: int | None = None
+            slice_end: int | None = None
             start_line = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
             end_line = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
-            if isinstance(start_line, int) and isinstance(end_line, int):
+            if isinstance(start_line, int) and not isinstance(start_line, bool) and isinstance(end_line, int) and not isinstance(end_line, bool):
                 if end_line - start_line + 1 <= cfg.guard_read_max_lines:
                     bounded = True
+                    if start_line >= 1 and end_line >= start_line:
+                        slice_start = start_line
+                        slice_end = end_line
             if not bounded and tool_name == "sqz_read_file":
                 limit = args.get("limit")
-                if isinstance(limit, int) and 0 < limit <= cfg.guard_read_max_lines:
+                if isinstance(limit, int) and not isinstance(limit, bool) and 0 < limit <= cfg.guard_read_max_lines:
                     bounded = True
-            if not bounded and abs_path:
+                    offset = args.get("offset", 1)
+                    if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 1:
+                        slice_start = offset
+                        slice_end = offset + limit - 1
+            if abs_path:
                 file_path = Path(abs_path)
                 suffix = file_path.suffix.lower()
                 if suffix in _NON_TEXT_SUFFIXES:
                     return {"decision": "allow"}
-                line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
-                if line_count is not None and line_count > cfg.guard_read_max_lines:
-                    if suffix in _DATA_LOG_SUFFIXES:
-                        hint = (
-                            f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
-                            f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
-                            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                if suffix in _DATA_LOG_SUFFIXES:
+                    hint = (
+                        f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
+                        f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
+                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                    )
+                else:
+                    hint = (
+                        f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
+                        f'then `frostbyte read "{abs_path}" --symbol <name>` '
+                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+                    )
+                if not bounded:
+                    line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
+                    byte_size = _file_byte_size(file_path)
+                    exceeds_lines = line_count is not None and line_count > cfg.guard_read_max_lines
+                    exceeds_bytes = byte_size is not None and byte_size > cfg.guard_read_max_bytes
+                    if exceeds_lines or exceeds_bytes:
+                        reason_prefix = (
+                            f"File exceeds {cfg.guard_read_max_lines} lines."
+                            if exceeds_lines
+                            else f"File exceeds {cfg.guard_read_max_bytes} bytes ({byte_size} bytes)."
                         )
-                    else:
-                        hint = (
-                            f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
-                            f'then `frostbyte read "{abs_path}" --symbol <name>` '
-                            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
-                        )
-                    return {
-                        "decision": "deny",
-                        "reason": f"File exceeds {cfg.guard_read_max_lines} lines. {hint}",
-                    }
+                        return {
+                            "decision": "deny",
+                            "reason": f"{reason_prefix} {hint}",
+                        }
+                elif slice_start is not None and slice_end is not None:
+                    bounded_byte_cap = cfg.guard_read_max_bytes * 2
+                    byte_size = _file_byte_size(file_path)
+                    if byte_size is not None and byte_size > bounded_byte_cap:
+                        slice_bytes = _slice_byte_size_up_to(file_path, slice_start, slice_end, bounded_byte_cap)
+                        if slice_bytes is not None and slice_bytes > bounded_byte_cap:
+                            return {
+                                "decision": "deny",
+                                "reason": f"Requested line range exceeds {bounded_byte_cap} bytes. {hint}",
+                            }
         dedup_decision = _check_and_record_session_read(
             cfg,
             sid=sid,

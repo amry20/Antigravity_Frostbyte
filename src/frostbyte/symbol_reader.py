@@ -384,6 +384,7 @@ def extract_symbol(
     symbol_query: str,
     *,
     index_dir: Path | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[int, str, int, int, bool]:
     """Extract a single symbol using O(1) byte-offset seek from cached index."""
     if not path.is_file():
@@ -416,11 +417,71 @@ def extract_symbol(
         chunk = fh.read(max(0, sym.end_byte - sym.start_byte))
     snippet = chunk.decode("utf-8", errors="replace").rstrip("\r\n")
     sym_bytes = len(snippet.encode("utf-8"))
-    est_saved = max(0, (index.raw_bytes - sym_bytes) // 4)
     cache_label = "hit" if index.cache_hit else "miss"
-    header = (
+    full_header = (
         f"[frostbyte symbol: {sym.qualname} L{sym.start_line}-L{sym.end_line} "
-        f"({sym_bytes}/{index.raw_bytes} bytes, ~{est_saved} tokens saved, cache={cache_label})]"
+        f"({sym_bytes}/{index.raw_bytes} bytes, ~{max(0, (index.raw_bytes - sym_bytes) // 4)} tokens saved, cache={cache_label})]"
     )
-    body = f"{header}\n{snippet}"
+    full_body = f"{full_header}\n{snippet}"
+    full_out_bytes = len(full_body.encode("utf-8"))
+
+    if max_bytes is None or max_bytes <= 0 or full_out_bytes <= max(512, max_bytes):
+        return 0, full_body, index.raw_bytes, full_out_bytes, index.cache_hit
+
+    budget = max(512, max_bytes)
+    children = [
+        s
+        for s in index.symbols
+        if s.qualname != sym.qualname
+        and (
+            s.qualname.startswith(sym.qualname + ".")
+            or (s.start_line > sym.start_line and s.end_line <= sym.end_line)
+        )
+    ]
+    child_note = ""
+    if children:
+        preview = ", ".join(f"{c.qualname} (L{c.start_line}-{c.end_line})" for c in children[:6])
+        extra = f" (+{len(children) - 6} more; use --outline)" if len(children) > 6 else ""
+        child_note = f"\n… child symbols (use --symbol <qualname>): {preview}{extra}"
+
+    header_probe = (
+        f"[frostbyte symbol: {sym.qualname} L{sym.start_line}-L{sym.end_line} of L{sym.start_line}-L{sym.end_line} "
+        f"({sym_bytes}/{sym_bytes} sym bytes, {index.raw_bytes} file bytes, ~999999 tokens saved, cache={cache_label})]"
+    )
+    footer_probe = (
+        f'\n… [truncated {sym_bytes}→{sym_bytes} bytes; next: `frostbyte read "{path}" --start {sym.end_line} --end {sym.end_line}` or `--max-bytes {sym_bytes}`]'
+        f"{child_note}"
+    )
+    avail = max(128, budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16)
+
+    lines = snippet.splitlines()
+    kept_lines: list[str] = []
+    running = 0
+    for line in lines:
+        line_bytes = len((line + "\n").encode("utf-8"))
+        if kept_lines and running + line_bytes > avail:
+            break
+        if not kept_lines and line_bytes > avail:
+            clipped = line.encode("utf-8")[: max(64, avail - 4)].decode("utf-8", errors="ignore") + "…"
+            kept_lines.append(clipped)
+            running = len(clipped.encode("utf-8"))
+            break
+        kept_lines.append(line)
+        running += line_bytes
+
+    kept_snippet = "\n".join(kept_lines)
+    kept_bytes = len(kept_snippet.encode("utf-8"))
+    shown_end = min(sym.end_line, sym.start_line + max(0, len(kept_lines) - 1))
+    next_start = min(sym.end_line, sym.start_line + max(1, len(kept_lines)))
+    next_end = min(sym.end_line, next_start + 119)
+    footer = (
+        f'\n… [truncated {sym_bytes}→{kept_bytes} bytes; next: `frostbyte read "{path}" --start {next_start} --end {next_end}` or `--max-bytes {sym_bytes}`]'
+        f"{child_note}"
+    )
+    est_saved = max(0, (index.raw_bytes - (kept_bytes + len(header_probe.encode("utf-8")) + len(footer.encode("utf-8")))) // 4)
+    header = (
+        f"[frostbyte symbol: {sym.qualname} L{sym.start_line}-L{shown_end} of L{sym.start_line}-L{sym.end_line} "
+        f"({kept_bytes}/{sym_bytes} sym bytes, {index.raw_bytes} file bytes, ~{est_saved} tokens saved, cache={cache_label})]"
+    )
+    body = f"{header}\n{kept_snippet}{footer}"
     return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit

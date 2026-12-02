@@ -59,6 +59,7 @@ class Config:
     bypass: bool = False
     guard_reads: bool = True
     guard_read_max_lines: int = 200
+    guard_read_max_bytes: int = 4096
     guard_read_dedup: bool = True
     guard_read_dedup_ttl_seconds: int = 600
     guard_writes: bool = True
@@ -90,6 +91,7 @@ class Config:
             bypass=_env_bool("FROSTBYTE_BYPASS", False),
             guard_reads=_env_bool("FROSTBYTE_GUARD_READS", True),
             guard_read_max_lines=max(20, _env_int("FROSTBYTE_GUARD_READ_MAX_LINES", 200)),
+            guard_read_max_bytes=max(512, _env_int("FROSTBYTE_GUARD_READ_MAX_BYTES", 4096)),
             guard_read_dedup=_env_bool("FROSTBYTE_GUARD_READ_DEDUP", True),
             guard_read_dedup_ttl_seconds=max(0, _env_int("FROSTBYTE_GUARD_READ_DEDUP_TTL", 600)),
             guard_writes=_env_bool("FROSTBYTE_GUARD_WRITES", True),
