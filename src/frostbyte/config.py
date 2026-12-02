@@ -75,6 +75,10 @@ class Config:
     def ledger_path(self) -> Path:
         return self.data_dir / "ledger.jsonl"
 
+    @property
+    def symbol_index_dir(self) -> Path:
+        return self.data_dir / "symbol_index"
+
     @classmethod
     def from_env(cls) -> "Config":
         return cls(

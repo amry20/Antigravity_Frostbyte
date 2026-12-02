@@ -1810,7 +1810,7 @@ const PRIORITY_LABELS = {
 
 const PRIORITY_DESCRIPTIONS = {
   frostbyte_first: 'Layer 1: FrostByte Auto-Compact runs early (~40k tokens, zero main-model quota). Layer 2: IDE Native Checkpointer acts as safety net with Flash-Lite.',
-  native_first: 'Layer 1: IDE Native Checkpointer runs first (using Flash-Lite). Layer 2: FrostByte Auto-Compact is deferred to emergency fallback (>=400k chars / 120 msgs).',
+  native_first: 'Layer 1: IDE Native Checkpointer runs first (using Flash-Lite). Layer 2: FrostByte Auto-Compact is deferred to emergency fallback (>=240k chars / 80 msgs).',
   frostbyte_only: 'FrostByte Auto-Compact only. IDE Native Checkpointer fetchConfig rewrite is skipped.',
   native_only: 'IDE Native Checkpointer (Flash-Lite) only. FrostByte Auto-Compact is disabled.',
   off: 'Both FrostByte Auto-Compact and IDE Native Checkpointer rewrite are disabled.',

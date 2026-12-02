@@ -51,10 +51,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bypass.add_argument("--shell", default="auto", help="Shell mode")
     p_bypass.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
 
-    p_read = sub.add_parser("read", help="Read and condense a file")
+    p_read = sub.add_parser("read", help="Read and condense a file, or extract symbol outline/body")
     p_read.add_argument("path", help="Path to file")
     p_read.add_argument("--start", type=int, help="1-based start line")
     p_read.add_argument("--end", type=int, help="1-based end line")
+    p_read_mode = p_read.add_mutually_exclusive_group()
+    p_read_mode.add_argument("--outline", action="store_true", help="List AST/structural symbol outline")
+    p_read_mode.add_argument("--symbol", help="Extract a single symbol by name or Class.method")
+    p_read.add_argument("--max-bytes", type=int, help="Override max output bytes")
     p_read.add_argument("--sid", default="", help="Session ID for ledger")
 
     p_stats = sub.add_parser("stats", help="Show token savings aggregated from ledger")
@@ -151,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
             config=cfg,
             start_line=args.start,
             end_line=args.end,
+            outline=args.outline,
+            symbol=args.symbol,
+            max_bytes=args.max_bytes,
             session_id=args.sid,
         )
         sys.stdout.write(output)

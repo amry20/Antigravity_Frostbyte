@@ -13,6 +13,7 @@ from .cache import CommandCache
 from .config import Config
 from .ledger import SavingsLedger
 from .llm_condenser import condense_with_optional_llm
+from .symbol_reader import extract_symbol, format_outline
 
 
 def encode_command_b64(cmd: str) -> str:
@@ -175,11 +176,41 @@ def condense_file(
     config: Config,
     start_line: int | None = None,
     end_line: int | None = None,
+    outline: bool = False,
+    symbol: str | None = None,
+    max_bytes: int | None = None,
     session_id: str = "",
 ) -> tuple[int, str]:
-    """Read and condense a local file for token-efficient inspection."""
+    """Read and condense a local file, or extract its symbol outline/body."""
     if not path.is_file():
         return 1, f"frostbyte read: file not found: {path}"
+
+    effective_max = max_bytes if max_bytes and max_bytes > 0 else config.max_bytes
+    if symbol or outline:
+        if symbol:
+            code, output, raw_b, out_b, cache_hit = extract_symbol(
+                path, symbol, index_dir=config.symbol_index_dir
+            )
+            flag, kind = "--symbol", "symbol"
+        else:
+            code, output, raw_b, out_b, cache_hit = format_outline(
+                path, index_dir=config.symbol_index_dir, max_bytes=max(effective_max, 4096)
+            )
+            flag, kind = "--outline", "outline"
+        if code == 0:
+            SavingsLedger(config.ledger_path).record(
+                cmd=f"frostbyte read {path.name} {flag}",
+                cwd=str(path.parent),
+                raw_bytes=raw_b,
+                out_bytes=out_b,
+                est_tokens_saved=max(0, (raw_b - out_b) // 4),
+                exit_code=0,
+                cached=cache_hit,
+                strategy=f"{kind}_cache" if cache_hit else f"{kind}_ast",
+                session_id=session_id,
+            )
+        return code, output
+
     content = path.read_text(encoding="utf-8", errors="replace")
     if start_line is not None or end_line is not None:
         lines = content.splitlines()
@@ -189,7 +220,7 @@ def condense_file(
     result = condense_with_optional_llm(
         content,
         cmd=f"read {path}",
-        max_bytes=config.max_bytes,
+        max_bytes=effective_max,
         llm_enabled=config.llm_enabled,
         llm_min_bytes=config.llm_min_bytes,
         llm_timeout_seconds=config.llm_timeout_seconds,

@@ -188,6 +188,49 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(out["decision"], "allow")
             self.assertIn("overwrite", out)
 
+    def test_read_outline_and_symbol_cli_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._env(tmp_path / "data")
+            py_file = tmp_path / "app.py"
+            py_file.write_text(
+                "\n".join(
+                    [f"CONST_{i} = {i}" for i in range(40)]
+                    + [
+                        "class Worker:",
+                        "    def process(self, x: int) -> int:",
+                        "        return x * 2",
+                        "def main() -> None:",
+                        "    pass",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            p_outline = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "read", str(py_file), "--outline"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_outline.returncode, 0, p_outline.stderr)
+            self.assertIn("[frostbyte outline:", p_outline.stdout)
+            self.assertIn("method|Worker.process|", p_outline.stdout)
+
+            p_sym = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "read", str(py_file), "--symbol", "Worker.process"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
+            self.assertIn("cache=hit", p_sym.stdout)
+            self.assertIn("return x * 2", p_sym.stdout)
+            self.assertNotIn("CONST_0", p_sym.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

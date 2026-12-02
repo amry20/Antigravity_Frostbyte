@@ -136,6 +136,7 @@ def collect_metrics(
         out_tok = int(ev.get("output_tokens", cand + th))
         tot_tok = int(ev.get("total_tokens", 0))
         shaped = bool(ev.get("budget_shaped"))
+        is_checkpoint = bool(ev.get("is_checkpoint"))
         helper = bool(
             ev.get("is_helper")
             if "is_helper" in ev
@@ -145,7 +146,8 @@ def collect_metrics(
                 ev.get("thinking_level_req"),
             )
         )
-        cache_drop = (not helper) and prev_main_cached >= 10_000 and ct < int(prev_main_cached * 0.7)
+        non_main = helper or is_checkpoint
+        cache_drop = (not non_main) and prev_main_cached >= 10_000 and ct < int(prev_main_cached * 0.7)
         high_thoughts = th > max(300, cand * 2)
 
         u_prompt += pt
@@ -164,7 +166,7 @@ def collect_metrics(
         if high_thoughts:
             high_thought_turns += 1
 
-        if helper:
+        if non_main:
             helper_turns += 1
         else:
             m_turns += 1
@@ -181,6 +183,7 @@ def collect_metrics(
             **ev,
             "uncached_tokens": uncached,
             "is_helper": helper,
+            "is_checkpoint": is_checkpoint,
             "cache_drop": cache_drop,
             "high_thoughts": high_thoughts,
             "compacted": bool(ev.get("compacted")),
@@ -190,14 +193,15 @@ def collect_metrics(
     shaping_cfg = load_shaping_config(m_dir)
 
     frozen_count = 0
-    frozen_path = m_dir / "frozen_prefixes.json"
-    if frozen_path.is_file():
-        try:
-            fdata = json.loads(frozen_path.read_text(encoding="utf-8"))
-            if isinstance(fdata, dict):
-                frozen_count = len(fdata)
-        except (OSError, json.JSONDecodeError):
-            pass
+    for store_name in ("frozen_prefixes.json", "compact_epochs.json"):
+        store_path = m_dir / store_name
+        if store_path.is_file():
+            try:
+                fdata = json.loads(store_path.read_text(encoding="utf-8"))
+                if isinstance(fdata, dict):
+                    frozen_count += len(fdata)
+            except (OSError, json.JSONDecodeError):
+                pass
 
     plugin_dir = default_plugin_target_dir()
     plugin_installed = plugin_dir.is_dir()

@@ -120,6 +120,12 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(metrics["totals"]["est_tokens_saved"], 10000)
             self.assertEqual(metrics["mitm"]["requests"], 1)
             self.assertEqual(metrics["mitm"]["frozen_prefixes"], 1)
+            (mitm_dir / "compact_epochs.json").write_text(
+                json.dumps({"epoch1": {"len": 40, "messages": []}}),
+                encoding="utf-8",
+            )
+            metrics_with_epoch = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            self.assertEqual(metrics_with_epoch["mitm"]["frozen_prefixes"], 2)
             self.assertEqual(len(metrics["cli"]["recent"]), 1)
             self.assertEqual(len(metrics["mitm"]["debug_tail"]), 1)
             out_u = metrics["mitm"]["output_usage"]

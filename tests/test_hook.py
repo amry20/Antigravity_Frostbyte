@@ -77,6 +77,8 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_guard["decision"], "deny")
             self.assertIn("frostbyte read", res_guard["reason"])
+            self.assertIn("--outline", res_guard["reason"])
+            self.assertIn("--symbol", res_guard["reason"])
 
             # Guard enabled with bounded StartLine/EndLine: allow
             payload["toolCall"]["args"]["StartLine"] = 1

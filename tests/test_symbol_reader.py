@@ -1,0 +1,144 @@
+"""Tests for incremental AST/structural symbol indexer and O(1) byte-offset reader."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import tests._path  # noqa: F401
+from frostbyte.symbol_reader import extract_symbol, format_outline
+
+
+class TestSymbolReader(unittest.TestCase):
+    def test_python_outline_and_incremental_cache_hit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            idx_dir = tmp_path / "idx"
+            py_file = tmp_path / "sample.py"
+            py_file.write_text(
+                (
+                    "# header comment\n"
+                    "class Alpha:\n"
+                    "    def run(self) -> str:\n"
+                    "        return 'alpha'\n\n"
+                    "@staticmethod\n"
+                    "def helper(x: int) -> int:\n"
+                    "    return x + 1\n\n"
+                    "async def fetch() -> None:\n"
+                    "    return None\n"
+                ),
+                encoding="utf-8",
+            )
+
+            code1, out1, raw_b1, _, hit1 = format_outline(py_file, index_dir=idx_dir)
+            self.assertEqual(code1, 0)
+            self.assertFalse(hit1)
+            self.assertGreater(raw_b1, 0)
+            self.assertIn("cache=miss", out1)
+            self.assertIn("class|Alpha|2-4|", out1)
+            self.assertIn("method|Alpha.run|3-4|", out1)
+            self.assertIn("def|helper|6-8|", out1)
+            self.assertIn("async_def|fetch|10-11|", out1)
+
+            # Second read hits sha256 index cache without re-parsing
+            code2, out2, _, _, hit2 = format_outline(py_file, index_dir=idx_dir)
+            self.assertEqual(code2, 0)
+            self.assertTrue(hit2)
+            self.assertIn("cache=hit", out2)
+
+            # Modify file -> sha256 changes -> cache invalidates automatically
+            py_file.write_text(py_file.read_text(encoding="utf-8") + "\ndef added(): pass\n", encoding="utf-8")
+            code3, out3, _, _, hit3 = format_outline(py_file, index_dir=idx_dir)
+            self.assertEqual(code3, 0)
+            self.assertFalse(hit3)
+            self.assertIn("def|added|", out3)
+
+    def test_extract_symbol_crlf_unicode_and_decorators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            idx_dir = tmp_path / "idx"
+            py_file = tmp_path / "unicode_crlf.py"
+            # Write explicit CRLF bytes + multi-byte UTF-8 emoji/symbols
+            raw = (
+                "# banner — café\r\n"
+                "def first():\r\n"
+                "    return 'αβγ'\r\n\r\n"
+                "@property\r\n"
+                "def target(self) -> str:\r\n"
+                "    # → exact byte offset\r\n"
+                "    return '🚀 ok'\r\n\r\n"
+                "def last():\r\n"
+                "    return 42\r\n"
+            ).encode("utf-8")
+            py_file.write_bytes(raw)
+
+            code, out, raw_b, out_b, hit = extract_symbol(py_file, "target", index_dir=idx_dir)
+            self.assertEqual(code, 0)
+            self.assertFalse(hit)
+            self.assertEqual(raw_b, len(raw))
+            self.assertLess(out_b, raw_b + 80)
+            self.assertIn("@property", out)
+            self.assertIn("def target(self) -> str:", out)
+            self.assertIn("return '🚀 ok'", out)
+            self.assertNotIn("def first()", out)
+            self.assertNotIn("def last()", out)
+
+            # Second call hits cached byte-offset index
+            code2, out2, _, _, hit2 = extract_symbol(py_file, "target", index_dir=idx_dir)
+            self.assertEqual(code2, 0)
+            self.assertTrue(hit2)
+            self.assertIn("cache=hit", out2)
+
+    def test_ambiguous_and_missing_symbol_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            py_file = Path(tmp) / "dup.py"
+            py_file.write_text(
+                "class A:\n    def work(self):\n        return 1\n"
+                "class B:\n    def work(self):\n        return 2\n",
+                encoding="utf-8",
+            )
+            code, out, _, _, _ = extract_symbol(py_file, "work")
+            self.assertEqual(code, 1)
+            self.assertIn("ambiguous symbol", out)
+            self.assertIn("A.work", out)
+            self.assertIn("B.work", out)
+
+            code_ok, out_ok, _, _, _ = extract_symbol(py_file, "B.work")
+            self.assertEqual(code_ok, 0)
+            self.assertIn("return 2", out_ok)
+
+            code_miss, out_miss, _, _, _ = extract_symbol(py_file, "nonexistent")
+            self.assertEqual(code_miss, 1)
+            self.assertIn("not found", out_miss)
+
+    def test_typescript_and_markdown_structural_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ts_file = tmp_path / "mod.ts"
+            ts_file.write_text(
+                "export interface Item { id: number; }\n"
+                "export async function loadItems(n: number) {\n"
+                "  return Array.from({ length: n });\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            code_ts, out_ts, _, _, _ = format_outline(ts_file)
+            self.assertEqual(code_ts, 0)
+            self.assertIn("interface|Item|1-1|", out_ts)
+            self.assertIn("function|loadItems|2-4|", out_ts)
+
+            code_sym, sym_ts, _, _, _ = extract_symbol(ts_file, "loadItems")
+            self.assertEqual(code_sym, 0)
+            self.assertIn("Array.from", sym_ts)
+
+            md_file = tmp_path / "README.md"
+            md_file.write_text("# Title\nintro\n## Usage\nrun it\n", encoding="utf-8")
+            code_md, out_md, _, _, _ = format_outline(md_file)
+            self.assertEqual(code_md, 0)
+            self.assertIn("h1|Title|1-4|", out_md)
+            self.assertIn("h2|Usage|3-4|", out_md)
+
+
+if __name__ == "__main__":
+    unittest.main()

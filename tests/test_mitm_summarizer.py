@@ -323,7 +323,6 @@ class TestPrefixStability(unittest.TestCase):
 
     def test_tail_eager_min_chars_preserves_medium_responses_and_zero_disables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rw_default = self._rewriter(tmp, min_messages=3, tail_keep=2)
             medium = "\n".join(f"line {i}: " + "x" * 40 for i in range(100))
             huge = "\n".join(f"line {i}: " + "x" * 40 for i in range(300)) + "\nAssertionError: fail"
             hist_med = [
@@ -332,29 +331,33 @@ class TestPrefixStability(unittest.TestCase):
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": medium}}}]},
                 {"role": "model", "parts": [{"text": "Next"}]},
             ]
-            r_med = rw_default.apply(hist_med)
-            self.assertFalse(r_med.get("tail_rewritten"))
-            self.assertEqual(r_med["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], medium)
-
             hist_huge = [
                 {"role": "user", "parts": [{"text": "Run"}]},
                 {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "t"}}}]},
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}]},
                 {"role": "model", "parts": [{"text": "Next"}]},
             ]
-            r_huge = rw_default.apply(hist_huge)
-            self.assertTrue(r_huge.get("tail_rewritten"))
-            self.assertLess(len(r_huge["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]), len(huge))
 
-            rw_off = PrefixRewriter(
-                FrozenPrefixStore(Path(tmp) / "frozen_off.json"),
+            # Default config (DEFAULT_TAIL_EAGER_MIN_CHARS == 0) keeps tail append-only to preserve server cache
+            rw_default = self._rewriter(tmp, min_messages=3, tail_keep=2)
+            r_default = rw_default.apply(hist_huge)
+            self.assertFalse(r_default.get("tail_rewritten"))
+            self.assertEqual(r_default["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], huge)
+
+            # Opt-in tail_eager_min_chars=6_000 preserves medium responses and condenses huge responses
+            rw_opt_in = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen_opt_in.json"),
                 min_messages=3,
                 tail_keep=2,
-                tail_eager_min_chars=0,
+                tail_eager_min_chars=6_000,
             )
-            r_off = rw_off.apply(hist_huge)
-            self.assertFalse(r_off.get("tail_rewritten"))
-            self.assertEqual(r_off["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], huge)
+            r_med = rw_opt_in.apply(hist_med)
+            self.assertFalse(r_med.get("tail_rewritten"))
+            self.assertEqual(r_med["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], medium)
+
+            r_huge = rw_opt_in.apply(hist_huge)
+            self.assertTrue(r_huge.get("tail_rewritten"))
+            self.assertLess(len(r_huge["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]), len(huge))
 
 
 class TestSelectKeyLines(unittest.TestCase):
@@ -642,6 +645,7 @@ class TestAutoCompactV2(unittest.TestCase):
             rw = PrefixRewriter(
                 FrozenPrefixStore(Path(tmp) / "frozen.json"),
                 compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
             )
             hist = self._long_signed_history(5) + [{"role": "user", "parts": [{"text": "final ask"}]}]
             res = rw.apply(
@@ -660,6 +664,7 @@ class TestAutoCompactV2(unittest.TestCase):
             rw = PrefixRewriter(
                 FrozenPrefixStore(Path(tmp) / "frozen.json"),
                 compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
             )
             base = self._long_signed_history(4)  # 24 msgs, ends on model text
             # Append incomplete tool loop (model call + user functionResponse): MUST NOT compact mid-loop!
@@ -743,6 +748,7 @@ class TestAutoCompactV2(unittest.TestCase):
             rw = PrefixRewriter(
                 FrozenPrefixStore(Path(tmp) / "frozen.json"),
                 compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
             )
             base = self._long_signed_history(3)
             call = {"role": "model", "parts": [
@@ -830,6 +836,7 @@ class TestAutoCompactV2(unittest.TestCase):
             rw = PrefixRewriter(
                 FrozenPrefixStore(Path(tmp) / "frozen.json"),
                 compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
             )
             h1 = self._long_signed_history(3) + [{"role": "user", "parts": [{"text": "turn A"}]}]  # 19 msgs
             r_a = rw.apply(
@@ -843,7 +850,7 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertTrue(r_a["compacted"])
             self.assertEqual(r_a["compact_boundary"], 18)
 
-            # Mid-tool-loop config hash drift safely falls back without corrupting active tool loop
+            # Mid-tool-loop config hash drift reuses Epoch 1 without dropping compaction or corrupting loop
             mid_drift = h1 + [
                 {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "pwd"}}}]},
                 {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "/tmp"}}}]},
@@ -856,7 +863,19 @@ class TestAutoCompactV2(unittest.TestCase):
                 compact_min_messages=12,
                 compact_min_chars=999_999,
             )
-            self.assertFalse(r_drift["compacted"])
+            self.assertTrue(r_drift["compacted"])
+            self.assertEqual(r_drift["compact_boundary"], 18)
+
+            # Different model stays isolated
+            r_other_model = rw.apply(
+                mid_drift,
+                auto_compact=True,
+                model="gemini-4-other",
+                context_config_hash="cfgA",
+                compact_min_messages=12,
+                compact_min_chars=999_999,
+            )
+            self.assertFalse(r_other_model["compacted"])
 
             # Advancing >= compact_min_messages past Epoch 1 on a fresh user text turn triggers Epoch 2
             h2 = mid_drift + [
@@ -866,13 +885,25 @@ class TestAutoCompactV2(unittest.TestCase):
                 h2,
                 auto_compact=True,
                 model="gemini-4-neon",
-                context_config_hash="cfgA",
+                context_config_hash="cfgB",
                 compact_min_messages=12,
                 compact_min_chars=999_999,
             )
             self.assertTrue(r_epoch2["compacted"])
             self.assertTrue(r_epoch2["compact_extended"])
             self.assertGreater(r_epoch2["compact_boundary"], 18)
+
+            # Oscillating back to cfgA must keep Epoch 2 instead of regressing to Epoch 1 (k=18)
+            r_osc = rw.apply(
+                h2 + [{"role": "model", "parts": [{"text": "next"}]}],
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfgA",
+                compact_min_messages=12,
+                compact_min_chars=999_999,
+            )
+            self.assertTrue(r_osc["compacted"])
+            self.assertEqual(r_osc["compact_boundary"], r_epoch2["compact_boundary"])
 
     def test_llm_compaction_prompt_and_pair_helpers(self) -> None:
         seg = self._long_signed_history(2)
@@ -942,6 +973,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 FrozenPrefixStore(Path(tmp) / "frozen.json"),
                 min_messages=3,
                 tail_keep=2,
+                tail_eager_min_chars=6_000,
                 condense_fn=lambda text, _b: text[: int(len(text) * 0.9)],
             )
             big = "x" * 14_000
@@ -977,7 +1009,309 @@ class TestAutoCompactV2(unittest.TestCase):
         med = [{"role": "user", "parts": [{"text": head + middle + tail}]}]
         out_m, raw_m, outc_m = condense_helper_contents(med)
         self.assertGreater(raw_m - outc_m, 1_024)
-        self.assertLessEqual(len(out_m[0]["parts"][0]["text"].encode("utf-8")), 6_144)
+        self.assertLessEqual(len(out_m[0]["parts"][0]["text"].encode("utf-8")), 3_072)
+
+    def test_condense_helper_contents_supports_short_multi_turn_preserving_newest(self) -> None:
+        head = "CTX_START\n"
+        middle = "\n".join(f"context row {i}: " + ("z" * 100) for i in range(250))  # ~28 KB
+        tail = "\nCTX_END"
+        newest_prompt = "Summarize what changed in the latest diff."
+        multi = [
+            {"role": "user", "parts": [{"text": head + middle + tail}]},
+            {"role": "model", "parts": [{"text": "Searching files..."}]},
+            {"role": "user", "parts": [{"text": "More context: " + ("w" * 4_000)}]},
+            {"role": "user", "parts": [{"text": newest_prompt}]},
+        ]
+        out_m, raw_m, outc_m = condense_helper_contents(multi, max_bytes=6_144)
+        self.assertGreater(raw_m, outc_m)
+        self.assertEqual(out_m[-1]["parts"][0]["text"], newest_prompt)
+        total_out_bytes = sum(len(p["text"].encode("utf-8")) for msg in out_m for p in msg["parts"])
+        self.assertLessEqual(total_out_bytes, 6_144)
+
+        too_many = [{"role": "user", "parts": [{"text": "x" * 20_000}]} for _ in range(7)]
+        out_skip, raw_skip, outc_skip = condense_helper_contents(too_many, max_bytes=6_144)
+        self.assertEqual((out_skip, raw_skip, outc_skip), (too_many, 0, 0))
+
+    def test_large_mid_tool_loop_falls_back_to_prefix_even_with_high_compact_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=2,
+                min_messages=4,
+                min_rewrite_savings_chars=0,
+            )
+            # Mid-tool-loop slightly above compact_min_chars (200k < 320k headroom) stays deferred
+            mid_hist = [
+                {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
+                for i in range(20)
+            ]
+            mid_hist.append({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "a.py"}}}]})
+            mid_hist.append({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]})
+            r_mid = rw.apply(
+                mid_hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=56,
+                compact_min_chars=160_000,
+            )
+            self.assertFalse(r_mid["compacted"])
+            self.assertTrue(r_mid.get("skipped"))
+            self.assertFalse(r_mid["fresh"])
+
+            # Runaway mid-tool-loop (>= 2 * DEFAULT_COMPACT_MIN_CHARS = 320k) falls back to _apply_prefix
+            big_hist = [
+                {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
+                for i in range(34)
+            ]  # ~340k chars (>= 320k), mid-loop
+            big_hist.append({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "a.py"}}}]})
+            big_hist.append({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]})
+            res = rw.apply(
+                big_hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=120,
+                compact_min_chars=400_000,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertTrue(res["fresh"])
+            self.assertGreater(res["boundary"], 0)
+
+    def test_addon_inline_llm_compact_avoids_second_cache_miss(self) -> None:
+        import asyncio
+        import importlib.util
+        import os
+        from unittest.mock import patch
+
+        addon_path = Path(__file__).resolve().parents[1] / "tools" / "mitm" / "frostbyte_mitm_addon.py"
+        spec = importlib.util.spec_from_file_location("frostbyte_mitm_addon_test", addon_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            spec.loader.exec_module(mod)
+            addon = mod.FrostByteMitmAddon()
+            addon.compact_mode = "llm_fallback"
+            addon.auto_compact = True
+            addon.compact_min_messages = 10
+            addon.compact_min_chars = 5_000
+
+            hist = self._long_signed_history(3) + [{"role": "user", "parts": [{"text": "New task"}]}]
+
+            class _FakeHeaders(dict):
+                pass
+
+            class _FakeReq:
+                def __init__(self, payload: dict) -> None:
+                    self.method = "POST"
+                    self.pretty_host = "daily-cloudcode-pa.googleapis.com"
+                    self.pretty_url = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent"
+                    self.path = "/v1internal:streamGenerateContent"
+                    self.headers = _FakeHeaders({"content-type": "application/json"})
+                    self._text = json.dumps(payload)
+                    self.raw_content = self._text.encode("utf-8")
+
+                def get_text(self) -> str:
+                    return self._text
+
+                def set_text(self, t: str) -> None:
+                    self._text = t
+                    self.raw_content = t.encode("utf-8")
+
+            class _FakeFlow:
+                def __init__(self, payload: dict) -> None:
+                    self.request = _FakeReq(payload)
+                    self.metadata: dict = {}
+
+            llm_pair, llm_stats = build_llm_compaction_pair("INLINE_LLM_STATE", hist[:-1], budget=2_000)
+
+            def _fake_try_llm(**kwargs):
+                addon.rewriter.compact_store.put(
+                    kwargs["epoch_key"],
+                    kwargs["target"],
+                    llm_pair,
+                    raw_chars=int(llm_stats["raw_chars"]),
+                    out_chars=int(llm_stats["out_chars"]),
+                )
+                return llm_pair, llm_stats
+
+            flow1 = _FakeFlow({"model": "gemini-4-neon", "request": {"contents": hist}})
+            with patch.object(addon, "_try_llm_compact", side_effect=_fake_try_llm) as mock_llm:
+                asyncio.run(addon.request(flow1))
+                self.assertEqual(mock_llm.call_count, 1)
+
+            sent1 = json.loads(flow1.request.get_text())["request"]["contents"]
+            self.assertIn("INLINE_LLM_STATE", sent1[0]["parts"][0]["text"])
+            self.assertEqual(addon.stats["out_chars"], int(llm_stats["out_chars"]))
+            self.assertEqual(
+                addon.stats["compact_chars_saved"],
+                int(llm_stats["raw_chars"]) - int(llm_stats["out_chars"]),
+            )
+            ledger_rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "frostbyte" / "mitm" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(ledger_rows[0]["out_chars"], int(llm_stats["out_chars"]))
+            self.assertEqual(ledger_rows[0]["compact_out_chars"], int(llm_stats["out_chars"]))
+
+            # Next turn reuses the exact same LLM pair byte-for-byte (no second cache miss)
+            hist2 = hist + [{"role": "model", "parts": [{"text": "ack"}]}]
+            flow2 = _FakeFlow({"model": "gemini-4-neon", "request": {"contents": hist2}})
+            asyncio.run(addon.request(flow2))
+            sent2 = json.loads(flow2.request.get_text())["request"]["contents"]
+            self.assertEqual(sent2[:2], sent1[:2])
+
+            # Fallback case: on timeout/error, deterministic pair is kept and never mutated on later turns
+            flow_fb1 = _FakeFlow({"model": "gemini-4-hydrogen", "request": {"contents": hist}})
+            with patch.object(addon, "_try_llm_compact", return_value=None) as mock_fb:
+                asyncio.run(addon.request(flow_fb1))
+                self.assertEqual(mock_fb.call_count, 1)
+            sent_fb1 = json.loads(flow_fb1.request.get_text())["request"]["contents"]
+            self.assertIn("[FROSTBYTE_AUTO_COMPACT", sent_fb1[0]["parts"][0]["text"])
+            flow_fb2 = _FakeFlow({"model": "gemini-4-hydrogen", "request": {"contents": hist2}})
+            with patch.object(addon, "_try_llm_compact") as mock_fb2:
+                asyncio.run(addon.request(flow_fb2))
+                self.assertEqual(mock_fb2.call_count, 0)
+            sent_fb2 = json.loads(flow_fb2.request.get_text())["request"]["contents"]
+            self.assertEqual(sent_fb2[:2], sent_fb1[:2])
+
+    def test_addon_isolates_native_checkpoint_from_stores_and_cache_stats(self) -> None:
+        import asyncio
+        import importlib.util
+        import os
+        import sys
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[1]
+        addon_path = root / "tools" / "mitm" / "frostbyte_mitm_addon.py"
+        spec = importlib.util.spec_from_file_location("frostbyte_mitm_addon_cp_test", addon_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            spec.loader.exec_module(mod)
+            addon = mod.FrostByteMitmAddon()
+            addon.auto_compact = True
+            addon.compact_min_messages = 10
+            addon.compact_min_chars = 5_000
+
+            hist = self._long_signed_history(3) + [{
+                "role": "user",
+                "parts": [{
+                    "text": (
+                        "You have been working on the task described above.\n"
+                        "Write a continuation summary.\n"
+                        "Wrap your response in <summary></summary> tags."
+                    )
+                }],
+            }]
+
+            class _FakeHeaders(dict):
+                pass
+
+            class _FakeReq:
+                def __init__(self, payload: dict) -> None:
+                    self.method = "POST"
+                    self.pretty_host = "daily-cloudcode-pa.googleapis.com"
+                    self.pretty_url = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
+                    self.path = "/v1internal:generateContent"
+                    self.headers = _FakeHeaders({"content-type": "application/json"})
+                    self._text = json.dumps(payload)
+                    self.raw_content = self._text.encode("utf-8")
+
+                def get_text(self) -> str:
+                    return self._text
+
+                def set_text(self, t: str) -> None:
+                    self._text = t
+                    self.raw_content = t.encode("utf-8")
+
+            class _FakeResp:
+                def __init__(self, payload: dict) -> None:
+                    self.status_code = 200
+                    self.headers = _FakeHeaders({"content-type": "application/json"})
+                    self.raw_content = json.dumps(payload).encode("utf-8")
+
+            class _FakeFlow:
+                def __init__(self, payload: dict) -> None:
+                    self.request = _FakeReq(payload)
+                    self.response = _FakeResp({
+                        "response": {
+                            "usageMetadata": {
+                                "promptTokenCount": 50_000,
+                                "cachedContentTokenCount": 0,
+                                "candidatesTokenCount": 300,
+                                "totalTokenCount": 50_300,
+                            },
+                            "modelVersion": "gemini-2.5-flash-lite",
+                        }
+                    })
+                    self.metadata: dict = {}
+
+            flow = _FakeFlow({
+                "model": "gemini-4-hydrogen",
+                "request": {
+                    "contents": hist,
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+                },
+            })
+            asyncio.run(addon.request(flow))
+            addon.response(flow)
+
+            # Stores remain unpolluted and request metadata is tagged as checkpoint
+            self.assertEqual(addon.rewriter.store.entries(), [])
+            self.assertEqual(addon.rewriter.compact_store.entries(), [])
+            self.assertTrue(flow.metadata["frostbyte_req"]["is_checkpoint"])
+            self.assertEqual(flow.metadata["frostbyte_req"]["turn_kind"], "checkpoint")
+            self.assertFalse(flow.metadata["frostbyte_req"]["mitm_rewritten"])
+
+            # Usage row is recorded with is_checkpoint=True and excluded from analyze_cache main stats
+            usage_rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "frostbyte" / "mitm" / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(usage_rows), 1)
+            self.assertTrue(usage_rows[0]["is_checkpoint"])
+
+            sys.path.insert(0, str(root / "tools"))
+            try:
+                import analyze_cache
+                res = analyze_cache.analyze(usage_rows, [], 300)
+                self.assertEqual(res["tot"]["turns"], 0)
+            finally:
+                sys.path.pop(0)
+
+    def test_apply_computes_prefix_hashes_once_per_call(self) -> None:
+        from unittest.mock import patch
+        import frostbyte.mitm_summarizer as ms
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=2,
+                min_messages=4,
+                min_rewrite_savings_chars=0,
+            )
+            big_hist = [
+                {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
+                for i in range(34)
+            ]
+            big_hist.append({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "a.py"}}}]})
+            big_hist.append({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]})
+            with patch("frostbyte.mitm_summarizer.prefix_hashes", wraps=ms.prefix_hashes) as mock_ph:
+                res = rw.apply(
+                    big_hist,
+                    auto_compact=True,
+                    model="gemini-4-neon",
+                    context_config_hash="cfg",
+                    compact_min_messages=120,
+                    compact_min_chars=400_000,
+                )
+            self.assertEqual(mock_ph.call_count, 1)
+            self.assertTrue(res["fresh"])
 
 
 if __name__ == "__main__":

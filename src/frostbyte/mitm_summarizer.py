@@ -41,7 +41,7 @@ DEFAULT_TAIL_PARTS = 2
 DEFAULT_EXTEND_MIN = 14
 DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
 DEFAULT_EXTEND_FORCE_CHARS = 72_000  # force boundary extension when delta chars grow past ~18k tokens
-DEFAULT_TAIL_EAGER_MIN_CHARS = 6_000  # only rewrite oversized tail command responses to preserve tail cache
+DEFAULT_TAIL_EAGER_MIN_CHARS = 0  # disabled by default: rewriting sent tail msgs busts Gemini prefix cache (~10x net loss)
 DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 8_000  # minimum actual chars removed (~2k tok) to justify a non-compact cache bust
 DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
@@ -688,10 +688,25 @@ def is_complete_compaction_boundary(contents: list[Any]) -> bool:
 def _epoch_cache_key(
     raw_prefix_hash: str,
     model: str,
+    context_config_hash: str = "",
+    format_version: str = COMPACT_FORMAT_VERSION,
+) -> str:
+    """Compute a deterministic cache key for a compacted epoch bound to format version and model.
+
+    ``context_config_hash`` is accepted for caller compatibility but excluded from the key
+    so ``systemInstruction``/``tools`` drift or oscillation does not invalidate epochs or
+    regress lookups to an older boundary.
+    """
+    payload = _dumps([format_version, model, raw_prefix_hash])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _legacy_epoch_cache_key(
+    raw_prefix_hash: str,
+    model: str,
     context_config_hash: str,
     format_version: str = COMPACT_FORMAT_VERSION,
 ) -> str:
-    """Compute a deterministic cache key for a compacted epoch bound to model and context config."""
     payload = _dumps([format_version, model, context_config_hash, raw_prefix_hash])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -1225,8 +1240,12 @@ class PrefixRewriter:
             return None
         for entry in self.compact_store.entries():
             k = int(entry.get("len", 0))
-            if 0 < k < n and entry.get("hash") == _epoch_cache_key(hashes[k - 1], model, context_config_hash):
-                h = entry.get("hash")
+            if not (0 < k < n):
+                continue
+            h = entry.get("hash")
+            if h == _epoch_cache_key(hashes[k - 1], model) or (
+                context_config_hash and h == _legacy_epoch_cache_key(hashes[k - 1], model, context_config_hash)
+            ):
                 if isinstance(h, str):
                     self.compact_store.touch(h)
                 return entry
@@ -1241,11 +1260,13 @@ class PrefixRewriter:
         compact_min_messages: int,
         compact_min_chars: int,
         compact_summary_budget: int,
+        hashes: list[str] | None = None,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
             return None
         n = len(contents)
-        hashes = prefix_hashes(contents)
+        if hashes is None:
+            hashes = prefix_hashes(contents)
         best = self._find_best_compact_epoch(hashes, n, model, context_config_hash)
 
         if is_complete_compaction_boundary(contents):
@@ -1283,6 +1304,7 @@ class PrefixRewriter:
                     "compact_extended": best is not None,
                     "compact_raw_chars": raw_total,
                     "compact_out_chars": out_pair,
+                    "compact_prev_out": prev_out,
                     "fresh": best is None,
                     "extended": best is not None,
                     "raw_chars": raw_delta,
@@ -1337,7 +1359,10 @@ class PrefixRewriter:
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
+        shared_hashes: list[str] | None = None
         if auto_compact:
+            if self.compact_store is not None and len(contents) >= 3:
+                shared_hashes = prefix_hashes(contents)
             compacted_res = self._apply_epoch_compaction(
                 contents,
                 model=model,
@@ -1345,12 +1370,17 @@ class PrefixRewriter:
                 compact_min_messages=compact_min_messages,
                 compact_min_chars=compact_min_chars,
                 compact_summary_budget=compact_summary_budget,
+                hashes=shared_hashes,
             )
             if compacted_res is not None:
                 return compacted_res
-            if self.compact_store is not None and len(contents) >= 3:
-                has_frozen = self._find_best(prefix_hashes(contents), len(contents)) is not None
-                if not has_frozen and sum(len(_dumps(m)) for m in contents) < int(compact_min_chars * 1.5):
+            if shared_hashes is not None:
+                has_frozen = self._find_best(shared_hashes, len(contents)) is not None
+                # Give active tool loops 2x headroom above compact_min_chars (capped at
+                # 2x DEFAULT_COMPACT_MIN_CHARS) before falling back to partial _apply_prefix,
+                # so normal tool loops finish and compact in one shot without double cache-busting.
+                prefix_defer_chars = min(compact_min_chars * 2, DEFAULT_COMPACT_MIN_CHARS * 2)
+                if not has_frozen and sum(len(_dumps(m)) for m in contents) < prefix_defer_chars:
                     defer_prefix = True
 
         if defer_prefix:
@@ -1366,7 +1396,7 @@ class PrefixRewriter:
                 "skipped": True,
             }
         else:
-            result = self._apply_prefix(contents)
+            result = self._apply_prefix(contents, hashes=shared_hashes)
         result.setdefault("compacted", False)
         result.setdefault("compact_boundary", 0)
         result.setdefault("compact_raw_chars", 0)
@@ -1408,7 +1438,7 @@ class PrefixRewriter:
             result.pop("skipped", None)
         return result
 
-    def _apply_prefix(self, contents: list[Any]) -> dict[str, Any]:
+    def _apply_prefix(self, contents: list[Any], *, hashes: list[str] | None = None) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
 
         The rewritten prefix is byte-stable across calls as the history grows,
@@ -1474,7 +1504,8 @@ class PrefixRewriter:
             )
             return {"contents": head0 + [new_m1], **stats}
 
-        hashes = prefix_hashes(contents)
+        if hashes is None:
+            hashes = prefix_hashes(contents)
         effective_tail = min(self.tail_keep, max(2, n // 3)) if size_triggered else self.tail_keep
         target = max(0, n - effective_tail)
         if target == 0:
@@ -1588,7 +1619,7 @@ def _hash_of(messages: list[Any], k: int) -> str:
     return h.hexdigest()
 
 
-DEFAULT_HELPER_MAX_BYTES = 6_144
+DEFAULT_HELPER_MAX_BYTES = 3_072
 
 
 def condense_helper_contents(
@@ -1597,47 +1628,120 @@ def condense_helper_contents(
     max_bytes: int = DEFAULT_HELPER_MAX_BYTES,
     min_savings_chars: int = 1_024,
 ) -> tuple[list[Any], int, int]:
-    """Condense oversized single-turn IDE helper prompts (e.g. sonar) while keeping head+tail."""
-    if max_bytes <= 0 or len(contents) != 1 or not isinstance(contents[0], dict):
+    """Condense oversized short IDE helper prompts (1..6 turns, e.g. sonar) while keeping head+tail."""
+    if max_bytes <= 0 or not (1 <= len(contents) <= 6):
         return contents, 0, 0
-    parts = contents[0].get("parts")
-    if not isinstance(parts, list) or not parts:
-        return contents, 0, 0
-
-    text_indices: list[tuple[int, int]] = []
-    total_text_bytes = 0
-    for idx, part in enumerate(parts):
-        if not isinstance(part, dict):
-            continue
-        if "thoughtSignature" in part or "functionCall" in part or "functionResponse" in part:
-            continue
-        text = part.get("text")
-        if isinstance(text, str) and text:
-            b = len(text.encode("utf-8"))
-            text_indices.append((idx, b))
-            total_text_bytes += b
-
-    if total_text_bytes <= max_bytes or not text_indices:
+    if not all(isinstance(msg, dict) and isinstance(msg.get("parts"), list) for msg in contents):
         return contents, 0, 0
 
-    new_parts = list(parts)
+    older_entries: list[tuple[int, int, int]] = []
+    newest_entries: list[tuple[int, int, int]] = []
+    older_bytes = 0
+    newest_bytes = 0
+    last_msg_idx = len(contents) - 1
+
+    for msg_idx, msg in enumerate(contents):
+        for part_idx, part in enumerate(msg["parts"]):
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") or "thoughtSignature" in part or "functionCall" in part or "functionResponse" in part:
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                b = len(text.encode("utf-8"))
+                if msg_idx < last_msg_idx:
+                    older_entries.append((msg_idx, part_idx, b))
+                    older_bytes += b
+                else:
+                    newest_entries.append((msg_idx, part_idx, b))
+                    newest_bytes += b
+
+    total_text_bytes = older_bytes + newest_bytes
+    if total_text_bytes <= max_bytes or (not older_entries and not newest_entries):
+        return contents, 0, 0
+
+    # When multi-turn, condense older history first so a normal newest prompt passes verbatim.
+    if len(contents) > 1 and older_entries:
+        if newest_bytes <= max_bytes // 2:
+            newest_budget = newest_bytes
+            older_budget = max(0, max_bytes - newest_bytes)
+        else:
+            older_budget = max(0, int(max_bytes * (older_bytes / total_text_bytes)))
+            newest_budget = max(0, max_bytes - older_budget)
+    else:
+        older_budget = 0
+        newest_budget = max_bytes
+
+    new_parts_by_msg: dict[int, list[Any]] = {}
     raw_chars = 0
     out_chars = 0
-    for idx, b in text_indices:
-        if b <= 1024:
-            continue
-        part_budget = max(1024, int(max_bytes * (b / total_text_bytes)))
-        if b <= part_budget:
-            continue
-        orig = parts[idx]["text"]
-        res = condense(orig, max_bytes=part_budget)
-        if res.condensed and len(res.text) < len(orig):
-            new_parts[idx] = {**parts[idx], "text": res.text}
-            raw_chars += len(orig)
-            out_chars += len(res.text)
+
+    def _condense_group(entries: list[tuple[int, int, int]], group_bytes: int, group_budget: int) -> int:
+        nonlocal raw_chars, out_chars
+        if group_bytes <= group_budget or not entries:
+            return group_bytes
+
+        min_floor = min(1024, max(200, group_budget // max(1, len(entries))))
+        fixed_bytes = sum(b for _, _, b in entries if b <= min_floor)
+        reducible = [(m, p, b) for m, p, b in entries if b > min_floor]
+        alloc: dict[tuple[int, int], int] = {}
+
+        while reducible:
+            avail = max(0, group_budget - fixed_bytes)
+            red_total = sum(b for _, _, b in reducible)
+            if red_total <= avail:
+                break
+            eff_floor = min(min_floor, max(200, avail // len(reducible)))
+            next_reducible: list[tuple[int, int, int]] = []
+            changed = False
+            for msg_idx, part_idx, b in reducible:
+                share = int(avail * (b / red_total))
+                if share >= b:
+                    fixed_bytes += b
+                    changed = True
+                elif share < eff_floor:
+                    cap = min(b, eff_floor)
+                    alloc[(msg_idx, part_idx)] = cap
+                    fixed_bytes += cap
+                    changed = True
+                else:
+                    next_reducible.append((msg_idx, part_idx, b))
+            reducible = next_reducible
+            if not changed:
+                for msg_idx, part_idx, b in reducible:
+                    alloc[(msg_idx, part_idx)] = int(avail * (b / red_total))
+                break
+
+        actual_bytes = 0
+        for msg_idx, part_idx, b in entries:
+            part_budget = alloc.get((msg_idx, part_idx))
+            if part_budget is None or b <= part_budget:
+                actual_bytes += b
+                continue
+            parts = contents[msg_idx]["parts"]
+            orig = parts[part_idx]["text"]
+            res = condense(orig, max_bytes=part_budget)
+            if res.condensed and len(res.text) < len(orig):
+                if msg_idx not in new_parts_by_msg:
+                    new_parts_by_msg[msg_idx] = list(parts)
+                new_parts_by_msg[msg_idx][part_idx] = {**parts[part_idx], "text": res.text}
+                raw_chars += len(orig)
+                out_chars += len(res.text)
+                actual_bytes += len(res.text.encode("utf-8"))
+            else:
+                actual_bytes += b
+        return actual_bytes
+
+    actual_older_bytes = _condense_group(older_entries, older_bytes, older_budget)
+    if len(contents) > 1 and older_entries and newest_bytes > max_bytes // 2:
+        newest_budget = max(0, max_bytes - actual_older_bytes)
+    _condense_group(newest_entries, newest_bytes, newest_budget)
 
     if raw_chars - out_chars < min_savings_chars:
         return contents, 0, 0
 
-    new_contents = [{**contents[0], "parts": new_parts}]
+    new_contents = [
+        {**msg, "parts": new_parts_by_msg[idx]} if idx in new_parts_by_msg else msg
+        for idx, msg in enumerate(contents)
+    ]
     return new_contents, raw_chars, out_chars

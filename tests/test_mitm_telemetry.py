@@ -233,8 +233,11 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertTrue(is_ide_helper_turn(1, "gemini-3.5-flash-lite", "MINIMAL"))
         self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen", "MINIMAL"))
         self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen-sonar", None))
+        self.assertTrue(is_ide_helper_turn(4, "gemini-4-hydrogen-sonar", "HIGH"))
+        self.assertTrue(is_ide_helper_turn(5, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertFalse(is_ide_helper_turn(2, "gemini-4-hydrogen", "MINIMAL"))
         self.assertFalse(is_ide_helper_turn(1, "gemini-4-hydrogen-high", "HIGH"))
-        self.assertFalse(is_ide_helper_turn(5, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertFalse(is_ide_helper_turn(7, "gemini-3.5-flash-lite", "MINIMAL"))
 
     def test_adaptive_thinking_steps_down_thinking_level_and_caps_max_output(self) -> None:
         contents = [{"role": "user", "parts": [{"functionResponse": {"name": "grep", "response": {"matches": 2}}}]}]

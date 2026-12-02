@@ -50,7 +50,7 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
     samples = collections.defaultdict(list)
 
     for r in usage:
-        if r.get("is_helper") or r.get("status_code") != 200:
+        if r.get("is_helper") or r.get("is_checkpoint") or r.get("status_code") != 200:
             continue
         mname = str(r.get("model") or "")
         # Legacy rows lack is_helper: drop single-message helper/status calls.
@@ -101,7 +101,7 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
                 cause = "history_shrunk_ide_side"
             elif gap > ttl:
                 cause = "ttl_gap"
-            elif 0 <= unavoid < 2049 and 2040 <= (int(pv.get("prompt_tokens") or 0) - c) <= 2056:
+            elif 0 <= unavoid < 2049 and 0 < (int(pv.get("prompt_tokens") or 0) - c) <= 2056:
                 cause = "implicit_cache_block_window"
             else:
                 cause = "unexplained"

@@ -8,6 +8,7 @@ Point Antigravity at the proxy via HTTPS_PROXY / HTTP_PROXY env vars.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -116,8 +117,8 @@ class FrostByteMitmAddon:
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
         )
         self._llm_compact_lock = threading.Lock()
-        self._llm_compact_inflight: set[str] = set()
         self._llm_compact_done: set[str] = set()
+        self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "6.0")))
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -193,7 +194,7 @@ class FrostByteMitmAddon:
         except OSError:
             pass
 
-    def request(self, flow: http.HTTPFlow) -> None:
+    async def request(self, flow: http.HTTPFlow) -> None:
         host = flow.request.pretty_host
         if host not in TARGET_HOSTS:
             return
@@ -240,8 +241,9 @@ class FrostByteMitmAddon:
             target_model=self.native_checkpoint_model or self.compact_llm_model,
         )
         model_forced = bool(cp_guard["forced"])
+        is_checkpoint = bool(cp_guard["is_checkpoint"])
         model_name = str(cp_guard["model"] or body.get("model") or wrapper.get("model") or "")
-        if cp_guard["is_checkpoint"]:
+        if is_checkpoint:
             if model_forced:
                 self._debug(
                     flow,
@@ -252,15 +254,15 @@ class FrostByteMitmAddon:
         is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_before["thinking_level"])
         self._debug(
             flow,
-            f"model={model_name or '-'} helper={is_helper} gen_cfg keys={gen_cfg_before['keys']} "
+            f"model={model_name or '-'} helper={is_helper} checkpoint={is_checkpoint} gen_cfg keys={gen_cfg_before['keys']} "
             f"tb={gen_cfg_before['thinking_budget']} tl={gen_cfg_before['thinking_level']} "
             f"maxOut={gen_cfg_before['max_output_tokens']}",
         )
-        if is_helper:
+        if is_helper or is_checkpoint:
             if self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
                 shaping = shape_helper_generation_config(wrapper)
                 if shaping["shaped"]:
-                    self._debug(flow, f"helper budget shaped ({model_name or '-'}): {shaping['reason']}")
+                    self._debug(flow, f"{'checkpoint' if is_checkpoint else 'helper'} budget shaped ({model_name or '-'}): {shaping['reason']}")
             else:
                 shaping = {
                     "shaped": False,
@@ -270,6 +272,8 @@ class FrostByteMitmAddon:
                     "thinking_level": gen_cfg_before["thinking_level"],
                     "max_output_tokens": gen_cfg_before["max_output_tokens"],
                 }
+            if is_checkpoint:
+                shaping["turn_kind"] = "checkpoint"
         elif self._shaping_disabled_reason:
             shaping = {
                 "shaped": False,
@@ -299,12 +303,15 @@ class FrostByteMitmAddon:
         compact_boundary = 0
         breakdown = (
             measure_contents_breakdown(contents)
-            if not is_helper
+            if not is_helper and not is_checkpoint
             else {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
         )
 
         helper_condensed = False
-        if is_helper:
+        if is_checkpoint:
+            rewritten_applied = False
+            self._debug(flow, f"skipped (native checkpoint, n={len(contents)}, bytes={req_bytes})")
+        elif is_helper:
             rewritten_applied = False
             if self.helper_max_bytes > 0 and not self._helper_disabled_reason:
                 new_contents, h_raw, h_out = condense_helper_contents(
@@ -357,10 +364,10 @@ class FrostByteMitmAddon:
                 and priority not in {"native_only", "off"}
             )
             eff_min_messages = (
-                max(self.compact_min_messages, 120) if priority == "native_first" else self.compact_min_messages
+                max(self.compact_min_messages, 80) if priority == "native_first" else self.compact_min_messages
             )
             eff_min_chars = (
-                max(self.compact_min_chars, 400_000) if priority == "native_first" else self.compact_min_chars
+                max(self.compact_min_chars, 240_000) if priority == "native_first" else self.compact_min_chars
             )
             result = self.rewriter.apply(
                 contents,
@@ -384,6 +391,32 @@ class FrostByteMitmAddon:
                 compact_extended = bool(result.get("compact_extended"))
                 compact_raw_chars = int(result.get("compact_raw_chars", 0))
                 compact_out_chars = int(result.get("compact_out_chars", 0))
+                epoch_key = result.get("compact_epoch_key")
+                if (
+                    isinstance(epoch_key, str)
+                    and epoch_key
+                    and self.compact_mode == "llm_fallback"
+                ):
+                    llm_res = await asyncio.to_thread(
+                        self._try_llm_compact,
+                        epoch_key=epoch_key,
+                        target=compact_boundary,
+                        segment=list(contents[:compact_boundary]),
+                        upstream_url=flow.request.pretty_url,
+                        headers=dict(flow.request.headers),
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                        model=self.compact_llm_model,
+                        budget=self.compact_summary_budget,
+                    )
+                    if llm_res is not None:
+                        llm_pair, llm_stats = llm_res
+                        compact_out_chars = int(llm_stats["out_chars"])
+                        out_chars = max(0, compact_out_chars - int(result.get("compact_prev_out", 0)))
+                        prefix_saved_chars = max(0, compact_raw_chars - compact_out_chars)
+                        result["contents"] = llm_pair + list(contents[compact_boundary:])
+                        result["out_chars"] = out_chars
+                        result["compact_out_chars"] = compact_out_chars
+                        result["prefix_saved_chars"] = prefix_saved_chars
                 if result["fresh"] or result["extended"]:
                     self.stats["rewritten"] += 1
                     self.stats["raw_chars"] += raw_chars
@@ -393,28 +426,12 @@ class FrostByteMitmAddon:
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
                 if compact_fresh or compact_extended:
                     self.stats["compactions"] += 1
-                    self.stats["compact_chars_saved"] += max(0, compact_raw_chars - compact_out_chars)
+                    self.stats["compact_chars_saved"] += max(0, raw_chars - out_chars)
                     self._debug(
                         flow,
                         f"AUTO-COMPACT epoch boundary={compact_boundary} "
                         f"({compact_raw_chars}->{compact_out_chars} chars, "
                         f"sigs={breakdown['thought_signature_chars']}c)",
-                    )
-                epoch_key = result.get("compact_epoch_key")
-                if (
-                    isinstance(epoch_key, str)
-                    and epoch_key
-                    and self.compact_mode == "llm_fallback"
-                ):
-                    self._schedule_llm_compact(
-                        epoch_key=epoch_key,
-                        target=compact_boundary,
-                        segment=list(contents[:compact_boundary]),
-                        upstream_url=flow.request.pretty_url,
-                        headers=dict(flow.request.headers),
-                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
-                        model=self.compact_llm_model,
-                        budget=self.compact_summary_budget,
                     )
                 if result.get("tail_rewritten"):
                     self.stats["tail_rewrites"] += 1
@@ -463,6 +480,7 @@ class FrostByteMitmAddon:
             "path": path.split("?")[0],
             "model": model_name,
             "is_helper": is_helper,
+            "is_checkpoint": is_checkpoint,
             "messages": len(contents),
             "req_bytes": req_bytes,
             "turn_kind": shaping["turn_kind"],
@@ -536,10 +554,10 @@ class FrostByteMitmAddon:
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
         status_code = int(flow.response.status_code)
         if req_meta["budget_shaped"] and status_code == 400:
-            if req_meta.get("is_helper") and not self._helper_shaping_disabled_reason:
+            if (req_meta.get("is_helper") or req_meta.get("is_checkpoint")) and not self._helper_shaping_disabled_reason:
                 self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
                 self._debug(flow, f"AUTO-DISABLED helper budget shaping: {self._helper_shaping_disabled_reason}")
-            elif not req_meta.get("is_helper") and not self._shaping_disabled_reason:
+            elif not req_meta.get("is_helper") and not req_meta.get("is_checkpoint") and not self._shaping_disabled_reason:
                 self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
                 self._debug(flow, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
         if req_meta.get("compacted") and status_code == 400 and not self._compact_disabled_reason:
@@ -555,6 +573,7 @@ class FrostByteMitmAddon:
             "path": req_meta["path"],
             "model": usage.get("model_version") or req_meta["model"],
             "is_helper": bool(req_meta.get("is_helper")),
+            "is_checkpoint": bool(req_meta.get("is_checkpoint")),
             "status_code": status_code,
             "elapsed_ms": elapsed_ms,
             "messages": req_meta["messages"],
@@ -594,7 +613,7 @@ class FrostByteMitmAddon:
         )
 
 
-    def _schedule_llm_compact(
+    def _try_llm_compact(
         self,
         *,
         epoch_key: str,
@@ -605,79 +624,75 @@ class FrostByteMitmAddon:
         wrapper_template: dict | None,
         model: str,
         budget: int,
-    ) -> None:
+    ) -> tuple[list, dict] | None:
+        """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
         if self.rewriter.compact_store is None:
-            return
+            return None
         with self._llm_compact_lock:
-            if epoch_key in self._llm_compact_inflight or epoch_key in self._llm_compact_done:
-                return
-            self._llm_compact_inflight.add(epoch_key)
+            if epoch_key in self._llm_compact_done:
+                return None
+            self._llm_compact_done.add(epoch_key)
+            if len(self._llm_compact_done) > 128:
+                self._llm_compact_done.clear()
+                self._llm_compact_done.add(epoch_key)
 
-        def _worker() -> None:
-            try:
-                prompt = build_llm_compaction_prompt(segment, budget=budget)
-                url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
-                inner_req = {
-                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": {"maxOutputTokens": max(512, budget // 3)},
-                }
-                if wrapper_template is not None:
-                    payload = dict(wrapper_template)
-                    payload["model"] = model
-                    payload["request"] = inner_req
-                    if "requestId" in payload:
-                        payload["requestId"] = f"compact-{uuid.uuid4()}"
-                else:
-                    payload = inner_req
+        try:
+            prompt = build_llm_compaction_prompt(segment, budget=budget)
+            url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            inner_req = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": max(512, budget // 3)},
+            }
+            if wrapper_template is not None:
+                payload = dict(wrapper_template)
+                payload["model"] = model
+                payload["request"] = inner_req
+                if "requestId" in payload:
+                    payload["requestId"] = f"compact-{uuid.uuid4()}"
+            else:
+                payload = inner_req
 
-                fwd_headers = {
-                    k: v
-                    for k, v in headers.items()
-                    if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
-                }
-                fwd_headers["Content-Type"] = "application/json"
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers=fwd_headers,
-                    method="POST",
+            fwd_headers = {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+            }
+            fwd_headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=self.llm_compact_timeout) as resp:
+                raw_resp = json.loads(resp.read().decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            summary_text = "\n".join(
+                p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            if summary_text and self.rewriter.compact_store is not None:
+                pair, cstats = build_llm_compaction_pair(summary_text, segment, budget=budget)
+                self.rewriter.compact_store.put(
+                    epoch_key,
+                    target,
+                    pair,
+                    raw_chars=int(cstats["raw_chars"]),
+                    out_chars=int(cstats["out_chars"]),
                 )
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(req, timeout=15) as resp:
-                    raw_resp = json.loads(resp.read().decode("utf-8"))
-                resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
-                cands = resp_obj.get("candidates") or []
-                parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
-                summary_text = "\n".join(
-                    p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
-                ).strip()
-                if summary_text and self.rewriter.compact_store is not None:
-                    pair, cstats = build_llm_compaction_pair(summary_text, segment, budget=budget)
-                    self.rewriter.compact_store.put(
-                        epoch_key,
-                        target,
-                        pair,
-                        raw_chars=int(cstats["raw_chars"]),
-                        out_chars=int(cstats["out_chars"]),
-                    )
-                    with self._llm_compact_lock:
-                        self._llm_compact_done.add(epoch_key)
-                        if len(self._llm_compact_done) > 128:
-                            self._llm_compact_done.clear()
-                    self._log_debug(
-                        f"LLM-COMPACT ok epoch={epoch_key[:12]} model={model} "
-                        f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
-                    )
-                else:
-                    self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} reason=empty_summary")
-            except Exception as exc:
-                # Seamless fallback: keep the deterministic pair already stored in compact_store.
-                self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
-            finally:
-                with self._llm_compact_lock:
-                    self._llm_compact_inflight.discard(epoch_key)
-
-        threading.Thread(target=_worker, name="frostbyte-llm-compact", daemon=True).start()
+                self._log_debug(
+                    f"LLM-COMPACT ok (inline) epoch={epoch_key[:12]} model={model} "
+                    f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
+                )
+                return pair, cstats
+            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} reason=empty_summary")
+        except Exception as exc:
+            # Seamless fallback: keep the deterministic pair already stored in compact_store
+            # and never overwrite it asynchronously after this turn seeds the cache.
+            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
+        return None
 
 
 addons = [FrostByteMitmAddon()]

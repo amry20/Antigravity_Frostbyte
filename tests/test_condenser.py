@@ -88,6 +88,17 @@ class TestCondenser(unittest.TestCase):
         self.assertIn("disk full on /dev/sda1", res.text)
         self.assertLessEqual(res.out_bytes, 1500)
 
+    def test_json_array_uses_compact_table_encoding(self) -> None:
+        rows = [{"id": i, "name": f"svc_{i}", "status": "ok", "ms": 10 + i} for i in range(60)]
+        raw = json.dumps(rows, indent=2)
+        res = condense(raw, max_bytes=1500)
+        self.assertTrue(res.condensed)
+        self.assertIn("json", res.strategy)
+        self.assertIn("#TABLE", res.text)
+        self.assertIn("cols=id|name|status|ms", res.text)
+        self.assertIn("0|svc_0|ok|10", res.text)
+        self.assertLessEqual(res.out_bytes, 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

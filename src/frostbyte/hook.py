@@ -135,7 +135,7 @@ def process_hook_payload(
                     "decision": "deny",
                     "reason": (
                         f"File exceeds {cfg.guard_read_max_lines} lines. "
-                        f'Use `frostbyte read "{abs_path}"` via run_command for condensed output, '
+                        f'Use `frostbyte read "{abs_path}" --outline` or `--symbol <name>` via run_command, '
                         "or specify StartLine/EndLine."
                     ),
                 }

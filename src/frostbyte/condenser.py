@@ -176,6 +176,53 @@ def _truncate_str(value: str, limit: int = 160) -> str:
     return value[: limit - 1] + "…"
 
 
+def _format_table_cell(val: Any, limit: int = 80) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        raw = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+    else:
+        raw = str(val)
+    cleaned = raw.replace("\r", " ").replace("\n", " ").replace("|", "/")
+    return _truncate_str(cleaned, limit)
+
+
+def _format_compact_table(
+    rows: list[Any],
+    *,
+    max_rows: int = 15,
+    max_cols: int = 10,
+    cell_limit: int = 80,
+) -> list[str] | None:
+    """Encode uniform dict rows into a MUNCH-style pipe-delimited compact table."""
+    dict_rows = [r for r in rows if isinstance(r, dict)]
+    if len(dict_rows) < 2 or len(dict_rows) != len(rows):
+        return None
+
+    cols: list[str] = []
+    seen: set[str] = set()
+    for row in dict_rows[:25]:
+        for k in row.keys():
+            ks = str(k)
+            if ks not in seen:
+                seen.add(ks)
+                cols.append(ks)
+                if len(cols) >= max_cols:
+                    break
+        if len(cols) >= max_cols:
+            break
+    if not cols:
+        return None
+
+    chosen = dict_rows[:max_rows]
+    out = [f"#TABLE rows={len(dict_rows)} showing={len(chosen)} cols={'|'.join(cols)}"]
+    for row in chosen:
+        out.append("|".join(_format_table_cell(row.get(c), cell_limit) for c in cols))
+    if len(dict_rows) > len(chosen):
+        out.append(f"  … +{len(dict_rows) - len(chosen)} more rows")
+    return out
+
+
 def _summarize_json_value(value: Any, max_error_entries: int = 8) -> list[str] | None:
     """Summarize large JSON into keys/counts while preserving error entries."""
     lines: list[str] = []
@@ -191,8 +238,12 @@ def _summarize_json_value(value: Any, max_error_entries: int = 8) -> list[str] |
                     err_items = [item for item in v if _contains_error_signal(item)]
                     chosen = err_items[:max_error_entries] if err_items else v[:3]
                     error_lines.append(f"  {k} (list[{len(v)}], showing {len(chosen)}):")
-                    for item in chosen:
-                        error_lines.append(f"    - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
+                    table = _format_compact_table(chosen, max_rows=max_error_entries)
+                    if table is not None:
+                        error_lines.extend(f"    {ln}" for ln in table)
+                    else:
+                        for item in chosen:
+                            error_lines.append(f"    - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
                 else:
                     rendered = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
                     error_lines.append(f"  {k}: {_truncate_str(rendered, 240)}")
@@ -207,18 +258,23 @@ def _summarize_json_value(value: Any, max_error_entries: int = 8) -> list[str] |
 
     if isinstance(value, list):
         lines.append(f"JSON array ({len(value)} items)")
-        if value and isinstance(value[0], dict):
-            sample_keys = list(value[0].keys())[:15]
-            lines.append(f"Sample item keys: {', '.join(str(k) for k in sample_keys)}")
         err_items = [item for item in value if _contains_error_signal(item)]
         if err_items:
             lines.append(f"Preserved error entries ({len(err_items)} matching, showing {min(len(err_items), max_error_entries)}):")
-            for item in err_items[:max_error_entries]:
-                lines.append(f"  - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
+            table = _format_compact_table(err_items[:max_error_entries], max_rows=max_error_entries)
+            if table is not None:
+                lines.extend(f"  {ln}" for ln in table)
+            else:
+                for item in err_items[:max_error_entries]:
+                    lines.append(f"  - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
         elif value:
-            lines.append(f"First item: {_truncate_str(json.dumps(value[0], ensure_ascii=False), 200)}")
-            if len(value) > 1:
-                lines.append(f"Last item: {_truncate_str(json.dumps(value[-1], ensure_ascii=False), 200)}")
+            table = _format_compact_table(value, max_rows=12)
+            if table is not None:
+                lines.extend(table)
+            else:
+                lines.append(f"First item: {_truncate_str(json.dumps(value[0], ensure_ascii=False), 200)}")
+                if len(value) > 1:
+                    lines.append(f"Last item: {_truncate_str(json.dumps(value[-1], ensure_ascii=False), 200)}")
         return lines
 
     return None
@@ -269,11 +325,19 @@ def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
         err_rows = [row for row in parsed_rows if _contains_error_signal(row)]
         if err_rows:
             out.append(f"Preserved error/warning records ({len(err_rows)} total, showing {min(len(err_rows), 10)}):")
-            for row in err_rows[:10]:
-                out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
+            table = _format_compact_table(err_rows[:10], max_rows=10)
+            if table is not None:
+                out.extend(f"  {ln}" for ln in table)
+            else:
+                for row in err_rows[:10]:
+                    out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
         else:
-            out.append(f"First record: {_truncate_str(json.dumps(parsed_rows[0], ensure_ascii=False), 200)}")
-            out.append(f"Last record: {_truncate_str(json.dumps(parsed_rows[-1], ensure_ascii=False), 200)}")
+            table = _format_compact_table(parsed_rows, max_rows=12)
+            if table is not None:
+                out.extend(table)
+            else:
+                out.append(f"First record: {_truncate_str(json.dumps(parsed_rows[0], ensure_ascii=False), 200)}")
+                out.append(f"Last record: {_truncate_str(json.dumps(parsed_rows[-1], ensure_ascii=False), 200)}")
         return out, "jsonl"
 
     return None

@@ -27,12 +27,14 @@ _CONTENT_READ_TOOL_NAMES = frozenset({
 
 
 def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
-    """Detect short single-turn IDE helper calls (e.g. flash-lite MINIMAL or sonar)."""
-    if messages > 1:
+    """Detect short IDE helper calls (e.g. flash-lite, sonar, or single-turn MINIMAL)."""
+    if messages > 6:
         return False
     m = (model or "").lower()
+    if "flash-lite" in m or "sonar" in m:
+        return True
     tl = (thinking_level or "").upper()
-    return "flash-lite" in m or "sonar" in m or tl == "MINIMAL"
+    return messages <= 1 and tl == "MINIMAL"
 
 
 def _int_or_zero(val: Any) -> int:
