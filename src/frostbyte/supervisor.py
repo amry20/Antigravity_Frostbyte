@@ -307,7 +307,16 @@ def run_supervisor(
                     if mitm_listening:
                         env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
                         env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
-                        env["NO_PROXY"] = "localhost,127.0.0.1"
+                        no_proxy_hosts = (
+                            "localhost,127.0.0.1,"
+                            "github.com,*.github.com,"
+                            "gitlab.com,*.gitlab.com,"
+                            "bitbucket.org,*.bitbucket.org"
+                        )
+                        existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+                        merged_no_proxy = f"{existing_no_proxy},{no_proxy_hosts}" if existing_no_proxy else no_proxy_hosts
+                        env["NO_PROXY"] = merged_no_proxy
+                        env["no_proxy"] = merged_no_proxy
                         env["NODE_EXTRA_CA_CERTS"] = str(mitm_dir / "mitmproxy-ca-cert.pem")
                     ide_kwargs: dict[str, object] = {
                         "env": env,
