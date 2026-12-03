@@ -56,7 +56,7 @@ COMPACT_FORMAT_VERSION = "v2.1"
 DEFAULT_COMPACT_MIN_MESSAGES = 48
 DEFAULT_COMPACT_MIN_CHARS = 240_000
 DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
-DEFAULT_COMPACT_KEEP_RECENT_TURNS = 3
+DEFAULT_COMPACT_KEEP_RECENT_TURNS = 6
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
@@ -3013,13 +3013,11 @@ class PrefixRewriter:
             return sum(len(_dumps(m)) for m in contents[start:end])
 
         min_meaningful_delta = max(compact_summary_budget * 3 // 2, 8_000)
-        min_step_msgs = min(compact_min_messages, max(8, compact_min_messages // 3))
         runaway_chars = max(compact_min_chars * 2, 320_000)
 
         def _compact_gate(delta_msgs: int, span_chars: int, *, min_meaningful: int = min_meaningful_delta) -> bool:
             return span_chars >= min_meaningful and (
-                delta_msgs >= compact_min_messages
-                or (span_chars >= compact_min_chars and delta_msgs >= min_step_msgs)
+                (delta_msgs >= compact_min_messages and span_chars >= compact_min_chars)
                 or span_chars >= runaway_chars
             )
 

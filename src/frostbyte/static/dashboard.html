@@ -1013,6 +1013,70 @@
     .search-input, .search-input:focus { width: 140px; }
   }
 
+  .quota-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .quota-meter-track {
+    width: 100%;
+    height: 9px;
+    border-radius: 999px;
+    background: var(--bg-soft, rgba(148, 163, 184, 0.16));
+    border: 1px solid var(--border);
+    overflow: hidden;
+    margin: 10px 0 8px;
+  }
+  .quota-meter-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--green, #22c55e);
+    transition: width 0.35s ease, background-color 0.25s ease;
+  }
+  .quota-meter-fill.warn { background: var(--amber, #f59e0b); }
+  .quota-meter-fill.crit { background: var(--red, #ef4444); }
+  .quota-meter-fill.empty { background: transparent; }
+  .quota-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .quota-bucket-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .quota-bucket-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-soft, rgba(148, 163, 184, 0.08));
+    font-size: 12px;
+  }
+  .quota-bucket-bar {
+    width: 44px;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+  }
+  .quota-bucket-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--green, #22c55e);
+  }
+  .quota-bucket-bar > span.warn { background: var(--amber, #f59e0b); }
+  .quota-bucket-bar > span.crit { background: var(--red, #ef4444); }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -1160,6 +1224,60 @@
         <span id="kpi-hits-badge" class="kpi-badge amber">prefix hits</span>
       </div>
       <div id="kpi-hits-sub" class="kpi-sub">CLI cache + MITM prefix hits</div>
+    </article>
+  </section>
+
+  <!-- Antigravity Quota Meters (5-Hour & 1-Week) -->
+  <section id="sec-quota" class="grid-12" aria-label="Antigravity quota meters">
+    <article class="kpi-card span-6">
+      <div class="kpi-head">
+        <span class="kpi-label">Antigravity 5-Hour Quota</span>
+        <div class="quota-head-right">
+          <span id="quota-5h-badge" class="kpi-badge accent">Waiting</span>
+        </div>
+      </div>
+      <div class="kpi-body">
+        <div id="quota-5h-val" class="kpi-val">—</div>
+        <span id="quota-5h-reset" class="panel-meta mono">No window yet</span>
+      </div>
+      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="quota-5h-track">
+        <div id="quota-5h-fill" class="quota-meter-fill empty"></div>
+      </div>
+      <div class="quota-meta-row">
+        <span id="quota-5h-sub">Waiting for retrieveUserQuotaSummary / fetchAvailableModels via MITM</span>
+      </div>
+    </article>
+
+    <article class="kpi-card span-6">
+      <div class="kpi-head">
+        <span class="kpi-label">Antigravity 1-Week Quota</span>
+        <div class="quota-head-right">
+          <span id="quota-tier-badge" class="pill blue is-hidden">Tier: -</span>
+          <span id="quota-1w-badge" class="kpi-badge purple">Waiting</span>
+        </div>
+      </div>
+      <div class="kpi-body">
+        <div id="quota-1w-val" class="kpi-val">—</div>
+        <span id="quota-1w-reset" class="panel-meta mono">No window yet</span>
+      </div>
+      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="quota-1w-track">
+        <div id="quota-1w-fill" class="quota-meter-fill empty"></div>
+      </div>
+      <div class="quota-meta-row">
+        <span id="quota-1w-sub">Waiting for weekly bucket / loadCodeAssist via MITM</span>
+      </div>
+    </article>
+
+    <article id="panel-quota-buckets" class="panel span-12 is-hidden">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Antigravity Quota Buckets &amp; Models</h2>
+        </div>
+        <span id="quota-updated-at" class="panel-meta mono">-</span>
+      </div>
+      <div class="panel-body">
+        <div id="quota-buckets-list" class="quota-bucket-list"></div>
+      </div>
     </article>
   </section>
 
@@ -1723,6 +1841,7 @@ function setTab(tab, el) {
 
   const ws = document.getElementById('main');
   const kpis = document.getElementById('sec-kpis');
+  const secQuota = document.getElementById('sec-quota');
   const insights = document.getElementById('sec-insights');
   const secConfig = document.getElementById('sec-config');
   const secPrompt = document.getElementById('sec-prompt');
@@ -1741,6 +1860,7 @@ function setTab(tab, el) {
   if (tab === 'overview') {
     ws.classList.remove('focused');
     kpis.classList.remove('is-hidden');
+    if (secQuota) secQuota.classList.remove('is-hidden');
     insights.classList.remove('is-hidden');
     pCliRec.classList.add('span-7');
     pMitmRec.classList.add('span-5');
@@ -1749,6 +1869,7 @@ function setTab(tab, el) {
   } else if (tab === 'cli') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     pMitmRec.classList.add('is-hidden');
     pMitmLog.classList.add('is-hidden');
@@ -1758,18 +1879,21 @@ function setTab(tab, el) {
   } else if (tab === 'prompt') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secPrompt) secPrompt.classList.remove('is-hidden');
   } else if (tab === 'config') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secConfig) secConfig.classList.remove('is-hidden');
   } else {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.remove('is-hidden');
     insights.classList.add('is-hidden');
     pCliRec.classList.add('is-hidden');
     pCliTop.classList.add('is-hidden');
@@ -2578,6 +2702,150 @@ function renderPromptInspector(d) {
   }
 }
 
+function fmtResetCountdown(isoTs) {
+  if (!isoTs) return '';
+  const ms = Date.parse(isoTs) - Date.now();
+  if (!Number.isFinite(ms)) return '';
+  if (ms <= 0) return 'Resets soon';
+  const totalMins = Math.floor(ms / 60000);
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return `Resets in ${days}d ${hours}h`;
+  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
+  if (mins > 0) return `Resets in ${mins}m`;
+  return 'Resets in <1m';
+}
+
+function renderSingleQuotaCard(prefix, meter, fallbackSub, badgeBaseCls) {
+  const valEl = document.getElementById(`quota-${prefix}-val`);
+  const badgeEl = document.getElementById(`quota-${prefix}-badge`);
+  const resetEl = document.getElementById(`quota-${prefix}-reset`);
+  const fillEl = document.getElementById(`quota-${prefix}-fill`);
+  const trackEl = document.getElementById(`quota-${prefix}-track`);
+  const subEl = document.getElementById(`quota-${prefix}-sub`);
+  if (!valEl || !meter || !meter.available || meter.remaining_pct === null || meter.remaining_pct === undefined) {
+    if (valEl) valEl.textContent = '—';
+    if (badgeEl) { badgeEl.textContent = 'Waiting'; badgeEl.className = `kpi-badge ${badgeBaseCls}`; }
+    if (resetEl) resetEl.textContent = 'No window yet';
+    if (fillEl) { fillEl.style.width = '0%'; fillEl.className = 'quota-meter-fill empty'; }
+    if (trackEl) trackEl.setAttribute('aria-valuenow', '0');
+    if (subEl) subEl.textContent = fallbackSub;
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, Number(meter.remaining_pct)));
+  const pctLbl = Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+  let cls = 'ok';
+  let statusTxt = 'Healthy';
+  let badgeCls = 'green';
+  if (pct < 20) {
+    cls = 'crit';
+    statusTxt = pct <= 0 ? 'Exhausted' : 'Critical';
+    badgeCls = 'amber';
+  } else if (pct < 50) {
+    cls = 'warn';
+    statusTxt = 'Low';
+    badgeCls = 'amber';
+  }
+  valEl.textContent = pctLbl;
+  badgeEl.textContent = statusTxt;
+  badgeEl.className = `kpi-badge ${badgeCls}`;
+  resetEl.textContent = fmtResetCountdown(meter.reset_at) || (meter.reset_at ? shortTime(meter.reset_at) : 'Active');
+  fillEl.style.width = `${pct}%`;
+  fillEl.className = `quota-meter-fill ${cls}`;
+  trackEl.setAttribute('aria-valuenow', String(Math.round(pct)));
+  const bCount = Array.isArray(meter.buckets) ? meter.buckets.length : 0;
+  const src = meter.source ? `via ${meter.source}` : '';
+  const extra = bCount > 1 ? ` · ${bCount} buckets` : '';
+  subEl.textContent = `${meter.label || ''}${extra}${src ? ' · ' + src : ''}`;
+}
+
+function renderQuotaMeters(d) {
+  const mitm = d.mitm || {};
+  const q = mitm.quota || {};
+  const tier = q.tier || {};
+  const tierBadge = document.getElementById('quota-tier-badge');
+  if (tierBadge) {
+    if (tier.name || tier.id) {
+      const cred = (tier.credits_remaining !== null && tier.credits_remaining !== undefined)
+        ? ` · ${fmtNum(tier.credits_remaining)} credits`
+        : '';
+      tierBadge.textContent = `${tier.name || tier.id}${cred}`;
+      tierBadge.classList.remove('is-hidden');
+    } else {
+      tierBadge.classList.add('is-hidden');
+    }
+  }
+
+  const srcs = Array.isArray(q.sources_seen) && q.sources_seen.length ? ` (${q.sources_seen.join(', ')})` : '';
+  renderSingleQuotaCard(
+    '5h',
+    q.five_hour,
+    srcs ? `Captured${srcs}; no 5h window reported yet` : 'Waiting for retrieveUserQuotaSummary / fetchAvailableModels via MITM',
+    'accent'
+  );
+  renderSingleQuotaCard(
+    '1w',
+    q.one_week,
+    srcs ? `Captured${srcs}; no 1-week window reported yet` : 'Waiting for weekly bucket / loadCodeAssist via MITM',
+    'purple'
+  );
+
+  const panel = document.getElementById('panel-quota-buckets');
+  const listEl = document.getElementById('quota-buckets-list');
+  const updEl = document.getElementById('quota-updated-at');
+  if (!panel || !listEl) return;
+
+  const chips = [];
+  for (const grp of (q.groups || [])) {
+    for (const b of (grp.buckets || [])) {
+      if (b.disabled || b.remaining_pct === null || b.remaining_pct === undefined) continue;
+      const gName = grp.display_name || b.group_name || '';
+      const bName = b.display_name || b.bucket_id || 'Bucket';
+      const label = (gName && !bName.toLowerCase().includes(gName.toLowerCase()))
+        ? `${gName} · ${bName}`
+        : bName;
+      chips.push({
+        label,
+        pct: Number(b.remaining_pct),
+        win: b.window || '',
+        reset: fmtResetCountdown(b.reset_at),
+      });
+    }
+  }
+  if (!chips.length) {
+    for (const m of (q.models || []).slice(0, 8)) {
+      if (m.remaining_pct === null || m.remaining_pct === undefined) continue;
+      chips.push({
+        label: m.display_name || m.model_id,
+        pct: Number(m.remaining_pct),
+        win: m.window || '',
+        reset: fmtResetCountdown(m.reset_at),
+      });
+    }
+  }
+
+  if (!chips.length) {
+    panel.classList.add('is-hidden');
+    return;
+  }
+  panel.classList.remove('is-hidden');
+  if (updEl) updEl.textContent = q.updated_at ? `Updated ${shortTime(q.updated_at)}` : '-';
+  listEl.innerHTML = chips.map(c => {
+    const pct = Math.max(0, Math.min(100, c.pct));
+    const cls = pct < 20 ? 'crit' : (pct < 50 ? 'warn' : '');
+    const winTag = (c.win && c.win !== 'other') ? `<span class="pill blue">${esc(c.win)}</span>` : '';
+    const rst = c.reset ? `<span class="muted">${esc(c.reset)}</span>` : '';
+    return `<div class="quota-bucket-chip">
+      <span>${esc(c.label)}</span>
+      ${winTag}
+      <div class="quota-bucket-bar"><span class="${cls}" style="width:${pct}%"></span></div>
+      <span class="mono">${pct.toFixed(0)}%</span>
+      ${rst}
+    </div>`;
+  }).join('');
+}
+
 function render(d) {
   document.getElementById('app-version').textContent = 'v' + (d.version || '-');
   const rt = d.runtime || {};
@@ -2640,6 +2908,7 @@ function render(d) {
 
   renderOutputUsage(d);
   renderPromptInspector(d);
+  renderQuotaMeters(d);
 
   // MITM recent
   const mitmRows = mitm.recent || [];

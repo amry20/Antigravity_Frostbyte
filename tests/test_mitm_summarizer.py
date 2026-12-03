@@ -846,7 +846,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-neon",
                 context_config_hash="cfgA",
                 compact_min_messages=12,
-                compact_min_chars=999_999,
+                compact_min_chars=5_000,
                 compact_keep_recent_turns=0,
             )
             self.assertTrue(r_a["compacted"])
@@ -863,7 +863,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-neon",
                 context_config_hash="cfgB",
                 compact_min_messages=12,
-                compact_min_chars=999_999,
+                compact_min_chars=5_000,
             )
             self.assertTrue(r_drift["compacted"])
             self.assertEqual(r_drift["compact_boundary"], 18)
@@ -875,7 +875,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-other",
                 context_config_hash="cfgA",
                 compact_min_messages=12,
-                compact_min_chars=999_999,
+                compact_min_chars=5_000,
             )
             self.assertFalse(r_other_model["compacted"])
 
@@ -889,7 +889,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-neon",
                 context_config_hash="cfgB",
                 compact_min_messages=12,
-                compact_min_chars=999_999,
+                compact_min_chars=5_000,
                 compact_keep_recent_turns=0,
             )
             self.assertTrue(r_epoch2["compacted"])
@@ -903,7 +903,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-neon",
                 context_config_hash="cfgA",
                 compact_min_messages=12,
-                compact_min_chars=999_999,
+                compact_min_chars=5_000,
             )
             self.assertTrue(r_osc["compacted"])
             self.assertEqual(r_osc["compact_boundary"], r_epoch2["compact_boundary"])
@@ -2000,7 +2000,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
-                compact_min_messages=56,
+                compact_min_messages=24,
                 compact_min_chars=100_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
@@ -2021,7 +2021,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
-                compact_min_messages=56,
+                compact_min_messages=24,
                 compact_min_chars=100_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
@@ -2086,7 +2086,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
-                compact_min_messages=56,
+                compact_min_messages=24,
                 compact_min_chars=140_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
@@ -2114,7 +2114,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
-                compact_min_messages=56,
+                compact_min_messages=24,
                 compact_min_chars=140_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
@@ -2140,7 +2140,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 auto_compact=True,
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
-                compact_min_messages=56,
+                compact_min_messages=24,
                 compact_min_chars=140_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
@@ -2150,7 +2150,7 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertGreater(r3["compact_boundary"], r1["compact_boundary"])
             self.assertEqual(r3["compact_pair_len"], 1)
 
-    def test_mid_loop_epoch_compaction_triggers_on_compact_min_messages(self) -> None:
+    def test_mid_loop_epoch_compaction_requires_both_msgs_and_chars_or_runaway(self) -> None:
         from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2166,7 +2166,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 min_rewrite_savings_chars=16_000,
             )
             hist: list[dict] = [{"role": "user", "parts": [{"text": "Many short steps"}]}]
-            # 22 tool turns = 45 msgs; at idx=37 (~18 turns), ~80k chars (>= min_meaningful=60k, < compact_min_chars=200k, >= compact_min_messages=30)
+            # 22 tool turns = 45 msgs; at idx=37 (~18 turns), ~80k chars (>= compact_min_messages=30, < compact_min_chars=200k)
             for i in range(22):
                 hist.append({
                     "role": "model",
@@ -2177,7 +2177,8 @@ class TestAutoCompactV2(unittest.TestCase):
                     "parts": [{"functionResponse": {"id": f"s{i}", "name": "run_command", "response": {"output": f"out {i} detail\n" * 200}}}],
                 })
 
-            res = rw.apply(
+            # AND gate: exceeding compact_min_messages alone without compact_min_chars must NOT compact prematurely
+            res_blocked = rw.apply(
                 hist,
                 auto_compact=True,
                 model="gemini-4-hydrogen",
@@ -2187,9 +2188,46 @@ class TestAutoCompactV2(unittest.TestCase):
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
             )
-            self.assertTrue(res["compacted"])
-            self.assertTrue(res["compact_fresh"])
-            self.assertGreaterEqual(res["compact_boundary"], 30)
+            self.assertFalse(res_blocked["compacted"])
+
+            # Once BOTH delta_msgs >= compact_min_messages AND span_chars >= compact_min_chars hold, compaction triggers
+            res_and = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=30,
+                compact_min_chars=70_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(res_and["compacted"])
+            self.assertTrue(res_and["compact_fresh"])
+            self.assertGreaterEqual(res_and["compact_boundary"], 30)
+
+            # Runaway safeguard: if span_chars >= max(compact_min_chars*2, 320_000), compacts even when delta_msgs < compact_min_messages
+            huge_hist: list[dict] = [{"role": "user", "parts": [{"text": "Runaway payload"}]}]
+            for i in range(10):
+                huge_hist.append({
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": f"r{i}", "name": "run_command", "args": {"CommandLine": f"cat big{i}"}}, "thoughtSignature": "R" * 4_000}],
+                })
+                huge_hist.append({
+                    "role": "model",
+                    "parts": [{"functionResponse": {"id": f"r{i}", "name": "run_command", "response": {"output": f"line {i} " + ("X" * 45_000)}}}],
+                })
+            res_runaway = rw.apply(
+                huge_hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg2",
+                compact_min_messages=100,
+                compact_min_chars=140_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(res_runaway["compacted"])
+            self.assertTrue(res_runaway["compact_fresh"])
 
     def test_high_compact_threshold_defers_prefix_until_2x_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

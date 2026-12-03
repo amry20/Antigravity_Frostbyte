@@ -783,6 +783,95 @@ def _split_shell_statements(cmd: str) -> list[str]:
     return stmts
 
 
+def _is_bounded_shell_file_slice(cmd: str, max_lines: int) -> bool:
+    """Return True for single-statement bounded file-slice reads that must stay lossless."""
+    stripped = cmd.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return False
+    # Reject top-level command chaining or output redirection (ignore `;` inside PowerShell `{ ... }` scriptblocks)
+    in_single = False
+    in_double = False
+    escaped = False
+    brace_depth = 0
+    n = len(stripped)
+    for idx, ch in enumerate(stripped):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch in {">", "<"}:
+                return False
+            elif ch == ";" and brace_depth == 0:
+                return False
+            elif ch in {"&", "|"} and idx + 1 < n and stripped[idx + 1] == ch:
+                return False
+
+    # PowerShell slice: (Get-Content 'path')[415..475] (optionally piped to ForEach-Object/Select-Object)
+    ps_slice = re.match(
+        r"^\s*\(\s*(?:get-content|gc|type|cat)\b.+\)\s*\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]"
+        r"(?:\s*\|\s*(?:foreach-object|foreach|%|select-object|select)\b.*)?\s*$",
+        stripped,
+        re.IGNORECASE,
+    )
+    if ps_slice:
+        start_i = int(ps_slice.group(1))
+        end_i = int(ps_slice.group(2))
+        return end_i >= start_i and (end_i - start_i + 1) <= max_lines
+
+    # POSIX sed -n 'a,bp' <file>
+    sed_slice = re.match(
+        r"""^\s*sed\s+-n\s+['"]?(\d+)\s*,\s*(\d+)p['"]?\s+\S+""",
+        stripped,
+        re.IGNORECASE,
+    )
+    if sed_slice:
+        start_i = int(sed_slice.group(1))
+        end_i = int(sed_slice.group(2))
+        return end_i >= start_i and (end_i - start_i + 1) <= max_lines
+
+    # Unpiped bounded Get-Content / head / tail (with -TotalCount / -Head / -Tail / -n <= max_lines)
+    if "|" not in stripped:
+        try:
+            raw_tokens = shlex.split(stripped, posix=False)
+        except ValueError:
+            raw_tokens = []
+        if len(raw_tokens) >= 2:
+            verb = _strip_outer_quotes(raw_tokens[0]).lower()
+            if verb.endswith(".exe"):
+                verb = verb[:-4]
+            if verb in (_SHELL_DUMP_VERBS | {"head", "tail"}):
+                lower_tokens = [_strip_outer_quotes(t).lower() for t in raw_tokens[1:]]
+                for i, tok in enumerate(lower_tokens):
+                    flag, sep, inline_val = tok.partition(":")
+                    if flag not in _SHELL_BOUNDED_FLAGS and not (
+                        verb in {"head", "tail"} and (flag in {"-n", "--lines"} or tok.startswith("--lines="))
+                    ):
+                        if verb in {"head", "tail"} and re.fullmatch(r"-\d+", tok):
+                            if int(tok[1:]) <= max_lines:
+                                return True
+                        continue
+                    if tok.startswith("--lines="):
+                        val_str = tok.split("=", 1)[1]
+                    else:
+                        val_str = inline_val if sep else (lower_tokens[i + 1] if i + 1 < len(lower_tokens) else "")
+                    if val_str.isdigit() and int(val_str) <= max_lines:
+                        return True
+    return False
+
+
 def _is_bounded_shell_dump(lower_tokens: list[str], max_lines: int) -> bool:
     for idx, tok in enumerate(lower_tokens):
         flag, sep, inline_val = tok.partition(":")
@@ -1003,6 +1092,13 @@ def process_hook_payload(
                 }
         prefix = resolve_runner_prefix(runner_prefix)
         b64 = encode_command_b64(cmd)
+        if _is_bounded_shell_file_slice(cmd, cfg.guard_read_max_lines):
+            return {
+                "decision": "allow",
+                "overwrite": {
+                    "CommandLine": f"{prefix} bypass --b64 {b64}",
+                },
+            }
         sid_flag = f" --sid {sid}" if sid else ""
         return {
             "decision": "allow",

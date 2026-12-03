@@ -1311,7 +1311,7 @@ class PinnedSystemStore:
 
 
 _DYNAMIC_SYS_TAG_RE = re.compile(
-    r"(?is)[ \t]*<(ADDITIONAL_METADATA|user_context|ide_state|featured_plugins)\b[^>]*>.*?</\1>[ \t]*\n?"
+    r"(?is)[ \t]*<(ADDITIONAL_METADATA|user_context|ide_state)\b[^>]*>.*?</\1>[ \t]*\n?"
 )
 _DYNAMIC_SYS_LINE_RE = re.compile(
     r"(?im)^[ \t]*(?:The current local time is:|Current local time:|Active Document:|Cursor is on line:).*$"
@@ -1326,8 +1326,8 @@ def relocate_dynamic_system_blocks(
 ) -> dict[str, Any]:
     """Strip dynamic IDE metadata tags/lines from ``systemInstruction`` and optionally append to tail user message.
 
-    Keeping volatile timestamps, cursor positions, active document paths, and rotating
-    featured-plugin blocks out of ``systemInstruction`` prevents ``sys_hash`` churn from
+    Keeping volatile timestamps, cursor positions, and active document paths
+    out of ``systemInstruction`` prevents ``sys_hash`` churn from
     invalidating the static prefix cache.
     """
     if not isinstance(wrapper, dict):

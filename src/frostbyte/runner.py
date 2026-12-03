@@ -229,7 +229,7 @@ def condense_file(
         e = min(len(lines), end_line or len(lines))
         content = "\n".join(lines[s - 1 : e])
         if not (max_bytes and max_bytes > 0):
-            effective_max = max(effective_max, 16384)
+            effective_max = max(effective_max, 32768)
     result = condense_with_optional_llm(
         content,
         cmd=f"read {path}",

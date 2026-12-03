@@ -602,19 +602,39 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(rel_res["decision"], "deny")
 
-            # Small file, bounded Get-Content, piped cat, and head -> allowed (rewritten to exec)
+            # Small file & piped cat -> rewritten to exec; bounded file slices -> rewritten to bypass (lossless)
             for cmd in (
                 f'cat "{small_py}"',
-                f'Get-Content "{big_py}" -TotalCount 30',
                 f'cat "{big_py}" | rg f_10',
-                f'head -n 30 "{big_py}"',
             ):
                 res = process_hook_payload(
                     {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
                     config=cfg,
                 )
                 self.assertEqual(res["decision"], "allow", f"Expected allow for {cmd}")
-                self.assertIn("overwrite", res)
+                self.assertIn(" exec ", res["overwrite"]["CommandLine"])
+
+            for cmd in (
+                f'Get-Content "{big_py}" -TotalCount 30',
+                f'head -n 30 "{big_py}"',
+                f"(Get-Content '{big_py}')[10..40] | ForEach-Object -Begin {{$i=11}} -Process {{\"${{i}}: $_\"; $i++}}",
+                f"sed -n '10,40p' \"{big_py}\"",
+            ):
+                res = process_hook_payload(
+                    {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "allow", f"Expected allow for {cmd}")
+                self.assertIn(" bypass --b64 ", res["overwrite"]["CommandLine"])
+
+            # Oversized slice (> guard_read_max_lines) must NOT bypass condensation
+            big_slice = f"(Get-Content '{big_py}')[0..90]"
+            res_big_slice = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": big_slice}}},
+                config=cfg,
+            )
+            self.assertEqual(res_big_slice["decision"], "allow")
+            self.assertIn(" exec ", res_big_slice["overwrite"]["CommandLine"])
 
     def test_call_mcp_tool_unwraps_sqz_read_ctx_execute_and_mcp_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

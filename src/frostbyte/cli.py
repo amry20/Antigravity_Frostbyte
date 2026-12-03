@@ -50,6 +50,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
 
     p_bypass = sub.add_parser("bypass", help="Execute command directly without condensation")
+    p_bypass.add_argument("--b64", help="Base64-encoded UTF-8 command line")
     p_bypass.add_argument("--cwd", help="Working directory override")
     p_bypass.add_argument("--shell", default="auto", help="Shell mode")
     p_bypass.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
@@ -184,7 +185,14 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     if args.subcommand == "bypass":
-        cmd = _join_remainder(args.cmd)
+        if args.b64:
+            try:
+                cmd = decode_command_b64(args.b64)
+            except ValueError as exc:
+                sys.stderr.write(f"frostbyte bypass: {exc}\n")
+                return 2
+        else:
+            cmd = _join_remainder(args.cmd)
         if not cmd:
             sys.stderr.write("frostbyte bypass: no command provided\n")
             return 2

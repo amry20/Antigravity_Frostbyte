@@ -547,6 +547,46 @@ class TestDashboard(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_dashboard_exposes_antigravity_5h_and_1w_quota_meters(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+        from frostbyte.mitm_telemetry import save_quota_state
+
+        html = render_dashboard_html()
+        for elem_id in (
+            "sec-quota",
+            "quota-5h-val",
+            "quota-5h-fill",
+            "quota-5h-reset",
+            "quota-1w-val",
+            "quota-1w-fill",
+            "quota-1w-reset",
+            "quota-buckets-list",
+            "renderQuotaMeters",
+        ):
+            self.assertIn(elem_id, html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data")
+            mitm_dir = tmp_path / "mitm"
+            save_quota_state(
+                mitm_dir,
+                {
+                    "updated_at": "2026-12-03T16:30:00+00:00",
+                    "sources_seen": ["retrieveUserQuotaSummary", "loadCodeAssist"],
+                    "tier": {"id": "pro", "name": "Google AI Pro", "credits_remaining": 500.0},
+                    "five_hour": {"available": True, "remaining_pct": 72.5, "used_pct": 27.5, "reset_at": "2026-12-03T20:00:00Z", "label": "Gemini"},
+                    "one_week": {"available": True, "remaining_pct": 91.0, "used_pct": 9.0, "reset_at": "2026-12-09T00:00:00Z", "label": "Weekly"},
+                    "groups": [],
+                    "models": [],
+                },
+            )
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            q = metrics["mitm"]["quota"]
+            self.assertEqual(q["five_hour"]["remaining_pct"], 72.5)
+            self.assertEqual(q["one_week"]["remaining_pct"], 91.0)
+            self.assertEqual(q["tier"]["name"], "Google AI Pro")
+
 
 if __name__ == "__main__":
     unittest.main()

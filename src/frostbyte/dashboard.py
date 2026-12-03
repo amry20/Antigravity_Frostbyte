@@ -13,7 +13,7 @@ from typing import Any
 from . import __version__
 from .config import Config
 from .ledger import SavingsLedger
-from .mitm_telemetry import is_ide_helper_turn, load_shaping_config, save_shaping_config
+from .mitm_telemetry import is_ide_helper_turn, load_quota_state, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
 from .prompt_inspector import load_prompt_catalog
 
@@ -206,6 +206,7 @@ def collect_metrics(
         })
 
     shaping_cfg = load_shaping_config(m_dir)
+    quota_state = load_quota_state(m_dir)
     prompt_catalog = load_prompt_catalog(m_dir)
     prompt_strip_turns = sum(1 for ev in usage_events if int(ev.get("stripped_count", 0)) > 0)
     prompt_strip_chars = sum(int(ev.get("stripped_chars", 0)) for ev in usage_events)
@@ -263,6 +264,7 @@ def collect_metrics(
             "est_tokens_saved": mitm_tokens_saved,
             "recent": list(reversed(mitm_events[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
+            "quota": quota_state,
             "prompt_catalog": {
                 **prompt_catalog,
                 "strip_turns": prompt_strip_turns,

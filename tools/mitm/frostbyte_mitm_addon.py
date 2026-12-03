@@ -59,13 +59,17 @@ from frostbyte.mitm_telemetry import (
     SSEUsageCollector,
     classify_turn_kind,
     default_shaping_config,
+    extract_antigravity_quota,
     guard_native_checkpoint_request,
     hash_context_config,
     hash_context_parts,
     inspect_generation_config,
     is_ide_helper_turn,
+    load_quota_state,
     load_shaping_config,
+    merge_quota_state,
     rewrite_native_checkpoint_config,
+    save_quota_state,
     shape_generation_config,
     shape_helper_generation_config,
 )
@@ -92,6 +96,8 @@ TARGET_HOSTS = {
 CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
 # CloudCode / AICode config endpoints that may carry native checkpointer limits.
 CONFIG_PATH_HINTS = ("fetchavailablemodels", "listexperiments", "loadcodeassist", "fetchconfig")
+# CloudCode endpoints that expose Antigravity quota, model limits, or tier credits.
+QUOTA_PATH_HINTS = ("retrieveuserquotasummary", "fetchavailablemodels", "loadcodeassist")
 
 
 def _data_dir() -> Path:
@@ -275,12 +281,17 @@ class FrostByteMitmAddon:
             return
         path = flow.request.path
         path_lower = path.lower()
-        if any(hint in path_lower for hint in CONFIG_PATH_HINTS):
-            self._refresh_shaping_config()
-            if self.compactor_priority not in {"frostbyte_only", "off"} and (
-                self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model
-            ):
-                flow.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
+        is_cfg_path = any(hint in path_lower for hint in CONFIG_PATH_HINTS)
+        is_quota_path = any(hint in path_lower for hint in QUOTA_PATH_HINTS)
+        if is_cfg_path or is_quota_path:
+            if is_quota_path:
+                flow.metadata["frostbyte_quota_endpoint"] = path.split("?")[0]
+            if is_cfg_path:
+                self._refresh_shaping_config()
+                if self.compactor_priority not in {"frostbyte_only", "off"} and (
+                    self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model
+                ):
+                    flow.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
             return
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
             return
@@ -439,7 +450,7 @@ class FrostByteMitmAddon:
 
             reloc_res = {"relocated": False, "removed_chars": 0, "tags": []}
             if self.relocate_dynamic_sys_tags and not self._strip_disabled_reason:
-                reloc_res = relocate_dynamic_system_blocks(wrapper, contents, relocate_to_tail=True)
+                reloc_res = relocate_dynamic_system_blocks(wrapper, contents, relocate_to_tail=False)
                 if reloc_res["relocated"]:
                     self._debug(
                         flow,
@@ -812,10 +823,39 @@ class FrostByteMitmAddon:
 
     def response(self, flow: http.HTTPFlow) -> None:
         cfg_endpoint = flow.metadata.get("frostbyte_cfg_endpoint")
-        if cfg_endpoint and flow.response is not None:
+        quota_endpoint = flow.metadata.get("frostbyte_quota_endpoint")
+        if (cfg_endpoint or quota_endpoint) and flow.response is not None:
             if int(flow.response.status_code) == 200 and "json" in flow.response.headers.get("content-type", "").lower():
                 try:
                     data = json.loads(flow.response.get_text())
+                except (ValueError, UnicodeDecodeError) as exc:
+                    if cfg_endpoint:
+                        self._debug(flow, f"NATIVE-CHECKPOINT parse err={exc}")
+                    if quota_endpoint:
+                        self._debug(flow, f"QUOTA-CAPTURE parse err={exc}")
+                    return
+
+                if quota_endpoint:
+                    try:
+                        q_upd = extract_antigravity_quota(str(quota_endpoint), data)
+                        m_dir = _data_dir()
+                        merged_q = merge_quota_state(load_quota_state(m_dir), q_upd)
+                        save_quota_state(m_dir, merged_q)
+                        q5 = merged_q.get("five_hour") or {}
+                        q1w = merged_q.get("one_week") or {}
+                        tier_name = (merged_q.get("tier") or {}).get("name") or "-"
+                        keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
+                        self._debug(
+                            flow,
+                            f"QUOTA-CAPTURE ep={str(quota_endpoint).split(':')[-1]} "
+                            f"5h={q5.get('remaining_pct')}% 1w={q1w.get('remaining_pct')}% "
+                            f"groups={len(merged_q.get('groups') or [])} models={len(merged_q.get('models') or [])} "
+                            f"tier={tier_name!r} keys={keys_preview}",
+                        )
+                    except Exception as exc:
+                        self._debug(flow, f"QUOTA-CAPTURE err={exc}")
+
+                if cfg_endpoint:
                     _, res = rewrite_native_checkpoint_config(
                         data,
                         max_token_limit=self.native_checkpoint_max_tokens,
@@ -835,8 +875,6 @@ class FrostByteMitmAddon:
                     else:
                         keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
                         self._debug(flow, f"NATIVE-CHECKPOINT no match keys={keys_preview}")
-                except (ValueError, UnicodeDecodeError) as exc:
-                    self._debug(flow, f"NATIVE-CHECKPOINT parse err={exc}")
             return
 
         req_meta = flow.metadata.get("frostbyte_req")

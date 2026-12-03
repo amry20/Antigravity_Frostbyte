@@ -298,7 +298,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["compact_min_messages"], 48)
             self.assertEqual(defaults["compact_min_chars"], 240_000)
             self.assertEqual(defaults["compact_summary_budget"], 8_000)
-            self.assertEqual(defaults["compact_keep_recent_turns"], 3)
+            self.assertEqual(defaults["compact_keep_recent_turns"], 6)
         finally:
             for k, v in saved_env.items():
                 if v is not None:
@@ -749,6 +749,105 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             payload2 = captured2["payload"]
             assert isinstance(payload2, dict)
             self.assertEqual(payload2["request"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+
+    def test_extract_and_merge_antigravity_quota_5h_1w_and_tier(self) -> None:
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from frostbyte.mitm_telemetry import (
+            extract_antigravity_quota,
+            load_quota_state,
+            merge_quota_state,
+            save_quota_state,
+        )
+
+        now_dt = datetime(2026, 12, 3, 16, 0, 0, tzinfo=timezone.utc)
+        summary_payload = {
+            "groups": [
+                {
+                    "displayName": "Gemini",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini_pro_5h",
+                            "displayName": "Gemini Pro (5-Hour)",
+                            "remainingFraction": 0.65,
+                            "resetTime": "2026-12-03T19:00:00Z",
+                        },
+                        {
+                            "bucketId": "gemini_weekly",
+                            "displayName": "Gemini Pro",
+                            "remainingFraction": 0.82,
+                            "resetTime": "2026-12-08T16:00:00Z",
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Claude",
+                    "buckets": [
+                        {
+                            "bucketId": "claude_5h",
+                            "displayName": "Claude 4.5",
+                            "remaining": {"remainingFraction": 0.4},
+                            "resetTime": "2026-12-03T18:30:00Z",
+                        },
+                    ],
+                },
+            ]
+        }
+        load_ca_payload = {
+            "paidTier": {
+                "id": "google_ai_pro",
+                "name": "Google AI Pro",
+                "availableCredits": [{"creditType": "AI_CREDITS", "creditAmount": 1250}],
+            },
+            "cloudaicompanionProject": "proj-123",
+        }
+        models_payload = {
+            "models": {
+                "gemini-4-hydrogen": {
+                    "displayName": "Gemini 4 Hydrogen",
+                    "quotaInfo": {"remainingFraction": 0.55, "resetTime": "2026-12-03T19:30:00Z"},
+                }
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            s1 = merge_quota_state(
+                load_quota_state(mitm_dir),
+                extract_antigravity_quota("/v1internal:loadCodeAssist", load_ca_payload, now_ts=now_dt),
+                now_ts=now_dt,
+            )
+            save_quota_state(mitm_dir, s1)
+            s2 = merge_quota_state(
+                load_quota_state(mitm_dir),
+                extract_antigravity_quota("/v1internal:fetchAvailableModels", models_payload, now_ts=now_dt),
+                now_ts=now_dt,
+            )
+            save_quota_state(mitm_dir, s2)
+            # Before retrieveUserQuotaSummary arrives, fetchAvailableModels populates 5h fallback
+            self.assertTrue(s2["five_hour"]["available"])
+            self.assertEqual(s2["five_hour"]["remaining_pct"], 55.0)
+
+            s3 = merge_quota_state(
+                load_quota_state(mitm_dir),
+                extract_antigravity_quota("/v1internal:retrieveUserQuotaSummary", summary_payload, now_ts=now_dt),
+                now_ts=now_dt,
+            )
+            save_quota_state(mitm_dir, s3)
+            reloaded = load_quota_state(mitm_dir)
+
+            self.assertEqual(reloaded["tier"]["name"], "Google AI Pro")
+            self.assertEqual(reloaded["tier"]["credits_remaining"], 1250.0)
+            self.assertTrue(reloaded["five_hour"]["available"])
+            self.assertEqual(reloaded["five_hour"]["remaining_pct"], 40.0)
+            self.assertEqual(reloaded["five_hour"]["used_pct"], 60.0)
+            self.assertEqual(reloaded["five_hour"]["label"], "Claude 4.5")
+            self.assertTrue(reloaded["one_week"]["available"])
+            self.assertEqual(reloaded["one_week"]["remaining_pct"], 82.0)
+            self.assertEqual(reloaded["one_week"]["used_pct"], 18.0)
+            self.assertEqual(reloaded["one_week"]["reset_at"], "2026-12-08T16:00:00Z")
+            self.assertEqual(len(reloaded["groups"]), 2)
 
 
 if __name__ == "__main__":

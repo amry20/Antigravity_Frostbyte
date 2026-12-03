@@ -444,9 +444,36 @@ sqz_read_file
         self.assertTrue(res1["appended_to_tail"])
         self.assertEqual(hash_context_parts(w1)["sys_hash"], hash_context_parts(w2)["sys_hash"])
         self.assertNotIn("ADDITIONAL_METADATA", w1["systemInstruction"]["parts"][0]["text"])
+        self.assertIn("<featured_plugins>", w1["systemInstruction"]["parts"][0]["text"])
+        self.assertNotIn("featured_plugins", res1["tags"])
         self.assertIn("<identity>", w1["systemInstruction"]["parts"][0]["text"])
         self.assertIn("Active Document: src/b.py", c2[0]["parts"][-1]["text"])
         self.assertIn("<frostbyte_dynamic_context>", c2[0]["parts"][-1]["text"])
+
+    def test_relocate_dynamic_system_blocks_no_tail_preserves_featured_plugins(self) -> None:
+        from frostbyte.prompt_inspector import relocate_dynamic_system_blocks
+
+        w = {
+            "systemInstruction": {
+                "parts": [
+                    {
+                        "text": (
+                            "<identity>\nYou are Antigravity.\n</identity>\n"
+                            "<featured_plugins>\n- Canva\n</featured_plugins>\n"
+                            "<ADDITIONAL_METADATA>\nActive Document: src/a.py\n</ADDITIONAL_METADATA>\n"
+                        )
+                    }
+                ]
+            },
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        }
+        res = relocate_dynamic_system_blocks(w, w["contents"], relocate_to_tail=False)
+        self.assertTrue(res["relocated"])
+        self.assertFalse(res["appended_to_tail"])
+        self.assertEqual(res["tags"], ["ADDITIONAL_METADATA"])
+        self.assertEqual(len(w["contents"][0]["parts"]), 1)
+        self.assertNotIn("<frostbyte_dynamic_context>", w["contents"][0]["parts"][0]["text"])
+        self.assertIn("<featured_plugins>", w["systemInstruction"]["parts"][0]["text"])
 
     def test_compute_context_diff_and_catalog_store_records_cache_diffs(self) -> None:
         from frostbyte.mitm_telemetry import hash_context_parts
