@@ -126,6 +126,7 @@ def collect_metrics(
     cache_drops = 0
     high_thought_turns = 0
     prev_main_cached = 0
+    prev_main_compact_boundary = 0
 
     annotated_usage: list[dict[str, Any]] = []
     for ev in usage_events:
@@ -148,7 +149,18 @@ def collect_metrics(
             )
         )
         non_main = helper or is_checkpoint
-        cache_drop = (not non_main) and prev_main_cached >= 10_000 and ct < int(prev_main_cached * 0.7)
+        cb = int(ev.get("compact_boundary") or 0)
+        is_epoch_reset = bool(ev.get("compact_new_epoch")) or (
+            cb > 0 and cb != prev_main_compact_boundary
+        )
+        prompt_shrank = prev_main_cached >= 10_000 and pt > 0 and pt < int(prev_main_cached * 0.7)
+        baseline_reset = is_epoch_reset or prompt_shrank
+        cache_drop = (
+            (not non_main)
+            and (not baseline_reset)
+            and prev_main_cached >= 10_000
+            and ct < int(prev_main_cached * 0.7)
+        )
         high_thoughts = th > max(300, cand * 2)
 
         u_prompt += pt
@@ -177,7 +189,9 @@ def collect_metrics(
             m_candidates += cand
             m_thoughts += th
             m_output += out_tok
-            if ct > 0:
+            if cb > 0:
+                prev_main_compact_boundary = cb
+            if baseline_reset or ct > 0:
                 prev_main_cached = ct
 
         annotated_usage.append({
@@ -358,6 +372,10 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "drop_old_thoughts",
                 "minify_tool_schemas",
                 "compact_manifests",
+                "model_condense_enabled",
+                "tail_read_dedup",
+                "pin_system_instruction",
+                "relocate_dynamic_sys_tags",
             ):
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
@@ -377,6 +395,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
                         {"ok": False, "error": "compact_mode must be 'deterministic' or 'llm_fallback'"},
+                    )
+                    return
+            if "model_condense_mode" in body:
+                mcm = body["model_condense_mode"]
+                if not isinstance(mcm, str) or mcm.strip().lower() not in {"deterministic", "llm_fallback"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "model_condense_mode must be 'deterministic' or 'llm_fallback'"},
+                    )
+                    return
+            if "model_condense_llm_model" in body:
+                mclm = body["model_condense_llm_model"]
+                if not isinstance(mclm, str) or not mclm.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "model_condense_llm_model must be a non-empty string"},
                     )
                     return
             if "compact_llm_model" in body:
@@ -401,7 +435,20 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     {"ok": False, "error": "native_checkpoint_model must be a string"},
                 )
                 return
-            for int_key in ("routine_thinking_budget", "thinking_budget_cap", "max_output_tokens_cap"):
+            if "native_checkpoint_thinking" in body:
+                nct = body["native_checkpoint_thinking"]
+                if not isinstance(nct, str) or nct.strip().lower() not in {"auto", "off", "low"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "native_checkpoint_thinking must be 'auto', 'off', or 'low'"},
+                    )
+                    return
+            for int_key in (
+                "routine_thinking_budget",
+                "thinking_budget_cap",
+                "max_output_tokens_cap",
+                "model_condense_thinking_budget",
+            ):
                 if int_key in body:
                     val = body[int_key]
                     if not isinstance(val, int) or isinstance(val, bool) or val < 0:
@@ -413,6 +460,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             native_bounds = {
                 "native_checkpoint_max_tokens": 16_000,
                 "native_checkpoint_token_threshold": 8_000,
+                "model_condense_min_chars": 500,
             }
             for int_key, minimum in native_bounds.items():
                 if int_key in body:
@@ -427,7 +475,9 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "compact_min_messages": 10,
                 "compact_min_chars": 20_000,
                 "compact_summary_budget": 2_000,
+                "compact_keep_recent_turns": 0,
                 "tool_desc_max_chars": 40,
+                "model_condense_budget": 300,
             }
             for int_key, minimum in compact_bounds.items():
                 if int_key in body:

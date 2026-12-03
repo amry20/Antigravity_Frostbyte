@@ -1387,27 +1387,46 @@
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-llm-model">FrostByte Summarizer Model</label>
-            <input id="cfg-compact-llm-model" type="text" class="cfg-input mono" value="gemini-3.5-flash-lite" placeholder="gemini-3.5-flash-lite" />
+            <input id="cfg-compact-llm-model" type="text" class="cfg-input mono" value="gemini-2.5-flash-lite" placeholder="gemini-2.5-flash-lite" />
           </div>
         </div>
 
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-min-msgs">Min Messages Trigger</label>
-            <input id="cfg-compact-min-msgs" type="number" min="10" step="1" class="cfg-input mono" value="56" />
+            <input id="cfg-compact-min-msgs" type="number" min="10" step="1" class="cfg-input mono" value="24" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-min-chars">Min Chars Trigger</label>
-            <input id="cfg-compact-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="160000" />
+            <input id="cfg-compact-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="100000" />
           </div>
         </div>
 
         <hr class="cfg-divider" />
 
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-native-profile">Native Checkpoint Profile</label>
+            <select id="cfg-native-profile" class="cfg-select" onchange="applyNativeProfile(this.value)">
+              <option value="gemini_25_off">Gemini 2.5 Flash-Lite (Non-Thinking)</option>
+              <option value="gemini_35_low">Gemini 3.5 Flash-Lite (Thinking LOW)</option>
+              <option value="custom">Custom Model / Thinking</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-native-thinking">Checkpoint Thinking Mode</label>
+            <select id="cfg-native-thinking" class="cfg-select" onchange="syncNativeProfileSelect()">
+              <option value="off">Non-Thinking (Strip thinkingConfig)</option>
+              <option value="low">Thinking LOW (Gemini 3.5+)</option>
+              <option value="auto">Auto (2.5 strip / 3.5+ IDE default)</option>
+            </select>
+          </div>
+        </div>
+
         <div class="cfg-field">
           <label class="cfg-label" for="cfg-native-model">IDE Native Checkpoint Model</label>
-          <input id="cfg-native-model" type="text" class="cfg-input mono" value="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE" placeholder="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE" />
-          <span class="cfg-hint">Rewrites CASCADE_USE_EXPERIMENT_CHECKPOINTER via fetchConfig so native checkpointer uses Flash-Lite instead of main model quota.</span>
+          <input id="cfg-native-model" type="text" class="cfg-input mono" value="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE" placeholder="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE" oninput="syncNativeProfileSelect()" />
+          <span class="cfg-hint">Rewrites CASCADE_USE_EXPERIMENT_CHECKPOINTER via fetchConfig and guards thinkingConfig to prevent Gemini 2.5 HTTP 400 errors.</span>
         </div>
 
         <div class="cfg-row">
@@ -1466,9 +1485,74 @@
           </div>
         </div>
 
-        <div class="cfg-field">
-          <label class="cfg-label" for="cfg-summary-budget">FrostByte Summary Budget (chars)</label>
-          <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="5000" />
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-summary-budget">FrostByte Summary Budget (chars)</label>
+            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="6000" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-compact-keep-recent">Keep Recent Turns (0 = all old)</label>
+            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="2" />
+          </div>
+        </div>
+
+        <hr class="cfg-divider" />
+
+        <span class="cfg-hint">Model Reply Pre-Send Condense (cache-safe: summarizes oversized frontier replies before turn N+1).</span>
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-enabled">Model Reply Condense</label>
+            <select id="cfg-model-condense-enabled" class="cfg-select">
+              <option value="true">ON (Cache-safe pre-send)</option>
+              <option value="false">OFF</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-mode">Model Condense Mode</label>
+            <select id="cfg-model-condense-mode" class="cfg-select">
+              <option value="llm_fallback">LLM + Deterministic Fallback</option>
+              <option value="deterministic">Deterministic (0 API tokens)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-model">Model Condense LLM</label>
+            <input id="cfg-model-condense-model" type="text" class="cfg-input mono" value="gemini-2.5-flash" placeholder="gemini-2.5-flash-lite" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-thinking">Condense Thinking Budget (0 = off)</label>
+            <input id="cfg-model-condense-thinking" type="number" min="0" step="256" class="cfg-input mono" value="1024" />
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-min-chars">Min Reply Chars (&gt;= 500)</label>
+            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="2500" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-budget">Reply Summary Budget (chars)</label>
+            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="900" />
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-pin-system">Pin System Instruction Per Session</label>
+            <select id="cfg-pin-system" class="cfg-select">
+              <option value="true">ON (Prevent IDE-restart cache miss on non-structural drift)</option>
+              <option value="false">OFF</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-relocate-dyn-sys">Relocate Dynamic Sys Tags -&gt; Tail</label>
+            <select id="cfg-relocate-dyn-sys" class="cfg-select">
+              <option value="true">ON (Move volatile metadata/time/cursor to tail)</option>
+              <option value="false">OFF</option>
+            </select>
+          </div>
         </div>
 
         <hr class="cfg-divider" />
@@ -1548,6 +1632,21 @@
         <table>
           <thead><tr><th>Action</th><th>Component</th><th>Category</th><th class="num">Size</th><th class="num">Share</th><th>Stability</th><th>Preview</th></tr></thead>
           <tbody id="tbl-prompt"></tbody>
+        </table>
+      </div>
+    </article>
+
+    <article id="panel-cache-diffs" class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Cache-Busting Diffs (sys_hash / tools_hash)</h2>
+          <span id="prompt-diff-meta" class="panel-meta">0 diffs</span>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Model</th><th>Summary</th><th>Changed IDs</th><th>Line Diff Sample</th></tr></thead>
+          <tbody id="tbl-cache-diffs"></tbody>
         </table>
       </div>
     </article>
@@ -1813,6 +1912,35 @@ async function saveCompactMode(mode) {
   await saveShapingPatch({ compact_mode: mode }, 'Summarizer mode updated: ' + mode);
 }
 
+function syncNativeProfileSelect() {
+  const modelEl = document.getElementById('cfg-native-model');
+  const thinkEl = document.getElementById('cfg-native-thinking');
+  const profEl = document.getElementById('cfg-native-profile');
+  if (!modelEl || !thinkEl || !profEl) return;
+  const m = modelEl.value.trim().toUpperCase();
+  const t = thinkEl.value;
+  if ((m === 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE' || m === 'GEMINI-2.5-FLASH-LITE') && t === 'off') {
+    profEl.value = 'gemini_25_off';
+  } else if ((m === 'MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE' || m === 'GEMINI-3.5-FLASH-LITE') && t === 'low') {
+    profEl.value = 'gemini_35_low';
+  } else {
+    profEl.value = 'custom';
+  }
+}
+
+function applyNativeProfile(profile) {
+  const modelEl = document.getElementById('cfg-native-model');
+  const thinkEl = document.getElementById('cfg-native-thinking');
+  if (!modelEl || !thinkEl) return;
+  if (profile === 'gemini_25_off') {
+    modelEl.value = 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE';
+    thinkEl.value = 'off';
+  } else if (profile === 'gemini_35_low') {
+    modelEl.value = 'MODEL_GOOGLE_GEMINI_3_5_FLASH_LITE';
+    thinkEl.value = 'low';
+  }
+}
+
 async function saveAllConfig() {
   const btn = document.getElementById('btn-save-config');
   if (btn) btn.disabled = true;
@@ -1824,13 +1952,23 @@ async function saveAllConfig() {
       compact_min_messages: parseInt(document.getElementById('cfg-compact-min-msgs').value, 10),
       compact_min_chars: parseInt(document.getElementById('cfg-compact-min-chars').value, 10),
       compact_summary_budget: parseInt(document.getElementById('cfg-summary-budget').value, 10),
+      compact_keep_recent_turns: Math.max(0, parseInt(document.getElementById('cfg-compact-keep-recent').value, 10) || 0),
       native_checkpoint_model: document.getElementById('cfg-native-model').value.trim(),
+      native_checkpoint_thinking: document.getElementById('cfg-native-thinking').value,
       native_checkpoint_max_tokens: parseInt(document.getElementById('cfg-native-max-tok').value, 10) || 0,
       native_checkpoint_token_threshold: parseInt(document.getElementById('cfg-native-thresh').value, 10) || 0,
       routine_thinking_level: document.getElementById('cfg-think-level').value,
       routine_thinking_budget: parseInt(document.getElementById('cfg-think-budget').value, 10) || 0,
       thinking_budget_cap: parseInt(document.getElementById('cfg-think-cap').value, 10) || 0,
       max_output_tokens_cap: parseInt(document.getElementById('cfg-max-out-cap').value, 10) || 0,
+      model_condense_enabled: document.getElementById('cfg-model-condense-enabled').value === 'true',
+      model_condense_mode: document.getElementById('cfg-model-condense-mode').value,
+      model_condense_llm_model: document.getElementById('cfg-model-condense-model').value.trim() || 'gemini-2.5-flash',
+      model_condense_thinking_budget: Math.max(0, parseInt(document.getElementById('cfg-model-condense-thinking').value, 10) || 0),
+      model_condense_min_chars: Math.max(500, parseInt(document.getElementById('cfg-model-condense-min-chars').value, 10) || 2500),
+      model_condense_budget: Math.max(300, parseInt(document.getElementById('cfg-model-condense-budget').value, 10) || 900),
+      pin_system_instruction: document.getElementById('cfg-pin-system').value === 'true',
+      relocate_dynamic_sys_tags: document.getElementById('cfg-relocate-dyn-sys').value === 'true',
     };
     await saveShapingPatch(patch, 'All settings saved at ' + new Date().toLocaleTimeString(), true);
   } finally {
@@ -2200,17 +2338,28 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-compactor-priority', priority);
   updatePriorityCallout(priority);
   setInputIfIdle('cfg-compact-mode', compactMode);
-  setInputIfIdle('cfg-compact-llm-model', sc.compact_llm_model || 'gemini-3.5-flash-lite');
-  setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 56);
-  setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 160000);
-  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 5000);
+  setInputIfIdle('cfg-compact-llm-model', sc.compact_llm_model || 'gemini-2.5-flash-lite');
+  setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 24);
+  setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 100000);
+  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 6000);
+  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 2);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
+  setInputIfIdle('cfg-native-thinking', sc.native_checkpoint_thinking ?? 'off');
+  syncNativeProfileSelect();
   setInputIfIdle('cfg-native-max-tok', sc.native_checkpoint_max_tokens ?? 0);
   setInputIfIdle('cfg-native-thresh', sc.native_checkpoint_token_threshold ?? 0);
   setInputIfIdle('cfg-think-level', sc.routine_thinking_level || 'LOW');
   setInputIfIdle('cfg-think-budget', sc.routine_thinking_budget ?? 1024);
   setInputIfIdle('cfg-think-cap', sc.thinking_budget_cap ?? 4096);
   setInputIfIdle('cfg-max-out-cap', sc.max_output_tokens_cap ?? 16384);
+  setInputIfIdle('cfg-model-condense-enabled', String(sc.model_condense_enabled !== false));
+  setInputIfIdle('cfg-model-condense-mode', sc.model_condense_mode === 'deterministic' ? 'deterministic' : 'llm_fallback');
+  setInputIfIdle('cfg-model-condense-model', sc.model_condense_llm_model || 'gemini-2.5-flash');
+  setInputIfIdle('cfg-model-condense-thinking', sc.model_condense_thinking_budget ?? 1024);
+  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 2500);
+  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 900);
+  setInputIfIdle('cfg-pin-system', String(sc.pin_system_instruction !== false));
+  setInputIfIdle('cfg-relocate-dyn-sys', String(sc.relocate_dynamic_sys_tags !== false));
 
   const useAll = usageScopeFilter === 'all';
   const stat = useAll ? outU : mainU;
@@ -2406,6 +2555,27 @@ function renderPromptInspector(d) {
       <td class="prompt-desc" title="${descText}">${descText}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="7" class="empty-cell">No matching prompt components captured yet. Send a main turn through MITM to populate.</td></tr>';
+
+  const diffs = Array.isArray(cat.cache_diffs) ? cat.cache_diffs : [];
+  const diffMeta = document.getElementById('prompt-diff-meta');
+  if (diffMeta) diffMeta.textContent = `${diffs.length} recent`;
+  const diffBody = document.getElementById('tbl-cache-diffs');
+  if (diffBody) {
+    diffBody.innerHTML = diffs.slice().reverse().map(df => {
+      const added = Array.isArray(df.added_ids) ? df.added_ids.map(x => `+${x}`) : [];
+      const removed = Array.isArray(df.removed_ids) ? df.removed_ids.map(x => `-${x}`) : [];
+      const modified = Array.isArray(df.modified_ids) ? df.modified_ids.map(x => `~${x}`) : [];
+      const changedIds = [...added, ...removed, ...modified].slice(0, 6).join(', ') || '-';
+      const samples = Array.isArray(df.sys_line_diff_sample) ? df.sys_line_diff_sample.slice(0, 3).join(' | ') : '';
+      return `<tr>
+        <td class="mono">${esc(shortTime(df.ts || ''))}</td>
+        <td class="mono">${esc(df.model || '-')}</td>
+        <td class="mono">${esc(df.summary || '-')}</td>
+        <td class="mono">${esc(changedIds)}</td>
+        <td class="prompt-desc mono" title="${esc(samples)}">${esc(samples || '-')}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="5" class="empty-cell">No sys_hash / tools_hash changes detected across consecutive turns.</td></tr>';
+  }
 }
 
 function render(d) {

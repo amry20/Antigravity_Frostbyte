@@ -11,7 +11,8 @@ from unittest import mock
 
 import tests._path  # noqa: F401
 from frostbyte.config import Config
-from frostbyte.hook import handle_hook_stdin, process_hook_payload
+from frostbyte.hook import handle_hook_stdin, process_hook_payload, record_compaction_epoch
+from frostbyte.ledger import SavingsLedger
 from frostbyte.runner import decode_command_b64
 
 
@@ -238,7 +239,7 @@ class TestHookContract(unittest.TestCase):
             }
             self.assertEqual(process_hook_payload(read_1, config=cfg), {"decision": "allow"})
 
-            # Exact same range + unchanged mtime/size -> deny
+            # Exact same range + unchanged mtime/size -> 1st duplicate denies once, immediate retry recovers
             read_2 = {
                 "conversationId": "sess-dedup-1",
                 "stepIdx": 2,
@@ -248,6 +249,25 @@ class TestHookContract(unittest.TestCase):
             denied = process_hook_payload(read_2, config=cfg)
             self.assertEqual(denied["decision"], "deny")
             self.assertIn("Unchanged since earlier read in this session", denied["reason"])
+            # Second attempt (e.g. AI lost prior content after truncation) -> allowed, not trapped
+            self.assertEqual(process_hook_payload(read_2, config=cfg), {"decision": "allow"})
+
+            # Compaction epoch immediately invalidates prior reads on the very first attempt
+            from frostbyte.hook import record_compaction_epoch
+
+            record_compaction_epoch(cfg.cache_dir)
+            read_after_compact = {
+                "conversationId": "sess-dedup-1",
+                "stepIdx": 3,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 2}},
+            }
+            self.assertEqual(process_hook_payload(read_after_compact, config=cfg), {"decision": "allow"})
+            # Subsequent immediate duplicate after compaction still dedups once
+            self.assertEqual(
+                process_hook_payload({**read_after_compact, "stepIdx": 4}, config=cfg)["decision"],
+                "deny",
+            )
 
             # Different range or different session -> allow
             diff_range = {
@@ -322,6 +342,259 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_min["decision"], "deny")
             self.assertIn("8192 bytes", res_min["reason"])
+
+            # Default Config (16 KB unbounded / 32 KB bounded) allows normal ~10 KB files and ~20 KB slices
+            default_cfg = Config(data_dir=Path(tmp) / "default_caps")
+            self.assertEqual(default_cfg.guard_read_max_bytes, 16384)
+            normal_doc = Path(tmp) / "normal.md"
+            normal_doc.write_text("\n".join(f"line {i}: " + ("b" * 90) for i in range(100)), encoding="utf-8")
+            self.assertEqual(
+                process_hook_payload(
+                    {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(normal_doc)}}},
+                    config=default_cfg,
+                ),
+                {"decision": "allow"},
+            )
+            med_slice = Path(tmp) / "med_slice.py"
+            med_slice.write_text("\n".join(f"v_{i} = '{'y' * 110}'" for i in range(180)), encoding="utf-8")
+            self.assertEqual(
+                process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {"name": "read_file", "args": {"Path": str(med_slice), "StartLine": 1, "EndLine": 160}},
+                    },
+                    config=default_cfg,
+                ),
+                {"decision": "allow"},
+            )
+
+    def test_code_read_guard_prefers_codebase_memory_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            big_py = Path(tmp) / "module.py"
+            big_py.write_text("\n".join(f"x_{i} = {i}" for i in range(250)), encoding="utf-8")
+            payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(big_py)}},
+            }
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FROSTBYTE_PREFER_CODEBASE_MEMORY", None)
+                self.assertTrue(Config.from_env().prefer_codebase_memory)
+            with mock.patch.dict(os.environ, {"FROSTBYTE_PREFER_CODEBASE_MEMORY": "0"}):
+                self.assertFalse(Config.from_env().prefer_codebase_memory)
+
+            res_default = process_hook_payload(
+                payload,
+                config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200),
+            )
+            self.assertEqual(res_default["decision"], "deny")
+            self.assertIn("codebase-memory-mcp", res_default["reason"])
+            self.assertIn("frostbyte read", res_default["reason"])
+
+            res_disabled = process_hook_payload(
+                payload,
+                config=Config(
+                    data_dir=Path(tmp),
+                    guard_reads=True,
+                    guard_read_max_lines=200,
+                    prefer_codebase_memory=False,
+                ),
+            )
+            self.assertEqual(res_disabled["decision"], "deny")
+            self.assertNotIn("codebase-memory-mcp", res_disabled["reason"])
+            self.assertIn("frostbyte read", res_disabled["reason"])
+
+    def test_guard_tool_loops_blocks_repeat_failing_commands_and_resets_on_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_tool_loops=True, guard_repeat_failures=3)
+            ledger = SavingsLedger(cfg.ledger_path)
+            cmd = "pytest tests/test_missing.py"
+            sid = "conv-loop-1"
+
+            for _ in range(2):
+                ledger.record(
+                    cmd=cmd,
+                    cwd=tmp,
+                    raw_bytes=100,
+                    out_bytes=100,
+                    est_tokens_saved=0,
+                    exit_code=1,
+                    cached=False,
+                    strategy="raw",
+                    session_id=sid,
+                )
+
+            cmd_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            }
+            # 2 failures < 3 threshold -> still allowed
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "allow")
+
+            # 3rd failure hits threshold -> blocked
+            ledger.record(
+                cmd=cmd,
+                cwd=tmp,
+                raw_bytes=100,
+                out_bytes=100,
+                est_tokens_saved=0,
+                exit_code=1,
+                cached=False,
+                strategy="raw",
+                session_id=sid,
+            )
+            blocked = process_hook_payload(cmd_payload, config=cfg)
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("3x consecutively", blocked["reason"])
+
+            # Different command is still allowed
+            other_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest tests/test_other.py"}},
+            }
+            self.assertEqual(process_hook_payload(other_payload, config=cfg)["decision"], "allow")
+
+            # Editing a file resets the consecutive failure counter for the session
+            edit_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(Path(tmp) / "fix.py")}},
+            }
+            self.assertEqual(process_hook_payload(edit_payload, config=cfg)["decision"], "allow")
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "allow")
+
+            # 3 more failures -> blocked again, then compaction epoch resets it
+            for _ in range(3):
+                ledger.record(
+                    cmd=cmd,
+                    cwd=tmp,
+                    raw_bytes=100,
+                    out_bytes=100,
+                    est_tokens_saved=0,
+                    exit_code=2,
+                    cached=False,
+                    strategy="raw",
+                    session_id=sid,
+                )
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "deny")
+            record_compaction_epoch(cfg.cache_dir)
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "allow")
+
+    def test_guard_discovery_streak_blocks_repeat_and_runaway_search(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_tool_loops=True, guard_discovery_burst=5)
+            sid = "conv-disc-1"
+
+            same_search = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "grep_search", "args": {"Query": "foo", "SearchPath": tmp}},
+            }
+            self.assertEqual(process_hook_payload(same_search, config=cfg)["decision"], "allow")
+            # 2nd identical discovery call -> blocked (warned once)
+            dup_res = process_hook_payload(same_search, config=cfg)
+            self.assertEqual(dup_res["decision"], "deny")
+            self.assertIn("Duplicate grep_search", dup_res["reason"])
+
+            # Allowed read resets discovery streak
+            small_file = Path(tmp) / "a.txt"
+            small_file.write_text("hello\n", encoding="utf-8")
+            read_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(small_file)}},
+            }
+            self.assertEqual(process_hook_payload(read_payload, config=cfg)["decision"], "allow")
+
+            # 5 distinct discovery calls allowed, 6th blocked by burst budget
+            for i in range(5):
+                p = {
+                    "conversationId": sid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "grep_search", "args": {"Query": f"sym_{i}", "SearchPath": tmp}},
+                }
+                self.assertEqual(process_hook_payload(p, config=cfg)["decision"], "allow")
+
+            p6 = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "find_by_name", "args": {"Pattern": "*.py", "SearchDirectory": tmp}},
+            }
+            streak_res = process_hook_payload(p6, config=cfg)
+            self.assertEqual(streak_res["decision"], "deny")
+            self.assertIn("Discovery burst limit", streak_res["reason"])
+
+            # Edit or run_command resets discovery streak
+            run_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }
+            self.assertEqual(process_hook_payload(run_payload, config=cfg)["decision"], "allow")
+            self.assertEqual(process_hook_payload(p6, config=cfg)["decision"], "allow")
+
+    def test_loop_guard_config_env_flags(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FROSTBYTE_GUARD_TOOL_LOOPS": "0",
+                "FROSTBYTE_GUARD_REPEAT_FAILURES": "5",
+                "FROSTBYTE_GUARD_DISCOVERY_BURST": "12",
+            },
+        ):
+            cfg = Config.from_env()
+            self.assertFalse(cfg.guard_tool_loops)
+            self.assertEqual(cfg.guard_repeat_failures, 5)
+            self.assertEqual(cfg.guard_discovery_burst, 12)
+
+    def test_shell_read_bypass_blocks_unbounded_dump_and_allows_bounded_or_piped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data", guard_reads=True, guard_read_max_lines=50, guard_read_max_bytes=2000)
+            big_py = tmp_path / "big_mod.py"
+            big_py.write_text("\n".join(f"def f_{i}(): return {i}" for i in range(90)), encoding="utf-8")
+            small_py = tmp_path / "small.py"
+            small_py.write_text("def ok(): return 1\n", encoding="utf-8")
+
+            # Unbounded shell dumps on oversized file -> denied
+            for cmd in (
+                f'cat "{big_py}"',
+                f'Get-Content -Raw "{big_py}"',
+                f'type "{big_py}"',
+                f'gc -Path:"{big_py}"',
+            ):
+                res = process_hook_payload(
+                    {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "deny", f"Expected deny for {cmd}")
+                self.assertIn("frostbyte read", res["reason"])
+
+            # Relative path resolved via Cwd -> denied
+            rel_res = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "cat big_mod.py", "Cwd": str(tmp_path)}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(rel_res["decision"], "deny")
+
+            # Small file, bounded Get-Content, piped cat, and head -> allowed (rewritten to exec)
+            for cmd in (
+                f'cat "{small_py}"',
+                f'Get-Content "{big_py}" -TotalCount 30',
+                f'cat "{big_py}" | rg f_10',
+                f'head -n 30 "{big_py}"',
+            ):
+                res = process_hook_payload(
+                    {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "allow", f"Expected allow for {cmd}")
+                self.assertIn("overwrite", res)
 
 
 if __name__ == "__main__":

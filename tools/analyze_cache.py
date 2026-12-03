@@ -95,14 +95,14 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
                 cause = "thinking_level_changed"
             elif r.get("context_config_hash") != pv.get("context_config_hash"):
                 cause = "config_changed_legacy"
+            elif 0 <= unavoid < 2049 and 0 < (int(pv.get("prompt_tokens") or 0) - c) <= 2056:
+                cause = "implicit_cache_block_window"
             elif lr_ev["tail"]:
                 cause = "tail_rewrite"
             elif r.get("messages", 0) < pv.get("messages", 0):
                 cause = "history_shrunk_ide_side"
             elif gap > ttl:
                 cause = "ttl_gap"
-            elif 0 <= unavoid < 2049 and 0 < (int(pv.get("prompt_tokens") or 0) - c) <= 2056:
-                cause = "implicit_cache_block_window"
             else:
                 cause = "unexplained"
         excess_tok = max(0, u - unavoid) if pv is not None else u

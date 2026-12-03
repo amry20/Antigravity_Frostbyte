@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -75,12 +77,58 @@ _NON_TEXT_SUFFIXES = frozenset(
 )
 
 _DATA_LOG_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson"})
+_CODE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".lua",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".psm1",
+        ".sql",
+        ".html",
+        ".css",
+        ".scss",
+        ".vue",
+        ".svelte",
+        ".toml",
+        ".yaml",
+        ".yml",
+    }
+)
 _READ_TOOL_NAMES = frozenset({"view_file", "read_file", "open_file", "sqz_read_file"})
 _WRITE_TOOL_NAMES = frozenset(
     {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"}
 )
+_DISCOVERY_TOOL_NAMES = frozenset(
+    {"grep_search", "find_by_name", "list_dir", "search_code", "sqz_grep", "sqz_list_dir"}
+)
 _SESSION_READ_MAX_ENTRIES = 256
-_SESSION_READ_MAX_STEP_GAP = 25
+_SESSION_READ_MAX_STEP_GAP = 8
+_SESSION_GUARD_MAX_ENTRIES = 128
 
 _INTERACTIVE_FLAG_RE = re.compile(
     r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROSTBYTE_BYPASS\s*=\s*1\b)"
@@ -111,6 +159,47 @@ def _read_range_key(tool_name: str, args: dict[str, Any]) -> str:
 
 def _session_read_cache_path(cfg: Config, sid: str) -> Path:
     return cfg.cache_dir / "read_sessions" / f"{sid}.json"
+
+
+def _compact_epoch_path(cache_dir: Path) -> Path:
+    return cache_dir / "read_sessions" / "_compact_epoch.json"
+
+
+def record_compaction_epoch(cache_dir: Path | None = None, *, ts: float | None = None) -> None:
+    """Mark a context compaction boundary so pre-compaction reads are no longer dedup-blocked."""
+    target_cache = cache_dir if cache_dir is not None else Config.from_env().cache_dir
+    epoch_path = _compact_epoch_path(target_cache)
+    prev_epoch = 0.0
+    if epoch_path.is_file():
+        try:
+            prev_data = json.loads(epoch_path.read_text(encoding="utf-8"))
+            if isinstance(prev_data, dict):
+                prev_epoch = float(prev_data.get("ts", 0.0) or 0.0)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            prev_epoch = 0.0
+    stamp = float(time.time() if ts is None else ts)
+    if ts is None and stamp <= prev_epoch:
+        stamp = prev_epoch + 1e-6
+    try:
+        epoch_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = epoch_path.with_name(f".{epoch_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps({"ts": stamp}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, epoch_path)
+    except OSError:
+        pass
+
+
+def _get_compaction_epoch_ts(cfg: Config) -> float:
+    epoch_path = _compact_epoch_path(cfg.cache_dir)
+    if not epoch_path.is_file():
+        return 0.0
+    try:
+        data = json.loads(epoch_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return float(data.get("ts", 0.0) or 0.0)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return 0.0
 
 
 def _load_session_reads(path: Path) -> dict[str, dict[str, Any]]:
@@ -184,24 +273,34 @@ def _check_and_record_session_read(
     cache_path = _session_read_cache_path(cfg, sid)
     entries = _load_session_reads(cache_path)
     now = time.time()
+    compact_ts = _get_compaction_epoch_ts(cfg)
     prev = entries.get(key)
     if isinstance(prev, dict):
-        age = now - float(prev.get("ts", 0.0))
+        prev_ts = float(prev.get("ts", 0.0))
+        age = now - prev_ts
         prev_step = prev.get("step_idx")
         step_ok = (
             step_idx is None
             or not isinstance(prev_step, int)
             or abs(step_idx - prev_step) <= _SESSION_READ_MAX_STEP_GAP
         )
+        compacted_since_read = compact_ts > float(prev.get("compact_epoch", 0.0)) and prev_ts <= compact_ts
         if (
-            0.0 <= age <= cfg.guard_read_dedup_ttl_seconds
+            not compacted_since_read
+            and 0.0 <= age <= cfg.guard_read_dedup_ttl_seconds
             and step_ok
             and prev.get("mtime_ns") == st.st_mtime_ns
             and prev.get("size") == st.st_size
+            and not prev.get("warned_once")
         ):
+            prev["warned_once"] = True
+            _save_session_reads(cache_path, entries)
             return {
                 "decision": "deny",
-                "reason": "Unchanged since earlier read in this session; reuse prior output.",
+                "reason": (
+                    "Unchanged since earlier read in this session; reuse prior output "
+                    "(or retry this exact read if prior output was compacted/lost)."
+                ),
             }
 
     entries[key] = {
@@ -210,8 +309,223 @@ def _check_and_record_session_read(
         "size": st.st_size,
         "ts": now,
         "step_idx": step_idx,
+        "compact_epoch": compact_ts,
+        "warned_once": False,
     }
     _save_session_reads(cache_path, entries)
+    return None
+
+
+def _session_guard_cache_path(cfg: Config, sid: str) -> Path:
+    return cfg.cache_dir / "guard_sessions" / f"{sid}.json"
+
+
+def _load_session_guard(path: Path) -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "last_edit_ts": 0.0,
+        "ledger_offset": 0,
+        "discovery_streak": 0,
+        "discovery_calls": {},
+    }
+    if not path.is_file():
+        return default_state
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "last_edit_ts": float(data.get("last_edit_ts", 0.0) or 0.0),
+                "ledger_offset": max(0, int(data.get("ledger_offset", 0) or 0)),
+                "discovery_streak": max(0, int(data.get("discovery_streak", 0) or 0)),
+                "discovery_calls": (
+                    {str(k): v for k, v in data["discovery_calls"].items() if isinstance(k, str) and isinstance(v, dict)}
+                    if isinstance(data.get("discovery_calls"), dict)
+                    else {}
+                ),
+            }
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return default_state
+
+
+def _save_session_guard(path: Path, state: dict[str, Any]) -> None:
+    try:
+        calls = state.get("discovery_calls")
+        if isinstance(calls, dict) and len(calls) > _SESSION_GUARD_MAX_ENTRIES:
+            ordered = sorted(calls.items(), key=lambda kv: float(kv[1].get("ts", 0.0)))
+            state["discovery_calls"] = dict(ordered[-_SESSION_GUARD_MAX_ENTRIES:])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _ledger_byte_size(ledger_path: Path) -> int:
+    try:
+        return ledger_path.stat().st_size if ledger_path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _parse_iso_ts(raw_ts: Any) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _count_consecutive_cmd_failures(
+    cfg: Config,
+    *,
+    sid: str,
+    cmd: str,
+    ledger_offset: int,
+    compact_ts: float,
+    ttl_seconds: int,
+) -> int:
+    ledger_path = cfg.ledger_path
+    if not sid or not cmd.strip() or not ledger_path.is_file():
+        return 0
+    try:
+        file_size = ledger_path.stat().st_size
+    except OSError:
+        return 0
+    if file_size <= ledger_offset:
+        return 0
+    tail_floor = max(0, file_size - 65536)
+    seek_pos = max(ledger_offset, tail_floor)
+    target_cmd = cmd.strip()
+    now = time.time()
+    ttl_cutoff = (now - ttl_seconds) if ttl_seconds > 0 else 0.0
+    compact_floor = float(compact_ts) if compact_ts > 0 else 0.0
+    consecutive = 0
+    try:
+        with ledger_path.open("rb") as fh:
+            fh.seek(seek_pos)
+            if seek_pos > ledger_offset and seek_pos > 0:
+                fh.readline()
+            for raw_line in fh:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("session_id") != sid:
+                    continue
+                if str(entry.get("cmd", "")).strip() != target_cmd:
+                    continue
+                entry_ts = _parse_iso_ts(entry.get("ts"))
+                if entry_ts is not None:
+                    if ttl_seconds > 0 and entry_ts < ttl_cutoff:
+                        continue
+                    if compact_floor > 0 and entry_ts < compact_floor:
+                        continue
+                exit_code = int(entry.get("exit_code", 0) or 0)
+                if exit_code == 0:
+                    consecutive = 0
+                else:
+                    consecutive += 1
+    except (OSError, TypeError, ValueError):
+        return 0
+    return consecutive
+
+
+def _record_session_edit_guard(cfg: Config, sid: str) -> None:
+    if not sid or not cfg.guard_tool_loops:
+        return
+    path = _session_guard_cache_path(cfg, sid)
+    state = _load_session_guard(path)
+    state["last_edit_ts"] = time.time()
+    state["ledger_offset"] = _ledger_byte_size(cfg.ledger_path)
+    state["discovery_streak"] = 0
+    state["discovery_calls"] = {}
+    _save_session_guard(path, state)
+
+
+def _reset_discovery_streak(cfg: Config, sid: str) -> None:
+    if not sid or not cfg.guard_tool_loops:
+        return
+    path = _session_guard_cache_path(cfg, sid)
+    if not path.is_file():
+        return
+    state = _load_session_guard(path)
+    if state.get("discovery_streak", 0) > 0:
+        state["discovery_streak"] = 0
+        _save_session_guard(path, state)
+
+
+def _check_discovery_guard(
+    cfg: Config,
+    *,
+    sid: str,
+    tool_name: str,
+    args: dict[str, Any],
+    step_idx: int | None,
+) -> dict[str, Any] | None:
+    if not cfg.guard_tool_loops or not sid:
+        return None
+    path = _session_guard_cache_path(cfg, sid)
+    state = _load_session_guard(path)
+    now = time.time()
+    compact_ts = _get_compaction_epoch_ts(cfg)
+    last_edit_ts = float(state.get("last_edit_ts", 0.0) or 0.0)
+    calls: dict[str, dict[str, Any]] = state["discovery_calls"]
+    key = f"{tool_name}::{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+    prev = calls.get(key)
+    if isinstance(prev, dict):
+        prev_ts = float(prev.get("ts", 0.0) or 0.0)
+        prev_step = prev.get("step_idx")
+        prev_epoch = float(prev.get("compact_epoch", 0.0) or 0.0)
+        same_epoch = prev_epoch >= compact_ts
+        after_edit = prev_ts >= last_edit_ts
+        within_ttl = cfg.guard_session_ttl_seconds <= 0 or (now - prev_ts) <= cfg.guard_session_ttl_seconds
+        within_step = (
+            step_idx is None
+            or not isinstance(prev_step, int)
+            or (step_idx - prev_step) <= _SESSION_READ_MAX_STEP_GAP
+        )
+        if same_epoch and after_edit and within_ttl and within_step and not prev.get("warned_once"):
+            prev["warned_once"] = True
+            prev["ts"] = now
+            prev["step_idx"] = step_idx
+            _save_session_guard(path, state)
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Duplicate {tool_name} call unchanged since earlier in this session; "
+                    "reuse prior output or switch to codebase-memory-mcp (`get_architecture`/`search_graph`) or `frostbyte map`."
+                ),
+            }
+
+    streak = int(state.get("discovery_streak", 0) or 0) + 1
+    if streak > cfg.guard_discovery_burst:
+        state["discovery_streak"] = 0
+        _save_session_guard(path, state)
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Discovery burst limit ({cfg.guard_discovery_burst}+ consecutive search/list calls without edits or commands). "
+                "Use codebase-memory-mcp (`get_architecture`/`search_graph`/`get_file_outline`) or `frostbyte map` / `frostbyte refs` to locate targets in 1 step."
+            ),
+        }
+    calls[key] = {
+        "ts": now,
+        "step_idx": step_idx,
+        "compact_epoch": compact_ts,
+        "warned_once": False,
+    }
+    state["discovery_streak"] = streak
+    _save_session_guard(path, state)
     return None
 
 
@@ -303,6 +617,142 @@ def _slice_byte_size_up_to(
         return None
 
 
+_SHELL_DUMP_VERBS = {"cat", "type", "get-content", "gc", "bat"}
+_SHELL_BOUNDED_FLAGS = {"-head", "-tail", "-first", "-last", "-totalcount", "-readcount"}
+_SHELL_VALUE_FLAGS = {"-encoding", "-delimiter", "-wait"}
+
+
+def _has_unquoted_shell_meta(cmd: str) -> bool:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "`":
+            return True
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in {"|", ">", "<", ";", "&"}:
+                return True
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return True
+        i += 1
+    return False
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and ((token[0] == '"' and token[-1] == '"') or (token[0] == "'" and token[-1] == "'")):
+        return token[1:-1]
+    return token
+
+
+def _build_read_guard_hint(cfg: Config, abs_path: str, suffix: str) -> str:
+    if suffix in _DATA_LOG_SUFFIXES:
+        return (
+            f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
+            f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
+            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+        )
+    if suffix in _CODE_SUFFIXES and cfg.prefer_codebase_memory:
+        return (
+            f'Use codebase-memory-mcp (`get_file_outline` / `get_code_snippet` / `search_graph`) first if indexed; '
+            f'otherwise run `frostbyte read "{abs_path}" --outline` via run_command, '
+            f'then `frostbyte read "{abs_path}" --symbol <name>` '
+            f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+        )
+    return (
+        f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
+        f'then `frostbyte read "{abs_path}" --symbol <name>` '
+        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
+    )
+
+
+def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, Any] | None:
+    """Block unbounded full-file shell dumps (cat/type/Get-Content) on oversized files."""
+    if not cfg.guard_reads:
+        return None
+    stripped = cmd.strip()
+    if not stripped or _has_unquoted_shell_meta(stripped):
+        return None
+    try:
+        raw_tokens = shlex.split(stripped, posix=False)
+    except ValueError:
+        return None
+    if len(raw_tokens) < 2:
+        return None
+
+    verb = _strip_outer_quotes(raw_tokens[0]).lower()
+    if verb.endswith(".exe"):
+        verb = verb[:-4]
+    if verb not in _SHELL_DUMP_VERBS:
+        return None
+
+    lower_tokens = [_strip_outer_quotes(t).lower() for t in raw_tokens[1:]]
+    if any(tok.split(":", 1)[0] in _SHELL_BOUNDED_FLAGS for tok in lower_tokens):
+        return None
+
+    candidates: list[str] = []
+    skip_next = False
+    for raw_tok in raw_tokens[1:]:
+        tok = _strip_outer_quotes(raw_tok)
+        if skip_next:
+            skip_next = False
+            continue
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in _SHELL_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if low.startswith(("-path:", "-literalpath:")):
+            val = tok.split(":", 1)[1]
+            if val:
+                candidates.append(_strip_outer_quotes(val))
+            continue
+        if tok.startswith("-"):
+            continue
+        candidates.append(tok)
+
+    if not candidates:
+        return None
+
+    base_dir = Path(cwd).expanduser() if cwd.strip() else None
+    for cand in candidates:
+        if "*" in cand or "?" in cand or cand.lower() in {"nul", "/dev/null"}:
+            continue
+        p = Path(cand).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            p = base_dir / p
+        try:
+            if not p.is_file():
+                continue
+        except OSError:
+            continue
+        suffix = p.suffix.lower()
+        if suffix in _NON_TEXT_SUFFIXES:
+            continue
+        line_count = _count_file_lines_up_to(p, cfg.guard_read_max_lines)
+        byte_size = _file_byte_size(p)
+        exceeds_lines = line_count is not None and line_count > cfg.guard_read_max_lines
+        exceeds_bytes = byte_size is not None and byte_size > cfg.guard_read_max_bytes
+        if exceeds_lines or exceeds_bytes:
+            reason_prefix = (
+                f"Shell file dump blocked (`{verb}` on file exceeding {cfg.guard_read_max_lines} lines)."
+                if exceeds_lines
+                else f"Shell file dump blocked (`{verb}` on file exceeding {cfg.guard_read_max_bytes} bytes: {byte_size} bytes)."
+            )
+            hint = _build_read_guard_hint(cfg, str(p), suffix)
+            return {
+                "decision": "deny",
+                "reason": f"{reason_prefix} {hint}",
+            }
+    return None
+
+
 def process_hook_payload(
     payload: dict[str, Any],
     *,
@@ -332,9 +782,34 @@ def process_hook_payload(
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
 
     if tool_name == "run_command":
+        _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
         if should_skip_command(cmd, args):
             return {"decision": "allow"}
+        cwd_arg = str(args.get("Cwd") or args.get("cwd") or "").strip()
+        shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
+        if shell_read_decision is not None:
+            return shell_read_decision
+        if cfg.guard_tool_loops and sid:
+            guard_state = _load_session_guard(_session_guard_cache_path(cfg, sid))
+            compact_ts = _get_compaction_epoch_ts(cfg)
+            fail_count = _count_consecutive_cmd_failures(
+                cfg,
+                sid=sid,
+                cmd=cmd,
+                ledger_offset=int(guard_state.get("ledger_offset", 0) or 0),
+                compact_ts=compact_ts,
+                ttl_seconds=cfg.guard_session_ttl_seconds,
+            )
+            if fail_count >= cfg.guard_repeat_failures:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Blocked repeat failing command (failed {fail_count}x consecutively in this session "
+                        "with no file edits since). Stop retrying the identical command; inspect the error, "
+                        "edit the target file, or report the blocker."
+                    ),
+                }
         prefix = resolve_runner_prefix(runner_prefix)
         b64 = encode_command_b64(cmd)
         sid_flag = f" --sid {sid}" if sid else ""
@@ -344,6 +819,18 @@ def process_hook_payload(
                 "CommandLine": f"{prefix} exec{sid_flag} --b64 {b64}",
             },
         }
+
+    if tool_name in _DISCOVERY_TOOL_NAMES:
+        guard_decision = _check_discovery_guard(
+            cfg,
+            sid=sid,
+            tool_name=tool_name,
+            args=args,
+            step_idx=step_idx,
+        )
+        if guard_decision is not None:
+            return guard_decision
+        return {"decision": "allow"}
 
     if tool_name in _READ_TOOL_NAMES:
         abs_path = str(args.get("AbsolutePath") or args.get("Path") or args.get("path") or "").strip()
@@ -372,18 +859,7 @@ def process_hook_payload(
                 suffix = file_path.suffix.lower()
                 if suffix in _NON_TEXT_SUFFIXES:
                     return {"decision": "allow"}
-                if suffix in _DATA_LOG_SUFFIXES:
-                    hint = (
-                        f'Run `frostbyte read "{abs_path}"` via run_command first for condensed summary/#TABLE, '
-                        f'or `frostbyte read "{abs_path}" --start 1 --end 120` '
-                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
-                    )
-                else:
-                    hint = (
-                        f'Run `frostbyte read "{abs_path}" --outline` via run_command first, '
-                        f'then `frostbyte read "{abs_path}" --symbol <name>` '
-                        f"(only use StartLine/EndLine <= {cfg.guard_read_max_lines} for exact edits)."
-                    )
+                hint = _build_read_guard_hint(cfg, abs_path, suffix)
                 if not bounded:
                     line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
                     byte_size = _file_byte_size(file_path)
@@ -419,6 +895,7 @@ def process_hook_payload(
         )
         if dedup_decision is not None:
             return dedup_decision
+        _reset_discovery_streak(cfg, sid)
         return {"decision": "allow"}
 
     if tool_name in _WRITE_TOOL_NAMES:
@@ -442,6 +919,7 @@ def process_hook_payload(
                             }
         if cfg.guard_read_dedup and sid and target_path:
             _invalidate_session_reads(cfg, sid, target_path)
+        _record_session_edit_guard(cfg, sid)
         return {"decision": "allow"}
 
     if tool_name == "read_url_content" and cfg.guard_urls:

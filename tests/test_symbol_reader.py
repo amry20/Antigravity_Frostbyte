@@ -162,10 +162,47 @@ class TestSymbolReader(unittest.TestCase):
             self.assertIn("BigClass.method_0", out)
 
             cfg = Config(data_dir=tmp_path / "data", max_bytes=2048)
-            c_code, c_out = condense_file(py_file, config=cfg, symbol="BigClass")
+            # Default sym_budget is >= 16 KB so medium classes (~7 KB) are returned whole in 1 call
+            c_full_code, c_full_out = condense_file(py_file, config=cfg, symbol="BigClass")
+            self.assertEqual(c_full_code, 0)
+            self.assertNotIn("truncated", c_full_out)
+            self.assertIn("def method_29", c_full_out)
+
+            # Explicit --max-bytes 4096 still enforces truncation with pagination hints
+            c_code, c_out = condense_file(py_file, config=cfg, symbol="BigClass", max_bytes=4096)
             self.assertEqual(c_code, 0)
             self.assertLessEqual(len(c_out.encode("utf-8")), 4096)
             self.assertIn("truncated", c_out)
+
+    def test_signatures_only_symbol_and_outline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            py_file = Path(tmp) / "sigs.py"
+            py_file.write_text(
+                (
+                    "class Service:\n"
+                    "    def fetch(\n"
+                    "        self,\n"
+                    "        item_id: int,\n"
+                    "        strict: bool = True,\n"
+                    "    ) -> str:\n"
+                    "        secret_body = 'do_not_include'\n"
+                    "        return f'{item_id}:{strict}:{secret_body}'\n\n"
+                    "    def ping(self) -> bool:\n"
+                    "        return True\n"
+                ),
+                encoding="utf-8",
+            )
+            code_sym, out_sym, _, _, _ = extract_symbol(py_file, "Service", signatures_only=True)
+            self.assertEqual(code_sym, 0)
+            self.assertIn("[frostbyte signatures: Service", out_sym)
+            self.assertIn("method|Service.fetch|2-8|def fetch( self, item_id: int, strict: bool = True, ) -> str", out_sym)
+            self.assertIn("method|Service.ping|10-11|def ping(self) -> bool", out_sym)
+            self.assertNotIn("do_not_include", out_sym)
+
+            code_out, out_line, _, _, _ = format_outline(py_file, signatures_only=True)
+            self.assertEqual(code_out, 0)
+            self.assertIn("kind|qualname|lines|sig", out_line)
+            self.assertNotIn("kind|qualname|lines|bytes|sig", out_line)
 
 
 if __name__ == "__main__":

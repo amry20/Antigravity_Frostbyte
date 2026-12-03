@@ -231,6 +231,83 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertIn("return x * 2", p_sym.stdout)
             self.assertNotIn("CONST_0", p_sym.stdout)
 
+    def test_signatures_refs_edit_and_map_cli_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._env(tmp_path / "data")
+            ws = tmp_path / "ws"
+            ws.mkdir()
+            app_py = ws / "app.py"
+            app_py.write_text(
+                "class Engine:\n    def run(self, n: int) -> int:\n        return n + 1\n\nres = Engine().run(5)\n",
+                encoding="utf-8",
+            )
+
+            p_sig = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "read", str(app_py), "--symbol", "Engine", "--signatures-only"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_sig.returncode, 0, p_sig.stderr)
+            self.assertIn("[frostbyte signatures: Engine", p_sig.stdout)
+            self.assertNotIn("return n + 1", p_sig.stdout)
+
+            p_refs = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "refs", "run", str(ws)],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_refs.returncode, 0, p_refs.stderr)
+            self.assertIn("[def] app.py:2|", p_refs.stdout)
+            self.assertIn("[ref] app.py:5|", p_refs.stdout)
+
+            p_edit = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "frostbyte",
+                    "edit",
+                    str(app_py),
+                    "--symbol",
+                    "Engine.run",
+                    "--target",
+                    "return n + 1",
+                    "--replacement",
+                    "return n + 2",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_edit.returncode, 0, p_edit.stderr)
+            self.assertIn("[frostbyte edit: app.py::Engine.run", p_edit.stdout)
+            self.assertIn("return n + 2", app_py.read_text(encoding="utf-8"))
+
+            p_map = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "map", str(ws)],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_map.returncode, 0, p_map.stderr)
+            self.assertIn("app.py (5L): Engine(1m)", p_map.stdout)
+
+            p_chk = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "map", str(ws), "--check"],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_chk.returncode, 0, p_chk.stderr)
+            self.assertIn("[frostbyte map: fresh", p_chk.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

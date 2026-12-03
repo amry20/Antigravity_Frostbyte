@@ -104,6 +104,29 @@ def _clean_sig(line: str, limit: int = 90) -> str:
     return compact[: limit - 1] + "…"
 
 
+def _python_header_sig(lines: list[str], node: ast.AST) -> str:
+    """Extract clean single-line signature for a Python class/def, joining multi-line headers."""
+    start_idx = max(0, node.lineno - 1)
+    if start_idx >= len(lines):
+        return getattr(node, "name", "")
+    parts: list[str] = []
+    # Join up to 6 lines if signature spans multiple lines (e.g., long parameter list)
+    for idx in range(start_idx, min(len(lines), start_idx + 6)):
+        stripped = lines[idx].strip()
+        if not stripped:
+            break
+        parts.append(stripped)
+        if stripped.endswith(":"):
+            break
+        # Single-line class without parens or inline suite
+        if isinstance(node, ast.ClassDef) and "(" not in stripped and ":" in stripped:
+            break
+    joined = " ".join(parts)
+    if joined.endswith(":"):
+        joined = joined[:-1].rstrip()
+    return _clean_sig(joined, limit=120)
+
+
 def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
     try:
         tree = ast.parse(text)
@@ -129,7 +152,6 @@ def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                 else:
                     kind = "def"
                 qualname = ".".join((*parents, node.name)) if parents else node.name
-                header_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else node.name
                 entries.append(
                     SymbolEntry(
                         name=node.name,
@@ -139,7 +161,7 @@ def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                         end_line=end_line,
                         start_byte=start_b,
                         end_byte=end_b,
-                        sig=_clean_sig(header_line.rstrip(":")),
+                        sig=_python_header_sig(lines, node),
                     )
                 )
                 _visit(node.body, (*parents, node.name))
@@ -334,11 +356,40 @@ def get_or_build_index(path: Path, *, index_dir: Path | None = None) -> FileSymb
     return index
 
 
+def resolve_symbol(
+    index: FileSymbolIndex,
+    symbol_query: str,
+    *,
+    filename: str = "",
+) -> tuple[SymbolEntry | None, str | None]:
+    """Resolve a unique symbol by exact qualname or short name, returning (entry, error_msg)."""
+    query = symbol_query.strip()
+    exact_qual = [s for s in index.symbols if s.qualname == query]
+    matches = exact_qual or [s for s in index.symbols if s.name == query]
+    label = filename or Path(index.path).name
+
+    if not matches:
+        ci_matches = [s for s in index.symbols if query.lower() in s.qualname.lower()]
+        hint = (
+            " Matching: " + ", ".join(f"{s.qualname} (L{s.start_line})" for s in ci_matches[:8])
+            if ci_matches
+            else " Run with `--outline` to list available symbols."
+        )
+        return None, f"frostbyte read: symbol '{query}' not found in {label}.{hint}"
+
+    if len(matches) > 1:
+        choices = ", ".join(f"{s.qualname} (L{s.start_line}-{s.end_line})" for s in matches[:10])
+        return None, f"frostbyte read: ambiguous symbol '{query}' in {label}; use qualified name: {choices}"
+
+    return matches[0], None
+
+
 def format_outline(
     path: Path,
     *,
     index_dir: Path | None = None,
     max_bytes: int = 4096,
+    signatures_only: bool = False,
 ) -> tuple[int, str, int, int, bool]:
     """Render compact tabular symbol outline for path."""
     if not path.is_file():
@@ -360,12 +411,16 @@ def format_outline(
         out_bytes = len(body.encode("utf-8"))
         return 0, body, index.raw_bytes, out_bytes, index.cache_hit
 
-    rows = [header, "kind|qualname|lines|bytes|sig"]
+    col_header = "kind|qualname|lines|sig" if signatures_only else "kind|qualname|lines|bytes|sig"
+    rows = [header, col_header]
     budget = max(512, max_bytes)
     running = sum(len((r + "\n").encode("utf-8")) for r in rows)
     omitted = 0
     for sym in index.symbols:
-        row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
+        if signatures_only:
+            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
+        else:
+            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
         row_bytes = len((row + "\n").encode("utf-8"))
         if running + row_bytes > budget - 48:
             omitted += 1
@@ -379,12 +434,54 @@ def format_outline(
     return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit
 
 
+def _format_symbol_signatures(
+    path: Path,
+    index: FileSymbolIndex,
+    sym: SymbolEntry,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[int, str, int, int, bool]:
+    """Render signature-only view of a symbol and any nested child symbols."""
+    children = [
+        s
+        for s in index.symbols
+        if s.qualname != sym.qualname
+        and (
+            s.qualname.startswith(sym.qualname + ".")
+            or (s.start_line > sym.start_line and s.end_line <= sym.end_line)
+        )
+    ]
+    entries = [sym, *children]
+    cache_label = "hit" if index.cache_hit else "miss"
+    header = (
+        f"[frostbyte signatures: {sym.qualname} L{sym.start_line}-L{sym.end_line} "
+        f"({len(entries)} symbols, {index.raw_bytes} file bytes, cache={cache_label})]"
+    )
+    rows = [header, "kind|qualname|lines|sig"]
+    budget = max(512, max_bytes) if max_bytes and max_bytes > 0 else None
+    running = sum(len((r + "\n").encode("utf-8")) for r in rows)
+    omitted = 0
+    for entry in entries:
+        row = f"{entry.kind}|{entry.qualname}|{entry.start_line}-{entry.end_line}|{entry.sig}"
+        row_bytes = len((row + "\n").encode("utf-8"))
+        if budget is not None and len(rows) > 2 and running + row_bytes > budget - 56:
+            omitted += 1
+            continue
+        rows.append(row)
+        running += row_bytes
+    if omitted:
+        rows.append(f"… +{omitted} more child symbols omitted (increase --max-bytes)")
+    body = "\n".join(rows)
+    return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit
+
+
 def extract_symbol(
     path: Path,
     symbol_query: str,
     *,
     index_dir: Path | None = None,
     max_bytes: int | None = None,
+    signatures_only: bool = False,
 ) -> tuple[int, str, int, int, bool]:
     """Extract a single symbol using O(1) byte-offset seek from cached index."""
     if not path.is_file():
@@ -392,26 +489,13 @@ def extract_symbol(
         return 1, msg, 0, len(msg.encode("utf-8")), False
 
     index = get_or_build_index(path, index_dir=index_dir)
-    query = symbol_query.strip()
-    exact_qual = [s for s in index.symbols if s.qualname == query]
-    matches = exact_qual or [s for s in index.symbols if s.name == query]
-
-    if not matches:
-        ci_matches = [s for s in index.symbols if query.lower() in s.qualname.lower()]
-        hint = (
-            " Matching: " + ", ".join(f"{s.qualname} (L{s.start_line})" for s in ci_matches[:8])
-            if ci_matches
-            else " Run with `--outline` to list available symbols."
-        )
-        msg = f"frostbyte read: symbol '{query}' not found in {path.name}.{hint}"
+    sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
+    if sym is None:
+        msg = err_msg or f"frostbyte read: symbol '{symbol_query}' not found in {path.name}."
         return 1, msg, index.raw_bytes, len(msg.encode("utf-8")), index.cache_hit
 
-    if len(matches) > 1:
-        choices = ", ".join(f"{s.qualname} (L{s.start_line}-{s.end_line})" for s in matches[:10])
-        msg = f"frostbyte read: ambiguous symbol '{query}' in {path.name}; use qualified name: {choices}"
-        return 1, msg, index.raw_bytes, len(msg.encode("utf-8")), index.cache_hit
-
-    sym = matches[0]
+    if signatures_only:
+        return _format_symbol_signatures(path, index, sym, max_bytes=max_bytes)
     with path.open("rb") as fh:
         fh.seek(sym.start_byte)
         chunk = fh.read(max(0, sym.end_byte - sym.start_byte))

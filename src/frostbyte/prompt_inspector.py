@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 PROMPT_CATALOG_FILENAME = "prompt_catalog.json"
+PINNED_SYSTEM_FILENAME = "pinned_system.json"
 
 # Recognized Antigravity / IDE static XML prompt tags (used both for categorization
 # and to avoid touching ordinary user messages in contents[0]).
@@ -951,10 +954,13 @@ def load_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
             "total_eff_est_tokens": 0,
             "counts": {},
             "components": [],
+            "cache_diffs": [],
         }
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("components"), list):
+            if not isinstance(data.get("cache_diffs"), list):
+                data["cache_diffs"] = []
             return data
     except (OSError, json.JSONDecodeError):
         pass
@@ -971,6 +977,7 @@ def load_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
         "total_eff_est_tokens": 0,
         "counts": {},
         "components": [],
+        "cache_diffs": [],
     }
 
 
@@ -983,6 +990,7 @@ class PromptCatalogStore:
         self._prev_hashes: dict[str, str] = {}
         self._drift_counts: dict[str, int] = {}
         self._last_changed_ts: dict[str, str] = {}
+        self._cache_diffs: list[dict[str, Any]] = []
         self._load_existing()
 
     def _load_existing(self) -> None:
@@ -1006,6 +1014,8 @@ class PromptCatalogStore:
                 self._drift_counts[cid] = item["drift_count"]
             if isinstance(item.get("last_changed_ts"), str) and item["last_changed_ts"]:
                 self._last_changed_ts[cid] = item["last_changed_ts"]
+        if isinstance(data.get("cache_diffs"), list):
+            self._cache_diffs = [d for d in data["cache_diffs"] if isinstance(d, dict)][-20:]
 
     def observe(
         self,
@@ -1018,6 +1028,7 @@ class PromptCatalogStore:
         eff_tools_hash: str,
         chars_removed: int,
         disabled_ids: list[str] | tuple[str, ...] | set[str],
+        cache_diff: dict[str, Any] | None = None,
     ) -> None:
         """Update drift stats and persist ``prompt_catalog.json`` only when something changes."""
         now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1035,6 +1046,14 @@ class PromptCatalogStore:
             item["drift_count"] = self._drift_counts.get(cid, 0)
             item["last_changed_ts"] = self._last_changed_ts.get(cid, "")
 
+        has_new_diff = isinstance(cache_diff, dict) and bool(cache_diff)
+        if has_new_diff:
+            entry = dict(cache_diff)
+            entry.setdefault("ts", now_ts)
+            self._cache_diffs.append(entry)
+            if len(self._cache_diffs) > 20:
+                self._cache_diffs = self._cache_diffs[-20:]
+
         sig = (
             model,
             raw_sys_hash,
@@ -1044,7 +1063,7 @@ class PromptCatalogStore:
             int(chars_removed),
             tuple(sorted(disabled_ids)),
         )
-        if not drifted and sig == self._last_sig and self.path.is_file():
+        if not drifted and not has_new_diff and sig == self._last_sig and self.path.is_file():
             return
         self._last_sig = sig
 
@@ -1063,6 +1082,7 @@ class PromptCatalogStore:
             "total_eff_est_tokens": eff_chars // 4,
             "counts": raw_catalog.get("counts", {}),
             "components": components,
+            "cache_diffs": list(self._cache_diffs),
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1071,3 +1091,411 @@ class PromptCatalogStore:
             os.replace(tmp, self.path)
         except OSError:
             pass
+
+
+_CONV_ID_RE = re.compile(r"(?im)^[ \t]*Conversation ID:\s*([A-Za-z0-9._-]{8,128})\s*$")
+_WORKSPACES_HDR_RE = re.compile(r"(?im)^[ \t]*Active Workspaces:\s*$")
+
+
+def _extract_workspaces_signature(system_texts: list[str]) -> list[str]:
+    lines_out: list[str] = []
+    for txt in system_texts:
+        lines = txt.splitlines()
+        for idx, ln in enumerate(lines):
+            if _WORKSPACES_HDR_RE.match(ln):
+                j = idx + 1
+                while j < len(lines):
+                    nxt = lines[j].strip()
+                    if not nxt.startswith("- "):
+                        break
+                    lines_out.append(nxt[2:].strip())
+                    j += 1
+    return sorted(set(lines_out))
+
+
+def extract_session_pin_key(wrapper: dict[str, Any], contents: list[Any] | None = None) -> str:
+    """Derive a stable per-conversation key across IDE restarts."""
+    if isinstance(wrapper, dict):
+        for part in _extract_system_parts(wrapper):
+            m = _CONV_ID_RE.search(part.get("text", ""))
+            if m:
+                return f"conv:{m.group(1).strip()}"
+    if isinstance(contents, list) and contents:
+        try:
+            first_json = json.dumps(contents[0], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return "msg0:" + hashlib.sha256(first_json.encode("utf-8")).hexdigest()[:20]
+        except (TypeError, ValueError):
+            pass
+    return ""
+
+
+def compute_system_structural_fingerprint(
+    wrapper: dict[str, Any],
+    *,
+    strip_sig: Any = None,
+) -> dict[str, Any]:
+    """Build order-independent structural fingerprint of tools, skills, MCP servers, rules, subagents, workspaces."""
+    catalog = inspect_prompt_components(wrapper, [])
+    tools: list[list[str]] = []
+    skills: list[list[str]] = []
+    mcp_servers: list[list[str]] = []
+    user_rules: list[list[str]] = []
+    subagents: list[list[str]] = []
+
+    for item in catalog.get("components") or []:
+        cat = item.get("category")
+        cid = str(item.get("id") or "")
+        chash = str(item.get("hash") or "")
+        if cat in {"builtin_tool", "mcp_tool", "tool_entry"}:
+            tools.append([cid, chash])
+        elif cat == "skill":
+            skills.append([cid, chash])
+        elif cat == "mcp_server":
+            mcp_servers.append([cid, chash])
+        elif cat == "user_rule":
+            user_rules.append([cid, chash])
+        elif cat == "subagent":
+            subagents.append([cid, chash])
+
+    sys_texts = [p.get("text", "") for p in _extract_system_parts(wrapper)]
+    groups: dict[str, Any] = {
+        "tools": sorted(tools),
+        "skills": sorted(skills),
+        "mcp_servers": sorted(mcp_servers),
+        "user_rules": sorted(user_rules),
+        "subagents": sorted(subagents),
+        "workspaces": _extract_workspaces_signature(sys_texts),
+        "strip": strip_sig if strip_sig is not None else [],
+    }
+    encoded = json.dumps(groups, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    struct_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    return {"struct_hash": struct_hash, "groups": groups}
+
+
+def _hash_system_instruction(si: Any) -> str:
+    encoded = json.dumps(si, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+class PinnedSystemStore:
+    """Persist post-strip ``systemInstruction`` per conversation to avoid IDE-restart cache busts.
+
+    If an incoming ``systemInstruction`` differs from the pinned copy only due to
+    non-structural drift (block reordering, ``<featured_plugins>`` rotation, transient
+    metadata/whitespace), the pinned ``systemInstruction`` is restored verbatim so
+    ``sys_hash`` remains byte-identical across quick IDE restarts. Genuine additions,
+    removals, or edits to tools, skills, MCP servers, user rules, subagents, workspaces,
+    or stripper settings automatically refresh the pin.
+    """
+
+    def __init__(self, path: Path | None = None, max_entries: int = 64) -> None:
+        self.path = path
+        self.max_entries = max(8, int(max_entries))
+        self._entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        items = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(items, dict):
+            return
+        for k, v in items.items():
+            if (
+                isinstance(k, str)
+                and isinstance(v, dict)
+                and isinstance(v.get("system_instruction"), dict)
+                and isinstance(v.get("struct_hash"), str)
+            ):
+                self._entries[k] = v
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
+            payload = {"entries": dict(self._entries)}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def reconcile(
+        self,
+        wrapper: dict[str, Any],
+        contents: list[Any] | None = None,
+        *,
+        strip_sig: Any = None,
+    ) -> dict[str, Any]:
+        if not isinstance(wrapper, dict) or not isinstance(wrapper.get("systemInstruction"), dict):
+            return {"action": "noop", "session_key": "", "sys_hash": "", "prev_sys_hash": "", "changed_groups": []}
+        session_key = extract_session_pin_key(wrapper, contents)
+        if not session_key:
+            return {"action": "noop", "session_key": "", "sys_hash": "", "prev_sys_hash": "", "changed_groups": []}
+
+        si = wrapper["systemInstruction"]
+        cur_sys_hash = _hash_system_instruction(si)
+        fp = compute_system_structural_fingerprint(wrapper, strip_sig=strip_sig)
+        cur_struct_hash = fp["struct_hash"]
+        cur_groups = fp["groups"]
+
+        existing = self._entries.get(session_key)
+        if existing is None:
+            self._entries[session_key] = {
+                "sys_hash": cur_sys_hash,
+                "struct_hash": cur_struct_hash,
+                "groups": cur_groups,
+                "system_instruction": copy.deepcopy(si),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self._entries.move_to_end(session_key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+            self._save()
+            return {
+                "action": "pinned",
+                "session_key": session_key,
+                "sys_hash": cur_sys_hash,
+                "prev_sys_hash": "",
+                "changed_groups": [],
+            }
+
+        self._entries.move_to_end(session_key)
+        prev_sys_hash = str(existing.get("sys_hash") or "")
+        prev_struct_hash = str(existing.get("struct_hash") or "")
+        if cur_sys_hash == prev_sys_hash and cur_struct_hash == prev_struct_hash:
+            return {
+                "action": "hit",
+                "session_key": session_key,
+                "sys_hash": cur_sys_hash,
+                "prev_sys_hash": prev_sys_hash,
+                "changed_groups": [],
+            }
+
+        if cur_struct_hash == prev_struct_hash:
+            wrapper["systemInstruction"] = copy.deepcopy(existing["system_instruction"])
+            return {
+                "action": "restored",
+                "session_key": session_key,
+                "sys_hash": prev_sys_hash,
+                "prev_sys_hash": cur_sys_hash,
+                "changed_groups": [],
+            }
+
+        prev_groups = existing.get("groups") if isinstance(existing.get("groups"), dict) else {}
+        changed_groups = [
+            g for g in cur_groups.keys() if cur_groups.get(g) != prev_groups.get(g)
+        ]
+        self._entries[session_key] = {
+            "sys_hash": cur_sys_hash,
+            "struct_hash": cur_struct_hash,
+            "groups": cur_groups,
+            "system_instruction": copy.deepcopy(si),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self._save()
+        return {
+            "action": "refreshed",
+            "session_key": session_key,
+            "sys_hash": cur_sys_hash,
+            "prev_sys_hash": prev_sys_hash,
+            "changed_groups": changed_groups,
+        }
+
+
+_DYNAMIC_SYS_TAG_RE = re.compile(
+    r"(?is)[ \t]*<(ADDITIONAL_METADATA|user_context|ide_state|featured_plugins)\b[^>]*>.*?</\1>[ \t]*\n?"
+)
+_DYNAMIC_SYS_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:The current local time is:|Current local time:|Active Document:|Cursor is on line:).*$"
+)
+
+
+def relocate_dynamic_system_blocks(
+    wrapper: dict[str, Any],
+    contents: list[Any] | None = None,
+    *,
+    relocate_to_tail: bool = True,
+) -> dict[str, Any]:
+    """Strip dynamic IDE metadata tags/lines from ``systemInstruction`` and optionally append to tail user message.
+
+    Keeping volatile timestamps, cursor positions, active document paths, and rotating
+    featured-plugin blocks out of ``systemInstruction`` prevents ``sys_hash`` churn from
+    invalidating the static prefix cache.
+    """
+    if not isinstance(wrapper, dict):
+        return {"relocated": False, "removed_chars": 0, "tags": []}
+    si = wrapper.get("systemInstruction")
+    if not isinstance(si, dict) or not isinstance(si.get("parts"), list):
+        return {"relocated": False, "removed_chars": 0, "tags": []}
+
+    extracted: list[str] = []
+    tags_found: list[str] = []
+    removed_chars = 0
+    new_parts: list[Any] = []
+
+    for part in si["parts"]:
+        if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+            new_parts.append(part)
+            continue
+        text = part["text"]
+        orig_len = len(text)
+
+        def _capture_tag(m: re.Match[str]) -> str:
+            tag_name = m.group(1)
+            if tag_name not in tags_found:
+                tags_found.append(tag_name)
+            blk = m.group(0).strip()
+            if blk:
+                extracted.append(blk)
+            return "\n"
+
+        updated = _DYNAMIC_SYS_TAG_RE.sub(_capture_tag, text)
+
+        def _capture_line(m: re.Match[str]) -> str:
+            ln = m.group(0).strip()
+            if ln:
+                extracted.append(ln)
+                if "line:dynamic_meta" not in tags_found:
+                    tags_found.append("line:dynamic_meta")
+            return ""
+
+        updated = _DYNAMIC_SYS_LINE_RE.sub(_capture_line, updated)
+        if updated != text:
+            updated = re.sub(r"\n{3,}", "\n\n", updated).strip("\n")
+            removed_chars += max(0, orig_len - len(updated))
+            if updated or len(si["parts"]) == 1:
+                new_parts.append({**part, "text": updated})
+        else:
+            new_parts.append(part)
+
+    if not extracted:
+        return {"relocated": False, "removed_chars": 0, "tags": []}
+
+    if not new_parts:
+        new_parts = [{"text": ""}]
+    si["parts"] = new_parts
+
+    appended_to_tail = False
+    if relocate_to_tail and isinstance(contents, list) and contents:
+        last_msg = contents[-1]
+        if (
+            isinstance(last_msg, dict)
+            and last_msg.get("role") == "user"
+            and isinstance(last_msg.get("parts"), list)
+        ):
+            has_text_part = any(isinstance(p, dict) and isinstance(p.get("text"), str) for p in last_msg["parts"])
+            if has_text_part:
+                joined = "\n".join(extracted).strip()
+                existing_tail = "\n".join(
+                    p.get("text", "") for p in last_msg["parts"] if isinstance(p, dict) and isinstance(p.get("text"), str)
+                )
+                if joined and "<frostbyte_dynamic_context>" not in existing_tail and joined not in existing_tail:
+                    last_msg["parts"].append(
+                        {"text": f"<frostbyte_dynamic_context>\n{joined}\n</frostbyte_dynamic_context>"}
+                    )
+                    appended_to_tail = True
+
+    return {
+        "relocated": True,
+        "removed_chars": removed_chars,
+        "tags": tags_found,
+        "appended_to_tail": appended_to_tail,
+    }
+
+
+def _extract_sys_lines_for_diff(wrapper: dict[str, Any], *, max_lines: int = 500) -> list[str]:
+    lines: list[str] = []
+    for part in _extract_system_parts(wrapper):
+        for raw in part.get("text", "").splitlines():
+            s = raw.strip()
+            if s:
+                lines.append(s[:160])
+                if len(lines) >= max_lines:
+                    return lines
+    return lines
+
+
+def compute_context_diff(
+    prev_snap: dict[str, Any] | None,
+    cur_wrapper: dict[str, Any],
+    cur_catalog: dict[str, Any],
+    *,
+    eff_sys_hash: str,
+    eff_tools_hash: str,
+    model: str = "",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Compare consecutive effective ``systemInstruction`` + ``tools`` snapshots and emit cache-bust diff."""
+    comp_hashes = {
+        str(c.get("id") or ""): str(c.get("hash") or "")
+        for c in (cur_catalog.get("components") or [])
+        if isinstance(c, dict) and c.get("id")
+    }
+    cur_snap: dict[str, Any] = {
+        "sys_hash": eff_sys_hash,
+        "tools_hash": eff_tools_hash,
+        "comp_hashes": comp_hashes,
+        "sys_lines": _extract_sys_lines_for_diff(cur_wrapper),
+    }
+    if prev_snap is None:
+        return cur_snap, None
+
+    sys_changed = prev_snap.get("sys_hash", "") != eff_sys_hash
+    tools_changed = prev_snap.get("tools_hash", "") != eff_tools_hash
+    if not sys_changed and not tools_changed:
+        return cur_snap, None
+
+    prev_comps: dict[str, str] = prev_snap.get("comp_hashes") or {}
+    added_ids = sorted(k for k in comp_hashes if k not in prev_comps)
+    removed_ids = sorted(k for k in prev_comps if k not in comp_hashes)
+    modified_ids = sorted(k for k in comp_hashes if k in prev_comps and prev_comps[k] != comp_hashes[k])
+
+    line_samples: list[str] = []
+    if sys_changed:
+        prev_lines = set(prev_snap.get("sys_lines") or [])
+        cur_lines = set(cur_snap["sys_lines"])
+        for ln in cur_snap["sys_lines"]:
+            if ln not in prev_lines:
+                line_samples.append("+ " + ln[:120])
+                if len(line_samples) >= 4:
+                    break
+        for ln in prev_snap.get("sys_lines") or []:
+            if ln not in cur_lines:
+                line_samples.append("- " + ln[:120])
+                if len(line_samples) >= 8:
+                    break
+
+    parts: list[str] = []
+    if sys_changed:
+        parts.append(f"sys:{prev_snap.get('sys_hash', '')}->{eff_sys_hash}")
+    if tools_changed:
+        parts.append(f"tools:{prev_snap.get('tools_hash', '')}->{eff_tools_hash}")
+    comp_tokens: list[str] = []
+    comp_tokens.extend(f"+{cid}" for cid in added_ids[:4])
+    comp_tokens.extend(f"-{cid}" for cid in removed_ids[:4])
+    comp_tokens.extend(f"~{cid}" for cid in modified_ids[:4])
+    if comp_tokens:
+        parts.append(" ".join(comp_tokens))
+
+    diff_event = {
+        "model": model,
+        "sys_changed": sys_changed,
+        "tools_changed": tools_changed,
+        "prev_sys_hash": prev_snap.get("sys_hash", ""),
+        "new_sys_hash": eff_sys_hash,
+        "prev_tools_hash": prev_snap.get("tools_hash", ""),
+        "new_tools_hash": eff_tools_hash,
+        "added_ids": added_ids[:16],
+        "removed_ids": removed_ids[:16],
+        "modified_ids": modified_ids[:16],
+        "sys_line_diff_sample": line_samples,
+        "summary": " | ".join(parts) or "hash changed",
+    }
+    return cur_snap, diff_event

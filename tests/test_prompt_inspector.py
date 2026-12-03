@@ -340,6 +340,185 @@ sqz_read_file
         self.assertFalse(res2["minified"])
         self.assertEqual(res2["chars_removed"], 0)
 
+    def test_pinned_system_store_restores_non_structural_drift_and_refreshes_on_skill_or_tool_change(self) -> None:
+        from frostbyte.prompt_inspector import PINNED_SYSTEM_FILENAME, PinnedSystemStore
+
+        def _make_wrapper(
+            *,
+            featured: str = "plugin-a",
+            reverse_skills: bool = False,
+            extra_skill: bool = False,
+            extra_tool: bool = False,
+            conv_id: str = "df8b861b-7c47-44ba-8fe3-746d43a5fe40",
+        ) -> dict:
+            skills = [
+                "- caveman (C:/skills/caveman/SKILL.md): Terse voice.",
+                "- plugin (C:/skills/plugin/SKILL.md): Manage plugins.",
+            ]
+            if extra_skill:
+                skills.append("- newskill (C:/skills/new/SKILL.md): Brand new skill.")
+            if reverse_skills:
+                skills.reverse()
+            sys_text = (
+                "<skills>\nAvailable skills:\n" + "\n".join(skills) + "\n</skills>\n"
+                f"<featured_plugins>\nExample: {featured}\n</featured_plugins>\n"
+                "<mcp_servers>\n# codebase-memory-mcp\nEager:\nLazy:\nsearch_graph\n</mcp_servers>\n"
+                "<user_rules>\n<RULE[user_global]>\n- Be terse.\n</RULE[user_global]>\n</user_rules>\n"
+                "<user_information>\nActive Workspaces:\n- d:\\Super RTK\n"
+                f"Conversation ID: {conv_id}\n</user_information>"
+            )
+            fdecls = [{"name": "read_file", "description": "Read file"}]
+            if extra_tool:
+                fdecls.append({"name": "mcp_extra_tool", "description": "New MCP tool"})
+            return {
+                "systemInstruction": {"parts": [{"text": sys_text}]},
+                "tools": [{"functionDeclarations": fdecls}],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            store_path = Path(tmp_str) / PINNED_SYSTEM_FILENAME
+            store1 = PinnedSystemStore(store_path)
+
+            w1 = _make_wrapper(featured="plugin-a")
+            orig_si = w1["systemInstruction"]["parts"][0]["text"]
+            r1 = store1.reconcile(w1, [{"role": "user", "parts": [{"text": "hello"}]}], strip_sig=[[], False, False, 120])
+            self.assertEqual(r1["action"], "pinned")
+            self.assertEqual(r1["session_key"], "conv:df8b861b-7c47-44ba-8fe3-746d43a5fe40")
+
+            # After IDE + proxy restart: featured_plugins rotated and skills order reversed,
+            # but no real skill/tool/rule/workspace change -> must restore exact pinned systemInstruction!
+            store2 = PinnedSystemStore(store_path)
+            w2 = _make_wrapper(featured="plugin-b-rotated", reverse_skills=True)
+            r2 = store2.reconcile(w2, [{"role": "user", "parts": [{"text": "hello"}]}], strip_sig=[[], False, False, 120])
+            self.assertEqual(r2["action"], "restored")
+            self.assertEqual(r2["sys_hash"], r1["sys_hash"])
+            self.assertEqual(w2["systemInstruction"]["parts"][0]["text"], orig_si)
+
+            # User adds a skill -> must refresh pin!
+            w3 = _make_wrapper(featured="plugin-b-rotated", extra_skill=True)
+            r3 = store2.reconcile(w3, [{"role": "user", "parts": [{"text": "hello"}]}], strip_sig=[[], False, False, 120])
+            self.assertEqual(r3["action"], "refreshed")
+            self.assertIn("skills", r3["changed_groups"])
+            self.assertIn("newskill", w3["systemInstruction"]["parts"][0]["text"])
+
+            # User adds a tool -> must refresh pin!
+            w4 = _make_wrapper(featured="plugin-b-rotated", extra_skill=True, extra_tool=True)
+            r4 = store2.reconcile(w4, [{"role": "user", "parts": [{"text": "hello"}]}], strip_sig=[[], False, False, 120])
+            self.assertEqual(r4["action"], "refreshed")
+            self.assertIn("tools", r4["changed_groups"])
+
+    def test_pinned_system_store_falls_back_to_msg0_hash_when_no_conv_id(self) -> None:
+        from frostbyte.prompt_inspector import PinnedSystemStore
+
+        store = PinnedSystemStore(None)
+        w1 = {"systemInstruction": {"parts": [{"text": "<identity>A</identity>"}]}}
+        c1 = [{"role": "user", "parts": [{"text": "Initial prompt"}]}]
+        r1 = store.reconcile(w1, c1)
+        self.assertEqual(r1["action"], "pinned")
+        self.assertTrue(r1["session_key"].startswith("msg0:"))
+
+    def test_relocate_dynamic_system_blocks_moves_volatile_meta_to_tail(self) -> None:
+        from frostbyte.mitm_telemetry import hash_context_parts
+        from frostbyte.prompt_inspector import relocate_dynamic_system_blocks
+
+        def _make_dynamic_wrapper(ts: str, doc: str, line_no: int) -> tuple[dict, list]:
+            si_text = (
+                "<identity>\nYou are Antigravity.\n</identity>\n"
+                "<user_rules>\nKeep terse.\n</user_rules>\n"
+                "<featured_plugins>\n- Canva\n</featured_plugins>\n"
+                "<ADDITIONAL_METADATA>\n"
+                f"The current local time is: {ts}\n"
+                f"Active Document: {doc}\n"
+                f"Cursor is on line: {line_no}\n"
+                "</ADDITIONAL_METADATA>\n"
+            )
+            contents = [{"role": "user", "parts": [{"text": "Explain this file"}]}]
+            return {"systemInstruction": {"parts": [{"text": si_text}]}, "contents": contents}, contents
+
+        w1, c1 = _make_dynamic_wrapper("2026-12-03T19:00:00Z", "src/a.py", 10)
+        w2, c2 = _make_dynamic_wrapper("2026-12-03T19:05:00Z", "src/b.py", 42)
+        res1 = relocate_dynamic_system_blocks(w1, c1)
+        res2 = relocate_dynamic_system_blocks(w2, c2)
+
+        self.assertTrue(res1["relocated"])
+        self.assertTrue(res1["appended_to_tail"])
+        self.assertEqual(hash_context_parts(w1)["sys_hash"], hash_context_parts(w2)["sys_hash"])
+        self.assertNotIn("ADDITIONAL_METADATA", w1["systemInstruction"]["parts"][0]["text"])
+        self.assertIn("<identity>", w1["systemInstruction"]["parts"][0]["text"])
+        self.assertIn("Active Document: src/b.py", c2[0]["parts"][-1]["text"])
+        self.assertIn("<frostbyte_dynamic_context>", c2[0]["parts"][-1]["text"])
+
+    def test_compute_context_diff_and_catalog_store_records_cache_diffs(self) -> None:
+        from frostbyte.mitm_telemetry import hash_context_parts
+        from frostbyte.prompt_inspector import (
+            PromptCatalogStore,
+            compute_context_diff,
+            inspect_prompt_components,
+            load_prompt_catalog,
+        )
+
+        def _make_ctx_wrapper(*, extra_skill: bool = False, extra_tool: bool = False) -> dict:
+            skill_extra = "\n- newskill (C:/s/newskill/SKILL.md): Extra skill." if extra_skill else ""
+            tools = [{"name": "read_file", "description": "Read a file"}]
+            if extra_tool:
+                tools.append({"name": "extra_tool", "description": "Extra tool"})
+            return {
+                "systemInstruction": {
+                    "parts": [
+                        {
+                            "text": (
+                                "<identity>\nAntigravity\n</identity>\n"
+                                "<skills>\nAvailable skills:\n"
+                                "- caveman (C:/s/caveman/SKILL.md): Terse."
+                                + skill_extra
+                                + "\n</skills>\n"
+                            )
+                        }
+                    ]
+                },
+                "tools": [{"functionDeclarations": tools}],
+            }
+
+        w1 = _make_ctx_wrapper()
+        w2 = _make_ctx_wrapper(extra_skill=True, extra_tool=True)
+        cat1 = inspect_prompt_components(w1, [])
+        cat2 = inspect_prompt_components(w2, [])
+        p1 = hash_context_parts(w1)
+        p2 = hash_context_parts(w2)
+
+        snap1, diff1 = compute_context_diff(
+            None, w1, cat1, eff_sys_hash=p1["sys_hash"], eff_tools_hash=p1["tools_hash"], model="gemini-4"
+        )
+        self.assertIsNone(diff1)
+        snap2, diff2 = compute_context_diff(
+            snap1, w2, cat2, eff_sys_hash=p2["sys_hash"], eff_tools_hash=p2["tools_hash"], model="gemini-4"
+        )
+        self.assertIsNotNone(diff2)
+        assert diff2 is not None
+        self.assertTrue(diff2["sys_changed"])
+        self.assertTrue(diff2["tools_changed"])
+        self.assertIn("skill:newskill", diff2["added_ids"])
+        self.assertIn("tool:extra_tool", diff2["added_ids"])
+        self.assertTrue(diff2["sys_line_diff_sample"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp)
+            store = PromptCatalogStore(mitm_dir / "prompt_catalog.json")
+            store.observe(
+                cat2,
+                model="gemini-4",
+                raw_sys_hash=p2["sys_hash"],
+                raw_tools_hash=p2["tools_hash"],
+                eff_sys_hash=p2["sys_hash"],
+                eff_tools_hash=p2["tools_hash"],
+                chars_removed=0,
+                disabled_ids=[],
+                cache_diff=diff2,
+            )
+            loaded = load_prompt_catalog(mitm_dir)
+            self.assertEqual(len(loaded["cache_diffs"]), 1)
+            self.assertEqual(loaded["cache_diffs"][0]["new_tools_hash"], p2["tools_hash"])
+
 
 if __name__ == "__main__":
     unittest.main()

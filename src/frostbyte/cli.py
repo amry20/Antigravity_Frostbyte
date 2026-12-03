@@ -20,12 +20,15 @@ from .plugin_installer import (
     install_plugin,
     validate_plugin_dir,
 )
+from .refs import find_references
+from .repo_map import build_repo_map, check_repo_map, default_map_path
 from .runner import (
     condense_file,
     decode_command_b64,
     run_bypass_command,
     run_wrapped_command,
 )
+from .symbol_editor import edit_symbol
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -58,8 +61,46 @@ def _build_parser() -> argparse.ArgumentParser:
     p_read_mode = p_read.add_mutually_exclusive_group()
     p_read_mode.add_argument("--outline", action="store_true", help="List AST/structural symbol outline")
     p_read_mode.add_argument("--symbol", help="Extract a single symbol by name or Class.method")
+    p_read.add_argument(
+        "--signatures-only",
+        "--sig-only",
+        action="store_true",
+        dest="signatures_only",
+        help="Return only symbol signatures/lines (for --symbol or --outline)",
+    )
     p_read.add_argument("--max-bytes", type=int, help="Override max output bytes")
     p_read.add_argument("--sid", default="", help="Session ID for ledger")
+
+    p_refs = sub.add_parser("refs", help="Find bounded [def]/[ref] symbol occurrences across files")
+    p_refs.add_argument("symbol", help="Symbol name or Class.method")
+    p_refs.add_argument("path", nargs="?", default=".", help="File or directory to scan (default: .)")
+    p_refs.add_argument("--limit", type=int, default=20, help="Max matches to display (default: 20)")
+    p_refs.add_argument("--max-bytes", type=int, help="Override max output bytes")
+    p_refs.add_argument("--sid", default="", help="Session ID for ledger")
+
+    p_edit = sub.add_parser("edit", help="Edit a single symbol in place with syntax validation")
+    p_edit.add_argument("path", help="Path to file")
+    p_edit.add_argument("--symbol", required=True, help="Symbol name or Class.method to edit")
+    p_edit.add_argument("--content", help="Full replacement text for the symbol")
+    p_edit.add_argument("--file", dest="content_file", help="Read full replacement text from file")
+    p_edit.add_argument("--stdin", action="store_true", dest="from_stdin", help="Read replacement text from stdin")
+    p_edit.add_argument("--target", help="Exact substring inside the symbol to replace")
+    p_edit.add_argument("--replacement", help="Replacement string for --target")
+    p_edit.add_argument("--all", action="store_true", dest="replace_all", help="Replace all occurrences of --target inside symbol")
+    p_edit.add_argument("--dry-run", action="store_true", help="Validate and preview diff without writing file")
+    p_edit.add_argument("--diff", action="store_true", help="Include compact unified diff in output")
+    p_edit.add_argument("--sid", default="", help="Session ID for ledger")
+
+    p_map = sub.add_parser("map", help="Build or drift-check compact incremental repository symbol map")
+    p_map.add_argument("path", nargs="?", default=".", help="Workspace root directory (default: .)")
+    p_map.add_argument("--check", action="store_true", help="Check for drift against saved snapshot without rewriting")
+    p_map.add_argument("--refresh", action="store_true", help="Force full re-index of all files")
+    p_map.add_argument("--query", help="Filter map entries by path or symbol substring")
+    p_map.add_argument("--limit", type=int, default=40, help="Max files shown (default: 40)")
+    p_map.add_argument("--max-bytes", type=int, help="Override max output bytes")
+    p_map.add_argument("--map-file", help="Custom path for map snapshot JSON")
+    p_map.add_argument("--no-save", action="store_true", help="Do not write updated snapshot to disk")
+    p_map.add_argument("--sid", default="", help="Session ID for ledger")
 
     p_stats = sub.add_parser("stats", help="Show token savings aggregated from ledger")
     p_stats.add_argument("--top", type=int, default=10, help="Number of top commands to list")
@@ -157,9 +198,114 @@ def main(argv: list[str] | None = None) -> int:
             end_line=args.end,
             outline=args.outline,
             symbol=args.symbol,
+            signatures_only=args.signatures_only,
             max_bytes=args.max_bytes,
             session_id=args.sid,
         )
+        sys.stdout.write(output)
+        if output and not output.endswith("\n"):
+            sys.stdout.write("\n")
+        return exit_code
+
+    if args.subcommand == "refs":
+        eff_max = args.max_bytes if args.max_bytes and args.max_bytes > 0 else cfg.max_bytes
+        target_root = Path(args.path)
+        exit_code, output, raw_b, out_b, match_count = find_references(
+            args.symbol,
+            target_root,
+            limit=args.limit,
+            max_bytes=eff_max,
+            index_dir=cfg.symbol_index_dir,
+        )
+        if exit_code == 0 and raw_b > out_b:
+            SavingsLedger(cfg.ledger_path).record(
+                cmd=f"frostbyte refs {args.symbol}",
+                cwd=str(target_root.resolve() if target_root.is_dir() else target_root.resolve().parent),
+                raw_bytes=raw_b,
+                out_bytes=out_b,
+                est_tokens_saved=max(0, (raw_b - out_b) // 4),
+                exit_code=0,
+                cached=False,
+                strategy="refs_scan",
+                session_id=args.sid,
+            )
+        sys.stdout.write(output)
+        if output and not output.endswith("\n"):
+            sys.stdout.write("\n")
+        return exit_code
+
+    if args.subcommand == "edit":
+        content = args.content
+        if args.content_file:
+            cf = Path(args.content_file)
+            if not cf.is_file():
+                sys.stderr.write(f"frostbyte edit: --file not found: {cf}\n")
+                return 1
+            content = cf.read_text(encoding="utf-8", errors="replace")
+        elif args.from_stdin:
+            content = sys.stdin.read()
+        target_file = Path(args.path)
+        exit_code, output, raw_b, out_b = edit_symbol(
+            target_file,
+            args.symbol,
+            content=content,
+            target=args.target,
+            replacement=args.replacement,
+            replace_all=args.replace_all,
+            dry_run=args.dry_run,
+            show_diff=args.diff,
+            index_dir=cfg.symbol_index_dir,
+        )
+        if exit_code == 0 and not args.dry_run:
+            SavingsLedger(cfg.ledger_path).record(
+                cmd=f"frostbyte edit {target_file.name} --symbol {args.symbol}",
+                cwd=str(target_file.resolve().parent),
+                raw_bytes=raw_b,
+                out_bytes=out_b,
+                est_tokens_saved=max(0, (raw_b - out_b) // 4),
+                exit_code=0,
+                cached=False,
+                strategy="symbol_edit",
+                session_id=args.sid,
+            )
+        stream = sys.stdout if exit_code == 0 else sys.stderr
+        stream.write(output)
+        if output and not output.endswith("\n"):
+            stream.write("\n")
+        return exit_code
+
+    if args.subcommand == "map":
+        root = Path(args.path)
+        snap_path = Path(args.map_file) if args.map_file else default_map_path(cfg.map_dir, root)
+        if args.check:
+            exit_code, output, _ = check_repo_map(root, map_path=snap_path)
+            sys.stdout.write(output)
+            if output and not output.endswith("\n"):
+                sys.stdout.write("\n")
+            return exit_code
+        eff_max = args.max_bytes if args.max_bytes and args.max_bytes > 0 else max(cfg.max_bytes, 3072)
+        exit_code, output, raw_b, out_b, cache_status = build_repo_map(
+            root,
+            map_path=snap_path,
+            index_dir=cfg.symbol_index_dir,
+            query=args.query,
+            limit=args.limit,
+            max_bytes=eff_max,
+            refresh=args.refresh,
+            no_save=args.no_save,
+        )
+        if exit_code == 0 and raw_b > out_b:
+            SavingsLedger(cfg.ledger_path).record(
+                cmd=f"frostbyte map {root.resolve().name}",
+                cwd=str(root.resolve()),
+                raw_bytes=raw_b,
+                out_bytes=out_b,
+                est_tokens_saved=max(0, (raw_b - out_b) // 4),
+                exit_code=0,
+                cached=(cache_status == "hit"),
+                strategy=f"repo_map_{cache_status}",
+                session_id=args.sid,
+            )
         sys.stdout.write(output)
         if output and not output.endswith("\n"):
             sys.stdout.write("\n")

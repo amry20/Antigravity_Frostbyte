@@ -178,6 +178,7 @@ def condense_file(
     end_line: int | None = None,
     outline: bool = False,
     symbol: str | None = None,
+    signatures_only: bool = False,
     max_bytes: int | None = None,
     session_id: str = "",
 ) -> tuple[int, str]:
@@ -187,17 +188,26 @@ def condense_file(
 
     effective_max = max_bytes if max_bytes and max_bytes > 0 else config.max_bytes
     if symbol or outline:
-        sym_budget = max_bytes if max_bytes and max_bytes > 0 else max(effective_max, 4096)
+        sym_budget = max_bytes if max_bytes and max_bytes > 0 else max(effective_max, 16384)
         if symbol:
             code, output, raw_b, out_b, cache_hit = extract_symbol(
-                path, symbol, index_dir=config.symbol_index_dir, max_bytes=sym_budget
+                path,
+                symbol,
+                index_dir=config.symbol_index_dir,
+                max_bytes=sym_budget,
+                signatures_only=signatures_only,
             )
-            flag, kind = "--symbol", "symbol"
+            flag = "--symbol --signatures-only" if signatures_only else "--symbol"
+            kind = "symbol_sig" if signatures_only else "symbol"
         else:
             code, output, raw_b, out_b, cache_hit = format_outline(
-                path, index_dir=config.symbol_index_dir, max_bytes=sym_budget
+                path,
+                index_dir=config.symbol_index_dir,
+                max_bytes=sym_budget,
+                signatures_only=signatures_only,
             )
-            flag, kind = "--outline", "outline"
+            flag = "--outline --signatures-only" if signatures_only else "--outline"
+            kind = "outline_sig" if signatures_only else "outline"
         if code == 0:
             SavingsLedger(config.ledger_path).record(
                 cmd=f"frostbyte read {path.name} {flag}",
@@ -218,6 +228,8 @@ def condense_file(
         s = max(1, start_line or 1)
         e = min(len(lines), end_line or len(lines))
         content = "\n".join(lines[s - 1 : e])
+        if not (max_bytes and max_bytes > 0):
+            effective_max = max(effective_max, 16384)
     result = condense_with_optional_llm(
         content,
         cmd=f"read {path}",

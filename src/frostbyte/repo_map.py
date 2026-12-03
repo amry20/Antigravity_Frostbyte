@@ -1,0 +1,321 @@
+"""Drift-checked incremental repository symbol map for cold-start token savings."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .refs import SKIP_DIRS
+from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
+
+_MAX_MAP_FILE_BYTES = 1_048_576  # 1 MiB
+
+
+@dataclass(frozen=True)
+class DriftReport:
+    """Result of comparing workspace files against saved repo map snapshot."""
+
+    status: str  # "fresh", "drifted", "missing"
+    added: tuple[str, ...]
+    modified: tuple[str, ...]
+    deleted: tuple[str, ...]
+    total_files: int
+    total_symbols: int
+    map_hash: str
+
+
+def default_map_path(map_dir: Path, root: Path) -> Path:
+    resolved = str(root.resolve())
+    key = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return map_dir / f"{key}.json"
+
+
+def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
+    items: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git"))
+        for fname in sorted(filenames):
+            p = Path(dirpath) / fname
+            if p.suffix.lower() not in _CODE_EXT_LANG:
+                continue
+            try:
+                rel = str(p.relative_to(root)).replace("\\", "/")
+            except ValueError:
+                rel = str(p).replace("\\", "/")
+            items.append((rel, p))
+    items.sort(key=lambda pair: pair[0])
+    return items
+
+
+def _load_snapshot(map_path: Path) -> dict[str, Any] | None:
+    if not map_path.is_file():
+        return None
+    try:
+        data = json.loads(map_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _save_snapshot(map_path: Path, payload: dict[str, Any]) -> None:
+    try:
+        map_path.parent.mkdir(parents=True, exist_ok=True)
+        map_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _summarize_file_symbols(symbols: list[dict[str, Any]], max_items: int = 6) -> str:
+    if not symbols:
+        return "(no symbols)"
+    top = [s for s in symbols if "." not in str(s.get("qualname", ""))]
+    if not top:
+        top = symbols
+    child_counts: dict[str, int] = {}
+    for s in symbols:
+        q = str(s.get("qualname", ""))
+        if "." in q:
+            parent = q.split(".", 1)[0]
+            child_counts[parent] = child_counts.get(parent, 0) + 1
+
+    labels: list[str] = []
+    for s in top[:max_items]:
+        q = str(s.get("qualname", ""))
+        if s.get("kind") == "class" and child_counts.get(q, 0) > 0:
+            labels.append(f"{q}({child_counts[q]}m)")
+        else:
+            labels.append(q)
+    extra = len(top) - len(labels)
+    if extra > 0:
+        labels.append(f"+{extra}")
+    return ", ".join(labels)
+
+
+def _compute_map_hash(files_dict: dict[str, dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(files_dict):
+        entry = files_dict[rel]
+        h.update(f"{rel}:{entry.get('sha256', '')}\n".encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+def check_repo_map(
+    root: Path,
+    *,
+    map_path: Path,
+) -> tuple[int, str, DriftReport]:
+    """Compare current workspace files against saved snapshot without rewriting it."""
+    if not root.is_dir():
+        msg = f"frostbyte map: directory not found: {root}"
+        rep = DriftReport("missing", (), (), (), 0, 0, "")
+        return 1, msg, rep
+
+    snap = _load_snapshot(map_path)
+    if snap is None:
+        msg = f"[frostbyte map: missing snapshot for {root.name} (run `frostbyte map` to build)]"
+        rep = DriftReport("missing", (), (), (), 0, 0, "")
+        return 1, msg, rep
+
+    prev_files: dict[str, dict[str, Any]] = snap["files"]
+    current = _iter_code_files(root)
+    seen: set[str] = set()
+    added: list[str] = []
+    modified: list[str] = []
+
+    for rel, fpath in current:
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        if st.st_size > _MAX_MAP_FILE_BYTES:
+            continue
+        seen.add(rel)
+        prev = prev_files.get(rel)
+        if prev is None:
+            added.append(rel)
+            continue
+        if prev.get("size") == st.st_size and prev.get("mtime_ns") == st.st_mtime_ns:
+            continue
+        try:
+            sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if sha != prev.get("sha256"):
+            modified.append(rel)
+
+    deleted = sorted(rel for rel in prev_files if rel not in seen)
+    total_symbols = sum(len(v.get("symbols", [])) for v in prev_files.values())
+    map_hash = str(snap.get("map_hash") or _compute_map_hash(prev_files))
+
+    if not added and not modified and not deleted:
+        rep = DriftReport("fresh", (), (), (), len(prev_files), total_symbols, map_hash)
+        msg = f"[frostbyte map: fresh ({len(prev_files)} files, {total_symbols} symbols, hash={map_hash})]"
+        return 0, msg, rep
+
+    rep = DriftReport(
+        "drifted",
+        tuple(added),
+        tuple(modified),
+        tuple(deleted),
+        len(seen),
+        total_symbols,
+        map_hash,
+    )
+    lines = [
+        f"[frostbyte map: drifted (+{len(added)} ~{len(modified)} -{len(deleted)}, run `frostbyte map` to refresh)]"
+    ]
+    for prefix, bucket in (("+ added", added), ("~ modified", modified), ("- deleted", deleted)):
+        if bucket:
+            preview = ", ".join(bucket[:10])
+            extra = f" (+{len(bucket) - 10} more)" if len(bucket) > 10 else ""
+            lines.append(f"{prefix}: {preview}{extra}")
+    return 1, "\n".join(lines), rep
+
+
+def build_repo_map(
+    root: Path,
+    *,
+    map_path: Path,
+    index_dir: Path | None = None,
+    query: str | None = None,
+    limit: int = 40,
+    max_bytes: int = 3072,
+    refresh: bool = False,
+    no_save: bool = False,
+) -> tuple[int, str, int, int, str]:
+    """Incrementally build/refresh repo map and render compact cold-start overview.
+
+    Returns (exit_code, output, raw_bytes, out_bytes, cache_status).
+    """
+    if not root.is_dir():
+        msg = f"frostbyte map: directory not found: {root}"
+        return 1, msg, 0, len(msg.encode("utf-8")), "miss"
+
+    snap = None if refresh else _load_snapshot(map_path)
+    prev_files: dict[str, dict[str, Any]] = snap["files"] if snap else {}
+
+    current = _iter_code_files(root)
+    new_files: dict[str, dict[str, Any]] = {}
+    drifted_count = 0
+    reused_count = 0
+
+    for rel, fpath in current:
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        if st.st_size > _MAX_MAP_FILE_BYTES:
+            continue
+
+        prev = prev_files.get(rel)
+        if (
+            not refresh
+            and prev is not None
+            and prev.get("size") == st.st_size
+            and prev.get("mtime_ns") == st.st_mtime_ns
+        ):
+            new_files[rel] = prev
+            reused_count += 1
+            continue
+
+        try:
+            idx = get_or_build_index(fpath, index_dir=index_dir)
+        except OSError:
+            continue
+
+        if prev is None or prev.get("sha256") != idx.sha256:
+            drifted_count += 1
+        else:
+            reused_count += 1
+
+        new_files[rel] = {
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": idx.sha256,
+            "lang": idx.lang,
+            "line_count": idx.line_count,
+            "raw_bytes": idx.raw_bytes,
+            "symbols": [
+                {"qualname": s.qualname, "kind": s.kind, "start_line": s.start_line}
+                for s in idx.symbols
+            ],
+        }
+
+    deleted_count = sum(1 for rel in prev_files if rel not in new_files)
+    drifted_total = drifted_count + deleted_count
+    map_hash = _compute_map_hash(new_files)
+
+    if not no_save and (snap is None or drifted_total > 0 or refresh):
+        _save_snapshot(
+            map_path,
+            {
+                "root": str(root.resolve()),
+                "map_hash": map_hash,
+                "files": new_files,
+            },
+        )
+
+    if snap is None or refresh:
+        cache_status = "miss"
+    elif drifted_total == 0:
+        cache_status = "hit"
+    else:
+        cache_status = "partial"
+
+    total_files = len(new_files)
+    total_symbols = sum(len(v.get("symbols", [])) for v in new_files.values())
+    total_raw_bytes = sum(int(v.get("raw_bytes", 0)) for v in new_files.values())
+
+    q = (query or "").strip().lower()
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for rel in sorted(new_files):
+        entry = new_files[rel]
+        if q:
+            in_path = q in rel.lower()
+            in_syms = any(q in str(s.get("qualname", "")).lower() for s in entry.get("symbols", []))
+            if not in_path and not in_syms:
+                continue
+        entries.append((rel, entry))
+
+    if not entries:
+        msg = f"[frostbyte map: {root.name or str(root)} (0/{total_files} files matched query '{query}')]"
+        return 0, msg, total_raw_bytes, len(msg.encode("utf-8")), cache_status
+
+    cap = max(1, limit)
+    budget = max(512, max_bytes)
+    header_probe = (
+        f"[frostbyte map: {root.name or str(root)} ({len(entries)}/{total_files} files, "
+        f"{total_symbols} symbols, drifted={drifted_total}, cache={cache_status}, hash={map_hash}, ~999999 tokens saved)]"
+    )
+    footer_probe = f"\n… +{len(entries)} more files omitted (use --query, --limit, or --max-bytes)"
+    avail = budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16
+
+    rows: list[str] = []
+    running = 0
+    for rel, entry in entries[:cap]:
+        sym_summary = _summarize_file_symbols(entry.get("symbols", []))
+        row = f"{rel} ({entry.get('line_count', 0)}L): {sym_summary}"
+        row_b = len((row + "\n").encode("utf-8"))
+        if rows and running + row_b > avail:
+            break
+        rows.append(row)
+        running += row_b
+
+    shown = len(rows)
+    omitted = len(entries) - shown
+    est_saved = max(0, (total_raw_bytes - (running + len(header_probe.encode("utf-8")))) // 4)
+    header = (
+        f"[frostbyte map: {root.name or str(root)} ({shown}/{total_files} files, "
+        f"{total_symbols} symbols, drifted={drifted_total}, cache={cache_status}, hash={map_hash}, ~{est_saved} tokens saved)]"
+    )
+    parts = [header, *rows]
+    if omitted > 0:
+        parts.append(f"… +{omitted} more files omitted (use --query, --limit, or --max-bytes)")
+    output = "\n".join(parts)
+    return 0, output, total_raw_bytes, len(output.encode("utf-8")), cache_status

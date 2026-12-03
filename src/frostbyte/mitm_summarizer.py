@@ -38,24 +38,29 @@ DEFAULT_TAIL_KEEP = 8
 DEFAULT_MIN_MESSAGES = 14
 DEFAULT_MIN_CHARS = 14_000
 DEFAULT_TAIL_PARTS = 2
-DEFAULT_EXTEND_MIN = 14
-DEFAULT_EXTEND_MIN_CHARS = 36_000  # minimum raw delta chars (~9k tokens) before invalidating frozen prefix cache
-DEFAULT_EXTEND_FORCE_CHARS = 72_000  # force boundary extension when delta chars grow past ~18k tokens
+DEFAULT_EXTEND_MIN = 20
+DEFAULT_EXTEND_MIN_CHARS = 56_000  # minimum rewritable delta chars (~14k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_FORCE_CHARS = 140_000  # force boundary extension when rewritable delta chars grow past ~35k tokens
 DEFAULT_TAIL_EAGER_MIN_CHARS = 0  # disabled by default: rewriting sent tail msgs busts Gemini prefix cache (~10x net loss)
-DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 8_000  # minimum actual chars removed (~2k tok) to justify a non-compact cache bust
+DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 16_000  # minimum actual chars removed (~4k tok) to justify a non-compact cache bust
 DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 600  # preserve more context for file-read tools to avoid re-reads
 DEFAULT_CALL_ARG_BUDGET = 200  # max chars per string arg inside unsigned functionCall.args
 DEFAULT_CALL_CONTENT_BUDGET = 300  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
+DEFAULT_MODEL_CONDENSE_MIN_CHARS = 2_500
+DEFAULT_MODEL_CONDENSE_BUDGET = 900
+MODEL_CONDENSE_MARKER = "[frostbyte condensed prior reply"
 COMPACT_FORMAT_VERSION = "v2.1"
-DEFAULT_COMPACT_MIN_MESSAGES = 28
-DEFAULT_COMPACT_MIN_CHARS = 80_000
-DEFAULT_COMPACT_SUMMARY_BUDGET = 5_000
+DEFAULT_COMPACT_MIN_MESSAGES = 48
+DEFAULT_COMPACT_MIN_CHARS = 240_000
+DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
+DEFAULT_COMPACT_KEEP_RECENT_TURNS = 3
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
+_PRESEND_CONDENSE_TOOL_NAMES = _EAGER_RESPONSE_TOOL_NAMES | frozenset({"grep_search", "find_by_name", "list_dir"})
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
 _CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
 _CALL_ARG_CONTENT_KEYS = frozenset({"content"})
@@ -262,6 +267,40 @@ def _default_condense(text: str, max_bytes: int) -> str:
 
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_immutable_part(part: Any, *, drop_old_thoughts: bool = False) -> bool:
+    """Return True if _summarize_part passes this part through verbatim."""
+    if not isinstance(part, dict):
+        return False
+    if part.get("thoughtSignature"):
+        return True
+    if part.get("inlineData") is not None or part.get("fileData") is not None:
+        return True
+    if part.get("thought") and not drop_old_thoughts:
+        return True
+    fc = part.get("functionCall")
+    if isinstance(fc, dict) and "thoughtSignature" in fc:
+        return True
+    return False
+
+
+def _rewritable_chars(messages: list[Any], *, drop_old_thoughts: bool = False) -> int:
+    """Character count of messages excluding immutable parts (e.g. thoughtSignature)."""
+    total = 0
+    for msg in messages:
+        raw = len(_dumps(msg))
+        if isinstance(msg, dict):
+            parts = msg.get("parts")
+            if isinstance(parts, list):
+                imm = sum(
+                    len(_dumps(p))
+                    for p in parts
+                    if _is_immutable_part(p, drop_old_thoughts=drop_old_thoughts)
+                )
+                raw = max(0, raw - imm)
+        total += raw
+    return total
 
 
 def prefix_hashes(messages: list[Any], *, seed: bytes = b"") -> list[str]:
@@ -770,9 +809,19 @@ def summarize_segment(
             if not isinstance(p, dict):
                 new_parts.append(p)
                 continue
-            if drop_old_thoughts and _is_droppable_unsigned_thought(p):
-                dropped_thought = True
-                continue
+            if drop_old_thoughts:
+                if _is_droppable_unsigned_thought(p):
+                    dropped_thought = True
+                    continue
+                if (
+                    "functionCall" not in p
+                    and "functionResponse" not in p
+                    and ("thoughtSignature" in p or "thought_signature" in p)
+                ):
+                    if p.get("thought"):
+                        dropped_thought = True
+                        continue
+                    p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
             dedup_hit = resp_targets.get((m_idx, p_idx))
             if dedup_hit is not None and isinstance(p.get("functionResponse"), dict):
                 label, ref_label, orig_bytes = dedup_hit
@@ -888,6 +937,177 @@ class FrozenPrefixStore:
         tmp.replace(self.path)
 
 
+class ModelSummaryStore:
+    """Persisted LRU store of pre-send condensed model replies (cache_key -> text)."""
+
+    def __init__(self, path: Path | None = None, max_entries: int = 256) -> None:
+        self.path = path
+        self.max_entries = max(16, int(max_entries))
+        self._data: OrderedDict[str, str] = OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and v:
+                    self._data[k] = v
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+
+    def get(self, key: str) -> str | None:
+        val = self._data.get(key)
+        if val is not None:
+            self._data.move_to_end(key)
+        return val
+
+    def put(self, key: str, summary: str) -> None:
+        if not key or not summary:
+            return
+        if self._data.get(key) == summary:
+            self._data.move_to_end(key)
+            return
+        self._data[key] = summary
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(dict(self._data), ensure_ascii=False, separators=(",", ":"))
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(self.path)
+
+
+def model_reply_cache_key(raw_text: str, budget: int) -> str:
+    """Deterministic key for a raw model text part and target summary budget."""
+    h = hashlib.sha256()
+    h.update(f"model_presend:v1:{int(budget)}:".encode("utf-8"))
+    h.update(raw_text.encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _extract_prev_user_context(contents: list[Any], model_idx: int, max_chars: int = 600) -> str:
+    for j in range(model_idx - 1, -1, -1):
+        msg = contents[j]
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        texts: list[str] = []
+        for p in msg.get("parts") or []:
+            if not isinstance(p, dict) or p.get("thought"):
+                continue
+            t = p.get("text")
+            if isinstance(t, str) and t.strip():
+                cleaned = _clean_user_request_text(t)
+                if cleaned:
+                    texts.append(cleaned)
+        if texts:
+            joined = "\n".join(texts).strip()
+            return joined[:max_chars]
+        break
+    return ""
+
+
+def build_model_reply_condense_prompt(
+    reply_text: str,
+    *,
+    budget: int = DEFAULT_MODEL_CONDENSE_BUDGET,
+    prev_user_text: str = "",
+) -> str:
+    """Build a focused prompt to summarize a prior assistant reply without losing continuity."""
+    budget = max(300, int(budget))
+    max_input = 36_000
+    src = reply_text.strip()
+    if len(src) > max_input:
+        head = int(max_input * 0.6)
+        tail = max_input - head - 48
+        src = src[:head] + "\n...[middle omitted]...\n" + src[-tail:]
+    ctx_block = f"Preceding user prompt (context):\n{prev_user_text.strip()}\n\n" if prev_user_text.strip() else ""
+    return (
+        f"Compress the assistant's prior reply below into a crisp, faithful summary strictly under {budget} characters.\n"
+        "Preserve verbatim: exact file paths, symbol/function/class names, line numbers, error messages, config keys/values, "
+        "metrics/numbers, code changes/commands executed, final conclusions/answers, and open next steps or questions.\n"
+        "Keep it coherent so follow-up turns continue seamlessly without contradicting or forgetting what was answered.\n"
+        "Strip filler, repetition, and decorative prose. Output ONLY the compressed summary text.\n\n"
+        f"{ctx_block}"
+        f"Assistant reply to compress ({len(reply_text)} chars):\n{src}"
+    )
+
+
+def condense_model_reply_deterministic(text: str, *, budget: int = DEFAULT_MODEL_CONDENSE_BUDGET) -> str:
+    """Zero-token deterministic fallback summary for an oversized model reply."""
+    budget = max(300, int(budget))
+    out = select_key_lines(text, budget).strip()
+    if not out:
+        out = text.strip()
+    if len(out) > budget:
+        head = max(120, int(budget * 0.65))
+        tail = max(80, budget - head - 16)
+        out = out[:head].rstrip() + "\n...[trimmed]...\n" + out[-tail:].lstrip()
+    return out
+
+
+def wrap_condensed_model_reply(raw_text: str, summary_body: str) -> str:
+    """Wrap a condensed model reply with a compact header that prevents re-condensation."""
+    body = summary_body.strip()
+    return f"{MODEL_CONDENSE_MARKER}: {len(raw_text)}->{len(body)} chars]\n{body}"
+
+
+def find_condensable_model_parts(
+    contents: list[Any],
+    *,
+    min_chars: int,
+    budget: int,
+    model_summary_store: ModelSummaryStore | None = None,
+) -> list[dict[str, Any]]:
+    """Return uncached frontier model text parts eligible for pre-send condensation."""
+    if min_chars <= 0 or not isinstance(contents, list) or len(contents) < 3:
+        return []
+    frontier_start = max(0, len(contents) - 2)
+    items: list[dict[str, Any]] = []
+    for idx in range(frontier_start, len(contents)):
+        msg = contents[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "model":
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        prev_user = _extract_prev_user_context(contents, idx)
+        for p_idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if (
+                part.get("thought")
+                or "functionCall" in part
+                or "functionResponse" in part
+                or part.get("inlineData") is not None
+                or part.get("fileData") is not None
+            ):
+                continue
+            raw_text = part.get("text")
+            if not isinstance(raw_text, str) or len(raw_text) < min_chars:
+                continue
+            if MODEL_CONDENSE_MARKER in raw_text[:80]:
+                continue
+            ckey = model_reply_cache_key(raw_text, budget)
+            if model_summary_store is not None and model_summary_store.get(ckey) is not None:
+                continue
+            items.append({
+                "msg_idx": idx,
+                "part_idx": p_idx,
+                "cache_key": ckey,
+                "raw_text": raw_text,
+                "prev_user_text": prev_user,
+            })
+    return items
+
+
 def measure_contents_breakdown(contents: list[Any]) -> dict[str, int]:
     """Measure wire character breakdown across thought signatures, thoughts, calls, responses, and text."""
     stats = {
@@ -945,30 +1165,20 @@ def is_fresh_user_text_turn(msg: Any) -> bool:
     return has_text
 
 
-def is_complete_compaction_boundary(contents: list[Any]) -> bool:
-    """Require a finished model answer and paired tool calls before a new user turn."""
-    if len(contents) < 3 or not is_fresh_user_text_turn(contents[-1]):
+def _has_function_response(msg: Any) -> bool:
+    """Return True iff msg contains at least one functionResponse part (any role)."""
+    if not isinstance(msg, dict):
         return False
-    previous = contents[-2]
-    if not isinstance(previous, dict) or previous.get("role") != "model":
-        return False
-    final_parts = previous.get("parts")
-    if not isinstance(final_parts, list) or not any(
-        isinstance(part, dict)
-        and not part.get("thought")
-        and isinstance(part.get("text"), str)
-        and part["text"].strip()
-        for part in final_parts
-    ):
-        return False
-    if any(
-        isinstance(part, dict) and ("functionCall" in part or "functionResponse" in part)
-        for part in final_parts
-    ):
-        return False
+    parts = msg.get("parts")
+    return isinstance(parts, list) and any(
+        isinstance(p, dict) and "functionResponse" in p for p in parts
+    )
 
+
+def _all_tool_calls_balanced(messages: list[Any]) -> bool:
+    """Return True iff every functionCall in ``messages`` is matched by a subsequent functionResponse."""
     pending: list[tuple[str, str]] = []
-    for msg in contents[:-1]:
+    for msg in messages:
         if not isinstance(msg, dict):
             return False
         parts = msg.get("parts")
@@ -1000,6 +1210,116 @@ def is_complete_compaction_boundary(contents: list[Any]) -> bool:
                     return False
                 pending.pop(match)
     return not pending
+
+
+def is_complete_compaction_boundary(contents: list[Any]) -> bool:
+    """Require a finished model answer and paired tool calls before a new user turn."""
+    if len(contents) < 3 or not is_fresh_user_text_turn(contents[-1]):
+        return False
+    previous = contents[-2]
+    if not isinstance(previous, dict) or previous.get("role") != "model":
+        return False
+    final_parts = previous.get("parts")
+    if not isinstance(final_parts, list) or not any(
+        isinstance(part, dict)
+        and not part.get("thought")
+        and isinstance(part.get("text"), str)
+        and part["text"].strip()
+        for part in final_parts
+    ):
+        return False
+    if any(
+        isinstance(part, dict) and ("functionCall" in part or "functionResponse" in part)
+        for part in final_parts
+    ):
+        return False
+    return _all_tool_calls_balanced(contents[:-1])
+
+
+_USER_REQ_TAG_RE = re.compile(r"(?is)<USER_REQUEST>(.*?)</USER_REQUEST>")
+_ADDITIONAL_META_RE = re.compile(r"(?is)<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|\Z)")
+_SYSTEM_MSG_BLOCK_RE = re.compile(r"(?is)<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)")
+_SYSTEM_MSG_PREAMBLE_RE = re.compile(
+    r"(?im)^The following is a <SYSTEM_MESSAGE> not actually sent by the user\..*$"
+)
+_IDE_STATE_LINE_RE = re.compile(
+    r"(?im)^(?:"
+    r"The current local time is:.*"
+    r"|The user's current state is as follows:\s*"
+    r"|Active Document:.*"
+    r"|Cursor is on line:.*"
+    r"|Selected text:.*"
+    r"|</?(?:USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE)>\s*"
+    r")$"
+)
+_MODEL_SETTING_NOTICE_RE = re.compile(
+    r"(?is)The user changed setting `Model Selection`.*?exact string\."
+)
+
+
+def _clean_user_request_text(text: str) -> str:
+    """Strip IDE XML wrappers and cursor metadata so user intent survives compaction."""
+    if not text:
+        return ""
+    cleaned = _ADDITIONAL_META_RE.sub("", text)
+    cleaned = _SYSTEM_MSG_BLOCK_RE.sub("", cleaned)
+    cleaned = _SYSTEM_MSG_PREAMBLE_RE.sub("", cleaned)
+    cleaned = _MODEL_SETTING_NOTICE_RE.sub("", cleaned)
+    req_matches = [m.strip() for m in _USER_REQ_TAG_RE.findall(cleaned) if m.strip()]
+    if req_matches:
+        cleaned = "\n".join(req_matches)
+    lines = [
+        ln.strip()
+        for ln in cleaned.splitlines()
+        if ln.strip() and not _IDE_STATE_LINE_RE.match(ln.strip())
+    ]
+    return "\n".join(lines).strip()
+
+
+def _find_compaction_target(
+    contents: list[Any],
+    keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
+) -> int:
+    """Pick the compaction split boundary before ``contents[-1]``.
+
+    When ``keep_recent_turns > 0``, walks backward from ``len(contents) - 2`` to
+    keep the latest ``N`` completed fresh user Q&A turns verbatim in the tail.
+    Also handles consecutive trailing fresh user messages (e.g. user prompt
+    followed by an injected ``<SYSTEM_MESSAGE>``) by anchoring at the first
+    user message after the completed model turn.
+    """
+    n = len(contents)
+    if n < 3:
+        return 0
+    keep = max(0, int(keep_recent_turns))
+
+    if is_complete_compaction_boundary(contents):
+        if keep == 0:
+            return n - 1
+        start_idx = n - 2
+    elif is_fresh_user_text_turn(contents[-1]):
+        anchor = 0
+        for idx in range(n - 2, 0, -1):
+            if not is_fresh_user_text_turn(contents[idx]):
+                break
+            if is_complete_compaction_boundary(contents[: idx + 1]):
+                anchor = idx
+                break
+        if anchor == 0:
+            return 0
+        if keep == 0:
+            return anchor
+        start_idx = anchor - 1
+    else:
+        return 0
+
+    valid: list[int] = []
+    for idx in range(start_idx, 0, -1):
+        if is_fresh_user_text_turn(contents[idx]) and is_complete_compaction_boundary(contents[: idx + 1]):
+            valid.append(idx)
+            if len(valid) >= keep:
+                return valid[-1]
+    return valid[-1] if valid else 0
 
 
 def _epoch_cache_key(
@@ -1054,6 +1374,60 @@ def _format_write_anchor(tool_name: str, path: str, args: dict[str, Any]) -> str
     return f"- `{path}` ({tool_name}, {len(lines)}L/{raw_bytes}B sha256:{sha8}) | `{preview}`"
 
 
+def _format_call_preview(name: str, args: dict[str, Any], max_len: int = 120) -> str:
+    if not args:
+        return f"{name}()"
+    preferred = (
+        "Path", "path", "TargetFile", "AbsolutePath", "file",
+        "CommandLine", "command", "cmd", "script",
+        "Query", "query", "Pattern", "pattern", "SearchPath",
+        "ToolName", "ServerName", "Url", "url", "Description", "Role",
+    )
+    parts: list[str] = []
+    seen_keys: set[str] = set()
+    for key in preferred:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            seen_keys.add(key)
+            parts.append(f"{key}={_WS_RE.sub(' ', val.strip())[:70]}")
+            if len(parts) >= 2:
+                break
+    if not parts:
+        for key, val in args.items():
+            if key in seen_keys:
+                continue
+            if isinstance(val, str) and val.strip():
+                parts.append(f"{key}={_WS_RE.sub(' ', val.strip())[:70]}")
+                break
+            if isinstance(val, (int, float, bool)):
+                parts.append(f"{key}={val}")
+                break
+    joined = ", ".join(parts)
+    if len(joined) > max_len:
+        joined = joined[: max(0, max_len - 1)] + "…"
+    return f"{name}({joined})"
+
+
+def _extract_compact_body(messages: list[Any]) -> str:
+    """Extract the body of a stored compaction pair, stripping header & boilerplate."""
+    if not messages or not isinstance(messages[0], dict):
+        return ""
+    parts = messages[0].get("parts") or []
+    txt = "\n".join(
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+    ).strip()
+    if not txt:
+        return ""
+    lines = txt.splitlines()
+    if lines and lines[0].startswith("[FROSTBYTE_AUTO_COMPACT"):
+        lines = lines[1:]
+    if lines and lines[0].startswith("Earlier turns were deterministically compacted"):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
 def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
     """Collect deterministic signals from a completed history segment for compaction."""
     user_requests: list[str] = []
@@ -1062,7 +1436,10 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
     reads_seen: set[str] = set()
     pending_cmds: dict[str, str] = {}
     pending_cmd_queue: list[str] = []
+    pending_tools: dict[str, str] = {}
+    pending_tool_queue: list[str] = []
     commands: list[tuple[str, str]] = []
+    tool_outcomes: list[tuple[str, str]] = []
     assistant_conclusions: list[str] = []
 
     for msg in segment:
@@ -1077,9 +1454,14 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                 p["text"].strip() for p in parts
                 if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str) and p["text"].strip()
             )
-            if txt:
-                user_requests.append(select_key_lines(txt, 260))
+            cleaned_req = _clean_user_request_text(txt)
+            if cleaned_req:
+                user_requests.append(select_key_lines(cleaned_req, 360))
             continue
+
+        has_tool_call = any(isinstance(p, dict) and "functionCall" in p for p in parts)
+        has_tool_resp = _has_function_response(msg)
+        model_text_parts: list[str] = []
 
         for part in parts:
             if not isinstance(part, dict):
@@ -1088,16 +1470,19 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
             if isinstance(fc, dict):
                 name = str(fc.get("name", ""))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                call_id = fc.get("id")
                 if name in _WRITE_TOOL_NAMES:
                     path = _extract_path_from_args(args)
                     if path:
                         writes.pop(path, None)
                         writes[path] = _format_write_anchor(name, path, args)
+                    label = _format_call_preview(name, args)
                 elif name in _READ_TOOL_NAMES:
                     path = _extract_path_from_args(args)
                     if path and path not in reads_seen:
                         reads_seen.add(path)
                         reads.append(path)
+                    label = _format_call_preview(name, args)
                 elif name in _EAGER_RESPONSE_TOOL_NAMES:
                     cmd = ""
                     for ck in ("CommandLine", "command", "cmd", "script"):
@@ -1105,20 +1490,26 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                         if isinstance(cv, str) and cv.strip():
                             cmd = _WS_RE.sub(" ", cv.strip())[:140]
                             break
-                    call_id = fc.get("id")
                     if isinstance(call_id, str) and call_id:
                         pending_cmds[call_id] = cmd or name
                     else:
                         pending_cmd_queue.append(cmd or name)
+                    continue
+                else:
+                    label = _format_call_preview(name, args)
+                if isinstance(call_id, str) and call_id:
+                    pending_tools[call_id] = label
+                else:
+                    pending_tool_queue.append(label)
                 continue
 
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 name = str(fr.get("name", ""))
+                call_id = fr.get("id")
                 if name in _EAGER_RESPONSE_TOOL_NAMES:
                     resp_text = _extract_response_text(fr.get("response"), budget=260)
                     out_summary = select_key_lines(resp_text, 260) if resp_text else "(empty)"
-                    call_id = fr.get("id")
                     if isinstance(call_id, str) and call_id in pending_cmds:
                         cmd_label = pending_cmds.pop(call_id)
                     elif pending_cmd_queue:
@@ -1126,18 +1517,43 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                     else:
                         cmd_label = name
                     commands.append((cmd_label, _WS_RE.sub(" ", out_summary.strip())[:240]))
+                else:
+                    if isinstance(call_id, str) and call_id in pending_tools:
+                        tool_label = pending_tools.pop(call_id)
+                    elif pending_tool_queue:
+                        tool_label = pending_tool_queue.pop(0)
+                    else:
+                        tool_label = name
+                    resp_text = _extract_response_text(fr.get("response"), budget=260)
+                    if name in _READ_TOOL_NAMES or name in _WRITE_TOOL_NAMES:
+                        if resp_text and _ERROR_SIGNAL_RE.search(resp_text):
+                            err_summary = select_key_lines(resp_text, 200)
+                            tool_outcomes.append((tool_label, _WS_RE.sub(" ", err_summary.strip())[:200]))
+                    else:
+                        out_summary = select_key_lines(resp_text, 220) if resp_text else "(empty)"
+                        tool_outcomes.append((tool_label, _WS_RE.sub(" ", out_summary.strip())[:220]))
                 continue
 
-            if role == "model" and not part.get("thought") and isinstance(part.get("text"), str):
+            if (
+                role == "model"
+                and not has_tool_call
+                and not has_tool_resp
+                and not part.get("thought")
+                and isinstance(part.get("text"), str)
+            ):
                 txt = part["text"].strip()
                 if txt:
-                    assistant_conclusions.append(select_key_lines(txt, 500))
+                    model_text_parts.append(txt)
+
+        if model_text_parts:
+            assistant_conclusions.append(select_key_lines("\n".join(model_text_parts), 750))
 
     return {
         "user_requests": user_requests,
         "writes": list(writes.values()),
         "reads": reads,
         "commands": commands,
+        "tool_outcomes": tool_outcomes,
         "assistant_conclusions": assistant_conclusions,
     }
 
@@ -1166,15 +1582,19 @@ def build_compaction_pair(
     segment: list[Any],
     *,
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+    single_user_message: bool = False,
+    prior_summary: str | None = None,
+    raw_segment: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Deterministically compact completed history into a clean (user, model) pair within budget."""
     budget = max(512, int(budget))
-    breakdown = measure_contents_breakdown(segment)
+    stats_segment = raw_segment if raw_segment is not None else segment
+    breakdown = measure_contents_breakdown(stats_segment)
     signals = _extract_compact_signals(segment)
 
     header = (
         f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} "
-        f"compacted_messages={len(segment)} raw_chars={breakdown['total_chars']} "
+        f"compacted_messages={len(stats_segment)} raw_chars={breakdown['total_chars']} "
         f"thought_sig_chars={breakdown['thought_signature_chars']}]\n"
         "Earlier turns were deterministically compacted to drop stale thought signatures; "
         "files on disk can be re-read verbatim if exact contents are needed."
@@ -1193,15 +1613,26 @@ def build_compaction_pair(
         write_items = [*write_items, "- Read files: " + ", ".join(f"`{p}`" for p in signals["reads"][-20:])]
 
     cmd_items = [f"- `{cmd}` -> {out}" for cmd, out in reversed(signals["commands"][-15:])]
-    conc_items = [f"- {c}" for c in signals["assistant_conclusions"][-3:]]
+    tool_items = [f"- `{tool}` -> {out}" for tool, out in reversed(signals["tool_outcomes"][-15:])]
+    conc_items = [f"- {c}" for c in reversed(signals["assistant_conclusions"][-6:])]
 
     rem = max(0, budget - len(header))
-    sections_spec = [
-        ("## User Requests", req_items, int(rem * 0.25)),
-        ("## Files Modified & Read", write_items, int(rem * 0.30)),
-        ("## Commands & Outcomes", cmd_items, int(rem * 0.25)),
+    sections_spec: list[tuple[str, list[str], int]] = []
+    prior_clean = (prior_summary or "").strip()
+    if prior_clean:
+        prior_lines = [ln for ln in prior_clean.splitlines() if ln.strip()]
+        sections_spec.append(("## Prior Epoch State", prior_lines, int(rem * 0.35)))
+        new_rem = int(rem * 0.65)
+    else:
+        new_rem = rem
+
+    sections_spec.extend([
+        ("## User Requests", req_items, int(new_rem * 0.25)),
+        ("## Files Modified & Read", write_items, int(new_rem * 0.30)),
+        ("## Commands & Outcomes", cmd_items, int(new_rem * 0.20)),
+        ("## Tool Outcomes", tool_items, int(new_rem * 0.15)),
         ("## Recent Assistant Conclusions", conc_items, rem),
-    ]
+    ])
     parts_out = [header]
     remaining_total = rem
     for title, items, share in sections_spec:
@@ -1216,11 +1647,15 @@ def build_compaction_pair(
     if len(summary_text) > budget:
         summary_text = summary_text[: max(0, budget - 1)] + "…"
 
-    pair = [
-        {"role": "user", "parts": [{"text": summary_text}]},
-        {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
-    ]
-    out_chars = len(_dumps(pair[0])) + len(_dumps(pair[1]))
+    pair = (
+        [{"role": "user", "parts": [{"text": summary_text}]}]
+        if single_user_message
+        else [
+            {"role": "user", "parts": [{"text": summary_text}]},
+            {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
+        ]
+    )
+    out_chars = sum(len(_dumps(m)) for m in pair)
     stats = {
         "raw_chars": breakdown["total_chars"],
         "out_chars": out_chars,
@@ -1235,14 +1670,20 @@ def build_llm_compaction_prompt(
     *,
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
     max_input_chars: int = 48_000,
+    prior_summary: str | None = None,
+    raw_segment: list[Any] | None = None,
 ) -> str:
     """Build a compact prompt for a small LLM to summarize ``segment`` into a structured handoff."""
     budget = max(512, int(budget))
-    det_pair, _ = build_compaction_pair(segment, budget=min(budget, 4_000))
+    det_pair, _ = build_compaction_pair(
+        segment,
+        budget=min(budget, 4_000),
+        prior_summary=None,
+        raw_segment=raw_segment,
+    )
     det_summary = det_pair[0]["parts"][0]["text"]
 
     snippets: list[str] = []
-    used = 0
     for idx, msg in enumerate(segment):
         if not isinstance(msg, dict):
             continue
@@ -1250,21 +1691,71 @@ def build_llm_compaction_prompt(
         for part in msg.get("parts") or []:
             if not isinstance(part, dict):
                 continue
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                name = str(fc.get("name", ""))
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                snippets.append(f"[{idx}:{role}:call] {_format_call_preview(name, args, max_len=360)}")
+                continue
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                name = str(fr.get("name", ""))
+                resp_text = _extract_response_text(fr.get("response"), budget=600)
+                out = select_key_lines(resp_text, 500) if resp_text else "(empty)"
+                snippets.append(f"[{idx}:{role}:result:{name}] {_WS_RE.sub(' ', out.strip())[:520]}")
+                continue
             txt = part.get("text")
-            if isinstance(txt, str) and txt.strip() and not part.get("thought"):
-                line = f"[{idx}:{role}] {txt.strip()[:600]}"
-                if used + len(line) > max_input_chars:
-                    break
-                snippets.append(line)
-                used += len(line) + 1
-        if used >= max_input_chars:
-            break
+            if isinstance(txt, str) and txt.strip():
+                if part.get("thought"):
+                    snippets.append(f"[{idx}:{role}:thought] {_WS_RE.sub(' ', txt.strip())[:320]}")
+                else:
+                    clean_txt = _clean_user_request_text(txt) if role == "user" else txt.strip()
+                    if clean_txt:
+                        snippets.append(f"[{idx}:{role}] {clean_txt[:1200]}")
 
-    transcript = "\n".join(snippets)
+    total_snippet_chars = sum(len(s) + 1 for s in snippets)
+    if total_snippet_chars <= max_input_chars:
+        transcript = "\n".join(snippets)
+    else:
+        head_budget = max(512, int(max_input_chars * 0.25))
+        tail_budget = max(512, max_input_chars - head_budget - 64)
+        head_lines: list[str] = []
+        head_used = 0
+        head_idx = 0
+        for s in snippets:
+            if head_used + len(s) + 1 > head_budget:
+                break
+            head_lines.append(s)
+            head_used += len(s) + 1
+            head_idx += 1
+        tail_lines: list[str] = []
+        tail_used = 0
+        for s in reversed(snippets[head_idx:]):
+            if tail_used + len(s) + 1 > tail_budget:
+                break
+            tail_lines.append(s)
+            tail_used += len(s) + 1
+        tail_lines.reverse()
+        omitted = len(snippets) - len(head_lines) - len(tail_lines)
+        marker = f"... [{omitted} earlier excerpts omitted to preserve recency] ..."
+        transcript = "\n".join([*head_lines, marker, *tail_lines])
+
+    prior_clean = (prior_summary or "").strip()
+    if prior_clean:
+        return (
+            "Update the Prior State Handoff with the new turns below into a concise, factual state handoff "
+            f"(strictly under {budget} characters). Carry forward still-active user goals, constraints, "
+            "architectural decisions, exact file paths/symbols modified or verified, command/test/tool outcomes, "
+            "and open tasks from Prior State unless completed or superseded in the new turns. Do not invent details.\n\n"
+            f"### Prior State Handoff\n{prior_clean}\n\n"
+            f"### Extracted Signals (New Turns)\n{det_summary}\n\n"
+            f"### Conversation Excerpts (New Turns)\n{transcript}"
+        )
+
     return (
         "Summarize this coding conversation segment into a concise, factual state handoff "
         f"(strictly under {budget} characters). Preserve: user goals, key architectural decisions, "
-        "exact file paths/symbols modified or verified, command/test outcomes, and open tasks. "
+        "exact file paths/symbols modified or verified, command/test/tool outcomes, and open tasks. "
         "Do not invent details.\n\n"
         f"### Extracted Signals\n{det_summary}\n\n"
         f"### Conversation Excerpts\n{transcript}"
@@ -1276,6 +1767,7 @@ def build_llm_compaction_pair(
     raw_segment: list[Any],
     *,
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+    single_user_message: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair."""
     budget = max(512, int(budget))
@@ -1289,17 +1781,61 @@ def build_llm_compaction_pair(
     max_body = max(128, budget - len(header))
     if len(body) > max_body:
         body = body[: max(0, max_body - 1)] + "…"
-    pair = [
-        {"role": "user", "parts": [{"text": header + body}]},
-        {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
-    ]
-    out_chars = len(_dumps(pair[0])) + len(_dumps(pair[1]))
+    pair = (
+        [{"role": "user", "parts": [{"text": header + body}]}]
+        if single_user_message
+        else [
+            {"role": "user", "parts": [{"text": header + body}]},
+            {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
+        ]
+    )
+    out_chars = sum(len(_dumps(m)) for m in pair)
     return pair, {
         "raw_chars": breakdown["total_chars"],
         "out_chars": out_chars,
         "thought_signature_chars": breakdown["thought_signature_chars"],
         "thought_signature_count": breakdown["thought_signature_count"],
     }
+
+
+def _find_safe_parts_compact_cutoff(parts: list[Any], tail_parts: int) -> int:
+    """Find the largest part index <= len(parts) - tail_parts with balanced calls and no orphaned response."""
+    n = len(parts)
+    max_cut = n - max(1, int(tail_parts))
+    if max_cut < 2:
+        return 0
+    open_ids: set[str] = set()
+    open_anon = 0
+    balanced_at = [False] * (n + 1)
+    balanced_at[0] = True
+    for idx, part in enumerate(parts):
+        if isinstance(part, dict):
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                fc_id = fc.get("id")
+                if isinstance(fc_id, str) and fc_id:
+                    open_ids.add(fc_id)
+                else:
+                    open_anon += 1
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                fr_id = fr.get("id")
+                if isinstance(fr_id, str) and fr_id and fr_id in open_ids:
+                    open_ids.discard(fr_id)
+                elif open_anon > 0:
+                    open_anon -= 1
+                elif open_ids:
+                    open_ids.pop()
+        balanced_at[idx + 1] = not open_ids and open_anon == 0
+
+    for cut in range(max_cut, 1, -1):
+        if not balanced_at[cut]:
+            continue
+        nxt = parts[cut] if cut < n else None
+        if isinstance(nxt, dict) and "functionResponse" in nxt:
+            continue
+        return cut
+    return 0
 
 
 class PrefixRewriter:
@@ -1321,6 +1857,12 @@ class PrefixRewriter:
         call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
         call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
         tail_eager_min_chars: int = DEFAULT_TAIL_EAGER_MIN_CHARS,
+        presend_condense_min_chars: int = 0,
+        tail_read_dedup: bool = False,
+        model_condense_min_chars: int = 0,
+        model_condense_budget: int = DEFAULT_MODEL_CONDENSE_BUDGET,
+        model_summary_store: ModelSummaryStore | None = None,
+        model_condense_fn: Callable[[str, int, str], str] | None = None,
         min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
         drop_old_thoughts: bool = False,
         condense_fn: Condenser | None = None,
@@ -1338,10 +1880,17 @@ class PrefixRewriter:
         self.call_arg_budget = call_arg_budget
         self.call_arg_tier = call_arg_tier
         self.tail_eager_min_chars = max(0, int(tail_eager_min_chars))
+        self.presend_condense_min_chars = max(0, int(presend_condense_min_chars))
+        self.tail_read_dedup = bool(tail_read_dedup)
+        self.model_condense_min_chars = max(0, int(model_condense_min_chars))
+        self.model_condense_budget = max(300, int(model_condense_budget))
+        self.model_summary_store = model_summary_store
+        self.model_condense_fn = model_condense_fn
         self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
         self.drop_old_thoughts = bool(drop_old_thoughts)
         self.condense_fn = condense_fn
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
+        self._model_summary_cache: OrderedDict[str, str] = OrderedDict()
 
     def _rewrite(
         self,
@@ -1390,9 +1939,19 @@ class PrefixRewriter:
             if not isinstance(p, dict) or p is protected_part:
                 out_parts.append(p)
                 continue
-            if drop_old_thoughts and _is_droppable_unsigned_thought(p):
-                dropped_thought = True
-                continue
+            if drop_old_thoughts:
+                if _is_droppable_unsigned_thought(p):
+                    dropped_thought = True
+                    continue
+                if (
+                    "functionCall" not in p
+                    and "functionResponse" not in p
+                    and ("thoughtSignature" in p or "thought_signature" in p)
+                ):
+                    if p.get("thought"):
+                        dropped_thought = True
+                        continue
+                    p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
             dedup_hit = resp_targets.get((0, p_idx))
             if dedup_hit is not None and isinstance(p.get("functionResponse"), dict):
                 label, ref_label, orig_bytes = dedup_hit
@@ -1479,6 +2038,7 @@ class PrefixRewriter:
             changed = out_c < raw_c
             return {**msg, "parts": new_parts if changed else parts}, {
                 "boundary": len(parts) if changed else 0,
+                "parts_tail_start": len(parts) if changed else 0,
                 "fresh": changed,
                 "extended": False,
                 "raw_chars": raw_c if changed else 0,
@@ -1492,6 +2052,7 @@ class PrefixRewriter:
             out_c = sum(len(_dumps(p)) for p in new_tail)
             return {**msg, "parts": new_tail}, {
                 "boundary": 0,
+                "parts_tail_start": 0,
                 "fresh": out_c < raw_c,
                 "extended": False,
                 "raw_chars": raw_c if out_c < raw_c else 0,
@@ -1509,6 +2070,7 @@ class PrefixRewriter:
             tail_out = self._summarize_tail_oversized(parts[cutoff:], protected_part=protected_part)
             return {**msg, "parts": head_parts + tail_out}, {
                 "boundary": cutoff,
+                "parts_tail_start": len(head_parts),
                 "fresh": True,
                 "extended": False,
                 "raw_chars": raw_c,
@@ -1521,6 +2083,7 @@ class PrefixRewriter:
             saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
             return {**msg, "parts": best["messages"] + parts[k:]}, {
                 "boundary": k,
+                "parts_tail_start": len(best["messages"]),
                 "fresh": False,
                 "extended": False,
                 "raw_chars": 0,
@@ -1538,6 +2101,7 @@ class PrefixRewriter:
         tail_out = self._summarize_tail_oversized(parts[cutoff:], protected_part=protected_part)
         return {**msg, "parts": combined + tail_out}, {
             "boundary": cutoff,
+            "parts_tail_start": len(combined),
             "fresh": False,
             "extended": True,
             "raw_chars": raw_c,
@@ -1608,6 +2172,634 @@ class PrefixRewriter:
             return rewritten, False, 0, 0
         return out_contents, True, raw_chars, out_chars
 
+    def _apply_tail_presend_and_dedup(
+        self, rewritten: list[Any], start: int
+    ) -> tuple[list[Any], bool, int, int]:
+        """Forward-stable tail read-dedup & pre-send condensation for noisy non-read tools.
+
+        Never mutates an earlier message; later duplicates point backward so the prefix cache
+        remains 100% invariant across subsequent turns.
+        """
+        if (
+            self.presend_condense_min_chars <= 0
+            and not self.tail_read_dedup
+            and self.model_condense_min_chars <= 0
+        ):
+            return rewritten, False, 0, 0
+        out_contents: list[Any] | None = None
+        raw_chars = out_chars = 0
+        condense_fn = self.condense_fn or _default_condense
+
+        pending_by_id: dict[str, tuple[str, str, str, str]] = {}
+        pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        seen_full: dict[str, int] = {}
+        seen_rng: dict[tuple[str, str], int] = {}
+        seen_sha: dict[tuple[str, str], int] = {}
+
+        for idx in range(start, len(rewritten)):
+            msg = rewritten[idx]
+            if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+                continue
+            new_parts: list[Any] | None = None
+            for part_idx, part in enumerate(msg["parts"]):
+                if not isinstance(part, dict):
+                    continue
+                if self.tail_read_dedup:
+                    fc = part.get("functionCall")
+                    if isinstance(fc, dict):
+                        fc_name = str(fc.get("name", ""))
+                        args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                        raw_path = _extract_path_from_args(args)
+                        norm_path = _norm_dedup_path(raw_path)
+                        if fc_name in _WRITE_TOOL_NAMES and norm_path:
+                            seen_full.pop(norm_path, None)
+                            for k_rng in [k for k in seen_rng if k[0] == norm_path]:
+                                seen_rng.pop(k_rng, None)
+                            for k_sha in [k for k in seen_sha if k[0] == norm_path]:
+                                seen_sha.pop(k_sha, None)
+                        elif fc_name in _READ_TOOL_NAMES:
+                            rng = _extract_read_range_from_args(args)
+                            fc_id = fc.get("id")
+                            if isinstance(fc_id, str) and fc_id:
+                                pending_by_id[fc_id] = (fc_name, norm_path, raw_path, rng)
+                            else:
+                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                        continue
+
+                if (
+                    self.model_condense_min_chars > 0
+                    and msg.get("role") == "model"
+                    and not part.get("thought")
+                    and "functionCall" not in part
+                    and "functionResponse" not in part
+                    and part.get("inlineData") is None
+                    and part.get("fileData") is None
+                    and isinstance(part.get("text"), str)
+                ):
+                    raw_text = part["text"]
+                    if len(raw_text) >= self.model_condense_min_chars and MODEL_CONDENSE_MARKER not in raw_text[:80]:
+                        ckey = model_reply_cache_key(raw_text, self.model_condense_budget)
+                        wrapped = (
+                            self.model_summary_store.get(ckey)
+                            if self.model_summary_store is not None
+                            else None
+                        )
+                        if wrapped is None:
+                            wrapped = self._model_summary_cache.get(ckey)
+                            if wrapped is not None:
+                                self._model_summary_cache.move_to_end(ckey)
+                        if wrapped is None and idx >= len(rewritten) - 2:
+                            prev_user = _extract_prev_user_context(rewritten, idx)
+                            body_text = ""
+                            if self.model_condense_fn is not None:
+                                try:
+                                    body_text = (
+                                        self.model_condense_fn(raw_text, self.model_condense_budget, prev_user) or ""
+                                    ).strip()
+                                except Exception:
+                                    body_text = ""
+                            if (
+                                not body_text
+                                or len(body_text) >= int(len(raw_text) * 0.75)
+                                or len(raw_text) - len(body_text) < 400
+                            ):
+                                body_text = condense_model_reply_deterministic(
+                                    raw_text, budget=self.model_condense_budget
+                                )
+                            candidate_wrapped = wrap_condensed_model_reply(raw_text, body_text)
+                            min_savings = max(300, self.model_condense_min_chars // 4)
+                            if (
+                                len(candidate_wrapped) < int(len(raw_text) * 0.80)
+                                and len(raw_text) - len(candidate_wrapped) >= min_savings
+                            ):
+                                wrapped = candidate_wrapped
+                                if self.model_summary_store is not None:
+                                    self.model_summary_store.put(ckey, wrapped)
+                                self._model_summary_cache[ckey] = wrapped
+                                if len(self._model_summary_cache) > 256:
+                                    self._model_summary_cache.popitem(last=False)
+                        if wrapped is not None and len(wrapped) < len(raw_text):
+                            raw_part_len = len(_dumps(part))
+                            new_part = {
+                                k: v
+                                for k, v in part.items()
+                                if k not in {"thoughtSignature", "thought_signature"}
+                            }
+                            new_part["text"] = wrapped
+                            out_part_len = len(_dumps(new_part))
+                            if new_parts is None:
+                                new_parts = list(msg["parts"])
+                            new_parts[part_idx] = new_part
+                            raw_chars += raw_part_len
+                            out_chars += out_part_len
+                            continue
+
+                if set(part) != {"functionResponse"}:
+                    continue
+                fr = part["functionResponse"]
+                if not isinstance(fr, dict):
+                    continue
+                fr_name = str(fr.get("name", ""))
+
+                if self.tail_read_dedup and fr_name in _READ_TOOL_NAMES:
+                    norm_path = ""
+                    raw_path = ""
+                    rng = ":"
+                    fr_id = fr.get("id")
+                    if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
+                        _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                    elif pending_by_name.get(fr_name):
+                        norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
+                    resp = fr.get("response")
+                    fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                    if not raw_path and fb_path:
+                        raw_path = fb_path
+                        norm_path = _norm_dedup_path(raw_path)
+                    if rng == ":" and fb_rng:
+                        rng = fb_rng
+                    raw_rendered = _dumps(part)
+                    resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                    if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
+                        sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
+                        prior_idx: int | None = None
+                        if norm_path:
+                            prior_idx = (
+                                seen_full.get(norm_path)
+                                or seen_rng.get((norm_path, rng))
+                                or seen_sha.get((norm_path, sha16))
+                            )
+                        elif sha16:
+                            prior_idx = seen_sha.get(("", sha16))
+                        if prior_idx is not None and prior_idx < idx:
+                            label = raw_path or fr_name
+                            if rng and rng != ":":
+                                label = f"{label}:{rng}"
+                            stub = f"[deduped: {label} identical to verbatim read at msg #{prior_idx + 1}]"
+                            new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                            out_len = len(_dumps(new_part))
+                            if len(raw_rendered) - out_len >= 200:
+                                if new_parts is None:
+                                    new_parts = list(msg["parts"])
+                                new_parts[part_idx] = new_part
+                                raw_chars += len(raw_rendered)
+                                out_chars += out_len
+                                continue
+                        if norm_path:
+                            if rng == ":":
+                                seen_full.setdefault(norm_path, idx)
+                            seen_rng.setdefault((norm_path, rng), idx)
+                            seen_sha.setdefault((norm_path, sha16), idx)
+                        else:
+                            seen_sha.setdefault(("", sha16), idx)
+                    continue
+
+                if self.presend_condense_min_chars <= 0 or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES:
+                    continue
+                raw_rendered = _dumps(part)
+                if len(raw_rendered) < self.presend_condense_min_chars:
+                    continue
+                cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
+                cached = self._tail_response_cache.get(cache_key)
+                if cached is None:
+                    new_part = _summarize_part(
+                        part,
+                        text_threshold=self.text_threshold,
+                        response_budget=max(self.response_budget, 600),
+                        condense_fn=condense_fn,
+                        call_arg_budget=self.call_arg_budget,
+                        call_arg_tier=self.call_arg_tier,
+                    )
+                    if new_part == part:
+                        continue
+                    out_len = len(_dumps(new_part))
+                    raw_len = len(raw_rendered)
+                    if raw_len - out_len < max(self.presend_condense_min_chars // 2, raw_len // 2):
+                        continue
+                    cached = (new_part, raw_len, out_len)
+                    self._tail_response_cache[cache_key] = cached
+                    if len(self._tail_response_cache) > 128:
+                        self._tail_response_cache.popitem(last=False)
+                else:
+                    self._tail_response_cache.move_to_end(cache_key)
+                new_part, raw_len, out_len = cached
+                if new_parts is None:
+                    new_parts = list(msg["parts"])
+                new_parts[part_idx] = new_part
+                raw_chars += raw_len
+                out_chars += out_len
+
+            if new_parts is not None:
+                if out_contents is None:
+                    out_contents = list(rewritten)
+                out_contents[idx] = {**msg, "parts": new_parts}
+
+        if out_contents is None:
+            return rewritten, False, 0, 0
+        return out_contents, True, raw_chars, out_chars
+
+    def _apply_parts_tail_presend_and_dedup(
+        self,
+        rewritten: list[Any],
+        part_start: int,
+        *,
+        protect_latest_response: bool = True,
+    ) -> tuple[list[Any], bool, int, int]:
+        """Forward-stable intra-message read-dedup & pre-send condensation for n < 3 payloads.
+
+        Scans frozen/preceding parts read-only to seed seen-read anchors, and only rewrites
+        parts at or after ``part_start`` inside the last message while optionally protecting
+        the newest ``functionResponse``.
+        """
+        if (
+            not rewritten
+            or len(rewritten) >= 3
+            or (
+                self.presend_condense_min_chars <= 0
+                and not self.tail_read_dedup
+                and self.model_condense_min_chars <= 0
+            )
+        ):
+            return rewritten, False, 0, 0
+
+        condense_fn = self.condense_fn or _default_condense
+        pending_by_id: dict[str, tuple[str, str, str, str]] = {}
+        pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        seen_full: dict[str, tuple[int, int]] = {}
+        seen_rng: dict[tuple[str, str], tuple[int, int]] = {}
+        seen_sha: dict[tuple[str, str], tuple[int, int]] = {}
+
+        raw_chars = out_chars = 0
+        last_msg_idx = len(rewritten) - 1
+        last_msg = rewritten[last_msg_idx]
+        if not isinstance(last_msg, dict) or not isinstance(last_msg.get("parts"), list):
+            return rewritten, False, 0, 0
+
+        last_parts = last_msg["parts"]
+        latest_fr_idx = (
+            next(
+                (i for i in range(len(last_parts) - 1, -1, -1) if isinstance(last_parts[i], dict) and "functionResponse" in last_parts[i]),
+                -1,
+            )
+            if protect_latest_response
+            else -1
+        )
+        new_parts: list[Any] | None = None
+
+        for msg_idx, msg in enumerate(rewritten):
+            if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+                continue
+            is_last_msg = msg_idx == last_msg_idx
+            for part_idx, part in enumerate(msg["parts"]):
+                if not isinstance(part, dict):
+                    continue
+                can_mutate = is_last_msg and part_idx >= part_start
+
+                if self.tail_read_dedup:
+                    fc = part.get("functionCall")
+                    if isinstance(fc, dict):
+                        fc_name = str(fc.get("name", ""))
+                        args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                        raw_path = _extract_path_from_args(args)
+                        norm_path = _norm_dedup_path(raw_path)
+                        if fc_name in _WRITE_TOOL_NAMES and norm_path:
+                            seen_full.pop(norm_path, None)
+                            for k_rng in [k for k in seen_rng if k[0] == norm_path]:
+                                seen_rng.pop(k_rng, None)
+                            for k_sha in [k for k in seen_sha if k[0] == norm_path]:
+                                seen_sha.pop(k_sha, None)
+                        elif fc_name in _READ_TOOL_NAMES:
+                            rng = _extract_read_range_from_args(args)
+                            fc_id = fc.get("id")
+                            if isinstance(fc_id, str) and fc_id:
+                                pending_by_id[fc_id] = (fc_name, norm_path, raw_path, rng)
+                            else:
+                                pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                        continue
+
+                if (
+                    can_mutate
+                    and self.model_condense_min_chars > 0
+                    and msg.get("role") == "model"
+                    and part_idx < len(msg["parts"]) - 1
+                    and not part.get("thought")
+                    and "functionCall" not in part
+                    and "functionResponse" not in part
+                    and part.get("inlineData") is None
+                    and part.get("fileData") is None
+                    and isinstance(part.get("text"), str)
+                ):
+                    raw_text = part["text"]
+                    if len(raw_text) >= self.model_condense_min_chars and MODEL_CONDENSE_MARKER not in raw_text[:80]:
+                        ckey = model_reply_cache_key(raw_text, self.model_condense_budget)
+                        wrapped = (
+                            self.model_summary_store.get(ckey)
+                            if self.model_summary_store is not None
+                            else None
+                        )
+                        if wrapped is None:
+                            wrapped = self._model_summary_cache.get(ckey)
+                            if wrapped is not None:
+                                self._model_summary_cache.move_to_end(ckey)
+                        if wrapped is None:
+                            body_text = ""
+                            if self.model_condense_fn is not None:
+                                try:
+                                    body_text = (
+                                        self.model_condense_fn(raw_text, self.model_condense_budget, "") or ""
+                                    ).strip()
+                                except Exception:
+                                    body_text = ""
+                            if (
+                                not body_text
+                                or len(body_text) >= int(len(raw_text) * 0.75)
+                                or len(raw_text) - len(body_text) < 400
+                            ):
+                                body_text = condense_model_reply_deterministic(
+                                    raw_text, budget=self.model_condense_budget
+                                )
+                            candidate_wrapped = wrap_condensed_model_reply(raw_text, body_text)
+                            min_savings = max(300, self.model_condense_min_chars // 4)
+                            if (
+                                len(candidate_wrapped) < int(len(raw_text) * 0.80)
+                                and len(raw_text) - len(candidate_wrapped) >= min_savings
+                            ):
+                                wrapped = candidate_wrapped
+                                if self.model_summary_store is not None:
+                                    self.model_summary_store.put(ckey, wrapped)
+                                self._model_summary_cache[ckey] = wrapped
+                                if len(self._model_summary_cache) > 256:
+                                    self._model_summary_cache.popitem(last=False)
+                        if wrapped is not None and len(wrapped) < len(raw_text):
+                            raw_part_len = len(_dumps(part))
+                            new_part = {
+                                k: v
+                                for k, v in part.items()
+                                if k not in {"thoughtSignature", "thought_signature"}
+                            }
+                            new_part["text"] = wrapped
+                            out_part_len = len(_dumps(new_part))
+                            if new_parts is None:
+                                new_parts = list(last_parts)
+                            new_parts[part_idx] = new_part
+                            raw_chars += raw_part_len
+                            out_chars += out_part_len
+                            continue
+
+                if set(part) != {"functionResponse"}:
+                    continue
+                fr = part["functionResponse"]
+                if not isinstance(fr, dict):
+                    continue
+                fr_name = str(fr.get("name", ""))
+
+                if self.tail_read_dedup and fr_name in _READ_TOOL_NAMES:
+                    norm_path = ""
+                    raw_path = ""
+                    rng = ":"
+                    fr_id = fr.get("id")
+                    if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
+                        _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                    elif pending_by_name.get(fr_name):
+                        norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
+                    resp = fr.get("response")
+                    fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                    if not raw_path and fb_path:
+                        raw_path = fb_path
+                        norm_path = _norm_dedup_path(raw_path)
+                    if rng == ":" and fb_rng:
+                        rng = fb_rng
+                    raw_rendered = _dumps(part)
+                    resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                    if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
+                        sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
+                        prior_pos: tuple[int, int] | None = None
+                        if norm_path:
+                            prior_pos = (
+                                seen_full.get(norm_path)
+                                or seen_rng.get((norm_path, rng))
+                                or seen_sha.get((norm_path, sha16))
+                            )
+                        elif sha16:
+                            prior_pos = seen_sha.get(("", sha16))
+                        cur_pos = (msg_idx, part_idx)
+                        if can_mutate and prior_pos is not None and prior_pos < cur_pos:
+                            label = raw_path or fr_name
+                            if rng and rng != ":":
+                                label = f"{label}:{rng}"
+                            prior_m, prior_p = prior_pos
+                            stub = f"[deduped: {label} identical to verbatim read at msg #{prior_m + 1} part #{prior_p + 1}]"
+                            new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                            out_len = len(_dumps(new_part))
+                            if len(raw_rendered) - out_len >= 200:
+                                if new_parts is None:
+                                    new_parts = list(last_parts)
+                                new_parts[part_idx] = new_part
+                                raw_chars += len(raw_rendered)
+                                out_chars += out_len
+                                continue
+                        if norm_path:
+                            if rng == ":":
+                                seen_full.setdefault(norm_path, cur_pos)
+                            seen_rng.setdefault((norm_path, rng), cur_pos)
+                            seen_sha.setdefault((norm_path, sha16), cur_pos)
+                        else:
+                            seen_sha.setdefault(("", sha16), cur_pos)
+                    continue
+
+                if (
+                    not can_mutate
+                    or (protect_latest_response and part_idx == latest_fr_idx)
+                    or self.presend_condense_min_chars <= 0
+                    or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES
+                ):
+                    continue
+                raw_rendered = _dumps(part)
+                if len(raw_rendered) < self.presend_condense_min_chars:
+                    continue
+                cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
+                cached = self._tail_response_cache.get(cache_key)
+                if cached is None:
+                    new_part = _summarize_part(
+                        part,
+                        text_threshold=self.text_threshold,
+                        response_budget=max(self.response_budget, 600),
+                        condense_fn=condense_fn,
+                        call_arg_budget=self.call_arg_budget,
+                        call_arg_tier=self.call_arg_tier,
+                    )
+                    if new_part == part:
+                        continue
+                    out_len = len(_dumps(new_part))
+                    raw_len = len(raw_rendered)
+                    if raw_len - out_len < max(self.presend_condense_min_chars // 2, raw_len // 2):
+                        continue
+                    cached = (new_part, raw_len, out_len)
+                    self._tail_response_cache[cache_key] = cached
+                    if len(self._tail_response_cache) > 128:
+                        self._tail_response_cache.popitem(last=False)
+                else:
+                    self._tail_response_cache.move_to_end(cache_key)
+                new_part, raw_len, out_len = cached
+                if new_parts is None:
+                    new_parts = list(last_parts)
+                new_parts[part_idx] = new_part
+                raw_chars += raw_len
+                out_chars += out_len
+
+        if new_parts is None:
+            return rewritten, False, 0, 0
+        out_contents = list(rewritten)
+        out_contents[last_msg_idx] = {**last_msg, "parts": new_parts}
+        return out_contents, True, raw_chars, out_chars
+
+    def _apply_intra_message_compaction(
+        self,
+        contents: list[Any],
+        *,
+        model: str,
+        context_config_hash: str,
+        compact_min_messages: int,
+        compact_min_chars: int,
+        compact_summary_budget: int,
+        compact_keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
+        drop_old_thoughts: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Compact oversized single/two-message subagent loops via balanced part epochs."""
+        if self.compact_store is None or not (0 < len(contents) < 3):
+            return None
+        last_msg = contents[-1]
+        if not isinstance(last_msg, dict) or not isinstance(last_msg.get("parts"), list):
+            return None
+        parts = last_msg["parts"]
+        tail_parts = DEFAULT_TAIL_PARTS if compact_keep_recent_turns > 0 else 6
+        cutoff = _find_safe_parts_compact_cutoff(parts, tail_parts)
+        if cutoff < 2:
+            return None
+
+        head0_sig = (
+            hashlib.sha256(_dumps(contents[0]).encode("utf-8")).hexdigest()[:16]
+            if len(contents) == 2
+            else ""
+        )
+        seed = f"parts_compact:{len(contents)}:{head0_sig}:".encode("utf-8")
+        p_hashes = prefix_hashes(parts, seed=seed)
+        model_tag = f"{model}:intra:{len(contents)}"
+        best = self._find_best_compact_epoch(p_hashes, len(parts), model_tag, context_config_hash)
+        prev_k = int(best["len"]) if best is not None else 0
+
+        min_parts = max(tail_parts + 4, min(compact_min_messages, 24))
+        min_span = max(compact_summary_budget * 3 // 2, min(compact_min_chars, 60_000))
+
+        head_msgs: list[Any] = []
+        if len(contents) == 2:
+            head_msgs = [contents[0]]
+
+        if best is not None:
+            delta_parts = parts[prev_k:cutoff]
+            delta_chars = sum(len(_dumps(p)) for p in delta_parts)
+            should_extend = cutoff > prev_k and (
+                (cutoff - prev_k >= min_parts and delta_chars >= min_span)
+                or delta_chars >= compact_min_chars
+            )
+            if not should_extend:
+                compact_parts = list(best["messages"])
+                tail_slice = list(parts[prev_k:])
+                out_last = {**last_msg, "parts": compact_parts + tail_slice}
+                out_contents = head_msgs + [out_last]
+                out_contents, pre_rewritten, pre_raw, pre_out = self._apply_parts_tail_presend_and_dedup(
+                    out_contents,
+                    part_start=len(compact_parts),
+                    protect_latest_response=True,
+                )
+                saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+                res: dict[str, Any] = {
+                    "contents": out_contents,
+                    "messages": len(contents),
+                    "boundary": prev_k,
+                    "parts_tail_start": len(compact_parts),
+                    "extended": False,
+                    "fresh": False,
+                    "raw_chars": 0,
+                    "out_chars": 0,
+                    "prefix_saved_chars": saved,
+                    "compacted": True,
+                    "compact_hit": True,
+                    "compact_extended": False,
+                    "compact_boundary": prev_k,
+                    "compact_raw_chars": 0,
+                    "compact_out_chars": 0,
+                    "compact_prefix_saved_chars": saved,
+                    "compact_intra_message": True,
+                }
+                if pre_rewritten:
+                    res["tail_rewritten"] = True
+                    res["tail_raw_chars"] = pre_raw
+                    res["tail_out_chars"] = pre_out
+                return res
+
+        segment_parts = parts[prev_k:cutoff]
+        span_chars = sum(len(_dumps(p)) for p in segment_parts)
+        if best is None:
+            if not ((len(parts) >= min_parts and span_chars >= min_span) or span_chars >= compact_min_chars):
+                return None
+
+        prior_summary: str | None = None
+        if best is not None and isinstance(best.get("messages"), list) and best["messages"]:
+            p0 = best["messages"][0]
+            if isinstance(p0, dict) and isinstance(p0.get("text"), str):
+                prior_summary = p0["text"]
+
+        seg_msgs = [{"role": last_msg.get("role", "user"), "parts": segment_parts}]
+        compact_pair, _ = build_compaction_pair(
+            seg_msgs,
+            budget=compact_summary_budget,
+            single_user_message=True,
+            prior_summary=prior_summary,
+            raw_segment=seg_msgs,
+        )
+
+        compact_part = compact_pair[0]["parts"][0]
+        out_c = len(_dumps(compact_part))
+        if out_c >= span_chars and best is None:
+            return None
+
+        epoch_key = _epoch_cache_key(p_hashes[cutoff - 1], model_tag)
+        total_raw = (int(best.get("raw_chars", 0)) if best is not None else 0) + span_chars
+        self.compact_store.put(epoch_key, cutoff, [compact_part], raw_chars=total_raw, out_chars=out_c)
+
+        out_last = {**last_msg, "parts": [compact_part] + list(parts[cutoff:])}
+        out_contents = head_msgs + [out_last]
+        out_contents, pre_rewritten, pre_raw, pre_out = self._apply_parts_tail_presend_and_dedup(
+            out_contents,
+            part_start=1,
+            protect_latest_response=True,
+        )
+        res = {
+            "contents": out_contents,
+            "messages": len(contents),
+            "boundary": cutoff,
+            "parts_tail_start": 1,
+            "extended": best is not None,
+            "fresh": best is None,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "prefix_saved_chars": 0,
+            "compacted": True,
+            "compact_hit": False,
+            "compact_extended": best is not None,
+            "compact_boundary": cutoff,
+            "compact_raw_chars": span_chars,
+            "compact_out_chars": out_c,
+            "compact_prefix_saved_chars": 0,
+            "compact_mode_used": "deterministic",
+            "compact_intra_message": True,
+        }
+        if pre_rewritten:
+            res["tail_rewritten"] = True
+            res["tail_raw_chars"] = pre_raw
+            res["tail_out_chars"] = pre_out
+        return res
+
     def _find_best_compact_epoch(
         self,
         hashes: list[str],
@@ -1630,6 +2822,86 @@ class PrefixRewriter:
                 return entry
         return None
 
+    def _apply_suffix_prefix(
+        self,
+        pair: list[Any],
+        suffix: list[Any],
+        *,
+        epoch_key: str,
+        compact_min_chars: int,
+        drop_old_thoughts: bool | None = None,
+        base_prefix_chars: int = 0,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Apply frozen prefix summarization to post-compaction suffix messages.
+
+        Prevents unbounded token growth during long tool loops or kept recent turns
+        while preserving prefix cache stability via epoch-seeded suffix hashes.
+        """
+        empty = {
+            "boundary": 0,
+            "fresh": False,
+            "extended": False,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "saved": 0,
+        }
+        if not suffix:
+            return list(pair), empty
+
+        suffix_hashes = (
+            prefix_hashes(suffix, seed=f"suffix:{epoch_key}:".encode("utf-8"))
+            if len(suffix) >= 3
+            else None
+        )
+        has_frozen_suffix = (
+            suffix_hashes is not None and self._find_best(suffix_hashes, len(suffix)) is not None
+        )
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
+        eff_tail = min(self.tail_keep, max(2, len(suffix) // 3)) if len(suffix) < self.min_messages else self.tail_keep
+        candidate_suffix = suffix[:max(0, len(suffix) - eff_tail)]
+        if compact_min_chars <= 200_000:
+            base_defer = max(self.extend_min_chars, compact_min_chars)
+        else:
+            base_defer = max(
+                self.extend_min_chars,
+                min(compact_min_chars, 280_000) // 5,
+            )
+        suffix_defer_chars = (
+            min(self.extend_force_chars, base_defer)
+            if self.extend_force_chars > 0
+            else base_defer
+        )
+        if not has_frozen_suffix and _rewritable_chars(candidate_suffix, drop_old_thoughts=eff_drop) < suffix_defer_chars:
+            return list(pair) + list(suffix), empty
+
+        pair_chars = sum(len(_dumps(m)) for m in pair)
+        sres = self._apply_prefix(
+            suffix,
+            hashes=suffix_hashes,
+            drop_old_thoughts=drop_old_thoughts,
+            base_prefix_chars=base_prefix_chars + pair_chars,
+        )
+        if sres.get("skipped"):
+            return list(pair) + list(suffix), empty
+
+        s_fresh = bool(sres.get("fresh", False))
+        s_extended = bool(sres.get("extended", False))
+        s_raw = int(sres.get("raw_chars", 0))
+        s_out = int(sres.get("out_chars", 0))
+        s_saved = (
+            max(0, s_raw - s_out)
+            if (s_fresh or s_extended)
+            else int(sres.get("prefix_saved_chars", 0))
+        )
+        return list(pair) + list(sres["contents"]), {
+            "boundary": int(sres.get("boundary", 0)),
+            "fresh": s_fresh,
+            "extended": s_extended,
+            "raw_chars": s_raw,
+            "out_chars": s_out,
+            "saved": s_saved,
+        }
+
     def _apply_epoch_compaction(
         self,
         contents: list[Any],
@@ -1639,7 +2911,10 @@ class PrefixRewriter:
         compact_min_messages: int,
         compact_min_chars: int,
         compact_summary_budget: int,
+        compact_keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
         hashes: list[str] | None = None,
+        drop_old_thoughts: bool | None = None,
+        base_prefix_chars: int = 0,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
             return None
@@ -1647,23 +2922,123 @@ class PrefixRewriter:
         if hashes is None:
             hashes = prefix_hashes(contents)
         best = self._find_best_compact_epoch(hashes, n, model, context_config_hash)
+        prev_k = int(best["len"]) if best is not None else 0
+        best_prefix = self._find_best(hashes, n) if best is None else None
+        best_suffix: dict[str, Any] | None = None
+        if best is not None and prev_k < n:
+            prev_epoch_key = str(best.get("hash") or _epoch_cache_key(hashes[prev_k - 1], model, context_config_hash))
+            suffix_seed = f"suffix:{prev_epoch_key}:".encode("utf-8")
+            suffix_hashes = prefix_hashes(contents[prev_k:], seed=suffix_seed)
+            best_suffix = self._find_best(suffix_hashes, n - prev_k)
 
-        if is_complete_compaction_boundary(contents):
-            target = n - 1
+        def _span_wire_chars(start: int, end: int) -> int:
+            if end <= start:
+                return 0
+            if best is not None and best_suffix is not None and start >= prev_k:
+                sk = int(best_suffix["len"])
+                frozen_end = prev_k + sk
+                frozen_msgs = best_suffix.get("messages") or ()
+                if end <= frozen_end:
+                    return sum(len(_dumps(m)) for m in frozen_msgs[start - prev_k : end - prev_k])
+                if start < frozen_end:
+                    return sum(len(_dumps(m)) for m in frozen_msgs[start - prev_k :]) + sum(
+                        len(_dumps(m)) for m in contents[frozen_end:end]
+                    )
+            elif best is None and best_prefix is not None:
+                fk = int(best_prefix["len"])
+                frozen_msgs = best_prefix.get("messages") or ()
+                if end <= fk:
+                    return sum(len(_dumps(m)) for m in frozen_msgs[start:end])
+                if start < fk:
+                    return sum(len(_dumps(m)) for m in frozen_msgs[start:]) + sum(
+                        len(_dumps(m)) for m in contents[fk:end]
+                    )
+            return sum(len(_dumps(m)) for m in contents[start:end])
+
+        min_meaningful_delta = max(compact_summary_budget * 3 // 2, 8_000)
+        min_step_msgs = min(compact_min_messages, max(8, compact_min_messages // 3))
+        runaway_chars = max(compact_min_chars * 2, 320_000)
+
+        def _compact_gate(delta_msgs: int, span_chars: int, *, min_meaningful: int = min_meaningful_delta) -> bool:
+            return span_chars >= min_meaningful and (
+                delta_msgs >= compact_min_messages
+                or (span_chars >= compact_min_chars and delta_msgs >= min_step_msgs)
+                or span_chars >= runaway_chars
+            )
+
+        target = _find_compaction_target(contents, compact_keep_recent_turns)
+        if target == 0 and not is_fresh_user_text_turn(contents[-1]):
+            last_user_idx = prev_k
+            for u_idx in range(n - 1, prev_k - 1, -1):
+                if is_fresh_user_text_turn(contents[u_idx]):
+                    last_user_idx = u_idx
+                    break
+            active_len = n - last_user_idx
+            if (compact_keep_recent_turns == 0 and best is not None) or active_len >= 12:
+                valid_boundaries = [
+                    idx
+                    for idx in range(n - 2, prev_k, -1)
+                    if is_fresh_user_text_turn(contents[idx]) and is_complete_compaction_boundary(contents[: idx + 1])
+                ]
+                if valid_boundaries:
+                    cands = (
+                        [valid_boundaries[0]]
+                        if compact_keep_recent_turns <= 0
+                        else list(reversed(valid_boundaries[: min(len(valid_boundaries), compact_keep_recent_turns)]))
+                    )
+                    for cand in cands:
+                        seg_chars = _span_wire_chars(prev_k, cand)
+                        if _compact_gate(cand - prev_k, seg_chars):
+                            target = cand
+                            break
+            if target == 0:
+                min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
+                keep_tail = (
+                    max(4, min(8, (n - prev_k) // 4))
+                    if compact_keep_recent_turns <= 0
+                    else max(8, min(14, compact_keep_recent_turns * 4))
+                )
+                if active_len >= 12 and (n - prev_k) >= max(12, keep_tail + 4):
+                    for idx in range(n - keep_tail, prev_k + 3, -1):
+                        m_at = contents[idx]
+                        m_prev = contents[idx - 1]
+                        if (
+                            isinstance(m_at, dict)
+                            and m_at.get("role") == "model"
+                            and not _has_function_response(m_at)
+                            and isinstance(m_prev, dict)
+                            and (m_prev.get("role") == "user" or _has_function_response(m_prev))
+                            and _all_tool_calls_balanced(contents[:idx])
+                        ):
+                            seg_chars = _span_wire_chars(prev_k, idx)
+                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid):
+                                target = idx
+                                break
+        if target > 0:
             should_compact = False
             if best is None:
-                if target >= compact_min_messages or sum(len(_dumps(m)) for m in contents[:target]) >= compact_min_chars:
+                delta_chars = _span_wire_chars(0, target)
+                if _compact_gate(target, delta_chars):
                     should_compact = True
             else:
-                prev_k = int(best["len"])
-                if target > prev_k and (
-                    (target - prev_k) >= compact_min_messages
-                    or sum(len(_dumps(m)) for m in contents[prev_k:target]) >= compact_min_chars
-                ):
-                    should_compact = True
+                if target > prev_k:
+                    delta_chars = _span_wire_chars(prev_k, target)
+                    if _compact_gate(target - prev_k, delta_chars):
+                        should_compact = True
 
             if should_compact:
-                pair, cstats = build_compaction_pair(contents[:target], budget=compact_summary_budget)
+                single_user = isinstance(contents[target], dict) and contents[target].get("role") == "model"
+                prior_summary = _extract_compact_body(list(best["messages"])) if best is not None else ""
+                delta_start = int(best["len"]) if (best is not None and prior_summary) else 0
+                segment = contents[delta_start:target]
+                raw_segment = contents[:target]
+                pair, cstats = build_compaction_pair(
+                    segment,
+                    budget=compact_summary_budget,
+                    single_user_message=single_user,
+                    prior_summary=prior_summary or None,
+                    raw_segment=raw_segment,
+                )
                 raw_total = int(cstats["raw_chars"])
                 out_pair = int(cstats["out_chars"])
                 prev_raw = int(best.get("raw_chars", 0)) if best is not None else 0
@@ -1672,52 +3047,93 @@ class PrefixRewriter:
                 out_delta = max(0, out_pair - prev_out) if best is not None else out_pair
                 epoch_key = _epoch_cache_key(hashes[target - 1], model, context_config_hash)
                 self.compact_store.put(epoch_key, target, pair, raw_chars=raw_total, out_chars=out_pair)
+                out_contents, sres = self._apply_suffix_prefix(
+                    pair,
+                    list(contents[target:]),
+                    epoch_key=epoch_key,
+                    compact_min_chars=compact_min_chars,
+                    drop_old_thoughts=drop_old_thoughts,
+                    base_prefix_chars=base_prefix_chars,
+                )
+                tail_start = len(pair) + int(sres["boundary"])
+                tail_out, tail_rewritten, tail_raw, tail_out_chars = self._apply_tail_eager_responses(
+                    out_contents, start=tail_start
+                )
+                tail_out, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(
+                    tail_out, start=tail_start
+                )
+                tail_rewritten = tail_rewritten or pre_rewritten
+                tail_raw += pre_raw
+                tail_out_chars += pre_out
                 return {
-                    "contents": pair + list(contents[target:]),
+                    "contents": tail_out,
                     "messages": n,
-                    "boundary": target,
+                    "boundary": target + int(sres["boundary"]),
                     "compact_boundary": target,
+                    "compact_delta_start": delta_start,
+                    "compact_prior_summary": prior_summary,
                     "compact_epoch_key": epoch_key,
+                    "compact_pair_len": len(pair),
                     "compacted": True,
                     "compact_fresh": best is None,
                     "compact_extended": best is not None,
                     "compact_raw_chars": raw_total,
                     "compact_out_chars": out_pair,
                     "compact_prev_out": prev_out,
+                    "suffix_out_chars": int(sres["out_chars"]),
+                    "suffix_saved_chars": int(sres["saved"]),
                     "fresh": best is None,
                     "extended": best is not None,
-                    "raw_chars": raw_delta,
-                    "out_chars": out_delta,
-                    "prefix_saved_chars": max(0, raw_total - out_pair),
-                    "tail_rewritten": False,
-                    "tail_raw_chars": 0,
-                    "tail_out_chars": 0,
+                    "raw_chars": raw_delta + int(sres["raw_chars"]),
+                    "out_chars": out_delta + int(sres["out_chars"]),
+                    "prefix_saved_chars": max(0, raw_total - out_pair) + int(sres["saved"]),
+                    "tail_rewritten": tail_rewritten,
+                    "tail_raw_chars": tail_raw,
+                    "tail_out_chars": tail_out_chars,
                 }
 
         if best is None:
             return None
 
         k = int(best["len"])
-        base_out = list(best["messages"]) + list(contents[k:])
-        tail_out, tail_rewritten, tail_raw, tail_out_chars = self._apply_tail_eager_responses(
-            base_out, start=len(best["messages"])
+        pair = list(best["messages"])
+        if k < n and isinstance(contents[k], dict) and contents[k].get("role") == "model" and len(pair) > 1:
+            pair = pair[:1]
+        epoch_key = str(best.get("hash") or _epoch_cache_key(hashes[k - 1], model, context_config_hash))
+        out_contents, sres = self._apply_suffix_prefix(
+            pair,
+            list(contents[k:]),
+            epoch_key=epoch_key,
+            compact_min_chars=compact_min_chars,
+            drop_old_thoughts=drop_old_thoughts,
+            base_prefix_chars=base_prefix_chars,
         )
+        tail_start = len(pair) + int(sres["boundary"])
+        tail_out, tail_rewritten, tail_raw, tail_out_chars = self._apply_tail_eager_responses(
+            out_contents, start=tail_start
+        )
+        tail_out, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(
+            tail_out, start=tail_start
+        )
+        tail_rewritten = tail_rewritten or pre_rewritten
+        tail_raw += pre_raw
+        tail_out_chars += pre_out
         saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
         res: dict[str, Any] = {
             "contents": tail_out,
             "messages": n,
-            "boundary": k,
+            "boundary": k + int(sres["boundary"]),
             "compact_boundary": k,
             "compacted": True,
             "compact_fresh": False,
             "compact_extended": False,
             "compact_raw_chars": 0,
             "compact_out_chars": 0,
-            "fresh": False,
-            "extended": False,
-            "raw_chars": 0,
-            "out_chars": 0,
-            "prefix_saved_chars": saved,
+            "fresh": bool(sres["fresh"]),
+            "extended": bool(sres["extended"]),
+            "raw_chars": int(sres["raw_chars"]),
+            "out_chars": int(sres["out_chars"]),
+            "prefix_saved_chars": saved + int(sres["saved"]),
         }
         if tail_rewritten:
             res["tail_rewritten"] = True
@@ -1735,12 +3151,27 @@ class PrefixRewriter:
         compact_min_messages: int = DEFAULT_COMPACT_MIN_MESSAGES,
         compact_min_chars: int = DEFAULT_COMPACT_MIN_CHARS,
         compact_summary_budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
+        compact_keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
         drop_old_thoughts: bool | None = None,
+        base_prefix_chars: int = 0,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
         shared_hashes: list[str] | None = None
         if auto_compact:
+            if self.compact_store is not None and 0 < len(contents) < 3:
+                intra_res = self._apply_intra_message_compaction(
+                    contents,
+                    model=model,
+                    context_config_hash=context_config_hash,
+                    compact_min_messages=compact_min_messages,
+                    compact_min_chars=compact_min_chars,
+                    compact_summary_budget=compact_summary_budget,
+                    compact_keep_recent_turns=compact_keep_recent_turns,
+                    drop_old_thoughts=drop_old_thoughts,
+                )
+                if intra_res is not None:
+                    return intra_res
             if self.compact_store is not None and len(contents) >= 3:
                 shared_hashes = prefix_hashes(contents)
             compacted_res = self._apply_epoch_compaction(
@@ -1750,18 +3181,26 @@ class PrefixRewriter:
                 compact_min_messages=compact_min_messages,
                 compact_min_chars=compact_min_chars,
                 compact_summary_budget=compact_summary_budget,
+                compact_keep_recent_turns=compact_keep_recent_turns,
                 hashes=shared_hashes,
+                drop_old_thoughts=drop_old_thoughts,
+                base_prefix_chars=base_prefix_chars,
             )
             if compacted_res is not None:
                 return compacted_res
-            if shared_hashes is not None:
-                has_frozen = self._find_best(shared_hashes, len(contents)) is not None
-                # Give active tool loops 2x headroom above compact_min_chars (capped at
-                # 2x DEFAULT_COMPACT_MIN_CHARS) before falling back to partial _apply_prefix,
-                # so normal tool loops finish and compact in one shot without double cache-busting.
-                prefix_defer_chars = min(compact_min_chars * 2, DEFAULT_COMPACT_MIN_CHARS * 2)
-                if not has_frozen and sum(len(_dumps(m)) for m in contents) < prefix_defer_chars:
-                    defer_prefix = True
+            eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
+            prefix_defer_chars = min(compact_min_chars * 2, 320_000)
+            best_prefix = (
+                self._find_best(shared_hashes, len(contents))
+                if shared_hashes is not None
+                else None
+            )
+            has_frozen = best_prefix is not None and int(best_prefix.get("len", 0)) >= 3
+            # Give active tool loops 2x headroom above compact_min_chars (capped at
+            # 320k) before falling back to partial _apply_prefix (including n < 3 turns
+            # so a small early turn doesn't freeze a 1-msg entry and defeat defer_prefix).
+            if not has_frozen and _rewritable_chars(contents, drop_old_thoughts=eff_drop) < prefix_defer_chars:
+                defer_prefix = True
 
         if defer_prefix:
             result = {
@@ -1776,7 +3215,12 @@ class PrefixRewriter:
                 "skipped": True,
             }
         else:
-            result = self._apply_prefix(contents, hashes=shared_hashes, drop_old_thoughts=drop_old_thoughts)
+            result = self._apply_prefix(
+                contents,
+                hashes=shared_hashes,
+                drop_old_thoughts=drop_old_thoughts,
+                base_prefix_chars=base_prefix_chars,
+            )
         result.setdefault("compacted", False)
         result.setdefault("compact_boundary", 0)
         result.setdefault("compact_raw_chars", 0)
@@ -1805,16 +3249,37 @@ class PrefixRewriter:
                             result["raw_chars"] = 0
                             result["out_chars"] = 0
                             result["prefix_saved_chars"] = 0
+            part_start = int(result.get("parts_tail_start", 0))
+            if part_start == 0 and int(result.get("boundary", 0)) > 0 and contents and isinstance(contents[-1], dict):
+                raw_len = len(contents[-1].get("parts") or [])
+                out_len = len((result["contents"][-1] or {}).get("parts") or []) if isinstance(result["contents"][-1], dict) else 0
+                b = int(result["boundary"])
+                if b >= raw_len:
+                    part_start = out_len
+                else:
+                    part_start = max(0, out_len - (raw_len - b))
+            out_contents, pre_rewritten, pre_raw, pre_out = self._apply_parts_tail_presend_and_dedup(
+                result["contents"],
+                part_start=part_start,
+                protect_latest_response=True,
+            )
+            if pre_rewritten:
+                result["contents"] = out_contents
+                result["tail_rewritten"] = True
+                result["tail_raw_chars"] = int(result.get("tail_raw_chars", 0)) + pre_raw
+                result["tail_out_chars"] = int(result.get("tail_out_chars", 0)) + pre_out
+                result.pop("skipped", None)
             return result
 
         start = max(0, min(len(contents), int(result["boundary"])))
         rewritten = result["contents"]
         out_contents, tail_rewritten, raw_chars, out_chars = self._apply_tail_eager_responses(rewritten, start)
-        if tail_rewritten:
+        out_contents, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(out_contents, start)
+        if tail_rewritten or pre_rewritten:
             result["contents"] = out_contents
             result["tail_rewritten"] = True
-            result["tail_raw_chars"] = raw_chars
-            result["tail_out_chars"] = out_chars
+            result["tail_raw_chars"] = raw_chars + pre_raw
+            result["tail_out_chars"] = out_chars + pre_out
             result.pop("skipped", None)
         return result
 
@@ -1824,6 +3289,7 @@ class PrefixRewriter:
         *,
         hashes: list[str] | None = None,
         drop_old_thoughts: bool | None = None,
+        base_prefix_chars: int = 0,
     ) -> dict[str, Any]:
         """Rewrite history; return {'contents': [...], stats...}.
 
@@ -1845,10 +3311,11 @@ class PrefixRewriter:
             stats["skipped"] = True
             return {"contents": contents, **stats}
 
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
         size_triggered = False
         total_chars = 0
         if n < self.min_messages:
-            total_chars = sum(len(_dumps(m)) for m in contents)
+            total_chars = _rewritable_chars(contents, drop_old_thoughts=eff_drop)
             if total_chars < self.min_chars:
                 stats["skipped"] = True
                 return {"contents": contents, **stats}
@@ -1909,7 +3376,12 @@ class PrefixRewriter:
         if best is None:
             rewritten, raw, out = self._rewrite(contents[:target], drop_old_thoughts=drop_old_thoughts)
             saved = raw - out
-            if saved <= 0 or (self.min_rewrite_savings_chars > 0 and saved < self.min_rewrite_savings_chars):
+            required_fresh = self.min_rewrite_savings_chars
+            if base_prefix_chars > 0 and self.min_rewrite_savings_chars > 0:
+                tail_chars = sum(len(_dumps(m)) for m in contents[target:])
+                bust_out_chars = base_prefix_chars + out + tail_chars
+                required_fresh = max(required_fresh, int(bust_out_chars * 0.75))
+            if saved <= 0 or (required_fresh > 0 and saved < required_fresh):
                 stats["skipped"] = True
                 return {"contents": contents, **stats}
             self.store.put(hashes[target - 1], target, rewritten, raw_chars=raw, out_chars=out)
@@ -1922,30 +3394,44 @@ class PrefixRewriter:
             stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
             return {"contents": best["messages"] + contents[k:], **stats}
 
-        delta_raw = (
-            sum(len(_dumps(m)) for m in contents[k:target])
+        delta_rewritable = (
+            _rewritable_chars(contents[k:target], drop_old_thoughts=eff_drop)
             if (self.extend_min_chars > 0 or self.extend_force_chars > 0)
             else 0
         )
         force_by_size = (
             self.extend_force_chars > 0
             and self.extend_min_chars > 0
-            and delta_raw >= self.extend_force_chars
+            and delta_rewritable >= self.extend_force_chars
         )
         if not force_by_size and (
             (target - k < self.extend_min)
-            or (self.extend_min_chars > 0 and delta_raw < self.extend_min_chars)
+            or (self.extend_min_chars > 0 and delta_rewritable < self.extend_min_chars)
         ):
             # Below extend thresholds: keep frozen boundary (cache stays hot).
             saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
             stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
             return {"contents": best["messages"] + contents[k:], **stats}
 
-        # Boundary advances only when both message count and char delta exceed thresholds.
+        # Boundary advances only when both message count/char delta and cache-break-even savings clear thresholds.
         seg, raw, out = self._rewrite(contents[k:target], msg_offset=k, drop_old_thoughts=drop_old_thoughts)
         seg_saved = raw - out
-        if seg_saved <= 0 or (self.min_rewrite_savings_chars > 0 and seg_saved < self.min_rewrite_savings_chars):
-            prev_saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+        prev_out = int(best.get("out_chars", 0))
+        # Gemini invalidates the entire contents cache on any prefix mutation (down to sys+tools),
+        # so extending an already-frozen prefix must clear both prev_out (+ base_prefix_chars)
+        # and 75% of the full uncached re-send cost (base_prefix_chars + prev_out + out + tail).
+        tail_chars_ext = sum(len(_dumps(m)) for m in contents[target:]) if self.min_rewrite_savings_chars > 0 else 0
+        required_savings = (
+            max(
+                self.min_rewrite_savings_chars,
+                base_prefix_chars + prev_out,
+                int((base_prefix_chars + prev_out + out + tail_chars_ext) * 0.75),
+            )
+            if self.min_rewrite_savings_chars > 0
+            else 0
+        )
+        if seg_saved <= 0 or (required_savings > 0 and seg_saved < required_savings):
+            prev_saved = max(0, int(best.get("raw_chars", 0)) - prev_out)
             stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=prev_saved)
             return {"contents": best["messages"] + contents[k:], **stats}
         combined = best["messages"] + seg
@@ -2135,3 +3621,184 @@ def condense_helper_contents(
         for idx, msg in enumerate(contents)
     ]
     return new_contents, raw_chars, out_chars
+
+
+DEFAULT_CHECKPOINT_MAX_BYTES = 2_000_000
+
+
+def checkpoint_max_bytes_for_model(model: str) -> int:
+    """Return a safe UTF-8 request-byte ceiling for native checkpoint summarization calls."""
+    _ = (model or "").strip().lower()
+    # Gemini 2.5 enforces a hard 1,048,576 input token cap (~3 MB of dense code/JSON);
+    # capping at 2.0 MB (~680k tokens) leaves generous headroom for system/tools overhead.
+    return DEFAULT_CHECKPOINT_MAX_BYTES
+
+
+def _contents_utf8_bytes(contents: list[Any]) -> int:
+    return len(_dumps(contents).encode("utf-8"))
+
+
+def _strip_checkpoint_prefix_thoughts(
+    messages: list[Any],
+    *,
+    strip_thought_signatures: bool,
+) -> list[Any]:
+    out: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            out.append(dict(msg))
+            continue
+        new_parts: list[Any] = []
+        for p in parts:
+            if not isinstance(p, dict):
+                new_parts.append(p)
+                continue
+            if p.get("thought"):
+                continue
+            if strip_thought_signatures or ("functionCall" not in p and "functionResponse" not in p):
+                if "thoughtSignature" in p or "thought_signature" in p:
+                    p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
+            new_parts.append(p)
+        if parts and not new_parts:
+            new_parts = [{"text": "(thinking omitted)"}]
+        out.append({**msg, "parts": new_parts})
+    return out
+
+
+def _hard_trim_text_head_tail(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker = "\n\n...[FROSTBYTE CHECKPOINT TRUNCATED MIDDLE]...\n\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes <= marker_bytes + 32:
+        return raw[-max(16, max_bytes):].decode("utf-8", errors="ignore")
+    avail = max_bytes - marker_bytes
+    head_b = int(avail * 0.40)
+    tail_b = max(0, avail - head_b)
+    head = raw[:head_b].decode("utf-8", errors="ignore")
+    tail = raw[-tail_b:].decode("utf-8", errors="ignore") if tail_b > 0 else ""
+    return f"{head}{marker}{tail}"
+
+
+def _clamp_last_checkpoint_message(work: list[Any], max_bytes: int) -> list[Any]:
+    if not work or _contents_utf8_bytes(work) <= max_bytes:
+        return work
+    last = work[-1]
+    if not isinstance(last, dict) or not isinstance(last.get("parts"), list):
+        return work
+    prefix_bytes = _contents_utf8_bytes(work[:-1]) if len(work) > 1 else 2
+    budget_for_last = max(1_024, max_bytes - prefix_bytes - 32)
+    parts = list(last["parts"])
+    text_indices = [
+        idx
+        for idx, p in enumerate(parts)
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and len(p["text"].encode("utf-8")) > 512
+    ]
+    if not text_indices:
+        return work
+    cur_last_bytes = _contents_utf8_bytes([last])
+    excess = max(0, cur_last_bytes - budget_for_last)
+    if excess <= 0:
+        return work
+    total_text_bytes = sum(len(parts[idx]["text"].encode("utf-8")) for idx in text_indices)
+    new_parts = list(parts)
+    for idx in text_indices:
+        orig_text = parts[idx]["text"]
+        orig_b = len(orig_text.encode("utf-8"))
+        share_cut = int(excess * (orig_b / max(1, total_text_bytes))) + 64
+        target_b = max(256, orig_b - share_cut)
+        new_parts[idx] = {**parts[idx], "text": _hard_trim_text_head_tail(orig_text, target_b)}
+    return [*work[:-1], {**last, "parts": new_parts}]
+
+
+def compact_checkpoint_contents(
+    contents: list[Any],
+    *,
+    max_bytes: int = DEFAULT_CHECKPOINT_MAX_BYTES,
+    strip_thought_signatures: bool = False,
+) -> dict[str, Any]:
+    """Statelessly shrink an oversized native checkpoint payload under ``max_bytes``."""
+    if max_bytes <= 0 or not isinstance(contents, list) or not contents:
+        raw_chars = sum(len(_dumps(m)) for m in contents) if isinstance(contents, list) else 0
+        return {
+            "changed": False,
+            "contents": contents,
+            "raw_chars": raw_chars,
+            "out_chars": raw_chars,
+            "boundary": 0,
+        }
+
+    raw_chars = sum(len(_dumps(m)) for m in contents)
+    if _contents_utf8_bytes(contents) <= max_bytes:
+        return {
+            "changed": False,
+            "contents": contents,
+            "raw_chars": raw_chars,
+            "out_chars": raw_chars,
+            "boundary": 0,
+        }
+
+    last_msg = contents[-1]
+    if len(contents) > 1:
+        cleaned_prefix = _strip_checkpoint_prefix_thoughts(
+            contents[:-1],
+            strip_thought_signatures=strip_thought_signatures,
+        )
+        prefix_sum, _, _ = summarize_segment(cleaned_prefix, drop_old_thoughts=True)
+        work: list[Any] = [*prefix_sum, last_msg]
+        if _contents_utf8_bytes(work) <= max_bytes:
+            return {
+                "changed": True,
+                "contents": work,
+                "raw_chars": raw_chars,
+                "out_chars": sum(len(_dumps(m)) for m in work),
+                "boundary": 0,
+            }
+    else:
+        work = list(contents)
+
+    boundary = 0
+    if len(work) >= 3 and _contents_utf8_bytes(work) > max_bytes:
+        placed = False
+        for keep in (4, 2, 1, 0):
+            split_idx = _find_compaction_target(work, keep_recent_turns=keep)
+            if split_idx < 2:
+                continue
+            tail = work[split_idx:]
+            tail_bytes = _contents_utf8_bytes(tail)
+            if tail_bytes + 4_096 > max_bytes:
+                continue
+            pair_budget = max(4_000, min(60_000, max_bytes - tail_bytes - 2_048))
+            pair, _ = build_compaction_pair(work[:split_idx], budget=pair_budget)
+            candidate = [*pair, *tail]
+            if _contents_utf8_bytes(candidate) <= max_bytes:
+                work = candidate
+                boundary = split_idx
+                placed = True
+                break
+        if not placed:
+            last_bytes = _contents_utf8_bytes([last_msg])
+            pair_budget = max(4_000, min(60_000, max(4_000, max_bytes - last_bytes - 2_048)))
+            pair, _ = build_compaction_pair(work[:-1], budget=pair_budget)
+            work = [*pair, last_msg]
+            boundary = len(contents) - 1
+
+    if _contents_utf8_bytes(work) > max_bytes:
+        if 1 <= len(work) <= 6:
+            condensed, _, _ = condense_helper_contents(work, max_bytes=max_bytes, min_savings_chars=0)
+            work = condensed
+        if _contents_utf8_bytes(work) > max_bytes:
+            work = _clamp_last_checkpoint_message(work, max_bytes)
+
+    return {
+        "changed": True,
+        "contents": work,
+        "raw_chars": raw_chars,
+        "out_chars": sum(len(_dumps(m)) for m in work),
+        "boundary": boundary,
+    }

@@ -284,6 +284,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             "FROSTBYTE_MITM_COMPACT_MIN_MESSAGES",
             "FROSTBYTE_MITM_COMPACT_MIN_CHARS",
             "FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET",
+            "FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS",
         )
         saved_env = {k: os.environ.pop(k, None) for k in env_keys}
         try:
@@ -291,12 +292,13 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertFalse(defaults["adaptive_thinking"])
             self.assertTrue(defaults["auto_compact"])
             self.assertEqual(defaults["compact_mode"], "deterministic")
-            self.assertEqual(defaults["compact_llm_model"], "gemini-3.5-flash-lite")
+            self.assertEqual(defaults["compact_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 4096)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
-            self.assertEqual(defaults["compact_min_messages"], 28)
-            self.assertEqual(defaults["compact_min_chars"], 80_000)
-            self.assertEqual(defaults["compact_summary_budget"], 5_000)
+            self.assertEqual(defaults["compact_min_messages"], 48)
+            self.assertEqual(defaults["compact_min_chars"], 240_000)
+            self.assertEqual(defaults["compact_summary_budget"], 8_000)
+            self.assertEqual(defaults["compact_keep_recent_turns"], 3)
         finally:
             for k, v in saved_env.items():
                 if v is not None:
@@ -575,6 +577,178 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(saved["disabled_prompt_components"], ["sys:featured_plugins", "skill:caveman"])
             reloaded = load_shaping_config(m_dir)
             self.assertEqual(reloaded["disabled_prompt_components"], ["sys:featured_plugins", "skill:caveman"])
+
+    def test_model_condense_config_roundtrip_and_bounds(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            m_dir = Path(tmp_str)
+            dflt = default_shaping_config()
+            self.assertTrue(dflt["model_condense_enabled"])
+            self.assertEqual(dflt["model_condense_min_chars"], 2500)
+            self.assertEqual(dflt["model_condense_budget"], 900)
+            self.assertEqual(dflt["model_condense_mode"], "llm_fallback")
+            self.assertEqual(dflt["model_condense_llm_model"], "gemini-2.5-flash-lite")
+            self.assertEqual(dflt["model_condense_thinking_budget"], 0)
+
+            saved = save_shaping_config(
+                m_dir,
+                {
+                    "model_condense_enabled": False,
+                    "model_condense_min_chars": 4000,
+                    "model_condense_budget": 1200,
+                    "model_condense_mode": "deterministic",
+                    "model_condense_llm_model": "gemini-2.5-flash-lite",
+                    "model_condense_thinking_budget": 512,
+                },
+            )
+            self.assertFalse(saved["model_condense_enabled"])
+            self.assertEqual(saved["model_condense_min_chars"], 4000)
+            self.assertEqual(saved["model_condense_budget"], 1200)
+            self.assertEqual(saved["model_condense_mode"], "deterministic")
+            self.assertEqual(saved["model_condense_llm_model"], "gemini-2.5-flash-lite")
+            self.assertEqual(saved["model_condense_thinking_budget"], 512)
+
+            # Invalid bounds ignored
+            reloaded = save_shaping_config(
+                m_dir,
+                {
+                    "model_condense_min_chars": 100,
+                    "model_condense_budget": 50,
+                    "model_condense_mode": "invalid",
+                },
+            )
+            self.assertEqual(reloaded["model_condense_min_chars"], 4000)
+            self.assertEqual(reloaded["model_condense_budget"], 1200)
+            self.assertEqual(reloaded["model_condense_mode"], "deterministic")
+
+    def test_addon_try_llm_model_condense_uses_gemini25_thinking_budget(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon = addon_mod.FrostByteMitmAddon()
+
+            captured: dict[str, object] = {}
+
+            class _FakeResp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self) -> bytes:
+                    return json.dumps({
+                        "response": {
+                            "modelVersion": "gemini-2.5-flash",
+                            "candidates": [{
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "thinking internally"},
+                                        {"text": "Summary: updated mitm_summarizer.py and verified 140 tests pass."},
+                                    ]
+                                },
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 900,
+                                "candidatesTokenCount": 20,
+                                "thoughtsTokenCount": 80,
+                                "totalTokenCount": 1000,
+                            },
+                        }
+                    }).encode("utf-8")
+
+            class _FakeOpener:
+                def open(self, req, timeout=8.0):
+                    captured["url"] = req.full_url
+                    captured["payload"] = json.loads(req.data.decode("utf-8"))
+                    return _FakeResp()
+
+            raw_text = "Long assistant output.\n" * 200
+            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_FakeOpener()):
+                wrapped = addon._try_llm_model_condense(
+                    cache_key="abc123key",
+                    raw_text=raw_text,
+                    prev_user_text="pelajari project ini",
+                    upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1", "model": "gemini-4-hydrogen", "requestId": "orig-1"},
+                    model="gemini-2.5-flash",
+                    budget=900,
+                    thinking_budget=1024,
+                )
+
+            self.assertIsNotNone(wrapped)
+            assert wrapped is not None
+            self.assertIn("Summary: updated mitm_summarizer.py", wrapped)
+            self.assertEqual(addon.rewriter.model_summary_store.get("abc123key"), wrapped)
+            payload = captured["payload"]
+            assert isinstance(payload, dict)
+            self.assertEqual(payload["model"], "gemini-2.5-flash")
+            gen_cfg = payload["request"]["generationConfig"]
+            self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingBudget": 1024})
+            self.assertGreater(gen_cfg["maxOutputTokens"], 1024)
+            self.assertEqual(
+                captured["url"],
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+            )
+
+            # Verify thinking_budget=0 explicitly disables Gemini 2.5 dynamic thinking
+            captured2: dict[str, object] = {}
+
+            class _FakeResp2:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self) -> bytes:
+                    return json.dumps({
+                        "response": {
+                            "candidates": [{"content": {"parts": [{"text": "Summary 0-think."}]}}],
+                            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 20},
+                        }
+                    }).encode("utf-8")
+
+            class _FakeOpener2:
+                def open(self, req, timeout=8.0):
+                    captured2["payload"] = json.loads(req.data.decode("utf-8"))
+                    return _FakeResp2()
+
+            with patch("urllib.request.build_opener", return_value=_FakeOpener2()):
+                wrapped0 = addon._try_llm_model_condense(
+                    cache_key="zerobudgetkey",
+                    raw_text="Model reply " * 400,
+                    prev_user_text="summarize",
+                    upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1", "model": "gemini-4-hydrogen"},
+                    model="gemini-2.5-flash-lite",
+                    budget=900,
+                    thinking_budget=0,
+                )
+
+            self.assertIsNotNone(wrapped0)
+            payload2 = captured2["payload"]
+            assert isinstance(payload2, dict)
+            self.assertEqual(payload2["request"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
 
 
 if __name__ == "__main__":

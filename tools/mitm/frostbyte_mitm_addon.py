@@ -14,15 +14,18 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
 from mitmproxy import http
 
+from frostbyte.hook import record_compaction_epoch
 from frostbyte.mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
     DEFAULT_CALL_ARG_TIER,
+    DEFAULT_COMPACT_KEEP_RECENT_TURNS,
     DEFAULT_COMPACT_MIN_CHARS,
     DEFAULT_COMPACT_MIN_MESSAGES,
     DEFAULT_COMPACT_SUMMARY_BUDGET,
@@ -33,15 +36,23 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
     DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
+    DEFAULT_MODEL_CONDENSE_BUDGET,
+    DEFAULT_MODEL_CONDENSE_MIN_CHARS,
     DEFAULT_RESPONSE_BUDGET,
     DEFAULT_TAIL_EAGER_MIN_CHARS,
     DEFAULT_TAIL_KEEP,
     FrozenPrefixStore,
+    ModelSummaryStore,
     PrefixRewriter,
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
+    build_model_reply_condense_prompt,
+    checkpoint_max_bytes_for_model,
+    compact_checkpoint_contents,
     condense_helper_contents,
+    find_condensable_model_parts,
     measure_contents_breakdown,
+    wrap_condensed_model_reply,
 )
 from frostbyte.mitm_telemetry import (
     SHAPING_CONFIG_FILENAME,
@@ -59,9 +70,13 @@ from frostbyte.mitm_telemetry import (
     shape_helper_generation_config,
 )
 from frostbyte.prompt_inspector import (
+    PINNED_SYSTEM_FILENAME,
     PROMPT_CATALOG_FILENAME,
+    PinnedSystemStore,
     PromptCatalogStore,
+    compute_context_diff,
     inspect_prompt_components,
+    relocate_dynamic_system_blocks,
     strip_prompt_components,
 )
 
@@ -88,9 +103,11 @@ def _data_dir() -> Path:
 class FrostByteMitmAddon:
     def __init__(self) -> None:
         d = _data_dir()
+        self.model_summary_store = ModelSummaryStore(d / "model_summaries.json")
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
             compact_store=FrozenPrefixStore(d / "compact_epochs.json", max_entries=32),
+            model_summary_store=self.model_summary_store,
             tail_keep=int(os.environ.get("FROSTBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
             min_messages=int(os.environ.get("FROSTBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
             min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
@@ -103,6 +120,11 @@ class FrostByteMitmAddon:
             tail_eager_min_chars=int(
                 os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
             ),
+            presend_condense_min_chars=int(
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000")
+            ),
+            tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
+            in {"1", "true", "yes", "on"},
             min_rewrite_savings_chars=int(
                 os.environ.get("FROSTBYTE_MITM_MIN_REWRITE_SAVINGS_CHARS", DEFAULT_MIN_REWRITE_SAVINGS_CHARS)
             ),
@@ -114,6 +136,8 @@ class FrostByteMitmAddon:
         self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
         self._shaping_cfg_mtime: float = -1.0
         self.prompt_catalog = PromptCatalogStore(d / PROMPT_CATALOG_FILENAME)
+        self.pinned_system_store = PinnedSystemStore(d / PINNED_SYSTEM_FILENAME, max_entries=64)
+        self._prev_ctx_snap: dict[str, Any] | None = None
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
@@ -127,6 +151,11 @@ class FrostByteMitmAddon:
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_done: set[str] = set()
         self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "6.0")))
+        self._model_condense_lock = threading.Lock()
+        self._model_condense_done: set[str] = set()
+        self.llm_model_condense_timeout = max(
+            1.0, float(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_TIMEOUT", "8.0"))
+        )
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -161,13 +190,17 @@ class FrostByteMitmAddon:
         self.drop_old_thoughts = bool(cfg.get("drop_old_thoughts", True))
         self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
         self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
-        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3.5-flash-lite")
+        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
+        self.compact_keep_recent_turns = int(
+            cfg.get("compact_keep_recent_turns", DEFAULT_COMPACT_KEEP_RECENT_TURNS)
+        )
         self.native_checkpoint_max_tokens = int(cfg.get("native_checkpoint_max_tokens", 0))
         self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
         self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
+        self.native_checkpoint_thinking = str(cfg.get("native_checkpoint_thinking", "off") or "off").strip().lower()
         new_disabled = list(cfg.get("disabled_prompt_components") or [])
         new_minify = bool(cfg.get("minify_tool_schemas", False))
         new_compact_manifests = bool(cfg.get("compact_manifests", False))
@@ -183,6 +216,22 @@ class FrostByteMitmAddon:
         self.minify_tool_schemas = new_minify
         self.compact_manifests = new_compact_manifests
         self.tool_desc_max_chars = new_td_max
+        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 8000)))
+        self.rewriter.tail_read_dedup = bool(cfg.get("tail_read_dedup", True))
+        self.model_condense_enabled = bool(cfg.get("model_condense_enabled", True))
+        self.model_condense_min_chars = max(
+            0, int(cfg.get("model_condense_min_chars", DEFAULT_MODEL_CONDENSE_MIN_CHARS))
+        )
+        self.model_condense_budget = max(
+            300, int(cfg.get("model_condense_budget", DEFAULT_MODEL_CONDENSE_BUDGET))
+        )
+        self.model_condense_mode = str(cfg.get("model_condense_mode") or "llm_fallback")
+        self.model_condense_llm_model = str(cfg.get("model_condense_llm_model") or "gemini-2.5-flash")
+        self.model_condense_thinking_budget = max(0, int(cfg.get("model_condense_thinking_budget", 1024)))
+        self.rewriter.model_condense_min_chars = self.model_condense_min_chars if self.model_condense_enabled else 0
+        self.rewriter.model_condense_budget = self.model_condense_budget
+        self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
+        self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         try:
@@ -265,19 +314,31 @@ class FrostByteMitmAddon:
             wrapper,
             contents,
             target_model=self.native_checkpoint_model or self.compact_llm_model,
+            thinking_mode=self.native_checkpoint_thinking,
         )
         model_forced = bool(cp_guard["forced"])
         is_checkpoint = bool(cp_guard["is_checkpoint"])
         model_name = str(cp_guard["model"] or body.get("model") or wrapper.get("model") or "")
+        gen_cfg_post_guard = inspect_generation_config(wrapper) if is_checkpoint else gen_cfg_before
+        checkpoint_shaped = is_checkpoint and (
+            gen_cfg_post_guard["thinking_level"] != gen_cfg_before["thinking_level"]
+            or gen_cfg_post_guard["thinking_budget"] != gen_cfg_before["thinking_budget"]
+        )
         if is_checkpoint:
             if model_forced:
                 self._debug(
                     flow,
                     f"NATIVE-CHECKPOINT-GUARD forced model {cp_guard['orig_model']!r} -> {model_name!r}",
                 )
+            elif checkpoint_shaped:
+                self._debug(
+                    flow,
+                    f"NATIVE-CHECKPOINT-GUARD shaped thinking model={model_name or '-'!r} "
+                    f"tl={gen_cfg_before['thinking_level']}->{gen_cfg_post_guard['thinking_level']}",
+                )
             else:
                 self._debug(flow, f"NATIVE-CHECKPOINT-CALL model={model_name or '-'!r} (ok)")
-        is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_before["thinking_level"])
+        is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_post_guard["thinking_level"])
         self._debug(
             flow,
             f"model={model_name or '-'} helper={is_helper} checkpoint={is_checkpoint} gen_cfg keys={gen_cfg_before['keys']} "
@@ -285,18 +346,37 @@ class FrostByteMitmAddon:
             f"maxOut={gen_cfg_before['max_output_tokens']}",
         )
         if is_helper or is_checkpoint:
-            if self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
+            if is_checkpoint and (
+                "2.5" in model_name or "2-5" in model_name or self.native_checkpoint_thinking == "off"
+            ):
+                shaping = {
+                    "shaped": checkpoint_shaped,
+                    "turn_kind": "checkpoint",
+                    "reason": (
+                        f"checkpointThinking:{gen_cfg_before['thinking_level'] or 'NONE'}->"
+                        f"{gen_cfg_post_guard['thinking_level'] or 'OFF'}"
+                        if checkpoint_shaped
+                        else ""
+                    ),
+                    "thinking_budget": gen_cfg_post_guard["thinking_budget"],
+                    "thinking_level": gen_cfg_post_guard["thinking_level"],
+                    "max_output_tokens": gen_cfg_post_guard["max_output_tokens"],
+                }
+            elif self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
                 shaping = shape_helper_generation_config(wrapper)
+                if checkpoint_shaped and not shaping["shaped"]:
+                    shaping["shaped"] = True
+                    shaping["reason"] = f"checkpointThinking->{gen_cfg_post_guard['thinking_level'] or 'LOW'}"
                 if shaping["shaped"]:
                     self._debug(flow, f"{'checkpoint' if is_checkpoint else 'helper'} budget shaped ({model_name or '-'}): {shaping['reason']}")
             else:
                 shaping = {
-                    "shaped": False,
-                    "turn_kind": "helper",
+                    "shaped": checkpoint_shaped,
+                    "turn_kind": "checkpoint" if is_checkpoint else "helper",
                     "reason": self._helper_shaping_disabled_reason,
-                    "thinking_budget": gen_cfg_before["thinking_budget"],
-                    "thinking_level": gen_cfg_before["thinking_level"],
-                    "max_output_tokens": gen_cfg_before["max_output_tokens"],
+                    "thinking_budget": gen_cfg_post_guard["thinking_budget"],
+                    "thinking_level": gen_cfg_post_guard["thinking_level"],
+                    "max_output_tokens": gen_cfg_post_guard["max_output_tokens"],
                 }
             if is_checkpoint:
                 shaping["turn_kind"] = "checkpoint"
@@ -357,9 +437,58 @@ class FrostByteMitmAddon:
                         f"(-{strip_res['chars_removed']} chars): {strip_res['stripped_ids'][:6]}",
                     )
 
+            reloc_res = {"relocated": False, "removed_chars": 0, "tags": []}
+            if self.relocate_dynamic_sys_tags and not self._strip_disabled_reason:
+                reloc_res = relocate_dynamic_system_blocks(wrapper, contents, relocate_to_tail=True)
+                if reloc_res["relocated"]:
+                    self._debug(
+                        flow,
+                        f"SYS-RELOCATED tags={reloc_res['tags']} "
+                        f"(-{reloc_res['removed_chars']} sys chars -> tail={reloc_res.get('appended_to_tail')})",
+                    )
+
+        system_pinned_restored = False
+        if not is_helper and not is_checkpoint and self.pin_system_instruction:
+            strip_sig = [
+                sorted(self.disabled_prompt_components),
+                bool(self.minify_tool_schemas),
+                bool(self.compact_manifests),
+                int(self.tool_desc_max_chars),
+                bool(self.relocate_dynamic_sys_tags),
+            ]
+            pin_res = self.pinned_system_store.reconcile(wrapper, contents, strip_sig=strip_sig)
+            if pin_res["action"] == "restored":
+                system_pinned_restored = True
+                self._debug(
+                    flow,
+                    f"SYS-PIN restored session={pin_res['session_key'][:24]} "
+                    f"sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']} (non-structural drift)",
+                )
+            elif pin_res["action"] == "refreshed":
+                self._debug(
+                    flow,
+                    f"SYS-PIN refreshed session={pin_res['session_key'][:24]} "
+                    f"changed={pin_res['changed_groups']} sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']}",
+                )
+
         context_config_hash = hash_context_config(wrapper)
         context_parts = hash_context_parts(wrapper)
         if not is_helper and not is_checkpoint:
+            eff_catalog = (
+                inspect_prompt_components(wrapper, contents)
+                if (strip_res["stripped"] or reloc_res["relocated"] or system_pinned_restored)
+                else raw_catalog
+            )
+            self._prev_ctx_snap, diff_event = compute_context_diff(
+                self._prev_ctx_snap,
+                wrapper,
+                eff_catalog,
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                model=model_name,
+            )
+            if diff_event:
+                self._debug(flow, f"CACHE-DIFF {diff_event['summary']}")
             self.prompt_catalog.observe(
                 raw_catalog,
                 model=model_name,
@@ -369,6 +498,7 @@ class FrostByteMitmAddon:
                 eff_tools_hash=context_parts["tools_hash"],
                 chars_removed=int(strip_res["chars_removed"]),
                 disabled_ids=self.disabled_prompt_components,
+                cache_diff=diff_event,
             )
         cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
         compacted_applied = False
@@ -382,7 +512,32 @@ class FrostByteMitmAddon:
         helper_condensed = False
         if is_checkpoint:
             rewritten_applied = False
-            self._debug(flow, f"skipped (native checkpoint, n={len(contents)}, bytes={req_bytes})")
+            record_compaction_epoch(self._mitm_dir.parent / "cache")
+            cp_limit = checkpoint_max_bytes_for_model(model_name)
+            if req_bytes > cp_limit:
+                raw_contents_bytes = len(json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                overhead_bytes = max(0, req_bytes - raw_contents_bytes)
+                cp_target = max(120_000, cp_limit - overhead_bytes)
+                cp_res = compact_checkpoint_contents(
+                    contents,
+                    max_bytes=cp_target,
+                    strip_thought_signatures="gemini-2.5" in model_name.lower(),
+                )
+                if cp_res["changed"]:
+                    wrapper["contents"] = cp_res["contents"]
+                    rewritten_applied = True
+                    compacted_applied = True
+                    compact_boundary = int(cp_res.get("boundary", 0))
+                    flow.metadata["frostbyte_mitm"] = True
+                    self._debug(
+                        flow,
+                        f"NATIVE-CHECKPOINT-COMPACT ({model_name or '-'}): "
+                        f"n={len(contents)}->{len(cp_res['contents'])}, "
+                        f"{cp_res['raw_chars']}->{cp_res['out_chars']} chars "
+                        f"(req_bytes={req_bytes}, limit={cp_limit})",
+                    )
+            if not rewritten_applied:
+                self._debug(flow, f"skipped (native checkpoint, n={len(contents)}, bytes={req_bytes})")
         elif is_helper:
             rewritten_applied = False
             if self.helper_max_bytes > 0 and not self._helper_disabled_reason:
@@ -441,6 +596,40 @@ class FrostByteMitmAddon:
             eff_min_chars = (
                 max(self.compact_min_chars, 240_000) if priority == "native_first" else self.compact_min_chars
             )
+            if (
+                self.model_condense_enabled
+                and self.model_condense_min_chars > 0
+                and self.model_condense_mode == "llm_fallback"
+                and len(contents) >= 3
+            ):
+                cand_items = find_condensable_model_parts(
+                    contents,
+                    min_chars=self.model_condense_min_chars,
+                    budget=self.model_condense_budget,
+                    model_summary_store=self.rewriter.model_summary_store,
+                )
+                for item in cand_items:
+                    await asyncio.to_thread(
+                        self._try_llm_model_condense,
+                        cache_key=item["cache_key"],
+                        raw_text=item["raw_text"],
+                        prev_user_text=item["prev_user_text"],
+                        upstream_url=flow.request.pretty_url,
+                        headers=dict(flow.request.headers),
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                        model=self.model_condense_llm_model,
+                        budget=self.model_condense_budget,
+                        thinking_budget=self.model_condense_thinking_budget,
+                    )
+            base_prefix_chars = (
+                len(json.dumps(wrapper.get("systemInstruction"), ensure_ascii=False, separators=(",", ":")))
+                if wrapper.get("systemInstruction") is not None
+                else 0
+            ) + (
+                len(json.dumps(wrapper.get("tools"), ensure_ascii=False, separators=(",", ":")))
+                if wrapper.get("tools") is not None
+                else 0
+            )
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,
@@ -449,7 +638,9 @@ class FrostByteMitmAddon:
                 compact_min_messages=eff_min_messages,
                 compact_min_chars=eff_min_chars,
                 compact_summary_budget=self.compact_summary_budget,
+                compact_keep_recent_turns=self.compact_keep_recent_turns,
                 drop_old_thoughts=self.drop_old_thoughts,
+                base_prefix_chars=base_prefix_chars,
             )
             rewritten_applied = not result.get("skipped")
             if not rewritten_applied:
@@ -466,27 +657,40 @@ class FrostByteMitmAddon:
                 compact_out_chars = int(result.get("compact_out_chars", 0))
                 epoch_key = result.get("compact_epoch_key")
                 if (
-                    isinstance(epoch_key, str)
+                    (compact_fresh or compact_extended)
+                    and isinstance(epoch_key, str)
                     and epoch_key
                     and self.compact_mode == "llm_fallback"
                 ):
+                    delta_start = int(result.get("compact_delta_start", 0))
+                    prior_summary = str(result.get("compact_prior_summary", "") or "")
                     llm_res = await asyncio.to_thread(
                         self._try_llm_compact,
                         epoch_key=epoch_key,
                         target=compact_boundary,
-                        segment=list(contents[:compact_boundary]),
+                        segment=list(contents[delta_start:compact_boundary]),
+                        raw_segment=list(contents[:compact_boundary]),
+                        prior_summary=prior_summary or None,
                         upstream_url=flow.request.pretty_url,
                         headers=dict(flow.request.headers),
                         wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
                         model=self.compact_llm_model,
                         budget=self.compact_summary_budget,
+                        single_user_message=(int(result.get("compact_pair_len", 2)) == 1),
                     )
                     if llm_res is not None:
                         llm_pair, llm_stats = llm_res
                         compact_out_chars = int(llm_stats["out_chars"])
-                        out_chars = max(0, compact_out_chars - int(result.get("compact_prev_out", 0)))
-                        prefix_saved_chars = max(0, compact_raw_chars - compact_out_chars)
-                        result["contents"] = llm_pair + list(contents[compact_boundary:])
+                        out_chars = (
+                            max(0, compact_out_chars - int(result.get("compact_prev_out", 0)))
+                            + int(result.get("suffix_out_chars", 0))
+                        )
+                        prefix_saved_chars = (
+                            max(0, compact_raw_chars - compact_out_chars)
+                            + int(result.get("suffix_saved_chars", 0))
+                        )
+                        tail_msgs = list(result["contents"][int(result.get("compact_pair_len", 2)):])
+                        result["contents"] = llm_pair + tail_msgs
                         result["out_chars"] = out_chars
                         result["compact_out_chars"] = compact_out_chars
                         result["prefix_saved_chars"] = prefix_saved_chars
@@ -498,6 +702,7 @@ class FrostByteMitmAddon:
                     self.stats["frozen_hits"] += 1
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
                 if compact_fresh or compact_extended:
+                    record_compaction_epoch(self._mitm_dir.parent / "cache")
                     self.stats["compactions"] += 1
                     self.stats["compact_chars_saved"] += max(0, raw_chars - out_chars)
                     self._debug(
@@ -544,7 +749,14 @@ class FrostByteMitmAddon:
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
 
-        if rewritten_applied or shaping["shaped"] or model_forced or strip_res["stripped"]:
+        if (
+            rewritten_applied
+            or shaping["shaped"]
+            or model_forced
+            or checkpoint_shaped
+            or strip_res["stripped"]
+            or system_pinned_restored
+        ):
             flow.request.set_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
         flow.metadata["frostbyte_req"] = {
@@ -709,6 +921,9 @@ class FrostByteMitmAddon:
         wrapper_template: dict | None,
         model: str,
         budget: int,
+        single_user_message: bool = False,
+        raw_segment: list | None = None,
+        prior_summary: str | None = None,
     ) -> tuple[list, dict] | None:
         """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
         if self.rewriter.compact_store is None:
@@ -722,11 +937,20 @@ class FrostByteMitmAddon:
                 self._llm_compact_done.add(epoch_key)
 
         try:
-            prompt = build_llm_compaction_prompt(segment, budget=budget)
+            full_segment = raw_segment if raw_segment is not None else segment
+            prompt = build_llm_compaction_prompt(
+                segment,
+                budget=budget,
+                prior_summary=prior_summary,
+                raw_segment=full_segment,
+            )
             url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            gen_cfg: dict[str, Any] = {"maxOutputTokens": max(512, budget // 3)}
+            if "2.5" in model.lower() or "2-5" in model.lower():
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             inner_req = {
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": max(512, budget // 3)},
+                "generationConfig": gen_cfg,
             }
             if wrapper_template is not None:
                 payload = dict(wrapper_template)
@@ -750,8 +974,49 @@ class FrostByteMitmAddon:
                 method="POST",
             )
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            parsed_url = urllib.parse.urlparse(url)
+            t0 = time.monotonic()
             with opener.open(req, timeout=self.llm_compact_timeout) as resp:
-                raw_resp = json.loads(resp.read().decode("utf-8"))
+                resp_bytes = resp.read()
+                status_code = int(getattr(resp, "status", 200) or 200)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            usage = SSEUsageCollector().feed_json_bytes(resp_bytes)
+            self._record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": usage.get("model_version") or model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": status_code,
+                "elapsed_ms": elapsed_ms,
+                "messages": len(segment),
+                "turn_kind": "llm_compact",
+                "budget_shaped": False,
+                "shaping_reason": "",
+                "thinking_budget_req": None,
+                "thinking_level_req": None,
+                "max_output_tokens_req": inner_req["generationConfig"]["maxOutputTokens"],
+                "mitm_rewritten": False,
+                "compacted": False,
+                "compact_boundary": target,
+                "stripped_count": 0,
+                "stripped_chars": 0,
+                "thought_signature_chars": 0,
+                "thought_signature_count": 0,
+                "context_config_hash": "",
+                "prompt_tokens": usage["prompt_tokens"],
+                "cached_tokens": usage["cached_tokens"],
+                "candidates_tokens": usage["candidates_tokens"],
+                "thoughts_tokens": usage["thoughts_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "finish_reason": usage["finish_reason"],
+                "has_function_call": usage["has_function_call"],
+                "has_thought_parts": usage["has_thought_parts"],
+                "response_bytes": usage["response_bytes"],
+            })
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
             resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
             cands = resp_obj.get("candidates") or []
             parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
@@ -759,7 +1024,12 @@ class FrostByteMitmAddon:
                 p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
             ).strip()
             if summary_text and self.rewriter.compact_store is not None:
-                pair, cstats = build_llm_compaction_pair(summary_text, segment, budget=budget)
+                pair, cstats = build_llm_compaction_pair(
+                    summary_text,
+                    full_segment,
+                    budget=budget,
+                    single_user_message=single_user_message,
+                )
                 self.rewriter.compact_store.put(
                     epoch_key,
                     target,
@@ -777,6 +1047,163 @@ class FrostByteMitmAddon:
             # Seamless fallback: keep the deterministic pair already stored in compact_store
             # and never overwrite it asynchronously after this turn seeds the cache.
             self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
+        return None
+
+    def _try_llm_model_condense(
+        self,
+        *,
+        cache_key: str,
+        raw_text: str,
+        prev_user_text: str,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+        thinking_budget: int,
+    ) -> str | None:
+        """Summarize an uncached frontier model reply via helper LLM (with optional Gemini 2.5 thinking)."""
+        if self.rewriter.model_summary_store is None:
+            return None
+        if self.rewriter.model_summary_store.get(cache_key) is not None:
+            return self.rewriter.model_summary_store.get(cache_key)
+        with self._model_condense_lock:
+            if cache_key in self._model_condense_done:
+                return None
+            self._model_condense_done.add(cache_key)
+            if len(self._model_condense_done) > 256:
+                self._model_condense_done.clear()
+                self._model_condense_done.add(cache_key)
+
+        try:
+            prompt = build_model_reply_condense_prompt(
+                raw_text,
+                budget=budget,
+                prev_user_text=prev_user_text,
+            )
+            url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            model_lower = model.lower()
+            if thinking_budget > 0:
+                if "2.5" in model_lower or "2-5" in model_lower:
+                    gen_cfg: dict[str, object] = {
+                        "thinkingConfig": {"thinkingBudget": thinking_budget},
+                        "maxOutputTokens": thinking_budget + max(512, budget // 2),
+                    }
+                    req_tb: int | None = thinking_budget
+                    req_tl: str | None = None
+                else:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingLevel": "LOW"},
+                        "maxOutputTokens": max(1024, budget // 2 + 512),
+                    }
+                    req_tb = None
+                    req_tl = "LOW"
+            else:
+                if "2.5" in model_lower or "2-5" in model_lower:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingBudget": 0},
+                        "maxOutputTokens": max(512, budget // 2),
+                    }
+                    req_tb = 0
+                    req_tl = None
+                else:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                        "maxOutputTokens": max(512, budget // 2),
+                    }
+                    req_tb = None
+                    req_tl = "MINIMAL"
+
+            inner_req = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+            if wrapper_template is not None:
+                payload = dict(wrapper_template)
+                payload["model"] = model
+                payload["request"] = inner_req
+                if "requestId" in payload:
+                    payload["requestId"] = f"model-condense-{uuid.uuid4()}"
+            else:
+                payload = inner_req
+
+            fwd_headers = {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+            }
+            fwd_headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            parsed_url = urllib.parse.urlparse(url)
+            t0 = time.monotonic()
+            with opener.open(req, timeout=self.llm_model_condense_timeout) as resp:
+                resp_bytes = resp.read()
+                status_code = int(getattr(resp, "status", 200) or 200)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            usage = SSEUsageCollector().feed_json_bytes(resp_bytes)
+            self._record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": usage.get("model_version") or model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": status_code,
+                "elapsed_ms": elapsed_ms,
+                "messages": 1,
+                "turn_kind": "model_condense",
+                "budget_shaped": False,
+                "shaping_reason": "",
+                "thinking_budget_req": req_tb,
+                "thinking_level_req": req_tl,
+                "max_output_tokens_req": int(gen_cfg["maxOutputTokens"]),
+                "mitm_rewritten": False,
+                "compacted": False,
+                "compact_boundary": 0,
+                "stripped_count": 0,
+                "stripped_chars": 0,
+                "thought_signature_chars": 0,
+                "thought_signature_count": 0,
+                "context_config_hash": "",
+                "prompt_tokens": usage["prompt_tokens"],
+                "cached_tokens": usage["cached_tokens"],
+                "candidates_tokens": usage["candidates_tokens"],
+                "thoughts_tokens": usage["thoughts_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "finish_reason": usage["finish_reason"],
+                "has_function_call": usage["has_function_call"],
+                "has_thought_parts": usage["has_thought_parts"],
+                "response_bytes": usage["response_bytes"],
+            })
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            summary_text = "\n".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            if summary_text:
+                wrapped = wrap_condensed_model_reply(raw_text, summary_text)
+                min_savings = max(300, self.model_condense_min_chars // 4)
+                if len(wrapped) < int(len(raw_text) * 0.80) and len(raw_text) - len(wrapped) >= min_savings:
+                    self.rewriter.model_summary_store.put(cache_key, wrapped)
+                    self._log_debug(
+                        f"MODEL-CONDENSE ok key={cache_key[:12]} model={model} "
+                        f"({len(raw_text)}->{len(wrapped)} chars, {elapsed_ms}ms)"
+                    )
+                    return wrapped
+            self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=insufficient_savings")
+        except Exception as exc:
+            self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} err={type(exc).__name__}: {exc}")
         return None
 
 

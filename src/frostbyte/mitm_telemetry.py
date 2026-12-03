@@ -438,6 +438,20 @@ def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
 
     cur_level = tc_dict.get("thinkingLevel")
     cur_budget = tc_dict.get("thinkingBudget")
+    model_str = str(wrapper.get("model") or "").lower()
+    if "2.5" in model_str or "2-5" in model_str:
+        # Gemini 2.5 rejects thinkingLevel with HTTP 400; strip thinkingConfig entirely.
+        gc_dict.pop("thinkingConfig", None)
+        wrapper["generationConfig"] = gc_dict
+        updated = inspect_generation_config(wrapper)
+        result.update(
+            shaped=True,
+            reason="gemini-2.5:strippedThinkingConfig",
+            thinking_budget=updated["thinking_budget"],
+            thinking_level=updated["thinking_level"],
+            max_output_tokens=updated["max_output_tokens"],
+        )
+        return result
     if isinstance(cur_level, str):
         cur_upper = cur_level.strip().upper()
         # Gemini 4 Hydrogen (e.g. sonar) rejects MINIMAL with HTTP 400; step down HIGH/MEDIUM -> LOW only.
@@ -510,11 +524,12 @@ def default_shaping_config() -> dict[str, Any]:
             if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "deterministic").strip().lower() == "llm_fallback"
             else "deterministic"
         ),
-        "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-3.5-flash-lite").strip()
-        or "gemini-3.5-flash-lite",
-        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "28"))),
-        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "80000"))),
-        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "5000"))),
+        "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-2.5-flash-lite").strip()
+        or "gemini-2.5-flash-lite",
+        "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "48"))),
+        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "240000"))),
+        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
+        "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "3"))),
         "native_checkpoint_max_tokens": max(
             0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "0"))
         ),
@@ -524,14 +539,48 @@ def default_shaping_config() -> dict[str, Any]:
         "native_checkpoint_model": os.environ.get(
             "FROSTBYTE_MITM_NATIVE_CHECKPOINT_MODEL", "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
         ).strip(),
+        "native_checkpoint_thinking": (
+            os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_THINKING", "off").strip().lower()
+            if os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_THINKING", "off").strip().lower()
+            in {"auto", "off", "low"}
+            else "off"
+        ),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
-        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "0").strip().lower()
+        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "0").strip().lower()
+        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "tool_desc_max_chars": max(
             40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "120"))
         ),
+        "presend_condense_min_chars": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000"))
+        ),
+        "tail_read_dedup": os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "model_condense_min_chars": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "2500"))
+        ),
+        "model_condense_budget": max(
+            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "900"))
+        ),
+        "model_condense_mode": (
+            "deterministic"
+            if os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODE", "llm_fallback").strip().lower()
+            == "deterministic"
+            else "llm_fallback"
+        ),
+        "model_condense_llm_model": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODEL", "gemini-2.5-flash-lite").strip()
+        or "gemini-2.5-flash-lite",
+        "model_condense_thinking_budget": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_THINKING_BUDGET", "0"))
+        ),
+        "pin_system_instruction": os.environ.get("FROSTBYTE_MITM_PIN_SYSTEM_INSTRUCTION", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "relocate_dynamic_sys_tags": os.environ.get("FROSTBYTE_MITM_RELOCATE_DYNAMIC_SYS_TAGS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
     }
 
 
@@ -569,6 +618,7 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         "compact_min_messages": 10,
         "compact_min_chars": 20_000,
         "compact_summary_budget": 2_000,
+        "compact_keep_recent_turns": 0,
     }
     for int_key, minimum in compact_bounds.items():
         val = raw.get(int_key)
@@ -585,6 +635,9 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     nc_model = raw.get("native_checkpoint_model")
     if isinstance(nc_model, str):
         cfg["native_checkpoint_model"] = nc_model.strip()
+    nc_thinking = raw.get("native_checkpoint_thinking")
+    if isinstance(nc_thinking, str) and nc_thinking.strip().lower() in {"auto", "off", "low"}:
+        cfg["native_checkpoint_thinking"] = nc_thinking.strip().lower()
     if "disabled_prompt_components" in raw and isinstance(raw.get("disabled_prompt_components"), list):
         cfg["disabled_prompt_components"] = _normalize_disabled_components(raw["disabled_prompt_components"])
     if isinstance(raw.get("minify_tool_schemas"), bool):
@@ -594,6 +647,32 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     td_max = raw.get("tool_desc_max_chars")
     if isinstance(td_max, int) and not isinstance(td_max, bool) and td_max >= 40:
         cfg["tool_desc_max_chars"] = td_max
+    ps_min = raw.get("presend_condense_min_chars")
+    if isinstance(ps_min, int) and not isinstance(ps_min, bool) and (ps_min == 0 or ps_min >= 1_000):
+        cfg["presend_condense_min_chars"] = ps_min
+    if isinstance(raw.get("tail_read_dedup"), bool):
+        cfg["tail_read_dedup"] = raw["tail_read_dedup"]
+    if isinstance(raw.get("model_condense_enabled"), bool):
+        cfg["model_condense_enabled"] = raw["model_condense_enabled"]
+    mc_min = raw.get("model_condense_min_chars")
+    if isinstance(mc_min, int) and not isinstance(mc_min, bool) and (mc_min == 0 or mc_min >= 500):
+        cfg["model_condense_min_chars"] = mc_min
+    mc_budget = raw.get("model_condense_budget")
+    if isinstance(mc_budget, int) and not isinstance(mc_budget, bool) and mc_budget >= 300:
+        cfg["model_condense_budget"] = mc_budget
+    mc_mode = raw.get("model_condense_mode")
+    if isinstance(mc_mode, str) and mc_mode.strip().lower() in {"deterministic", "llm_fallback"}:
+        cfg["model_condense_mode"] = mc_mode.strip().lower()
+    mc_model = raw.get("model_condense_llm_model")
+    if isinstance(mc_model, str) and mc_model.strip():
+        cfg["model_condense_llm_model"] = mc_model.strip()
+    mc_tb = raw.get("model_condense_thinking_budget")
+    if isinstance(mc_tb, int) and not isinstance(mc_tb, bool) and mc_tb >= 0:
+        cfg["model_condense_thinking_budget"] = mc_tb
+    if isinstance(raw.get("pin_system_instruction"), bool):
+        cfg["pin_system_instruction"] = raw["pin_system_instruction"]
+    if isinstance(raw.get("relocate_dynamic_sys_tags"), bool):
+        cfg["relocate_dynamic_sys_tags"] = raw["relocate_dynamic_sys_tags"]
     return cfg
 
 
@@ -872,18 +951,36 @@ def guard_native_checkpoint_request(
     contents: list[Any],
     *,
     target_model: str,
+    thinking_mode: str = "auto",
 ) -> dict[str, Any]:
-    """Force native checkpoint requests onto a Flash-Lite model if the IDE still requests a heavy model."""
+    """Force native checkpoint model & compatible thinkingConfig (prevents Gemini 2.5 400 on thinkingLevel)."""
     orig_model = str(body.get("model") or wrapper.get("model") or "")
     if not is_native_checkpoint_request(contents):
         return {"is_checkpoint": False, "forced": False, "orig_model": orig_model, "model": orig_model}
 
-    eff_target = resolve_generate_model_id(target_model)
-    if "flash-lite" in orig_model.lower() or not eff_target:
-        return {"is_checkpoint": True, "forced": False, "orig_model": orig_model, "model": orig_model}
+    eff_target = resolve_generate_model_id(target_model, fallback="") if target_model else ""
+    forced = False
+    final_model = orig_model
+    if eff_target and orig_model.lower() != eff_target.lower():
+        if "model" in body or wrapper is body:
+            body["model"] = eff_target
+        if "model" in wrapper and wrapper is not body:
+            wrapper["model"] = eff_target
+        forced = True
+        final_model = eff_target
 
-    if "model" in body or wrapper is body:
-        body["model"] = eff_target
-    if "model" in wrapper and wrapper is not body:
-        wrapper["model"] = eff_target
-    return {"is_checkpoint": True, "forced": True, "orig_model": orig_model, "model": eff_target}
+    mode = (thinking_mode or "auto").strip().lower()
+    is_25 = "2.5" in final_model or "2-5" in final_model
+    if isinstance(wrapper, dict):
+        gc = wrapper.get("generationConfig")
+        if is_25 or mode == "off":
+            if isinstance(gc, dict) and "thinkingConfig" in gc:
+                gc_dict = dict(gc)
+                gc_dict.pop("thinkingConfig", None)
+                wrapper["generationConfig"] = gc_dict
+        elif mode == "low":
+            gc_dict = dict(gc) if isinstance(gc, dict) else {}
+            gc_dict["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            wrapper["generationConfig"] = gc_dict
+
+    return {"is_checkpoint": True, "forced": forced, "orig_model": orig_model, "model": final_model}

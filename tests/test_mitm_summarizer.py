@@ -692,6 +692,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfg1",
                 compact_min_messages=10,
                 compact_min_chars=5000,
+                compact_keep_recent_turns=0,
             )
             self.assertTrue(r1["compacted"])
             self.assertTrue(r1["compact_fresh"])
@@ -846,6 +847,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgA",
                 compact_min_messages=12,
                 compact_min_chars=999_999,
+                compact_keep_recent_turns=0,
             )
             self.assertTrue(r_a["compacted"])
             self.assertEqual(r_a["compact_boundary"], 18)
@@ -888,6 +890,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgB",
                 compact_min_messages=12,
                 compact_min_chars=999_999,
+                compact_keep_recent_turns=0,
             )
             self.assertTrue(r_epoch2["compacted"])
             self.assertTrue(r_epoch2["compact_extended"])
@@ -1060,7 +1063,7 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertTrue(r_mid.get("skipped"))
             self.assertFalse(r_mid["fresh"])
 
-            # Runaway mid-tool-loop (>= 2 * DEFAULT_COMPACT_MIN_CHARS = 160k) falls back to _apply_prefix
+            # Runaway mid-tool-loop (>= 2 * DEFAULT_COMPACT_MIN_CHARS = 320k) falls back to _apply_prefix
             big_hist = [
                 {"role": "user", "parts": [{"text": f"Step {i}: " + ("a" * 10_000)}]}
                 for i in range(34)
@@ -1096,6 +1099,7 @@ class TestAutoCompactV2(unittest.TestCase):
             addon.auto_compact = True
             addon.compact_min_messages = 10
             addon.compact_min_chars = 5_000
+            addon.compact_keep_recent_turns = 0
 
             hist = self._long_signed_history(3) + [{"role": "user", "parts": [{"text": "New task"}]}]
 
@@ -1176,6 +1180,131 @@ class TestAutoCompactV2(unittest.TestCase):
                 self.assertEqual(mock_fb2.call_count, 0)
             sent_fb2 = json.loads(flow_fb2.request.get_text())["request"]["contents"]
             self.assertEqual(sent_fb2[:2], sent_fb1[:2])
+
+    def test_auto_compact_applies_tail_eager_on_compact_turn_no_double_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
+            )
+            big_out = "\n".join(f"compiling unit_{i} ... ok" for i in range(400)) + "\nAssertionError: keep"
+            recent_turn = [
+                {"role": "user", "parts": [{"text": "Run tests now"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "c_tail", "name": "run_command", "args": {"CommandLine": "pytest"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c_tail", "name": "run_command", "response": {"output": big_out}}}]},
+                {"role": "model", "parts": [{"text": "Tests failed at AssertionError."}]},
+            ]
+            hist = self._long_signed_history(3) + recent_turn + [{"role": "user", "parts": [{"text": "Fix it"}]}]
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=5_000,
+                compact_keep_recent_turns=1,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            self.assertTrue(r1.get("tail_rewritten"))
+            kept_prefix_len = len(r1["contents"]) - 1
+
+            # Next turn must keep the exact same eager-condensed tail prefix (no second cache bust)
+            hist2 = hist + [{"role": "model", "parts": [{"text": "Fixing now."}]}]
+            r2 = rw.apply(
+                hist2,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=5_000,
+                compact_keep_recent_turns=1,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_fresh"])
+            self.assertEqual(r2["contents"][:kept_prefix_len], r1["contents"][:kept_prefix_len])
+
+    def test_auto_compact_respects_step_gate_and_wire_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_eager_min_chars=6_000,
+            )
+            # 1) Few huge messages (< min_step_msgs = max(8, 60//3) = 20) must NOT trigger early epoch bust
+            #    when below runaway threshold (max(100_000*2, 320_000) = 320k).
+            few_huge = []
+            for i in range(3):
+                few_huge.extend([
+                    {"role": "user", "parts": [{"text": f"Check {i}"}]},
+                    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": f"f{i}.py"}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x" * 45_000}}}]},
+                    {"role": "model", "parts": [{"text": "Read done."}]},
+                ])
+            few_huge.append({"role": "user", "parts": [{"text": "Next"}]})  # 13 msgs, ~135k raw chars
+            r_small_step = rw.apply(
+                few_huge,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=60,
+                compact_min_chars=100_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertFalse(r_small_step["compacted"])
+
+            # 2) Post-epoch suffix already compressed by _apply_suffix_prefix below compact_min_chars wire size
+            #    must NOT re-compact solely because raw contents exceeded compact_min_chars.
+            epoch1_hist = self._long_signed_history(4) + [{"role": "user", "parts": [{"text": "Start E1"}]}]
+            r_e1 = rw.apply(
+                epoch1_hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=5_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r_e1["compacted"])
+            b1 = r_e1["compact_boundary"]
+
+            # Seed frozen suffix compression inside Epoch 1 with noisy outputs (~110k raw -> small wire)
+            heavy_turns = []
+            for j in range(7):
+                heavy_turns.extend([
+                    {"role": "model", "parts": [{"thoughtSignature": "sig_" + ("y" * 2000), "functionCall": {"name": "run_command", "args": {"CommandLine": f"cmd_{j}"}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "\n".join(f"line {k}: ok" for k in range(800))}}}]},
+                    {"role": "model", "parts": [{"text": f"Step {j} ok."}]},
+                    {"role": "user", "parts": [{"text": f"Continue {j}"}]},
+                ])
+            h_suffix = epoch1_hist + heavy_turns[:-1]
+            # High compact_min_chars during suffix warm-up freezes suffix prefix
+            r_warm = rw.apply(
+                h_suffix,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=100,
+                compact_min_chars=500_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertEqual(r_warm["compact_boundary"], b1)
+            self.assertTrue(r_warm["fresh"])
+
+            # Now on next fresh turn, raw suffix > 100k chars, but wire suffix is much smaller -> holds Epoch 1!
+            h_next = h_suffix + [heavy_turns[-1]]
+            r_hold = rw.apply(
+                h_next,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg",
+                compact_min_messages=100,
+                compact_min_chars=100_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r_hold["compacted"])
+            self.assertEqual(r_hold["compact_boundary"], b1)
 
     def test_addon_isolates_native_checkpoint_from_stores_and_cache_stats(self) -> None:
         import asyncio
@@ -1356,6 +1485,1111 @@ class TestAutoCompactV2(unittest.TestCase):
         # Earlier File: src/dup.py block deduped, latest kept
         self.assertIn("[deduped/superseded: dup.py", out[10]["parts"][0]["text"])
         self.assertIn("File: src/dup.py", out[11]["parts"][0]["text"])
+
+    def test_auto_compact_skips_tiny_delta_even_above_min_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            tiny_hist = []
+            for i in range(15):
+                tiny_hist.append({"role": "user", "parts": [{"text": f"hi {i}"}]})
+                tiny_hist.append({"role": "model", "parts": [{"text": f"ok {i}"}]})
+            tiny_hist.append({"role": "user", "parts": [{"text": "next"}]})
+            res = rw.apply(
+                tiny_hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=20,
+                compact_min_chars=160_000,
+                compact_summary_budget=12_000,
+            )
+            self.assertFalse(res["compacted"])
+
+    def test_auto_compact_keeps_recent_turns_verbatim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "frozen.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            hist = self._long_signed_history(4) + [{"role": "user", "parts": [{"text": "Follow-up on task 3"}]}]
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=10,
+                compact_min_chars=5_000,
+                compact_keep_recent_turns=2,
+            )
+            self.assertTrue(res["compacted"])
+            self.assertTrue(res["compact_fresh"])
+            # 4 cycles (6 msgs each): cycles 0..1 compacted (boundary=12), cycles 2..3 + follow-up kept verbatim
+            self.assertEqual(res["compact_boundary"], 12)
+            out = res["contents"]
+            self.assertEqual(len(out), 2 + (len(hist) - 12))
+            self.assertEqual(out[2:], hist[12:])
+            self.assertIn("User task 2", out[2]["parts"][0]["text"])
+            self.assertIn("Task 3 verified", out[-2]["parts"][0]["text"])
+
+    def test_deterministic_compactor_strips_ide_wrappers_and_keeps_conclusions(self) -> None:
+        segment = [
+            {
+                "role": "user",
+                "parts": [{
+                    "text": (
+                        "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                        "It is provided by the system.\n"
+                        "<SYSTEM_MESSAGE>\n[Notice] Internal status\n</SYSTEM_MESSAGE>\n"
+                        "<USER_REQUEST>\nTolong perbaiki parser compactor agar konteks tidak hilang\n</USER_REQUEST>\n"
+                        "<ADDITIONAL_METADATA>\n"
+                        "The current local time is: 2026-12-03T03:45:00+07:00.\n"
+                        "The user's current state is as follows:\n"
+                        "Active Document: d:\\repo\\NEW-IDEA.md (LANGUAGE_UNSPECIFIED)\n"
+                        "Cursor is on line: 51\n"
+                        "</ADDITIONAL_METADATA>"
+                    )
+                }],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "Let me check mitm_summarizer.py first."},
+                    {"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "src/mitm_summarizer.py"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": "code"}}}],
+            },
+            {
+                "role": "model",
+                "parts": [{"text": "Root cause: wrapper metadata dominated select_key_lines(260) and cut user text."}],
+            },
+        ]
+        pair, _ = build_compaction_pair(segment, budget=4_000)
+        summary = pair[0]["parts"][0]["text"]
+        self.assertIn("Tolong perbaiki parser compactor agar konteks tidak hilang", summary)
+        self.assertNotIn("Active Document:", summary)
+        self.assertNotIn("Cursor is on line:", summary)
+        self.assertNotIn("<SYSTEM_MESSAGE>", summary)
+        self.assertIn("Root cause: wrapper metadata dominated select_key_lines", summary)
+        self.assertNotIn("Let me check mitm_summarizer.py first.", summary)
+
+    def test_post_epoch_long_tool_loop_freezes_suffix_prefix_without_cache_churn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FrozenPrefixStore(Path(tmp) / "frozen.json")
+            cstore = FrozenPrefixStore(Path(tmp) / "compact.json")
+            rw = PrefixRewriter(
+                store=store,
+                compact_store=cstore,
+                min_messages=10,
+                tail_keep=4,
+                extend_min=8,
+                extend_min_chars=24_000,
+                extend_force_chars=50_000,
+                min_rewrite_savings_chars=4_000,
+            )
+
+            # Establish Epoch 1 at boundary=6
+            hist: list[dict] = []
+            for t in range(3):
+                hist.append({"role": "user", "parts": [{"text": f"Task {t}: " + ("ctx " * 400)}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{t}", "name": "read_file", "args": {"Path": f"f{t}.py"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{t}", "name": "read_file", "response": {"output": f"body {t} " * 800}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done task {t}."}]})
+            hist.append({"role": "user", "parts": [{"text": "Start big tool loop"}]})
+
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=4,
+                compact_min_chars=4_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=1,
+            )
+            self.assertTrue(res1["compacted"])
+            self.assertTrue(res1["compact_fresh"])
+            cbnd = res1["compact_boundary"]
+            self.assertGreater(cbnd, 0)
+
+            # Now append a 16-turn tool loop (>80k suffix chars) with NO new user prompt
+            for i in range(16):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"loop{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"loop{i}", "name": "run_command", "response": {"output": f"line {i} ok\n" * 600}}}]})
+
+            res2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=80,
+                compact_min_chars=160_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=2,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["compact_fresh"])
+            self.assertTrue(res2["fresh"])
+            self.assertEqual(res2["compact_boundary"], cbnd)
+            self.assertGreater(res2["boundary"], cbnd)
+            raw_total = sum(len(json.dumps(m)) for m in hist)
+            out_total = sum(len(json.dumps(m)) for m in res2["contents"])
+            self.assertLess(out_total, raw_total // 2)
+            # Last tail_keep messages in suffix remain verbatim
+            self.assertEqual(res2["contents"][-4:], hist[-4:])
+
+            # Next tool step reuses the frozen suffix prefix byte-identically (cache stays hot)
+            hist.append({"role": "model", "parts": [{"functionCall": {"id": "loop16", "name": "run_command", "args": {"CommandLine": "cmd 16"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "loop16", "name": "run_command", "response": {"output": "line 16 ok\n" * 100}}}]})
+            res3 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=80,
+                compact_min_chars=160_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=2,
+            )
+            self.assertTrue(res3["compacted"])
+            self.assertFalse(res3["fresh"])
+            self.assertFalse(res3["extended"])
+            self.assertEqual(res3["boundary"], res2["boundary"])
+            frozen_prefix_len = 2 + (res2["boundary"] - cbnd)
+            self.assertEqual(res3["contents"][:frozen_prefix_len], res2["contents"][:frozen_prefix_len])
+
+    def test_thought_signature_does_not_trigger_premature_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                tail_keep=2,
+                min_messages=4,
+                min_chars=1_000,
+                extend_min=14,
+                extend_min_chars=10_000,
+                extend_force_chars=20_000,
+                min_rewrite_savings_chars=2_000,
+            )
+            hist = fixed_history(4)
+            r1 = rw.apply(hist)
+            self.assertTrue(r1["fresh"])
+            b1 = r1["boundary"]
+
+            # Append 6 messages (< extend_min=14) with huge opaque thoughtSignatures (60k chars)
+            # but tiny rewritable payloads (~1.5k chars < extend_force_chars=20k).
+            sig = "S" * 20_000
+            for i in range(3):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "read_file", "args": {"Path": "a.py"}}, "thoughtSignature": sig}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "read_file", "response": {"output": "ok\n" * 100}}}]})
+
+            r2 = rw.apply(hist)
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["boundary"], b1)
+
+    def test_cache_breakeven_holds_large_frozen_prefix_against_small_savings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                tail_keep=2,
+                min_messages=4,
+                min_chars=1_000,
+                extend_min=4,
+                extend_min_chars=4_000,
+                extend_force_chars=10_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            # Initial frozen prefix has large out_chars (~42k from immutable thoughtSignatures)
+            sig = "T" * 20_000
+            hist = [{"role": "user", "parts": [{"text": "Investigate"}]}]
+            for i in range(3):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"b{i}", "name": "run_command", "args": {"CommandLine": "ls"}}, "thoughtSignature": sig}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"b{i}", "name": "run_command", "response": {"output": ("line ok\n" * 600)}}}]})
+            r1 = rw.apply(hist)
+            self.assertTrue(r1["fresh"])
+            b1 = r1["boundary"]
+
+            # Append >= extend_min messages saving ~6k chars (>= 4k flat, but < 35% of ~42k prev_out)
+            for i in range(4):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "run_command", "args": {"CommandLine": "pwd"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "run_command", "response": {"output": ("small out\n" * 220)}}}]})
+            r2 = rw.apply(hist)
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["boundary"], b1)
+
+    def test_post_epoch_suffix_defer_ignores_tail_and_thought_signatures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=4,
+                min_messages=8,
+                min_chars=4_000,
+                extend_min=10,
+                extend_min_chars=20_000,
+                extend_force_chars=50_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            hist: list[dict] = []
+            for t in range(3):
+                hist.append({"role": "user", "parts": [{"text": f"Task {t}: " + ("ctx " * 400)}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{t}", "name": "read_file", "args": {"Path": f"f{t}.py"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{t}", "name": "read_file", "response": {"output": f"body {t} " * 800}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done task {t}."}]})
+            hist.append({"role": "user", "parts": [{"text": "Start loop"}]})
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=4,
+                compact_min_chars=4_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=1,
+            )
+            self.assertTrue(res1["compacted"])
+
+            # Append 6 small messages (candidate suffix[:-4] ~3k) + 4 huge tail messages (80k total)
+            for i in range(3):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"s{i}", "name": "run_command", "args": {"CommandLine": "echo ok"}}, "thoughtSignature": "X" * 10_000}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"s{i}", "name": "run_command", "response": {"output": "ok\n" * 50}}}]})
+            for i in range(2):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"t{i}", "name": "read_file", "args": {"Path": "big.py"}}, "thoughtSignature": "Y" * 15_000}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"t{i}", "name": "read_file", "response": {"output": "big line\n" * 3_000}}}]})
+
+            res2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=80,
+                compact_min_chars=160_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["fresh"])
+            self.assertFalse(res2["extended"])
+
+    def test_consecutive_user_messages_and_mid_loop_fallback_compact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+            )
+            hist: list[dict] = []
+            for t in range(3):
+                hist.append({"role": "user", "parts": [{"text": f"Task {t}: " + ("ctx " * 400)}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"u{t}", "name": "read_file", "args": {"Path": f"f{t}.py"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"u{t}", "name": "read_file", "response": {"output": f"body {t} " * 800}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done task {t}."}]})
+
+            # Two consecutive user messages (user prompt + injected <SYSTEM_MESSAGE>)
+            consec = hist + [
+                {"role": "user", "parts": [{"text": "User request"}]},
+                {"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>notice</SYSTEM_MESSAGE>"}]},
+            ]
+            r1 = rw.apply(
+                consec,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=6,
+                compact_min_chars=6_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            self.assertEqual(r1["compact_boundary"], len(hist))
+            self.assertEqual(len(r1["contents"]), 4)  # 2 compact pair + 2 trailing user msgs
+
+            # Now simulate completing that turn + a huge next turn mid-tool-loop (> compact_min_messages)
+            later = consec + [
+                {"role": "model", "parts": [{"text": "Handled notice."}]},
+            ]
+            for t in range(3, 6):
+                later.append({"role": "user", "parts": [{"text": f"Task {t}: " + ("ctx " * 400)}]})
+                later.append({"role": "model", "parts": [{"functionCall": {"id": f"u{t}", "name": "read_file", "args": {"Path": f"g{t}.py"}}}]})
+                later.append({"role": "user", "parts": [{"functionResponse": {"id": f"u{t}", "name": "read_file", "response": {"output": f"body {t} " * 800}}}]})
+                later.append({"role": "model", "parts": [{"text": f"Done task {t}."}]})
+            # Active user prompt + mid-tool-loop
+            split_at = len(later)
+            later += [
+                {"role": "user", "parts": [{"text": "Active big task"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "active1", "name": "run_command", "args": {"CommandLine": "ls"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "active1", "name": "run_command", "response": {"output": "ok"}}}]},
+            ]
+            r2 = rw.apply(
+                later,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=8,
+                compact_min_chars=12_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertTrue(r2["compact_extended"])
+            self.assertEqual(r2["compact_boundary"], split_at)
+
+    def test_cache_breakeven_requires_full_prev_out_savings_before_extending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                tail_keep=2,
+                min_messages=6,
+                min_chars=4_000,
+                extend_min=4,
+                extend_min_chars=4_000,
+                extend_force_chars=10_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Investigate"}]}]
+            for i in range(4):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "run_command", "args": {"CommandLine": f"cmd{i}"}}, "thoughtSignature": "S" * 10_000}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "run_command", "response": {"output": f"out {i}\n" * 600}}}]})
+            r1 = rw.apply(hist)
+            self.assertTrue(r1["fresh"])
+            b1 = r1["boundary"]
+
+            # Append delta saving ~22k chars (~50% of ~42k prev_out, > old 0.35 threshold but < 1.0 * prev_out)
+            for i in range(4, 9):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "run_command", "args": {"CommandLine": f"cmd{i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "run_command", "response": {"output": f"mid {i}\n" * 800}}}]})
+            r2 = rw.apply(hist)
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["boundary"], b1)
+
+    def test_post_epoch_suffix_freezes_early_without_waiting_for_force_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_chars=10_000,
+                extend_min=10,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = []
+            for t in range(3):
+                hist.append({"role": "user", "parts": [{"text": f"Task {t}: " + ("ctx " * 400)}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{t}", "name": "read_file", "args": {"Path": f"f{t}.py"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{t}", "name": "read_file", "response": {"output": f"body {t} " * 800}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done task {t}."}]})
+            hist.append({"role": "user", "parts": [{"text": "Start loop"}]})
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=4,
+                compact_min_chars=4_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=1,
+            )
+            self.assertTrue(r1["compacted"])
+
+            # Add ~65k rewritable chars in candidate_suffix (>= extend_min_chars=56k, << extend_force_chars=140k)
+            for i in range(10):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"l{i}", "name": "run_command", "args": {"CommandLine": f"echo {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"l{i}", "name": "run_command", "response": {"output": f"line {i} ok\n" * 600}}}]})
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=120,
+                compact_min_chars=250_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertTrue(r2["fresh"])
+            self.assertFalse(r2["extended"])
+
+    def test_post_epoch_suffix_skips_net_loss_cache_bust(self) -> None:
+        from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist = [
+                {"role": "user", "parts": [{"text": "Initial task " + ("a" * 5000)}]},
+                {"role": "model", "parts": [{"text": "Initial answer " + ("b" * 5000)}]},
+                {"role": "user", "parts": [{"text": "Second task"}]},
+            ]
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=2,
+                compact_min_chars=4_000,
+                compact_summary_budget=1_200,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+            cb = r1["compact_boundary"]
+
+            # Candidate suffix has ~60k rewritable savings, but immutable thoughtSignatures + large tail
+            # push bust_out_chars > 140k so a fresh suffix rewrite cannot break even on Gemini cache.
+            sig = "S" * 12_000
+            for i in range(13):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"s{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}, "thoughtSignature": sig}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"s{i}", "name": "run_command", "response": {"output": f"ok {i}\n" * 650}}}]})
+
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=120,
+                compact_min_chars=450_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["boundary"], cb)
+
+    def test_mid_loop_epoch_compaction_triggers_inside_single_huge_tool_loop(self) -> None:
+        from frostbyte.mitm_summarizer import (
+            FrozenPrefixStore,
+            PrefixRewriter,
+            build_llm_compaction_pair,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist = [{"role": "user", "parts": [{"text": "Investigate and fix all cache drops"}]}]
+            for i in range(18):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"m{i}", "name": "read_file", "args": {"Path": f"f{i}.py"}}, "thoughtSignature": "T" * 4_000}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"m{i}", "name": "read_file", "response": {"output": f"data {i}\n" * 600}}}]})
+
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=56,
+                compact_min_chars=100_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            self.assertEqual(r1["compact_pair_len"], 1)
+            self.assertEqual(r1["contents"][0]["role"], "user")
+            self.assertEqual(r1["contents"][1]["role"], "model")
+            for idx in range(1, len(r1["contents"])):
+                self.assertNotEqual(r1["contents"][idx]["role"], r1["contents"][idx - 1]["role"])
+
+            # Next tool step reuses the single-user compacted epoch byte-identically (cache stays hot)
+            hist.append({"role": "model", "parts": [{"functionCall": {"id": "m14", "name": "read_file", "args": {"Path": "f14.py"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "m14", "name": "read_file", "response": {"output": "ok\n"}}}]})
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=56,
+                compact_min_chars=100_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_fresh"])
+            self.assertFalse(r2["fresh"])
+            self.assertEqual(r2["contents"][:-2], r1["contents"])
+
+            llm_pair, _ = build_llm_compaction_pair("Summary", hist[:10], budget=2_000, single_user_message=True)
+            self.assertEqual(len(llm_pair), 1)
+            self.assertEqual(llm_pair[0]["role"], "user")
+
+    def test_drop_old_thoughts_strips_non_fc_signatures_but_keeps_fc_signatures(self) -> None:
+        from frostbyte.mitm_summarizer import summarize_segment
+
+        msgs = [
+            {
+                "role": "model",
+                "parts": [
+                    {"thought": True, "text": "thinking...", "thoughtSignature": "NONFC_SIG_1"},
+                    {"text": "final text", "thoughtSignature": "NONFC_SIG_2"},
+                    {"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "ls"}}, "thoughtSignature": "FC_SIG_KEEP"},
+                ],
+            }
+        ]
+        out, _, _ = summarize_segment(msgs, drop_old_thoughts=True)
+        parts = out[0]["parts"]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0], {"text": "final text"})
+        self.assertEqual(parts[1]["thoughtSignature"], "FC_SIG_KEEP")
+
+    def test_mid_loop_epoch_compaction_works_with_cloudcode_model_role_responses(self) -> None:
+        from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter, measure_contents_breakdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            # CloudCode / Antigravity sends functionResponse turns with role="model"
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Fix token leak across turns"}]}]
+            for i in range(20):
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": f"cc{i}", "name": "read_file", "args": {"Path": f"f{i}.py"}}, "thoughtSignature": "T" * 4_000}],
+                })
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionResponse": {"id": f"cc{i}", "name": "read_file", "response": {"output": f"data {i}\n" * 600}}}],
+                })
+
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=56,
+                compact_min_chars=140_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            self.assertEqual(r1["compact_pair_len"], 1)
+            self.assertEqual(r1["contents"][0]["role"], "user")
+            self.assertEqual(r1["contents"][1]["role"], "model")
+            self.assertIn("functionCall", r1["contents"][1]["parts"][0])
+            bd = measure_contents_breakdown(r1["contents"])
+            self.assertLess(bd["thought_signature_count"], 10)
+
+            # Next CloudCode tool turn reuses the compacted epoch byte-identically
+            hist.append({
+                "role": "model",
+                "parts": [{"functionCall": {"id": "cc20", "name": "read_file", "args": {"Path": "f20.py"}}, "thoughtSignature": "T" * 4_000}],
+            })
+            hist.append({
+                "role": "model",
+                "parts": [{"functionResponse": {"id": "cc20", "name": "read_file", "response": {"output": "ok\n"}}}],
+            })
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=56,
+                compact_min_chars=140_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_fresh"])
+            self.assertFalse(r2["compact_extended"])
+            self.assertFalse(r2["fresh"])
+            self.assertEqual(r2["contents"][:-2], r1["contents"])
+
+            # Continue growing the same CloudCode loop until a 2nd mid-loop epoch compaction fires
+            for i in range(21, 45):
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": f"cc{i}", "name": "read_file", "args": {"Path": f"f{i}.py"}}, "thoughtSignature": "T" * 4_000}],
+                })
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionResponse": {"id": f"cc{i}", "name": "read_file", "response": {"output": f"more {i}\n" * 600}}}],
+                })
+            r3 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=56,
+                compact_min_chars=140_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r3["compacted"])
+            self.assertTrue(r3["compact_extended"])
+            self.assertGreater(r3["compact_boundary"], r1["compact_boundary"])
+            self.assertEqual(r3["compact_pair_len"], 1)
+
+    def test_mid_loop_epoch_compaction_triggers_on_compact_min_messages(self) -> None:
+        from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Many short steps"}]}]
+            # 22 tool turns = 45 msgs; at idx=37 (~18 turns), ~80k chars (>= min_meaningful=60k, < compact_min_chars=200k, >= compact_min_messages=30)
+            for i in range(22):
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": f"s{i}", "name": "run_command", "args": {"CommandLine": f"echo {i}"}}, "thoughtSignature": "S" * 1_500}],
+                })
+                hist.append({
+                    "role": "model",
+                    "parts": [{"functionResponse": {"id": f"s{i}", "name": "run_command", "response": {"output": f"out {i} detail\n" * 200}}}],
+                })
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg1",
+                compact_min_messages=30,
+                compact_min_chars=200_000,
+                compact_summary_budget=2_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(res["compacted"])
+            self.assertTrue(res["compact_fresh"])
+            self.assertGreaterEqual(res["compact_boundary"], 30)
+
+    def test_high_compact_threshold_defers_prefix_until_2x_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_rewrite_savings_chars=16_000,
+            )
+            # 200k chars mid-tool-loop (5 turns = 11 msgs, < mid-loop msg threshold) with compact_min_chars=140k:
+            # must defer up to 280k (2x) rather than capping at 160k (2 * DEFAULT_COMPACT_MIN_CHARS)
+            # and busting cache right before the next user turn compacts.
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Investigate issue"}]}]
+            for i in range(5):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"d{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"d{i}", "name": "run_command", "response": {"output": f"line {i} " * 5_500}}}]})
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=28,
+                compact_min_chars=140_000,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertTrue(res.get("skipped"))
+            self.assertFalse(res["fresh"])
+
+    def test_early_two_message_turn_does_not_defeat_auto_compact_defer_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [
+                {"role": "user", "parts": [{"text": "Start\n" + ("context line\n" * 1_600)}]},
+                {"role": "model", "parts": [{"text": "Initial analysis ok."}]},
+            ]
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                base_prefix_chars=30_000,
+            )
+            self.assertFalse(r2["compacted"])
+            self.assertFalse(r2["fresh"])
+            self.assertTrue(r2.get("skipped"))
+
+            for i in range(15):
+                hist.append({"role": "user", "parts": [{"text": f"Turn {i} prompt " + ("detail " * 800)}]})
+                hist.append({"role": "model", "parts": [{"text": f"Turn {i} reply."}]})
+            r_mid = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                base_prefix_chars=30_000,
+            )
+            self.assertFalse(r_mid["compacted"])
+            self.assertFalse(r_mid["fresh"])
+            self.assertFalse(r_mid["extended"])
+            self.assertTrue(r_mid.get("skipped"))
+
+    def test_post_epoch_suffix_defers_to_single_compaction_when_compact_min_lte_200k(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Initial task"}]}]
+            for i in range(16):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "run_command", "args": {"CommandLine": f"step {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "run_command", "response": {"output": f"epoch1 {i} " * 1_500}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Epoch 1 complete."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue task"}]})
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=28,
+                compact_min_chars=140_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+
+            # Grow post-epoch suffix to ~85k chars (>= extend_min_chars=56k, < compact_min_chars=140k):
+            # suffix prefix must NOT fire early and cause a double cache-bust before compaction.
+            for i in range(8):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{i}", "name": "run_command", "args": {"CommandLine": f"post {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{i}", "name": "run_command", "response": {"output": f"post {i} detail\n" * 650}}}]})
+
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=28,
+                compact_min_chars=140_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["compact_boundary"], r1["compact_boundary"])
+
+            # Continue growing suffix past compact_min_chars=140k: compacts directly in ONE bust.
+            for i in range(8, 20):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{i}", "name": "run_command", "args": {"CommandLine": f"post {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{i}", "name": "run_command", "response": {"output": f"post {i} detail\n" * 650}}}]})
+
+            r3 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-neon",
+                context_config_hash="cfg1",
+                compact_min_messages=28,
+                compact_min_chars=140_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r3["compacted"])
+            self.assertTrue(r3["compact_extended"])
+            self.assertGreater(r3["compact_boundary"], r1["compact_boundary"])
+
+    def test_model_reply_presend_condense_is_cache_safe_across_turns_and_restarts(self) -> None:
+        from frostbyte.mitm_summarizer import (
+            FrozenPrefixStore,
+            MODEL_CONDENSE_MARKER,
+            ModelSummaryStore,
+            PrefixRewriter,
+            find_condensable_model_parts,
+        )
+
+        long_reply = "\n".join(
+            f"- Step {i}: inspected src/frostbyte/mitm_summarizer.py and verified cache invariant #{i}."
+            for i in range(60)
+        )
+        self.assertGreater(len(long_reply), 4_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            calls: list[tuple[str, int, str]] = []
+
+            def fake_llm(text: str, budget: int, prev_user: str) -> str:
+                calls.append((text, budget, prev_user))
+                return "Condensed summary: inspected mitm_summarizer.py, cache invariant verified across 60 steps."
+
+            store_path = tmp_path / "model_summaries.json"
+            rw1 = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=50_000,
+                model_condense_min_chars=2_000,
+                model_condense_budget=600,
+                model_summary_store=ModelSummaryStore(store_path),
+                model_condense_fn=fake_llm,
+            )
+
+            # Turn 2: [U0, M0 (frontier), U1] -> M0 condensed once and persisted
+            hist = [
+                {"role": "user", "parts": [{"text": "Explain mitm_summarizer invariants"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": "internal thought should stay"},
+                        {"text": long_reply, "thoughtSignature": "TEXT_SIG_STRIP"},
+                        {"functionCall": {"id": "fc1", "name": "read_file", "args": {"Path": "a.py"}}, "thoughtSignature": "FC_SIG_KEEP"},
+                    ],
+                },
+                {"role": "user", "parts": [{"text": "Great, what next?"}]},
+            ]
+            cands = find_condensable_model_parts(hist, min_chars=2_000, budget=600)
+            self.assertEqual(len(cands), 1)
+            self.assertIn("Explain mitm_summarizer invariants", cands[0]["prev_user_text"])
+
+            res1 = rw1.apply(hist)
+            self.assertTrue(res1.get("tail_rewritten"))
+            self.assertEqual(len(calls), 1)
+            m0_parts = res1["contents"][1]["parts"]
+            self.assertEqual(m0_parts[0], {"thought": True, "text": "internal thought should stay"})
+            self.assertIn(MODEL_CONDENSE_MARKER, m0_parts[1]["text"])
+            self.assertNotIn("thoughtSignature", m0_parts[1])
+            self.assertEqual(m0_parts[2]["thoughtSignature"], "FC_SIG_KEEP")
+            frozen_m0_text = m0_parts[1]["text"]
+
+            # Turn 3 after proxy restart: new PrefixRewriter loads persisted ModelSummaryStore
+            # and a different fake_llm must NOT be called for M0; bytes stay 100% identical.
+            def different_llm(_t: str, _b: int, _u: str) -> str:
+                raise AssertionError("Must not re-summarize cached prior model reply!")
+
+            rw2 = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=50_000,
+                model_condense_min_chars=2_000,
+                model_condense_budget=600,
+                model_summary_store=ModelSummaryStore(store_path),
+                model_condense_fn=different_llm,
+            )
+            hist.extend([
+                {"role": "model", "parts": [{"text": "Short follow-up answer."}]},
+                {"role": "user", "parts": [{"text": "Any caveats?"}]},
+            ])
+            res2 = rw2.apply(hist)
+            self.assertEqual(res2["contents"][1]["parts"][1]["text"], frozen_m0_text)
+
+    def test_model_reply_presend_never_retroactively_rewrites_already_sent_messages(self) -> None:
+        from frostbyte.mitm_summarizer import FrozenPrefixStore, ModelSummaryStore, PrefixRewriter
+
+        old_long = "Old already-cached reply line.\n" * 180
+        new_long = "New frontier reply line.\n" * 180
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=80_000,
+                model_condense_min_chars=2_000,
+                model_condense_budget=600,
+                model_summary_store=ModelSummaryStore(tmp_path / "model_summaries.json"),
+            )
+            hist = [
+                {"role": "user", "parts": [{"text": "Turn 1"}]},
+                {"role": "model", "parts": [{"text": old_long}]},  # idx=1 (< len-2=3): already sent!
+                {"role": "user", "parts": [{"text": "Turn 2"}]},
+                {"role": "model", "parts": [{"text": new_long}]},  # idx=3 (== len-2): frontier!
+                {"role": "user", "parts": [{"text": "Turn 3"}]},
+            ]
+            res = rw.apply(hist)
+            # idx=1 must remain verbatim so server prefix cache is never busted retroactively
+            self.assertEqual(res["contents"][1]["parts"][0]["text"], old_long)
+            # idx=3 (frontier) is condensed deterministically
+            self.assertLess(len(res["contents"][3]["parts"][0]["text"]), len(new_long) // 2)
+
+    def test_model_reply_presend_falls_back_to_deterministic_on_llm_error(self) -> None:
+        from frostbyte.mitm_summarizer import (
+            FrozenPrefixStore,
+            MODEL_CONDENSE_MARKER,
+            ModelSummaryStore,
+            PrefixRewriter,
+        )
+
+        long_reply = "\n".join(
+            f"Check {i}: file src/frostbyte/dashboard.py line {i * 10} handled metric #{i}."
+            for i in range(90)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def broken_llm(_t: str, _b: int, _u: str) -> str:
+                raise RuntimeError("upstream timeout")
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=80_000,
+                model_condense_min_chars=2_000,
+                model_condense_budget=700,
+                model_summary_store=ModelSummaryStore(tmp_path / "model_summaries.json"),
+                model_condense_fn=broken_llm,
+            )
+            hist = [
+                {"role": "user", "parts": [{"text": "Analyze dashboard"}]},
+                {"role": "model", "parts": [{"text": long_reply}]},
+                {"role": "user", "parts": [{"text": "Next?"}]},
+            ]
+            res = rw.apply(hist)
+            condensed = res["contents"][1]["parts"][0]["text"]
+            self.assertIn(MODEL_CONDENSE_MARKER, condensed)
+            self.assertLess(len(condensed), 1_000)
+
+    def test_subagent_single_message_intra_compaction_and_prefix_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                compact_store=FrozenPrefixStore(tmp_path / "compact.json"),
+                min_messages=20,
+                min_chars=24_000,
+            )
+            parts: list[dict] = [{"text": "Investigate module X and run checks."}]
+            for i in range(14):
+                parts.append(
+                    {
+                        "functionCall": {
+                            "id": f"c_{i}",
+                            "name": "run_command",
+                            "args": {"CommandLine": f"pytest tests/mod_{i}.py"},
+                        }
+                    }
+                )
+                parts.append(
+                    {
+                        "functionResponse": {
+                            "id": f"c_{i}",
+                            "name": "run_command",
+                            "response": {"output": "\n".join(f"log {i}-{j} " + "x" * 90 for j in range(35))},
+                        }
+                    }
+                )
+            contents1 = [{"role": "user", "parts": parts}]
+            r1 = rw.apply(
+                contents1,
+                auto_compact=True,
+                model="gemini-4",
+                compact_min_messages=24,
+                compact_min_chars=30_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_intra_message"])
+            out_parts1 = r1["contents"][0]["parts"]
+            self.assertLess(len(out_parts1), len(parts))
+            self.assertIn("FROSTBYTE_AUTO_COMPACT", out_parts1[0]["text"])
+            # Latest functionResponse stays verbatim in tail
+            self.assertEqual(out_parts1[-1], parts[-1])
+
+            # Adding 1 more call/response pair hits frozen intra-message epoch (byte-identical summary part)
+            parts2 = list(parts) + [
+                {"functionCall": {"id": "c_14", "name": "run_command", "args": {"CommandLine": "pytest -q"}}},
+                {"functionResponse": {"id": "c_14", "name": "run_command", "response": {"output": "15 passed"}}},
+            ]
+            r2 = rw.apply(
+                [{"role": "user", "parts": parts2}],
+                auto_compact=True,
+                model="gemini-4",
+                compact_min_messages=24,
+                compact_min_chars=30_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertTrue(r2["compact_hit"])
+            self.assertEqual(r2["contents"][0]["parts"][0], out_parts1[0])
+
+    def test_subagent_two_messages_tail_read_dedup_and_presend_condense(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=120_000,
+                presend_condense_min_chars=3_000,
+                tail_read_dedup=True,
+            )
+            file_body = "\n".join(f"def fn_{i}(): return {i}  # padding text" for i in range(40))
+            noisy_log = "\n".join(f"[INFO] step {i} ok " + "z" * 80 for i in range(80))
+            latest_log = "\n".join(f"[LIVE] latest {i} " + "w" * 80 for i in range(80))
+            contents = [
+                {"role": "user", "parts": [{"text": "Subagent task"}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/a.py"}}},
+                        {"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": file_body}}},
+                        {"functionCall": {"id": "cmd1", "name": "run_command", "args": {"CommandLine": "pytest"}}},
+                        {"functionResponse": {"id": "cmd1", "name": "run_command", "response": {"output": noisy_log}}},
+                        {"functionCall": {"id": "r2", "name": "read_file", "args": {"Path": "src/a.py"}}},
+                        {"functionResponse": {"id": "r2", "name": "read_file", "response": {"output": file_body}}},
+                        {"functionCall": {"id": "cmd2", "name": "run_command", "args": {"CommandLine": "pytest -k last"}}},
+                        {"functionResponse": {"id": "cmd2", "name": "run_command", "response": {"output": latest_log}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            self.assertTrue(res.get("tail_rewritten"))
+            out_parts = res["contents"][1]["parts"]
+            # First read remains verbatim
+            self.assertEqual(out_parts[1]["functionResponse"]["response"]["output"], file_body)
+            # Older noisy run_command got presend-condensed
+            self.assertLess(len(out_parts[3]["functionResponse"]["response"]["output"]), len(noisy_log))
+            # Duplicate read_file got deduped
+            self.assertIn("[deduped:", out_parts[5]["functionResponse"]["response"]["output"])
+            # Latest functionResponse stays raw/protected
+            self.assertEqual(out_parts[7]["functionResponse"]["response"]["output"], latest_log)
 
 
 if __name__ == "__main__":

@@ -318,7 +318,9 @@ class TestDashboard(unittest.TestCase):
                     data=json.dumps({
                         "compactor_priority": "native_first",
                         "native_checkpoint_model": "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+                        "native_checkpoint_thinking": "low",
                         "native_checkpoint_max_tokens": 90000,
+                        "compact_keep_recent_turns": 0,
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -327,7 +329,29 @@ class TestDashboard(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     pbody = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(pbody["shaping_config"]["compactor_priority"], "native_first")
+                    self.assertEqual(pbody["shaping_config"]["native_checkpoint_thinking"], "low")
                     self.assertEqual(pbody["shaping_config"]["native_checkpoint_max_tokens"], 90000)
+                    self.assertEqual(pbody["shaping_config"]["compact_keep_recent_turns"], 0)
+
+                bad_think = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"native_checkpoint_thinking": "high"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_think:
+                    urllib.request.urlopen(bad_think, timeout=3)
+                self.assertEqual(ctx_think.exception.code, 400)
+
+                bad_keep = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"compact_keep_recent_turns": -1}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_keep:
+                    urllib.request.urlopen(bad_keep, timeout=3)
+                self.assertEqual(ctx_keep.exception.code, 400)
 
                 bad_prio = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/shaping",
@@ -344,6 +368,9 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('data-tab="config"', html)
                     self.assertIn('id="sec-config"', html)
                     self.assertIn('id="cfg-compactor-priority"', html)
+                    self.assertIn('id="cfg-native-profile"', html)
+                    self.assertIn('id="cfg-native-thinking"', html)
+                    self.assertIn('id="cfg-compact-keep-recent"', html)
                     self.assertIn('data-tab="prompt"', html)
                     self.assertIn('id="sec-prompt"', html)
                     self.assertIn('id="tbl-prompt"', html)
@@ -387,6 +414,135 @@ class TestDashboard(unittest.TestCase):
                     mbody = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(mbody["shaping_config"]["minify_tool_schemas"])
                     self.assertEqual(mbody["shaping_config"]["tool_desc_max_chars"], 96)
+
+                mc_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({
+                        "model_condense_enabled": True,
+                        "model_condense_mode": "llm_fallback",
+                        "model_condense_llm_model": "gemini-2.5-flash-lite",
+                        "model_condense_thinking_budget": 512,
+                        "model_condense_min_chars": 1500,
+                        "model_condense_budget": 700,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(mc_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    mcbody = json.loads(resp.read().decode("utf-8"))
+                    sc = mcbody["shaping_config"]
+                    self.assertTrue(sc["model_condense_enabled"])
+                    self.assertEqual(sc["model_condense_llm_model"], "gemini-2.5-flash-lite")
+                    self.assertEqual(sc["model_condense_thinking_budget"], 512)
+                    self.assertEqual(sc["model_condense_min_chars"], 1500)
+                    self.assertEqual(sc["model_condense_budget"], 700)
+
+                bad_mc = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"model_condense_min_chars": 100}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx7:
+                    urllib.request.urlopen(bad_mc, timeout=3)
+                self.assertEqual(ctx7.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_dashboard_html_exposes_model_condense_controls(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        html = render_dashboard_html()
+        for elem_id in (
+            "cfg-model-condense-enabled",
+            "cfg-model-condense-mode",
+            "cfg-model-condense-model",
+            "cfg-model-condense-thinking",
+            "cfg-model-condense-min-chars",
+            "cfg-model-condense-budget",
+            "cfg-pin-system",
+        ):
+            self.assertIn(elem_id, html)
+
+    def test_cache_drop_ignores_compaction_epoch_and_shrunk_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Pre-compact steady cache
+                {"ts": "2026-12-02T20:20:00Z", "model": "gemini-4-hydrogen", "messages": 220, "prompt_tokens": 86_000, "cached_tokens": 82_000, "compact_boundary": 180},
+                # Real cache drop (same prompt size, cached_tokens=0) -> MUST count
+                {"ts": "2026-12-02T20:20:10Z", "model": "gemini-4-hydrogen", "messages": 222, "prompt_tokens": 86_500, "cached_tokens": 0, "compact_boundary": 180},
+                # Cache recovers
+                {"ts": "2026-12-02T20:20:20Z", "model": "gemini-4-hydrogen", "messages": 224, "prompt_tokens": 88_000, "cached_tokens": 86_000, "compact_boundary": 180},
+                # Intentional epoch compaction shrinks prompt & resets cached_tokens=0 -> NOT cache drop
+                {"ts": "2026-12-02T20:21:00Z", "model": "gemini-4-hydrogen", "messages": 256, "prompt_tokens": 11_400, "cached_tokens": 0, "compacted": True, "compact_boundary": 255, "compact_new_epoch": True},
+                # Post-compaction turn hits 9,385 / 12,751 (~74%) -> NOT cache drop
+                {"ts": "2026-12-02T20:21:10Z", "model": "gemini-4-hydrogen", "messages": 258, "prompt_tokens": 12_751, "cached_tokens": 9_385, "compacted": True, "compact_boundary": 255, "compact_new_epoch": False},
+                # Legacy shrunk prompt without compact_new_epoch flag -> NOT cache drop, resets baseline
+                {"ts": "2026-12-02T20:22:00Z", "model": "gemini-4-hydrogen", "messages": 300, "prompt_tokens": 50_000, "cached_tokens": 45_000},
+                {"ts": "2026-12-02T20:22:10Z", "model": "gemini-4-hydrogen", "messages": 302, "prompt_tokens": 11_000, "cached_tokens": 0},
+                {"ts": "2026-12-02T20:22:20Z", "model": "gemini-4-hydrogen", "messages": 304, "prompt_tokens": 12_000, "cached_tokens": 10_500},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["cache_drops"], 1)
+            drops = [r["ts"] for r in out_u["recent"] if r["cache_drop"]]
+            self.assertEqual(drops, ["2026-12-02T20:20:10Z"])
+
+    def test_shaping_relocate_dynamic_sys_tags_toggle_and_cache_diffs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data")
+            mitm_dir = tmp_path / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            (mitm_dir / "prompt_catalog.json").write_text(
+                json.dumps(
+                    {
+                        "updated_at": "2026-12-03T19:00:00Z",
+                        "model": "gemini-4",
+                        "components": [],
+                        "cache_diffs": [
+                            {"ts": "2026-12-03T19:00:00Z", "model": "gemini-4", "summary": "sys:aaaa->bbbb"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"relocate_dynamic_sys_tags": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    status = resp.status
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(status, 200)
+                self.assertFalse(data["shaping_config"]["relocate_dynamic_sys_tags"])
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"relocate_dynamic_sys_tags": "yes"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=3)
+                self.assertEqual(ctx.exception.code, 400)
+
+                metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+                self.assertEqual(len(metrics["mitm"]["prompt_catalog"]["cache_diffs"]), 1)
             finally:
                 server.shutdown()
                 server.server_close()
