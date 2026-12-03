@@ -2918,16 +2918,23 @@ class PrefixRewriter:
         candidate_suffix = suffix[:max(0, len(suffix) - eff_tail)]
         if compact_min_chars <= 200_000:
             base_defer = max(self.extend_min_chars, compact_min_chars)
+            suffix_defer_chars = (
+                min(self.extend_force_chars, base_defer)
+                if self.extend_force_chars > 0
+                else base_defer
+            )
+        elif compact_min_chars <= 360_000:
+            suffix_defer_chars = max(self.extend_min_chars, compact_min_chars)
         else:
             base_defer = max(
                 self.extend_min_chars,
                 min(compact_min_chars, 280_000) // 5,
             )
-        suffix_defer_chars = (
-            min(self.extend_force_chars, base_defer)
-            if self.extend_force_chars > 0
-            else base_defer
-        )
+            suffix_defer_chars = (
+                min(self.extend_force_chars, base_defer)
+                if self.extend_force_chars > 0
+                else base_defer
+            )
         if not has_frozen_suffix and _rewritable_chars(candidate_suffix, drop_old_thoughts=eff_drop) < suffix_defer_chars:
             return list(pair) + list(suffix), empty
 
@@ -3262,7 +3269,11 @@ class PrefixRewriter:
             if compacted_res is not None:
                 return compacted_res
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
-            prefix_defer_chars = min(compact_min_chars * 2, 320_000)
+            prefix_defer_chars = (
+                compact_min_chars * 2
+                if compact_min_chars <= 360_000
+                else min(compact_min_chars * 2, 320_000)
+            )
             best_prefix = (
                 self._find_best(shared_hashes, len(contents))
                 if shared_hashes is not None

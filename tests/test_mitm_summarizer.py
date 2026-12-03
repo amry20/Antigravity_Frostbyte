@@ -1908,7 +1908,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-hydrogen",
                 context_config_hash="cfg1",
                 compact_min_messages=120,
-                compact_min_chars=250_000,
+                compact_min_chars=500_000,
                 compact_summary_budget=2_000,
                 compact_keep_recent_turns=0,
             )
@@ -2371,6 +2371,90 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertTrue(r3["compacted"])
             self.assertTrue(r3["compact_extended"])
             self.assertGreater(r3["compact_boundary"], r1["compact_boundary"])
+
+    def test_high_compact_threshold_360k_defers_prefix_until_runaway_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_chars=10_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            # ~380k chars mid-tool-loop (17 msgs >= min_messages=10, > 320k old cap, < 720k runaway_chars):
+            # must defer instead of freezing a partial prefix at 320k.
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Investigate cache."}]}]
+            for i in range(8):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "run_command", "response": {"output": (f"line {i} ok\n" * 4_200)}}}]})
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg360",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=6,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertFalse(res["fresh"])
+            self.assertFalse(res["extended"])
+            self.assertEqual(res["boundary"], 0)
+
+    def test_post_epoch_suffix_defers_when_compact_min_chars_360k(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_chars=10_000,
+                extend_min=10,
+                extend_min_chars=60_000,
+                extend_force_chars=120_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Initial task"}]}]
+            for i in range(16):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "run_command", "args": {"CommandLine": f"step {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "run_command", "response": {"output": f"epoch1 {i} " * 1_500}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Epoch 1 complete."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue task"}]})
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg360",
+                compact_min_messages=10,
+                compact_min_chars=40_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(r1["compacted"])
+
+            # Grow post-epoch suffix to ~80k rewritable chars (>= 60k extend_min_chars, << 360k compact_min_chars):
+            # must defer suffix freezing so cache is not busted mid-epoch.
+            for i in range(10):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{i}", "name": "run_command", "args": {"CommandLine": f"post {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{i}", "name": "run_command", "response": {"output": f"post {i} detail\n" * 600}}}]})
+
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg360",
+                compact_min_messages=120,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["compact_boundary"], r1["compact_boundary"])
+
 
     def test_model_reply_presend_condense_is_cache_safe_across_turns_and_restarts(self) -> None:
         from frostbyte.mitm_summarizer import (
