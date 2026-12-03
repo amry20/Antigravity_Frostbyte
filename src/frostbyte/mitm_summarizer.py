@@ -274,7 +274,8 @@ def _is_immutable_part(part: Any, *, drop_old_thoughts: bool = False) -> bool:
     if not isinstance(part, dict):
         return False
     if part.get("thoughtSignature"):
-        return True
+        if not drop_old_thoughts or "functionCall" in part or "functionResponse" in part:
+            return True
     if part.get("inlineData") is not None or part.get("fileData") is not None:
         return True
     if part.get("thought") and not drop_old_thoughts:
@@ -2397,6 +2398,62 @@ class PrefixRewriter:
             return rewritten, False, 0, 0
         return out_contents, True, raw_chars, out_chars
 
+    def _apply_tail_drop_old_thoughts(
+        self,
+        rewritten: list[Any],
+        start: int,
+    ) -> tuple[list[Any], bool, int, int]:
+        """Strip old thought parts and non-FC thoughtSignatures from model turns before the latest message."""
+        if len(rewritten) < 2:
+            return rewritten, False, 0, 0
+        out_contents: list[Any] | None = None
+        raw_chars = 0
+        out_chars = 0
+        limit = len(rewritten) - 1
+        for idx in range(max(0, start), limit):
+            msg = rewritten[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "model":
+                continue
+            parts = msg.get("parts")
+            if not isinstance(parts, list) or not parts:
+                continue
+            new_parts: list[Any] = []
+            changed = False
+            dropped_any = False
+            for part in parts:
+                if isinstance(part, dict):
+                    has_fc_or_fr = "functionCall" in part or "functionResponse" in part
+                    if part.get("thought") and not has_fc_or_fr:
+                        changed = True
+                        dropped_any = True
+                        continue
+                    if "thoughtSignature" in part and not has_fc_or_fr:
+                        stripped = {k: v for k, v in part.items() if k != "thoughtSignature"}
+                        if stripped:
+                            new_parts.append(stripped)
+                        else:
+                            dropped_any = True
+                        changed = True
+                        continue
+                new_parts.append(part)
+            if not changed:
+                continue
+            if dropped_any and not new_parts:
+                new_parts = [{"text": "[thought omitted]"}]
+            new_msg = {**msg, "parts": new_parts}
+            orig_len = len(_dumps(msg))
+            new_len = len(_dumps(new_msg))
+            if new_len >= orig_len:
+                continue
+            if out_contents is None:
+                out_contents = list(rewritten)
+            out_contents[idx] = new_msg
+            raw_chars += orig_len
+            out_chars += new_len
+        if out_contents is None:
+            return rewritten, False, 0, 0
+        return out_contents, True, raw_chars, out_chars
+
     def _apply_parts_tail_presend_and_dedup(
         self,
         rewritten: list[Any],
@@ -3062,9 +3119,16 @@ class PrefixRewriter:
                 tail_out, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(
                     tail_out, start=tail_start
                 )
-                tail_rewritten = tail_rewritten or pre_rewritten
-                tail_raw += pre_raw
-                tail_out_chars += pre_out
+                eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
+                th_rewritten, th_raw, th_out = False, 0, 0
+                if eff_drop:
+                    tail_out, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(
+                        tail_out, start=tail_start
+                    )
+                tail_rewritten = tail_rewritten or pre_rewritten or th_rewritten
+                tail_raw += pre_raw + th_raw
+                tail_out_chars += pre_out + th_out
+                th_saved = max(0, th_raw - th_out)
                 return {
                     "contents": tail_out,
                     "messages": n,
@@ -3090,6 +3154,8 @@ class PrefixRewriter:
                     "tail_rewritten": tail_rewritten,
                     "tail_raw_chars": tail_raw,
                     "tail_out_chars": tail_out_chars,
+                    "thoughts_dropped": th_rewritten,
+                    "thoughts_dropped_chars": th_saved,
                 }
 
         if best is None:
@@ -3115,9 +3181,15 @@ class PrefixRewriter:
         tail_out, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(
             tail_out, start=tail_start
         )
-        tail_rewritten = tail_rewritten or pre_rewritten
-        tail_raw += pre_raw
-        tail_out_chars += pre_out
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
+        th_rewritten, th_raw, th_out = False, 0, 0
+        if eff_drop:
+            tail_out, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(
+                tail_out, start=tail_start
+            )
+        tail_rewritten = tail_rewritten or pre_rewritten or th_rewritten
+        tail_raw += pre_raw + th_raw
+        tail_out_chars += pre_out + th_out
         saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
         res: dict[str, Any] = {
             "contents": tail_out,
@@ -3139,6 +3211,9 @@ class PrefixRewriter:
             res["tail_rewritten"] = True
             res["tail_raw_chars"] = tail_raw
             res["tail_out_chars"] = tail_out_chars
+        if th_rewritten:
+            res["thoughts_dropped"] = True
+            res["thoughts_dropped_chars"] = max(0, th_raw - th_out)
         return res
 
     def apply(
@@ -3275,11 +3350,18 @@ class PrefixRewriter:
         rewritten = result["contents"]
         out_contents, tail_rewritten, raw_chars, out_chars = self._apply_tail_eager_responses(rewritten, start)
         out_contents, pre_rewritten, pre_raw, pre_out = self._apply_tail_presend_and_dedup(out_contents, start)
-        if tail_rewritten or pre_rewritten:
+        eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
+        th_rewritten, th_raw, th_out = False, 0, 0
+        if eff_drop:
+            out_contents, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(out_contents, start)
+        if tail_rewritten or pre_rewritten or th_rewritten:
             result["contents"] = out_contents
             result["tail_rewritten"] = True
-            result["tail_raw_chars"] = raw_chars + pre_raw
-            result["tail_out_chars"] = out_chars + pre_out
+            result["tail_raw_chars"] = raw_chars + pre_raw + th_raw
+            result["tail_out_chars"] = out_chars + pre_out + th_out
+            if th_rewritten:
+                result["thoughts_dropped"] = True
+                result["thoughts_dropped_chars"] = max(0, th_raw - th_out)
             result.pop("skipped", None)
         return result
 

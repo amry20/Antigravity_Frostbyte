@@ -2591,6 +2591,66 @@ class TestAutoCompactV2(unittest.TestCase):
             # Latest functionResponse stays raw/protected
             self.assertEqual(out_parts[7]["functionResponse"]["response"]["output"], latest_log)
 
+    def test_drop_old_thoughts_strips_prior_thoughts_and_preserves_fc_signatures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw_on = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix_on.json"),
+                min_messages=20,
+                min_chars=120_000,
+                drop_old_thoughts=True,
+                presend_condense_min_chars=0,
+                tail_read_dedup=False,
+            )
+            rw_off = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix_off.json"),
+                min_messages=20,
+                min_chars=120_000,
+                drop_old_thoughts=False,
+                presend_condense_min_chars=0,
+                tail_read_dedup=False,
+            )
+            old_thought = "Internal reasoning " + "t" * 400
+            old_sig = "SIG_OLD_" + "s" * 400
+            fc_sig = "SIG_FC_" + "f" * 400
+            latest_thought = "Latest turn reasoning " + "l" * 400
+            contents = [
+                {"role": "user", "parts": [{"text": "Step 1"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": old_thought},
+                        {"text": "Working on it", "thoughtSignature": old_sig},
+                        {"functionCall": {"name": "read_file", "args": {"Path": "a.py"}}, "thoughtSignature": fc_sig},
+                    ],
+                },
+                {"role": "user", "parts": [{"text": "Step 2"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": latest_thought},
+                        {"text": "Done"},
+                    ],
+                },
+            ]
+
+            res_off = rw_off.apply(contents)
+            self.assertTrue(res_off["skipped"])
+            self.assertFalse(res_off.get("thoughts_dropped"))
+            self.assertEqual(res_off["contents"], contents)
+
+            res_on = rw_on.apply(contents)
+            self.assertTrue(res_on["thoughts_dropped"])
+            self.assertGreater(res_on["thoughts_dropped_chars"], 700)
+            self.assertTrue(res_on["tail_rewritten"])
+
+            old_model_parts = res_on["contents"][1]["parts"]
+            self.assertEqual(len(old_model_parts), 2)
+            self.assertEqual(old_model_parts[0], {"text": "Working on it"})
+            self.assertEqual(old_model_parts[1]["thoughtSignature"], fc_sig)
+            # Latest turn remains completely untouched
+            self.assertEqual(res_on["contents"][3], contents[3])
+
 
 if __name__ == "__main__":
     unittest.main()

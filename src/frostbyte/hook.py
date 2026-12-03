@@ -126,8 +126,12 @@ _WRITE_TOOL_NAMES = frozenset(
 _DISCOVERY_TOOL_NAMES = frozenset(
     {"grep_search", "find_by_name", "list_dir", "search_code", "sqz_grep", "sqz_list_dir"}
 )
+_MCP_DISCOVERY_DEDUP_ONLY = frozenset(
+    {"get_code_snippet", "get_file_outline", "search_graph", "trace_path", "query_graph", "get_architecture"}
+)
+_MCP_SHELL_EXEC_NAMES = frozenset({"ctx_execute", "ctx_batch"})
 _SESSION_READ_MAX_ENTRIES = 256
-_SESSION_READ_MAX_STEP_GAP = 8
+_SESSION_READ_MAX_STEP_GAP = 20
 _SESSION_GUARD_MAX_ENTRIES = 128
 
 _INTERACTIVE_FLAG_RE = re.compile(
@@ -148,12 +152,46 @@ def _normalize_path(raw_path: str) -> str:
     return os.path.normcase(resolved)
 
 
+def _unwrap_tool_call(tool_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
+    """Unwrap Antigravity `call_mcp_tool` envelopes into `(inner_tool_name, inner_args, is_mcp)`."""
+    if tool_name != "call_mcp_tool":
+        return tool_name, args, False
+    inner_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+    if not inner_name:
+        return tool_name, args, True
+    raw_inner = args.get("Arguments") if args.get("Arguments") is not None else args.get("arguments")
+    inner_args: dict[str, Any] = {}
+    if isinstance(raw_inner, dict):
+        inner_args = raw_inner
+    elif isinstance(raw_inner, str) and raw_inner.strip():
+        try:
+            parsed = json.loads(raw_inner)
+            if isinstance(parsed, dict):
+                inner_args = parsed
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return inner_name, inner_args, True
+
+
 def _read_range_key(tool_name: str, args: dict[str, Any]) -> str:
-    if tool_name == "sqz_read_file":
-        return f"sqz:{args.get('offset')}:{args.get('limit')}"
     start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
     end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
     byte_off = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
+    if start is None and end is None and tool_name == "sqz_read_file":
+        offset = args.get("offset")
+        limit = args.get("limit")
+        if (
+            isinstance(offset, int)
+            and not isinstance(offset, bool)
+            and offset >= 1
+            and isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and limit > 0
+        ):
+            start = offset
+            end = offset + limit - 1
+        elif offset is not None or limit is not None:
+            return f"sqz:{offset}:{limit}"
     return f"{start}:{end}:{byte_off}"
 
 
@@ -269,12 +307,16 @@ def _check_and_record_session_read(
         return None
 
     norm_path = _normalize_path(abs_path)
-    key = f"{norm_path}|{_read_range_key(tool_name, args)}"
+    rng_key = _read_range_key(tool_name, args)
+    key = f"{norm_path}|{rng_key}"
+    full_key = f"{norm_path}|None:None:None"
     cache_path = _session_read_cache_path(cfg, sid)
     entries = _load_session_reads(cache_path)
     now = time.time()
     compact_ts = _get_compaction_epoch_ts(cfg)
-    prev = entries.get(key)
+    prev = entries.get(key) or (entries.get(full_key) if key != full_key else None)
+    retry_allows = 0
+    warned_once = False
     if isinstance(prev, dict):
         prev_ts = float(prev.get("ts", 0.0))
         age = now - prev_ts
@@ -291,17 +333,28 @@ def _check_and_record_session_read(
             and step_ok
             and prev.get("mtime_ns") == st.st_mtime_ns
             and prev.get("size") == st.st_size
-            and not prev.get("warned_once")
         ):
-            prev["warned_once"] = True
-            _save_session_reads(cache_path, entries)
-            return {
-                "decision": "deny",
-                "reason": (
-                    "Unchanged since earlier read in this session; reuse prior output "
-                    "(or retry this exact read if prior output was compacted/lost)."
-                ),
-            }
+            if not prev.get("warned_once"):
+                prev["warned_once"] = True
+                _save_session_reads(cache_path, entries)
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Unchanged since earlier read in this session; reuse prior output "
+                        "(or retry this exact read if prior output was compacted/lost)."
+                    ),
+                }
+            prev_retries = int(prev.get("retry_allows", 0) or 0)
+            if prev_retries >= 1:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Blocked repeated unchanged read in this session (already retried after warning). "
+                        f'Reuse prior context, run `frostbyte read "{abs_path}" --outline` / `--symbol <name>`, or edit the file first.'
+                    ),
+                }
+            warned_once = True
+            retry_allows = prev_retries + 1
 
     entries[key] = {
         "path": norm_path,
@@ -310,7 +363,8 @@ def _check_and_record_session_read(
         "ts": now,
         "step_idx": step_idx,
         "compact_epoch": compact_ts,
-        "warned_once": False,
+        "warned_once": warned_once,
+        "retry_allows": retry_allows,
     }
     _save_session_reads(cache_path, entries)
     return None
@@ -400,7 +454,7 @@ def _count_consecutive_cmd_failures(
         return 0
     tail_floor = max(0, file_size - 65536)
     seek_pos = max(ledger_offset, tail_floor)
-    target_cmd = cmd.strip()
+    target_cmd = " ".join(cmd.split())
     now = time.time()
     ttl_cutoff = (now - ttl_seconds) if ttl_seconds > 0 else 0.0
     compact_floor = float(compact_ts) if compact_ts > 0 else 0.0
@@ -422,7 +476,7 @@ def _count_consecutive_cmd_failures(
                     continue
                 if entry.get("session_id") != sid:
                     continue
-                if str(entry.get("cmd", "")).strip() != target_cmd:
+                if " ".join(str(entry.get("cmd", "")).split()) != target_cmd:
                     continue
                 entry_ts = _parse_iso_ts(entry.get("ts"))
                 if entry_ts is not None:
@@ -471,6 +525,7 @@ def _check_discovery_guard(
     tool_name: str,
     args: dict[str, Any],
     step_idx: int | None,
+    count_streak: bool = True,
 ) -> dict[str, Any] | None:
     if not cfg.guard_tool_loops or not sid:
         return None
@@ -482,6 +537,8 @@ def _check_discovery_guard(
     calls: dict[str, dict[str, Any]] = state["discovery_calls"]
     key = f"{tool_name}::{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
     prev = calls.get(key)
+    warned_once = False
+    retry_allows = 0
     if isinstance(prev, dict):
         prev_ts = float(prev.get("ts", 0.0) or 0.0)
         prev_step = prev.get("step_idx")
@@ -494,35 +551,49 @@ def _check_discovery_guard(
             or not isinstance(prev_step, int)
             or (step_idx - prev_step) <= _SESSION_READ_MAX_STEP_GAP
         )
-        if same_epoch and after_edit and within_ttl and within_step and not prev.get("warned_once"):
-            prev["warned_once"] = True
-            prev["ts"] = now
-            prev["step_idx"] = step_idx
+        if same_epoch and after_edit and within_ttl and within_step:
+            if not prev.get("warned_once"):
+                prev["warned_once"] = True
+                prev["ts"] = now
+                prev["step_idx"] = step_idx
+                _save_session_guard(path, state)
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Duplicate {tool_name} call unchanged since earlier in this session; "
+                        "reuse prior output or switch to codebase-memory-mcp (`get_architecture`/`search_graph`) or `frostbyte map`."
+                    ),
+                }
+            prev_retries = int(prev.get("retry_allows", 0) or 0)
+            if prev_retries >= 1:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Blocked repeated unchanged {tool_name} call (already retried after warning). "
+                        "Reuse prior output or edit a target file first."
+                    ),
+                }
+            warned_once = True
+            retry_allows = prev_retries + 1
+
+    streak = int(state.get("discovery_streak", 0) or 0)
+    if count_streak:
+        streak += 1
+        if streak > cfg.guard_discovery_burst:
             _save_session_guard(path, state)
             return {
                 "decision": "deny",
                 "reason": (
-                    f"Duplicate {tool_name} call unchanged since earlier in this session; "
-                    "reuse prior output or switch to codebase-memory-mcp (`get_architecture`/`search_graph`) or `frostbyte map`."
+                    f"Discovery burst limit ({cfg.guard_discovery_burst}+ consecutive search/list calls without edits or commands). "
+                    "Use codebase-memory-mcp (`get_architecture`/`search_graph`/`get_file_outline`) or `frostbyte map` / `frostbyte refs` to locate targets in 1 step."
                 ),
             }
-
-    streak = int(state.get("discovery_streak", 0) or 0) + 1
-    if streak > cfg.guard_discovery_burst:
-        state["discovery_streak"] = 0
-        _save_session_guard(path, state)
-        return {
-            "decision": "deny",
-            "reason": (
-                f"Discovery burst limit ({cfg.guard_discovery_burst}+ consecutive search/list calls without edits or commands). "
-                "Use codebase-memory-mcp (`get_architecture`/`search_graph`/`get_file_outline`) or `frostbyte map` / `frostbyte refs` to locate targets in 1 step."
-            ),
-        }
     calls[key] = {
         "ts": now,
         "step_idx": step_idx,
         "compact_epoch": compact_ts,
-        "warned_once": False,
+        "warned_once": warned_once,
+        "retry_allows": retry_allows,
     }
     state["discovery_streak"] = streak
     _save_session_guard(path, state)
@@ -671,11 +742,64 @@ def _build_read_guard_hint(cfg: Config, abs_path: str, suffix: str) -> str:
     )
 
 
-def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, Any] | None:
-    """Block unbounded full-file shell dumps (cat/type/Get-Content) on oversized files."""
-    if not cfg.guard_reads:
-        return None
-    stripped = cmd.strip()
+def _split_shell_statements(cmd: str) -> list[str]:
+    """Split shell command into independent statements on unquoted newlines, `;`, `&&`, or `||`."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch in {"\n", "\r", ";"}:
+                part = "".join(buf).strip()
+                if part:
+                    stmts.append(part)
+                buf.clear()
+                i += 1
+                continue
+            if i + 1 < n and cmd[i : i + 2] in {"&&", "||"}:
+                part = "".join(buf).strip()
+                if part:
+                    stmts.append(part)
+                buf.clear()
+                i += 2
+                continue
+            buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _is_bounded_shell_dump(lower_tokens: list[str], max_lines: int) -> bool:
+    for idx, tok in enumerate(lower_tokens):
+        flag, sep, inline_val = tok.partition(":")
+        if flag not in _SHELL_BOUNDED_FLAGS:
+            continue
+        val_str = inline_val if sep else (lower_tokens[idx + 1] if idx + 1 < len(lower_tokens) else "")
+        if val_str.isdigit():
+            if int(val_str) <= max_lines:
+                return True
+            continue
+        return True
+    return False
+
+
+def _check_single_shell_read_bypass(cfg: Config, stmt: str, cwd: str = "") -> dict[str, Any] | None:
+    """Check one unchained shell statement for unbounded file dumps."""
+    stripped = stmt.strip()
     if not stripped or _has_unquoted_shell_meta(stripped):
         return None
     try:
@@ -692,7 +816,7 @@ def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, 
         return None
 
     lower_tokens = [_strip_outer_quotes(t).lower() for t in raw_tokens[1:]]
-    if any(tok.split(":", 1)[0] in _SHELL_BOUNDED_FLAGS for tok in lower_tokens):
+    if _is_bounded_shell_dump(lower_tokens, cfg.guard_read_max_lines):
         return None
 
     candidates: list[str] = []
@@ -705,7 +829,7 @@ def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, 
         if not tok:
             continue
         low = tok.lower()
-        if low in _SHELL_VALUE_FLAGS:
+        if low in _SHELL_VALUE_FLAGS or low in _SHELL_BOUNDED_FLAGS:
             skip_next = True
             continue
         if low.startswith(("-path:", "-literalpath:")):
@@ -753,6 +877,33 @@ def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, 
     return None
 
 
+def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, Any] | None:
+    """Block unbounded full-file shell dumps (cat/type/Get-Content) on oversized files."""
+    if not cfg.guard_reads or not cmd.strip():
+        return None
+    cur_cwd = cwd
+    for stmt in _split_shell_statements(cmd):
+        try:
+            toks = shlex.split(stmt, posix=False)
+        except ValueError:
+            toks = []
+        if toks and _strip_outer_quotes(toks[0]).lower() in {"cd", "set-location", "sl"}:
+            target = next(
+                (_strip_outer_quotes(t) for t in toks[1:] if _strip_outer_quotes(t).lower() not in {"/d", "-path"}),
+                "",
+            )
+            if target:
+                p = Path(target).expanduser()
+                if not p.is_absolute() and cur_cwd.strip():
+                    p = Path(cur_cwd).expanduser() / p
+                cur_cwd = str(p)
+            continue
+        decision = _check_single_shell_read_bypass(cfg, stmt, cwd=cur_cwd)
+        if decision is not None:
+            return decision
+    return None
+
+
 def process_hook_payload(
     payload: dict[str, Any],
     *,
@@ -772,24 +923,64 @@ def process_hook_payload(
     if not isinstance(tool_call, dict):
         return {"decision": "allow"}
 
-    tool_name = str(tool_call.get("name", ""))
-    args = tool_call.get("args")
-    if not isinstance(args, dict):
+    raw_tool_name = str(tool_call.get("name", ""))
+    raw_args = tool_call.get("args")
+    if not isinstance(raw_args, dict):
         return {"decision": "allow"}
 
+    tool_name, args, is_mcp = _unwrap_tool_call(raw_tool_name, raw_args)
     sid = _valid_session_id(payload)
     raw_step = payload.get("stepIdx")
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
 
-    if tool_name == "run_command":
+    if is_mcp and tool_name in _MCP_SHELL_EXEC_NAMES:
+        _reset_discovery_streak(cfg, sid)
+        if tool_name == "ctx_execute":
+            lang = str(args.get("language") or "shell").strip().lower()
+            if lang in {"shell", "sh", "bash", "powershell", "pwsh", "cmd", ""}:
+                code = str(args.get("code", ""))
+                if code and not _INTERACTIVE_FLAG_RE.search(code):
+                    shell_read_decision = _check_shell_read_bypass(cfg, code)
+                    if shell_read_decision is not None:
+                        return shell_read_decision
+        elif tool_name == "ctx_batch":
+            cmds = args.get("commands")
+            if isinstance(cmds, list):
+                for item in cmds:
+                    c = str(
+                        (item.get("command") or item.get("code") or item.get("cmd") or "")
+                        if isinstance(item, dict)
+                        else item
+                    )
+                    if c and not _INTERACTIVE_FLAG_RE.search(c):
+                        shell_read_decision = _check_shell_read_bypass(cfg, c)
+                        if shell_read_decision is not None:
+                            return shell_read_decision
+        return {"decision": "allow"}
+
+    if is_mcp and tool_name in _MCP_DISCOVERY_DEDUP_ONLY:
+        guard_decision = _check_discovery_guard(
+            cfg,
+            sid=sid,
+            tool_name=tool_name,
+            args=args,
+            step_idx=step_idx,
+            count_streak=False,
+        )
+        if guard_decision is not None:
+            return guard_decision
+        return {"decision": "allow"}
+
+    if not is_mcp and tool_name == "run_command":
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
+        cwd_arg = str(args.get("Cwd") or args.get("cwd") or "").strip()
+        if cmd.strip() and not args.get("RunPersistent") and not _INTERACTIVE_FLAG_RE.search(cmd):
+            shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
+            if shell_read_decision is not None:
+                return shell_read_decision
         if should_skip_command(cmd, args):
             return {"decision": "allow"}
-        cwd_arg = str(args.get("Cwd") or args.get("cwd") or "").strip()
-        shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
-        if shell_read_decision is not None:
-            return shell_read_decision
         if cfg.guard_tool_loops and sid:
             guard_state = _load_session_guard(_session_guard_cache_path(cfg, sid))
             compact_ts = _get_compaction_epoch_ts(cfg)

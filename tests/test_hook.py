@@ -558,12 +558,15 @@ class TestHookContract(unittest.TestCase):
             small_py = tmp_path / "small.py"
             small_py.write_text("def ok(): return 1\n", encoding="utf-8")
 
-            # Unbounded shell dumps on oversized file -> denied
+            # Unbounded shell dumps on oversized file -> denied (single, chained, multiline, oversized -TotalCount)
             for cmd in (
                 f'cat "{big_py}"',
                 f'Get-Content -Raw "{big_py}"',
                 f'type "{big_py}"',
                 f'gc -Path:"{big_py}"',
+                f'cd "{tmp_path}" && cat big_mod.py',
+                f'echo checking\nGet-Content "{big_py}"',
+                f'Get-Content "{big_py}" -TotalCount 500',
             ):
                 res = process_hook_payload(
                     {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
@@ -571,6 +574,23 @@ class TestHookContract(unittest.TestCase):
                 )
                 self.assertEqual(res["decision"], "deny", f"Expected deny for {cmd}")
                 self.assertIn("frostbyte read", res["reason"])
+
+            # ctx_batch with code/cmd keys -> denied on unbounded dump
+            batch_res = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "context-mode",
+                            "ToolName": "ctx_batch",
+                            "Arguments": {"commands": [{"code": f'cat "{big_py}"'}]},
+                        },
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(batch_res["decision"], "deny")
 
             # Relative path resolved via Cwd -> denied
             rel_res = process_hook_payload(
@@ -595,6 +615,165 @@ class TestHookContract(unittest.TestCase):
                 )
                 self.assertEqual(res["decision"], "allow", f"Expected allow for {cmd}")
                 self.assertIn("overwrite", res)
+
+    def test_call_mcp_tool_unwraps_sqz_read_ctx_execute_and_mcp_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(
+                data_dir=tmp_path / "data",
+                guard_reads=True,
+                guard_read_max_lines=40,
+                guard_read_max_bytes=2000,
+                guard_tool_loops=True,
+                guard_discovery_burst=3,
+            )
+            big_py = tmp_path / "big_mcp.py"
+            big_py.write_text("\n".join(f"def fn_{i}(): return {i}" for i in range(80)), encoding="utf-8")
+            sid = "conv-mcp-unwrap-1"
+
+            # 1) call_mcp_tool wrapping sqz_read_file without bounds -> denied by read guard
+            r_sqz = process_hook_payload(
+                {
+                    "conversationId": sid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "sqz",
+                            "ToolName": "sqz_read_file",
+                            "Arguments": {"path": str(big_py)},
+                        },
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(r_sqz["decision"], "deny")
+            self.assertIn("frostbyte read", r_sqz["reason"])
+
+            # 2) call_mcp_tool wrapping ctx_execute with unbounded `cat` -> denied by shell read guard
+            r_ctx_cat = process_hook_payload(
+                {
+                    "conversationId": sid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "context-mode",
+                            "ToolName": "ctx_execute",
+                            "Arguments": {"language": "shell", "code": f'cat "{big_py}"'},
+                        },
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(r_ctx_cat["decision"], "deny")
+            self.assertIn("frostbyte read", r_ctx_cat["reason"])
+
+            # 3) codebase-memory-mcp distinct calls do NOT trip discovery burst limit (>3),
+            #    while an exact duplicate call IS denied
+            for idx in range(5):
+                r_mcp = process_hook_payload(
+                    {
+                        "conversationId": sid,
+                        "stepIdx": idx + 1,
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "codebase-memory-mcp",
+                                "ToolName": "get_code_snippet",
+                                "Arguments": {"qualified_name": f"mod.fn_{idx}"},
+                            },
+                        },
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(r_mcp["decision"], "allow")
+
+            r_dup = process_hook_payload(
+                {
+                    "conversationId": sid,
+                    "stepIdx": 6,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "codebase-memory-mcp",
+                            "ToolName": "get_code_snippet",
+                            "Arguments": {"qualified_name": "mod.fn_0"},
+                        },
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(r_dup["decision"], "deny")
+            self.assertIn("Duplicate get_code_snippet", r_dup["reason"])
+
+    def test_session_read_dedup_covers_full_to_slice_and_blocks_third_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(
+                data_dir=tmp_path / "data",
+                guard_reads=True,
+                guard_read_max_lines=100,
+                guard_read_max_bytes=10000,
+                guard_read_dedup_ttl_seconds=600,
+            )
+            target = tmp_path / "sample.py"
+            target.write_text("\n".join(f"x_{i} = {i}" for i in range(40)), encoding="utf-8")
+            sid = "conv-dedup-hard-cap"
+
+            full_payload = {
+                "conversationId": sid,
+                "stepIdx": 1,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"AbsolutePath": str(target)}},
+            }
+            slice_payload = {
+                "conversationId": sid,
+                "stepIdx": 2,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"AbsolutePath": str(target), "StartLine": 1, "EndLine": 10}},
+            }
+
+            # Full read -> allow
+            self.assertEqual(process_hook_payload(full_payload, config=cfg)["decision"], "allow")
+            # Slice of same already-read unchanged file -> denied (sets warned_once)
+            self.assertEqual(process_hook_payload(slice_payload, config=cfg)["decision"], "deny")
+            # 1st explicit retry after warning -> allow (1 grace retry)
+            self.assertEqual(process_hook_payload({**full_payload, "stepIdx": 3}, config=cfg)["decision"], "allow")
+            # 2nd retry without edit/compaction -> hard-denied (prevents allow/deny oscillation)
+            hard = process_hook_payload({**full_payload, "stepIdx": 4}, config=cfg)
+            self.assertEqual(hard["decision"], "deny")
+            self.assertIn("already retried", hard["reason"])
+
+    def test_discovery_burst_stays_blocked_until_edit_or_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(
+                data_dir=tmp_path / "data",
+                guard_tool_loops=True,
+                guard_discovery_burst=2,
+            )
+            sid = "conv-burst-sticky"
+            for idx in range(2):
+                p = {
+                    "conversationId": sid,
+                    "stepIdx": idx + 1,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "grep_search", "args": {"Query": f"q{idx}", "SearchPath": str(tmp_path)}},
+                }
+                self.assertEqual(process_hook_payload(p, config=cfg)["decision"], "allow")
+
+            # Calls 3 and 4 both remain denied until a command/edit resets streak
+            for idx in (2, 3):
+                p = {
+                    "conversationId": sid,
+                    "stepIdx": idx + 1,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "grep_search", "args": {"Query": f"q{idx}", "SearchPath": str(tmp_path)}},
+                }
+                self.assertEqual(process_hook_payload(p, config=cfg)["decision"], "deny")
 
 
 if __name__ == "__main__":

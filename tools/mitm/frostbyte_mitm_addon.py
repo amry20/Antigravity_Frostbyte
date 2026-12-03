@@ -714,6 +714,11 @@ class FrostByteMitmAddon:
                 if result.get("tail_rewritten"):
                     self.stats["tail_rewrites"] += 1
                     self.stats["tail_chars_saved"] += result["tail_raw_chars"] - result["tail_out_chars"]
+                if result.get("thoughts_dropped"):
+                    self._debug(
+                        flow,
+                        f"THOUGHTS-DROPPED saved={result.get('thoughts_dropped_chars', 0)}c",
+                    )
 
                 self._record({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -729,6 +734,7 @@ class FrostByteMitmAddon:
                     "tail_rewritten": bool(result.get("tail_rewritten")),
                     "tail_raw_chars": int(result.get("tail_raw_chars", 0)),
                     "tail_out_chars": int(result.get("tail_out_chars", 0)),
+                    "thoughts_dropped_chars": int(result.get("thoughts_dropped_chars", 0)),
                     "legacy_latest_restored": bool(result.get("legacy_latest_restored")),
                     "context_config_hash": context_config_hash,
                     "thought_signature_chars": breakdown["thought_signature_chars"],
