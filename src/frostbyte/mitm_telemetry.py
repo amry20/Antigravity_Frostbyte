@@ -530,6 +530,8 @@ def default_shaping_config() -> dict[str, Any]:
         or "gemini-2.5-flash-lite",
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "48"))),
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "240000"))),
+        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "660"))),
+        "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "80000"))),
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
         "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "6"))),
         "native_checkpoint_max_tokens": max(
@@ -630,6 +632,12 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         "native_checkpoint_max_tokens": 16_000,
         "native_checkpoint_token_threshold": 8_000,
     }
+    idle_ttl = raw.get("idle_compact_ttl_sec")
+    if isinstance(idle_ttl, int) and not isinstance(idle_ttl, bool) and (idle_ttl == 0 or idle_ttl >= 60):
+        cfg["idle_compact_ttl_sec"] = idle_ttl
+    idle_min_c = raw.get("idle_compact_min_chars")
+    if isinstance(idle_min_c, int) and not isinstance(idle_min_c, bool) and idle_min_c >= 20_000:
+        cfg["idle_compact_min_chars"] = idle_min_c
     for int_key, minimum in native_bounds.items():
         val = raw.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and (val == 0 or val >= minimum):

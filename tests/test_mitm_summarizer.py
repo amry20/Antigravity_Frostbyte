@@ -2455,6 +2455,108 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertFalse(r2["extended"])
             self.assertEqual(r2["compact_boundary"], r1["compact_boundary"])
 
+    def test_idle_compact_triggers_below_360k_when_idle_exceeds_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start task"}]}]
+            for i in range(14):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"i{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"i{i}", "name": "run_command", "response": {"output": f"out {i} detail\n" * 600}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Done."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue after break"}]})
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfgidle1",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+                idle_seconds=665.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+            )
+            self.assertTrue(res["compacted"])
+            self.assertTrue(res["idle_compacted"])
+
+    def test_idle_compact_does_not_trigger_when_idle_below_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start task"}]}]
+            for i in range(14):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"i{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"i{i}", "name": "run_command", "response": {"output": f"out {i} detail\n" * 600}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Done."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue soon"}]})
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfgidle2",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+                idle_seconds=300.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertFalse(res.get("idle_compacted", False))
+
+    def test_idle_compact_skips_tiny_session_below_idle_min_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from frostbyte.mitm_summarizer import FrozenPrefixStore, PrefixRewriter
+
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start tiny"}]}]
+            for i in range(6):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"t{i}", "name": "run_command", "args": {"CommandLine": f"echo {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"t{i}", "name": "run_command", "response": {"output": f"ok {i}"}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Done."}]})
+            hist.append({"role": "user", "parts": [{"text": "Next"}]})
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfgidle3",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+                idle_seconds=900.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+            )
+            self.assertFalse(res["compacted"])
+            self.assertFalse(res.get("idle_compacted", False))
+
 
     def test_model_reply_presend_condense_is_cache_safe_across_turns_and_restarts(self) -> None:
         from frostbyte.mitm_summarizer import (

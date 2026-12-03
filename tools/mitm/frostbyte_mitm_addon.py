@@ -109,6 +109,7 @@ def _data_dir() -> Path:
 class FrostByteMitmAddon:
     def __init__(self) -> None:
         d = _data_dir()
+        self._last_session_response_ts: dict[tuple[str, str], float] = {}
         self.model_summary_store = ModelSummaryStore(d / "model_summaries.json")
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
@@ -199,6 +200,8 @@ class FrostByteMitmAddon:
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
+        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
+        self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
             cfg.get("compact_keep_recent_turns", DEFAULT_COMPACT_KEEP_RECENT_TURNS)
@@ -641,6 +644,9 @@ class FrostByteMitmAddon:
                 if wrapper.get("tools") is not None
                 else 0
             )
+            session_key = (model_name, context_config_hash)
+            last_resp_ts = self._last_session_response_ts.get(session_key)
+            idle_seconds = (time.monotonic() - last_resp_ts) if last_resp_ts is not None else None
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,
@@ -652,7 +658,12 @@ class FrostByteMitmAddon:
                 compact_keep_recent_turns=self.compact_keep_recent_turns,
                 drop_old_thoughts=self.drop_old_thoughts,
                 base_prefix_chars=base_prefix_chars,
+                idle_seconds=idle_seconds,
+                idle_compact_ttl_sec=self.idle_compact_ttl_sec,
+                idle_compact_min_chars=self.idle_compact_min_chars,
             )
+            if result.get("idle_compacted") and idle_seconds is not None:
+                self._debug(flow, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
             rewritten_applied = not result.get("skipped")
             if not rewritten_applied:
                 self._debug(flow, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
@@ -793,6 +804,7 @@ class FrostByteMitmAddon:
             "max_output_tokens_req": shaping["max_output_tokens"],
             "mitm_rewritten": rewritten_applied,
             "helper_condensed": helper_condensed,
+            "session_key": (model_name, context_config_hash) if (not is_helper and not is_checkpoint) else None,
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
             "stripped_count": (
@@ -889,6 +901,8 @@ class FrostByteMitmAddon:
 
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
         status_code = int(flow.response.status_code)
+        if status_code == 200 and req_meta.get("session_key") is not None:
+            self._last_session_response_ts[req_meta["session_key"]] = time.monotonic()
         if req_meta["budget_shaped"] and status_code == 400:
             if (req_meta.get("is_helper") or req_meta.get("is_checkpoint")) and not self._helper_shaping_disabled_reason:
                 self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"

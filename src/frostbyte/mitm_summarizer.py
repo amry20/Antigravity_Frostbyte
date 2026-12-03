@@ -3234,23 +3234,43 @@ class PrefixRewriter:
         compact_keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
         drop_old_thoughts: bool | None = None,
         base_prefix_chars: int = 0,
+        idle_seconds: float | None = None,
+        idle_compact_ttl_sec: float = 0.0,
+        idle_compact_min_chars: int = 80_000,
+        idle_compact_min_messages: int = 16,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
         shared_hashes: list[str] | None = None
+        idle_triggered = (
+            idle_seconds is not None
+            and idle_compact_ttl_sec > 0
+            and idle_seconds >= idle_compact_ttl_sec
+        )
+        eff_compact_min_chars = (
+            min(compact_min_chars, max(20_000, int(idle_compact_min_chars)))
+            if idle_triggered
+            else compact_min_chars
+        )
+        eff_compact_min_messages = (
+            min(compact_min_messages, max(4, int(idle_compact_min_messages)))
+            if idle_triggered
+            else compact_min_messages
+        )
         if auto_compact:
             if self.compact_store is not None and 0 < len(contents) < 3:
                 intra_res = self._apply_intra_message_compaction(
                     contents,
                     model=model,
                     context_config_hash=context_config_hash,
-                    compact_min_messages=compact_min_messages,
-                    compact_min_chars=compact_min_chars,
+                    compact_min_messages=eff_compact_min_messages,
+                    compact_min_chars=eff_compact_min_chars,
                     compact_summary_budget=compact_summary_budget,
                     compact_keep_recent_turns=compact_keep_recent_turns,
                     drop_old_thoughts=drop_old_thoughts,
                 )
                 if intra_res is not None:
+                    intra_res["idle_compacted"] = bool(idle_triggered)
                     return intra_res
             if self.compact_store is not None and len(contents) >= 3:
                 shared_hashes = prefix_hashes(contents)
@@ -3258,8 +3278,8 @@ class PrefixRewriter:
                 contents,
                 model=model,
                 context_config_hash=context_config_hash,
-                compact_min_messages=compact_min_messages,
-                compact_min_chars=compact_min_chars,
+                compact_min_messages=eff_compact_min_messages,
+                compact_min_chars=eff_compact_min_chars,
                 compact_summary_budget=compact_summary_budget,
                 compact_keep_recent_turns=compact_keep_recent_turns,
                 hashes=shared_hashes,
@@ -3267,6 +3287,7 @@ class PrefixRewriter:
                 base_prefix_chars=base_prefix_chars,
             )
             if compacted_res is not None:
+                compacted_res["idle_compacted"] = bool(idle_triggered)
                 return compacted_res
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
             prefix_defer_chars = (
