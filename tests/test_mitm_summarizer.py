@@ -2875,6 +2875,346 @@ class TestAutoCompactV2(unittest.TestCase):
             # Latest turn remains completely untouched
             self.assertEqual(res_on["contents"][3], contents[3])
 
+    def test_tail_read_dedup_handles_index_zero_first_read_with_subsequent_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            full_body = "\n".join(f"line_{i} = {i}  # padding content here" for i in range(40))
+            slice_body = "\n".join(f"line_{i} = {i}  # padding content here" for i in range(15))
+            contents = [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "r0", "name": "read_file", "args": {"Path": "src/a.py"}}},
+                        {"functionResponse": {"id": "r0", "name": "read_file", "response": {"output": full_body}}},
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Checked full file."}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "r1",
+                                "name": "read_file",
+                                "args": {"Path": "src/a.py", "StartLine": 1, "EndLine": 15},
+                            }
+                        },
+                        {"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": slice_body}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            self.assertTrue(res.get("tail_rewritten"))
+            self.assertEqual(res["contents"][0]["parts"][1]["functionResponse"]["response"]["output"], full_body)
+            dedup_out = res["contents"][2]["parts"][1]["functionResponse"]["response"]["output"]
+            self.assertIn("[deduped:", dedup_out)
+            self.assertIn("msg #1", dedup_out)
+
+    def test_presend_condense_preserves_curated_frostbyte_commands_and_condenses_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=1_200,
+                tail_read_dedup=False,
+                model_condense_min_chars=0,
+            )
+            slice_out = "\n".join(f"{i:03d}: def fn_{i}(): return {i}  # curated slice" for i in range(45))
+            noisy_out = "\n".join(f"[INFO] test item {i} ok " + "x" * 70 for i in range(45))
+            contents = [
+                {"role": "user", "parts": [{"text": "Inspect and test"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "c_read",
+                                "name": "run_command",
+                                "args": {"CommandLine": 'frostbyte read "src/a.py" --start 1 --end 45'},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c_read", "name": "run_command", "response": {"output": slice_out}}}
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "c_byp",
+                                "name": "run_command",
+                                "args": {"CommandLine": '& "C:\\Python311\\python.exe" -m frostbyte bypass --b64 ZHVtbXk='},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c_byp", "name": "run_command", "response": {"output": slice_out}}}
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "c_exec",
+                                "name": "run_command",
+                                "args": {"CommandLine": "frostbyte exec --b64 ZHVtbXk="},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c_exec", "name": "run_command", "response": {"output": noisy_out}}}
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            self.assertEqual(res["contents"][2]["parts"][0]["functionResponse"]["response"]["output"], slice_out)
+            self.assertEqual(res["contents"][4]["parts"][0]["functionResponse"]["response"]["output"], slice_out)
+            self.assertLess(
+                len(res["contents"][6]["parts"][0]["functionResponse"]["response"]["output"]),
+                len(noisy_out) // 2,
+            )
+
+            # Two-message subagent path also protects curated frostbyte commands
+            sub_contents = [
+                {"role": "user", "parts": [{"text": "Subagent inspect"}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "s_read",
+                                "name": "run_command",
+                                "args": {"CommandLine": "frostbyte map"},
+                            }
+                        },
+                        {"functionResponse": {"id": "s_read", "name": "run_command", "response": {"output": slice_out}}},
+                        {
+                            "functionCall": {
+                                "id": "s_exec",
+                                "name": "run_command",
+                                "args": {"CommandLine": "frostbyte exec --b64 ZHVtbXk="},
+                            }
+                        },
+                        {"functionResponse": {"id": "s_exec", "name": "run_command", "response": {"output": noisy_out}}},
+                        {
+                            "functionCall": {
+                                "id": "s_last",
+                                "name": "run_command",
+                                "args": {"CommandLine": "pytest -q"},
+                            }
+                        },
+                        {"functionResponse": {"id": "s_last", "name": "run_command", "response": {"output": noisy_out}}},
+                    ],
+                },
+            ]
+            sub_res = rw.apply(sub_contents)
+            sub_parts = sub_res["contents"][1]["parts"]
+            self.assertEqual(sub_parts[1]["functionResponse"]["response"]["output"], slice_out)
+            self.assertLess(len(sub_parts[3]["functionResponse"]["response"]["output"]), len(noisy_out) // 2)
+            self.assertEqual(sub_parts[5]["functionResponse"]["response"]["output"], noisy_out)
+
+    def test_model_summary_store_retains_more_than_256_entries(self) -> None:
+        from frostbyte.mitm_summarizer import ModelSummaryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model_summaries.json"
+            store = ModelSummaryStore(path)
+            self.assertGreaterEqual(store.max_entries, 2048)
+            for i in range(300):
+                store.put(f"key_{i}", f"summary_{i}")
+            reloaded = ModelSummaryStore(path)
+            self.assertEqual(reloaded.get("key_0"), "summary_0")
+            self.assertEqual(reloaded.get("key_299"), "summary_299")
+
+    def test_presend_condense_covers_command_status_read_url_and_ctx_execute_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=1_200,
+                tail_read_dedup=False,
+                model_condense_min_chars=0,
+            )
+            noisy_out = "\n".join(f"[INFO] log line {i} ok " + "x" * 70 for i in range(45))
+            curated_slice = "\n".join(f"{i:03d}: def fn_{i}(): return {i}  # curated" for i in range(45))
+            contents = [
+                {"role": "user", "parts": [{"text": "Run tools"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "m_cs", "name": "command_status", "args": {"CommandId": "cmd1"}}},
+                        {"functionCall": {"id": "m_url", "name": "read_url_content", "args": {"Url": "https://example.com"}}},
+                        {"functionCall": {"id": "m_ctx", "name": "call_mcp_tool", "args": {"ServerName": "context-mode", "ToolName": "ctx_execute", "Arguments": {"code": "ls"}}}},
+                        {"functionCall": {"id": "m_sqz", "name": "call_mcp_tool", "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "a.py"}}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "m_cs", "name": "command_status", "response": {"output": noisy_out}}},
+                        {"functionResponse": {"id": "m_url", "name": "read_url_content", "response": {"output": noisy_out}}},
+                        {"functionResponse": {"id": "m_ctx", "name": "call_mcp_tool", "response": {"output": noisy_out}}},
+                        {"functionResponse": {"id": "m_sqz", "name": "call_mcp_tool", "response": {"output": curated_slice}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            parts = res["contents"][2]["parts"]
+            self.assertLess(len(parts[0]["functionResponse"]["response"]["output"]), len(noisy_out) // 2)
+            self.assertLess(len(parts[1]["functionResponse"]["response"]["output"]), len(noisy_out) // 2)
+            self.assertLess(len(parts[2]["functionResponse"]["response"]["output"]), len(noisy_out) // 2)
+            self.assertEqual(parts[3]["functionResponse"]["response"]["output"], curated_slice)
+
+    def test_tail_read_dedup_covers_call_mcp_tool_sqz_read_and_get_code_snippet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            file_body = "\n".join(f"{i:03d}: line of code {i} " + "x" * 30 for i in range(25))
+            contents = [
+                {"role": "user", "parts": [{"text": "Read twice via MCP"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "mcp_r1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "d:/repo/a.py", "offset": 1, "limit": 25}},
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "id": "mcp_g1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "codebase-memory-mcp", "ToolName": "get_code_snippet", "Arguments": {"file_path": "d:/repo/b.py", "start_line": 10, "end_line": 30}},
+                            }
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "mcp_r1", "name": "call_mcp_tool", "response": {"output": file_body}}},
+                        {"functionResponse": {"id": "mcp_g1", "name": "call_mcp_tool", "response": {"output": file_body}}},
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "mcp_r2",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "d:/repo/a.py", "offset": 1, "limit": 25}},
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "id": "mcp_g2",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "codebase-memory-mcp", "ToolName": "get_code_snippet", "Arguments": {"file_path": "d:/repo/b.py", "start_line": 10, "end_line": 30}},
+                            }
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "mcp_r2", "name": "call_mcp_tool", "response": {"output": file_body}}},
+                        {"functionResponse": {"id": "mcp_g2", "name": "call_mcp_tool", "response": {"output": file_body}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            out_parts = res["contents"][4]["parts"]
+            self.assertIn("[deduped:", out_parts[0]["functionResponse"]["response"]["output"])
+            self.assertIn("[deduped:", out_parts[1]["functionResponse"]["response"]["output"])
+
+    def test_model_summary_store_rejects_stale_corrupted_fragments(self) -> None:
+        from frostbyte.mitm_summarizer import ModelSummaryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model_summaries.json"
+            p.write_text(
+                json.dumps({
+                    "bad1": "[frostbyte condensed prior reply: 5623->121 chars]\nL2130) ([L2579](file:///d:/x.py#L2579",
+                    "good1": "[frostbyte condensed prior reply: 5623->80 chars]\nAll 176 tests passed cleanly.",
+                }),
+                encoding="utf-8",
+            )
+            store = ModelSummaryStore(p)
+            self.assertIsNone(store.get("bad1"))
+            self.assertIsNotNone(store.get("good1"))
+
+    def test_presend_condense_includes_mcp_search_and_graph_but_skips_code_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=1200,
+                tail_read_dedup=False,
+                model_condense_min_chars=0,
+            )
+            big_grep = "\n".join(f"match_{i}: src/mod_{i}.py:10: def foo_{i}(): pass" + "x" * 20 for i in range(60))
+            big_read = "\n".join(f"{i:03d}: code_line_{i} = {i} " + "y" * 20 for i in range(60))
+            contents = [
+                {"role": "user", "parts": [{"text": "Search and read"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "m1", "name": "call_mcp_tool", "args": {"ServerName": "sqz", "ToolName": "sqz_grep", "Arguments": {"pattern": "foo"}}}},
+                        {"functionCall": {"id": "m2", "name": "call_mcp_tool", "args": {"ServerName": "codebase-memory-mcp", "ToolName": "search_graph", "Arguments": {"query": "bar"}}}},
+                        {"functionCall": {"id": "m3", "name": "call_mcp_tool", "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "a.py"}}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "m1", "name": "call_mcp_tool", "response": {"output": big_grep}}},
+                        {"functionResponse": {"id": "m2", "name": "call_mcp_tool", "response": {"output": big_grep}}},
+                        {"functionResponse": {"id": "m3", "name": "call_mcp_tool", "response": {"output": big_read}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            out_parts = res["contents"][2]["parts"]
+            self.assertTrue(out_parts[0]["functionResponse"]["response"].get("frostbyte_mitm_summary"))
+            self.assertTrue(out_parts[1]["functionResponse"]["response"].get("frostbyte_mitm_summary"))
+            self.assertEqual(out_parts[2]["functionResponse"]["response"]["output"], big_read)
+
 
 if __name__ == "__main__":
     unittest.main()

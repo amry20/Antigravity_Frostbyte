@@ -50,6 +50,7 @@ from frostbyte.mitm_summarizer import (
     checkpoint_max_bytes_for_model,
     compact_checkpoint_contents,
     condense_helper_contents,
+    condense_model_reply_deterministic,
     find_condensable_model_parts,
     measure_contents_breakdown,
     wrap_condensed_model_reply,
@@ -79,6 +80,7 @@ from frostbyte.prompt_inspector import (
     PinnedSystemStore,
     PromptCatalogStore,
     compute_context_diff,
+    extract_session_pin_key,
     inspect_prompt_components,
     relocate_dynamic_system_blocks,
     strip_prompt_components,
@@ -109,8 +111,11 @@ def _data_dir() -> Path:
 class FrostByteMitmAddon:
     def __init__(self) -> None:
         d = _data_dir()
-        self._last_session_response_ts: dict[tuple[str, str], float] = {}
-        self.model_summary_store = ModelSummaryStore(d / "model_summaries.json")
+        self._mitm_dir = d
+        self._last_session_response_ts: dict[tuple[str, ...], float] = {}
+        self._session_activity_path = d / "session_activity.json"
+        self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
+        self.model_summary_store = ModelSummaryStore(d / "model_summaries.json", max_entries=2048)
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
             compact_store=FrozenPrefixStore(d / "compact_epochs.json", max_entries=32),
@@ -138,7 +143,6 @@ class FrostByteMitmAddon:
         )
         self.ledger_path = d / "ledger.jsonl"
         self.usage_path = d / "usage.jsonl"
-        self._mitm_dir = d
         self._shaping_defaults = default_shaping_config()
         self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
         self._shaping_cfg_mtime: float = -1.0
@@ -235,8 +239,8 @@ class FrostByteMitmAddon:
             300, int(cfg.get("model_condense_budget", DEFAULT_MODEL_CONDENSE_BUDGET))
         )
         self.model_condense_mode = str(cfg.get("model_condense_mode") or "llm_fallback")
-        self.model_condense_llm_model = str(cfg.get("model_condense_llm_model") or "gemini-2.5-flash")
-        self.model_condense_thinking_budget = max(0, int(cfg.get("model_condense_thinking_budget", 1024)))
+        self.model_condense_llm_model = str(cfg.get("model_condense_llm_model") or "gemini-2.5-flash-lite")
+        self.model_condense_thinking_budget = max(0, int(cfg.get("model_condense_thinking_budget", 0)))
         self.rewriter.model_condense_min_chars = self.model_condense_min_chars if self.model_condense_enabled else 0
         self.rewriter.model_condense_budget = self.model_condense_budget
         self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
@@ -256,9 +260,40 @@ class FrostByteMitmAddon:
     def _record_usage(self, entry: dict) -> None:
         self._append_jsonl(self.usage_path, entry)
 
+    def _load_session_activity(self) -> dict[tuple[str, ...], float]:
+        out: dict[tuple[str, ...], float] = {}
+        try:
+            if not self._session_activity_path.exists():
+                return out
+            raw = json.loads(self._session_activity_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k_raw, ts in raw.items():
+                    if not isinstance(ts, (int, float)):
+                        continue
+                    try:
+                        parsed = json.loads(k_raw)
+                        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                            out[tuple(parsed)] = float(ts)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return out
+
+    def _save_session_activity(self) -> None:
+        try:
+            self._session_activity_path.parent.mkdir(parents=True, exist_ok=True)
+            items = sorted(self._last_session_response_wall.items(), key=lambda kv: kv[1], reverse=True)[:128]
+            payload = {json.dumps(list(k), ensure_ascii=False): v for k, v in items}
+            tmp = self._session_activity_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(self._session_activity_path)
+        except OSError:
+            pass
+
     def _log_debug(self, msg: str) -> None:
         try:
-            dbg = _data_dir() / "debug.jsonl"
+            dbg = self._mitm_dir / "debug.jsonl"
             dbg.parent.mkdir(parents=True, exist_ok=True)
             with dbg.open("a", encoding="utf-8") as fh:
                 fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
@@ -271,7 +306,7 @@ class FrostByteMitmAddon:
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         """Log every request host+path for diagnostics (small, append-only)."""
         try:
-            seen = _data_dir() / "seen_paths.jsonl"
+            seen = self._mitm_dir / "seen_paths.jsonl"
             seen.parent.mkdir(parents=True, exist_ok=True)
             with seen.open("a", encoding="utf-8") as fh:
                 fh.write(f"{time.strftime('%H:%M:%S')} {flow.request.method} {flow.request.pretty_host}{flow.request.path.split('?')[0]}\n")
@@ -539,6 +574,7 @@ class FrostByteMitmAddon:
                 )
                 if cp_res["changed"]:
                     wrapper["contents"] = cp_res["contents"]
+                    breakdown = measure_contents_breakdown(cp_res["contents"])
                     rewritten_applied = True
                     compacted_applied = True
                     compact_boundary = int(cp_res.get("boundary", 0))
@@ -644,9 +680,18 @@ class FrostByteMitmAddon:
                 if wrapper.get("tools") is not None
                 else 0
             )
-            session_key = (model_name, context_config_hash)
-            last_resp_ts = self._last_session_response_ts.get(session_key)
-            idle_seconds = (time.monotonic() - last_resp_ts) if last_resp_ts is not None else None
+            conv_pin_key = extract_session_pin_key(wrapper, contents)
+            session_key: tuple[str, ...] = (
+                (conv_pin_key, model_name, context_config_hash)
+                if conv_pin_key
+                else (model_name, context_config_hash)
+            )
+            last_resp_mono = self._last_session_response_ts.get(session_key)
+            if last_resp_mono is not None:
+                idle_seconds = max(0.0, time.monotonic() - last_resp_mono)
+            else:
+                last_resp_wall = self._last_session_response_wall.get(session_key)
+                idle_seconds = max(0.0, time.time() - last_resp_wall) if last_resp_wall is not None else None
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,
@@ -723,6 +768,8 @@ class FrostByteMitmAddon:
                 elif result["boundary"] > 0:
                     self.stats["frozen_hits"] += 1
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
+                raw_sig_chars = breakdown["thought_signature_chars"]
+                breakdown = measure_contents_breakdown(result["contents"])
                 if compact_fresh or compact_extended:
                     record_compaction_epoch(self._mitm_dir.parent / "cache")
                     self.stats["compactions"] += 1
@@ -731,7 +778,7 @@ class FrostByteMitmAddon:
                         flow,
                         f"AUTO-COMPACT epoch boundary={compact_boundary} "
                         f"({compact_raw_chars}->{compact_out_chars} chars, "
-                        f"sigs={breakdown['thought_signature_chars']}c)",
+                        f"sigs={raw_sig_chars}c->out={breakdown['thought_signature_chars']}c)",
                     )
                 if result.get("tail_rewritten"):
                     self.stats["tail_rewrites"] += 1
@@ -804,7 +851,15 @@ class FrostByteMitmAddon:
             "max_output_tokens_req": shaping["max_output_tokens"],
             "mitm_rewritten": rewritten_applied,
             "helper_condensed": helper_condensed,
-            "session_key": (model_name, context_config_hash) if (not is_helper and not is_checkpoint) else None,
+            "session_key": (
+                (
+                    (conv_pin_key, model_name, context_config_hash)
+                    if (conv_pin_key := extract_session_pin_key(wrapper, contents))
+                    else (model_name, context_config_hash)
+                )
+                if (not is_helper and not is_checkpoint)
+                else None
+            ),
             "compacted": compacted_applied,
             "compact_boundary": compact_boundary,
             "stripped_count": (
@@ -902,7 +957,10 @@ class FrostByteMitmAddon:
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
         status_code = int(flow.response.status_code)
         if status_code == 200 and req_meta.get("session_key") is not None:
-            self._last_session_response_ts[req_meta["session_key"]] = time.monotonic()
+            skey = req_meta["session_key"]
+            self._last_session_response_ts[skey] = time.monotonic()
+            self._last_session_response_wall[skey] = time.time()
+            self._save_session_activity()
         if req_meta["budget_shaped"] and status_code == 400:
             if (req_meta.get("is_helper") or req_meta.get("is_checkpoint")) and not self._helper_shaping_disabled_reason:
                 self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
@@ -1243,13 +1301,31 @@ class FrostByteMitmAddon:
             raw_resp = json.loads(resp_bytes.decode("utf-8"))
             resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
             cands = resp_obj.get("candidates") or []
+            finish_reason = str(cands[0].get("finishReason") or "").upper() if cands and isinstance(cands[0], dict) else ""
+            if finish_reason == "MAX_TOKENS":
+                self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=truncated_max_tokens")
+                return None
             parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
             summary_text = "\n".join(
                 p.get("text", "")
                 for p in parts
                 if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
             ).strip()
+            has_unbalanced_markup = len(summary_text) < 200 and (
+                summary_text.count("[") != summary_text.count("]")
+                or summary_text.count("(") != summary_text.count(")")
+                or (summary_text.count("`") % 2 == 1)
+            )
+            if summary_text and ((len(raw_text) >= 1000 and len(summary_text) < 12) or has_unbalanced_markup):
+                self._log_debug(
+                    f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=corrupt_fragment ({len(summary_text)} chars)"
+                )
+                return None
             if summary_text:
+                if budget > 0 and len(summary_text) > budget:
+                    summary_text = condense_model_reply_deterministic(summary_text, budget=budget).strip()
+                    if len(summary_text) > budget:
+                        summary_text = summary_text[: max(0, budget - 1)].rstrip() + "…"
                 wrapped = wrap_condensed_model_reply(raw_text, summary_text)
                 min_savings = max(300, self.model_condense_min_chars // 4)
                 if len(wrapped) < int(len(raw_text) * 0.80) and len(raw_text) - len(wrapped) >= min_savings:

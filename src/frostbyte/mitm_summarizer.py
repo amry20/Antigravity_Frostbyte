@@ -60,7 +60,38 @@ DEFAULT_COMPACT_KEEP_RECENT_TURNS = 6
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 _EAGER_RESPONSE_TOOL_NAMES = frozenset({"run_command", "exec_command", "shell_command"})
-_PRESEND_CONDENSE_TOOL_NAMES = _EAGER_RESPONSE_TOOL_NAMES | frozenset({"grep_search", "find_by_name", "list_dir"})
+_CURATED_CHECK_TOOL_NAMES = _EAGER_RESPONSE_TOOL_NAMES | frozenset({"call_mcp_tool"})
+_PRESEND_CONDENSE_MCP_TOOLS = frozenset({
+    "ctx_execute",
+    "ctx_batch",
+    "ctx_search",
+    "sqz_grep",
+    "sqz_list_dir",
+    "sqz_recall",
+    "search_graph",
+    "query_graph",
+    "trace_path",
+    "get_file_outline",
+    "get_architecture",
+    "search_web",
+})
+_PRESEND_CONDENSE_TOOL_NAMES = _EAGER_RESPONSE_TOOL_NAMES | frozenset(
+    {"command_status", "read_url_content", "grep_search", "find_by_name", "list_dir", "call_mcp_tool"}
+)
+_CURATED_FROSTBYTE_CMD_RE = re.compile(
+    r"""^\s*(?:&\s*)?(?:["']?(?:[^"'\s]*[/\\])?frostbyte(?:\.exe)?["']?|(?:["']?(?:[^"'\s]*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?["']?(?:\s+-\d+(?:\.\d+)?)?\s+-m\s+frostbyte))\s+(?:read|map|refs|bypass)\b""",
+    re.IGNORECASE,
+)
+
+
+def _is_curated_frostbyte_call(fc_name: str, args: dict[str, Any]) -> bool:
+    if fc_name == "call_mcp_tool":
+        tool_name = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
+        return tool_name not in _PRESEND_CONDENSE_MCP_TOOLS
+    if fc_name not in _EAGER_RESPONSE_TOOL_NAMES:
+        return False
+    cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+    return bool(cmd and _CURATED_FROSTBYTE_CMD_RE.match(cmd))
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"})
 _CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
 _CALL_ARG_CONTENT_KEYS = frozenset({"content"})
@@ -603,16 +634,19 @@ def _plan_dedup_targets(
             if isinstance(fc, dict):
                 fc_name = str(fc.get("name", ""))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                raw_path = _extract_path_from_args(args)
+                eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
+                raw_path = _extract_path_from_args(eff_args)
                 norm_path = _norm_dedup_path(raw_path) if raw_path else ""
-                if fc_name in _READ_TOOL_NAMES:
-                    rng = _extract_read_range_from_args(args)
+                if eff_name in _READ_TOOL_NAMES:
+                    rng = _extract_read_range_from_args(eff_args)
                     fc_id = fc.get("id")
-                    meta = (fc_name, norm_path, raw_path, rng)
+                    meta = (eff_name, norm_path, raw_path, rng)
                     if isinstance(fc_id, str) and fc_id:
                         pending_by_id[fc_id] = meta
                     pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
-                elif fc_name in _WRITE_TOOL_NAMES and norm_path:
+                elif fc_name == "call_mcp_tool":
+                    pending_by_name.setdefault(fc_name, []).append(None)
+                elif eff_name in _WRITE_TOOL_NAMES and norm_path:
                     events.append(
                         {
                             "kind": "write",
@@ -627,16 +661,25 @@ def _plan_dedup_targets(
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 fr_name = str(fr.get("name", ""))
-                if fr_name not in _READ_TOOL_NAMES:
+                fr_id = fr.get("id")
+                is_mcp_read = fr_name == "call_mcp_tool" and (
+                    (isinstance(fr_id, str) and fr_id in pending_by_id)
+                    or bool(pending_by_name.get("call_mcp_tool"))
+                )
+                if fr_name not in _READ_TOOL_NAMES and not is_mcp_read:
                     continue
                 norm_path = ""
                 raw_path = ""
                 rng = ":"
-                fr_id = fr.get("id")
                 if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
                     _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
                 elif pending_by_name.get(fr_name):
-                    norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
+                    item = pending_by_name[fr_name].pop(0)
+                    if item is None:
+                        continue
+                    norm_path, raw_path, rng = item
+                elif fr_name == "call_mcp_tool":
+                    continue
                 resp = fr.get("response")
                 fb_path, fb_rng = _extract_read_meta_from_response(resp)
                 if not raw_path and fb_path:
@@ -938,10 +981,26 @@ class FrozenPrefixStore:
         tmp.replace(self.path)
 
 
+def _is_valid_cached_model_summary(val: str) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    has_marker = MODEL_CONDENSE_MARKER in val[:80]
+    body = val.split("\n", 1)[1].strip() if has_marker and "\n" in val else val.strip()
+    if has_marker and len(body) < 12:
+        return False
+    if len(body) < 200 and (
+        body.count("[") != body.count("]")
+        or body.count("(") != body.count(")")
+        or (body.count("`") % 2 == 1)
+    ):
+        return False
+    return True
+
+
 class ModelSummaryStore:
     """Persisted LRU store of pre-send condensed model replies (cache_key -> text)."""
 
-    def __init__(self, path: Path | None = None, max_entries: int = 256) -> None:
+    def __init__(self, path: Path | None = None, max_entries: int = 2048) -> None:
         self.path = path
         self.max_entries = max(16, int(max_entries))
         self._data: OrderedDict[str, str] = OrderedDict()
@@ -956,7 +1015,7 @@ class ModelSummaryStore:
             return
         if isinstance(raw, dict):
             for k, v in raw.items():
-                if isinstance(k, str) and isinstance(v, str) and v:
+                if isinstance(k, str) and isinstance(v, str) and _is_valid_cached_model_summary(v):
                     self._data[k] = v
             while len(self._data) > self.max_entries:
                 self._data.popitem(last=False)
@@ -964,6 +1023,9 @@ class ModelSummaryStore:
     def get(self, key: str) -> str | None:
         val = self._data.get(key)
         if val is not None:
+            if not _is_valid_cached_model_summary(val):
+                self._data.pop(key, None)
+                return None
             self._data.move_to_end(key)
         return val
 
@@ -1349,11 +1411,26 @@ def _legacy_epoch_cache_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _resolve_mcp_tool(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    if name == "call_mcp_tool" and isinstance(args, dict):
+        sub_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+        sub_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args
+        if sub_name:
+            return sub_name, sub_args
+    return name, args
+
+
 def _extract_path_from_args(args: dict[str, Any]) -> str:
-    for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file"):
+    for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file", "file_path"):
         pv = args.get(pk)
         if isinstance(pv, str) and pv.strip():
             return pv.strip()
+    nested = args.get("Arguments")
+    if isinstance(nested, dict):
+        for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file", "file_path"):
+            pv = nested.get(pk)
+            if isinstance(pv, str) and pv.strip():
+                return pv.strip()
     return ""
 
 
@@ -1471,15 +1548,16 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
             if isinstance(fc, dict):
                 name = str(fc.get("name", ""))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                eff_name, eff_args = _resolve_mcp_tool(name, args)
                 call_id = fc.get("id")
-                if name in _WRITE_TOOL_NAMES:
-                    path = _extract_path_from_args(args)
+                if eff_name in _WRITE_TOOL_NAMES:
+                    path = _extract_path_from_args(eff_args)
                     if path:
                         writes.pop(path, None)
                         writes[path] = _format_write_anchor(name, path, args)
                     label = _format_call_preview(name, args)
-                elif name in _READ_TOOL_NAMES:
-                    path = _extract_path_from_args(args)
+                elif eff_name in _READ_TOOL_NAMES:
+                    path = _extract_path_from_args(eff_args)
                     if path and path not in reads_seen:
                         reads_seen.add(path)
                         reads.append(path)
@@ -2193,6 +2271,8 @@ class PrefixRewriter:
 
         pending_by_id: dict[str, tuple[str, str, str, str]] = {}
         pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        pending_curated_by_id: dict[str, bool] = {}
+        pending_curated_by_name: dict[str, list[bool]] = {}
         seen_full: dict[str, int] = {}
         seen_rng: dict[tuple[str, str], int] = {}
         seen_sha: dict[tuple[str, str], int] = {}
@@ -2205,27 +2285,37 @@ class PrefixRewriter:
             for part_idx, part in enumerate(msg["parts"]):
                 if not isinstance(part, dict):
                     continue
-                if self.tail_read_dedup:
-                    fc = part.get("functionCall")
-                    if isinstance(fc, dict):
-                        fc_name = str(fc.get("name", ""))
-                        args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                        raw_path = _extract_path_from_args(args)
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    fc_name = str(fc.get("name", ""))
+                    args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                    if fc_name in _CURATED_CHECK_TOOL_NAMES:
+                        is_curated = _is_curated_frostbyte_call(fc_name, args)
+                        fc_id = fc.get("id")
+                        if isinstance(fc_id, str) and fc_id:
+                            pending_curated_by_id[fc_id] = is_curated
+                        else:
+                            pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
+                    if self.tail_read_dedup:
+                        eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
+                        raw_path = _extract_path_from_args(eff_args)
                         norm_path = _norm_dedup_path(raw_path)
-                        if fc_name in _WRITE_TOOL_NAMES and norm_path:
+                        if eff_name in _WRITE_TOOL_NAMES and norm_path:
                             seen_full.pop(norm_path, None)
                             for k_rng in [k for k in seen_rng if k[0] == norm_path]:
                                 seen_rng.pop(k_rng, None)
                             for k_sha in [k for k in seen_sha if k[0] == norm_path]:
                                 seen_sha.pop(k_sha, None)
-                        elif fc_name in _READ_TOOL_NAMES:
-                            rng = _extract_read_range_from_args(args)
+                        elif eff_name in _READ_TOOL_NAMES:
+                            rng = _extract_read_range_from_args(eff_args)
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
-                                pending_by_id[fc_id] = (fc_name, norm_path, raw_path, rng)
+                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng)
                             else:
                                 pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
-                        continue
+                        elif fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
+                            pending_by_name.setdefault(fc_name, []).append(None)
+                    continue
 
                 if (
                     self.model_condense_min_chars > 0
@@ -2277,7 +2367,12 @@ class PrefixRewriter:
                                 if self.model_summary_store is not None:
                                     self.model_summary_store.put(ckey, wrapped)
                                 self._model_summary_cache[ckey] = wrapped
-                                if len(self._model_summary_cache) > 256:
+                                cache_cap = (
+                                    max(2048, self.model_summary_store.max_entries)
+                                    if self.model_summary_store is not None
+                                    else 2048
+                                )
+                                if len(self._model_summary_cache) > cache_cap:
                                     self._model_summary_cache.popitem(last=False)
                         if wrapped is not None and len(wrapped) < len(raw_text):
                             raw_part_len = len(_dumps(part))
@@ -2302,59 +2397,83 @@ class PrefixRewriter:
                     continue
                 fr_name = str(fr.get("name", ""))
 
-                if self.tail_read_dedup and fr_name in _READ_TOOL_NAMES:
+                fr_id = fr.get("id")
+                is_mcp_read = fr_name == "call_mcp_tool" and (
+                    (isinstance(fr_id, str) and fr_id in pending_by_id)
+                    or bool(pending_by_name.get("call_mcp_tool"))
+                )
+                if self.tail_read_dedup and (fr_name in _READ_TOOL_NAMES or is_mcp_read):
                     norm_path = ""
                     raw_path = ""
                     rng = ":"
-                    fr_id = fr.get("id")
+                    eff_fr_name = fr_name
                     if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
-                        _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                        eff_fr_name, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
                     elif pending_by_name.get(fr_name):
-                        norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
-                    resp = fr.get("response")
-                    fb_path, fb_rng = _extract_read_meta_from_response(resp)
-                    if not raw_path and fb_path:
-                        raw_path = fb_path
-                        norm_path = _norm_dedup_path(raw_path)
-                    if rng == ":" and fb_rng:
-                        rng = fb_rng
-                    raw_rendered = _dumps(part)
-                    resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
-                    if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
-                        sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
-                        prior_idx: int | None = None
-                        if norm_path:
-                            prior_idx = (
-                                seen_full.get(norm_path)
-                                or seen_rng.get((norm_path, rng))
-                                or seen_sha.get((norm_path, sha16))
-                            )
-                        elif sha16:
-                            prior_idx = seen_sha.get(("", sha16))
-                        if prior_idx is not None and prior_idx < idx:
-                            label = raw_path or fr_name
-                            if rng and rng != ":":
-                                label = f"{label}:{rng}"
-                            stub = f"[deduped: {label} identical to verbatim read at msg #{prior_idx + 1}]"
-                            new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
-                            out_len = len(_dumps(new_part))
-                            if len(raw_rendered) - out_len >= 200:
-                                if new_parts is None:
-                                    new_parts = list(msg["parts"])
-                                new_parts[part_idx] = new_part
-                                raw_chars += len(raw_rendered)
-                                out_chars += out_len
-                                continue
-                        if norm_path:
-                            if rng == ":":
-                                seen_full.setdefault(norm_path, idx)
-                            seen_rng.setdefault((norm_path, rng), idx)
-                            seen_sha.setdefault((norm_path, sha16), idx)
+                        item = pending_by_name[fr_name].pop(0)
+                        if item is None:
+                            is_mcp_read = False
                         else:
-                            seen_sha.setdefault(("", sha16), idx)
-                    continue
+                            norm_path, raw_path, rng = item
+                    if fr_name in _READ_TOOL_NAMES or is_mcp_read:
+                        resp = fr.get("response")
+                        fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                        if not raw_path and fb_path:
+                            raw_path = fb_path
+                            norm_path = _norm_dedup_path(raw_path)
+                        if rng == ":" and fb_rng:
+                            rng = fb_rng
+                        raw_rendered = _dumps(part)
+                        resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                        if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
+                            sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
+                            prior_idx: int | None = None
+                            if norm_path:
+                                prior_idx = next(
+                                    (
+                                        cand
+                                        for cand in (
+                                            seen_full.get(norm_path),
+                                            seen_rng.get((norm_path, rng)),
+                                            seen_sha.get((norm_path, sha16)),
+                                        )
+                                        if cand is not None
+                                    ),
+                                    None,
+                                )
+                            elif sha16:
+                                prior_idx = seen_sha.get(("", sha16))
+                            if prior_idx is not None and prior_idx < idx:
+                                label = raw_path or eff_fr_name
+                                if rng and rng != ":":
+                                    label = f"{label}:{rng}"
+                                stub = f"[deduped: {label} identical to verbatim read at msg #{prior_idx + 1}]"
+                                new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                                out_len = len(_dumps(new_part))
+                                if len(raw_rendered) - out_len >= 200:
+                                    if new_parts is None:
+                                        new_parts = list(msg["parts"])
+                                    new_parts[part_idx] = new_part
+                                    raw_chars += len(raw_rendered)
+                                    out_chars += out_len
+                                    continue
+                            if norm_path:
+                                if rng == ":":
+                                    seen_full.setdefault(norm_path, idx)
+                                seen_rng.setdefault((norm_path, rng), idx)
+                                seen_sha.setdefault((norm_path, sha16), idx)
+                            else:
+                                seen_sha.setdefault(("", sha16), idx)
+                        continue
 
-                if self.presend_condense_min_chars <= 0 or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES:
+                is_curated_cmd = False
+                if fr_name in _CURATED_CHECK_TOOL_NAMES:
+                    fr_id = fr.get("id")
+                    if isinstance(fr_id, str) and fr_id and fr_id in pending_curated_by_id:
+                        is_curated_cmd = pending_curated_by_id.pop(fr_id)
+                    elif pending_curated_by_name.get(fr_name):
+                        is_curated_cmd = pending_curated_by_name[fr_name].pop(0)
+                if is_curated_cmd or self.presend_condense_min_chars <= 0 or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES:
                     continue
                 raw_rendered = _dumps(part)
                 if len(raw_rendered) < self.presend_condense_min_chars:
@@ -2481,6 +2600,8 @@ class PrefixRewriter:
         condense_fn = self.condense_fn or _default_condense
         pending_by_id: dict[str, tuple[str, str, str, str]] = {}
         pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+        pending_curated_by_id: dict[str, bool] = {}
+        pending_curated_by_name: dict[str, list[bool]] = {}
         seen_full: dict[str, tuple[int, int]] = {}
         seen_rng: dict[tuple[str, str], tuple[int, int]] = {}
         seen_sha: dict[tuple[str, str], tuple[int, int]] = {}
@@ -2511,27 +2632,37 @@ class PrefixRewriter:
                     continue
                 can_mutate = is_last_msg and part_idx >= part_start
 
-                if self.tail_read_dedup:
-                    fc = part.get("functionCall")
-                    if isinstance(fc, dict):
-                        fc_name = str(fc.get("name", ""))
-                        args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                        raw_path = _extract_path_from_args(args)
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    fc_name = str(fc.get("name", ""))
+                    args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                    if fc_name in _CURATED_CHECK_TOOL_NAMES:
+                        is_curated = _is_curated_frostbyte_call(fc_name, args)
+                        fc_id = fc.get("id")
+                        if isinstance(fc_id, str) and fc_id:
+                            pending_curated_by_id[fc_id] = is_curated
+                        else:
+                            pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
+                    if self.tail_read_dedup:
+                        eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
+                        raw_path = _extract_path_from_args(eff_args)
                         norm_path = _norm_dedup_path(raw_path)
-                        if fc_name in _WRITE_TOOL_NAMES and norm_path:
+                        if eff_name in _WRITE_TOOL_NAMES and norm_path:
                             seen_full.pop(norm_path, None)
                             for k_rng in [k for k in seen_rng if k[0] == norm_path]:
                                 seen_rng.pop(k_rng, None)
                             for k_sha in [k for k in seen_sha if k[0] == norm_path]:
                                 seen_sha.pop(k_sha, None)
-                        elif fc_name in _READ_TOOL_NAMES:
-                            rng = _extract_read_range_from_args(args)
+                        elif eff_name in _READ_TOOL_NAMES:
+                            rng = _extract_read_range_from_args(eff_args)
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
-                                pending_by_id[fc_id] = (fc_name, norm_path, raw_path, rng)
+                                pending_by_id[fc_id] = (eff_name, norm_path, raw_path, rng)
                             else:
                                 pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
-                        continue
+                        elif fc_name == "call_mcp_tool" and not (isinstance(fc.get("id"), str) and fc.get("id")):
+                            pending_by_name.setdefault(fc_name, []).append(None)
+                    continue
 
                 if (
                     can_mutate
@@ -2584,7 +2715,12 @@ class PrefixRewriter:
                                 if self.model_summary_store is not None:
                                     self.model_summary_store.put(ckey, wrapped)
                                 self._model_summary_cache[ckey] = wrapped
-                                if len(self._model_summary_cache) > 256:
+                                cache_cap = (
+                                    max(2048, self.model_summary_store.max_entries)
+                                    if self.model_summary_store is not None
+                                    else 2048
+                                )
+                                if len(self._model_summary_cache) > cache_cap:
                                     self._model_summary_cache.popitem(last=False)
                         if wrapped is not None and len(wrapped) < len(raw_text):
                             raw_part_len = len(_dumps(part))
@@ -2609,62 +2745,87 @@ class PrefixRewriter:
                     continue
                 fr_name = str(fr.get("name", ""))
 
-                if self.tail_read_dedup and fr_name in _READ_TOOL_NAMES:
+                fr_id = fr.get("id")
+                is_mcp_read = fr_name == "call_mcp_tool" and (
+                    (isinstance(fr_id, str) and fr_id in pending_by_id)
+                    or bool(pending_by_name.get("call_mcp_tool"))
+                )
+                if self.tail_read_dedup and (fr_name in _READ_TOOL_NAMES or is_mcp_read):
                     norm_path = ""
                     raw_path = ""
                     rng = ":"
-                    fr_id = fr.get("id")
+                    eff_fr_name = fr_name
                     if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
-                        _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                        eff_fr_name, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
                     elif pending_by_name.get(fr_name):
-                        norm_path, raw_path, rng = pending_by_name[fr_name].pop(0)
-                    resp = fr.get("response")
-                    fb_path, fb_rng = _extract_read_meta_from_response(resp)
-                    if not raw_path and fb_path:
-                        raw_path = fb_path
-                        norm_path = _norm_dedup_path(raw_path)
-                    if rng == ":" and fb_rng:
-                        rng = fb_rng
-                    raw_rendered = _dumps(part)
-                    resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
-                    if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
-                        sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
-                        prior_pos: tuple[int, int] | None = None
-                        if norm_path:
-                            prior_pos = (
-                                seen_full.get(norm_path)
-                                or seen_rng.get((norm_path, rng))
-                                or seen_sha.get((norm_path, sha16))
-                            )
-                        elif sha16:
-                            prior_pos = seen_sha.get(("", sha16))
-                        cur_pos = (msg_idx, part_idx)
-                        if can_mutate and prior_pos is not None and prior_pos < cur_pos:
-                            label = raw_path or fr_name
-                            if rng and rng != ":":
-                                label = f"{label}:{rng}"
-                            prior_m, prior_p = prior_pos
-                            stub = f"[deduped: {label} identical to verbatim read at msg #{prior_m + 1} part #{prior_p + 1}]"
-                            new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
-                            out_len = len(_dumps(new_part))
-                            if len(raw_rendered) - out_len >= 200:
-                                if new_parts is None:
-                                    new_parts = list(last_parts)
-                                new_parts[part_idx] = new_part
-                                raw_chars += len(raw_rendered)
-                                out_chars += out_len
-                                continue
-                        if norm_path:
-                            if rng == ":":
-                                seen_full.setdefault(norm_path, cur_pos)
-                            seen_rng.setdefault((norm_path, rng), cur_pos)
-                            seen_sha.setdefault((norm_path, sha16), cur_pos)
+                        item = pending_by_name[fr_name].pop(0)
+                        if item is None:
+                            is_mcp_read = False
                         else:
-                            seen_sha.setdefault(("", sha16), cur_pos)
-                    continue
+                            norm_path, raw_path, rng = item
+                    if fr_name in _READ_TOOL_NAMES or is_mcp_read:
+                        resp = fr.get("response")
+                        fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                        if not raw_path and fb_path:
+                            raw_path = fb_path
+                            norm_path = _norm_dedup_path(raw_path)
+                        if rng == ":" and fb_rng:
+                            rng = fb_rng
+                        raw_rendered = _dumps(part)
+                        resp_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                        if len(resp_rendered) >= 400 and "[deduped" not in resp_rendered[:80]:
+                            sha16 = hashlib.sha256(resp_rendered.encode("utf-8")).hexdigest()[:16]
+                            prior_pos: tuple[int, int] | None = None
+                            if norm_path:
+                                prior_pos = next(
+                                    (
+                                        cand
+                                        for cand in (
+                                            seen_full.get(norm_path),
+                                            seen_rng.get((norm_path, rng)),
+                                            seen_sha.get((norm_path, sha16)),
+                                        )
+                                        if cand is not None
+                                    ),
+                                    None,
+                                )
+                            elif sha16:
+                                prior_pos = seen_sha.get(("", sha16))
+                            cur_pos = (msg_idx, part_idx)
+                            if can_mutate and prior_pos is not None and prior_pos < cur_pos:
+                                label = raw_path or eff_fr_name
+                                if rng and rng != ":":
+                                    label = f"{label}:{rng}"
+                                prior_m, prior_p = prior_pos
+                                stub = f"[deduped: {label} identical to verbatim read at msg #{prior_m + 1} part #{prior_p + 1}]"
+                                new_part = {"functionResponse": {**fr, "response": {"output": stub}}}
+                                out_len = len(_dumps(new_part))
+                                if len(raw_rendered) - out_len >= 200:
+                                    if new_parts is None:
+                                        new_parts = list(last_parts)
+                                    new_parts[part_idx] = new_part
+                                    raw_chars += len(raw_rendered)
+                                    out_chars += out_len
+                                    continue
+                            if norm_path:
+                                if rng == ":":
+                                    seen_full.setdefault(norm_path, cur_pos)
+                                seen_rng.setdefault((norm_path, rng), cur_pos)
+                                seen_sha.setdefault((norm_path, sha16), cur_pos)
+                            else:
+                                seen_sha.setdefault(("", sha16), cur_pos)
+                        continue
 
+                is_curated_cmd = False
+                if fr_name in _CURATED_CHECK_TOOL_NAMES:
+                    fr_id = fr.get("id")
+                    if isinstance(fr_id, str) and fr_id and fr_id in pending_curated_by_id:
+                        is_curated_cmd = pending_curated_by_id.pop(fr_id)
+                    elif pending_curated_by_name.get(fr_name):
+                        is_curated_cmd = pending_curated_by_name[fr_name].pop(0)
                 if (
                     not can_mutate
+                    or is_curated_cmd
                     or (protect_latest_response and part_idx == latest_fr_idx)
                     or self.presend_condense_min_chars <= 0
                     or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES
