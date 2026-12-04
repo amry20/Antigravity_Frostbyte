@@ -482,6 +482,41 @@ class TestHookContract(unittest.TestCase):
             record_compaction_epoch(cfg.cache_dir)
             self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "allow")
 
+    def test_guard_tool_loops_compaction_epoch_same_timestamp_resets(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_tool_loops=True, guard_repeat_failures=3)
+            ledger = SavingsLedger(cfg.ledger_path)
+            cmd = "pytest tests/test_missing.py"
+            sid = "conv-loop-same-ts"
+            now_dt = datetime.now(timezone.utc)
+            same_iso = now_dt.isoformat(timespec="microseconds")
+            same_epoch = now_dt.timestamp()
+
+            for _ in range(3):
+                ledger.record(
+                    cmd=cmd,
+                    cwd=tmp,
+                    raw_bytes=100,
+                    out_bytes=100,
+                    est_tokens_saved=0,
+                    exit_code=1,
+                    cached=False,
+                    strategy="raw",
+                    session_id=sid,
+                    ts=same_iso,
+                )
+
+            cmd_payload = {
+                "conversationId": sid,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            }
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "deny")
+            record_compaction_epoch(cfg.cache_dir, ts=same_epoch)
+            self.assertEqual(process_hook_payload(cmd_payload, config=cfg)["decision"], "allow")
+
     def test_guard_discovery_streak_blocks_repeat_and_runaway_search(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Config(data_dir=Path(tmp), guard_tool_loops=True, guard_discovery_burst=5)
@@ -794,6 +829,60 @@ class TestHookContract(unittest.TestCase):
                     "toolCall": {"name": "grep_search", "args": {"Query": f"q{idx}", "SearchPath": str(tmp_path)}},
                 }
                 self.assertEqual(process_hook_payload(p, config=cfg)["decision"], "deny")
+
+    def test_guard_urls_blocks_github_repo_with_clone_and_index_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_urls=True)
+            for tool_name, arg_key in (("read_url_content", "Url"), ("web_fetch", "url")):
+                res = process_hook_payload(
+                    {
+                        "conversationId": "conv-url-gh",
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {
+                            "name": tool_name,
+                            "args": {arg_key: "https://github.com/octocat/Hello-World/blob/main/README.md"},
+                        },
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("git clone --depth 1 https://github.com/octocat/Hello-World.git", res["reason"])
+                self.assertIn("codebase-memory-mcp", res["reason"])
+
+    def test_guard_urls_blocks_webpage_with_jina_and_ctx_index_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_urls=True)
+            for tool_name, arg_key in (("read_url_content", "Url"), ("fetch_url", "url")):
+                res = process_hook_payload(
+                    {
+                        "conversationId": "conv-url-web",
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {
+                            "name": tool_name,
+                            "args": {arg_key: "https://docs.python.org/3/library/asyncio.html"},
+                        },
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("https://r.jina.ai/https://docs.python.org/3/library/asyncio.html", res["reason"])
+                self.assertIn("ctx_index", res["reason"])
+
+    def test_guard_urls_allows_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_urls=False)
+            res = process_hook_payload(
+                {
+                    "conversationId": "conv-url-off",
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "read_url_content",
+                        "args": {"Url": "https://github.com/octocat/Hello-World"},
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(res["decision"], "allow")
 
 
 if __name__ == "__main__":

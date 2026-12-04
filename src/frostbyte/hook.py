@@ -119,17 +119,20 @@ _CODE_SUFFIXES = frozenset(
         ".yml",
     }
 )
-_READ_TOOL_NAMES = frozenset({"view_file", "read_file", "open_file", "sqz_read_file"})
-_WRITE_TOOL_NAMES = frozenset(
-    {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"}
+from .tool_policy import (
+    DISCOVERY_TOOLS as _DISCOVERY_TOOL_NAMES,
+    FILE_READ_TOOLS as _READ_TOOL_NAMES,
+    MCP_DISCOVERY_TOOLS as _MCP_DISCOVERY_DEDUP_ONLY,
+    MCP_SHELL_EXEC_TOOLS as _MCP_SHELL_EXEC_NAMES,
+    URL_TOOLS as _URL_TOOL_NAMES,
+    WRITE_TOOLS as _WRITE_TOOL_NAMES,
+    read_range_key as _read_range_key,
+    unwrap_tool_call as _unwrap_tool_call,
 )
-_DISCOVERY_TOOL_NAMES = frozenset(
-    {"grep_search", "find_by_name", "list_dir", "search_code", "sqz_grep", "sqz_list_dir"}
+_GITHUB_REPO_URL_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$",
+    re.IGNORECASE,
 )
-_MCP_DISCOVERY_DEDUP_ONLY = frozenset(
-    {"get_code_snippet", "get_file_outline", "search_graph", "trace_path", "query_graph", "get_architecture"}
-)
-_MCP_SHELL_EXEC_NAMES = frozenset({"ctx_execute", "ctx_batch"})
 _SESSION_READ_MAX_ENTRIES = 256
 _SESSION_READ_MAX_STEP_GAP = 20
 _SESSION_GUARD_MAX_ENTRIES = 128
@@ -150,49 +153,6 @@ def _normalize_path(raw_path: str) -> str:
     except OSError:
         resolved = os.path.abspath(raw_path)
     return os.path.normcase(resolved)
-
-
-def _unwrap_tool_call(tool_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
-    """Unwrap Antigravity `call_mcp_tool` envelopes into `(inner_tool_name, inner_args, is_mcp)`."""
-    if tool_name != "call_mcp_tool":
-        return tool_name, args, False
-    inner_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
-    if not inner_name:
-        return tool_name, args, True
-    raw_inner = args.get("Arguments") if args.get("Arguments") is not None else args.get("arguments")
-    inner_args: dict[str, Any] = {}
-    if isinstance(raw_inner, dict):
-        inner_args = raw_inner
-    elif isinstance(raw_inner, str) and raw_inner.strip():
-        try:
-            parsed = json.loads(raw_inner)
-            if isinstance(parsed, dict):
-                inner_args = parsed
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
-    return inner_name, inner_args, True
-
-
-def _read_range_key(tool_name: str, args: dict[str, Any]) -> str:
-    start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
-    end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
-    byte_off = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
-    if start is None and end is None and tool_name == "sqz_read_file":
-        offset = args.get("offset")
-        limit = args.get("limit")
-        if (
-            isinstance(offset, int)
-            and not isinstance(offset, bool)
-            and offset >= 1
-            and isinstance(limit, int)
-            and not isinstance(limit, bool)
-            and limit > 0
-        ):
-            start = offset
-            end = offset + limit - 1
-        elif offset is not None or limit is not None:
-            return f"sqz:{offset}:{limit}"
-    return f"{start}:{end}:{byte_off}"
 
 
 def _session_read_cache_path(cfg: Config, sid: str) -> Path:
@@ -482,7 +442,7 @@ def _count_consecutive_cmd_failures(
                 if entry_ts is not None:
                     if ttl_seconds > 0 and entry_ts < ttl_cutoff:
                         continue
-                    if compact_floor > 0 and entry_ts < compact_floor:
+                    if compact_floor > 0 and entry_ts <= compact_floor:
                         continue
                 exit_code = int(entry.get("exit_code", 0) or 0)
                 if exit_code == 0:
@@ -1209,17 +1169,80 @@ def process_hook_payload(
         _record_session_edit_guard(cfg, sid)
         return {"decision": "allow"}
 
-    if tool_name == "read_url_content" and cfg.guard_urls:
-        url = str(args.get("Url", "")).strip()
+    if tool_name in _URL_TOOL_NAMES and cfg.guard_urls:
+        url = str(args.get("Url") or args.get("url") or "").strip()
+        gh_match = _GITHUB_REPO_URL_RE.match(url)
+        if gh_match:
+            slug = gh_match.group(1)
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Direct {tool_name} blocked for GitHub repo `{url}`. "
+                    f"Run `git clone --depth 1 https://github.com/{slug}.git` into a temp/scratch dir "
+                    "and inspect via `codebase-memory-mcp` (`index_repository`/`get_architecture`/`search_graph`) "
+                    "or `frostbyte map` / `frostbyte read --outline` instead."
+                ),
+            }
         return {
             "decision": "deny",
             "reason": (
-                f"Direct read_url_content blocked by frostbyte guard for `{url}`. "
-                "Fetch and condense via `run_command` instead."
+                f"Direct {tool_name} blocked by frostbyte guard for `{url}`. "
+                f"Fetch clean markdown via `https://r.jina.ai/{url}` (or condense via `run_command`) "
+                "and query via `ctx_index` + `ctx_search` instead of dumping raw HTML."
             ),
         }
 
     return {"decision": "allow"}
+
+
+def _resolve_session_workspace(payload: dict[str, Any] | None) -> Path | None:
+    """Resolve workspace directory from Antigravity SessionStart stdin payload."""
+    if isinstance(payload, dict):
+        candidates: list[str] = []
+        for key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"):
+            vals = payload.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+        cwd_val = payload.get("cwd")
+        if isinstance(cwd_val, str) and cwd_val.strip():
+            candidates.append(cwd_val.strip())
+        for raw in candidates:
+            p = Path(raw)
+            if p.is_dir():
+                return p.resolve()
+    cwd = Path.cwd()
+    return cwd if cwd.is_dir() else None
+
+
+def handle_session_start(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Build Antigravity SessionStart injectSteps JSON payload (fail-open -> {})."""
+    _ = config
+    try:
+        from .batch_tools import session_snapshot
+
+        workspace = _resolve_session_workspace(payload)
+        if workspace is None:
+            return {}
+        snapshot = session_snapshot(str(workspace))
+        if not snapshot or not snapshot.strip():
+            return {}
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": snapshot,
+                    }
+                }
+            ]
+        }
+    except Exception:
+        return {}
 
 
 def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
@@ -1234,11 +1257,38 @@ def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     if not isinstance(payload, dict):
         return json.dumps({"decision": "allow"})
 
+    event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
+    if event_name == "SessionStart":
+        return json.dumps(handle_session_start(payload, config=config), ensure_ascii=False)
+
     try:
         response = process_hook_payload(payload, config=config)
     except Exception:
         response = {"decision": "allow"}
     return json.dumps(response, ensure_ascii=False)
+
+
+def session_start_main() -> int:
+    """SessionStart hook CLI entrypoint: reads stdin, writes injectSteps JSON, always exits 0."""
+    reconf = getattr(sys.stdout, "reconfigure", None)
+    if reconf:
+        try:
+            reconf(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    cleaned = raw.lstrip("\ufeff").strip()
+    payload: dict[str, Any] | None = None
+    if cleaned:
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            payload = None
+    sys.stdout.write(json.dumps(handle_session_start(payload), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
 
 
 def main() -> int:

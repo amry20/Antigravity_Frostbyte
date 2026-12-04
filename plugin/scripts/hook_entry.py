@@ -22,8 +22,10 @@ def main() -> int:
     _bootstrap_path()
     os.environ.setdefault("FROSTBYTE_CLI_SCRIPT", str(Path(__file__).resolve()))
     from frostbyte.cli import main as cli_main
-    from frostbyte.hook import main as hook_main
+    from frostbyte.hook import main as hook_main, session_start_main
 
+    if sys.argv[1:] == ["--session-start"]:
+        return session_start_main()
     if len(sys.argv) > 1:
         return cli_main(sys.argv[1:])
     return hook_main()

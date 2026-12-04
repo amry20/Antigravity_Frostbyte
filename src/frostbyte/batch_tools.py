@@ -1,0 +1,414 @@
+"""BatchTools: concurrent run_checks, batch_search, and sub-250ms session_snapshot."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from .output_budget import (
+    INLINE_BYTE_CAP,
+    SNAPSHOT_BYTE_CAP,
+    slice_utf8_bytes,
+    strip_ansi,
+    truncate_head_tail_utf8,
+    water_fill_budgets,
+)
+
+_UNWRAP_ALLOWLIST = frozenset({
+    "git",
+    "pytest",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "npm",
+    "npx",
+    "rg",
+    "cargo",
+    "go",
+    "ruff",
+    "mypy",
+})
+
+_SAFE_GIT_SUBCOMMANDS = frozenset({
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "shortlog",
+    "describe",
+    "tag",
+    "remote",
+})
+
+_SKIP_DIRS = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
+    ".tox",
+})
+
+_PWSH_WRAP_RE = re.compile(
+    r"^\s*(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-\w+\s+)*-(?:Command|c)\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def unwrap_windows_shell_wrapper(cmd: str) -> str:
+    """Unwrap trivial `powershell -Command "<allowlisted_bin> ..."` to skip cold-start overhead."""
+    m = _PWSH_WRAP_RE.match(cmd or "")
+    if not m:
+        return cmd
+    inner = m.group(1).strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ('"', "'"):
+        inner = inner[1:-1].strip()
+    # Do not unwrap if pipelines, redirections, or shell chaining exist
+    if any(tok in inner for tok in ("|", ">", "<", ";", "&&", "||", "`", "$(")):
+        return cmd
+    first = inner.split(None, 1)[0].lower()
+    base = Path(first).stem.lower()
+    if base in _UNWRAP_ALLOWLIST:
+        return inner
+    return cmd
+
+
+def _run_one_check(
+    idx: int,
+    spec: str | dict[str, Any],
+    *,
+    default_cwd: str | None,
+    default_timeout: int,
+    compact: bool,
+) -> dict[str, Any]:
+    if isinstance(spec, str):
+        raw_cmd = spec
+        cwd = default_cwd
+        timeout = default_timeout
+    else:
+        raw_cmd = str(spec.get("command") or spec.get("cmd") or "").strip()
+        cwd = str(spec.get("cwd") or default_cwd or "") or None
+        timeout = max(1, min(150, int(spec.get("timeout", default_timeout))))
+
+    effective_cmd = unwrap_windows_shell_wrapper(raw_cmd) if os.name == "nt" else raw_cmd
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            effective_cmd,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        rc = proc.returncode
+        combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    except subprocess.TimeoutExpired:
+        rc = 124
+        combined = f"TIMEOUT after {timeout}s"
+    except Exception as exc:
+        rc = 1
+        combined = f"ERROR: {exc}"
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    if compact and rc == 0:
+        last_line = combined.splitlines()[-1].strip() if combined else "ok"
+        summary = f"[PASS] {raw_cmd} ({elapsed_ms}ms) — {slice_utf8_bytes(last_line, 120)}"
+        return {"index": idx, "command": raw_cmd, "returncode": rc, "elapsed_ms": elapsed_ms, "text": summary}
+
+    body, _ = truncate_head_tail_utf8(combined, max_bytes=3500)
+    status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+    text = f"[{status}] {raw_cmd} ({elapsed_ms}ms)\n{body}" if body else f"[{status}] {raw_cmd} ({elapsed_ms}ms)"
+    return {"index": idx, "command": raw_cmd, "returncode": rc, "elapsed_ms": elapsed_ms, "text": text}
+
+
+def run_checks(
+    commands: list[str | dict[str, Any]],
+    *,
+    cwd: str | None = None,
+    concurrency: int = 4,
+    timeout_sec: int = 60,
+    compact: bool = True,
+    max_bytes: int = INLINE_BYTE_CAP,
+) -> dict[str, Any]:
+    """Run up to 12 independent checks concurrently with Head-Tail folding and <=8.8 KB cap."""
+    cmds = list(commands[:12])
+    if not cmds:
+        return {"passed": 0, "failed": 0, "results": [], "text": "No commands provided."}
+    workers = max(1, min(8, concurrency, len(cmds)))
+    results: list[dict[str, Any]] = [{}] * len(cmds)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(
+                _run_one_check,
+                i,
+                spec,
+                default_cwd=cwd,
+                default_timeout=max(1, min(150, timeout_sec)),
+                compact=compact,
+            ): i
+            for i, spec in enumerate(cmds)
+        }
+        for fut in as_completed(futs):
+            res = fut.result()
+            results[res["index"]] = res
+
+    passed = sum(1 for r in results if r.get("returncode") == 0)
+    failed = len(results) - passed
+    header = f"[run_checks: {passed}/{len(results)} passed, {failed} failed]"
+    joined = header + "\n" + "\n\n".join(r["text"] for r in results)
+    capped, truncated = truncate_head_tail_utf8(joined, max_bytes=max_bytes)
+    return {
+        "passed": passed,
+        "failed": failed,
+        "truncated": truncated,
+        "results": results,
+        "text": capped,
+    }
+
+
+def _iter_repo_files(root: Path, limit: int = 4000) -> list[Path]:
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        for fn in sorted(filenames):
+            out.append(Path(dirpath) / fn)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[int, str, str]:
+    qtype = str(q.get("type") or "text").lower()
+    pattern = str(q.get("pattern") or "").strip()
+    target_path = Path(q["path"]) if q.get("path") else default_root
+    if not target_path.is_absolute():
+        target_path = (default_root / target_path).resolve()
+    limit = max(1, min(50, int(q.get("limit", 20))))
+    header = f"## [{idx + 1}] {qtype}: {pattern}"
+
+    if not pattern:
+        return idx, header, "(empty pattern)"
+
+    if qtype == "git":
+        parts = shlex.split(pattern, posix=(os.name != "nt"))
+        subcmd = parts[0].lower() if parts else ""
+        if subcmd not in _SAFE_GIT_SUBCOMMANDS:
+            return idx, header, f"(blocked non-readonly git subcommand: {subcmd!r})"
+        try:
+            proc = subprocess.run(
+                ["git", *parts],
+                cwd=str(target_path),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            out = strip_ansi((proc.stdout or "") + (proc.stderr or "")).strip()
+            return idx, header, "\n".join(out.splitlines()[:limit]) or "(clean/empty)"
+        except Exception as exc:
+            return idx, header, f"(git error: {exc})"
+
+    if qtype == "glob":
+        matches = []
+        for p in target_path.rglob(pattern):
+            if any(part in _SKIP_DIRS for part in p.parts):
+                continue
+            matches.append(p.relative_to(target_path).as_posix())
+            if len(matches) >= limit:
+                break
+        return idx, header, "\n".join(matches) or "(no matches)"
+
+    if qtype == "fuzzy":
+        needle = pattern.lower().replace(" ", "")
+        scored: list[tuple[int, str]] = []
+        for p in _iter_repo_files(target_path):
+            rel = p.relative_to(target_path).as_posix()
+            low = rel.lower()
+            pos = 0
+            for ch in needle:
+                found = low.find(ch, pos)
+                if found < 0:
+                    pos = -1
+                    break
+                pos = found + 1
+            if pos >= 0:
+                scored.append((len(rel), rel))
+        scored.sort()
+        return idx, header, "\n".join(r for _, r in scored[:limit]) or "(no matches)"
+
+    # text / regex search: prefer rg if available
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        args = [rg_bin, "--no-heading", "--line-number", "--max-count", "3"]
+        if qtype == "text":
+            args.append("-F")
+        args.extend([pattern, str(target_path)])
+        try:
+            proc = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            lines = (proc.stdout or "").splitlines()[:limit]
+            rel_lines = []
+            prefix = str(target_path) + os.sep
+            for ln in lines:
+                rel_lines.append(ln[len(prefix):] if ln.startswith(prefix) else ln)
+            return idx, header, "\n".join(rel_lines) or "(no matches)"
+        except Exception:
+            pass
+
+    # Pure-Python fallback
+    rx = re.compile(re.escape(pattern) if qtype == "text" else pattern)
+    hits: list[str] = []
+    for p in _iter_repo_files(target_path):
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = p.relative_to(target_path).as_posix()
+        for lno, ln in enumerate(text.splitlines(), 1):
+            if rx.search(ln):
+                hits.append(f"{rel}:{lno}:{ln.strip()[:120]}")
+                if len(hits) >= limit:
+                    return idx, header, "\n".join(hits)
+    return idx, header, "\n".join(hits) or "(no matches)"
+
+
+def batch_search(
+    queries: list[dict[str, Any]],
+    *,
+    root: str = ".",
+    max_bytes: int = INLINE_BYTE_CAP,
+) -> dict[str, Any]:
+    """Execute up to 20 mixed queries concurrently with water-filled <=8.8 KB output."""
+    items = list(queries[:20])
+    if not items:
+        return {"count": 0, "text": "No queries provided."}
+    root_path = Path(root).resolve()
+    raw_results: list[tuple[int, str, str]] = [(0, "", "")] * len(items)
+    workers = max(1, min(6, len(items)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_run_one_search, i, q, root_path) for i, q in enumerate(items)]
+        for fut in as_completed(futs):
+            idx, header, body = fut.result()
+            raw_results[idx] = (idx, header, body)
+
+    bodies = [b for _, _, b in raw_results]
+    sizes = [len(b.encode("utf-8")) for b in bodies]
+    header_overhead = sum(len(h.encode("utf-8")) + 4 for _, h, _ in raw_results) + 40
+    budgets = water_fill_budgets(sizes, max(256, max_bytes - header_overhead))
+
+    sections: list[str] = []
+    for (_, header, body), bcap in zip(raw_results, budgets):
+        clipped, _ = truncate_head_tail_utf8(body, max_bytes=max(80, bcap))
+        sections.append(f"{header}\n{clipped}")
+
+    full_text, truncated = truncate_head_tail_utf8("\n\n".join(sections), max_bytes=max_bytes)
+    return {"count": len(items), "truncated": truncated, "text": full_text}
+
+
+def session_snapshot(
+    root: str = ".",
+    *,
+    max_bytes: int = SNAPSHOT_BYTE_CAP,
+    timeout_ms: int = 250,
+) -> str:
+    """Build a <=1.5 KB workspace snapshot (git, 2-level tree, scripts) with a 250ms circuit-breaker."""
+    root_path = Path(root).resolve()
+    deadline = time.perf_counter() + (timeout_ms / 1000.0)
+    lines: list[str] = [f"[Workspace Snapshot: {root_path.name}]"]
+
+    # 1. Git branch + short status
+    if time.perf_counter() < deadline:
+        try:
+            proc = subprocess.run(
+                ["git", "status", "-sb"],
+                cwd=str(root_path),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(0.05, deadline - time.perf_counter()),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                st_lines = proc.stdout.strip().splitlines()
+                branch = st_lines[0]
+                dirty = len(st_lines) - 1
+                lines.append(f"Git: {branch} (dirty={dirty})")
+        except Exception:
+            pass
+
+    # 2. 2-level directory tree
+    if time.perf_counter() < deadline:
+        tree_items: list[str] = []
+        try:
+            for entry in sorted(root_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if entry.name in _SKIP_DIRS or entry.name.startswith("."):
+                    continue
+                if entry.is_dir():
+                    subs = [
+                        s.name
+                        for s in sorted(entry.iterdir(), key=lambda p: p.name.lower())
+                        if s.is_dir() and s.name not in _SKIP_DIRS
+                    ][:6]
+                    sub_txt = f" ({', '.join(subs)})" if subs else ""
+                    tree_items.append(f"{entry.name}/{sub_txt}")
+                else:
+                    tree_items.append(entry.name)
+                if len(tree_items) >= 24 or time.perf_counter() >= deadline:
+                    break
+        except OSError:
+            pass
+        if tree_items:
+            lines.append("Tree: " + " | ".join(tree_items))
+
+    # 3. Package / Python scripts
+    pkg = root_path / "package.json"
+    if pkg.is_file() and time.perf_counter() < deadline:
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+            scripts = list((data.get("scripts") or {}).keys())[:10]
+            if scripts:
+                lines.append("npm scripts: " + ", ".join(scripts))
+        except Exception:
+            pass
+
+    pyproj = root_path / "pyproject.toml"
+    if pyproj.is_file() and time.perf_counter() < deadline:
+        try:
+            txt = pyproj.read_text(encoding="utf-8", errors="ignore")
+            eps = re.findall(r'^([A-Za-z0-9_-]+)\s*=\s*"[^"]+"', txt, flags=re.MULTILINE)[:8]
+            if eps:
+                lines.append("pyproject entries: " + ", ".join(eps))
+        except Exception:
+            pass
+
+    snapshot, _ = truncate_head_tail_utf8("\n".join(lines), max_bytes=max_bytes)
+    return snapshot

@@ -132,6 +132,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also terminate launched Antigravity IDE when supervisor exits",
     )
 
+    p_checks = sub.add_parser("checks", help="Run independent commands concurrently with <=8.8 KB cap")
+    p_checks.add_argument("commands", nargs="+", help="Commands to run concurrently")
+    p_checks.add_argument("--cwd", default=None, help="Working directory")
+    p_checks.add_argument("--concurrency", type=int, default=4, help="Max concurrent workers (1-8)")
+    p_checks.add_argument("--timeout", type=int, default=60, help="Per-command timeout in seconds")
+    p_checks.add_argument("--no-compact", action="store_true", help="Do not collapse passing commands")
+
+    p_search = sub.add_parser("search", help="Run mixed text/regex/glob/fuzzy/git queries concurrently")
+    p_search.add_argument("--root", default=".", help="Workspace root directory")
+    p_search.add_argument("--queries-json", required=True, help="JSON array of {type, pattern, path?, limit?}")
+
+    p_snap = sub.add_parser("snapshot", help="Emit <=1.5 KB workspace snapshot (git, tree, scripts)")
+    p_snap.add_argument("--root", default=".", help="Workspace root directory")
+
     return parser
 
 
@@ -340,6 +354,39 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
             return 1
         sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
+        return 0
+
+    if args.subcommand == "checks":
+        from .batch_tools import run_checks
+
+        res = run_checks(
+            args.commands,
+            cwd=args.cwd,
+            concurrency=args.concurrency,
+            timeout_sec=args.timeout,
+            compact=not args.no_compact,
+        )
+        sys.stdout.write(res["text"] + "\n")
+        return 0 if res["failed"] == 0 else 1
+
+    if args.subcommand == "search":
+        from .batch_tools import batch_search
+
+        try:
+            queries = json.loads(args.queries_json)
+            if not isinstance(queries, list):
+                raise ValueError("queries-json must be a JSON array")
+        except Exception as exc:
+            sys.stderr.write(f"frostbyte search: invalid --queries-json: {exc}\n")
+            return 2
+        res = batch_search(queries, root=args.root)
+        sys.stdout.write(res["text"] + "\n")
+        return 0
+
+    if args.subcommand == "snapshot":
+        from .batch_tools import session_snapshot
+
+        sys.stdout.write(session_snapshot(args.root) + "\n")
         return 0
 
     if args.subcommand == "doctor":
