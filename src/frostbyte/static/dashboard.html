@@ -1436,9 +1436,32 @@
           </div>
           <div class="spark-foot">
             <div class="spark-legend">
-              <span><span class="spark-dot" style="background:var(--accent)"></span>5h Remaining %</span>
-              <span><span class="spark-dot" style="background:var(--purple)"></span>1w Remaining %</span>
-              <span><span class="spark-dot" style="background:var(--green)"></span>Reset</span>
+              <span>
+                <svg width="22" height="10" viewBox="0 0 22 10" aria-hidden="true" style="vertical-align:middle;margin-right:4px;">
+                  <line x1="0" y1="5" x2="22" y2="5" stroke="#38bdf8" stroke-width="2.4"/>
+                  <circle cx="11" cy="5" r="2.6" fill="#38bdf8"/>
+                </svg>
+                5h Remaining % (Solid)
+              </span>
+              <span>
+                <svg width="22" height="10" viewBox="0 0 22 10" aria-hidden="true" style="vertical-align:middle;margin-right:4px;">
+                  <line x1="0" y1="5" x2="22" y2="5" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>
+                  <circle cx="11" cy="5" r="2.2" fill="#f59e0b"/>
+                </svg>
+                1w Remaining % (Dashed)
+              </span>
+              <span>
+                <svg width="14" height="12" viewBox="0 0 14 12" aria-hidden="true" style="vertical-align:middle;margin-right:4px;">
+                  <line x1="7" y1="0" x2="7" y2="12" stroke="#22c55e" stroke-width="2" stroke-dasharray="3,2"/>
+                </svg>
+                Reset
+              </span>
+              <span>
+                <svg width="14" height="10" viewBox="0 0 14 10" aria-hidden="true" style="vertical-align:middle;margin-right:4px;">
+                  <rect x="1" y="1" width="12" height="8" rx="1" fill="rgba(148,163,184,0.18)" stroke="rgba(148,163,184,0.35)" stroke-width="1"/>
+                </svg>
+                Offline Gap
+              </span>
             </div>
             <span id="qh-axis-note" class="panel-meta mono">Persists across restarts</span>
           </div>
@@ -3114,25 +3137,29 @@ function renderQuotaHistory(d) {
     const x0 = xFor(times[i - 1], i - 1);
     const x1 = xFor(times[i], i);
     if (Number(pts[i].gap_minutes || 0) > 20) {
-      parts.push(`<rect x="${x0.toFixed(1)}" y="${PAD_Y}" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H - 2 * PAD_Y}" fill="rgba(255,255,255,0.04)"><title>Offline gap: ${fmtDurationMin(pts[i].gap_minutes)}</title></rect>`);
+      parts.push(`<rect x="${x0.toFixed(1)}" y="${PAD_Y}" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H - 2 * PAD_Y}" fill="rgba(148,163,184,0.12)"><title>Offline gap: ${fmtDurationMin(pts[i].gap_minutes)}</title></rect>`);
     }
     if (pts[i].is_reset) {
-      parts.push(`<line x1="${x1.toFixed(1)}" y1="${PAD_Y}" x2="${x1.toFixed(1)}" y2="${H - PAD_Y}" stroke="var(--green)" stroke-width="1.5" stroke-dasharray="3,3"><title>Quota reset at ${esc(shortTime(pts[i].ts))}</title></line>`);
+      parts.push(`<line x1="${x1.toFixed(1)}" y1="${PAD_Y}" x2="${x1.toFixed(1)}" y2="${H - PAD_Y}" stroke="#22c55e" stroke-width="1.8" stroke-dasharray="3,3"><title>Quota reset at ${esc(shortTime(pts[i].ts))}</title></line>`);
     }
   }
 
-  // 1-week dashed line
-  const owCoords = [];
+  // 1-week dashed amber line + dots
+  const owPts = [];
   pts.forEach((p, idx) => {
     if (p.one_week_rem !== null && p.one_week_rem !== undefined) {
-      owCoords.push(`${xFor(times[idx], idx).toFixed(1)},${yFor(Number(p.one_week_rem)).toFixed(1)}`);
+      owPts.push({ x: xFor(times[idx], idx), y: yFor(Number(p.one_week_rem)), p });
     }
   });
-  if (owCoords.length >= 2) {
-    parts.push(`<polyline fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="5,3" opacity="0.9" points="${owCoords.join(' ')}"/>`);
+  if (owPts.length >= 2) {
+    const owLine = owPts.map(pt => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
+    parts.push(`<polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="6,4" opacity="0.95" points="${owLine}"/>`);
+  }
+  for (const pt of owPts) {
+    parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="2.4" fill="#f59e0b"><title>${esc(formatPointReadout(pt.p))}</title></circle>`);
   }
 
-  // 5-hour solid line + dots
+  // 5-hour solid cyan line + dots
   const fhPts = [];
   pts.forEach((p, idx) => {
     if (p.five_hour_rem !== null && p.five_hour_rem !== undefined) {
@@ -3141,15 +3168,15 @@ function renderQuotaHistory(d) {
   });
   if (fhPts.length === 1) {
     const y0 = fhPts[0].y.toFixed(1);
-    parts.push(`<line x1="${PAD_X}" y1="${y0}" x2="${W - PAD_X}" y2="${y0}" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.6"/>`);
+    parts.push(`<line x1="${PAD_X}" y1="${y0}" x2="${W - PAD_X}" y2="${y0}" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.6"/>`);
   } else if (fhPts.length >= 2) {
     const linePts = fhPts.map(pt => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
     const areaPts = `${fhPts[0].x.toFixed(1)},${H - PAD_Y} ${linePts} ${fhPts[fhPts.length - 1].x.toFixed(1)},${H - PAD_Y}`;
-    parts.push(`<polygon fill="var(--accent)" opacity="0.12" points="${areaPts}"/>`);
-    parts.push(`<polyline fill="none" stroke="var(--accent)" stroke-width="2.2" points="${linePts}"/>`);
+    parts.push(`<polygon fill="#38bdf8" opacity="0.11" points="${areaPts}"/>`);
+    parts.push(`<polyline fill="none" stroke="#38bdf8" stroke-width="2.4" points="${linePts}"/>`);
   }
   for (const pt of fhPts) {
-    parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.2" fill="var(--accent)"><title>${esc(formatPointReadout(pt.p))}</title></circle>`);
+    parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.2" fill="#38bdf8"><title>${esc(formatPointReadout(pt.p))}</title></circle>`);
   }
   parts.push(`<line id="qh-hover-line" x1="0" y1="${PAD_Y}" x2="0" y2="${H - PAD_Y}" stroke="rgba(255,255,255,0.35)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>`);
 
