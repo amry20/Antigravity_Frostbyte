@@ -34,19 +34,12 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+from .state_store import resolve_data_dir
+
+
 def default_data_dir() -> Path:
     """Resolve persistent data directory for cache and ledger."""
-    explicit = os.environ.get("FROSTBYTE_DATA_DIR") or os.environ.get("PLUGIN_DATA")
-    if explicit:
-        return Path(explicit).expanduser()
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            return Path(local_app) / "frostbyte"
-    xdg_data = os.environ.get("XDG_DATA_HOME")
-    if xdg_data:
-        return Path(xdg_data).expanduser() / "frostbyte"
-    return Path.home() / ".local" / "share" / "frostbyte"
+    return resolve_data_dir()
 
 
 @dataclass(frozen=True)
