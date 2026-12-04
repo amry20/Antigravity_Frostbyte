@@ -456,6 +456,92 @@ def _pack_section(title: str, items: list[str], budget: int) -> str:
     return "\n".join(lines)
 
 
+_SKILL_FRONTMATTER_RE = re.compile(r"^---\s*\n.*?^name:\s*([A-Za-z0-9_.-]+)\b", re.MULTILINE | re.DOTALL)
+
+
+def extract_skill_name_from_path(path: str) -> str | None:
+    """Return skill name if ``path`` points to a ``.../skills/<name>/SKILL.md`` file."""
+    norm = str(path or "").replace("\\", "/").strip()
+    if not norm.lower().endswith("/skill.md") and norm.lower() != "skill.md":
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2 and parts[-1].lower() == "skill.md":
+        return parts[-2]
+    return "skill"
+
+
+def prune_idle_skill_messages(
+    messages: list[Any],
+    *,
+    recent_tail: list[Any] | None = None,
+) -> tuple[list[Any], list[str]]:
+    """Replace stale ``SKILL.md`` tool responses not referenced in ``recent_tail``."""
+    tail = recent_tail if recent_tail is not None else messages[-2:]
+    tail_blob = " ".join(
+        str(part.get("text") or "")
+        for msg in tail
+        if isinstance(msg, dict)
+        for part in (msg.get("parts") or [])
+        if isinstance(part, dict)
+    ).lower()
+
+    pruned_names: list[str] = []
+    call_skill_by_id: dict[str, str] = {}
+    out_msgs: list[Any] = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            out_msgs.append(msg)
+            continue
+        is_tail_window = recent_tail is None and idx >= max(0, len(messages) - 2)
+        parts = msg.get("parts") or []
+        new_parts: list[Any] = []
+        changed = False
+        for part in parts:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                path = str(args.get("Path") or args.get("path") or args.get("AbsolutePath") or args.get("file_path") or "")
+                skill_name = extract_skill_name_from_path(path)
+                if skill_name:
+                    call_id = str(fc.get("id") or fc.get("name") or "")
+                    if call_id:
+                        call_skill_by_id[call_id] = skill_name
+                new_parts.append(part)
+                continue
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict) and not is_tail_window:
+                resp_text = _extract_response_text(fr.get("response"), budget=4096)
+                fr_id = str(fr.get("id") or fr.get("name") or "")
+                skill_name = call_skill_by_id.get(fr_id)
+                if not skill_name and len(resp_text) > 500:
+                    m = _SKILL_FRONTMATTER_RE.match(resp_text.lstrip())
+                    if m and "skill" in resp_text[:600].lower():
+                        skill_name = m.group(1)
+                if skill_name and skill_name.lower() not in tail_blob and len(resp_text) > 300:
+                    new_fr = dict(fr)
+                    new_fr["response"] = {
+                        "output": f"[frostbyte] Pruned idle skill '{skill_name}' (re-read SKILL.md if needed)."
+                    }
+                    new_part = dict(part)
+                    new_part["functionResponse"] = new_fr
+                    new_parts.append(new_part)
+                    changed = True
+                    if skill_name not in pruned_names:
+                        pruned_names.append(skill_name)
+                    continue
+            new_parts.append(part)
+        if changed:
+            new_msg = dict(msg)
+            new_msg["parts"] = new_parts
+            out_msgs.append(new_msg)
+        else:
+            out_msgs.append(msg)
+    return out_msgs, pruned_names
+
+
 def build_compaction_pair(
     segment: list[Any],
     *,
@@ -463,6 +549,7 @@ def build_compaction_pair(
     single_user_message: bool = False,
     prior_summary: str | None = None,
     raw_segment: list[Any] | None = None,
+    prune_idle_skills: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Deterministically compact completed history into a clean (user, model) pair within budget."""
     budget = max(512, int(budget))
@@ -487,8 +574,12 @@ def build_compaction_pair(
     req_items = [f"- {r}" for r in reqs]
 
     write_items = list(reversed(signals["writes"]))
-    if signals["reads"]:
-        write_items = [*write_items, "- Read files: " + ", ".join(f"`{p}`" for p in signals["reads"][-20:])]
+    reads_filtered = [
+        p for p in signals["reads"]
+        if not (prune_idle_skills and extract_skill_name_from_path(p))
+    ]
+    if reads_filtered:
+        write_items = [*write_items, "- Read files: " + ", ".join(f"`{p}`" for p in reads_filtered[-20:])]
 
     cmd_items = [f"- `{cmd}` -> {out}" for cmd, out in reversed(signals["commands"][-15:])]
     tool_items = [f"- `{tool}` -> {out}" for tool, out in reversed(signals["tool_outcomes"][-15:])]
@@ -550,6 +641,7 @@ def build_llm_compaction_prompt(
     max_input_chars: int = 48_000,
     prior_summary: str | None = None,
     raw_segment: list[Any] | None = None,
+    prune_idle_skills: bool = True,
 ) -> str:
     """Build a compact prompt for a small LLM to summarize ``segment`` into a structured handoff."""
     budget = max(512, int(budget))
@@ -558,6 +650,7 @@ def build_llm_compaction_prompt(
         budget=min(budget, 4_000),
         prior_summary=None,
         raw_segment=raw_segment,
+        prune_idle_skills=prune_idle_skills,
     )
     det_summary = det_pair[0]["parts"][0]["text"]
 
@@ -618,13 +711,18 @@ def build_llm_compaction_prompt(
         marker = f"... [{omitted} earlier excerpts omitted to preserve recency] ..."
         transcript = "\n".join([*head_lines, marker, *tail_lines])
 
+    skill_clause = (
+        " Drop loaded SKILL.md bodies/instructions from earlier turns unless actively required for an open task."
+        if prune_idle_skills
+        else ""
+    )
     prior_clean = (prior_summary or "").strip()
     if prior_clean:
         return (
             "Update the Prior State Handoff with the new turns below into a concise, factual state handoff "
             f"(strictly under {budget} characters). Carry forward still-active user goals, constraints, "
             "architectural decisions, exact file paths/symbols modified or verified, command/test/tool outcomes, "
-            "and open tasks from Prior State unless completed or superseded in the new turns. Do not invent details.\n\n"
+            f"and open tasks from Prior State unless completed or superseded in the new turns.{skill_clause} Do not invent details.\n\n"
             f"### Prior State Handoff\n{prior_clean}\n\n"
             f"### Extracted Signals (New Turns)\n{det_summary}\n\n"
             f"### Conversation Excerpts (New Turns)\n{transcript}"
@@ -633,8 +731,8 @@ def build_llm_compaction_prompt(
     return (
         "Summarize this coding conversation segment into a concise, factual state handoff "
         f"(strictly under {budget} characters). Preserve: user goals, key architectural decisions, "
-        "exact file paths/symbols modified or verified, command/test/tool outcomes, and open tasks. "
-        "Do not invent details.\n\n"
+        "exact file paths/symbols modified or verified, command/test/tool outcomes, and open tasks."
+        f"{skill_clause} Do not invent details.\n\n"
         f"### Extracted Signals\n{det_summary}\n\n"
         f"### Conversation Excerpts\n{transcript}"
     )

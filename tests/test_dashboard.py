@@ -209,6 +209,12 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn("toggleShaping()", html)
                     self.assertIn('id="btn-compact"', html)
                     self.assertIn("toggleCompact()", html)
+                    self.assertIn('id="btn-idle-compact"', html)
+                    self.assertIn("toggleIdleCompact()", html)
+                    self.assertIn('id="btn-prune-skills"', html)
+                    self.assertIn("togglePruneSkills()", html)
+                    self.assertIn('id="cfg-idle-ttl-min"', html)
+                    self.assertIn('id="cfg-idle-min-chars"', html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
@@ -758,6 +764,63 @@ class TestDashboard(unittest.TestCase):
 
             metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
             self.assertEqual(metrics["mitm"]["quota_history"]["count"], 4)
+
+    def test_idle_compact_and_prune_idle_skills(self) -> None:
+        from frostbyte.epoch_compactor import build_compaction_pair, prune_idle_skill_messages
+        from frostbyte.generation_shaper import default_shaping_config
+
+        cfg_defaults = default_shaping_config()
+        self.assertTrue(cfg_defaults["prune_idle_skills"])
+
+        msgs = [
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "C:/skills/caveman/SKILL.md"}}},
+                    {"functionCall": {"id": "c2", "name": "read_file", "args": {"Path": "C:/skills/plugin/SKILL.md"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": "x" * 600}}},
+                    {"functionResponse": {"id": "c2", "name": "read_file", "response": {"output": "y" * 600}}},
+                ],
+            },
+            {"role": "user", "parts": [{"text": "Let's work on the plugin manifest now."}]},
+            {"role": "model", "parts": [{"text": "Updating plugin manifest."}]},
+        ]
+        pruned, names = prune_idle_skill_messages(msgs)
+        self.assertEqual(names, ["caveman"])
+        resp_parts = pruned[1]["parts"]
+        self.assertIn("Pruned idle skill 'caveman'", resp_parts[0]["functionResponse"]["response"]["output"])
+        self.assertEqual(resp_parts[1]["functionResponse"]["response"]["output"], "y" * 600)
+
+        pair_pruned, _ = build_compaction_pair(msgs, prune_idle_skills=True)
+        pair_kept, _ = build_compaction_pair(msgs, prune_idle_skills=False)
+        self.assertNotIn("caveman/SKILL.md", pair_pruned[0]["parts"][0]["text"])
+        self.assertIn("caveman/SKILL.md", pair_kept[0]["parts"][0]["text"])
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            cfg, mitm_dir = self._seed_data(Path(tmp_str))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_port
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"idle_compact_ttl_sec": 0, "prune_idle_skills": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["shaping_config"]["idle_compact_ttl_sec"], 0)
+                    self.assertFalse(body["shaping_config"]["prune_idle_skills"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

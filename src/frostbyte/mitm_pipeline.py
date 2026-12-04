@@ -231,6 +231,7 @@ class MitmPipeline:
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
+        self.prune_idle_skills = bool(cfg.get("prune_idle_skills", True))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
             cfg.get("compact_keep_recent_turns", DEFAULT_COMPACT_KEEP_RECENT_TURNS)
@@ -789,6 +790,7 @@ class MitmPipeline:
                 idle_seconds=idle_seconds,
                 idle_compact_ttl_sec=self.idle_compact_ttl_sec,
                 idle_compact_min_chars=self.idle_compact_min_chars,
+                prune_idle_skills=self.prune_idle_skills,
             )
             if result.get("idle_compacted") and idle_seconds is not None:
                 self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
@@ -1148,6 +1150,7 @@ class MitmPipeline:
                 budget=budget,
                 prior_summary=prior_summary,
                 raw_segment=full_segment,
+                prune_idle_skills=self.prune_idle_skills,
             )
             url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
             gen_cfg: dict[str, Any] = {"maxOutputTokens": max(512, budget // 3)}

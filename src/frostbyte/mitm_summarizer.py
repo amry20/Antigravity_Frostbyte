@@ -23,6 +23,7 @@ from .epoch_compactor import (
     _find_safe_parts_compact_cutoff,
     _has_function_response,
     _legacy_epoch_cache_key,
+    prune_idle_skill_messages,
 )
 from .tool_policy import (
     CURATED_CHECK_TOOLS as _CURATED_CHECK_TOOL_NAMES,
@@ -1281,6 +1282,7 @@ class PrefixRewriter:
         hashes: list[str] | None = None,
         drop_old_thoughts: bool | None = None,
         base_prefix_chars: int = 0,
+        prune_idle_skills: bool = True,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
             return None
@@ -1402,6 +1404,7 @@ class PrefixRewriter:
                     single_user_message=single_user,
                     prior_summary=prior_summary or None,
                     raw_segment=raw_segment,
+                    prune_idle_skills=prune_idle_skills,
                 )
                 raw_total = int(cstats["raw_chars"])
                 out_pair = int(cstats["out_chars"])
@@ -1432,6 +1435,11 @@ class PrefixRewriter:
                     tail_out, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(
                         tail_out, start=tail_start
                     )
+                if prune_idle_skills and tail_start < len(tail_out):
+                    pruned_tail, pruned_skills = prune_idle_skill_messages(tail_out[tail_start:])
+                    if pruned_skills:
+                        tail_out = list(tail_out[:tail_start]) + list(pruned_tail)
+                        tail_rewritten = True
                 tail_rewritten = tail_rewritten or pre_rewritten or th_rewritten
                 tail_raw += pre_raw + th_raw
                 tail_out_chars += pre_out + th_out
@@ -1540,6 +1548,7 @@ class PrefixRewriter:
         idle_compact_ttl_sec: float = 0.0,
         idle_compact_min_chars: int = 80_000,
         idle_compact_min_messages: int = 16,
+        prune_idle_skills: bool = True,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
@@ -1587,6 +1596,7 @@ class PrefixRewriter:
                 hashes=shared_hashes,
                 drop_old_thoughts=drop_old_thoughts,
                 base_prefix_chars=base_prefix_chars,
+                prune_idle_skills=prune_idle_skills,
             )
             if compacted_res is not None:
                 compacted_res["idle_compacted"] = bool(idle_triggered)

@@ -320,6 +320,8 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "240000"))),
         "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "660"))),
         "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "80000"))),
+        "prune_idle_skills": os.environ.get("FROSTBYTE_MITM_PRUNE_IDLE_SKILLS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
         "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "6"))),
         "native_checkpoint_max_tokens": max(
@@ -382,6 +384,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["adaptive_thinking"] = raw["adaptive_thinking"]
     if isinstance(raw.get("auto_compact"), bool):
         cfg["auto_compact"] = raw["auto_compact"]
+    if isinstance(raw.get("prune_idle_skills"), bool):
+        cfg["prune_idle_skills"] = raw["prune_idle_skills"]
     if isinstance(raw.get("drop_old_thoughts"), bool):
         cfg["drop_old_thoughts"] = raw["drop_old_thoughts"]
     priority = raw.get("compactor_priority")

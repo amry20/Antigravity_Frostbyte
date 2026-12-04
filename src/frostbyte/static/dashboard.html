@@ -1730,6 +1730,24 @@
 
         <hr class="cfg-divider" />
 
+        <div class="cfg-row" style="align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+          <button id="btn-idle-compact" type="button" class="btn active" aria-pressed="true" onclick="toggleIdleCompact()" title="Compact older turns automatically after a period of session inactivity">Idle Auto-Compact: ON</button>
+          <button id="btn-prune-skills" type="button" class="btn active" aria-pressed="true" onclick="togglePruneSkills()" title="Drop stale SKILL.md bodies when compacting or after idle timeout">Prune Idle Skills: ON</button>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-idle-ttl-min">Idle Timeout (minutes)</label>
+            <input id="cfg-idle-ttl-min" type="number" min="1" step="1" class="cfg-input mono" value="11" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-idle-min-chars">Idle Min Chars</label>
+            <input id="cfg-idle-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="80000" />
+          </div>
+        </div>
+
+        <hr class="cfg-divider" />
+
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-native-profile">Native Checkpoint Profile</label>
@@ -1997,6 +2015,9 @@ let shapingBusy = false;
 let compactEnabled = false;
 let compactBusy = false;
 let dropThoughtsEnabled = true;
+let idleCompactEnabled = true;
+let idleCompactTtlMin = 11;
+let pruneIdleSkillsEnabled = true;
 let dropThoughtsBusy = false;
 let compactMode = 'deterministic';
 let compactModeBusy = false;
@@ -2261,6 +2282,35 @@ async function toggleDropThoughts() {
   }
 }
 
+async function toggleIdleCompact() {
+  const btn = document.getElementById('btn-idle-compact');
+  if (btn) btn.disabled = true;
+  try {
+    const mins = Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min')?.value || String(idleCompactTtlMin), 10) || 11);
+    const nextEnabled = !idleCompactEnabled;
+    await saveShapingPatch(
+      { idle_compact_ttl_sec: nextEnabled ? mins * 60 : 0 },
+      `Idle auto-compact ${nextEnabled ? `enabled (${mins}m)` : 'disabled'}`
+    );
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function togglePruneSkills() {
+  const btn = document.getElementById('btn-prune-skills');
+  if (btn) btn.disabled = true;
+  try {
+    const nextEnabled = !pruneIdleSkillsEnabled;
+    await saveShapingPatch(
+      { prune_idle_skills: nextEnabled },
+      `Idle skill pruning ${nextEnabled ? 'enabled' : 'disabled'}`
+    );
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function saveCompactorPriority(priority) {
   updatePriorityCallout(priority);
   await saveShapingPatch({ compactor_priority: priority }, 'Priority updated: ' + priority);
@@ -2309,6 +2359,11 @@ async function saveAllConfig() {
       compact_llm_model: document.getElementById('cfg-compact-llm-model').value.trim(),
       compact_min_messages: parseInt(document.getElementById('cfg-compact-min-msgs').value, 10),
       compact_min_chars: parseInt(document.getElementById('cfg-compact-min-chars').value, 10),
+      idle_compact_ttl_sec: idleCompactEnabled
+        ? Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min').value, 10) || 11) * 60
+        : 0,
+      idle_compact_min_chars: Math.max(20000, parseInt(document.getElementById('cfg-idle-min-chars').value, 10) || 80000),
+      prune_idle_skills: pruneIdleSkillsEnabled,
       compact_summary_budget: parseInt(document.getElementById('cfg-summary-budget').value, 10),
       compact_keep_recent_turns: Math.max(0, parseInt(document.getElementById('cfg-compact-keep-recent').value, 10) || 0),
       native_checkpoint_model: document.getElementById('cfg-native-model').value.trim(),
@@ -2659,6 +2714,25 @@ function renderOutputUsage(d) {
 
   compactEnabled = Boolean(sc.auto_compact);
   dropThoughtsEnabled = sc.drop_old_thoughts !== false;
+  const idleTtlSec = Number(sc.idle_compact_ttl_sec ?? 660);
+  idleCompactEnabled = idleTtlSec > 0;
+  if (idleTtlSec > 0) {
+    idleCompactTtlMin = Math.max(1, Math.round(idleTtlSec / 60));
+  }
+  pruneIdleSkillsEnabled = sc.prune_idle_skills !== false;
+
+  const btnIdleCompact = document.getElementById('btn-idle-compact');
+  if (btnIdleCompact) {
+    btnIdleCompact.classList.toggle('active', idleCompactEnabled);
+    btnIdleCompact.setAttribute('aria-pressed', String(idleCompactEnabled));
+    btnIdleCompact.textContent = idleCompactEnabled ? 'Idle Auto-Compact: ON' : 'Idle Auto-Compact: OFF';
+  }
+  const btnPruneSkills = document.getElementById('btn-prune-skills');
+  if (btnPruneSkills) {
+    btnPruneSkills.classList.toggle('active', pruneIdleSkillsEnabled);
+    btnPruneSkills.setAttribute('aria-pressed', String(pruneIdleSkillsEnabled));
+    btnPruneSkills.textContent = pruneIdleSkillsEnabled ? 'Prune Idle Skills: ON' : 'Prune Idle Skills: OFF';
+  }
   const btnDropThoughts = document.getElementById('btn-drop-thoughts');
   if (btnDropThoughts) {
     btnDropThoughts.classList.toggle('active', dropThoughtsEnabled);
@@ -2699,6 +2773,8 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-compact-llm-model', sc.compact_llm_model || 'gemini-2.5-flash-lite');
   setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 24);
   setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 100000);
+  setInputIfIdle('cfg-idle-ttl-min', idleCompactTtlMin);
+  setInputIfIdle('cfg-idle-min-chars', sc.idle_compact_min_chars ?? 80000);
   setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 6000);
   setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 2);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
