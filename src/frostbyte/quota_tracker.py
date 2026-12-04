@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import re
-from datetime import datetime, timezone
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .state_store import atomic_write_json, read_json_dict
+from .state_store import append_jsonl, atomic_write_json, read_json_dict, read_jsonl
 
 QUOTA_STATE_FILENAME = "quota_state.json"
+QUOTA_AUTH_FILENAME = "quota_auth.json"
+QUOTA_HISTORY_FILENAME = "quota_history.jsonl"
 
 _QUOTA_5H_RE = re.compile(r"(?i)(?:\b5\s*h(?:our)?s?\b|five[-_\s]?hour|short[-_\s]?term|\bsession\b)")
 _QUOTA_1W_RE = re.compile(r"(?i)(?:\b1\s*w(?:eek)?\b|\b7\s*d(?:ay)?s?\b|weekly|long[-_\s]?term)")
@@ -82,6 +87,7 @@ def load_quota_state(mitm_dir: Path) -> dict[str, Any]:
 
 def save_quota_state(mitm_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
     atomic_write_json(mitm_dir / QUOTA_STATE_FILENAME, state, indent=2)
+    record_quota_history(mitm_dir, state)
     return state
 
 
@@ -473,3 +479,368 @@ def merge_quota_state(
     state["five_hour"] = _summarize_window_meter(b_5h, default_label="5-Hour Tier")
     state["one_week"] = _summarize_window_meter(b_1w, default_label="1-Week Tier")
     return state
+
+
+def load_quota_auth(mitm_dir: Path) -> dict[str, Any]:
+    raw = read_json_dict(mitm_dir / QUOTA_AUTH_FILENAME)
+    if raw is None:
+        return {}
+    return raw
+
+
+def save_quota_auth(mitm_dir: Path, auth_patch: dict[str, Any]) -> dict[str, Any]:
+    existing = load_quota_auth(mitm_dir)
+    merged = dict(existing)
+    for k in ("host", "authorization", "project", "user_agent", "x_goog_api_client"):
+        val = auth_patch.get(k)
+        if isinstance(val, str) and val.strip():
+            merged[k] = val.strip()
+    if isinstance(auth_patch.get("endpoints"), dict):
+        eps = dict(existing.get("endpoints") or {})
+        for ek, ev in auth_patch["endpoints"].items():
+            if isinstance(ek, str) and isinstance(ev, str) and ev.strip():
+                eps[ek] = ev.strip()
+        merged["endpoints"] = eps
+    merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+    atomic_write_json(mitm_dir / QUOTA_AUTH_FILENAME, merged, indent=2)
+    return merged
+
+
+def is_quota_stale(quota_state: dict[str, Any] | None, *, max_age_seconds: float = 60.0) -> bool:
+    if not isinstance(quota_state, dict):
+        return True
+    dt = _parse_rfc3339(quota_state.get("updated_at"))
+    if dt is None:
+        return True
+    age = (datetime.now(timezone.utc) - dt).total_seconds()
+    return age >= max_age_seconds
+
+
+def refresh_antigravity_quota(
+    mitm_dir: Path,
+    *,
+    timeout: float = 6.0,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """Actively query CloudCode quota endpoints using cached MITM auth context."""
+    auth = load_quota_auth(mitm_dir)
+    host = str(auth.get("host") or "").strip()
+    authorization = str(auth.get("authorization") or "").strip()
+    if not host or not authorization:
+        return {
+            "ok": False,
+            "reason": "no_auth",
+            "error": "No captured auth context yet; send a request in IDE first.",
+        }
+
+    state = load_quota_state(mitm_dir)
+    tier_project = str((state.get("tier") or {}).get("project") or "").strip()
+    project = str(auth.get("project") or tier_project or "").strip()
+
+    endpoints_map = auth.get("endpoints") if isinstance(auth.get("endpoints"), dict) else {}
+    candidate_paths: list[str] = []
+    for key, default_path in (
+        ("retrieveUserQuotaSummary", "/v1internal:retrieveUserQuotaSummary"),
+        ("fetchAvailableModels", "/v1internal:fetchAvailableModels"),
+    ):
+        p = str(endpoints_map.get(key) or default_path).strip()
+        if not p.startswith("/"):
+            p = "/" + p
+        if p not in candidate_paths:
+            candidate_paths.append(p)
+
+    req_payload = {"project": project} if project else {}
+    req_bytes = json.dumps(req_payload).encode("utf-8")
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Authorization": authorization,
+    }
+    if auth.get("user_agent"):
+        headers["User-Agent"] = str(auth["user_agent"])
+    if auth.get("x_goog_api_client"):
+        headers["x-goog-api-client"] = str(auth["x_goog_api_client"])
+
+    http_opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    refreshed: list[str] = []
+    last_error = ""
+    any_updated = False
+
+    for ep_path in candidate_paths:
+        url = f"https://{host}{ep_path}"
+        req = urllib.request.Request(url, data=req_bytes, headers=headers, method="POST")
+        try:
+            with http_opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code} from {ep_path}"
+            continue
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+
+        if status < 200 or status >= 300:
+            last_error = f"HTTP {status} from {ep_path}"
+            continue
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            last_error = f"Invalid JSON from {ep_path}"
+            continue
+
+        if not isinstance(data, dict):
+            continue
+
+        extracted = extract_antigravity_quota(ep_path, data)
+        if extracted:
+            state = merge_quota_state(state, extracted)
+            any_updated = True
+            refreshed.append(ep_path)
+
+    if any_updated:
+        save_quota_state(mitm_dir, state)
+        return {
+            "ok": True,
+            "quota": state,
+            "refreshed_endpoints": refreshed,
+        }
+
+    return {
+        "ok": False,
+        "reason": "upstream_failed",
+        "error": last_error or "Quota endpoints returned no quota data.",
+    }
+
+
+def _to_float_or_none(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return round(float(val), 1)
+    return None
+
+
+def record_quota_history(
+    mitm_dir: Path,
+    state: dict[str, Any],
+    *,
+    min_interval_seconds: float = 300.0,
+) -> bool:
+    """Persist a quota snapshot to quota_history.jsonl so trends survive restarts."""
+    if not isinstance(state, dict):
+        return False
+    fh = state.get("five_hour") if isinstance(state.get("five_hour"), dict) else {}
+    ow = state.get("one_week") if isinstance(state.get("one_week"), dict) else {}
+    tier = state.get("tier") if isinstance(state.get("tier"), dict) else {}
+
+    fh_rem = _to_float_or_none(fh.get("remaining_pct"))
+    ow_rem = _to_float_or_none(ow.get("remaining_pct"))
+    if fh_rem is None and ow_rem is None:
+        return False
+
+    ts_str = str(state.get("updated_at") or "").strip() or datetime.now(timezone.utc).isoformat()
+    entry = {
+        "ts": ts_str,
+        "five_hour_rem": fh_rem,
+        "five_hour_used": _to_float_or_none(fh.get("used_pct")),
+        "five_hour_reset": str(fh.get("reset_at") or "").strip(),
+        "one_week_rem": ow_rem,
+        "one_week_used": _to_float_or_none(ow.get("used_pct")),
+        "one_week_reset": str(ow.get("reset_at") or "").strip(),
+        "credits_remaining": _to_float_or_none(tier.get("credits_remaining")),
+    }
+
+    hist_path = mitm_dir / QUOTA_HISTORY_FILENAME
+    recent = read_jsonl(hist_path, limit=1)
+    if recent:
+        last = recent[-1]
+        same_vals = (
+            last.get("five_hour_rem") == entry["five_hour_rem"]
+            and last.get("five_hour_reset") == entry["five_hour_reset"]
+            and last.get("one_week_rem") == entry["one_week_rem"]
+            and last.get("one_week_reset") == entry["one_week_reset"]
+            and last.get("credits_remaining") == entry["credits_remaining"]
+        )
+        if same_vals:
+            last_dt = _parse_rfc3339(last.get("ts"))
+            cur_dt = _parse_rfc3339(ts_str)
+            if last_dt is not None and cur_dt is not None:
+                if abs((cur_dt - last_dt).total_seconds()) < min_interval_seconds:
+                    return False
+
+    append_jsonl(hist_path, entry)
+    return True
+
+
+def load_quota_history(mitm_dir: Path, *, limit: int = 240) -> list[dict[str, Any]]:
+    raw = read_jsonl(mitm_dir / QUOTA_HISTORY_FILENAME, limit=limit)
+    parsed: list[tuple[datetime, dict[str, Any]]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        dt = _parse_rfc3339(item.get("ts"))
+        if dt is None:
+            continue
+        parsed.append((dt, item))
+    parsed.sort(key=lambda pair: pair[0])
+    return [item for _, item in parsed]
+
+
+def summarize_quota_history(
+    history: list[dict[str, Any]],
+    current_state: dict[str, Any] | None = None,
+    *,
+    now_ts: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute reset-window usage (1h after reset, last 1h, burn rate) & chart points."""
+    now_dt = (now_ts or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    points: list[dict[str, Any]] = []
+    prev_dt: datetime | None = None
+    prev_reset = ""
+    prev_fh_rem: float | None = None
+
+    for item in history:
+        dt = _parse_rfc3339(item.get("ts"))
+        if dt is None:
+            continue
+        fh_rem = _to_float_or_none(item.get("five_hour_rem"))
+        ow_rem = _to_float_or_none(item.get("one_week_rem"))
+        fh_reset = str(item.get("five_hour_reset") or "").strip()
+        gap_min = round((dt - prev_dt).total_seconds() / 60.0, 1) if prev_dt is not None else 0.0
+        is_reset = False
+        if prev_dt is not None:
+            if fh_reset and prev_reset and fh_reset != prev_reset:
+                is_reset = True
+            elif fh_rem is not None and prev_fh_rem is not None and (fh_rem - prev_fh_rem) >= 5.0:
+                is_reset = True
+        points.append({
+            "ts": dt.isoformat(),
+            "five_hour_rem": fh_rem,
+            "five_hour_used": _to_float_or_none(item.get("five_hour_used")),
+            "five_hour_reset": fh_reset,
+            "one_week_rem": ow_rem,
+            "one_week_used": _to_float_or_none(item.get("one_week_used")),
+            "gap_minutes": gap_min,
+            "is_reset": is_reset,
+        })
+        prev_dt = dt
+        if fh_reset:
+            prev_reset = fh_reset
+        if fh_rem is not None:
+            prev_fh_rem = fh_rem
+
+    cur_fh = (current_state or {}).get("five_hour") if isinstance(current_state, dict) else {}
+    cur_fh = cur_fh if isinstance(cur_fh, dict) else {}
+    cur_rem = _to_float_or_none(cur_fh.get("remaining_pct"))
+    if cur_rem is None and points:
+        cur_rem = points[-1]["five_hour_rem"]
+    cur_reset_str = str(cur_fh.get("reset_at") or "").strip()
+    if not cur_reset_str and points:
+        cur_reset_str = str(points[-1].get("five_hour_reset") or "").strip()
+    cur_reset_dt = _parse_rfc3339(cur_reset_str)
+
+    window_start: datetime | None = None
+    if cur_reset_dt is not None:
+        window_start = cur_reset_dt - timedelta(hours=5)
+    else:
+        for pt in reversed(points):
+            if pt.get("is_reset"):
+                window_start = _parse_rfc3339(pt["ts"])
+                break
+        if window_start is None and points:
+            window_start = _parse_rfc3339(points[0]["ts"])
+
+    window_points: list[tuple[datetime, dict[str, Any]]] = []
+    for pt in points:
+        dt = _parse_rfc3339(pt["ts"])
+        if dt is None or pt["five_hour_rem"] is None:
+            continue
+        if window_start is None or dt >= window_start - timedelta(seconds=60):
+            if cur_reset_str and pt["five_hour_reset"] and pt["five_hour_reset"] != cur_reset_str:
+                continue
+            window_points.append((dt, pt))
+
+    first_hour_info: dict[str, Any] = {
+        "available": False,
+        "used_pct": None,
+        "window_start": window_start.isoformat() if window_start else "",
+        "ongoing": False,
+        "elapsed_minutes": None,
+    }
+    since_reset_info: dict[str, Any] = {
+        "available": False,
+        "elapsed_minutes": None,
+        "used_pct": None,
+        "burn_rate_per_hour": None,
+        "projected_empty_minutes": None,
+        "safe_before_reset": None,
+    }
+
+    if window_start is not None:
+        one_hr_end = window_start + timedelta(hours=1)
+        in_first_hr = [(dt, pt) for dt, pt in window_points if dt <= one_hr_end]
+        elapsed_since_start_min = max(0.0, (now_dt - window_start).total_seconds() / 60.0)
+        if in_first_hr:
+            first_rem = in_first_hr[0][1]["five_hour_rem"]
+            last_rem_1h = in_first_hr[-1][1]["five_hour_rem"]
+            baseline_rem = 100.0 if cur_reset_dt is not None else float(first_rem)
+            used_1h = round(max(0.0, baseline_rem - float(last_rem_1h)), 1)
+            first_hour_info = {
+                "available": True,
+                "used_pct": used_1h,
+                "window_start": window_start.isoformat(),
+                "ongoing": now_dt < one_hr_end,
+                "elapsed_minutes": round(min(60.0, elapsed_since_start_min), 1),
+            }
+        elif cur_rem is not None and elapsed_since_start_min <= 60.0:
+            first_hour_info = {
+                "available": True,
+                "used_pct": round(max(0.0, 100.0 - float(cur_rem)), 1),
+                "window_start": window_start.isoformat(),
+                "ongoing": True,
+                "elapsed_minutes": round(elapsed_since_start_min, 1),
+            }
+
+        if cur_rem is not None:
+            total_used = round(max(0.0, 100.0 - float(cur_rem)), 1)
+            elapsed_hrs = elapsed_since_start_min / 60.0
+            burn = round(total_used / elapsed_hrs, 1) if elapsed_hrs >= 0.05 else None
+            proj_empty_min: float | None = None
+            safe_before_reset: bool | None = None
+            if burn is not None and burn > 0.0:
+                proj_empty_min = round((float(cur_rem) / burn) * 60.0, 1)
+                if cur_reset_dt is not None:
+                    rem_to_reset_min = max(0.0, (cur_reset_dt - now_dt).total_seconds() / 60.0)
+                    safe_before_reset = proj_empty_min >= rem_to_reset_min
+            elif burn == 0.0 and cur_reset_dt is not None:
+                safe_before_reset = True
+
+            since_reset_info = {
+                "available": True,
+                "elapsed_minutes": round(elapsed_since_start_min, 1),
+                "used_pct": total_used,
+                "burn_rate_per_hour": burn,
+                "projected_empty_minutes": proj_empty_min,
+                "safe_before_reset": safe_before_reset,
+            }
+
+    last_1h_used: float | None = None
+    if cur_rem is not None and len(window_points) >= 1:
+        target_dt = now_dt - timedelta(hours=1)
+        candidates = [
+            (abs((dt - target_dt).total_seconds()), dt, pt)
+            for dt, pt in window_points
+            if (now_dt - dt).total_seconds() >= 180.0 and (now_dt - dt).total_seconds() <= 5400.0
+        ]
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            ref_rem = float(candidates[0][2]["five_hour_rem"])
+            last_1h_used = round(max(0.0, ref_rem - float(cur_rem)), 1)
+
+    return {
+        "count": len(points),
+        "points": points,
+        "first_hour_after_reset": first_hour_info,
+        "last_1h_used_pct": last_1h_used,
+        "since_reset": since_reset_info,
+    }
+

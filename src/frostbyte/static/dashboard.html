@@ -618,6 +618,107 @@
   }
   .spark-bar:hover, .spark-bar:focus { opacity: 1 !important; }
 
+  .qh-readout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-xs);
+    background: rgba(255,255,255,0.03);
+    border: 1px solid var(--border);
+  }
+  .qh-readout strong { color: var(--text); font-family: var(--mono); }
+  .qh-chart-row {
+    display: grid;
+    grid-template-columns: 38px 1fr;
+    gap: 6px;
+    align-items: stretch;
+  }
+  .qh-yaxis {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    text-align: right;
+    padding: 4px 0;
+    user-select: none;
+  }
+  .qh-plot-wrap {
+    position: relative;
+    min-width: 0;
+  }
+  .qh-svg {
+    width: 100%;
+    height: 170px;
+    display: block;
+    cursor: crosshair;
+  }
+  .qh-xaxis {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    margin: 4px 0 6px 44px;
+    user-select: none;
+  }
+  .qh-empty-note {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+
+  .section-frame {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: rgba(255, 255, 255, 0.015);
+    padding: 14px;
+  }
+  .section-frame.quota-frame {
+    border-color: rgba(168, 85, 247, 0.28);
+    background: rgba(168, 85, 247, 0.025);
+  }
+  .section-frame-head {
+    grid-column: span 12;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section-frame-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text);
+  }
+  .section-frame-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+  .section-frame.quota-frame .section-frame-dot {
+    background: var(--purple);
+  }
+
   .spark-foot {
     margin-top: 8px;
     display: flex;
@@ -1161,7 +1262,14 @@
   </div>
 
   <!-- KPI Strip -->
-  <section id="sec-kpis" class="grid-12" aria-label="Key metrics">
+  <section id="sec-kpis" class="grid-12 section-frame" aria-label="Key metrics">
+    <div class="section-frame-head">
+      <div class="section-frame-title">
+        <span class="section-frame-dot" aria-hidden="true"></span>
+        <span>FrostByte MITM &amp; CLI Plugin</span>
+      </div>
+      <span class="pill blue">Savings &amp; Cache Telemetry</span>
+    </div>
     <article class="kpi-card span-3">
       <div class="kpi-head">
         <span class="kpi-label">Total Est. Tokens Saved</span>
@@ -1228,11 +1336,19 @@
   </section>
 
   <!-- Antigravity Quota Meters (5-Hour & 1-Week) -->
-  <section id="sec-quota" class="grid-12" aria-label="Antigravity quota meters">
+  <section id="sec-quota" class="grid-12 section-frame quota-frame" aria-label="Antigravity quota meters">
+    <div class="section-frame-head">
+      <div class="section-frame-title">
+        <span class="section-frame-dot" aria-hidden="true"></span>
+        <span>Antigravity / Gemini Quota</span>
+      </div>
+      <span class="pill purple">Account Limits &amp; Burn Rate</span>
+    </div>
     <article class="kpi-card span-6">
       <div class="kpi-head">
         <span class="kpi-label">Antigravity 5-Hour Quota</span>
         <div class="quota-head-right">
+          <button id="btn-quota-refresh" type="button" class="btn" style="padding:2px 8px;font-size:11px;" onclick="refreshQuotaNow()" title="Fetch latest quota using cached MITM auth">Refresh</button>
           <span id="quota-5h-badge" class="kpi-badge accent">Waiting</span>
         </div>
       </div>
@@ -1268,6 +1384,68 @@
       </div>
     </article>
 
+    <article id="panel-quota-history" class="panel span-12 is-hidden">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Quota Usage &amp; Burn-Rate History</h2>
+          <span id="quota-history-count" class="panel-meta mono">0 samples</span>
+        </div>
+        <span id="quota-history-range" class="panel-meta mono">-</span>
+      </div>
+      <div class="panel-body">
+        <div class="breakdown-stats" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:12px;">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl">1h After Reset</span>
+            <span id="qh-first-hour" class="stat-tile-val">—</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl">Last 1h Burn</span>
+            <span id="qh-last-hour" class="stat-tile-val">—</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl">Avg Burn Rate</span>
+            <span id="qh-burn-rate" class="stat-tile-val">—</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl">Est. Runway</span>
+            <span id="qh-runway" class="stat-tile-val">—</span>
+          </div>
+        </div>
+        <div class="spark-box">
+          <div id="qh-readout" class="qh-readout">
+            <span>Hover over chart to inspect data points</span>
+            <span id="qh-readout-val" class="mono">—</span>
+          </div>
+          <div class="qh-chart-row">
+            <div class="qh-yaxis" aria-hidden="true">
+              <span>100%</span>
+              <span>75%</span>
+              <span>50%</span>
+              <span>25%</span>
+              <span>0%</span>
+            </div>
+            <div class="qh-plot-wrap" id="qh-plot-wrap">
+              <svg id="quota-history-svg" class="qh-svg" viewBox="0 0 680 170" preserveAspectRatio="none" role="img" aria-label="Antigravity quota remaining history"></svg>
+              <div id="qh-empty-note" class="qh-empty-note is-hidden"></div>
+            </div>
+          </div>
+          <div class="qh-xaxis" aria-hidden="true">
+            <span id="qh-x-start">-</span>
+            <span id="qh-x-mid">-</span>
+            <span id="qh-x-end">-</span>
+          </div>
+          <div class="spark-foot">
+            <div class="spark-legend">
+              <span><span class="spark-dot" style="background:var(--accent)"></span>5h Remaining %</span>
+              <span><span class="spark-dot" style="background:var(--purple)"></span>1w Remaining %</span>
+              <span><span class="spark-dot" style="background:var(--green)"></span>Reset</span>
+            </div>
+            <span id="qh-axis-note" class="panel-meta mono">Persists across restarts</span>
+          </div>
+        </div>
+      </div>
+    </article>
+
     <article id="panel-quota-buckets" class="panel span-12 is-hidden">
       <div class="panel-head">
         <div class="panel-title-wrap">
@@ -1282,7 +1460,14 @@
   </section>
 
   <!-- Insights Strip -->
-  <section id="sec-insights" class="grid-12" aria-label="Savings distribution and trend">
+  <section id="sec-insights" class="grid-12 section-frame" aria-label="Savings distribution and trend">
+    <div class="section-frame-head">
+      <div class="section-frame-title">
+        <span class="section-frame-dot" aria-hidden="true"></span>
+        <span>FrostByte Savings Breakdown &amp; CLI Pulse</span>
+      </div>
+      <span class="pill">CLI vs MITM</span>
+    </div>
     <article class="panel span-5">
       <div class="panel-head">
         <div class="panel-title-wrap">
@@ -1905,6 +2090,32 @@ function setTab(tab, el) {
 function openConfigTab() {
   const btn = document.querySelector('.nav-tab[data-tab="config"]');
   if (btn) setTab('config', btn);
+}
+
+async function refreshQuotaNow() {
+  const btn = document.getElementById('btn-quota-refresh');
+  if (btn) {
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    btn.textContent = 'Refreshing...';
+  }
+  try {
+    const res = await fetch('/api/quota/refresh', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || ('HTTP ' + res.status));
+    }
+    showBanner('', false);
+    await refreshNow();
+  } catch (e) {
+    showBanner('Quota refresh failed: ' + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    if (btn) {
+      delete btn.dataset.busy;
+      btn.textContent = 'Refresh';
+      btn.disabled = !(latestData && latestData.mitm && latestData.mitm.quota_refresh_available);
+    }
+  }
 }
 
 async function refreshNow() {
@@ -2760,9 +2971,232 @@ function renderSingleQuotaCard(prefix, meter, fallbackSub, badgeBaseCls) {
   subEl.textContent = `${meter.label || ''}${extra}${src ? ' · ' + src : ''}`;
 }
 
+function fmtDurationMin(mins) {
+  if (mins === null || mins === undefined || !isFinite(mins)) return '—';
+  const m = Math.max(0, Math.round(mins));
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return h > 0 ? `${h}h ${rem}m` : `${rem}m`;
+}
+
+function renderQuotaHistory(d) {
+  const mitm = d.mitm || {};
+  const qh = mitm.quota_history || {};
+  const panel = document.getElementById('panel-quota-history');
+  if (!panel) return;
+  const pts = Array.isArray(qh.points) ? qh.points : [];
+  const fhInfo = qh.first_hour_after_reset || {};
+  const srInfo = qh.since_reset || {};
+
+  if (!pts.length && !srInfo.available && !fhInfo.available) {
+    panel.classList.add('is-hidden');
+    return;
+  }
+  panel.classList.remove('is-hidden');
+
+  const cntEl = document.getElementById('quota-history-count');
+  if (cntEl) cntEl.textContent = `${pts.length} sample${pts.length === 1 ? '' : 's'}`;
+
+  const rngEl = document.getElementById('quota-history-range');
+  if (rngEl && pts.length) {
+    rngEl.textContent = `${shortTime(pts[0].ts)} → ${shortTime(pts[pts.length - 1].ts)}`;
+  }
+
+  const fhEl = document.getElementById('qh-first-hour');
+  if (fhEl) {
+    if (fhInfo.available && fhInfo.used_pct !== null && fhInfo.used_pct !== undefined) {
+      const tag = fhInfo.ongoing ? ` (${fmtDurationMin(fhInfo.elapsed_minutes)} in)` : '';
+      fhEl.textContent = `${Number(fhInfo.used_pct).toFixed(1)}%${tag}`;
+    } else {
+      fhEl.textContent = '—';
+    }
+  }
+
+  const lhEl = document.getElementById('qh-last-hour');
+  if (lhEl) {
+    lhEl.textContent = (qh.last_1h_used_pct !== null && qh.last_1h_used_pct !== undefined)
+      ? `${Number(qh.last_1h_used_pct).toFixed(1)}% / 1h`
+      : '—';
+  }
+
+  const brEl = document.getElementById('qh-burn-rate');
+  if (brEl) {
+    brEl.textContent = (srInfo.burn_rate_per_hour !== null && srInfo.burn_rate_per_hour !== undefined)
+      ? `${Number(srInfo.burn_rate_per_hour).toFixed(1)}% / hr`
+      : '—';
+  }
+
+  const rwEl = document.getElementById('qh-runway');
+  if (rwEl) {
+    if (srInfo.safe_before_reset === true) {
+      rwEl.textContent = 'Safe (> reset)';
+    } else if (srInfo.projected_empty_minutes !== null && srInfo.projected_empty_minutes !== undefined) {
+      rwEl.textContent = `~${fmtDurationMin(srInfo.projected_empty_minutes)} left`;
+    } else {
+      rwEl.textContent = '—';
+    }
+  }
+
+  const svg = document.getElementById('quota-history-svg');
+  const noteEl = document.getElementById('qh-empty-note');
+  const readoutValEl = document.getElementById('qh-readout-val');
+  const xStartEl = document.getElementById('qh-x-start');
+  const xMidEl = document.getElementById('qh-x-mid');
+  const xEndEl = document.getElementById('qh-x-end');
+  if (!svg) return;
+
+  const formatPointReadout = (p) => {
+    if (!p) return '—';
+    const fh = (p.five_hour_rem !== null && p.five_hour_rem !== undefined)
+      ? `5h Left ${Number(p.five_hour_rem).toFixed(1)}% (Used ${(100 - Number(p.five_hour_rem)).toFixed(1)}%)`
+      : '5h —';
+    const ow = (p.one_week_rem !== null && p.one_week_rem !== undefined)
+      ? ` · 1w Left ${Number(p.one_week_rem).toFixed(1)}%`
+      : '';
+    const gap = Number(p.gap_minutes || 0) > 20 ? ` · Offline ${fmtDurationMin(p.gap_minutes)}` : '';
+    const rst = p.is_reset ? ' · [RESET]' : '';
+    return `${shortTime(p.ts)} · ${fh}${ow}${gap}${rst}`;
+  };
+
+  if (!pts.length) {
+    svg.innerHTML = '';
+    if (noteEl) {
+      noteEl.textContent = 'No history samples yet. Click Refresh or send a request in IDE.';
+      noteEl.classList.remove('is-hidden');
+    }
+    if (readoutValEl) readoutValEl.textContent = '—';
+    if (xStartEl) xStartEl.textContent = '-';
+    if (xMidEl) xMidEl.textContent = '-';
+    if (xEndEl) xEndEl.textContent = '-';
+    return;
+  }
+
+  if (noteEl) {
+    if (pts.length === 1) {
+      const p0 = pts[0];
+      const remTxt = p0.five_hour_rem !== null && p0.five_hour_rem !== undefined
+        ? `5h Left ${Number(p0.five_hour_rem).toFixed(1)}%`
+        : '1 sample recorded';
+      noteEl.textContent = `1 sample recorded (${remTxt}) — trend line appears after the next update`;
+      noteEl.classList.remove('is-hidden');
+    } else {
+      noteEl.classList.add('is-hidden');
+    }
+  }
+
+  if (readoutValEl) {
+    readoutValEl.textContent = formatPointReadout(pts[pts.length - 1]);
+  }
+
+  const W = 680, H = 170, PAD_X = 8, PAD_Y = 8;
+  const times = pts.map(p => Date.parse(p.ts) || 0);
+  const tMin = times[0];
+  const tMax = Math.max(tMin + 60000, times[times.length - 1]);
+  if (xStartEl) xStartEl.textContent = shortTime(pts[0].ts);
+  if (xMidEl) xMidEl.textContent = pts.length >= 3 ? shortTime(pts[Math.floor(pts.length / 2)].ts) : '';
+  if (xEndEl) xEndEl.textContent = pts.length >= 2 ? shortTime(pts[pts.length - 1].ts) : '';
+
+  const xFor = (t, idx) => {
+    if (pts.length === 1) return W / 2;
+    if (tMax <= tMin) return PAD_X + (idx / (pts.length - 1)) * (W - 2 * PAD_X);
+    return PAD_X + ((t - tMin) / (tMax - tMin)) * (W - 2 * PAD_X);
+  };
+  const yFor = (pct) => PAD_Y + ((100 - Math.max(0, Math.min(100, pct))) / 100) * (H - 2 * PAD_Y);
+
+  const parts = [];
+  for (const g of [0, 25, 50, 75, 100]) {
+    const gy = yFor(g).toFixed(1);
+    parts.push(`<line x1="${PAD_X}" y1="${gy}" x2="${W - PAD_X}" y2="${gy}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`);
+  }
+
+  // Highlight offline/sleep gaps (>20 min) & reset markers
+  for (let i = 1; i < pts.length; i++) {
+    const x0 = xFor(times[i - 1], i - 1);
+    const x1 = xFor(times[i], i);
+    if (Number(pts[i].gap_minutes || 0) > 20) {
+      parts.push(`<rect x="${x0.toFixed(1)}" y="${PAD_Y}" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H - 2 * PAD_Y}" fill="rgba(255,255,255,0.04)"><title>Offline gap: ${fmtDurationMin(pts[i].gap_minutes)}</title></rect>`);
+    }
+    if (pts[i].is_reset) {
+      parts.push(`<line x1="${x1.toFixed(1)}" y1="${PAD_Y}" x2="${x1.toFixed(1)}" y2="${H - PAD_Y}" stroke="var(--green)" stroke-width="1.5" stroke-dasharray="3,3"><title>Quota reset at ${esc(shortTime(pts[i].ts))}</title></line>`);
+    }
+  }
+
+  // 1-week dashed line
+  const owCoords = [];
+  pts.forEach((p, idx) => {
+    if (p.one_week_rem !== null && p.one_week_rem !== undefined) {
+      owCoords.push(`${xFor(times[idx], idx).toFixed(1)},${yFor(Number(p.one_week_rem)).toFixed(1)}`);
+    }
+  });
+  if (owCoords.length >= 2) {
+    parts.push(`<polyline fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="5,3" opacity="0.9" points="${owCoords.join(' ')}"/>`);
+  }
+
+  // 5-hour solid line + dots
+  const fhPts = [];
+  pts.forEach((p, idx) => {
+    if (p.five_hour_rem !== null && p.five_hour_rem !== undefined) {
+      fhPts.push({ x: xFor(times[idx], idx), y: yFor(Number(p.five_hour_rem)), p });
+    }
+  });
+  if (fhPts.length === 1) {
+    const y0 = fhPts[0].y.toFixed(1);
+    parts.push(`<line x1="${PAD_X}" y1="${y0}" x2="${W - PAD_X}" y2="${y0}" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.6"/>`);
+  } else if (fhPts.length >= 2) {
+    const linePts = fhPts.map(pt => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
+    const areaPts = `${fhPts[0].x.toFixed(1)},${H - PAD_Y} ${linePts} ${fhPts[fhPts.length - 1].x.toFixed(1)},${H - PAD_Y}`;
+    parts.push(`<polygon fill="var(--accent)" opacity="0.12" points="${areaPts}"/>`);
+    parts.push(`<polyline fill="none" stroke="var(--accent)" stroke-width="2.2" points="${linePts}"/>`);
+  }
+  for (const pt of fhPts) {
+    parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.2" fill="var(--accent)"><title>${esc(formatPointReadout(pt.p))}</title></circle>`);
+  }
+  parts.push(`<line id="qh-hover-line" x1="0" y1="${PAD_Y}" x2="0" y2="${H - PAD_Y}" stroke="rgba(255,255,255,0.35)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>`);
+
+  svg.innerHTML = parts.join('');
+
+  svg.onmousemove = (ev) => {
+    if (!pts.length) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const px = xFor(times[i], i);
+      const dist = Math.abs(px - relX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    const hl = document.getElementById('qh-hover-line');
+    if (hl) {
+      const hx = xFor(times[bestIdx], bestIdx).toFixed(1);
+      hl.setAttribute('x1', hx);
+      hl.setAttribute('x2', hx);
+      hl.style.display = 'block';
+    }
+    if (readoutValEl) readoutValEl.textContent = formatPointReadout(pts[bestIdx]);
+  };
+  svg.onmouseleave = () => {
+    const hl = document.getElementById('qh-hover-line');
+    if (hl) hl.style.display = 'none';
+    if (readoutValEl) readoutValEl.textContent = formatPointReadout(pts[pts.length - 1]);
+  };
+}
+
 function renderQuotaMeters(d) {
   const mitm = d.mitm || {};
   const q = mitm.quota || {};
+  const btnQRef = document.getElementById('btn-quota-refresh');
+  if (btnQRef && !btnQRef.dataset.busy) {
+    const canRef = Boolean(mitm.quota_refresh_available);
+    btnQRef.disabled = !canRef;
+    btnQRef.title = canRef
+      ? 'Fetch latest quota using cached MITM auth'
+      : 'Send at least one IDE request through MITM first to capture auth';
+  }
   const tier = q.tier || {};
   const tierBadge = document.getElementById('quota-tier-badge');
   if (tierBadge) {
@@ -2790,6 +3224,8 @@ function renderQuotaMeters(d) {
     srcs ? `Captured${srcs}; no 1-week window reported yet` : 'Waiting for weekly bucket / loadCodeAssist via MITM',
     'purple'
   );
+
+  renderQuotaHistory(d);
 
   const panel = document.getElementById('panel-quota-buckets');
   const listEl = document.getElementById('quota-buckets-list');

@@ -587,6 +587,178 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(q["one_week"]["remaining_pct"], 91.0)
             self.assertEqual(q["tier"]["name"], "Google AI Pro")
 
+    def test_quota_auth_capture_and_active_refresh(self) -> None:
+        import asyncio
+        import io
+        from unittest.mock import patch
+        from frostbyte.mitm_pipeline import MitmPipeline
+        from frostbyte.quota_tracker import load_quota_auth, refresh_antigravity_quota
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data")
+            mitm_dir = tmp_path / "mitm"
+            pipeline = MitmPipeline(mitm_dir=mitm_dir)
+
+            asyncio.run(
+                pipeline.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:generateContent",
+                    method="POST",
+                    headers={
+                        "authorization": "Bearer secret-tok-123",
+                        "content-type": "application/json",
+                        "user-agent": "Antigravity/1.0",
+                    },
+                    raw_text=json.dumps({
+                        "project": "my-proj-42",
+                        "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                    }),
+                )
+            )
+            auth = load_quota_auth(mitm_dir)
+            self.assertEqual(auth["host"], "daily-cloudcode-pa.googleapis.com")
+            self.assertEqual(auth["authorization"], "Bearer secret-tok-123")
+            self.assertEqual(auth["project"], "my-proj-42")
+
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            self.assertTrue(metrics["mitm"]["quota_refresh_available"])
+            self.assertNotIn("secret-tok-123", json.dumps(metrics))
+
+            class _FakeResp:
+                def __init__(self, body: dict) -> None:
+                    self.status = 200
+                    self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+
+                def read(self) -> bytes:
+                    return self._buf.read()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class _FakeOpener:
+                def open(self, req, timeout=6.0):
+                    self.last_url = req.full_url
+                    if "retrieveUserQuotaSummary" in req.full_url:
+                        return _FakeResp({
+                            "groups": [{
+                                "groupName": "Gemini",
+                                "buckets": [{
+                                    "bucketId": "g-5h",
+                                    "displayName": "Gemini 5h",
+                                    "remainingFraction": 0.85,
+                                    "resetTime": "2099-01-01T05:00:00Z",
+                                }],
+                            }]
+                        })
+                    return _FakeResp({"models": {}})
+
+            res = refresh_antigravity_quota(mitm_dir, opener=_FakeOpener())
+            self.assertTrue(res["ok"])
+            self.assertIn("/v1internal:retrieveUserQuotaSummary", res["refreshed_endpoints"])
+            self.assertEqual(res["quota"]["five_hour"]["remaining_pct"], 85.0)
+
+    def test_post_api_quota_refresh_endpoint(self) -> None:
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        from frostbyte.dashboard import make_handler, render_dashboard_html
+        from frostbyte.quota_tracker import save_quota_auth
+
+        self.assertIn("btn-quota-refresh", render_dashboard_html())
+        self.assertIn("/api/quota/refresh", render_dashboard_html())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data")
+            mitm_dir = tmp_path / "mitm"
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quota/refresh", data=b"", method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 409)
+
+                save_quota_auth(mitm_dir, {"host": "daily-cloudcode-pa.googleapis.com", "authorization": "Bearer x"})
+                fake_res = {"ok": True, "quota": {"five_hour": {"remaining_pct": 90.0}}, "refreshed_endpoints": ["/v1internal:retrieveUserQuotaSummary"]}
+                with patch("frostbyte.dashboard.refresh_antigravity_quota", return_value=fake_res):
+                    req2 = urllib.request.Request(f"http://127.0.0.1:{port}/api/quota/refresh", data=b"", method="POST")
+                    with urllib.request.urlopen(req2, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(body["quota"]["five_hour"]["remaining_pct"], 90.0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_quota_history_persists_across_restarts_and_computes_first_hour(self) -> None:
+        from datetime import datetime, timezone
+        from frostbyte.dashboard import render_dashboard_html
+        from frostbyte.quota_tracker import (
+            load_quota_history,
+            save_quota_state,
+            summarize_quota_history,
+        )
+
+        html = render_dashboard_html()
+        for elem_id in ("panel-quota-history", "quota-history-svg", "qh-first-hour", "renderQuotaHistory"):
+            self.assertIn(elem_id, html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = Config(data_dir=tmp_path / "data")
+            mitm_dir = tmp_path / "mitm"
+            reset_at = "2026-12-04T15:00:00+00:00"  # window_start = 10:00:00Z
+
+            # Simulate snapshots across a laptop sleep gap (10:50 -> 11:30)
+            for ts, rem_5h, rem_1w in (
+                ("2026-12-04T10:15:00+00:00", 92.0, 88.0),
+                ("2026-12-04T10:50:00+00:00", 78.0, 87.5),
+                ("2026-12-04T11:30:00+00:00", 72.0, 87.0),
+                ("2026-12-04T12:30:00+00:00", 60.0, 86.0),
+            ):
+                save_quota_state(
+                    mitm_dir,
+                    {
+                        "updated_at": ts,
+                        "five_hour": {"available": True, "remaining_pct": rem_5h, "used_pct": 100.0 - rem_5h, "reset_at": reset_at},
+                        "one_week": {"available": True, "remaining_pct": rem_1w, "used_pct": 100.0 - rem_1w, "reset_at": "2026-12-10T00:00:00Z"},
+                        "tier": {"credits_remaining": None},
+                    },
+                )
+
+            hist = load_quota_history(mitm_dir)
+            self.assertEqual(len(hist), 4)
+
+            now_dt = datetime(2026, 12, 4, 12, 30, 0, tzinfo=timezone.utc)
+            summary = summarize_quota_history(
+                hist,
+                {"five_hour": {"remaining_pct": 60.0, "reset_at": reset_at}},
+                now_ts=now_dt,
+            )
+            self.assertEqual(summary["count"], 4)
+            self.assertTrue(summary["first_hour_after_reset"]["available"])
+            # 100 - 78.0 = 22.0% used in first hour [10:00, 11:00]
+            self.assertEqual(summary["first_hour_after_reset"]["used_pct"], 22.0)
+            self.assertFalse(summary["first_hour_after_reset"]["ongoing"])
+            # Last 1h: 11:30 (72%) -> 12:30 (60%) = 12.0%
+            self.assertEqual(summary["last_1h_used_pct"], 12.0)
+            # 40% used over 2.5h = 16.0%/hr
+            self.assertEqual(summary["since_reset"]["burn_rate_per_hour"], 16.0)
+            # Offline gap detected between 10:50 and 11:30 (40 min)
+            self.assertEqual(summary["points"][2]["gap_minutes"], 40.0)
+
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            self.assertEqual(metrics["mitm"]["quota_history"]["count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

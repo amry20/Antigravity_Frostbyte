@@ -69,6 +69,7 @@ from frostbyte.mitm_telemetry import (
     shape_generation_config,
     shape_helper_generation_config,
 )
+from frostbyte.quota_tracker import save_quota_auth
 from frostbyte.prompt_inspector import (
     PINNED_SYSTEM_FILENAME,
     PROMPT_CATALOG_FILENAME,
@@ -190,6 +191,7 @@ class MitmPipeline:
         self.llm_model_condense_timeout = max(
             1.0, float(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_TIMEOUT", "8.0"))
         )
+        self._quota_auth_cache_key: tuple[str, str, str, str] | None = None
         self.stats = {
             "requests": 0,
             "rewritten": 0,
@@ -335,6 +337,52 @@ class MitmPipeline:
             return SSEUsageCollector(content_encoding=cenc)
         return None
 
+    def _capture_quota_auth(
+        self,
+        *,
+        host: str,
+        headers: dict[str, Any],
+        path: str,
+        raw_text: str,
+    ) -> None:
+        auth_hdr = _header_get(headers, "authorization")
+        if not auth_hdr:
+            return
+        clean_path = path.split("?")[0]
+        path_lower = clean_path.lower()
+        ep_key = ""
+        if "retrieveuserquotasummary" in path_lower:
+            ep_key = "retrieveUserQuotaSummary"
+        elif "fetchavailablemodels" in path_lower:
+            ep_key = "fetchAvailableModels"
+        project = ""
+        if raw_text and raw_text.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("project"), str):
+                    project = parsed["project"].strip()
+            except ValueError:
+                pass
+        cache_key = (host, auth_hdr, project, f"{ep_key}:{clean_path}" if ep_key else "")
+        if cache_key == self._quota_auth_cache_key:
+            return
+        patch: dict[str, Any] = {
+            "host": host,
+            "authorization": auth_hdr,
+        }
+        if project:
+            patch["project"] = project
+        ua = _header_get(headers, "user-agent")
+        if ua:
+            patch["user_agent"] = ua
+        xgac = _header_get(headers, "x-goog-api-client")
+        if xgac:
+            patch["x_goog_api_client"] = xgac
+        if ep_key:
+            patch["endpoints"] = {ep_key: clean_path}
+        save_quota_auth(self._mitm_dir, patch)
+        self._quota_auth_cache_key = cache_key
+
     async def process_request(
         self,
         *,
@@ -350,6 +398,7 @@ class MitmPipeline:
         req_headers = dict(headers) if headers is not None else {}
         if host not in TARGET_HOSTS:
             return outcome
+        self._capture_quota_auth(host=host, headers=req_headers, path=path, raw_text=raw_text)
         path_lower = path.lower()
         is_cfg_path = any(hint in path_lower for hint in CONFIG_PATH_HINTS)
         is_quota_path = any(hint in path_lower for hint in QUOTA_PATH_HINTS)

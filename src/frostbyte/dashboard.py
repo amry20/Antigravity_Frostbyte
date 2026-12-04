@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +18,13 @@ from .ledger import SavingsLedger
 from .mitm_telemetry import is_ide_helper_turn, load_quota_state, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
 from .prompt_inspector import load_prompt_catalog
+from .quota_tracker import (
+    is_quota_stale,
+    load_quota_auth,
+    load_quota_history,
+    refresh_antigravity_quota,
+    summarize_quota_history,
+)
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
@@ -177,6 +186,12 @@ def collect_metrics(
 
     shaping_cfg = load_shaping_config(m_dir)
     quota_state = load_quota_state(m_dir)
+    if not (m_dir / "quota_history.jsonl").is_file():
+        from .quota_tracker import record_quota_history
+        record_quota_history(m_dir, quota_state)
+    quota_history = summarize_quota_history(load_quota_history(m_dir), quota_state)
+    quota_auth = load_quota_auth(m_dir)
+    quota_refresh_available = bool(quota_auth.get("host") and quota_auth.get("authorization"))
     prompt_catalog = load_prompt_catalog(m_dir)
     prompt_strip_turns = sum(1 for ev in usage_events if int(ev.get("stripped_count", 0)) > 0)
     prompt_strip_chars = sum(int(ev.get("stripped_chars", 0)) for ev in usage_events)
@@ -235,6 +250,8 @@ def collect_metrics(
             "recent": list(reversed(mitm_events[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
             "quota": quota_state,
+            "quota_history": quota_history,
+            "quota_refresh_available": quota_refresh_available,
             "prompt_catalog": {
                 **prompt_catalog,
                 "strip_turns": prompt_strip_turns,
@@ -285,6 +302,28 @@ def render_dashboard_html() -> str:
 def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int = 8082):
     """Create a request handler bound to the given Config."""
     m_dir = mitm_dir or (config.data_dir / "mitm")
+    quota_refresh_lock = threading.Lock()
+    last_auto_refresh_ts = [0.0]
+
+    def _maybe_schedule_quota_refresh(payload: dict[str, Any]) -> None:
+        mitm = payload.get("mitm") or {}
+        if not mitm.get("quota_refresh_available"):
+            return
+        if not is_quota_stale(mitm.get("quota"), max_age_seconds=60.0):
+            return
+        now = time.monotonic()
+        with quota_refresh_lock:
+            if now - last_auto_refresh_ts[0] < 30.0:
+                return
+            last_auto_refresh_ts[0] = now
+
+        def _bg() -> None:
+            try:
+                refresh_antigravity_quota(m_dir)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -312,12 +351,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 return
             if path == "/api/metrics":
                 payload = collect_metrics(config, mitm_dir=m_dir, mitm_port=mitm_port)
+                _maybe_schedule_quota_refresh(payload)
                 self._send_json(HTTPStatus.OK, payload)
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path == "/api/quota/refresh":
+                res = refresh_antigravity_quota(m_dir)
+                if res.get("ok"):
+                    self._send_json(HTTPStatus.OK, res)
+                elif res.get("reason") == "no_auth":
+                    self._send_json(HTTPStatus.CONFLICT, res)
+                else:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, res)
+                return
             if path != "/api/shaping":
                 self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
                 return
