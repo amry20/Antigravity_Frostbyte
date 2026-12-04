@@ -1,0 +1,49 @@
+"""Tests for plugin_installer sync and validation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from frostbyte.plugin_installer import check_plugin_sync, install_plugin, validate_plugin_dir
+
+
+def _make_fake_repo(root: Path) -> Path:
+    plugin = root / "plugin"
+    (plugin / "rules").mkdir(parents=True)
+    (plugin / "scripts").mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name": "frostbyte"}', encoding="utf-8")
+    (plugin / "hooks.json").write_text(json.dumps({"PreToolUse": []}), encoding="utf-8")
+    (plugin / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    (plugin / "scripts" / "hook_entry.py").write_text("# entry\n", encoding="utf-8")
+
+    pkg = root / "src" / "frostbyte"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    (pkg / "hook.py").write_text("def run(): return 1\n", encoding="utf-8")
+    return root
+
+
+def test_install_and_sync_clean(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path / "repo")
+    target = tmp_path / "installed"
+    install_plugin(source_root=repo, target_dir=target)
+
+    assert check_plugin_sync(target, source_root=repo) == []
+    assert validate_plugin_dir(target, check_sync=True, source_root=repo) == []
+
+
+def test_detects_plugin_and_pkg_drift(tmp_path: Path) -> None:
+    repo = _make_fake_repo(tmp_path / "repo")
+    target = tmp_path / "installed"
+    install_plugin(source_root=repo, target_dir=target)
+
+    # Modify repo plugin file & pkg file
+    (repo / "plugin" / "rules" / "AGENTS.md").write_text("# Updated Rules\n", encoding="utf-8")
+    (repo / "src" / "frostbyte" / "hook.py").write_text("def run(): return 2\n", encoding="utf-8")
+
+    issues = validate_plugin_dir(target, check_sync=True, source_root=repo)
+    assert len(issues) == 1
+    assert "out of sync" in issues[0]
+    assert "plugin/rules/AGENTS.md" in issues[0]
+    assert "frostbyte/hook.py" in issues[0]

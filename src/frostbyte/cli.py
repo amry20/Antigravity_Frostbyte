@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "doctor":
         target = default_plugin_target_dir()
         installed = target.is_dir()
-        issues = validate_plugin_dir(target) if installed else ["Plugin not yet installed"]
+        issues = validate_plugin_dir(target, check_sync=True) if installed else ["Plugin not yet installed"]
         report = {
             "version": __version__,
             "python": sys.version.split()[0],

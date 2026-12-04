@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -59,7 +60,59 @@ def install_plugin(
     return dest
 
 
-def validate_plugin_dir(plugin_dir: Path) -> list[str]:
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_plugin_sync(plugin_dir: Path, source_root: Path | None = None) -> list[str]:
+    """Check if installed plugin bundle matches repo plugin/ and src/frostbyte/."""
+    repo_root = source_root or find_repo_root()
+    if repo_root is None:
+        return []
+
+    drifted: list[str] = []
+    plugin_src = repo_root / "plugin"
+    for rel in ("plugin.json", "hooks.json", "rules/AGENTS.md", "scripts/hook_entry.py"):
+        src_file = plugin_src / rel
+        dst_file = plugin_dir / rel
+        if not src_file.is_file():
+            continue
+        if not dst_file.is_file() or _file_sha256(src_file) != _file_sha256(dst_file):
+            drifted.append(f"plugin/{rel}")
+
+    pkg_src = repo_root / "src" / "frostbyte"
+    bundled_pkg = plugin_dir / "scripts" / "_pkg" / "frostbyte"
+    if pkg_src.is_dir():
+        if not bundled_pkg.is_dir():
+            drifted.append("scripts/_pkg/frostbyte (missing)")
+        else:
+            for src_file in pkg_src.rglob("*"):
+                if not src_file.is_file():
+                    continue
+                if "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
+                    continue
+                rel_pkg = src_file.relative_to(pkg_src)
+                dst_file = bundled_pkg / rel_pkg
+                if not dst_file.is_file() or _file_sha256(src_file) != _file_sha256(dst_file):
+                    drifted.append(f"frostbyte/{rel_pkg.as_posix()}")
+
+    if not drifted:
+        return []
+    preview = ", ".join(drifted[:5])
+    extra = f" (+{len(drifted) - 5} more)" if len(drifted) > 5 else ""
+    return [f"Plugin out of sync with repo ({len(drifted)} file(s): {preview}{extra}). Run: frostbyte install-plugin"]
+
+
+def validate_plugin_dir(
+    plugin_dir: Path,
+    *,
+    check_sync: bool = False,
+    source_root: Path | None = None,
+) -> list[str]:
     """Validate structural compliance with Antigravity plugin & hook specs."""
     errors: list[str] = []
     for req in ("plugin.json", "hooks.json", "rules/AGENTS.md", "scripts/hook_entry.py"):
@@ -77,4 +130,7 @@ def validate_plugin_dir(plugin_dir: Path) -> list[str]:
                 errors.append("hooks.json must be a non-empty JSON object")
             elif "hooks" in data and isinstance(data["hooks"], list):
                 errors.append("hooks.json uses top-level list under 'hooks'; must be named hook object")
+
+    if check_sync and not errors:
+        errors.extend(check_plugin_sync(plugin_dir, source_root=source_root))
     return errors

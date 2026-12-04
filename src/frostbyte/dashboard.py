@@ -194,7 +194,7 @@ def collect_metrics(
 
     plugin_dir = default_plugin_target_dir()
     plugin_installed = plugin_dir.is_dir()
-    plugin_issues = validate_plugin_dir(plugin_dir) if plugin_installed else ["Not installed"]
+    plugin_issues = validate_plugin_dir(plugin_dir, check_sync=True) if plugin_installed else ["Not installed"]
 
     total_tokens_saved = int(cli_summary.get("total_est_tokens_saved", 0)) + mitm_tokens_saved
 

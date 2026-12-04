@@ -1,6 +1,6 @@
 # AntigravityFrostByte (`frostbyte`) — Project Memory
 
-Diperbarui: 2026-12-04. Status: aktif & teruji (`207/207` pytest pass).
+Diperbarui: 2026-12-04. Status: aktif & teruji (`209/209` pytest pass).
 
 ## Apa ini
 Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** untuk agent Antigravity/Gemini CLI. Tujuan: menahan pertumbuhan token context dengan mengondensasi output tool **sebelum** masuk context, bukan memangkas rules.
