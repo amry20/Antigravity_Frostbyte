@@ -678,8 +678,9 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                     captured["payload"] = json.loads(req.data.decode("utf-8"))
                     return _FakeResp()
 
+            from frostbyte import mitm_pipeline as pipe_mod
             raw_text = "Long assistant output.\n" * 200
-            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_FakeOpener()):
+            with patch.object(pipe_mod.urllib.request, "build_opener", return_value=_FakeOpener()):
                 wrapped = addon._try_llm_model_condense(
                     cache_key="abc123key",
                     raw_text=raw_text,
@@ -893,7 +894,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             # Defaults from _refresh_shaping_config() match default_shaping_config() (flash-lite / 0)
             self.assertEqual(addon.model_condense_llm_model, "gemini-2.5-flash-lite")
             self.assertEqual(addon.model_condense_thinking_budget, 0)
-            with patch.object(addon_mod, "load_shaping_config", return_value={"adaptive_thinking": True, "routine_thinking_level": "low", "routine_thinking_budget": 1024, "thinking_budget_cap": 0, "max_output_tokens_cap": 0}):
+            from frostbyte import mitm_pipeline as pipe_mod
+            with patch.object(pipe_mod, "load_shaping_config", return_value={"adaptive_thinking": True, "routine_thinking_level": "low", "routine_thinking_budget": 1024, "thinking_budget_cap": 0, "max_output_tokens_cap": 0}):
                 addon._refresh_shaping_config(force=True)
             self.assertEqual(addon.model_condense_llm_model, "gemini-2.5-flash-lite")
             self.assertEqual(addon.model_condense_thinking_budget, 0)
@@ -944,13 +946,13 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             flow_a = _make_flow("11111111-1111-1111-1111-111111111111")
             flow_b = _make_flow("22222222-2222-2222-2222-222222222222")
 
-            with patch.object(addon_mod.time, "monotonic", return_value=1_000.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=1_000.0):
                 asyncio.run(addon.request(flow_a))
             key_a = flow_a.metadata["frostbyte_req"]["session_key"]
             addon._last_session_response_ts[key_a] = 1_000.0
 
             # Conversation B responds at t=1700; must NOT overwrite Conversation A's idle timestamp
-            with patch.object(addon_mod.time, "monotonic", return_value=1_700.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=1_700.0):
                 asyncio.run(addon.request(flow_b))
             key_b = flow_b.metadata["frostbyte_req"]["session_key"]
             self.assertNotEqual(key_a, key_b)
@@ -958,13 +960,13 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
             # Returning to Conversation A at t=1705 -> idle=705s >= 600s -> idle_compact triggers!
             flow_a2 = _make_flow("11111111-1111-1111-1111-111111111111")
-            with patch.object(addon_mod.time, "monotonic", return_value=1_705.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=1_705.0):
                 asyncio.run(addon.request(flow_a2))
             self.assertTrue(flow_a2.metadata["frostbyte_req"]["compacted"])
 
             # Returning to Conversation B at t=1705 -> idle=5s < 600s -> idle_compact does NOT trigger!
             flow_b2 = _make_flow("22222222-2222-2222-2222-222222222222")
-            with patch.object(addon_mod.time, "monotonic", return_value=1_705.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=1_705.0):
                 asyncio.run(addon.request(flow_b2))
             self.assertFalse(flow_b2.metadata["frostbyte_req"]["compacted"])
 
@@ -1014,8 +1016,9 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
                 return _FakeOpener()
 
+            from frostbyte import mitm_pipeline as pipe_mod
             # 1) Reject MAX_TOKENS truncated output
-            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("MAX_TOKENS", "Partial summary text " * 15)):
+            with patch.object(pipe_mod.urllib.request, "build_opener", return_value=_make_opener("MAX_TOKENS", "Partial summary text " * 15)):
                 res_trunc = addon._try_llm_model_condense(
                     cache_key="trunc_key_1",
                     raw_text=raw_text,
@@ -1031,7 +1034,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertIsNone(addon.model_summary_store.get("trunc_key_1"))
 
             # 2) Reject corrupted tiny fragment (<4% of 5760 chars) even if finishReason=STOP
-            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", "L2130) ([L2579](file:///d:/x.py#L2579)) vs [`_")):
+            with patch.object(pipe_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", "L2130) ([L2579](file:///d:/x.py#L2579)) vs [`_")):
                 res_frag = addon._try_llm_model_condense(
                     cache_key="frag_key_2",
                     raw_text=raw_text,
@@ -1049,7 +1052,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             # 3) Enforce budget=900 when LLM over-produces (e.g. 1600 chars)
             long_summary = "\n".join(f"- Finding {i}: src/frostbyte/mod_{i}.py updated ({i * 10} chars)." for i in range(30))
             self.assertGreater(len(long_summary), 1200)
-            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", long_summary)):
+            with patch.object(pipe_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", long_summary)):
                 res_over = addon._try_llm_model_condense(
                     cache_key="over_key_3",
                     raw_text=raw_text,
@@ -1127,8 +1130,9 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
 
+            from frostbyte import mitm_pipeline as pipe_mod
             flow1 = _make_flow("33333333-3333-3333-3333-333333333333")
-            with patch.object(addon_mod.time, "monotonic", return_value=100.0), patch.object(addon_mod.time, "time", return_value=1_700_000_000.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
                 asyncio.run(addon1.request(flow1))
                 addon1.response(flow1)
 
@@ -1142,7 +1146,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             addon2.compact_min_chars = 360_000
 
             flow2 = _make_flow("33333333-3333-3333-3333-333333333333")
-            with patch.object(addon_mod.time, "monotonic", return_value=50.0), patch.object(addon_mod.time, "time", return_value=1_700_000_700.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_700.0):
                 asyncio.run(addon2.request(flow2))
             self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
 

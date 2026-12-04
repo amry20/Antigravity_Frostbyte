@@ -1,0 +1,1381 @@
+"""Pure-Python MITM request/response pipeline (mitmproxy-free core)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from frostbyte.hook import record_compaction_epoch
+from frostbyte.mitm_summarizer import (
+    DEFAULT_CALL_ARG_BUDGET,
+    DEFAULT_CALL_ARG_TIER,
+    DEFAULT_COMPACT_KEEP_RECENT_TURNS,
+    DEFAULT_COMPACT_MIN_CHARS,
+    DEFAULT_COMPACT_MIN_MESSAGES,
+    DEFAULT_COMPACT_SUMMARY_BUDGET,
+    DEFAULT_EXTEND_FORCE_CHARS,
+    DEFAULT_EXTEND_MIN,
+    DEFAULT_EXTEND_MIN_CHARS,
+    DEFAULT_HELPER_MAX_BYTES,
+    DEFAULT_MIN_CHARS,
+    DEFAULT_MIN_MESSAGES,
+    DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
+    DEFAULT_MODEL_CONDENSE_BUDGET,
+    DEFAULT_MODEL_CONDENSE_MIN_CHARS,
+    DEFAULT_RESPONSE_BUDGET,
+    DEFAULT_TAIL_EAGER_MIN_CHARS,
+    DEFAULT_TAIL_KEEP,
+    FrozenPrefixStore,
+    ModelSummaryStore,
+    PrefixRewriter,
+    build_llm_compaction_pair,
+    build_llm_compaction_prompt,
+    build_model_reply_condense_prompt,
+    checkpoint_max_bytes_for_model,
+    compact_checkpoint_contents,
+    condense_helper_contents,
+    condense_model_reply_deterministic,
+    find_condensable_model_parts,
+    measure_contents_breakdown,
+    wrap_condensed_model_reply,
+)
+from frostbyte.mitm_telemetry import (
+    SHAPING_CONFIG_FILENAME,
+    SSEUsageCollector,
+    classify_turn_kind,
+    default_shaping_config,
+    extract_antigravity_quota,
+    guard_native_checkpoint_request,
+    hash_context_config,
+    hash_context_parts,
+    inspect_generation_config,
+    is_ide_helper_turn,
+    load_quota_state,
+    load_shaping_config,
+    merge_quota_state,
+    rewrite_native_checkpoint_config,
+    save_quota_state,
+    shape_generation_config,
+    shape_helper_generation_config,
+)
+from frostbyte.prompt_inspector import (
+    PINNED_SYSTEM_FILENAME,
+    PROMPT_CATALOG_FILENAME,
+    PinnedSystemStore,
+    PromptCatalogStore,
+    compute_context_diff,
+    extract_session_pin_key,
+    inspect_prompt_components,
+    relocate_dynamic_system_blocks,
+    strip_prompt_components,
+)
+
+TARGET_HOSTS = {
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+}
+# RPC paths that carry conversation history (Antigravity/CloudCode uses
+# v1internal:generateContent / :streamGenerateContent on cloudcode-pa hosts).
+CONTENT_PATH_HINTS = ("generatecontent", "sendmessage")
+# CloudCode / AICode config endpoints that may carry native checkpointer limits.
+CONFIG_PATH_HINTS = ("fetchavailablemodels", "listexperiments", "loadcodeassist", "fetchconfig")
+# CloudCode endpoints that expose Antigravity quota, model limits, or tier credits.
+QUOTA_PATH_HINTS = ("retrieveuserquotasummary", "fetchavailablemodels", "loadcodeassist")
+
+
+from frostbyte.state_store import (
+    append_jsonl as _state_append_jsonl,
+    atomic_write_json as _state_atomic_write_json,
+    read_json_dict as _state_read_json_dict,
+    resolve_mitm_dir as _data_dir,
+)
+
+
+
+
+def _header_get(headers: Mapping[str, str], name: str, default: str = "") -> str:
+    """Case-insensitive header lookup for plain dicts and mitmproxy Headers."""
+    direct = headers.get(name)
+    if direct is not None:
+        return str(direct)
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v)
+    return default
+
+
+@dataclass
+class RequestOutcome:
+    rewritten_text: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ResponseOutcome:
+    rewritten_text: str | None = None
+    usage_entry: dict[str, Any] | None = None
+
+
+class MitmPipeline:
+    def __init__(self, mitm_dir: Path | None = None) -> None:
+        d = mitm_dir if mitm_dir is not None else _data_dir()
+        self._mitm_dir = d
+        self._last_session_response_ts: dict[tuple[str, ...], float] = {}
+        self._session_activity_path = d / "session_activity.json"
+        self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
+        self.model_summary_store = ModelSummaryStore(d / "model_summaries.json", max_entries=2048)
+        self.rewriter = PrefixRewriter(
+            FrozenPrefixStore(d / "frozen_prefixes.json"),
+            compact_store=FrozenPrefixStore(d / "compact_epochs.json", max_entries=32),
+            model_summary_store=self.model_summary_store,
+            tail_keep=int(os.environ.get("FROSTBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
+            min_messages=int(os.environ.get("FROSTBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
+            min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
+            extend_min=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN", DEFAULT_EXTEND_MIN)),
+            extend_min_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_MIN_CHARS", DEFAULT_EXTEND_MIN_CHARS)),
+            extend_force_chars=int(os.environ.get("FROSTBYTE_MITM_EXTEND_FORCE_CHARS", DEFAULT_EXTEND_FORCE_CHARS)),
+            response_budget=int(os.environ.get("FROSTBYTE_MITM_RESPONSE_BUDGET", DEFAULT_RESPONSE_BUDGET)),
+            call_arg_budget=int(os.environ.get("FROSTBYTE_MITM_CALL_ARG_BUDGET", DEFAULT_CALL_ARG_BUDGET)),
+            call_arg_tier=os.environ.get("FROSTBYTE_MITM_CALL_ARG_TIER", DEFAULT_CALL_ARG_TIER),
+            tail_eager_min_chars=int(
+                os.environ.get("FROSTBYTE_MITM_TAIL_EAGER_MIN_CHARS", DEFAULT_TAIL_EAGER_MIN_CHARS)
+            ),
+            presend_condense_min_chars=int(
+                os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000")
+            ),
+            tail_read_dedup=os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
+            in {"1", "true", "yes", "on"},
+            min_rewrite_savings_chars=int(
+                os.environ.get("FROSTBYTE_MITM_MIN_REWRITE_SAVINGS_CHARS", DEFAULT_MIN_REWRITE_SAVINGS_CHARS)
+            ),
+        )
+        self.ledger_path = d / "ledger.jsonl"
+        self.usage_path = d / "usage.jsonl"
+        self._shaping_defaults = default_shaping_config()
+        self._shaping_cfg_path = d / SHAPING_CONFIG_FILENAME
+        self._shaping_cfg_mtime: float = -1.0
+        self.prompt_catalog = PromptCatalogStore(d / PROMPT_CATALOG_FILENAME)
+        self.pinned_system_store = PinnedSystemStore(d / PINNED_SYSTEM_FILENAME, max_entries=64)
+        self._prev_ctx_snap: dict[str, Any] | None = None
+        self._refresh_shaping_config(force=True)
+        self._shaping_disabled_reason = ""
+        self._compact_disabled_reason = ""
+        self._helper_disabled_reason = ""
+        self._helper_shaping_disabled_reason = ""
+        self._strip_disabled_reason = ""
+        self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
+        self.helper_thinking_shape = (
+            os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._llm_compact_lock = threading.Lock()
+        self._llm_compact_done: set[str] = set()
+        self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "6.0")))
+        self._model_condense_lock = threading.Lock()
+        self._model_condense_done: set[str] = set()
+        self.llm_model_condense_timeout = max(
+            1.0, float(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_TIMEOUT", "8.0"))
+        )
+        self.stats = {
+            "requests": 0,
+            "rewritten": 0,
+            "frozen_hits": 0,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "frozen_chars_saved": 0,
+            "tail_rewrites": 0,
+            "tail_chars_saved": 0,
+            "compactions": 0,
+            "compact_chars_saved": 0,
+            "native_checkpoint_rewrites": 0,
+            "prompt_strips": 0,
+            "prompt_strip_chars_saved": 0,
+        }
+
+    def _refresh_shaping_config(self, *, force: bool = False) -> None:
+        try:
+            mtime = self._shaping_cfg_path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        if not force and mtime == self._shaping_cfg_mtime:
+            return
+        self._shaping_cfg_mtime = mtime
+        cfg = load_shaping_config(self._mitm_dir, defaults=self._shaping_defaults)
+        self.adaptive_thinking = bool(cfg["adaptive_thinking"])
+        self.routine_thinking_level = str(cfg["routine_thinking_level"])
+        self.routine_thinking_budget = int(cfg["routine_thinking_budget"])
+        self.thinking_budget_cap = int(cfg["thinking_budget_cap"])
+        self.max_output_tokens_cap = int(cfg["max_output_tokens_cap"])
+        self.auto_compact = bool(cfg.get("auto_compact", False))
+        self.drop_old_thoughts = bool(cfg.get("drop_old_thoughts", True))
+        self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
+        self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
+        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
+        self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
+        self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
+        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
+        self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
+        self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
+        self.compact_keep_recent_turns = int(
+            cfg.get("compact_keep_recent_turns", DEFAULT_COMPACT_KEEP_RECENT_TURNS)
+        )
+        self.native_checkpoint_max_tokens = int(cfg.get("native_checkpoint_max_tokens", 0))
+        self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
+        self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
+        self.native_checkpoint_thinking = str(cfg.get("native_checkpoint_thinking", "off") or "off").strip().lower()
+        new_disabled = list(cfg.get("disabled_prompt_components") or [])
+        new_minify = bool(cfg.get("minify_tool_schemas", False))
+        new_compact_manifests = bool(cfg.get("compact_manifests", False))
+        new_td_max = int(cfg.get("tool_desc_max_chars", 120))
+        if (
+            getattr(self, "disabled_prompt_components", None) != new_disabled
+            or getattr(self, "minify_tool_schemas", None) != new_minify
+            or getattr(self, "compact_manifests", None) != new_compact_manifests
+            or getattr(self, "tool_desc_max_chars", None) != new_td_max
+        ):
+            self._strip_disabled_reason = ""
+        self.disabled_prompt_components = new_disabled
+        self.minify_tool_schemas = new_minify
+        self.compact_manifests = new_compact_manifests
+        self.tool_desc_max_chars = new_td_max
+        self.rewriter.presend_condense_min_chars = max(0, int(cfg.get("presend_condense_min_chars", 8000)))
+        self.rewriter.tail_read_dedup = bool(cfg.get("tail_read_dedup", True))
+        self.model_condense_enabled = bool(cfg.get("model_condense_enabled", True))
+        self.model_condense_min_chars = max(
+            0, int(cfg.get("model_condense_min_chars", DEFAULT_MODEL_CONDENSE_MIN_CHARS))
+        )
+        self.model_condense_budget = max(
+            300, int(cfg.get("model_condense_budget", DEFAULT_MODEL_CONDENSE_BUDGET))
+        )
+        self.model_condense_mode = str(cfg.get("model_condense_mode") or "llm_fallback")
+        self.model_condense_llm_model = str(cfg.get("model_condense_llm_model") or "gemini-2.5-flash-lite")
+        self.model_condense_thinking_budget = max(0, int(cfg.get("model_condense_thinking_budget", 0)))
+        self.rewriter.model_condense_min_chars = self.model_condense_min_chars if self.model_condense_enabled else 0
+        self.rewriter.model_condense_budget = self.model_condense_budget
+        self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
+        self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
+
+    def _append_jsonl(self, path: Path, entry: dict) -> None:
+        _state_append_jsonl(path, entry)
+
+    def _record(self, entry: dict) -> None:
+        self._append_jsonl(self.ledger_path, entry)
+
+    def _record_usage(self, entry: dict) -> None:
+        self._append_jsonl(self.usage_path, entry)
+
+    def _load_session_activity(self) -> dict[tuple[str, ...], float]:
+        out: dict[tuple[str, ...], float] = {}
+        raw = _state_read_json_dict(self._session_activity_path)
+        if raw is None:
+            return out
+        for k_raw, ts in raw.items():
+            if not isinstance(ts, (int, float)):
+                continue
+            try:
+                parsed = json.loads(k_raw)
+                if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                    out[tuple(parsed)] = float(ts)
+            except Exception:
+                continue
+        return out
+
+    def _save_session_activity(self) -> None:
+        try:
+            items = sorted(self._last_session_response_wall.items(), key=lambda kv: kv[1], reverse=True)[:128]
+            payload = {json.dumps(list(k), ensure_ascii=False): v for k, v in items}
+            _state_atomic_write_json(self._session_activity_path, payload, separators=(",", ":"))
+        except OSError:
+            pass
+
+    def _log_debug(self, msg: str) -> None:
+        try:
+            dbg = self._mitm_dir / "debug.jsonl"
+            dbg.parent.mkdir(parents=True, exist_ok=True)
+            with dbg.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        except OSError:
+            pass
+
+    def _debug_req(self, method: str, host: str, path: str, msg: str) -> None:
+        self._log_debug(f"{method} {host}{path.split('?')[0][:60]} :: {msg}")
+
+    def log_seen_path(self, method: str, host: str, path: str) -> None:
+        """Log every request host+path for diagnostics (small, append-only)."""
+        try:
+            seen = self._mitm_dir / "seen_paths.jsonl"
+            seen.parent.mkdir(parents=True, exist_ok=True)
+            with seen.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%H:%M:%S')} {method} {host}{path.split('?')[0]}\n")
+        except OSError:
+            pass
+
+    def should_stream_response(
+        self, req_meta: dict[str, Any] | None, headers: Mapping[str, str]
+    ) -> SSEUsageCollector | None:
+        if not isinstance(req_meta, dict):
+            return None
+        ctype = _header_get(headers, "content-type").lower()
+        cenc = _header_get(headers, "content-encoding")
+        if "text/event-stream" in ctype or "streamgeneratecontent" in req_meta["path"].lower():
+            return SSEUsageCollector(content_encoding=cenc)
+        return None
+
+    async def process_request(
+        self,
+        *,
+        host: str,
+        path: str,
+        method: str = "POST",
+        pretty_url: str = "",
+        headers: Mapping[str, str] | None = None,
+        raw_text: str = "",
+        raw_bytes_len: int | None = None,
+    ) -> RequestOutcome:
+        outcome = RequestOutcome()
+        req_headers = dict(headers) if headers is not None else {}
+        if host not in TARGET_HOSTS:
+            return outcome
+        path_lower = path.lower()
+        is_cfg_path = any(hint in path_lower for hint in CONFIG_PATH_HINTS)
+        is_quota_path = any(hint in path_lower for hint in QUOTA_PATH_HINTS)
+        if is_cfg_path or is_quota_path:
+            if is_quota_path:
+                outcome.metadata["frostbyte_quota_endpoint"] = path.split("?")[0]
+            if is_cfg_path:
+                self._refresh_shaping_config()
+                if self.compactor_priority not in {"frostbyte_only", "off"} and (
+                    self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model
+                ):
+                    outcome.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
+            return outcome
+        if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
+            return outcome
+        ctype = _header_get(req_headers, "content-type")
+        raw_len = raw_bytes_len if raw_bytes_len is not None else len(raw_text.encode("utf-8", errors="replace"))
+        self._debug_req(method, host, path, f"matched host+path ctype={ctype!r} len={raw_len}")
+        if "json" not in ctype.lower():
+            if not (not ctype.strip() and raw_text.lstrip().startswith("{")):
+                return outcome
+        try:
+            body = json.loads(raw_text)
+        except (ValueError, UnicodeDecodeError) as e:
+            self._debug_req(method, host, path, f"json parse failed: {e}")
+            return outcome
+        if not isinstance(body, dict):
+            self._debug_req(method, host, path, f"body not dict: {type(body)}")
+            return outcome
+        self._debug_req(method, host, path, f"body keys: {sorted(body.keys())[:15]}")
+        # Antigravity/CloudCode wraps the payload under `request` (per 9router
+        # src/mitm: format detection via body.request.contents); Gemini API
+        # puts contents at top level. Support both.
+        wrapper = body.get("request") if isinstance(body.get("request"), dict) else body
+        contents = wrapper.get("contents")
+        req_bytes = raw_len
+        self._debug_req(method, host, path, f"wrapper={'request' if wrapper is not body else 'top'} contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'} bytes={req_bytes}")
+        if not isinstance(contents, list) or not contents:
+            return outcome
+
+        self._refresh_shaping_config()
+        gen_cfg_before = inspect_generation_config(wrapper)
+        cp_guard = guard_native_checkpoint_request(
+            body,
+            wrapper,
+            contents,
+            target_model=self.native_checkpoint_model or self.compact_llm_model,
+            thinking_mode=self.native_checkpoint_thinking,
+        )
+        model_forced = bool(cp_guard["forced"])
+        is_checkpoint = bool(cp_guard["is_checkpoint"])
+        model_name = str(cp_guard["model"] or body.get("model") or wrapper.get("model") or "")
+        gen_cfg_post_guard = inspect_generation_config(wrapper) if is_checkpoint else gen_cfg_before
+        checkpoint_shaped = is_checkpoint and (
+            gen_cfg_post_guard["thinking_level"] != gen_cfg_before["thinking_level"]
+            or gen_cfg_post_guard["thinking_budget"] != gen_cfg_before["thinking_budget"]
+        )
+        if is_checkpoint:
+            if model_forced:
+                self._debug_req(
+                    method, host, path,
+                    f"NATIVE-CHECKPOINT-GUARD forced model {cp_guard['orig_model']!r} -> {model_name!r}",
+                )
+            elif checkpoint_shaped:
+                self._debug_req(
+                    method, host, path,
+                    f"NATIVE-CHECKPOINT-GUARD shaped thinking model={model_name or '-'!r} "
+                    f"tl={gen_cfg_before['thinking_level']}->{gen_cfg_post_guard['thinking_level']}",
+                )
+            else:
+                self._debug_req(method, host, path, f"NATIVE-CHECKPOINT-CALL model={model_name or '-'!r} (ok)")
+        is_helper = is_ide_helper_turn(len(contents), model_name, gen_cfg_post_guard["thinking_level"])
+        self._debug_req(
+            method, host, path,
+            f"model={model_name or '-'} helper={is_helper} checkpoint={is_checkpoint} gen_cfg keys={gen_cfg_before['keys']} "
+            f"tb={gen_cfg_before['thinking_budget']} tl={gen_cfg_before['thinking_level']} "
+            f"maxOut={gen_cfg_before['max_output_tokens']}",
+        )
+        if is_helper or is_checkpoint:
+            if is_checkpoint and (
+                "2.5" in model_name or "2-5" in model_name or self.native_checkpoint_thinking == "off"
+            ):
+                shaping = {
+                    "shaped": checkpoint_shaped,
+                    "turn_kind": "checkpoint",
+                    "reason": (
+                        f"checkpointThinking:{gen_cfg_before['thinking_level'] or 'NONE'}->"
+                        f"{gen_cfg_post_guard['thinking_level'] or 'OFF'}"
+                        if checkpoint_shaped
+                        else ""
+                    ),
+                    "thinking_budget": gen_cfg_post_guard["thinking_budget"],
+                    "thinking_level": gen_cfg_post_guard["thinking_level"],
+                    "max_output_tokens": gen_cfg_post_guard["max_output_tokens"],
+                }
+            elif self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
+                shaping = shape_helper_generation_config(wrapper)
+                if checkpoint_shaped and not shaping["shaped"]:
+                    shaping["shaped"] = True
+                    shaping["reason"] = f"checkpointThinking->{gen_cfg_post_guard['thinking_level'] or 'LOW'}"
+                if shaping["shaped"]:
+                    self._debug_req(method, host, path, f"{'checkpoint' if is_checkpoint else 'helper'} budget shaped ({model_name or '-'}): {shaping['reason']}")
+            else:
+                shaping = {
+                    "shaped": checkpoint_shaped,
+                    "turn_kind": "checkpoint" if is_checkpoint else "helper",
+                    "reason": self._helper_shaping_disabled_reason,
+                    "thinking_budget": gen_cfg_post_guard["thinking_budget"],
+                    "thinking_level": gen_cfg_post_guard["thinking_level"],
+                    "max_output_tokens": gen_cfg_post_guard["max_output_tokens"],
+                }
+            if is_checkpoint:
+                shaping["turn_kind"] = "checkpoint"
+        elif self._shaping_disabled_reason:
+            shaping = {
+                "shaped": False,
+                "turn_kind": classify_turn_kind(contents),
+                "reason": self._shaping_disabled_reason,
+                "thinking_budget": gen_cfg_before["thinking_budget"],
+                "thinking_level": gen_cfg_before["thinking_level"],
+                "max_output_tokens": gen_cfg_before["max_output_tokens"],
+            }
+        else:
+            shaping = shape_generation_config(
+                wrapper,
+                contents,
+                adaptive_thinking=self.adaptive_thinking,
+                routine_thinking_budget=self.routine_thinking_budget,
+                routine_thinking_level=self.routine_thinking_level,
+                thinking_budget_cap=self.thinking_budget_cap,
+                max_output_tokens_cap=self.max_output_tokens_cap,
+            )
+            if shaping["shaped"]:
+                self._debug_req(method, host, path, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
+
+        strip_res: dict[str, Any] = {
+            "stripped": False,
+            "stripped_ids": [],
+            "minified_tools": 0,
+            "compacted_manifests": 0,
+            "chars_removed": 0,
+            "est_tokens_removed": 0,
+        }
+        if not is_helper and not is_checkpoint:
+            raw_parts = hash_context_parts(wrapper)
+            raw_catalog = inspect_prompt_components(wrapper, contents)
+            if (
+                self.disabled_prompt_components
+                or self.minify_tool_schemas
+                or self.compact_manifests
+            ) and not self._strip_disabled_reason:
+                strip_res = strip_prompt_components(
+                    wrapper,
+                    contents,
+                    disabled_ids=self.disabled_prompt_components,
+                    minify_tool_schemas=self.minify_tool_schemas,
+                    tool_desc_max_chars=self.tool_desc_max_chars,
+                    compact_manifests=self.compact_manifests,
+                )
+                if strip_res["stripped"]:
+                    self.stats["prompt_strips"] += 1
+                    self.stats["prompt_strip_chars_saved"] += int(strip_res["chars_removed"])
+                    self._debug_req(
+                        method, host, path,
+                        f"PROMPT-STRIP removed={len(strip_res['stripped_ids'])} "
+                        f"minified={strip_res.get('minified_tools', 0)} "
+                        f"manifests={strip_res.get('compacted_manifests', 0)} "
+                        f"(-{strip_res['chars_removed']} chars): {strip_res['stripped_ids'][:6]}",
+                    )
+
+            reloc_res = {"relocated": False, "removed_chars": 0, "tags": []}
+            if self.relocate_dynamic_sys_tags and not self._strip_disabled_reason:
+                reloc_res = relocate_dynamic_system_blocks(wrapper, contents, relocate_to_tail=False)
+                if reloc_res["relocated"]:
+                    self._debug_req(
+                        method, host, path,
+                        f"SYS-RELOCATED tags={reloc_res['tags']} "
+                        f"(-{reloc_res['removed_chars']} sys chars -> tail={reloc_res.get('appended_to_tail')})",
+                    )
+
+        system_pinned_restored = False
+        if not is_helper and not is_checkpoint and self.pin_system_instruction:
+            strip_sig = [
+                sorted(self.disabled_prompt_components),
+                bool(self.minify_tool_schemas),
+                bool(self.compact_manifests),
+                int(self.tool_desc_max_chars),
+                bool(self.relocate_dynamic_sys_tags),
+            ]
+            pin_res = self.pinned_system_store.reconcile(wrapper, contents, strip_sig=strip_sig)
+            if pin_res["action"] == "restored":
+                system_pinned_restored = True
+                self._debug_req(
+                    method, host, path,
+                    f"SYS-PIN restored session={pin_res['session_key'][:24]} "
+                    f"sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']} (non-structural drift)",
+                )
+            elif pin_res["action"] == "refreshed":
+                self._debug_req(
+                    method, host, path,
+                    f"SYS-PIN refreshed session={pin_res['session_key'][:24]} "
+                    f"changed={pin_res['changed_groups']} sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']}",
+                )
+
+        context_config_hash = hash_context_config(wrapper)
+        context_parts = hash_context_parts(wrapper)
+        if not is_helper and not is_checkpoint:
+            eff_catalog = (
+                inspect_prompt_components(wrapper, contents)
+                if (strip_res["stripped"] or reloc_res["relocated"] or system_pinned_restored)
+                else raw_catalog
+            )
+            self._prev_ctx_snap, diff_event = compute_context_diff(
+                self._prev_ctx_snap,
+                wrapper,
+                eff_catalog,
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                model=model_name,
+            )
+            if diff_event:
+                self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
+            self.prompt_catalog.observe(
+                raw_catalog,
+                model=model_name,
+                raw_sys_hash=raw_parts["sys_hash"],
+                raw_tools_hash=raw_parts["tools_hash"],
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                chars_removed=int(strip_res["chars_removed"]),
+                disabled_ids=self.disabled_prompt_components,
+                cache_diff=diff_event,
+            )
+        cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
+        compacted_applied = False
+        compact_boundary = 0
+        breakdown = (
+            measure_contents_breakdown(contents)
+            if not is_helper and not is_checkpoint
+            else {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
+        )
+
+        helper_condensed = False
+        if is_checkpoint:
+            rewritten_applied = False
+            record_compaction_epoch(self._mitm_dir.parent / "cache")
+            cp_limit = checkpoint_max_bytes_for_model(model_name)
+            if req_bytes > cp_limit:
+                raw_contents_bytes = len(json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                overhead_bytes = max(0, req_bytes - raw_contents_bytes)
+                cp_target = max(120_000, cp_limit - overhead_bytes)
+                cp_res = compact_checkpoint_contents(
+                    contents,
+                    max_bytes=cp_target,
+                    strip_thought_signatures="gemini-2.5" in model_name.lower(),
+                )
+                if cp_res["changed"]:
+                    wrapper["contents"] = cp_res["contents"]
+                    breakdown = measure_contents_breakdown(cp_res["contents"])
+                    rewritten_applied = True
+                    compacted_applied = True
+                    compact_boundary = int(cp_res.get("boundary", 0))
+                    outcome.metadata["frostbyte_mitm"] = True
+                    self._debug_req(
+                        method, host, path,
+                        f"NATIVE-CHECKPOINT-COMPACT ({model_name or '-'}): "
+                        f"n={len(contents)}->{len(cp_res['contents'])}, "
+                        f"{cp_res['raw_chars']}->{cp_res['out_chars']} chars "
+                        f"(req_bytes={req_bytes}, limit={cp_limit})",
+                    )
+            if not rewritten_applied:
+                self._debug_req(method, host, path, f"skipped (native checkpoint, n={len(contents)}, bytes={req_bytes})")
+        elif is_helper:
+            rewritten_applied = False
+            if self.helper_max_bytes > 0 and not self._helper_disabled_reason:
+                new_contents, h_raw, h_out = condense_helper_contents(
+                    contents, max_bytes=self.helper_max_bytes
+                )
+                if h_raw > h_out:
+                    wrapper["contents"] = new_contents
+                    rewritten_applied = True
+                    helper_condensed = True
+                    outcome.metadata["frostbyte_mitm"] = True
+                    self.stats["requests"] += 1
+                    self.stats["rewritten"] += 1
+                    self.stats["raw_chars"] += h_raw
+                    self.stats["out_chars"] += h_out
+                    self._debug_req(method, host, path, f"condensed helper ({model_name or '-'}): {h_raw}->{h_out} chars")
+                    self._record({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "host": host,
+                        "path": path.split("?")[0],
+                        "messages": len(contents),
+                        "boundary": 0,
+                        "fresh": False,
+                        "extended": False,
+                        "raw_chars": h_raw,
+                        "out_chars": h_out,
+                        "prefix_saved_chars": 0,
+                        "tail_rewritten": False,
+                        "tail_raw_chars": 0,
+                        "tail_out_chars": 0,
+                        "legacy_latest_restored": False,
+                        "context_config_hash": context_config_hash,
+                        "thought_signature_chars": 0,
+                        "thought_signature_count": 0,
+                        "thought_text_chars": 0,
+                        "compacted": False,
+                        "compact_fresh": False,
+                        "compact_extended": False,
+                        "compact_boundary": 0,
+                        "compact_raw_chars": 0,
+                        "compact_out_chars": 0,
+                        "helper_condensed": True,
+                    })
+            if not rewritten_applied:
+                self._debug_req(method, host, path, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
+        else:
+            priority = self.compactor_priority
+            auto_compact_active = (
+                bool(self.auto_compact)
+                and not self._compact_disabled_reason
+                and priority not in {"native_only", "off"}
+            )
+            eff_min_messages = (
+                max(self.compact_min_messages, 80) if priority == "native_first" else self.compact_min_messages
+            )
+            eff_min_chars = (
+                max(self.compact_min_chars, 240_000) if priority == "native_first" else self.compact_min_chars
+            )
+            if (
+                self.model_condense_enabled
+                and self.model_condense_min_chars > 0
+                and self.model_condense_mode == "llm_fallback"
+                and len(contents) >= 3
+            ):
+                cand_items = find_condensable_model_parts(
+                    contents,
+                    min_chars=self.model_condense_min_chars,
+                    budget=self.model_condense_budget,
+                    model_summary_store=self.rewriter.model_summary_store,
+                )
+                for item in cand_items:
+                    await asyncio.to_thread(
+                        self._try_llm_model_condense,
+                        cache_key=item["cache_key"],
+                        raw_text=item["raw_text"],
+                        prev_user_text=item["prev_user_text"],
+                        upstream_url=pretty_url,
+                        headers=req_headers,
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                        model=self.model_condense_llm_model,
+                        budget=self.model_condense_budget,
+                        thinking_budget=self.model_condense_thinking_budget,
+                    )
+            base_prefix_chars = (
+                len(json.dumps(wrapper.get("systemInstruction"), ensure_ascii=False, separators=(",", ":")))
+                if wrapper.get("systemInstruction") is not None
+                else 0
+            ) + (
+                len(json.dumps(wrapper.get("tools"), ensure_ascii=False, separators=(",", ":")))
+                if wrapper.get("tools") is not None
+                else 0
+            )
+            conv_pin_key = extract_session_pin_key(wrapper, contents)
+            session_key: tuple[str, ...] = (
+                (conv_pin_key, model_name, context_config_hash)
+                if conv_pin_key
+                else (model_name, context_config_hash)
+            )
+            last_resp_mono = self._last_session_response_ts.get(session_key)
+            if last_resp_mono is not None:
+                idle_seconds = max(0.0, time.monotonic() - last_resp_mono)
+            else:
+                last_resp_wall = self._last_session_response_wall.get(session_key)
+                idle_seconds = max(0.0, time.time() - last_resp_wall) if last_resp_wall is not None else None
+            result = self.rewriter.apply(
+                contents,
+                auto_compact=auto_compact_active,
+                model=model_name,
+                context_config_hash=context_config_hash,
+                compact_min_messages=eff_min_messages,
+                compact_min_chars=eff_min_chars,
+                compact_summary_budget=self.compact_summary_budget,
+                compact_keep_recent_turns=self.compact_keep_recent_turns,
+                drop_old_thoughts=self.drop_old_thoughts,
+                base_prefix_chars=base_prefix_chars,
+                idle_seconds=idle_seconds,
+                idle_compact_ttl_sec=self.idle_compact_ttl_sec,
+                idle_compact_min_chars=self.idle_compact_min_chars,
+            )
+            if result.get("idle_compacted") and idle_seconds is not None:
+                self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
+            rewritten_applied = not result.get("skipped")
+            if not rewritten_applied:
+                self._debug_req(method, host, path, f"skipped (n={result.get('messages')}, bytes={req_bytes})")
+            else:
+                self.stats["requests"] += 1
+                raw_chars, out_chars = result["raw_chars"], result["out_chars"]
+                prefix_saved_chars = int(result.get("prefix_saved_chars", 0))
+                compacted_applied = bool(result.get("compacted"))
+                compact_boundary = int(result.get("compact_boundary", 0))
+                compact_fresh = bool(result.get("compact_fresh"))
+                compact_extended = bool(result.get("compact_extended"))
+                compact_raw_chars = int(result.get("compact_raw_chars", 0))
+                compact_out_chars = int(result.get("compact_out_chars", 0))
+                epoch_key = result.get("compact_epoch_key")
+                if (
+                    (compact_fresh or compact_extended)
+                    and isinstance(epoch_key, str)
+                    and epoch_key
+                    and self.compact_mode == "llm_fallback"
+                ):
+                    delta_start = int(result.get("compact_delta_start", 0))
+                    prior_summary = str(result.get("compact_prior_summary", "") or "")
+                    llm_res = await asyncio.to_thread(
+                        self._try_llm_compact,
+                        epoch_key=epoch_key,
+                        target=compact_boundary,
+                        segment=list(contents[delta_start:compact_boundary]),
+                        raw_segment=list(contents[:compact_boundary]),
+                        prior_summary=prior_summary or None,
+                        upstream_url=pretty_url,
+                        headers=req_headers,
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                        model=self.compact_llm_model,
+                        budget=self.compact_summary_budget,
+                        single_user_message=(int(result.get("compact_pair_len", 2)) == 1),
+                    )
+                    if llm_res is not None:
+                        llm_pair, llm_stats = llm_res
+                        compact_out_chars = int(llm_stats["out_chars"])
+                        out_chars = (
+                            max(0, compact_out_chars - int(result.get("compact_prev_out", 0)))
+                            + int(result.get("suffix_out_chars", 0))
+                        )
+                        prefix_saved_chars = (
+                            max(0, compact_raw_chars - compact_out_chars)
+                            + int(result.get("suffix_saved_chars", 0))
+                        )
+                        tail_msgs = list(result["contents"][int(result.get("compact_pair_len", 2)):])
+                        result["contents"] = llm_pair + tail_msgs
+                        result["out_chars"] = out_chars
+                        result["compact_out_chars"] = compact_out_chars
+                        result["prefix_saved_chars"] = prefix_saved_chars
+                if result["fresh"] or result["extended"]:
+                    self.stats["rewritten"] += 1
+                    self.stats["raw_chars"] += raw_chars
+                    self.stats["out_chars"] += out_chars
+                elif result["boundary"] > 0:
+                    self.stats["frozen_hits"] += 1
+                    self.stats["frozen_chars_saved"] += prefix_saved_chars
+                raw_sig_chars = breakdown["thought_signature_chars"]
+                breakdown = measure_contents_breakdown(result["contents"])
+                if compact_fresh or compact_extended:
+                    record_compaction_epoch(self._mitm_dir.parent / "cache")
+                    self.stats["compactions"] += 1
+                    self.stats["compact_chars_saved"] += max(0, raw_chars - out_chars)
+                    self._debug_req(
+                        method, host, path,
+                        f"AUTO-COMPACT epoch boundary={compact_boundary} "
+                        f"({compact_raw_chars}->{compact_out_chars} chars, "
+                        f"sigs={raw_sig_chars}c->out={breakdown['thought_signature_chars']}c)",
+                    )
+                if result.get("tail_rewritten"):
+                    self.stats["tail_rewrites"] += 1
+                    self.stats["tail_chars_saved"] += result["tail_raw_chars"] - result["tail_out_chars"]
+                if result.get("thoughts_dropped"):
+                    self._debug_req(
+                        method, host, path,
+                        f"THOUGHTS-DROPPED saved={result.get('thoughts_dropped_chars', 0)}c",
+                    )
+
+                self._record({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "host": host,
+                    "path": path.split("?")[0],
+                    "messages": result["messages"],
+                    "boundary": result["boundary"],
+                    "fresh": result["fresh"],
+                    "extended": result["extended"],
+                    "raw_chars": raw_chars,
+                    "out_chars": out_chars,
+                    "prefix_saved_chars": prefix_saved_chars,
+                    "tail_rewritten": bool(result.get("tail_rewritten")),
+                    "tail_raw_chars": int(result.get("tail_raw_chars", 0)),
+                    "tail_out_chars": int(result.get("tail_out_chars", 0)),
+                    "thoughts_dropped_chars": int(result.get("thoughts_dropped_chars", 0)),
+                    "legacy_latest_restored": bool(result.get("legacy_latest_restored")),
+                    "context_config_hash": context_config_hash,
+                    "thought_signature_chars": breakdown["thought_signature_chars"],
+                    "thought_signature_count": breakdown["thought_signature_count"],
+                    "thought_text_chars": breakdown["thought_text_chars"],
+                    "compacted": compacted_applied,
+                    "compact_fresh": compact_fresh,
+                    "compact_extended": compact_extended,
+                    "compact_boundary": compact_boundary,
+                    "compact_raw_chars": compact_raw_chars,
+                    "compact_out_chars": compact_out_chars,
+                })
+                wrapper["contents"] = result["contents"]
+                outcome.metadata["frostbyte_mitm"] = True
+                cache_events = {
+                    "prefix_advanced": bool(result["fresh"] or result["extended"]),
+                    "tail_rewritten": bool(result.get("tail_rewritten")),
+                    "compact_new_epoch": bool(compact_fresh or compact_extended),
+                }
+
+        if (
+            rewritten_applied
+            or shaping["shaped"]
+            or model_forced
+            or checkpoint_shaped
+            or strip_res["stripped"]
+            or system_pinned_restored
+        ):
+            outcome.rewritten_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+        outcome.metadata["frostbyte_req"] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": host,
+            "path": path.split("?")[0],
+            "model": model_name,
+            "is_helper": is_helper,
+            "is_checkpoint": is_checkpoint,
+            "messages": len(contents),
+            "req_bytes": req_bytes,
+            "turn_kind": shaping["turn_kind"],
+            "budget_shaped": shaping["shaped"],
+            "shaping_reason": shaping["reason"],
+            "thinking_budget_req": shaping["thinking_budget"],
+            "thinking_level_req": shaping["thinking_level"],
+            "max_output_tokens_req": shaping["max_output_tokens"],
+            "mitm_rewritten": rewritten_applied,
+            "helper_condensed": helper_condensed,
+            "session_key": (
+                (
+                    (conv_pin_key, model_name, context_config_hash)
+                    if (conv_pin_key := extract_session_pin_key(wrapper, contents))
+                    else (model_name, context_config_hash)
+                )
+                if (not is_helper and not is_checkpoint)
+                else None
+            ),
+            "compacted": compacted_applied,
+            "compact_boundary": compact_boundary,
+            "stripped_count": (
+                len(strip_res["stripped_ids"])
+                + int(strip_res.get("minified_tools", 0))
+                + int(strip_res.get("compacted_manifests", 0))
+            ),
+            "stripped_chars": int(strip_res["chars_removed"]),
+            "stripped_ids": strip_res["stripped_ids"][:12],
+            "thought_signature_chars": breakdown["thought_signature_chars"],
+            "thought_signature_count": breakdown["thought_signature_count"],
+            "context_config_hash": context_config_hash,
+            **context_parts,
+            **cache_events,
+            "start_mono": time.monotonic(),
+        }
+
+        return outcome
+
+    def process_response(
+        self,
+        *,
+        host: str,
+        path: str,
+        method: str = "POST",
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        raw_text: str | None = None,
+        raw_content: bytes = b"",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> ResponseOutcome:
+        outcome = ResponseOutcome()
+        resp_headers = dict(headers) if headers is not None else {}
+        meta = dict(metadata) if metadata is not None else {}
+        cfg_endpoint = meta.get("frostbyte_cfg_endpoint")
+        quota_endpoint = meta.get("frostbyte_quota_endpoint")
+        if cfg_endpoint or quota_endpoint:
+            if int(status_code) == 200 and "json" in _header_get(resp_headers, "content-type").lower():
+                try:
+                    data = json.loads(raw_text if raw_text is not None else raw_content.decode("utf-8", errors="replace"))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    if cfg_endpoint:
+                        self._debug_req(method, host, path, f"NATIVE-CHECKPOINT parse err={exc}")
+                    if quota_endpoint:
+                        self._debug_req(method, host, path, f"QUOTA-CAPTURE parse err={exc}")
+                    return
+
+                if quota_endpoint:
+                    try:
+                        q_upd = extract_antigravity_quota(str(quota_endpoint), data)
+                        m_dir = self._mitm_dir
+                        merged_q = merge_quota_state(load_quota_state(m_dir), q_upd)
+                        save_quota_state(m_dir, merged_q)
+                        q5 = merged_q.get("five_hour") or {}
+                        q1w = merged_q.get("one_week") or {}
+                        tier_name = (merged_q.get("tier") or {}).get("name") or "-"
+                        keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
+                        self._debug_req(
+                            method, host, path,
+                            f"QUOTA-CAPTURE ep={str(quota_endpoint).split(':')[-1]} "
+                            f"5h={q5.get('remaining_pct')}% 1w={q1w.get('remaining_pct')}% "
+                            f"groups={len(merged_q.get('groups') or [])} models={len(merged_q.get('models') or [])} "
+                            f"tier={tier_name!r} keys={keys_preview}",
+                        )
+                    except Exception as exc:
+                        self._debug_req(method, host, path, f"QUOTA-CAPTURE err={exc}")
+
+                if cfg_endpoint:
+                    _, res = rewrite_native_checkpoint_config(
+                        data,
+                        max_token_limit=self.native_checkpoint_max_tokens,
+                        token_threshold=self.native_checkpoint_token_threshold,
+                        checkpoint_model=self.native_checkpoint_model,
+                    )
+                    if res["rewritten"]:
+                        outcome.rewritten_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                        self.stats["native_checkpoint_rewrites"] += 1
+                        orig_preview = json.dumps(res.get("originals", [])[:4], ensure_ascii=False, separators=(",", ":"))
+                        self._debug_req(
+                            method, host, path,
+                            f"NATIVE-CHECKPOINT rewrite targets={res['targets'][:8]} "
+                            f"max={res['max_token_limit']} thresh={res['token_threshold']} "
+                            f"model={res.get('checkpoint_model', '')!r} orig={orig_preview}",
+                        )
+                    else:
+                        keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
+                        self._debug_req(method, host, path, f"NATIVE-CHECKPOINT no match keys={keys_preview}")
+            return outcome
+
+        req_meta = meta.get("frostbyte_req")
+        if not isinstance(req_meta, dict):
+            return outcome
+        collector = meta.get("frostbyte_sse")
+        if isinstance(collector, SSEUsageCollector):
+            usage = collector.summary()
+        else:
+            cenc = _header_get(resp_headers, "content-encoding")
+            usage = SSEUsageCollector(content_encoding=cenc).feed_json_bytes(raw_content or b"")
+
+        elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
+        status_code = int(status_code)
+        if status_code == 200 and req_meta.get("session_key") is not None:
+            skey = req_meta["session_key"]
+            self._last_session_response_ts[skey] = time.monotonic()
+            self._last_session_response_wall[skey] = time.time()
+            self._save_session_activity()
+        if req_meta["budget_shaped"] and status_code == 400:
+            if (req_meta.get("is_helper") or req_meta.get("is_checkpoint")) and not self._helper_shaping_disabled_reason:
+                self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                self._debug_req(method, host, path, f"AUTO-DISABLED helper budget shaping: {self._helper_shaping_disabled_reason}")
+            elif not req_meta.get("is_helper") and not req_meta.get("is_checkpoint") and not self._shaping_disabled_reason:
+                self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                self._debug_req(method, host, path, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
+        if req_meta.get("compacted") and status_code == 400 and not self._compact_disabled_reason:
+            self._compact_disabled_reason = f"upstream 400 at compact_boundary={req_meta.get('compact_boundary', 0)}"
+            self._debug_req(method, host, path, f"AUTO-DISABLED auto_compact: {self._compact_disabled_reason}")
+        if req_meta.get("helper_condensed") and status_code == 400 and not (req_meta.get("is_helper") and req_meta.get("budget_shaped")) and not self._helper_disabled_reason:
+            self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
+            self._debug_req(method, host, path, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
+        if req_meta.get("stripped_count", 0) > 0 and status_code == 400 and not self._strip_disabled_reason:
+            self._strip_disabled_reason = f"upstream 400 on stripped prompt ({req_meta.get('stripped_ids', [])[:4]})"
+            self._debug_req(method, host, path, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
+
+        entry = {
+            "ts": req_meta["ts"],
+            "host": req_meta["host"],
+            "path": req_meta["path"],
+            "model": usage.get("model_version") or req_meta["model"],
+            "is_helper": bool(req_meta.get("is_helper")),
+            "is_checkpoint": bool(req_meta.get("is_checkpoint")),
+            "status_code": status_code,
+            "elapsed_ms": elapsed_ms,
+            "messages": req_meta["messages"],
+            "turn_kind": req_meta["turn_kind"],
+            "budget_shaped": req_meta["budget_shaped"],
+            "shaping_reason": req_meta["shaping_reason"],
+            "thinking_budget_req": req_meta["thinking_budget_req"],
+            "thinking_level_req": req_meta["thinking_level_req"],
+            "max_output_tokens_req": req_meta["max_output_tokens_req"],
+            "mitm_rewritten": req_meta["mitm_rewritten"],
+            "compacted": bool(req_meta.get("compacted")),
+            "compact_boundary": int(req_meta.get("compact_boundary", 0)),
+            "stripped_count": int(req_meta.get("stripped_count", 0)),
+            "stripped_chars": int(req_meta.get("stripped_chars", 0)),
+            "thought_signature_chars": int(req_meta.get("thought_signature_chars", 0)),
+            "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
+            "context_config_hash": req_meta["context_config_hash"],
+            **{k: req_meta.get(k) for k in (
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+            )},
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": usage["cached_tokens"],
+            "candidates_tokens": usage["candidates_tokens"],
+            "thoughts_tokens": usage["thoughts_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "total_tokens": usage["total_tokens"],
+            "finish_reason": usage["finish_reason"],
+            "has_function_call": usage["has_function_call"],
+            "has_thought_parts": usage["has_thought_parts"],
+            "response_bytes": usage["response_bytes"],
+        }
+        self._record_usage(entry)
+        outcome.usage_entry = entry
+        self._debug_req(
+            method, host, path,
+            f"usage status={entry['status_code']} turn={entry['turn_kind']} "
+            f"prompt={entry['prompt_tokens']} cached={entry['cached_tokens']} "
+            f"out={entry['candidates_tokens']} thoughts={entry['thoughts_tokens']} "
+            f"ms={elapsed_ms}",
+        )
+        return outcome
+
+    def _try_llm_compact(
+        self,
+        *,
+        epoch_key: str,
+        target: int,
+        segment: list,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+        single_user_message: bool = False,
+        raw_segment: list | None = None,
+        prior_summary: str | None = None,
+    ) -> tuple[list, dict] | None:
+        """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
+        if self.rewriter.compact_store is None:
+            return None
+        with self._llm_compact_lock:
+            if epoch_key in self._llm_compact_done:
+                return None
+            self._llm_compact_done.add(epoch_key)
+            if len(self._llm_compact_done) > 128:
+                self._llm_compact_done.clear()
+                self._llm_compact_done.add(epoch_key)
+
+        try:
+            full_segment = raw_segment if raw_segment is not None else segment
+            prompt = build_llm_compaction_prompt(
+                segment,
+                budget=budget,
+                prior_summary=prior_summary,
+                raw_segment=full_segment,
+            )
+            url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            gen_cfg: dict[str, Any] = {"maxOutputTokens": max(512, budget // 3)}
+            if "2.5" in model.lower() or "2-5" in model.lower():
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            inner_req = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+            if wrapper_template is not None:
+                payload = dict(wrapper_template)
+                payload["model"] = model
+                payload["request"] = inner_req
+                if "requestId" in payload:
+                    payload["requestId"] = f"compact-{uuid.uuid4()}"
+            else:
+                payload = inner_req
+
+            fwd_headers = {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+            }
+            fwd_headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            parsed_url = urllib.parse.urlparse(url)
+            t0 = time.monotonic()
+            with opener.open(req, timeout=self.llm_compact_timeout) as resp:
+                resp_bytes = resp.read()
+                status_code = int(getattr(resp, "status", 200) or 200)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            usage = SSEUsageCollector().feed_json_bytes(resp_bytes)
+            self._record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": usage.get("model_version") or model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": status_code,
+                "elapsed_ms": elapsed_ms,
+                "messages": len(segment),
+                "turn_kind": "llm_compact",
+                "budget_shaped": False,
+                "shaping_reason": "",
+                "thinking_budget_req": None,
+                "thinking_level_req": None,
+                "max_output_tokens_req": inner_req["generationConfig"]["maxOutputTokens"],
+                "mitm_rewritten": False,
+                "compacted": False,
+                "compact_boundary": target,
+                "stripped_count": 0,
+                "stripped_chars": 0,
+                "thought_signature_chars": 0,
+                "thought_signature_count": 0,
+                "context_config_hash": "",
+                "prompt_tokens": usage["prompt_tokens"],
+                "cached_tokens": usage["cached_tokens"],
+                "candidates_tokens": usage["candidates_tokens"],
+                "thoughts_tokens": usage["thoughts_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "finish_reason": usage["finish_reason"],
+                "has_function_call": usage["has_function_call"],
+                "has_thought_parts": usage["has_thought_parts"],
+                "response_bytes": usage["response_bytes"],
+            })
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            summary_text = "\n".join(
+                p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            if summary_text and self.rewriter.compact_store is not None:
+                pair, cstats = build_llm_compaction_pair(
+                    summary_text,
+                    full_segment,
+                    budget=budget,
+                    single_user_message=single_user_message,
+                )
+                self.rewriter.compact_store.put(
+                    epoch_key,
+                    target,
+                    pair,
+                    raw_chars=int(cstats["raw_chars"]),
+                    out_chars=int(cstats["out_chars"]),
+                )
+                self._log_debug(
+                    f"LLM-COMPACT ok (inline) epoch={epoch_key[:12]} model={model} "
+                    f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
+                )
+                return pair, cstats
+            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} reason=empty_summary")
+        except Exception as exc:
+            # Seamless fallback: keep the deterministic pair already stored in compact_store
+            # and never overwrite it asynchronously after this turn seeds the cache.
+            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
+        return None
+
+    def _try_llm_model_condense(
+        self,
+        *,
+        cache_key: str,
+        raw_text: str,
+        prev_user_text: str,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+        thinking_budget: int,
+    ) -> str | None:
+        """Summarize an uncached frontier model reply via helper LLM (with optional Gemini 2.5 thinking)."""
+        if self.rewriter.model_summary_store is None:
+            return None
+        if self.rewriter.model_summary_store.get(cache_key) is not None:
+            return self.rewriter.model_summary_store.get(cache_key)
+        with self._model_condense_lock:
+            if cache_key in self._model_condense_done:
+                return None
+            self._model_condense_done.add(cache_key)
+            if len(self._model_condense_done) > 256:
+                self._model_condense_done.clear()
+                self._model_condense_done.add(cache_key)
+
+        try:
+            prompt = build_model_reply_condense_prompt(
+                raw_text,
+                budget=budget,
+                prev_user_text=prev_user_text,
+            )
+            url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+            model_lower = model.lower()
+            if thinking_budget > 0:
+                if "2.5" in model_lower or "2-5" in model_lower:
+                    gen_cfg: dict[str, object] = {
+                        "thinkingConfig": {"thinkingBudget": thinking_budget},
+                        "maxOutputTokens": thinking_budget + max(512, budget // 2),
+                    }
+                    req_tb: int | None = thinking_budget
+                    req_tl: str | None = None
+                else:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingLevel": "LOW"},
+                        "maxOutputTokens": max(1024, budget // 2 + 512),
+                    }
+                    req_tb = None
+                    req_tl = "LOW"
+            else:
+                if "2.5" in model_lower or "2-5" in model_lower:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingBudget": 0},
+                        "maxOutputTokens": max(512, budget // 2),
+                    }
+                    req_tb = 0
+                    req_tl = None
+                else:
+                    gen_cfg = {
+                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                        "maxOutputTokens": max(512, budget // 2),
+                    }
+                    req_tb = None
+                    req_tl = "MINIMAL"
+
+            inner_req = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+            if wrapper_template is not None:
+                payload = dict(wrapper_template)
+                payload["model"] = model
+                payload["request"] = inner_req
+                if "requestId" in payload:
+                    payload["requestId"] = f"model-condense-{uuid.uuid4()}"
+            else:
+                payload = inner_req
+
+            fwd_headers = {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+            }
+            fwd_headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            parsed_url = urllib.parse.urlparse(url)
+            t0 = time.monotonic()
+            with opener.open(req, timeout=self.llm_model_condense_timeout) as resp:
+                resp_bytes = resp.read()
+                status_code = int(getattr(resp, "status", 200) or 200)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            usage = SSEUsageCollector().feed_json_bytes(resp_bytes)
+            self._record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": usage.get("model_version") or model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": status_code,
+                "elapsed_ms": elapsed_ms,
+                "messages": 1,
+                "turn_kind": "model_condense",
+                "budget_shaped": False,
+                "shaping_reason": "",
+                "thinking_budget_req": req_tb,
+                "thinking_level_req": req_tl,
+                "max_output_tokens_req": int(gen_cfg["maxOutputTokens"]),
+                "mitm_rewritten": False,
+                "compacted": False,
+                "compact_boundary": 0,
+                "stripped_count": 0,
+                "stripped_chars": 0,
+                "thought_signature_chars": 0,
+                "thought_signature_count": 0,
+                "context_config_hash": "",
+                "prompt_tokens": usage["prompt_tokens"],
+                "cached_tokens": usage["cached_tokens"],
+                "candidates_tokens": usage["candidates_tokens"],
+                "thoughts_tokens": usage["thoughts_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "finish_reason": usage["finish_reason"],
+                "has_function_call": usage["has_function_call"],
+                "has_thought_parts": usage["has_thought_parts"],
+                "response_bytes": usage["response_bytes"],
+            })
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            finish_reason = str(cands[0].get("finishReason") or "").upper() if cands and isinstance(cands[0], dict) else ""
+            if finish_reason == "MAX_TOKENS":
+                self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=truncated_max_tokens")
+                return None
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            summary_text = "\n".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            has_unbalanced_markup = len(summary_text) < 200 and (
+                summary_text.count("[") != summary_text.count("]")
+                or summary_text.count("(") != summary_text.count(")")
+                or (summary_text.count("`") % 2 == 1)
+            )
+            if summary_text and ((len(raw_text) >= 1000 and len(summary_text) < 12) or has_unbalanced_markup):
+                self._log_debug(
+                    f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=corrupt_fragment ({len(summary_text)} chars)"
+                )
+                return None
+            if summary_text:
+                if budget > 0 and len(summary_text) > budget:
+                    summary_text = condense_model_reply_deterministic(summary_text, budget=budget).strip()
+                    if len(summary_text) > budget:
+                        summary_text = summary_text[: max(0, budget - 1)].rstrip() + "…"
+                wrapped = wrap_condensed_model_reply(raw_text, summary_text)
+                min_savings = max(300, self.model_condense_min_chars // 4)
+                if len(wrapped) < int(len(raw_text) * 0.80) and len(raw_text) - len(wrapped) >= min_savings:
+                    self.rewriter.model_summary_store.put(cache_key, wrapped)
+                    self._log_debug(
+                        f"MODEL-CONDENSE ok key={cache_key[:12]} model={model} "
+                        f"({len(raw_text)}->{len(wrapped)} chars, {elapsed_ms}ms)"
+                    )
+                    return wrapped
+            self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} reason=insufficient_savings")
+        except Exception as exc:
+            self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} err={type(exc).__name__}: {exc}")
+        return None

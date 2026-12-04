@@ -28,37 +28,7 @@ def _is_port_open(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
-def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    rows: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    rows.append(obj)
-    except OSError:
-        return []
-    if limit is not None and len(rows) > limit:
-        return rows[-limit:]
-    return rows
-
-
-def _read_tail_lines(path: Path, limit: int = 30) -> list[str]:
-    if not path.is_file():
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    return lines[-limit:]
+from .state_store import read_jsonl as _read_jsonl, read_tail_lines as _read_tail_lines
 
 
 def collect_metrics(

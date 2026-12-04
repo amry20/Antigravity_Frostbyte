@@ -1,0 +1,1242 @@
+"""TailCondenser: line selection, segment summarization, read-dedup, and prefix/reply stores."""
+
+from __future__ import annotations
+
+from collections import Counter, OrderedDict
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any, Callable
+
+from frostbyte.condenser import condense
+
+DEFAULT_TAIL_KEEP = 8
+DEFAULT_MIN_MESSAGES = 14
+DEFAULT_MIN_CHARS = 14_000
+DEFAULT_TAIL_PARTS = 2
+DEFAULT_EXTEND_MIN = 20
+DEFAULT_EXTEND_MIN_CHARS = 56_000  # minimum rewritable delta chars (~14k tokens) before invalidating frozen prefix cache
+DEFAULT_EXTEND_FORCE_CHARS = 140_000  # force boundary extension when rewritable delta chars grow past ~35k tokens
+DEFAULT_TAIL_EAGER_MIN_CHARS = 0  # disabled by default: rewriting sent tail msgs busts Gemini prefix cache (~10x net loss)
+DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 16_000  # minimum actual chars removed (~4k tok) to justify a non-compact cache bust
+DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
+DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
+DEFAULT_READ_RESPONSE_BUDGET = 600  # preserve more context for file-read tools to avoid re-reads
+DEFAULT_CALL_ARG_BUDGET = 200  # max chars per string arg inside unsigned functionCall.args
+DEFAULT_CALL_CONTENT_BUDGET = 300  # larger budget for file Content/Target/Replacement anchors
+DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
+DEFAULT_MODEL_CONDENSE_MIN_CHARS = 2_500
+DEFAULT_MODEL_CONDENSE_BUDGET = 900
+MODEL_CONDENSE_MARKER = "[frostbyte condensed prior reply"
+COMPACT_FORMAT_VERSION = "v2.1"
+DEFAULT_COMPACT_MIN_MESSAGES = 48
+DEFAULT_COMPACT_MIN_CHARS = 240_000
+DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
+DEFAULT_COMPACT_KEEP_RECENT_TURNS = 6
+_COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
+from .tool_policy import (
+    CURATED_CHECK_TOOLS as _CURATED_CHECK_TOOL_NAMES,
+    EAGER_RESPONSE_TOOLS as _EAGER_RESPONSE_TOOL_NAMES,
+    MITM_READ_TOOLS as _READ_TOOL_NAMES,
+    PRESEND_CONDENSE_MCP_TOOLS as _PRESEND_CONDENSE_MCP_TOOLS,
+    PRESEND_CONDENSE_TOOLS as _PRESEND_CONDENSE_TOOL_NAMES,
+    WRITE_TOOLS as _WRITE_TOOL_NAMES,
+    is_curated_frostbyte_call as _is_curated_frostbyte_call,
+)
+_CALL_ARG_SAFE_KEYS = frozenset({"code", "plan", "commandline", "prompt", "brief", "script", "query", "message"})
+_CALL_ARG_CONTENT_KEYS = frozenset({"content"})
+_CALL_ARG_EDIT_KEYS = frozenset({"target", "replacement"})
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TEMPLATE_NORM_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"|\b(?:0x)?[0-9a-fA-F]{8,}\b"
+    r"|\b\d+(?:\.\d+)?\b"
+)
+_WS_RE = re.compile(r"\s+")
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]{1,}")
+
+_ERROR_SIGNAL_RE = re.compile(
+    r"(?i)\b(?:error|fail(?:ed|ure)?|exception|traceback|assertionerror|panic|fatal|warn(?:ing)?|exit\s+code\s+[1-9]\d*|errno|denied|timeout|refused)\b"
+)
+_SUMMARY_SIGNAL_RE = re.compile(
+    r"(?i)(?:\b(?:passed|failed|skipped|total|saved|summary|result|commit|diff --git)\b|^@@\s|^(?:def|class|async def)\s|[A-Za-z0-9_./\\-]+\.[a-z]{1,4}:\d+)"
+)
+_BOILERPLATE_RE = re.compile(r"^[\s\-=_*~#|.+]+$")
+
+Condenser = Callable[[str, int], str]
+
+
+def _normalize_template(line: str) -> str:
+    s = _TEMPLATE_NORM_RE.sub("<N>", line.strip())
+    return _WS_RE.sub(" ", s)
+
+
+def _tokenize(line: str) -> set[str]:
+    return {m.group(0).lower() for m in _WORD_RE.finditer(line)}
+
+
+def select_key_lines(text: str, budget: int) -> str:
+    """Deterministically select high-signal, non-redundant lines within `budget` chars.
+
+    Pipeline (O(n*K), pure Python, deterministic):
+    1. Strip ANSI codes and deduplicate lines sharing a normalized template.
+    2. Score unique candidates by rare-term TF-IDF + error/summary/anchor signals.
+    3. Select up to top-K=120 candidates, then greedily pack via MMR (lambda=0.7).
+    4. Emit selected lines in original chronological order, strictly <= budget.
+    """
+    if budget <= 0:
+        return ""
+    cleaned = _ANSI_RE.sub("", text).strip()
+    if len(cleaned) <= budget:
+        return cleaned
+
+    raw_lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    if not raw_lines:
+        return cleaned[:budget]
+
+    # Single-line or ultra-long lines (e.g. prose paragraph): split into clauses before scoring
+    if len(raw_lines) <= 2 and len(cleaned) > budget:
+        split_lines = [s.strip() for s in re.split(r"(?<=[.!?])\s+|;\s+", cleaned) if s.strip()]
+        if len(split_lines) > 2:
+            raw_lines = split_lines
+
+    # 1. Template normalization & dedup across entire text (handles non-adjacent "differ by 1 number" spam)
+    # Cap scanned lines at 2500 for guaranteed <50ms latency even on huge dumps.
+    if len(raw_lines) > 2500:
+        raw_lines = raw_lines[:1500] + raw_lines[-1000:]
+
+    tpl_first_idx: dict[str, int] = {}
+    tpl_counts: Counter[str] = Counter()
+    tpl_last: dict[str, tuple[int, str]] = {}
+    for idx, ln in enumerate(raw_lines):
+        tpl = _normalize_template(ln)
+        tpl_counts[tpl] += 1
+        if tpl not in tpl_first_idx:
+            tpl_first_idx[tpl] = idx
+        tpl_last[tpl] = (idx, ln)
+
+    deduped: list[tuple[int, str]] = []
+    seen_tpls: set[str] = set()
+    for idx, ln in enumerate(raw_lines):
+        tpl = _normalize_template(ln)
+        if tpl in seen_tpls:
+            continue
+        seen_tpls.add(tpl)
+        cnt = tpl_counts[tpl]
+        if cnt > 1:
+            annotated = f"{ln} [×{cnt}]"
+            deduped.append((idx, annotated))
+            last_idx, last_ln = tpl_last[tpl]
+            if cnt >= 3 and last_idx != idx and _ERROR_SIGNAL_RE.search(last_ln):
+                deduped.append((last_idx, last_ln))
+        else:
+            deduped.append((idx, ln))
+
+    total_orig = len(raw_lines)
+    # 2. Tokenize & compute DF/IDF across deduped candidates
+    tokens_list: list[set[str]] = []
+    df: Counter[str] = Counter()
+    for _, ln in deduped:
+        toks = _tokenize(ln)
+        tokens_list.append(toks)
+        for tok in toks:
+            df[tok] += 1
+
+    n_docs = max(1, len(deduped))
+    scored: list[tuple[float, int, str, set[str]]] = []
+    for pos, (orig_idx, ln) in enumerate(deduped):
+        toks = tokens_list[pos]
+        if _BOILERPLATE_RE.match(ln):
+            base = -3.0
+        else:
+            idf_sum = sum(math.log((n_docs + 1.0) / (df[t] + 0.5)) for t in toks)
+            tf_score = idf_sum / max(1.0, math.sqrt(len(toks) or 1))
+            sig = 0.0
+            if _ERROR_SIGNAL_RE.search(ln):
+                sig += 3.2
+            if _SUMMARY_SIGNAL_RE.search(ln):
+                sig += 1.6
+            if orig_idx == 0:
+                sig += 1.5
+            elif orig_idx >= total_orig - 2:
+                sig += 1.4
+            if len(ln) < 8:
+                sig -= 1.2
+            base = tf_score + sig
+        scored.append((base, orig_idx, ln, toks))
+
+    # 3. Take Top-K=48 candidates (deterministic tie-break by orig_idx) and apply MMR (lambda=0.7)
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    pool = scored[:48]
+    max_s = max((x[0] for x in pool), default=1.0)
+    min_s = min((x[0] for x in pool), default=0.0)
+    span = max(1e-6, max_s - min_s)
+
+    selected: list[tuple[int, str]] = []
+    selected_toks: list[set[str]] = []
+    remaining = list(range(len(pool)))
+    cur_chars = 0
+    lam = 0.7
+
+    while remaining and budget - cur_chars >= 12:
+        best_mmr = -1e9
+        best_pos = -1
+        best_item: tuple[int, float, int, str, set[str]] | None = None
+        next_remaining: list[int] = []
+        for p_idx in remaining:
+            base, orig_idx, ln, toks = pool[p_idx]
+            needed = len(ln) + (1 if selected else 0)
+            if cur_chars + needed > budget:
+                continue
+            next_remaining.append(p_idx)
+            norm_s = (base - min_s) / span
+            max_sim = 0.0
+            if toks and selected_toks:
+                for st in selected_toks:
+                    if not st:
+                        continue
+                    inter = len(toks & st)
+                    if inter:
+                        sim = inter / (len(toks) + len(st) - inter)
+                        if sim > max_sim:
+                            max_sim = sim
+            mmr = lam * norm_s - (1.0 - lam) * max_sim
+            if mmr > best_mmr + 1e-12 or (abs(mmr - best_mmr) <= 1e-12 and (best_item is None or orig_idx < best_item[2])):
+                best_mmr = mmr
+                best_pos = len(next_remaining) - 1
+                best_item = (p_idx, base, orig_idx, ln, toks)
+
+        if best_item is None:
+            break
+        next_remaining.pop(best_pos)
+        remaining = next_remaining
+        _, _, orig_idx, ln, toks = best_item
+        selected.append((orig_idx, ln))
+        selected_toks.append(toks)
+        cur_chars += len(ln) + (1 if len(selected) > 1 else 0)
+
+    if not selected:
+        # Budget is smaller than every single line: emit truncated highest-ranked line
+        top_ln = pool[0][2]
+        return top_ln[: max(0, budget - 1)] + ("…" if budget >= 1 else "")
+
+    selected.sort(key=lambda x: x[0])
+    out = "\n".join(ln for _, ln in selected)
+    omitted = len(raw_lines) - len(selected)
+    if omitted > 0:
+        note = f"\n[+{omitted} lines omitted]"
+        if len(out) + len(note) <= budget:
+            out += note
+    return out[:budget]
+
+
+def _default_condense(text: str, max_bytes: int) -> str:
+    """Condense via structural JSON condenser for compact JSON, or V1 select_key_lines."""
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")) and text.count("\n") <= 3:
+        result = condense(text, max_bytes=max_bytes)
+        lines = result.text.splitlines()
+        if lines and lines[0].startswith("[frostbyte:"):
+            lines = lines[1:]
+        out = "\n".join(lines).strip()
+        if len(out) <= max_bytes:
+            return out
+    return select_key_lines(text, max_bytes)
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_immutable_part(part: Any, *, drop_old_thoughts: bool = False) -> bool:
+    """Return True if _summarize_part passes this part through verbatim."""
+    if not isinstance(part, dict):
+        return False
+    if part.get("thoughtSignature"):
+        if not drop_old_thoughts or "functionCall" in part or "functionResponse" in part:
+            return True
+    if part.get("inlineData") is not None or part.get("fileData") is not None:
+        return True
+    if part.get("thought") and not drop_old_thoughts:
+        return True
+    fc = part.get("functionCall")
+    if isinstance(fc, dict) and "thoughtSignature" in fc:
+        return True
+    return False
+
+
+def _rewritable_chars(messages: list[Any], *, drop_old_thoughts: bool = False) -> int:
+    """Character count of messages excluding immutable parts (e.g. thoughtSignature)."""
+    total = 0
+    for msg in messages:
+        raw = len(_dumps(msg))
+        if isinstance(msg, dict):
+            parts = msg.get("parts")
+            if isinstance(parts, list):
+                imm = sum(
+                    len(_dumps(p))
+                    for p in parts
+                    if _is_immutable_part(p, drop_old_thoughts=drop_old_thoughts)
+                )
+                raw = max(0, raw - imm)
+        total += raw
+    return total
+
+
+def prefix_hashes(messages: list[Any], *, seed: bytes = b"") -> list[str]:
+    """Chain hashes: element i = sha256 of serialized messages[0..i]. O(n)."""
+    hashes: list[str] = []
+    h = hashlib.sha256()
+    if seed:
+        h.update(seed)
+    for msg in messages:
+        h.update(_dumps(msg).encode("utf-8"))
+        h.update(b"\x00")
+        hashes.append(h.hexdigest())
+    return hashes
+
+
+def _extract_response_text(resp: Any, *, budget: int) -> str:
+    """Unwrap primary text payload from functionResponse dicts so line-level summarization runs."""
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        if len(resp) == 1:
+            val = next(iter(resp.values()))
+            if isinstance(val, str):
+                return val
+        elif len(resp) > 1:
+            raw_json = _dumps(resp)
+            for key in ("output", "content", "result", "stdout", "text", "error"):
+                val = resp.get(key)
+                if isinstance(val, str) and (len(val) > budget or len(val) >= int(len(raw_json) * 0.7)):
+                    meta_items: list[str] = []
+                    for mk, mv in resp.items():
+                        if mk == key:
+                            continue
+                        if isinstance(mv, (str, int, float, bool)):
+                            sv = str(mv)
+                            if sv and len(sv) <= 120:
+                                meta_items.append(f"{mk}={sv}")
+                    if meta_items:
+                        return f"[meta: {', '.join(meta_items)}]\n{val}"
+                    return val
+            return raw_json
+    return _dumps(resp)
+
+
+def _basename_hint(path_val: str) -> str:
+    parts = [p for p in path_val.replace("\\", "/").split("/") if p]
+    return parts[-1] if parts else ""
+
+
+def _make_semantic_arg_stub(
+    value: str,
+    *,
+    budget: int,
+    condense_fn: Condenser,
+    path_hint: str = "",
+) -> str:
+    """Build a deterministic stub with semantic anchor (path, lines, bytes, sha256) + key preview."""
+    lines = value.splitlines()
+    raw_bytes = len(value.encode("utf-8"))
+    sha8 = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    path_part = f" path={path_hint}" if path_hint else ""
+    header = f"[frostbyte: condensed{path_part} {len(lines)}L/{raw_bytes}B sha256:{sha8}]"
+    body_budget = max(80, budget - len(header) - 1)
+    body = condense_fn(value, body_budget)
+    if not body:
+        body = value[: body_budget - 1] + "…"
+    if len(lines) >= 3:
+        first_line = next((ln.strip() for ln in lines if ln.strip()), "")
+        if first_line and first_line not in body and len(first_line) + 20 < body_budget:
+            trimmed = condense_fn(value, max(40, body_budget - len(first_line) - 1))
+            if trimmed and len(first_line) + 1 + len(trimmed) <= body_budget:
+                body = f"{first_line}\n{trimmed}"
+    return f"{header}\n{body}"
+
+
+def _condense_call_args(
+    obj: Any,
+    *,
+    budget: int,
+    condense_fn: Condenser,
+    tier: str = DEFAULT_CALL_ARG_TIER,
+    path_hint: str = "",
+    depth: int = 0,
+) -> tuple[Any, bool]:
+    """Deterministically condense oversized string args in unsigned functionCall dicts per rollout tier."""
+    norm_tier = (tier or "off").strip().lower()
+    if norm_tier == "off" or depth > 2 or not isinstance(obj, dict) or "thoughtSignature" in obj:
+        return obj, False
+    cur_path = path_hint
+    if not cur_path:
+        for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file"):
+            pv = obj.get(pk)
+            if isinstance(pv, str) and pv.strip() and len(pv) <= 400:
+                cur_path = _basename_hint(pv.strip())
+                break
+    out: dict[str, Any] = {}
+    changed = False
+    for k, v in obj.items():
+        kl = k.lower()
+        eff_budget = 0
+        if kl in _CALL_ARG_SAFE_KEYS:
+            eff_budget = budget
+        elif norm_tier in {"content", "all"} and kl in _CALL_ARG_CONTENT_KEYS:
+            eff_budget = max(budget, DEFAULT_CALL_CONTENT_BUDGET)
+        elif norm_tier == "all" and kl in _CALL_ARG_EDIT_KEYS:
+            eff_budget = max(budget, DEFAULT_CALL_CONTENT_BUDGET)
+
+        if eff_budget > 0 and isinstance(v, str) and len(v) > eff_budget:
+            stub = _make_semantic_arg_stub(
+                v,
+                budget=eff_budget,
+                condense_fn=condense_fn,
+                path_hint=cur_path if kl in (_CALL_ARG_CONTENT_KEYS | _CALL_ARG_EDIT_KEYS) else "",
+            )
+            if len(stub) < len(v):
+                out[k] = stub
+                changed = True
+                continue
+        elif isinstance(v, dict):
+            sub, sub_changed = _condense_call_args(
+                v,
+                budget=budget,
+                condense_fn=condense_fn,
+                tier=norm_tier,
+                path_hint=cur_path,
+                depth=depth + 1,
+            )
+            if sub_changed:
+                out[k] = sub
+                changed = True
+                continue
+        out[k] = v
+    return (out, True) if changed else (obj, False)
+
+
+def _has_thought_signature(part: dict[str, Any]) -> bool:
+    if part.get("thoughtSignature") or part.get("thought_signature"):
+        return True
+    fc = part.get("functionCall")
+    if isinstance(fc, dict) and (fc.get("thoughtSignature") or fc.get("thought_signature")):
+        return True
+    return False
+
+
+def _is_droppable_unsigned_thought(part: dict[str, Any]) -> bool:
+    if part.get("thought") is not True:
+        return False
+    if _has_thought_signature(part):
+        return False
+    if (
+        "functionCall" in part
+        or "functionResponse" in part
+        or part.get("inlineData") is not None
+        or part.get("fileData") is not None
+    ):
+        return False
+    return True
+
+
+def _summarize_part(
+    part: dict[str, Any],
+    *,
+    text_threshold: int,
+    response_budget: int,
+    condense_fn: Condenser,
+    call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
+    call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
+) -> dict[str, Any]:
+    if part.get("thought") or part.get("thoughtSignature"):
+        return part
+    if part.get("inlineData") is not None or part.get("fileData") is not None:
+        return part
+
+    if part.get("functionCall") is not None:
+        if call_arg_budget <= 0 or (call_arg_tier or "off").strip().lower() == "off":
+            return part
+        fc = part["functionCall"]
+        if not isinstance(fc, dict) or "thoughtSignature" in fc:
+            return part
+        args = fc.get("args")
+        if not isinstance(args, dict):
+            return part
+        new_args, changed = _condense_call_args(
+            args,
+            budget=call_arg_budget,
+            condense_fn=condense_fn,
+            tier=call_arg_tier,
+        )
+        if not changed:
+            return part
+        return {**part, "functionCall": {**fc, "args": new_args}}
+
+    if part.get("functionResponse") is not None:
+        fr = dict(part["functionResponse"])
+        name = str(fr.get("name", ""))
+        resp = fr.get("response")
+        raw_rendered = resp if isinstance(resp, str) else _dumps(resp)
+        budget = max(response_budget, DEFAULT_READ_RESPONSE_BUDGET) if name in _READ_TOOL_NAMES else response_budget
+        rendered = _extract_response_text(resp, budget=budget)
+        if len(rendered) <= budget:
+            return part
+        condensed = condense_fn(rendered, budget)
+        if not condensed:
+            condensed = rendered[: budget - 1] + "…"
+        if len(condensed) >= len(raw_rendered):
+            return part
+        fr["response"] = {
+            "frostbyte_mitm_summary": True,
+            "original_bytes": len(raw_rendered.encode("utf-8")),
+            "output": condensed,
+        }
+        return {"functionResponse": fr}
+
+    text = part.get("text")
+    if isinstance(text, str) and len(text) > text_threshold:
+        condensed = condense_fn(text, text_threshold)
+        if condensed and len(condensed) < int(len(text) * 0.85):
+            return {"text": condensed}
+    return part
+
+
+_DEDUP_MIN_CHARS = 120
+_FILE_BLOCK_MIN_CHARS = 200
+_FILE_BLOCK_RE = re.compile(
+    r"(?m)^(?P<label>File|Path):\s*(?P<path>[^\r\n]+)\r?\n```[^\r\n]*\r?\n(?P<body>[\s\S]*?)\r?\n```"
+)
+_SHOWING_LINES_RE = re.compile(r"Showing lines\s+(\d+)-(\d+)")
+
+
+def _norm_dedup_path(raw_path: str) -> str:
+    p = raw_path.strip().strip("`'\"").replace("\\", "/")
+    while "//" in p and not p.startswith("//"):
+        p = p.replace("//", "/")
+    if p.startswith("./"):
+        p = p[2:]
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        p = p.lower()
+    return p
+
+
+def _extract_read_range_from_args(args: dict[str, Any]) -> str:
+    if "offset" in args or "limit" in args:
+        return f"sqz:{args.get('offset')}:{args.get('limit')}"
+    start = args.get("StartLine") if args.get("StartLine") is not None else args.get("start_line")
+    end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
+    s_str = str(start) if isinstance(start, int) and not isinstance(start, bool) else ""
+    e_str = str(end) if isinstance(end, int) and not isinstance(end, bool) else ""
+    return f"{s_str}:{e_str}"
+
+
+def _extract_read_meta_from_response(resp: Any) -> tuple[str, str]:
+    raw_path = ""
+    rng = ""
+    if isinstance(resp, dict):
+        raw_path = _extract_path_from_args(resp)
+        for key in ("output", "content", "result", "text"):
+            val = resp.get(key)
+            if isinstance(val, str):
+                m = _SHOWING_LINES_RE.search(val[:200])
+                if m:
+                    rng = f"{m.group(1)}:{m.group(2)}"
+                break
+    elif isinstance(resp, str):
+        m = _SHOWING_LINES_RE.search(resp[:200])
+        if m:
+            rng = f"{m.group(1)}:{m.group(2)}"
+    return raw_path, rng
+
+
+def _resolve_mcp_tool(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    if name == "call_mcp_tool" and isinstance(args, dict):
+        sub_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+        sub_args = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else args
+        if sub_name:
+            return sub_name, sub_args
+    return name, args
+
+
+def _extract_path_from_args(args: dict[str, Any]) -> str:
+    for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file", "file_path"):
+        pv = args.get(pk)
+        if isinstance(pv, str) and pv.strip():
+            return pv.strip()
+    nested = args.get("Arguments")
+    if isinstance(nested, dict):
+        for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file", "file_path"):
+            pv = nested.get(pk)
+            if isinstance(pv, str) and pv.strip():
+                return pv.strip()
+    return ""
+
+
+def _plan_dedup_targets(
+    messages: list[Any],
+    *,
+    msg_offset: int = 0,
+    label_unit: str = "msg",
+) -> tuple[dict[tuple[int, int], tuple[str, str, int]], dict[tuple[int, int, int, int], tuple[str, str]]]:
+    """Identify superseded read responses and duplicate file blocks in a segment.
+
+    Returns:
+      - resp_targets: (msg_idx, part_idx) -> (path_label, ref_label, raw_bytes)
+      - text_block_targets: (msg_idx, part_idx, start_char, end_char) -> (path_label, ref_label)
+    """
+    pending_by_id: dict[str, tuple[str, str, str, str]] = {}
+    pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+    events: list[dict[str, Any]] = []
+
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for p_idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") or part.get("thoughtSignature"):
+                continue
+
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                fc_name = str(fc.get("name", ""))
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
+                raw_path = _extract_path_from_args(eff_args)
+                norm_path = _norm_dedup_path(raw_path) if raw_path else ""
+                if eff_name in _READ_TOOL_NAMES:
+                    rng = _extract_read_range_from_args(eff_args)
+                    fc_id = fc.get("id")
+                    meta = (eff_name, norm_path, raw_path, rng)
+                    if isinstance(fc_id, str) and fc_id:
+                        pending_by_id[fc_id] = meta
+                    pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
+                elif fc_name == "call_mcp_tool":
+                    pending_by_name.setdefault(fc_name, []).append(None)
+                elif eff_name in _WRITE_TOOL_NAMES and norm_path:
+                    events.append(
+                        {
+                            "kind": "write",
+                            "m_idx": m_idx,
+                            "p_idx": p_idx,
+                            "norm_path": norm_path,
+                            "raw_path": raw_path,
+                        }
+                    )
+                continue
+
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                fr_name = str(fr.get("name", ""))
+                fr_id = fr.get("id")
+                is_mcp_read = fr_name == "call_mcp_tool" and (
+                    (isinstance(fr_id, str) and fr_id in pending_by_id)
+                    or bool(pending_by_name.get("call_mcp_tool"))
+                )
+                if fr_name not in _READ_TOOL_NAMES and not is_mcp_read:
+                    continue
+                norm_path = ""
+                raw_path = ""
+                rng = ":"
+                if isinstance(fr_id, str) and fr_id and fr_id in pending_by_id:
+                    _, norm_path, raw_path, rng = pending_by_id.pop(fr_id)
+                elif pending_by_name.get(fr_name):
+                    item = pending_by_name[fr_name].pop(0)
+                    if item is None:
+                        continue
+                    norm_path, raw_path, rng = item
+                elif fr_name == "call_mcp_tool":
+                    continue
+                resp = fr.get("response")
+                fb_path, fb_rng = _extract_read_meta_from_response(resp)
+                if not raw_path and fb_path:
+                    raw_path = fb_path
+                    norm_path = _norm_dedup_path(raw_path)
+                if rng == ":" and fb_rng:
+                    rng = fb_rng
+                raw_rendered = resp if isinstance(resp, str) else _dumps(resp)
+                sha16 = hashlib.sha256(raw_rendered.encode("utf-8")).hexdigest()[:16]
+                events.append(
+                    {
+                        "kind": "read",
+                        "m_idx": m_idx,
+                        "p_idx": p_idx,
+                        "norm_path": norm_path,
+                        "raw_path": raw_path or fr_name,
+                        "rng": rng or ":",
+                        "sha": sha16,
+                        "raw_len": len(raw_rendered),
+                        "raw_bytes": len(raw_rendered.encode("utf-8")),
+                    }
+                )
+                continue
+
+            text = part.get("text")
+            if isinstance(text, str) and len(text) >= _FILE_BLOCK_MIN_CHARS:
+                for match in _FILE_BLOCK_RE.finditer(text):
+                    block = match.group(0)
+                    if len(block) < _FILE_BLOCK_MIN_CHARS:
+                        continue
+                    raw_path = match.group("path").strip()
+                    norm_path = _norm_dedup_path(raw_path)
+                    body_norm = match.group("body").strip()
+                    sha16 = hashlib.sha256(f"{norm_path}\0{body_norm}".encode("utf-8")).hexdigest()[:16]
+                    events.append(
+                        {
+                            "kind": "text_block",
+                            "m_idx": m_idx,
+                            "p_idx": p_idx,
+                            "span": (match.start(), match.end()),
+                            "norm_path": norm_path,
+                            "raw_path": raw_path,
+                            "sha": sha16,
+                        }
+                    )
+
+    resp_targets: dict[tuple[int, int], tuple[str, str, int]] = {}
+    text_block_targets: dict[tuple[int, int, int, int], tuple[str, str]] = {}
+
+    latest_write_by_path: dict[str, int] = {}
+    latest_full_read_by_path: dict[str, int] = {}
+    latest_read_by_path_rng: dict[tuple[str, str], int] = {}
+    latest_read_by_sha: dict[str, int] = {}
+    latest_block_by_sha: dict[str, int] = {}
+
+    def _ref(ev: dict[str, Any]) -> int:
+        if label_unit == "part":
+            return ev["p_idx"] + 1
+        return msg_offset + ev["m_idx"] + 1
+
+    for ev in reversed(events):
+        kind = ev["kind"]
+        ref_num = _ref(ev)
+        norm_path = ev["norm_path"]
+
+        if kind == "write":
+            latest_write_by_path.setdefault(norm_path, ref_num)
+            continue
+
+        if kind == "read":
+            later_ref: int | None = None
+            if norm_path:
+                for cand in (
+                    latest_write_by_path.get(norm_path),
+                    latest_full_read_by_path.get(norm_path),
+                    latest_read_by_path_rng.get((norm_path, ev["rng"])),
+                    latest_read_by_sha.get(ev["sha"]),
+                ):
+                    if cand is not None:
+                        later_ref = cand
+                        break
+            else:
+                later_ref = latest_read_by_sha.get(ev["sha"])
+
+            if later_ref is not None and ev["raw_len"] > _DEDUP_MIN_CHARS:
+                label = _basename_hint(ev["raw_path"]) or ev["raw_path"]
+                resp_targets[(ev["m_idx"], ev["p_idx"])] = (
+                    label,
+                    f"{label_unit} #{later_ref}",
+                    ev["raw_bytes"],
+                )
+
+            if norm_path:
+                latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
+                if ev["rng"] == ":":
+                    latest_full_read_by_path.setdefault(norm_path, ref_num)
+            latest_read_by_sha.setdefault(ev["sha"], ref_num)
+            continue
+
+        if kind == "text_block":
+            later_ref = None
+            if norm_path and norm_path in latest_write_by_path:
+                later_ref = latest_write_by_path[norm_path]
+            elif ev["sha"] in latest_block_by_sha:
+                later_ref = latest_block_by_sha[ev["sha"]]
+            if later_ref is not None:
+                s, e = ev["span"]
+                label = _basename_hint(ev["raw_path"]) or ev["raw_path"]
+                text_block_targets[(ev["m_idx"], ev["p_idx"], s, e)] = (
+                    label,
+                    f"{label_unit} #{later_ref}",
+                )
+            latest_block_by_sha.setdefault(ev["sha"], ref_num)
+
+    return resp_targets, text_block_targets
+
+
+def _apply_text_block_dedups(
+    text: str,
+    m_idx: int,
+    p_idx: int,
+    targets: dict[tuple[int, int, int, int], tuple[str, str]],
+) -> str:
+    spans = [
+        (s, e, info)
+        for (tm, tp, s, e), info in targets.items()
+        if tm == m_idx and tp == p_idx
+    ]
+    if not spans:
+        return text
+    spans.sort(key=lambda item: item[0])
+    chunks: list[str] = []
+    pos = 0
+    for s, e, (label, ref_label) in spans:
+        if s < pos:
+            continue
+        chunks.append(text[pos:s])
+        chunks.append(f"[deduped/superseded: {label} — latest at {ref_label}]")
+        pos = e
+    chunks.append(text[pos:])
+    return "".join(chunks)
+
+
+def summarize_segment(
+    messages: list[Any],
+    *,
+    text_threshold: int = DEFAULT_TEXT_THRESHOLD,
+    response_budget: int = DEFAULT_RESPONSE_BUDGET,
+    call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
+    call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
+    condense_fn: Condenser | None = None,
+    msg_offset: int = 0,
+    drop_old_thoughts: bool = False,
+) -> tuple[list[Any], int, int]:
+    """Summarize a message segment; deterministic for identical input."""
+    condense_fn = condense_fn or _default_condense
+    raw_chars = sum(len(_dumps(m)) for m in messages)
+    resp_targets, text_block_targets = _plan_dedup_targets(messages, msg_offset=msg_offset, label_unit="msg")
+    out_messages: list[Any] = []
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            out_messages.append(msg)
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            out_messages.append(msg)
+            continue
+        new_parts: list[Any] = []
+        dropped_thought = False
+        for p_idx, p in enumerate(parts):
+            if not isinstance(p, dict):
+                new_parts.append(p)
+                continue
+            if drop_old_thoughts:
+                if _is_droppable_unsigned_thought(p):
+                    dropped_thought = True
+                    continue
+                if (
+                    "functionCall" not in p
+                    and "functionResponse" not in p
+                    and ("thoughtSignature" in p or "thought_signature" in p)
+                ):
+                    if p.get("thought"):
+                        dropped_thought = True
+                        continue
+                    p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
+            dedup_hit = resp_targets.get((m_idx, p_idx))
+            if dedup_hit is not None and isinstance(p.get("functionResponse"), dict):
+                label, ref_label, orig_bytes = dedup_hit
+                fr = dict(p["functionResponse"])
+                fr["response"] = {
+                    "frostbyte_mitm_dedup": True,
+                    "original_bytes": orig_bytes,
+                    "output": f"[deduped/superseded: {label} — latest at {ref_label}]",
+                }
+                candidate = {**p, "functionResponse": fr}
+                if len(_dumps(candidate)) < len(_dumps(p)):
+                    new_parts.append(candidate)
+                    continue
+            cur_part = p
+            if (
+                text_block_targets
+                and not cur_part.get("thought")
+                and not cur_part.get("thoughtSignature")
+                and isinstance(cur_part.get("text"), str)
+            ):
+                deduped_text = _apply_text_block_dedups(cur_part["text"], m_idx, p_idx, text_block_targets)
+                if deduped_text != cur_part["text"]:
+                    cur_part = {**cur_part, "text": deduped_text}
+            new_parts.append(
+                _summarize_part(
+                    cur_part,
+                    text_threshold=text_threshold,
+                    response_budget=response_budget,
+                    call_arg_budget=call_arg_budget,
+                    call_arg_tier=call_arg_tier,
+                    condense_fn=condense_fn,
+                )
+            )
+        if dropped_thought and not new_parts and parts:
+            omitted = [{"text": "[thought omitted]"}]
+            new_parts = omitted if len(_dumps(omitted)) < len(_dumps(parts)) else list(parts)
+        out_messages.append({**msg, "parts": new_parts})
+    out_chars = sum(len(_dumps(m)) for m in out_messages)
+    return out_messages, raw_chars, out_chars
+
+
+class FrozenPrefixStore:
+    """Persisted prefix rewrites: prefix_hash -> {"len": k, "messages": [...]}."""
+
+    def __init__(self, path: Path, max_entries: int = 64) -> None:
+        self.path = path
+        self.max_entries = max_entries
+        self._data: dict[str, dict] = {}
+        self._entry_json: dict[str, str] = {}
+        self._sorted_desc: list[dict] = []
+        self._load()
+
+    def _rebuild_index(self) -> None:
+        self._sorted_desc = sorted(self._data.values(), key=lambda e: -int(e.get("len", 0)))
+
+    def _load(self) -> None:
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            if isinstance(data, dict):
+                self._data = data
+        self._data = {k: v for k, v in self._data.items() if isinstance(v, dict) and isinstance(v.get("messages"), list)}
+        self._entry_json = {k: _dumps(v) for k, v in self._data.items()}
+        self._rebuild_index()
+
+    def entries(self) -> list[dict]:
+        return self._sorted_desc
+
+    def get(self, prefix_hash: str) -> dict | None:
+        return self._data.get(prefix_hash)
+
+    def touch(self, prefix_hash: str) -> None:
+        """Promote an existing entry to most-recently-used in memory."""
+        entry = self._data.pop(prefix_hash, None)
+        if entry is not None:
+            self._data[prefix_hash] = entry
+        entry_json = self._entry_json.pop(prefix_hash, None)
+        if entry_json is not None:
+            self._entry_json[prefix_hash] = entry_json
+
+    def put(
+        self,
+        prefix_hash: str,
+        length: int,
+        messages: list[Any],
+        *,
+        raw_chars: int = 0,
+        out_chars: int = 0,
+    ) -> None:
+        existing = self._data.get(prefix_hash)
+        if existing is not None and existing.get("len") == length and existing.get("messages") == messages:
+            return
+        entry = {
+            "hash": prefix_hash,
+            "len": length,
+            "messages": messages,
+            "raw_chars": raw_chars,
+            "out_chars": out_chars,
+        }
+        self._data[prefix_hash] = entry
+        self._entry_json[prefix_hash] = _dumps(entry)
+        while len(self._data) > self.max_entries:
+            evicted = next(iter(self._data))
+            self._data.pop(evicted, None)
+            self._entry_json.pop(evicted, None)
+        self._rebuild_index()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{v}" for k, v in self._entry_json.items()) + "}"
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(self.path)
+
+
+def _is_valid_cached_model_summary(val: str) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    has_marker = MODEL_CONDENSE_MARKER in val[:80]
+    body = val.split("\n", 1)[1].strip() if has_marker and "\n" in val else val.strip()
+    if has_marker and len(body) < 12:
+        return False
+    if len(body) < 200 and (
+        body.count("[") != body.count("]")
+        or body.count("(") != body.count(")")
+        or (body.count("`") % 2 == 1)
+    ):
+        return False
+    return True
+
+
+class ModelSummaryStore:
+    """Persisted LRU store of pre-send condensed model replies (cache_key -> text)."""
+
+    def __init__(self, path: Path | None = None, max_entries: int = 2048) -> None:
+        self.path = path
+        self.max_entries = max(16, int(max_entries))
+        self._data: OrderedDict[str, str] = OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and _is_valid_cached_model_summary(v):
+                    self._data[k] = v
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+
+    def get(self, key: str) -> str | None:
+        val = self._data.get(key)
+        if val is not None:
+            if not _is_valid_cached_model_summary(val):
+                self._data.pop(key, None)
+                return None
+            self._data.move_to_end(key)
+        return val
+
+    def put(self, key: str, summary: str) -> None:
+        if not key or not summary:
+            return
+        if self._data.get(key) == summary:
+            self._data.move_to_end(key)
+            return
+        self._data[key] = summary
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(dict(self._data), ensure_ascii=False, separators=(",", ":"))
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(self.path)
+
+
+def model_reply_cache_key(raw_text: str, budget: int) -> str:
+    """Deterministic key for a raw model text part and target summary budget."""
+    h = hashlib.sha256()
+    h.update(f"model_presend:v1:{int(budget)}:".encode("utf-8"))
+    h.update(raw_text.encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+_USER_REQ_TAG_RE = re.compile(r"(?is)<USER_REQUEST>(.*?)</USER_REQUEST>")
+_ADDITIONAL_META_RE = re.compile(r"(?is)<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|\Z)")
+_SYSTEM_MSG_BLOCK_RE = re.compile(r"(?is)<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)")
+_SYSTEM_MSG_PREAMBLE_RE = re.compile(
+    r"(?im)^The following is a <SYSTEM_MESSAGE> not actually sent by the user\..*$"
+)
+_IDE_STATE_LINE_RE = re.compile(
+    r"(?im)^(?:"
+    r"The current local time is:.*"
+    r"|The user's current state is as follows:\s*"
+    r"|Active Document:.*"
+    r"|Cursor is on line:.*"
+    r"|Selected text:.*"
+    r"|</?(?:USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE)>\s*"
+    r")$"
+)
+_MODEL_SETTING_NOTICE_RE = re.compile(
+    r"(?is)The user changed setting `Model Selection`.*?exact string\."
+)
+
+
+def _clean_user_request_text(text: str) -> str:
+    """Strip IDE XML wrappers and cursor metadata so user intent survives compaction."""
+    if not text:
+        return ""
+    cleaned = _ADDITIONAL_META_RE.sub("", text)
+    cleaned = _SYSTEM_MSG_BLOCK_RE.sub("", cleaned)
+    cleaned = _SYSTEM_MSG_PREAMBLE_RE.sub("", cleaned)
+    cleaned = _MODEL_SETTING_NOTICE_RE.sub("", cleaned)
+    req_matches = [m.strip() for m in _USER_REQ_TAG_RE.findall(cleaned) if m.strip()]
+    if req_matches:
+        cleaned = "\n".join(req_matches)
+    lines = [
+        ln.strip()
+        for ln in cleaned.splitlines()
+        if ln.strip() and not _IDE_STATE_LINE_RE.match(ln.strip())
+    ]
+    return "\n".join(lines).strip()
+
+
+def _extract_prev_user_context(contents: list[Any], model_idx: int, max_chars: int = 600) -> str:
+    for j in range(model_idx - 1, -1, -1):
+        msg = contents[j]
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        texts: list[str] = []
+        for p in msg.get("parts") or []:
+            if not isinstance(p, dict) or p.get("thought"):
+                continue
+            t = p.get("text")
+            if isinstance(t, str) and t.strip():
+                cleaned = _clean_user_request_text(t)
+                if cleaned:
+                    texts.append(cleaned)
+        if texts:
+            joined = "\n".join(texts).strip()
+            return joined[:max_chars]
+        break
+    return ""
+
+
+def build_model_reply_condense_prompt(
+    reply_text: str,
+    *,
+    budget: int = DEFAULT_MODEL_CONDENSE_BUDGET,
+    prev_user_text: str = "",
+) -> str:
+    """Build a focused prompt to summarize a prior assistant reply without losing continuity."""
+    budget = max(300, int(budget))
+    max_input = 36_000
+    src = reply_text.strip()
+    if len(src) > max_input:
+        head = int(max_input * 0.6)
+        tail = max_input - head - 48
+        src = src[:head] + "\n...[middle omitted]...\n" + src[-tail:]
+    ctx_block = f"Preceding user prompt (context):\n{prev_user_text.strip()}\n\n" if prev_user_text.strip() else ""
+    return (
+        f"Compress the assistant's prior reply below into a crisp, faithful summary strictly under {budget} characters.\n"
+        "Preserve verbatim: exact file paths, symbol/function/class names, line numbers, error messages, config keys/values, "
+        "metrics/numbers, code changes/commands executed, final conclusions/answers, and open next steps or questions.\n"
+        "Keep it coherent so follow-up turns continue seamlessly without contradicting or forgetting what was answered.\n"
+        "Strip filler, repetition, and decorative prose. Output ONLY the compressed summary text.\n\n"
+        f"{ctx_block}"
+        f"Assistant reply to compress ({len(reply_text)} chars):\n{src}"
+    )
+
+
+def condense_model_reply_deterministic(text: str, *, budget: int = DEFAULT_MODEL_CONDENSE_BUDGET) -> str:
+    """Zero-token deterministic fallback summary for an oversized model reply."""
+    budget = max(300, int(budget))
+    out = select_key_lines(text, budget).strip()
+    if not out:
+        out = text.strip()
+    if len(out) > budget:
+        head = max(120, int(budget * 0.65))
+        tail = max(80, budget - head - 16)
+        out = out[:head].rstrip() + "\n...[trimmed]...\n" + out[-tail:].lstrip()
+    return out
+
+
+def wrap_condensed_model_reply(raw_text: str, summary_body: str) -> str:
+    """Wrap a condensed model reply with a compact header that prevents re-condensation."""
+    body = summary_body.strip()
+    return f"{MODEL_CONDENSE_MARKER}: {len(raw_text)}->{len(body)} chars]\n{body}"
+
+
+def find_condensable_model_parts(
+    contents: list[Any],
+    *,
+    min_chars: int,
+    budget: int,
+    model_summary_store: ModelSummaryStore | None = None,
+) -> list[dict[str, Any]]:
+    """Return uncached frontier model text parts eligible for pre-send condensation."""
+    if min_chars <= 0 or not isinstance(contents, list) or len(contents) < 3:
+        return []
+    frontier_start = max(0, len(contents) - 2)
+    items: list[dict[str, Any]] = []
+    for idx in range(frontier_start, len(contents)):
+        msg = contents[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "model":
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        prev_user = _extract_prev_user_context(contents, idx)
+        for p_idx, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            if (
+                part.get("thought")
+                or "functionCall" in part
+                or "functionResponse" in part
+                or part.get("inlineData") is not None
+                or part.get("fileData") is not None
+            ):
+                continue
+            raw_text = part.get("text")
+            if not isinstance(raw_text, str) or len(raw_text) < min_chars:
+                continue
+            if MODEL_CONDENSE_MARKER in raw_text[:80]:
+                continue
+            ckey = model_reply_cache_key(raw_text, budget)
+            if model_summary_store is not None and model_summary_store.get(ckey) is not None:
+                continue
+            items.append({
+                "msg_idx": idx,
+                "part_idx": p_idx,
+                "cache_key": ckey,
+                "raw_text": raw_text,
+                "prev_user_text": prev_user,
+            })
+    return items
+
+
+
+def measure_reread_rate(contents: list[Any]) -> dict[str, Any]:
+    """Measure how often read tools re-read files previously written/edited in history."""
+    written: set[str] = set()
+    reread_paths: set[str] = set()
+    total_reads = 0
+    rereads_after_write = 0
+
+    for msg in contents:
+        if not isinstance(msg, dict):
+            continue
+        for p in msg.get("parts") or []:
+            if not isinstance(p, dict):
+                continue
+            fc = p.get("functionCall")
+            if not isinstance(fc, dict):
+                continue
+            name = str(fc.get("name", ""))
+            args = fc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_path = ""
+            for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file"):
+                pv = args.get(pk)
+                if isinstance(pv, str) and pv.strip():
+                    raw_path = pv.strip().replace("\\", "/").lower()
+                    break
+            if not raw_path:
+                continue
+            if name in _WRITE_TOOL_NAMES:
+                written.add(raw_path)
+            elif name in _READ_TOOL_NAMES:
+                total_reads += 1
+                if raw_path in written:
+                    rereads_after_write += 1
+                    reread_paths.add(raw_path)
+
+    return {
+        "written_files": len(written),
+        "total_reads": total_reads,
+        "rereads_after_write": rereads_after_write,
+        "reread_rate": round(rereads_after_write / total_reads, 4) if total_reads else 0.0,
+        "reread_paths": sorted(reread_paths),
+    }
+
+
+def _hash_of(messages: list[Any], k: int) -> str:
+    h = hashlib.sha256()
+    for msg in messages[:k]:
+        h.update(_dumps(msg).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+

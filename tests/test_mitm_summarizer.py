@@ -1141,7 +1141,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 return llm_pair, llm_stats
 
             flow1 = _FakeFlow({"model": "gemini-4-neon", "request": {"contents": hist}})
-            with patch.object(addon, "_try_llm_compact", side_effect=_fake_try_llm) as mock_llm:
+            with patch.object(addon.pipeline, "_try_llm_compact", side_effect=_fake_try_llm) as mock_llm:
                 asyncio.run(addon.request(flow1))
                 self.assertEqual(mock_llm.call_count, 1)
 
