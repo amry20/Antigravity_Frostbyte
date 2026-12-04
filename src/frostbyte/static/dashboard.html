@@ -2796,21 +2796,27 @@ function renderQuotaMeters(d) {
   const updEl = document.getElementById('quota-updated-at');
   if (!panel || !listEl) return;
 
+  const gTs = Date.parse(q.groups_updated_at || '') || 0;
+  const mTs = Date.parse(q.models_updated_at || '') || 0;
+  const preferModels = mTs > gTs && Array.isArray(q.models) && q.models.length > 0;
+
   const chips = [];
-  for (const grp of (q.groups || [])) {
-    for (const b of (grp.buckets || [])) {
-      if (b.disabled || b.remaining_pct === null || b.remaining_pct === undefined) continue;
-      const gName = grp.display_name || b.group_name || '';
-      const bName = b.display_name || b.bucket_id || 'Bucket';
-      const label = (gName && !bName.toLowerCase().includes(gName.toLowerCase()))
-        ? `${gName} · ${bName}`
-        : bName;
-      chips.push({
-        label,
-        pct: Number(b.remaining_pct),
-        win: b.window || '',
-        reset: fmtResetCountdown(b.reset_at),
-      });
+  if (!preferModels) {
+    for (const grp of (q.groups || [])) {
+      for (const b of (grp.buckets || [])) {
+        if (b.disabled || b.remaining_pct === null || b.remaining_pct === undefined) continue;
+        const gName = grp.display_name || b.group_name || '';
+        const bName = b.display_name || b.bucket_id || 'Bucket';
+        const label = (gName && !bName.toLowerCase().includes(gName.toLowerCase()))
+          ? `${gName} · ${bName}`
+          : bName;
+        chips.push({
+          label,
+          pct: Number(b.remaining_pct),
+          win: b.window || '',
+          reset: fmtResetCountdown(b.reset_at),
+        });
+      }
     }
   }
   if (!chips.length) {

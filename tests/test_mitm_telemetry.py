@@ -849,6 +849,418 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(reloaded["one_week"]["reset_at"], "2026-12-08T16:00:00Z")
             self.assertEqual(len(reloaded["groups"]), 2)
 
+            # Newer fetchAvailableModels must refresh 5h meter even when older groups exist,
+            # while preserving 1w meter from retrieveUserQuotaSummary.
+            later_dt = datetime(2026, 12, 3, 16, 5, 0, tzinfo=timezone.utc)
+            newer_models_payload = {
+                "models": {
+                    "gemini-4-hydrogen": {
+                        "displayName": "Gemini 4 Hydrogen",
+                        "quotaInfo": {"remainingFraction": 0.35, "resetTime": "2026-12-03T19:30:00Z"},
+                    }
+                }
+            }
+            s4 = merge_quota_state(
+                load_quota_state(mitm_dir),
+                extract_antigravity_quota("/v1internal:fetchAvailableModels", newer_models_payload, now_ts=later_dt),
+                now_ts=later_dt,
+            )
+            self.assertTrue(s4["five_hour"]["available"])
+            self.assertEqual(s4["five_hour"]["remaining_pct"], 35.0)
+            self.assertEqual(s4["five_hour"]["source"], "fetchAvailableModels")
+            self.assertTrue(s4["one_week"]["available"])
+            self.assertEqual(s4["one_week"]["remaining_pct"], 82.0)
+
+    def test_addon_idle_session_key_isolated_per_conversation_and_defaults_aligned(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon = addon_mod.FrostByteMitmAddon()
+
+            self.assertGreaterEqual(addon.model_summary_store.max_entries, 2048)
+            # Defaults from _refresh_shaping_config() match default_shaping_config() (flash-lite / 0)
+            self.assertEqual(addon.model_condense_llm_model, "gemini-2.5-flash-lite")
+            self.assertEqual(addon.model_condense_thinking_budget, 0)
+            with patch.object(addon_mod, "load_shaping_config", return_value={"adaptive_thinking": True, "routine_thinking_level": "low", "routine_thinking_budget": 1024, "thinking_budget_cap": 0, "max_output_tokens_cap": 0}):
+                addon._refresh_shaping_config(force=True)
+            self.assertEqual(addon.model_condense_llm_model, "gemini-2.5-flash-lite")
+            self.assertEqual(addon.model_condense_thinking_budget, 0)
+
+            def _make_flow(conv_id: str, msg_count: int = 31):
+                contents = []
+                for idx in range(msg_count):
+                    if idx % 2 == 0:
+                        contents.append({"role": "user", "parts": [{"text": f"[{conv_id}] Question {idx}: " + "a" * 6000}]})
+                    else:
+                        contents.append({"role": "model", "parts": [{"text": f"[{conv_id}] Answer {idx}: " + "b" * 200}]})
+                payload = {
+                    "model": "gemini-4-hydrogen",
+                    "request": {
+                        "systemInstruction": {
+                            "parts": [
+                                {"text": f"<user_information>\nConversation ID: {conv_id}\n</user_information>"}
+                            ]
+                        },
+                        "contents": contents,
+                    },
+                }
+                raw_text = json.dumps(payload)
+                raw = raw_text.encode("utf-8")
+
+                class _Headers(dict):
+                    pass
+
+                req = SimpleNamespace(
+                    pretty_host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    method="POST",
+                    headers=_Headers({"content-type": "application/json"}),
+                    raw_content=raw,
+                    get_text=lambda txt=raw_text: txt,
+                    set_text=lambda txt: None,
+                )
+                return SimpleNamespace(request=req, response=None, metadata={})
+
+            addon.auto_compact = True
+            addon.compact_mode = "deterministic"
+            addon.idle_compact_ttl_sec = 600.0
+            addon.idle_compact_min_chars = 50_000
+            addon.compact_min_chars = 360_000
+
+            flow_a = _make_flow("11111111-1111-1111-1111-111111111111")
+            flow_b = _make_flow("22222222-2222-2222-2222-222222222222")
+
+            with patch.object(addon_mod.time, "monotonic", return_value=1_000.0):
+                asyncio.run(addon.request(flow_a))
+            key_a = flow_a.metadata["frostbyte_req"]["session_key"]
+            addon._last_session_response_ts[key_a] = 1_000.0
+
+            # Conversation B responds at t=1700; must NOT overwrite Conversation A's idle timestamp
+            with patch.object(addon_mod.time, "monotonic", return_value=1_700.0):
+                asyncio.run(addon.request(flow_b))
+            key_b = flow_b.metadata["frostbyte_req"]["session_key"]
+            self.assertNotEqual(key_a, key_b)
+            addon._last_session_response_ts[key_b] = 1_700.0
+
+            # Returning to Conversation A at t=1705 -> idle=705s >= 600s -> idle_compact triggers!
+            flow_a2 = _make_flow("11111111-1111-1111-1111-111111111111")
+            with patch.object(addon_mod.time, "monotonic", return_value=1_705.0):
+                asyncio.run(addon.request(flow_a2))
+            self.assertTrue(flow_a2.metadata["frostbyte_req"]["compacted"])
+
+            # Returning to Conversation B at t=1705 -> idle=5s < 600s -> idle_compact does NOT trigger!
+            flow_b2 = _make_flow("22222222-2222-2222-2222-222222222222")
+            with patch.object(addon_mod.time, "monotonic", return_value=1_705.0):
+                asyncio.run(addon.request(flow_b2))
+            self.assertFalse(flow_b2.metadata["frostbyte_req"]["compacted"])
+
+    def test_addon_try_llm_model_condense_rejects_truncated_fragment_and_caps_budget(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon = addon_mod.FrostByteMitmAddon()
+
+            raw_text = "Detailed analysis line.\n" * 240  # ~5760 chars
+
+            def _make_opener(finish_reason: str, reply_text: str):
+                class _FakeResp:
+                    status = 200
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def read(self) -> bytes:
+                        return json.dumps({
+                            "response": {
+                                "modelVersion": "gemini-2.5-flash-lite",
+                                "candidates": [{
+                                    "finishReason": finish_reason,
+                                    "content": {"parts": [{"text": reply_text}]},
+                                }],
+                                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 40, "totalTokenCount": 540},
+                            }
+                        }).encode("utf-8")
+
+                class _FakeOpener:
+                    def open(self, req, timeout=8.0):
+                        return _FakeResp()
+
+                return _FakeOpener()
+
+            # 1) Reject MAX_TOKENS truncated output
+            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("MAX_TOKENS", "Partial summary text " * 15)):
+                res_trunc = addon._try_llm_model_condense(
+                    cache_key="trunc_key_1",
+                    raw_text=raw_text,
+                    prev_user_text="check logs",
+                    upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1", "model": "gemini-4-hydrogen"},
+                    model="gemini-2.5-flash-lite",
+                    budget=900,
+                    thinking_budget=0,
+                )
+            self.assertIsNone(res_trunc)
+            self.assertIsNone(addon.model_summary_store.get("trunc_key_1"))
+
+            # 2) Reject corrupted tiny fragment (<4% of 5760 chars) even if finishReason=STOP
+            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", "L2130) ([L2579](file:///d:/x.py#L2579)) vs [`_")):
+                res_frag = addon._try_llm_model_condense(
+                    cache_key="frag_key_2",
+                    raw_text=raw_text,
+                    prev_user_text="check logs",
+                    upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1", "model": "gemini-4-hydrogen"},
+                    model="gemini-2.5-flash-lite",
+                    budget=900,
+                    thinking_budget=0,
+                )
+            self.assertIsNone(res_frag)
+            self.assertIsNone(addon.model_summary_store.get("frag_key_2"))
+
+            # 3) Enforce budget=900 when LLM over-produces (e.g. 1600 chars)
+            long_summary = "\n".join(f"- Finding {i}: src/frostbyte/mod_{i}.py updated ({i * 10} chars)." for i in range(30))
+            self.assertGreater(len(long_summary), 1200)
+            with patch.object(addon_mod.urllib.request, "build_opener", return_value=_make_opener("STOP", long_summary)):
+                res_over = addon._try_llm_model_condense(
+                    cache_key="over_key_3",
+                    raw_text=raw_text,
+                    prev_user_text="check logs",
+                    upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1", "model": "gemini-4-hydrogen"},
+                    model="gemini-2.5-flash-lite",
+                    budget=900,
+                    thinking_budget=0,
+                )
+            self.assertIsNotNone(res_over)
+            body = res_over.split("\n", 1)[1]
+            self.assertLessEqual(len(body), 900)
+
+    def test_addon_persists_session_activity_across_restart_for_idle_compact(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+
+        def _make_flow(conv_id: str, msg_count: int = 31):
+            contents = []
+            for idx in range(msg_count):
+                if idx % 2 == 0:
+                    contents.append({"role": "user", "parts": [{"text": f"[{conv_id}] Question {idx}: " + "a" * 6000}]})
+                else:
+                    contents.append({"role": "model", "parts": [{"text": f"[{conv_id}] Answer {idx}: " + "b" * 200}]})
+            payload = {
+                "model": "gemini-4-hydrogen",
+                "request": {
+                    "systemInstruction": {
+                        "parts": [{"text": f"<user_information>\nConversation ID: {conv_id}\n</user_information>"}]
+                    },
+                    "contents": contents,
+                },
+            }
+            raw_text = json.dumps(payload)
+
+            class _Headers(dict):
+                pass
+
+            req = SimpleNamespace(
+                pretty_host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                method="POST",
+                headers=_Headers({"content-type": "application/json"}),
+                raw_content=raw_text.encode("utf-8"),
+                get_text=lambda txt=raw_text: txt,
+                set_text=lambda txt: None,
+            )
+            resp = SimpleNamespace(
+                status_code=200,
+                headers=_Headers({"content-type": "application/json"}),
+                raw_content=json.dumps({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+                        "usageMetadata": {"promptTokenCount": 1000, "cachedContentTokenCount": 0, "candidatesTokenCount": 10, "totalTokenCount": 1010},
+                    }
+                }).encode("utf-8"),
+            )
+            return SimpleNamespace(request=req, response=resp, metadata={})
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon1 = addon_mod.FrostByteMitmAddon()
+
+            flow1 = _make_flow("33333333-3333-3333-3333-333333333333")
+            with patch.object(addon_mod.time, "monotonic", return_value=100.0), patch.object(addon_mod.time, "time", return_value=1_700_000_000.0):
+                asyncio.run(addon1.request(flow1))
+                addon1.response(flow1)
+
+            # Simulate proxy restart: new FrostByteMitmAddon instance with empty RAM dict
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon2 = addon_mod.FrostByteMitmAddon()
+            addon2.auto_compact = True
+            addon2.compact_mode = "deterministic"
+            addon2.idle_compact_ttl_sec = 600.0
+            addon2.idle_compact_min_chars = 50_000
+            addon2.compact_min_chars = 360_000
+
+            flow2 = _make_flow("33333333-3333-3333-3333-333333333333")
+            with patch.object(addon_mod.time, "monotonic", return_value=50.0), patch.object(addon_mod.time, "time", return_value=1_700_000_700.0):
+                asyncio.run(addon2.request(flow2))
+            self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
+
+    def test_classify_turn_kind_unwraps_call_mcp_tool_content_reads(self) -> None:
+        contents_read = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call_1",
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "a.py"}},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_1",
+                            "name": "call_mcp_tool",
+                            "response": {"result": "1: raise Exception('error failed timeout')"},
+                        }
+                    }
+                ],
+            },
+        ]
+        self.assertEqual(classify_turn_kind(contents_read), "routine_tool")
+
+        contents_err = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call_2",
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "sqz", "ToolName": "sqz_read_file", "Arguments": {"path": "missing.py"}},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_2",
+                            "name": "call_mcp_tool",
+                            "response": {"isError": True, "result": "Encountered error in tool execution: not found"},
+                        }
+                    }
+                ],
+            },
+        ]
+        self.assertEqual(classify_turn_kind(contents_err), "tool_error")
+
+    def test_addon_records_post_rewrite_thought_signature_breakdown(self) -> None:
+        import asyncio
+        import os
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        import tools.mitm.frostbyte_mitm_addon as addon_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp) / "frostbyte" / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            (mitm_dir / "shaping_config.json").write_text(
+                json.dumps({
+                    "auto_compact": True,
+                    "compactor_priority": "frostbyte_first",
+                    "compact_min_messages": 20,
+                    "compact_min_chars": 40_000,
+                    "compact_keep_recent_turns": 0,
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                addon = addon_mod.FrostByteMitmAddon()
+                contents: list[dict] = [{"role": "user", "parts": [{"text": "Start task"}]}]
+                for i in range(14):
+                    sig = "S" * 4000 if i < 12 else ""
+                    if i == 12:
+                        contents.append({"role": "user", "parts": [{"text": "Continue with recent steps"}]})
+                    fc_part: dict = {"functionCall": {"id": f"c{i}", "name": "read_file", "args": {"Path": f"f{i}.py"}}}
+                    if sig:
+                        fc_part["thoughtSignature"] = sig
+                    contents.append({"role": "model", "parts": [fc_part]})
+                    contents.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "read_file", "response": {"output": f"code {i}\n" * 400}}}]})
+                contents.append({"role": "model", "parts": [{"text": "Recent answer"}]})
+                contents.append({"role": "user", "parts": [{"text": "Next step"}]})
+                raw = json.dumps({"model": "gemini-4-hydrogen-high", "request": {"contents": contents}})
+                req_state = {"text": raw}
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        pretty_host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        method="POST",
+                        headers={"content-type": "application/json"},
+                        content=raw.encode("utf-8"),
+                        raw_content=raw.encode("utf-8"),
+                        get_text=lambda strict=False: req_state["text"],
+                        set_text=lambda s: req_state.__setitem__("text", s),
+                    ),
+                    metadata={},
+                )
+                asyncio.run(addon.request(flow))
+                self.assertTrue(flow.metadata["frostbyte_req"]["compacted"])
+                # Raw input has 12 * 4000 = 48000 thoughtSignature chars in compacted prefix;
+                # post-rewrite breakdown must report only the outgoing tail signatures (0).
+                self.assertEqual(flow.metadata["frostbyte_req"]["thought_signature_chars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,9 +23,21 @@ _CONTENT_READ_TOOL_NAMES = frozenset({
     "read_file",
     "view_file",
     "sqz_read_file",
+    "sqz_grep",
+    "sqz_list_dir",
+    "sqz_recall",
     "get_code_snippet",
+    "get_file_outline",
+    "search_graph",
+    "trace_path",
+    "get_architecture",
+    "ctx_search",
     "read_resource",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
 })
+_BENIGN_ZERO_ERR_RE = re.compile(r"(?i)\b(?:0|no)\s+errors?\b|\berrors?\s*[=:]\s*(?:0|none|false|['\"]replace['\"])")
 
 
 def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
@@ -275,6 +287,29 @@ def classify_turn_kind(contents: list[Any]) -> str:
     if not isinstance(parts, list) or not parts:
         return "reasoning"
 
+    mcp_tool_by_id: dict[str, str] = {}
+    mcp_tool_queue: list[str] = []
+    if len(contents) >= 2 and isinstance(contents[-2], dict):
+        prev_parts = contents[-2].get("parts")
+        if isinstance(prev_parts, list):
+            for p in prev_parts:
+                if not isinstance(p, dict):
+                    continue
+                fc = p.get("functionCall")
+                if not isinstance(fc, dict):
+                    continue
+                fc_name = str(fc.get("name") or "").strip().lower()
+                if ":" in fc_name:
+                    fc_name = fc_name.rsplit(":", 1)[-1]
+                if fc_name == "call_mcp_tool":
+                    fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                    sub = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
+                    fc_id = fc.get("id")
+                    if isinstance(fc_id, str) and fc_id and sub:
+                        mcp_tool_by_id[fc_id] = sub
+                    else:
+                        mcp_tool_queue.append(sub)
+
     has_tool_resp = False
     for p in parts:
         if not isinstance(p, dict) or "functionResponse" not in p:
@@ -284,10 +319,18 @@ def classify_turn_kind(contents: list[Any]) -> str:
         tool_name = str(fr.get("name") or "").strip().lower() if isinstance(fr, dict) else ""
         if ":" in tool_name:
             tool_name = tool_name.rsplit(":", 1)[-1]
+        if tool_name == "call_mcp_tool" and isinstance(fr, dict):
+            fr_id = fr.get("id")
+            if isinstance(fr_id, str) and fr_id in mcp_tool_by_id:
+                tool_name = mcp_tool_by_id.pop(fr_id)
+            elif mcp_tool_queue:
+                sub = mcp_tool_queue.pop(0)
+                if sub:
+                    tool_name = sub
         is_content_read = tool_name in _CONTENT_READ_TOOL_NAMES
         resp = fr.get("response") if isinstance(fr, dict) else None
         if isinstance(resp, dict):
-            if resp.get("error") or resp.get("is_error") or str(resp.get("status", "")).lower() == "error":
+            if resp.get("error") or resp.get("is_error") or resp.get("isError") or str(resp.get("status", "")).lower() == "error":
                 return "tool_error"
             if is_content_read:
                 continue
@@ -295,9 +338,10 @@ def classify_turn_kind(contents: list[Any]) -> str:
                 serialized = json.dumps(resp, ensure_ascii=False)[:4000]
             except (TypeError, ValueError):
                 serialized = str(resp)[:4000]
-            if _ERROR_TEXT_RE.search(serialized):
+            cleaned = _BENIGN_ZERO_ERR_RE.sub("", serialized)
+            if _ERROR_TEXT_RE.search(cleaned):
                 return "tool_error"
-        elif isinstance(resp, str) and not is_content_read and _ERROR_TEXT_RE.search(resp[:4000]):
+        elif isinstance(resp, str) and not is_content_read and _ERROR_TEXT_RE.search(_BENIGN_ZERO_ERR_RE.sub("", resp[:4000])):
             return "tool_error"
 
     return "routine_tool" if has_tool_resp else "reasoning"
@@ -1033,7 +1077,9 @@ def default_quota_state() -> dict[str, Any]:
             "buckets": [],
         },
         "groups": [],
+        "groups_updated_at": "",
         "models": [],
+        "models_updated_at": "",
     }
 
 
@@ -1048,7 +1094,17 @@ def load_quota_state(mitm_dir: Path) -> dict[str, Any]:
         return state
     if not isinstance(raw, dict):
         return state
-    for key in ("updated_at", "sources_seen", "tier", "five_hour", "one_week", "groups", "models"):
+    for key in (
+        "updated_at",
+        "sources_seen",
+        "tier",
+        "five_hour",
+        "one_week",
+        "groups",
+        "groups_updated_at",
+        "models",
+        "models_updated_at",
+    ):
         if key in raw and type(raw[key]) is type(state[key]):
             if isinstance(state[key], dict):
                 merged = dict(state[key])
@@ -1376,7 +1432,8 @@ def merge_quota_state(
                     state[key] = existing[key]
 
     now_dt = (now_ts or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    state["updated_at"] = str(update.get("captured_at") or now_dt.isoformat())
+    captured_at = str(update.get("captured_at") or now_dt.isoformat())
+    state["updated_at"] = captured_at
     src = str(update.get("source") or "").strip()
     if src:
         seen = [str(s) for s in state.get("sources_seen", []) if s != src]
@@ -1391,8 +1448,10 @@ def merge_quota_state(
         state["tier"] = tier
     if isinstance(update.get("groups"), list):
         state["groups"] = update["groups"]
+        state["groups_updated_at"] = captured_at
     if isinstance(update.get("models"), list):
         state["models"] = update["models"]
+        state["models_updated_at"] = captured_at
 
     # Reclassify all known buckets/models at current timestamp so reset windows stay fresh
     group_buckets: list[dict[str, Any]] = []
@@ -1438,13 +1497,17 @@ def merge_quota_state(
         }
         model_buckets.append(m_copy)
 
-    b_5h = [b for b in group_buckets if b.get("window") == "5h"]
-    if not b_5h:
-        b_5h = [b for b in model_buckets if b.get("window") == "5h"]
+    groups_dt = _parse_rfc3339(str(state.get("groups_updated_at") or ""))
+    models_dt = _parse_rfc3339(str(state.get("models_updated_at") or ""))
+    models_is_newer = models_dt is not None and (groups_dt is None or models_dt > groups_dt)
 
-    b_1w = [b for b in group_buckets if b.get("window") == "1w"]
-    if not b_1w:
-        b_1w = [b for b in model_buckets if b.get("window") == "1w"]
+    g_5h = [b for b in group_buckets if b.get("window") == "5h"]
+    m_5h = [b for b in model_buckets if b.get("window") == "5h"]
+    b_5h = m_5h if (models_is_newer and m_5h) else (g_5h or m_5h)
+
+    g_1w = [b for b in group_buckets if b.get("window") == "1w"]
+    m_1w = [b for b in model_buckets if b.get("window") == "1w"]
+    b_1w = m_1w if (models_is_newer and m_1w) else (g_1w or m_1w)
 
     state["five_hour"] = _summarize_window_meter(b_5h, default_label="5-Hour Tier")
     state["one_week"] = _summarize_window_meter(b_1w, default_label="1-Week Tier")
