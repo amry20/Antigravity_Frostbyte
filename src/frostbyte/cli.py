@@ -53,6 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bypass.add_argument("--b64", help="Base64-encoded UTF-8 command line")
     p_bypass.add_argument("--cwd", help="Working directory override")
     p_bypass.add_argument("--shell", default="auto", help="Shell mode")
+    p_bypass.add_argument("--sid", default="", help="Session/conversation ID for ledger")
     p_bypass.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens to execute")
 
     p_read = sub.add_parser("read", help="Read and condense a file, or extract symbol outline/body")

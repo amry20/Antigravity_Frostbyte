@@ -722,7 +722,7 @@
   }
   .qh-svg {
     width: 100%;
-    height: 200px;
+    height: 220px;
     display: block;
     cursor: crosshair;
     overflow: visible;
@@ -1587,7 +1587,7 @@
               <span>0%</span>
             </div>
             <div class="qh-plot-wrap" id="qh-plot-wrap">
-              <svg id="quota-history-svg" class="qh-svg" viewBox="0 0 760 200" role="img" aria-label="Antigravity quota history chart"></svg>
+              <svg id="quota-history-svg" class="qh-svg" viewBox="0 0 960 220" role="img" aria-label="Antigravity quota history chart"></svg>
               <div id="qh-tooltip" class="qh-tooltip" role="status" aria-live="polite"></div>
               <div id="qh-empty-note" class="qh-empty-note is-hidden"></div>
             </div>
@@ -3409,25 +3409,47 @@ function renderQuotaHistory(d) {
     return qhState.metric === 'used' ? (100 - r) : r;
   };
 
-  const W = 760, H = 200, PAD_X = 10, PAD_Y = 12;
+  const wrapEl = document.getElementById('qh-plot-wrap');
+  if (wrapEl && !wrapEl.dataset.qhResizeBound && typeof ResizeObserver !== 'undefined') {
+    wrapEl.dataset.qhResizeBound = '1';
+    let _qhRaf = 0;
+    const ro = new ResizeObserver(() => {
+      if (_qhRaf) cancelAnimationFrame(_qhRaf);
+      _qhRaf = requestAnimationFrame(() => {
+        if (_lastQuotaRenderData) renderQuotaHistory(_lastQuotaRenderData);
+      });
+    });
+    ro.observe(wrapEl);
+  }
+
+  const measuredW = wrapEl && wrapEl.clientWidth ? wrapEl.clientWidth : (svg.clientWidth || 960);
+  const W = Math.max(420, Math.round(measuredW));
+  const H = 220, PAD_X = 6, PAD_Y = 12;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+
   const times = pts.map(p => Date.parse(p.ts) || 0);
   const tMin = times[0];
   const tLast = times[times.length - 1];
 
-  // Reserve future projection horizon if projection is active and burn rate > 0
+  // Reserve future projection horizon if projection is active, burn rate > 0, and window isn't brand-new (<5m)
   let projTargetMs = null;
   let projTargetRem = null;
-  if (
+  const elapsedMin = Number(srInfo.elapsed_minutes || 0);
+  const canProject = (
     qhState.showProj && qhState.show5h && pts.length >= 2 &&
     srInfo.burn_rate_per_hour !== null && srInfo.burn_rate_per_hour !== undefined &&
     Number(srInfo.burn_rate_per_hour) > 0 &&
+    (elapsedMin >= 5 || qhState.scope === 'window') &&
     pts[pts.length - 1].five_hour_rem !== null && pts[pts.length - 1].five_hour_rem !== undefined
-  ) {
+  );
+  if (canProject) {
     const lastRem = Number(pts[pts.length - 1].five_hour_rem);
     const emptyMs = srInfo.projected_empty_minutes ? Number(srInfo.projected_empty_minutes) * 60000 : Infinity;
     const resetMs = (q.five_hour && q.five_hour.reset_at) ? (Date.parse(q.five_hour.reset_at) - tLast) : Infinity;
     const spanMs = Math.max(300000, tLast - tMin);
-    const maxHorizonMs = Math.min(Math.max(spanMs * 0.35, 1800000), 7200000);
+    const maxHorizonMs = qhState.scope === 'window'
+      ? Math.min(Math.max(spanMs * 0.40, 1800000), 7200000)
+      : Math.min(Math.max(spanMs * 0.22, 900000), 3600000);
     const actualDeltaMs = Math.min(emptyMs, resetMs > 0 ? resetMs : emptyMs);
     if (isFinite(actualDeltaMs) && actualDeltaMs > 60000) {
       const clampedMs = Math.min(actualDeltaMs, maxHorizonMs);
@@ -3461,11 +3483,11 @@ function renderQuotaHistory(d) {
   parts.push(`
     <defs>
       <linearGradient id="qh-grad-5h" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+        <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.24"/>
         <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01"/>
       </linearGradient>
       <linearGradient id="qh-grad-1w" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--purple)" stop-opacity="0.20"/>
+        <stop offset="0%" stop-color="var(--purple)" stop-opacity="0.18"/>
         <stop offset="100%" stop-color="var(--purple)" stop-opacity="0.01"/>
       </linearGradient>
     </defs>
@@ -3477,30 +3499,65 @@ function renderQuotaHistory(d) {
     parts.push(`<line x1="${PAD_X}" y1="${gy}" x2="${W - PAD_X}" y2="${gy}" stroke="var(--grid-line)" stroke-width="1"/>`);
   }
 
+  // Shaded future projection zone + "Now" divider when projection is active
+  if (projTargetMs !== null && pts.length >= 2) {
+    const xNow = xFor(tLast, pts.length - 1);
+    const futureW = Math.max(0, (W - PAD_X) - xNow);
+    if (futureW > 4) {
+      parts.push(`<rect x="${xNow.toFixed(1)}" y="${PAD_Y}" width="${futureW.toFixed(1)}" height="${H - 2 * PAD_Y}" fill="var(--amber)" fill-opacity="0.04"/>`);
+      parts.push(`<line x1="${xNow.toFixed(1)}" y1="${PAD_Y}" x2="${xNow.toFixed(1)}" y2="${H - PAD_Y}" stroke="var(--muted)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2,3"/>`);
+      parts.push(`<text x="${(xNow + 5).toFixed(1)}" y="${(PAD_Y + 11).toFixed(1)}" fill="var(--muted)" font-size="9.5" font-weight="600" font-family="var(--mono)">Now →</text>`);
+    }
+  }
+
+  // Sustainable 20%/hr pace reference line in 5h Window mode
+  if (qhState.scope === 'window' && qhState.show5h && fhInfo.window_start && q.five_hour && q.five_hour.reset_at) {
+    const wStartMs = Date.parse(fhInfo.window_start);
+    const wEndMs = Date.parse(q.five_hour.reset_at);
+    if (isFinite(wStartMs) && isFinite(wEndMs) && wEndMs > wStartMs) {
+      const paceAt = (ms) => {
+        const frac = Math.max(0, Math.min(1, (ms - wStartMs) / (wEndMs - wStartMs)));
+        return valFor(100 * (1 - frac));
+      };
+      const px0 = xFor(tMin, 0);
+      const px1 = xFor(tMax, pts.length);
+      const py0 = yFor(paceAt(tMin));
+      const py1 = yFor(paceAt(tMax));
+      parts.push(`<line x1="${px0.toFixed(1)}" y1="${py0.toFixed(1)}" x2="${px1.toFixed(1)}" y2="${py1.toFixed(1)}" stroke="var(--muted)" stroke-opacity="0.32" stroke-width="1.2" stroke-dasharray="4,4"/>`);
+    }
+  }
+
   // Critical threshold line (20% remaining or 80% used)
   const critLevel = qhState.metric === 'used' ? 80 : 20;
   const critY = yFor(critLevel).toFixed(1);
-  parts.push(`<line x1="${PAD_X}" y1="${critY}" x2="${W - PAD_X}" y2="${critY}" stroke="var(--red)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="4,4"/>`);
+  parts.push(`<line x1="${PAD_X}" y1="${critY}" x2="${W - PAD_X}" y2="${critY}" stroke="var(--red)" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="4,4"/>`);
+  parts.push(`<text x="${(W - PAD_X - 4).toFixed(1)}" y="${(Number(critY) - 4).toFixed(1)}" text-anchor="end" fill="var(--red)" fill-opacity="0.7" font-size="9" font-family="var(--mono)">${critLevel}% ${qhState.metric === 'used' ? 'high' : 'crit'}</text>`);
 
   // Offline gaps (>20 min) & reset markers
+  let lastResetLabelX = -Infinity;
   for (let i = 1; i < pts.length; i++) {
     const x0 = xFor(times[i - 1], i - 1);
     const x1 = xFor(times[i], i);
     if (Number(pts[i].gap_minutes || 0) > 20) {
       const gw = Math.max(2, x1 - x0);
-      parts.push(`<rect x="${x0.toFixed(1)}" y="${PAD_Y}" width="${gw.toFixed(1)}" height="${H - 2 * PAD_Y}" fill="var(--muted)" fill-opacity="0.09" rx="2"/>`);
-      if (gw >= 34) {
+      parts.push(`<rect x="${x0.toFixed(1)}" y="${PAD_Y}" width="${gw.toFixed(1)}" height="${H - 2 * PAD_Y}" fill="var(--muted)" fill-opacity="0.08" rx="2"/>`);
+      if (gw >= 48) {
         parts.push(`<text x="${(x0 + gw / 2).toFixed(1)}" y="${PAD_Y + 11}" text-anchor="middle" fill="var(--muted)" font-size="9.5" font-family="var(--mono)">⏸ ${fmtDurationMin(pts[i].gap_minutes)}</text>`);
       }
     }
     if (pts[i].is_reset) {
-      parts.push(`<line x1="${x1.toFixed(1)}" y1="${PAD_Y}" x2="${x1.toFixed(1)}" y2="${H - PAD_Y}" stroke="var(--green)" stroke-width="1.6" stroke-dasharray="3,3" stroke-opacity="0.85"/>`);
-      parts.push(`<text x="${(x1 + 4).toFixed(1)}" y="${PAD_Y + 11}" fill="var(--green)" font-size="9.5" font-weight="600" font-family="var(--mono)">↻ Reset</text>`);
+      parts.push(`<line x1="${x1.toFixed(1)}" y1="${PAD_Y}" x2="${x1.toFixed(1)}" y2="${H - PAD_Y}" stroke="var(--green)" stroke-width="1.5" stroke-dasharray="3,3" stroke-opacity="0.8"/>`);
+      if (x1 - lastResetLabelX >= 56) {
+        const alignEnd = x1 > W - 64;
+        const lblX = alignEnd ? x1 - 4 : x1 + 4;
+        parts.push(`<text x="${lblX.toFixed(1)}" y="${PAD_Y + 11}"${alignEnd ? ' text-anchor="end"' : ''} fill="var(--green)" font-size="9.5" font-weight="600" font-family="var(--mono)">↻ Reset</text>`);
+        lastResetLabelX = x1;
+      }
     }
   }
 
-  // Helper to draw gap-aware segmented series
-  const renderSeries = (field, color, gradId, width, dashed) => {
+  // Helper to draw gap-aware segmented series without dense bead clutter
+  const renderSeries = (field, color, gradId, width, dashed, showHaloEnd) => {
     const segments = [];
     let cur = [];
     pts.forEach((p, idx) => {
@@ -3512,7 +3569,6 @@ function renderQuotaHistory(d) {
       const pt = { x: xFor(times[idx], idx), y: yFor(valFor(raw)), p, idx };
       if (idx > 0 && (Number(p.gap_minutes || 0) > 20 || p.is_reset) && cur.length) {
         const prev = cur[cur.length - 1];
-        // Draw faint dashed bridge across gap (not across reset)
         if (Number(p.gap_minutes || 0) > 20 && !p.is_reset) {
           parts.push(`<line x1="${prev.x.toFixed(1)}" y1="${prev.y.toFixed(1)}" x2="${pt.x.toFixed(1)}" y2="${pt.y.toFixed(1)}" stroke="${color}" stroke-width="1.3" stroke-dasharray="3,4" stroke-opacity="0.45"/>`);
         }
@@ -3540,21 +3596,34 @@ function renderQuotaHistory(d) {
     }
 
     const allNodes = segments.flat();
-    const r = allNodes.length > 45 ? 2.2 : 3.2;
-    for (const pt of allNodes) {
-      parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="${r}" fill="${color}" stroke="var(--surface-inset)" stroke-width="1.2"/>`);
+    if (allNodes.length <= 20) {
+      for (const pt of allNodes) {
+        parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3" fill="${color}" stroke="var(--surface-inset)" stroke-width="1.2"/>`);
+      }
+    } else {
+      // Only mark reset starts and the latest point so dense histories stay crisp
+      for (const pt of allNodes) {
+        if (pt.p.is_reset) {
+          parts.push(`<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.2" fill="var(--green)" stroke="var(--surface-inset)" stroke-width="1.2"/>`);
+        }
+      }
+    }
+    if (showHaloEnd && allNodes.length) {
+      const endPt = allNodes[allNodes.length - 1];
+      parts.push(`<circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="6" fill="${color}" fill-opacity="0.18"/>`);
+      parts.push(`<circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="3.4" fill="${color}" stroke="var(--surface-inset)" stroke-width="1.4"/>`);
     }
     return allNodes;
   };
 
   let owNodes = [];
   if (qhState.show1w) {
-    owNodes = renderSeries('one_week_rem', 'var(--purple)', qhState.show5h ? null : 'qh-grad-1w', 2.0, qhState.show5h ? '5,3' : '');
+    owNodes = renderSeries('one_week_rem', 'var(--purple)', qhState.show5h ? null : 'qh-grad-1w', 1.9, qhState.show5h ? '5,3' : '', !qhState.show5h);
   }
 
   let fhNodes = [];
   if (qhState.show5h) {
-    fhNodes = renderSeries('five_hour_rem', 'var(--accent)', 'qh-grad-5h', 2.5, '');
+    fhNodes = renderSeries('five_hour_rem', 'var(--accent)', 'qh-grad-5h', 2.3, '', true);
   }
 
   // Projected runway dashed line
@@ -3565,7 +3634,7 @@ function renderQuotaHistory(d) {
     parts.push(`<line x1="${lastNode.x.toFixed(1)}" y1="${lastNode.y.toFixed(1)}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5,4" stroke-linecap="round"/>`);
     parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="var(--amber)" stroke="var(--surface-inset)" stroke-width="1.2"/>`);
     const projLbl = projTargetRem <= 0.5 ? '0% empty' : `${valFor(projTargetRem).toFixed(0)}%`;
-    parts.push(`<text x="${(px - 4).toFixed(1)}" y="${Math.max(PAD_Y + 10, py - 8).toFixed(1)}" text-anchor="end" fill="var(--amber)" font-size="10" font-weight="600" font-family="var(--mono)">${projLbl}</text>`);
+    parts.push(`<text x="${(px - 6).toFixed(1)}" y="${Math.max(PAD_Y + 11, py - 8).toFixed(1)}" text-anchor="end" fill="var(--amber)" font-size="10" font-weight="600" font-family="var(--mono)">${projLbl}</text>`);
   }
 
   // Hover crosshair + active highlight rings
@@ -3616,19 +3685,25 @@ function renderQuotaHistory(d) {
     }
 
     if (ttEl) {
-      const prev = bestIdx > 0 ? pts[bestIdx - 1] : null;
       let deltaHtml = '';
-      if (prev && !p.is_reset && Number(p.gap_minutes || 0) <= 20 &&
-          p.five_hour_rem !== null && prev.five_hour_rem !== null) {
-        const dRem = Number(p.five_hour_rem) - Number(prev.five_hour_rem);
-        const dtHrs = Math.max(0.01, (times[bestIdx] - times[bestIdx - 1]) / 3600000);
-        const pace = Math.max(0, -dRem / dtHrs);
-        const dTxt = dRem === 0 ? '0.0%' : `${dRem > 0 ? '+' : ''}${dRem.toFixed(1)}%`;
-        deltaHtml = `<span>Δ ${dTxt}</span><span>Pace ${pace.toFixed(1)}%/hr</span>`;
-      } else if (p.is_reset) {
+      if (p.is_reset) {
         deltaHtml = `<span style="color:var(--green)">↻ Window Reset</span>`;
       } else if (Number(p.gap_minutes || 0) > 20) {
         deltaHtml = `<span>⏸ Offline ${fmtDurationMin(p.gap_minutes)}</span>`;
+      } else if (bestIdx > 0 && p.five_hour_rem !== null && p.five_hour_rem !== undefined) {
+        // Look back >=90s within same window for a stable pace estimate
+        let refIdx = bestIdx - 1;
+        while (refIdx > 0 && (times[bestIdx] - times[refIdx]) < 90000 && !pts[refIdx].is_reset && Number(pts[refIdx].gap_minutes || 0) <= 20) {
+          refIdx--;
+        }
+        const ref = pts[refIdx];
+        if (ref && ref.five_hour_rem !== null && ref.five_hour_rem !== undefined && !pts[refIdx + 1]?.is_reset) {
+          const dRem = Number(p.five_hour_rem) - Number(ref.five_hour_rem);
+          const dtHrs = Math.max(0.01, (times[bestIdx] - times[refIdx]) / 3600000);
+          const pace = Math.max(0, -dRem / dtHrs);
+          const dTxt = dRem === 0 ? '0.0%' : `${dRem > 0 ? '+' : ''}${dRem.toFixed(1)}%`;
+          deltaHtml = `<span>Δ ${dTxt}</span><span>Pace ${pace.toFixed(1)}%/hr</span>`;
+        }
       }
 
       const row5h = (p.five_hour_rem !== null && p.five_hour_rem !== undefined)
