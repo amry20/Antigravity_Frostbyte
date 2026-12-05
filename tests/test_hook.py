@@ -884,6 +884,41 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res["decision"], "allow")
 
+    def test_guard_destructive_blocks_dangerous_git_and_allows_safe_or_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_destructive=True)
+            for cmd in (
+                "git reset --hard HEAD~1",
+                "git clean -fd",
+                "git push --force origin main",
+                "Remove-Item . -Recurse -Force",
+            ):
+                res = process_hook_payload(
+                    {
+                        "conversationId": "conv-destruct",
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "deny", msg=f"Expected deny for: {cmd}")
+                self.assertIn("frostbyte bypass --", res["reason"])
+
+            for safe_cmd in (
+                "git clean -nd",
+                "git status",
+                "frostbyte bypass -- git reset --hard HEAD~1",
+            ):
+                res = process_hook_payload(
+                    {
+                        "conversationId": "conv-safe",
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(res["decision"], "allow", msg=f"Expected allow for: {safe_cmd}")
+
 
 if __name__ == "__main__":
     unittest.main()

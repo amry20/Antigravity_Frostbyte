@@ -1,0 +1,316 @@
+"""Composite MCP tools (batch_search, read_slices, apply_edits) for FrostByte.
+
+Inspired by INK-Q/agy-fast: reduces LLM round-trip turns by batching read-only
+searches, multi-file slice reads, and atomic multi-file edits + verification
+into single local MCP calls capped safely below Antigravity's spill threshold.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+    ".next",
+}
+
+
+def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
+    """Strictly cap text at ``max_bytes`` UTF-8 bytes without splitting codepoints."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    notice = f"\n\n[frostbyte: output capped at {max_bytes:,} B to prevent disk spill]"
+    notice_bytes = notice.encode("utf-8")
+    budget = max(64, max_bytes - len(notice_bytes))
+    sliced = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return sliced + notice
+
+
+def _resolve_path(raw_path: str, root: Path | None) -> Path:
+    p = Path(raw_path).expanduser()
+    if not p.is_absolute() and root is not None:
+        p = root / p
+    return p.resolve()
+
+
+def read_slices(
+    requests: list[dict[str, Any]],
+    *,
+    root: Path | None = None,
+    max_bytes: int = 8000,
+) -> str:
+    """Read multiple ``{path, start_line, end_line}`` slices in one call."""
+    if not requests:
+        return "[frostbyte: no slices requested]"
+
+    parts: list[str] = []
+    used_bytes = 0
+    for item in requests[:25]:
+        raw_path = str(item.get("path") or "").strip()
+        if not raw_path:
+            continue
+        start_line = max(1, int(item.get("start_line") or 1))
+        end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
+        path = _resolve_path(raw_path, root)
+        if not path.is_file():
+            block = f"### {raw_path}\n[error: file not found]\n"
+        else:
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                total = len(lines)
+                s = min(start_line, max(1, total))
+                e = min(end_line, total)
+                numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+                body = "\n".join(numbered)
+                block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
+            except OSError as exc:
+                block = f"### {raw_path}\n[error: {exc}]\n"
+
+        b_len = len(block.encode("utf-8", errors="replace"))
+        if used_bytes + b_len > max_bytes and parts:
+            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap]")
+            break
+        parts.append(block)
+        used_bytes += b_len
+
+    return cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
+
+
+def _apply_single_edit(content: str, target: str, replacement: str, replace_all: bool) -> str | None:
+    if not target:
+        return None
+    if target in content:
+        return content.replace(target, replacement) if replace_all else content.replace(target, replacement, 1)
+
+    # Whitespace-trimmed line-block fallback for CRLF / trailing-space tolerance
+    norm_content = content.replace("\r\n", "\n")
+    norm_target = target.replace("\r\n", "\n")
+    if norm_target in norm_content:
+        updated = (
+            norm_content.replace(norm_target, replacement)
+            if replace_all
+            else norm_content.replace(norm_target, replacement, 1)
+        )
+        return updated.replace("\n", "\r\n") if "\r\n" in content else updated
+    return None
+
+
+def apply_edits(
+    edits: list[dict[str, Any]],
+    *,
+    root: Path | None = None,
+    verify: str | None = None,
+    verify_timeout: int = 30,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically validate and apply up to 50 edits across files, then optionally verify."""
+    if not edits:
+        return {"applied": 0, "files": [], "error": "No edits provided"}
+    if len(edits) > 50:
+        return {"applied": 0, "files": [], "error": f"Too many edits ({len(edits)} > 50 limit)"}
+
+    staged: dict[Path, str] = {}
+    display_names: dict[Path, str] = {}
+    errors: list[str] = []
+
+    for idx, item in enumerate(edits, start=1):
+        raw_path = str(item.get("path") or "").strip()
+        target = str(item.get("target") if item.get("target") is not None else "")
+        replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
+        replace_all = bool(item.get("replace_all", False))
+        if not raw_path:
+            errors.append(f"Edit #{idx}: missing path")
+            continue
+        path = _resolve_path(raw_path, root)
+        if not path.is_file():
+            errors.append(f"Edit #{idx} ({raw_path}): file not found")
+            continue
+        if path not in staged:
+            try:
+                staged[path] = path.read_text(encoding="utf-8")
+                display_names[path] = raw_path
+            except OSError as exc:
+                errors.append(f"Edit #{idx} ({raw_path}): {exc}")
+                continue
+        updated = _apply_single_edit(staged[path], target, replacement, replace_all)
+        if updated is None:
+            errors.append(f"Edit #{idx} ({raw_path}): target not found")
+            continue
+        staged[path] = updated
+
+    if errors:
+        return {
+            "applied": 0,
+            "files": [],
+            "error": "Atomic validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
+        }
+
+    written: list[str] = []
+    if not dry_run:
+        for path, new_text in staged.items():
+            path.write_text(new_text, encoding="utf-8")
+            written.append(display_names[path])
+    else:
+        written = [display_names[p] for p in staged]
+
+    verify_res: dict[str, Any] | None = None
+    if verify and verify.strip() and not dry_run:
+        cwd = str(root.resolve()) if root is not None else str(Path.cwd())
+        try:
+            proc = subprocess.run(
+                verify,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(1, verify_timeout),
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            verify_res = {
+                "exit_code": int(proc.returncode),
+                "output": cap_utf8_bytes(combined, max_bytes=3500),
+            }
+        except subprocess.TimeoutExpired:
+            verify_res = {"exit_code": -1, "output": f"Verify command timed out after {verify_timeout}s"}
+
+    return {
+        "applied": len(edits),
+        "files": written,
+        "dry_run": dry_run,
+        "verify": verify_res,
+    }
+
+
+def _search_with_rg(
+    rg_bin: str,
+    pattern: str,
+    search_root: Path,
+    *,
+    is_regex: bool,
+    limit: int,
+) -> list[str]:
+    cmd = [
+        rg_bin,
+        "--no-heading",
+        "--line-number",
+        "--color",
+        "never",
+        "--max-count",
+        "5",
+    ]
+    if not is_regex:
+        cmd.append("--fixed-strings")
+    cmd.extend([pattern, str(search_root)])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    hits: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        try:
+            rel_part = line
+            if str(search_root) in line:
+                rel_part = line.replace(str(search_root) + os.sep, "").replace(str(search_root) + "/", "")
+            hits.append(rel_part[:220])
+        except Exception:
+            hits.append(line[:220])
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _search_python_fallback(
+    pattern: str,
+    search_root: Path,
+    *,
+    is_regex: bool,
+    limit: int,
+) -> list[str]:
+    rx = re.compile(pattern if is_regex else re.escape(pattern))
+    hits: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(search_root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            try:
+                if fpath.stat().st_size > 512_000:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rel = str(fpath.relative_to(search_root))
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                    if len(hits) >= limit:
+                        return hits
+    return hits
+
+
+def batch_search(
+    queries: list[dict[str, Any] | str],
+    *,
+    root: Path | None = None,
+    max_results_per_query: int = 12,
+    max_bytes: int = 8000,
+) -> str:
+    """Run up to 20 code searches in one local call (uses ``rg`` if available)."""
+    if not queries:
+        return "[frostbyte: no search queries provided]"
+
+    base_root = (root or Path.cwd()).resolve()
+    rg_bin = shutil.which("rg")
+    sections: list[str] = []
+
+    for item in queries[:20]:
+        if isinstance(item, str):
+            pattern = item
+            sub_path = None
+            is_regex = True
+        else:
+            pattern = str(item.get("pattern") or item.get("query") or "")
+            sub_path = item.get("path")
+            is_regex = bool(item.get("regex", True))
+
+        if not pattern:
+            continue
+        target_root = _resolve_path(str(sub_path), base_root) if sub_path else base_root
+        if not target_root.exists():
+            sections.append(f"## `{pattern}`\n[path not found: {sub_path}]")
+            continue
+
+        if rg_bin:
+            hits = _search_with_rg(rg_bin, pattern, target_root, is_regex=is_regex, limit=max_results_per_query)
+        else:
+            hits = _search_python_fallback(pattern, target_root, is_regex=is_regex, limit=max_results_per_query)
+
+        if hits:
+            sections.append(f"## `{pattern}` ({len(hits)} hits)\n" + "\n".join(hits))
+        else:
+            sections.append(f"## `{pattern}` (0 hits)")
+
+    return cap_utf8_bytes("\n\n".join(sections), max_bytes=max_bytes)

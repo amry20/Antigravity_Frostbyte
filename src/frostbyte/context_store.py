@@ -1,0 +1,795 @@
+"""Local SQLite FTS5 knowledge archive for FrostByte (ported from context-mode).
+
+Stores large tool outputs, logs, docs, and web pages on disk in a per-project
+SQLite FTS5 database (Porter stemmer + BM25 ranking) so only small, relevant
+search snippets enter the model's context window.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+
+_SKIP_HTML_TAGS = {"script", "style", "noscript", "svg", "nav", "footer"}
+_BLOCK_HTML_TAGS = {"p", "div", "section", "article", "li", "tr", "br", "hr", "pre", "blockquote"}
+_HEADING_HTML_TAGS = {"h1": "#", "h2": "##", "h3": "###", "h4": "####", "h5": "#####", "h6": "######"}
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """Minimal stdlib HTML-to-markdown/text extractor."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in _HEADING_HTML_TAGS:
+            self._parts.append(f"\n{_HEADING_HTML_TAGS[t]} ")
+        elif t in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in _HEADING_HTML_TAGS or t in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        cleaned = re.sub(r"[ \t]+", " ", data)
+        if cleaned.strip():
+            self._parts.append(cleaned)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+
+def html_to_text(html: str) -> str:
+    """Convert raw HTML to clean readable text/markdown."""
+    parser = _ReadableHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return parser.get_text()
+
+
+@dataclass
+class TextChunk:
+    title: str
+    body: str
+    has_code: bool = False
+
+
+@dataclass
+class IndexResult:
+    source_id: int
+    label: str
+    source_type: str
+    chunks: int
+    raw_bytes: int
+    reused: bool = False
+
+
+@dataclass
+class SearchHit:
+    source_id: int
+    label: str
+    title: str
+    snippet: str
+    body: str
+    score: float
+    raw_bytes: int
+
+
+def _detect_source_type(text: str, hint: str = "auto") -> str:
+    if hint and hint != "auto":
+        return hint
+    stripped = text.lstrip()
+    if stripped.startswith("<") and ("<html" in stripped[:500].lower() or "<body" in stripped[:500].lower()):
+        return "html"
+    if (stripped.startswith("{") or stripped.startswith("[")) and len(stripped) > 2:
+        try:
+            json.loads(stripped)
+            return "json"
+        except Exception:
+            pass
+    if re.search(r"^#{1,6}\s+\S", text, re.MULTILINE):
+        return "markdown"
+    return "text"
+
+
+def chunk_text(
+    text: str,
+    *,
+    source_type: str = "auto",
+    max_chunk_chars: int = 2800,
+    max_lines_per_chunk: int = 80,
+) -> tuple[str, list[TextChunk]]:
+    """Split text into searchable chunks while keeping code fences intact."""
+    detected = _detect_source_type(text, source_type)
+    if detected == "html":
+        text = html_to_text(text)
+        detected = "markdown" if re.search(r"^#{1,6}\s+\S", text, re.MULTILINE) else "text"
+
+    if detected == "json":
+        try:
+            parsed = json.loads(text)
+            text = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    lines = text.splitlines()
+    if not lines:
+        return detected, [TextChunk(title="empty", body="", has_code=False)]
+
+    chunks: list[TextChunk] = []
+
+    if detected == "markdown":
+        current_title = "intro"
+        current_lines: list[str] = []
+        current_chars = 0
+        in_fence = False
+        has_code = False
+
+        def flush_md() -> None:
+            nonlocal current_lines, current_chars, has_code
+            body = "\n".join(current_lines).strip()
+            if body:
+                chunks.append(TextChunk(title=current_title, body=body, has_code=has_code))
+            current_lines = []
+            current_chars = 0
+            has_code = False
+
+        for line in lines:
+            stripped = line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                has_code = True
+            if not in_fence and re.match(r"^#{1,6}\s+\S", stripped):
+                if current_lines:
+                    flush_md()
+                current_title = stripped.lstrip("#").strip()[:120]
+            current_lines.append(line)
+            current_chars += len(line) + 1
+            if not in_fence and (current_chars >= max_chunk_chars or len(current_lines) >= max_lines_per_chunk):
+                flush_md()
+        if current_lines:
+            flush_md()
+    else:
+        start_idx = 0
+        while start_idx < len(lines):
+            buf: list[str] = []
+            chars = 0
+            idx = start_idx
+            while idx < len(lines):
+                ln = lines[idx]
+                if buf and (chars + len(ln) + 1 > max_chunk_chars or len(buf) >= max_lines_per_chunk):
+                    break
+                buf.append(ln)
+                chars += len(ln) + 1
+                idx += 1
+            body = "\n".join(buf).strip()
+            if body:
+                title = f"lines {start_idx + 1}-{idx}"
+                chunks.append(TextChunk(title=title, body=body, has_code=False))
+            start_idx = idx
+
+    if not chunks:
+        chunks.append(TextChunk(title="content", body=text[:max_chunk_chars], has_code=False))
+    return detected, chunks
+
+
+def _sanitize_fts_terms(query: str) -> list[str]:
+    """Extract safe FTS5 terms from an arbitrary user/agent query."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", query)
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if len(low) < 2 and not low.isdigit():
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append(low)
+    return out[:12]
+
+
+def _build_fts_match(query: str) -> str:
+    terms = _sanitize_fts_terms(query)
+    if not terms:
+        return ""
+    if len(terms) == 1:
+        return f'"{terms[0]}"*'
+    return " OR ".join(f'"{t}"*' for t in terms)
+
+
+class ContextStore:
+    """Persistent SQLite FTS5 archive for large tool outputs & documents."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    raw_bytes INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_accessed REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sources_label ON sources(label);
+                CREATE INDEX IF NOT EXISTS idx_sources_accessed ON sources(last_accessed);
+
+                CREATE TABLE IF NOT EXISTS chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    has_code INTEGER NOT NULL DEFAULT 0,
+                    byte_len INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                    title,
+                    body,
+                    content='chunks',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+                    INSERT INTO chunks_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+                END;
+                CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
+                END;
+                CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
+                    INSERT INTO chunks_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+                END;
+
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+
+    def _incr_meta(self, conn: sqlite3.Connection, key: str, delta: int) -> None:
+        conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = value + excluded.value
+            """,
+            (key, int(delta)),
+        )
+
+    def index_text(
+        self,
+        label: str,
+        content: str,
+        *,
+        source_type: str = "auto",
+        max_chunk_chars: int = 2800,
+    ) -> IndexResult:
+        """Index text content into FTS5. Deduplicates by SHA-256 content hash."""
+        raw_bytes = len(content.encode("utf-8", errors="replace"))
+        digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
+        now = time.time()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, label, source_type, chunk_count, raw_bytes FROM sources WHERE content_hash = ?",
+                (digest,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (now, existing["id"]))
+                return IndexResult(
+                    source_id=int(existing["id"]),
+                    label=str(existing["label"]),
+                    source_type=str(existing["source_type"]),
+                    chunks=int(existing["chunk_count"]),
+                    raw_bytes=int(existing["raw_bytes"]),
+                    reused=True,
+                )
+
+            detected, chunks = chunk_text(content, source_type=source_type, max_chunk_chars=max_chunk_chars)
+            cur = conn.execute(
+                """
+                INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (label, detected, digest, raw_bytes, len(chunks), now, now),
+            )
+            source_id = int(cur.lastrowid)
+            conn.executemany(
+                "INSERT INTO chunks(source_id, title, body, has_code, byte_len) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        source_id,
+                        ch.title,
+                        ch.body,
+                        1 if ch.has_code else 0,
+                        len(ch.body.encode("utf-8", errors="replace")),
+                    )
+                    for ch in chunks
+                ],
+            )
+            self._incr_meta(conn, "total_indexed_bytes", raw_bytes)
+            return IndexResult(
+                source_id=source_id,
+                label=label,
+                source_type=detected,
+                chunks=len(chunks),
+                raw_bytes=raw_bytes,
+                reused=False,
+            )
+
+    def index_file(self, path: Path, *, label: str | None = None, source_type: str = "auto") -> IndexResult:
+        """Read a file from disk and index it into FTS5."""
+        p = Path(path)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if source_type == "auto":
+            ext = p.suffix.lower()
+            if ext in {".md", ".markdown"}:
+                source_type = "markdown"
+            elif ext in {".html", ".htm"}:
+                source_type = "html"
+            elif ext in {".json"}:
+                source_type = "json"
+        return self.index_text(label or str(p), text, source_type=source_type)
+
+    def search(
+        self,
+        queries: list[str] | str,
+        *,
+        source_id: int | None = None,
+        label_prefix: str | None = None,
+        limit: int = 8,
+        max_bytes: int = 6000,
+    ) -> list[SearchHit]:
+        """Search indexed chunks with BM25 ranking within a strict byte budget."""
+        q_list = [queries] if isinstance(queries, str) else list(queries)
+        hits: list[SearchHit] = []
+        seen_chunk_ids: set[int] = set()
+        used_bytes = 0
+        touched_sources: dict[int, int] = {}
+        now = time.time()
+
+        with self._connect() as conn:
+            for q in q_list:
+                match_expr = _build_fts_match(q)
+                if not match_expr:
+                    continue
+                sql = [
+                    "SELECT c.id AS chunk_id, c.source_id, s.label, s.raw_bytes, c.title, c.body,",
+                    "       snippet(chunks_fts, 1, '>>', '<<', '...', 24) AS snip,",
+                    "       bm25(chunks_fts, 2.0, 1.0) AS rank",
+                    "FROM chunks_fts",
+                    "JOIN chunks c ON c.id = chunks_fts.rowid",
+                    "JOIN sources s ON s.id = c.source_id",
+                    "WHERE chunks_fts MATCH ?",
+                ]
+                params: list[Any] = [match_expr]
+                if source_id is not None:
+                    sql.append("AND c.source_id = ?")
+                    params.append(int(source_id))
+                if label_prefix:
+                    sql.append("AND s.label LIKE ?")
+                    params.append(f"{label_prefix}%")
+                sql.append("ORDER BY rank ASC LIMIT ?")
+                params.append(max(1, int(limit)))
+
+                rows = conn.execute("\n".join(sql), params).fetchall()
+                for r in rows:
+                    cid = int(r["chunk_id"])
+                    if cid in seen_chunk_ids:
+                        continue
+                    seen_chunk_ids.add(cid)
+                    body_text = str(r["body"])
+                    snip_text = str(r["snip"] or body_text[:400])
+                    # Keep within max_bytes budget
+                    rem = max_bytes - used_bytes
+                    if rem <= 120 and hits:
+                        break
+                    if len(body_text.encode("utf-8", errors="replace")) > rem:
+                        excerpt = snip_text[: max(120, rem)]
+                    else:
+                        excerpt = body_text
+                    used_bytes += len(excerpt.encode("utf-8", errors="replace"))
+                    sid = int(r["source_id"])
+                    touched_sources[sid] = int(r["raw_bytes"])
+                    hits.append(
+                        SearchHit(
+                            source_id=sid,
+                            label=str(r["label"]),
+                            title=str(r["title"]),
+                            snippet=snip_text,
+                            body=excerpt,
+                            score=float(r["rank"]),
+                            raw_bytes=int(r["raw_bytes"]),
+                        )
+                    )
+                    if len(hits) >= limit:
+                        break
+
+            if touched_sources:
+                placeholders = ",".join("?" for _ in touched_sources)
+                conn.execute(
+                    f"UPDATE sources SET last_accessed = ? WHERE id IN ({placeholders})",
+                    [now, *touched_sources.keys()],
+                )
+            self._incr_meta(conn, "total_searches", 1)
+            self._incr_meta(conn, "total_bytes_returned", used_bytes)
+            avoided = max(0, sum(touched_sources.values()) - used_bytes)
+            if avoided > 0:
+                self._incr_meta(conn, "total_bytes_avoided", avoided)
+
+        return hits
+
+    def list_sources(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, label, source_type, raw_bytes, chunk_count, created_at, last_accessed
+                FROM sources
+                ORDER BY last_accessed DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def purge(self, *, source_id: int | None = None, older_than_days: float | None = None) -> int:
+        with self._connect() as conn:
+            if source_id is not None:
+                cur = conn.execute("DELETE FROM sources WHERE id = ?", (int(source_id),))
+                return cur.rowcount
+            if older_than_days is not None:
+                cutoff = time.time() - (older_than_days * 86400.0)
+                cur = conn.execute("DELETE FROM sources WHERE last_accessed < ?", (cutoff,))
+                return cur.rowcount
+            cur = conn.execute("DELETE FROM sources")
+            return cur.rowcount
+
+    def stats(self) -> dict[str, Any]:
+        if not self.db_path.exists():
+            return {
+                "sources": 0,
+                "chunks": 0,
+                "raw_bytes_indexed": 0,
+                "searches": 0,
+                "bytes_returned": 0,
+                "bytes_avoided": 0,
+                "est_tokens_avoided": 0,
+                "db_bytes": 0,
+            }
+        with self._connect() as conn:
+            s_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_b, COALESCE(SUM(chunk_count), 0) AS ch_cnt FROM sources"
+            ).fetchone()
+            meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+            meta = {str(r["key"]): int(r["value"]) for r in meta_rows}
+            avoided = meta.get("total_bytes_avoided", 0)
+            return {
+                "sources": int(s_row["cnt"]),
+                "chunks": int(s_row["ch_cnt"]),
+                "raw_bytes_indexed": int(s_row["raw_b"]),
+                "searches": meta.get("total_searches", 0),
+                "bytes_returned": meta.get("total_bytes_returned", 0),
+                "bytes_avoided": avoided,
+                "est_tokens_avoided": avoided // 4,
+                "db_bytes": self.db_path.stat().st_size if self.db_path.exists() else 0,
+            }
+
+
+_SKIP_EXTERNALIZE_TOOLS = frozenset({
+    "fb_search", "fb_execute", "fb_batch_execute", "fb_index",
+    "ctx_search", "ctx_execute", "ctx_index", "ctx_batch_execute",
+})
+
+
+def externalize_large_function_responses(
+    contents: list[Any],
+    store: ContextStore,
+    *,
+    min_bytes: int = 16384,
+    head_chars: int = 1500,
+    tail_chars: int = 600,
+) -> dict[str, int]:
+    """Archive oversized ``functionResponse`` payloads into ``ContextStore`` in-place.
+
+    Replaces payloads >= ``min_bytes`` with a deterministic head+tail preview and
+    a ``ContextStore`` source reference so the model can query exact sections via
+    ``fb_search`` / ``frostbyte ctx-search`` instead of replaying megabytes.
+    """
+    if not isinstance(contents, list) or min_bytes < 4096:
+        return {"externalized": 0, "saved_chars": 0}
+
+    externalized = 0
+    saved_chars = 0
+    for msg in contents:
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            fr = part.get("functionResponse")
+            if not isinstance(fr, dict):
+                continue
+            tool_name = str(fr.get("name") or "tool").strip()
+            short_name = tool_name.rsplit(":", 1)[-1].lower()
+            if short_name in _SKIP_EXTERNALIZE_TOOLS:
+                continue
+            resp = fr.get("response")
+            target_key: str | None = None
+            raw_text: str | None = None
+            if isinstance(resp, str):
+                raw_text = resp
+            elif isinstance(resp, dict):
+                for key in ("output", "result", "content", "text", "stdout"):
+                    val = resp.get(key)
+                    if isinstance(val, str):
+                        raw_text = val
+                        target_key = key
+                        break
+            if raw_text is None or "[frostbyte: archived in ContextStore" in raw_text:
+                continue
+            raw_bytes = len(raw_text.encode("utf-8"))
+            if raw_bytes < min_bytes or len(raw_text) <= head_chars + tail_chars + 256:
+                continue
+            ctype = "markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text"
+            res = store.index_text(f"tool:{tool_name}", raw_text, source_type=ctype)
+            stub = (
+                f"{raw_text[:head_chars]}\n\n"
+                f"[frostbyte: archived in ContextStore source #{res.source_id} "
+                f"({raw_bytes:,} B, {res.chunks} chunks). "
+                f"Query via fb_search(source_id={res.source_id}, queries=[...]) "
+                f"or `frostbyte ctx-search --source {res.source_id} \"<query>\"`]\n\n"
+                f"{raw_text[-tail_chars:]}"
+            )
+            if target_key is None:
+                fr["response"] = stub
+            else:
+                resp[target_key] = stub
+            externalized += 1
+            saved_chars += max(0, len(raw_text) - len(stub))
+
+    return {"externalized": externalized, "saved_chars": saved_chars}
+
+
+class _HTMLToMarkdownParser:
+    """Minimal stdlib HTML -> Markdown converter for fetch_and_index."""
+
+    def __init__(self) -> None:
+        from html.parser import HTMLParser
+
+        outer = self
+
+        class _Impl(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                outer._on_start(tag.lower(), dict(attrs))
+
+            def handle_endtag(self, tag: str) -> None:
+                outer._on_end(tag.lower())
+
+            def handle_data(self, data: str) -> None:
+                outer._on_data(data)
+
+        self._parser = _Impl(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_pre = False
+        self._in_code = False
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+        self._out: list[str] = []
+
+    def _on_start(self, tag: str, attrs: dict[str, str | None]) -> None:
+        if tag in {"script", "style", "noscript", "svg", "iframe"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._out.append(f"\n\n{'#' * int(tag[1])} ")
+        elif tag == "p":
+            self._out.append("\n\n")
+        elif tag == "br":
+            self._out.append("\n")
+        elif tag == "li":
+            self._out.append("\n- ")
+        elif tag == "pre":
+            self._in_pre = True
+            self._out.append("\n\n```\n")
+        elif tag == "code" and not self._in_pre:
+            self._in_code = True
+            self._out.append("`")
+        elif tag == "a":
+            href = (attrs.get("href") or "").strip()
+            if href and not href.startswith(("javascript:", "#")):
+                self._link_href = href
+                self._link_text = []
+
+    def _on_end(self, tag: str) -> None:
+        if tag in {"script", "style", "noscript", "svg", "iframe"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "article"}:
+            self._out.append("\n")
+        elif tag == "pre":
+            self._in_pre = False
+            self._out.append("\n```\n\n")
+        elif tag == "code" and self._in_code:
+            self._in_code = False
+            self._out.append("`")
+        elif tag == "a" and self._link_href is not None:
+            label = "".join(self._link_text).strip() or self._link_href
+            self._out.append(f"[{label}]({self._link_href})")
+            self._link_href = None
+            self._link_text = []
+
+    def _on_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._link_href is not None:
+            self._link_text.append(data)
+            return
+        if self._in_pre:
+            self._out.append(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            if collapsed:
+                self._out.append(collapsed)
+
+    def feed(self, html: str) -> str:
+        self._parser.feed(html)
+        self._parser.close()
+        text = "".join(self._out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def html_to_markdown(html: str) -> str:
+    """Convert an HTML document into clean Markdown using Python stdlib."""
+    return _HTMLToMarkdownParser().feed(html)
+
+
+def _validate_public_http_url(url: str) -> str:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Unsupported or invalid URL: {url!r}")
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        infos = []
+    for info in infos:
+        ip_str = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(f"Blocked non-public address for URL {url!r}: {ip_str}")
+    return parsed.geturl()
+
+
+def fetch_url_to_markdown(
+    url: str,
+    *,
+    timeout: int = 15,
+    max_bytes: int = 5_000_000,
+) -> tuple[str, int, str]:
+    """Fetch an HTTP(S) URL and convert HTML responses to clean Markdown."""
+    import urllib.request
+
+    safe_url = _validate_public_http_url(url)
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "FrostByte/1.0 (+https://github.com/AntigravityFrostByte)",
+            "Accept": "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = str(resp.headers.get("Content-Type") or "text/plain")
+        charset = "utf-8"
+        if "charset=" in ctype.lower():
+            charset = ctype.lower().split("charset=", 1)[1].split(";", 1)[0].strip() or "utf-8"
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"Response exceeds {max_bytes:,} byte limit")
+    raw_bytes = len(raw)
+    decoded = raw.decode(charset, errors="replace")
+    is_html = "html" in ctype.lower() or decoded.lstrip().lower().startswith(("<!doctype html", "<html"))
+    markdown = html_to_markdown(decoded) if is_html else decoded.strip()
+    return markdown, raw_bytes, ctype
+
+
+def fetch_and_index(
+    url: str,
+    store: ContextStore,
+    *,
+    label: str = "",
+    query: str = "",
+    max_search_bytes: int = 4000,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Fetch URL -> Markdown -> ContextStore FTS5 index, optionally returning BM25 hits."""
+    markdown, raw_bytes, content_type = fetch_url_to_markdown(url, timeout=timeout)
+    idx = store.index_text(label or url, markdown, source_type="markdown")
+    hits = (
+        store.search([query], source_id=idx.source_id, max_bytes=max_search_bytes)
+        if query.strip()
+        else []
+    )
+    preview = markdown[:600] + ("..." if len(markdown) > 600 else "")
+    return {
+        "source_id": idx.source_id,
+        "label": idx.label,
+        "url": url,
+        "content_type": content_type,
+        "raw_bytes": raw_bytes,
+        "markdown_bytes": len(markdown.encode("utf-8")),
+        "chunks": idx.chunks,
+        "hits": [{"title": h.title, "snippet": h.snippet, "score": h.score} for h in hits],
+        "preview": preview,
+    }

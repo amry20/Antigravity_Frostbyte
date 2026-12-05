@@ -64,6 +64,10 @@ def test_session_start_hook_inject_steps(tmp_path: Path) -> None:
     assert len(steps) == 1
     msg = steps[0]["systemMessage"]["systemMessage"]
     assert "[Workspace Snapshot:" in msg
+    assert "[FrostByte Tool Policy]" in msg
+    assert "codebase-memory-mcp" in msg
+    assert "frostbyte read" in msg
+    assert "frostbyte edit" in msg
     assert len(msg.encode("utf-8")) <= SNAPSHOT_BYTE_CAP
 
     raw = handle_hook_stdin(json.dumps({"hookEventName": "SessionStart", "cwd": str(tmp_path)}))

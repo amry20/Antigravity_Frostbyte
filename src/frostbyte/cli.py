@@ -111,6 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_install = sub.add_parser("install-plugin", help="Install frostbyte plugin to ~/.gemini/config/plugins/frostbyte")
     p_install.add_argument("--target", help="Custom plugin destination directory")
+    p_install.add_argument("--no-mcp", action="store_true", help="Skip registering frostbyte in mcp_config.json")
 
     sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
 
@@ -145,6 +146,49 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_snap = sub.add_parser("snapshot", help="Emit <=1.5 KB workspace snapshot (git, tree, scripts)")
     p_snap.add_argument("--root", default=".", help="Workspace root directory")
+
+    p_cidx = sub.add_parser("ctx-index", help="Index a file or stdin into local SQLite FTS5 archive")
+    p_cidx.add_argument("path", help="File path or '-' to read from stdin")
+    p_cidx.add_argument("--label", help="Custom source label")
+    p_cidx.add_argument("--type", default="auto", dest="source_type", help="auto|markdown|html|json|text")
+
+    p_csearch = sub.add_parser("ctx-search", help="Search local SQLite FTS5 archive with BM25 ranking")
+    p_csearch.add_argument("queries", nargs="+", help="One or more search queries")
+    p_csearch.add_argument("--source", type=int, default=None, help="Restrict search to source ID")
+    p_csearch.add_argument("--limit", type=int, default=6, help="Max hits (default: 6)")
+    p_csearch.add_argument("--max-bytes", type=int, default=6000, help="Max output bytes (default: 6000)")
+    p_csearch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON hits")
+
+    p_cexec = sub.add_parser("ctx-exec", help="Run a script in Code Mode sandbox and auto-index large output")
+    p_cexec.add_argument("--lang", default="python", help="python|shell|powershell|bash|javascript")
+    p_cexec.add_argument("--code", default="", help="Inline script code (or omit to read stdin)")
+    p_cexec.add_argument("--file", dest="script_file", help="Read script from file")
+    p_cexec.add_argument("--timeout", type=int, default=30, help="Timeout in seconds (default: 30)")
+    p_cexec.add_argument("--max-bytes", type=int, default=8192, help="Output cap before indexing (default: 8192)")
+    p_cexec.add_argument("--intent", default="", help="Short description of what is extracted")
+    p_cexec.add_argument("--cwd", help="Working directory")
+
+    p_cbatch = sub.add_parser("ctx-batch", help="Run commands in parallel, index outputs, and BM25 search")
+    p_cbatch.add_argument("--cmd", action="append", required=True, help="Shell command (repeatable)")
+    p_cbatch.add_argument("--query", action="append", required=True, help="Search query (repeatable)")
+    p_cbatch.add_argument("--timeout", type=int, default=30, help="Per-command timeout in seconds")
+    p_cbatch.add_argument("--cwd", help="Working directory")
+
+    p_cstats = sub.add_parser("ctx-stats", help="Show SQLite FTS5 ContextStore statistics")
+    p_cstats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON stats")
+
+    p_cfetch = sub.add_parser("ctx-fetch", help="Fetch URL, convert HTML to Markdown, and index into FTS5")
+    p_cfetch.add_argument("url", help="Public HTTP(S) URL to fetch")
+    p_cfetch.add_argument("--label", default="", help="Custom source label")
+    p_cfetch.add_argument("--query", default="", help="Optional BM25 query to return relevant sections")
+    p_cfetch.add_argument("--max-bytes", type=int, default=4000, help="Max search output bytes (default: 4000)")
+
+    p_bench = sub.add_parser("benchmark", help="Analyze local Antigravity transcript.jsonl files")
+    p_bench.add_argument("--path", help="Transcript file or root directory (default: ~/.gemini/antigravity/brain)")
+    p_bench.add_argument("--limit", type=int, default=50, help="Max transcripts to scan (default: 50)")
+    p_bench.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
+    sub.add_parser("mcp", help="Run FrostByte stdio JSON-RPC 2.0 MCP server")
 
     return parser
 
@@ -354,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
             return 1
         sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
+        if not getattr(args, "no_mcp", False):
+            from .plugin_installer import install_mcp_config
+
+            mcp_path = install_mcp_config()
+            sys.stdout.write(f"Registered frostbyte MCP server in {mcp_path}\n")
         return 0
 
     if args.subcommand == "checks":
@@ -425,5 +474,169 @@ def main(argv: list[str] | None = None) -> int:
             launch_ide=args.launch_ide,
             kill_ide_on_exit=args.kill_ide_on_exit,
         )
+
+    if args.subcommand == "ctx-index":
+        from .context_store import ContextStore
+
+        store = ContextStore(cfg.context_db_path)
+        if args.path == "-":
+            text = sys.stdin.read()
+            idx = store.index_text(args.label or "stdin", text, source_type=args.source_type)
+        else:
+            p = Path(args.path)
+            if not p.is_file():
+                sys.stderr.write(f"frostbyte ctx-index: file not found: {p}\n")
+                return 1
+            idx = store.index_file(p, label=args.label, source_type=args.source_type)
+        sys.stdout.write(
+            f"Indexed source #{idx.source_id} ({idx.label}): {idx.chunks} chunks, "
+            f"{idx.raw_bytes:,} B, type={idx.source_type}, reused={idx.reused}\n"
+        )
+        return 0
+
+    if args.subcommand == "ctx-search":
+        from .context_store import ContextStore
+
+        store = ContextStore(cfg.context_db_path)
+        hits = store.search(
+            args.queries,
+            source_id=args.source,
+            limit=args.limit,
+            max_bytes=args.max_bytes,
+        )
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps(
+                    [
+                        {
+                            "source_id": h.source_id,
+                            "label": h.label,
+                            "title": h.title,
+                            "snippet": h.snippet,
+                            "body": h.body,
+                            "score": h.score,
+                        }
+                        for h in hits
+                    ],
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        elif not hits:
+            sys.stdout.write("No matches found.\n")
+        else:
+            for h in hits:
+                sys.stdout.write(f"### [source #{h.source_id}] {h.label} — {h.title}\n{h.body}\n\n")
+        return 0
+
+    if args.subcommand == "ctx-exec":
+        from .context_store import ContextStore
+        from .sandbox import execute_code
+
+        code = args.code
+        if args.script_file:
+            code = Path(args.script_file).read_text(encoding="utf-8", errors="replace")
+        elif not code:
+            code = sys.stdin.read()
+        store = ContextStore(cfg.context_db_path)
+        res = execute_code(
+            args.lang,
+            code,
+            timeout_ms=args.timeout * 1000,
+            cwd=Path(args.cwd) if args.cwd else None,
+            max_output_bytes=args.max_bytes,
+            store=store,
+            intent=args.intent,
+        )
+        if res.raw_bytes > res.returned_bytes:
+            SavingsLedger(cfg.ledger_path).record(
+                cmd=f"frostbyte ctx-exec --lang {args.lang}",
+                cwd=str(Path(args.cwd).resolve() if args.cwd else Path.cwd()),
+                raw_bytes=res.raw_bytes,
+                out_bytes=res.returned_bytes,
+                est_tokens_saved=max(0, (res.raw_bytes - res.returned_bytes) // 4),
+                exit_code=res.exit_code,
+                cached=False,
+                strategy="ctx_sandbox",
+            )
+        sys.stdout.write(res.output + ("\n" if res.output and not res.output.endswith("\n") else ""))
+        return res.exit_code
+
+    if args.subcommand == "ctx-batch":
+        from .context_store import ContextStore
+        from .sandbox import execute_batch
+
+        store = ContextStore(cfg.context_db_path)
+        out = execute_batch(
+            args.cmd,
+            args.query,
+            timeout_ms=args.timeout * 1000,
+            cwd=Path(args.cwd) if args.cwd else None,
+            store=store,
+        )
+        if out["raw_bytes"] > out["returned_bytes"]:
+            SavingsLedger(cfg.ledger_path).record(
+                cmd=f"frostbyte ctx-batch ({len(args.cmd)} cmds)",
+                cwd=str(Path(args.cwd).resolve() if args.cwd else Path.cwd()),
+                raw_bytes=out["raw_bytes"],
+                out_bytes=out["returned_bytes"],
+                est_tokens_saved=max(0, (out["raw_bytes"] - out["returned_bytes"]) // 4),
+                exit_code=0,
+                cached=False,
+                strategy="ctx_batch",
+            )
+        sys.stdout.write(out["rendered"] + "\n")
+        return 0
+
+    if args.subcommand == "ctx-fetch":
+        from .context_store import ContextStore, fetch_and_index
+
+        store = ContextStore(cfg.context_db_path)
+        res = fetch_and_index(
+            args.url,
+            store,
+            label=args.label,
+            query=args.query,
+            max_search_bytes=args.max_bytes,
+        )
+        sys.stdout.write(
+            f"Fetched & indexed source #{res['source_id']} ({res['label']}): "
+            f"{res['raw_bytes']:,} B raw -> {res['markdown_bytes']:,} B md, {res['chunks']} chunks\n"
+        )
+        for h in res["hits"]:
+            sys.stdout.write(f"\n### {h['title']}\n{h['snippet']}\n")
+        return 0
+
+    if args.subcommand == "ctx-stats":
+        from .context_store import ContextStore
+
+        stats = ContextStore(cfg.context_db_path).stats()
+        if args.as_json:
+            sys.stdout.write(json.dumps(stats, indent=2) + "\n")
+        else:
+            sys.stdout.write(
+                f"ContextStore: {stats['sources']} sources · {stats['chunks']} chunks · "
+                f"{stats['raw_bytes_indexed']:,} B indexed · {stats['searches']} searches · "
+                f"~{stats['est_tokens_avoided']:,} tokens avoided\n"
+            )
+        return 0
+
+    if args.subcommand == "benchmark":
+        from .benchmark import find_transcripts, format_benchmark_report, run_benchmark
+
+        root = Path(args.path).expanduser() if args.path else None
+        paths = find_transcripts(root=root, limit=args.limit)
+        report = run_benchmark(paths)
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_benchmark_report(report) + "\n")
+        return 0
+
+    if args.subcommand == "mcp":
+        from .mcp_server import serve_stdio
+
+        return serve_stdio(cfg)
 
     return 1

@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from frostbyte.plugin_installer import check_plugin_sync, install_plugin, validate_plugin_dir
+from frostbyte.plugin_installer import (
+    check_plugin_sync,
+    install_mcp_config,
+    install_plugin,
+    validate_plugin_dir,
+)
 
 
 def _make_fake_repo(root: Path) -> Path:
@@ -47,3 +52,19 @@ def test_detects_plugin_and_pkg_drift(tmp_path: Path) -> None:
     assert "out of sync" in issues[0]
     assert "plugin/rules/AGENTS.md" in issues[0]
     assert "frostbyte/hook.py" in issues[0]
+
+
+def test_install_mcp_config_preserves_existing_servers(tmp_path: Path) -> None:
+    cfg = tmp_path / "mcp_config.json"
+    cfg.write_text(
+        json.dumps({"mcpServers": {"codebase-memory": {"command": "cbm", "args": []}}}),
+        encoding="utf-8",
+    )
+    out = install_mcp_config(config_path=cfg, python_executable="python3")
+    assert out == cfg
+    loaded = json.loads(cfg.read_text(encoding="utf-8"))
+    assert "codebase-memory" in loaded["mcpServers"]
+    assert loaded["mcpServers"]["frostbyte"] == {
+        "command": "python3",
+        "args": ["-m", "frostbyte.cli", "mcp"],
+    }

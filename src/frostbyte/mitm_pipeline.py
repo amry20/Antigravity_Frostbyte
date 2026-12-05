@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from frostbyte.context_store import ContextStore, externalize_large_function_responses
 from frostbyte.hook import record_compaction_epoch
 from frostbyte.mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
@@ -271,6 +272,15 @@ class MitmPipeline:
         self.rewriter.model_condense_budget = self.model_condense_budget
         self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
+        self.externalize_large_responses = bool(cfg.get("externalize_large_responses", False))
+        self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
+
+    def _get_context_store(self) -> ContextStore:
+        store = getattr(self, "_context_store", None)
+        if store is None:
+            store = ContextStore(self._mitm_dir.parent / "context.db")
+            self._context_store = store
+        return store
 
     def _append_jsonl(self, path: Path, entry: dict) -> None:
         _state_append_jsonl(path, entry)
@@ -776,6 +786,19 @@ class MitmPipeline:
             else:
                 last_resp_wall = self._last_session_response_wall.get(session_key)
                 idle_seconds = max(0.0, time.time() - last_resp_wall) if last_resp_wall is not None else None
+            if self.externalize_large_responses:
+                ext_res = externalize_large_function_responses(
+                    contents,
+                    self._get_context_store(),
+                    min_bytes=self.externalize_min_bytes,
+                )
+                if ext_res["externalized"] > 0:
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"EXTERNALIZE-RESP count={ext_res['externalized']} saved={ext_res['saved_chars']}c",
+                    )
             result = self.rewriter.apply(
                 contents,
                 auto_compact=auto_compact_active,

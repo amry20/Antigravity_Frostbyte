@@ -1,0 +1,252 @@
+"""Tests for Context Mode port (ContextStore FTS5, sandbox, MCP server, MITM externalization)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from frostbyte.cli import main as cli_main
+from frostbyte.config import Config
+from frostbyte.context_store import ContextStore, externalize_large_function_responses
+from frostbyte.mcp_server import handle_mcp_request
+from frostbyte.sandbox import execute_batch, execute_code
+
+
+class ContextStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "context.db"
+        self.store = ContextStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_index_and_search_markdown_and_stats(self) -> None:
+        md = (
+            "# Overview\n"
+            "FrostByte condenses noisy CLI output.\n\n"
+            "## Authentication\n"
+            "OAuth2 tokens expire after 3600 seconds and refresh automatically.\n\n"
+            "## Database\n"
+            "SQLite FTS5 uses BM25 ranking with porter stemming.\n"
+        ) * 5
+        res = self.store.index_text("docs:architecture", md, source_type="markdown")
+        self.assertGreater(res.source_id, 0)
+        self.assertGreater(res.chunks, 0)
+        self.assertEqual(res.label, "docs:architecture")
+
+        hits = self.store.search(["BM25 porter stemming"], limit=3, source_id=res.source_id)
+        self.assertTrue(hits)
+        self.assertIn("BM25", hits[0].body)
+
+        # Fallback AND -> OR -> prefix/LIKE
+        hits_or = self.store.search(["SQLite nonexistentterm"], limit=2)
+        self.assertTrue(hits_or)
+
+        st = self.store.stats()
+        self.assertEqual(st["sources"], 1)
+        self.assertGreaterEqual(st["searches"], 2)
+        self.assertGreater(st["bytes_avoided"], 0)
+        self.assertGreater(st["est_tokens_avoided"], 0)
+
+        removed = self.store.purge()
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.store.stats()["sources"], 0)
+
+    def test_externalize_large_function_responses_idempotent(self) -> None:
+        big_text = ("Line with seismic waveform telemetry sample=42.\n" * 600)
+        contents = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "run_command",
+                            "response": {"output": big_text},
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "name": "fb_search",
+                            "response": {"output": big_text},
+                        }
+                    },
+                ],
+            }
+        ]
+        res1 = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+        self.assertEqual(res1["externalized"], 1)
+        self.assertGreater(res1["saved_chars"], 10_000)
+
+        stub = contents[0]["parts"][0]["functionResponse"]["response"]["output"]
+        self.assertIn("[frostbyte: archived in ContextStore source #", stub)
+        # fb_search must not be externalized
+        self.assertEqual(contents[0]["parts"][1]["functionResponse"]["response"]["output"], big_text)
+
+        # Second pass is idempotent
+        res2 = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+        self.assertEqual(res2["externalized"], 0)
+
+
+class SandboxTests(unittest.TestCase):
+    def test_execute_code_python_and_env_sanitized(self) -> None:
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "secret-should-not-leak"}):
+            r = execute_code(
+                "python",
+                "import os; print('KEY=' + str(os.environ.get('OPENAI_API_KEY', 'MISSING')))",
+                timeout_ms=10_000,
+            )
+        self.assertEqual(r.exit_code, 0)
+        self.assertIn("KEY=MISSING", r.output)
+
+    def test_execute_batch_and_auto_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            res = execute_batch(
+                commands=[
+                    "echo hello-batch",
+                    "exit 2",
+                ],
+                queries=["hello-batch"],
+                store=store,
+                timeout_ms=10_000,
+            )
+            self.assertEqual(len(res["commands"]), 2)
+            self.assertEqual(res["commands"][0]["exit_code"], 0)
+            self.assertEqual(res["commands"][1]["exit_code"], 2)
+            self.assertGreater(res["commands"][0]["source_id"], 0)
+            self.assertIn("hello-batch", res["rendered"])
+            self.assertIn("exit 2", res["rendered"])
+
+
+class McpAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = Config(data_dir=Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_mcp_jsonrpc_roundtrip(self) -> None:
+        init = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, self.cfg)
+        self.assertEqual(init["id"], 1)
+        self.assertIn("tools", init["result"]["capabilities"])
+
+        lst = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.cfg)
+        names = {t["name"] for t in lst["result"]["tools"]}
+        self.assertEqual(
+            names,
+            {
+                "fb_index",
+                "fb_search",
+                "fb_execute",
+                "fb_batch",
+                "fb_stats",
+                "fb_fetch",
+                "fb_read_slices",
+                "fb_apply_edits",
+                "fb_batch_search",
+            },
+        )
+
+        idx_resp = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_index",
+                    "arguments": {"content": "Seismic station ABC recorded P-wave arrival.", "label": "wave"},
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(idx_resp["result"].get("isError"))
+
+        srch_resp = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "fb_search", "arguments": {"queries": ["P-wave arrival"]}},
+            },
+            self.cfg,
+        )
+        text = srch_resp["result"]["content"][0]["text"]
+        self.assertIn("P-wave", text)
+
+    def test_cli_ctx_commands(self) -> None:
+        sample = Path(self._tmp.name) / "sample.md"
+        sample.write_text("# Telemetry\nSensor calibration offset is 0.042 m/s.\n", encoding="utf-8")
+        with patch.dict("os.environ", {"FROSTBYTE_DATA_DIR": self._tmp.name}):
+            self.assertEqual(cli_main(["ctx-index", str(sample), "--label", "calib"]), 0)
+            self.assertEqual(cli_main(["ctx-search", "calibration offset"]), 0)
+            self.assertEqual(cli_main(["ctx-stats"]), 0)
+            self.assertEqual(
+                cli_main(["ctx-exec", "--lang", "python", "--code", "print(6 * 7)"]),
+                0,
+            )
+
+    def test_html_to_markdown_and_fb_fetch_mcp(self) -> None:
+        from frostbyte.context_store import fetch_url_to_markdown, html_to_markdown
+        from frostbyte.mcp_server import handle_mcp_request
+
+        md = html_to_markdown(
+            "<html><head><script>alert(1)</script><style>body{}</style></head>"
+            "<body><h1>FrostByte Docs</h1><p>Read <a href='https://example.com'>here</a>.</p>"
+            "<ul><li>Fast FTS5</li></ul><pre>pip install frostbyte</pre></body></html>"
+        )
+        self.assertIn("# FrostByte Docs", md)
+        self.assertIn("[here](https://example.com)", md)
+        self.assertIn("- Fast FTS5", md)
+        self.assertIn("pip install frostbyte", md)
+        self.assertNotIn("alert(1)", md)
+
+        with self.assertRaises(ValueError):
+            fetch_url_to_markdown("http://127.0.0.1:8787/")
+
+        class _FakeHeaders:
+            def get(self, k: str, default: str | None = None) -> str | None:
+                return "text/html; charset=utf-8" if k.lower() == "content-type" else default
+
+        class _FakeResp:
+            headers = _FakeHeaders()
+
+            def read(self, n: int = -1) -> bytes:
+                return b"<h1>GNSS Guide</h1><p>RTK fixed solution uses carrier phase.</p>"
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *a: object) -> None:
+                return None
+
+        with (
+            patch("frostbyte.context_store._validate_public_http_url", side_effect=lambda u: u),
+            patch("urllib.request.urlopen", return_value=_FakeResp()),
+        ):
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_fetch",
+                        "arguments": {"url": "https://example.com/rtk", "query": "carrier phase"},
+                    },
+                },
+                self.cfg,
+            )
+            self.assertFalse(resp["result"].get("isError"))
+            text = resp["result"]["content"][0]["text"]
+            self.assertIn("GNSS Guide", text)
+            self.assertIn("carrier", text)
+            self.assertIn("phase", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -297,7 +297,7 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
-        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "4096")),
+        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "8192")),
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
         "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -340,9 +340,9 @@ def default_shaping_config() -> dict[str, Any]:
             else "off"
         ),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
-        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "1").strip().lower()
+        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "0").strip().lower()
         in {"1", "true", "yes", "on"},
-        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "1").strip().lower()
+        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "tool_desc_max_chars": max(
             40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "120"))
@@ -355,10 +355,10 @@ def default_shaping_config() -> dict[str, Any]:
         "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "model_condense_min_chars": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "2500"))
+            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "6000"))
         ),
         "model_condense_budget": max(
-            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "900"))
+            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "2000"))
         ),
         "model_condense_mode": (
             "deterministic"
@@ -375,6 +375,9 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "relocate_dynamic_sys_tags": os.environ.get("FROSTBYTE_MITM_RELOCATE_DYNAMIC_SYS_TAGS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "0").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
     }
 
 
@@ -475,6 +478,11 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["pin_system_instruction"] = raw["pin_system_instruction"]
     if isinstance(raw.get("relocate_dynamic_sys_tags"), bool):
         cfg["relocate_dynamic_sys_tags"] = raw["relocate_dynamic_sys_tags"]
+    if isinstance(raw.get("externalize_large_responses"), bool):
+        cfg["externalize_large_responses"] = raw["externalize_large_responses"]
+    ext_min = raw.get("externalize_min_bytes")
+    if isinstance(ext_min, int) and not isinstance(ext_min, bool) and ext_min >= 4096:
+        cfg["externalize_min_bytes"] = ext_min
     return cfg
 
 

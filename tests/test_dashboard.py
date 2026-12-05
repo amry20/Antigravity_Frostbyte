@@ -198,6 +198,7 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('class="grid-12"', html)
                     self.assertIn("prefers-reduced-motion", html)
                     self.assertIn('aria-live="polite"', html)
+                    self.assertIn("Number(mitm.raw_chars || 0) + Number(mitm.tail_raw_chars || 0)", html)
                     self.assertIn("[CACHE HIT]", html)
                     self.assertIn('id="panel-output-usage"', html)
                     self.assertIn('id="tbl-usage"', html)
@@ -501,6 +502,23 @@ class TestDashboard(unittest.TestCase):
             drops = [r["ts"] for r in out_u["recent"] if r["cache_drop"]]
             self.assertEqual(drops, ["2026-12-02T20:20:10Z"])
 
+    def test_cache_drop_isolated_per_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"ts": "2026-12-05T10:00:00Z", "model": "gemini-4-hydrogen", "context_config_hash": "sessA", "messages": 40, "prompt_tokens": 50_000, "cached_tokens": 45_000},
+                # Different session starting fresh -> NOT a cache drop
+                {"ts": "2026-12-05T10:00:10Z", "model": "gemini-4-hydrogen", "context_config_hash": "sessB", "messages": 10, "prompt_tokens": 40_000, "cached_tokens": 0},
+                # Session A continues with cache intact -> NOT a cache drop
+                {"ts": "2026-12-05T10:00:20Z", "model": "gemini-4-hydrogen", "context_config_hash": "sessA", "messages": 42, "prompt_tokens": 51_000, "cached_tokens": 46_000},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            self.assertEqual(metrics["mitm"]["output_usage"]["cache_drops"], 0)
+
     def test_shaping_relocate_dynamic_sys_tags_toggle_and_cache_diffs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -715,7 +733,18 @@ class TestDashboard(unittest.TestCase):
         )
 
         html = render_dashboard_html()
-        for elem_id in ("panel-quota-history", "quota-history-svg", "qh-first-hour", "renderQuotaHistory"):
+        for elem_id in (
+            "panel-quota-history",
+            "quota-history-svg",
+            "qh-first-hour",
+            "qh-tooltip",
+            "qh-tog-5h",
+            "qh-tog-1w",
+            "qh-tog-proj",
+            "setQuotaChartOpt",
+            "toggleQuotaSeries",
+            "renderQuotaHistory",
+        ):
             self.assertIn(elem_id, html)
 
         with tempfile.TemporaryDirectory() as tmp:

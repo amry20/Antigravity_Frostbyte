@@ -14,6 +14,7 @@ from typing import Any
 
 from . import __version__
 from .config import Config
+from .context_store import ContextStore
 from .ledger import SavingsLedger
 from .mitm_telemetry import is_ide_helper_turn, load_quota_state, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
@@ -104,8 +105,8 @@ def collect_metrics(
     helper_turns = 0
     cache_drops = 0
     high_thought_turns = 0
-    prev_main_cached = 0
-    prev_main_compact_boundary = 0
+    prev_main_cached_by_sess: dict[str, int] = {}
+    prev_main_cb_by_sess: dict[str, int] = {}
 
     annotated_usage: list[dict[str, Any]] = []
     for ev in usage_events:
@@ -128,6 +129,15 @@ def collect_metrics(
             )
         )
         non_main = helper or is_checkpoint
+        sk_raw = ev.get("session_key")
+        if sk_raw:
+            sess_id = "|".join(str(x) for x in sk_raw) if isinstance(sk_raw, (list, tuple)) else str(sk_raw)
+        elif ev.get("context_config_hash"):
+            sess_id = f"cfg:{ev.get('context_config_hash')}"
+        else:
+            sess_id = "_default"
+        prev_main_cached = prev_main_cached_by_sess.get(sess_id, 0)
+        prev_main_compact_boundary = prev_main_cb_by_sess.get(sess_id, 0)
         cb = int(ev.get("compact_boundary") or 0)
         is_epoch_reset = bool(ev.get("compact_new_epoch")) or (
             cb > 0 and cb != prev_main_compact_boundary
@@ -169,9 +179,9 @@ def collect_metrics(
             m_thoughts += th
             m_output += out_tok
             if cb > 0:
-                prev_main_compact_boundary = cb
+                prev_main_cb_by_sess[sess_id] = cb
             if baseline_reset or ct > 0:
-                prev_main_cached = ct
+                prev_main_cached_by_sess[sess_id] = ct
 
         annotated_usage.append({
             **ev,
@@ -291,6 +301,7 @@ def collect_metrics(
                 "recent": list(reversed(annotated_usage[-40:])),
             },
         },
+        "context_store": ContextStore(config.context_db_path).stats(),
     }
 
 

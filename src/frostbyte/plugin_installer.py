@@ -5,12 +5,46 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 
 
 def default_plugin_target_dir() -> Path:
     """Return global Antigravity / Gemini CLI plugin directory for frostbyte."""
     return Path.home() / ".gemini" / "config" / "plugins" / "frostbyte"
+
+
+def default_mcp_config_path() -> Path:
+    """Return global Antigravity / Gemini CLI MCP config file path."""
+    return Path.home() / ".gemini" / "config" / "mcp_config.json"
+
+
+def install_mcp_config(
+    *,
+    config_path: Path | None = None,
+    python_executable: str | None = None,
+) -> Path:
+    """Register or update the ``frostbyte`` stdio MCP server in ``mcp_config.json``."""
+    target = config_path or default_mcp_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data: dict = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers["frostbyte"] = {
+        "command": python_executable or sys.executable,
+        "args": ["-m", "frostbyte.cli", "mcp"],
+    }
+    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return target
 
 
 def find_repo_root(start: Path | None = None) -> Path | None:

@@ -45,7 +45,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/4] Installing plugin to %%USERPROFILE%%\.gemini\config\plugins\frostbyte...
+echo [3/4] Installing plugin and MCP server to %%USERPROFILE%%\.gemini\config...
 python -m frostbyte install-plugin
 if errorlevel 1 (
     echo.

@@ -926,6 +926,53 @@ def _check_single_shell_read_bypass(cfg: Config, stmt: str, cwd: str = "") -> di
     return None
 
 
+_DESTRUCTIVE_GIT_RESET_RE = re.compile(
+    r"^\s*(?:git(?:\.exe)?)(?:\s+-C\s+\S+)*\s+reset\b.*\s--hard\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_GIT_CLEAN_RE = re.compile(
+    r"^\s*(?:git(?:\.exe)?)(?:\s+-C\s+\S+)*\s+clean\b(?=.*(?:\s-[a-zA-Z]*f|\s--force\b))",
+    re.IGNORECASE,
+)
+_GIT_DRY_RUN_RE = re.compile(r"(?:^|\s)(?:--dry-run|-[a-zA-Z]*n[a-zA-Z]*)(?:\s|$)")
+_DESTRUCTIVE_GIT_PUSH_RE = re.compile(
+    r"^\s*(?:git(?:\.exe)?)(?:\s+-C\s+\S+)*\s+push\b(?=.*(?:\s--force(?:-with-lease)?\b|\s-[a-zA-Z]*f\b))",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_WIPE_RE = re.compile(
+    r"^\s*(?:(?:rm|Remove-Item|ri)\b(?=.*(?:\s-[a-zA-Z]*r[a-zA-Z]*f|\s-[a-zA-Z]*f[a-zA-Z]*r|\s-Recurse\b.*\s-Force\b|\s-Force\b.*\s-Recurse\b)).*\s(?:['\"]?(?:/|~|\.\.?|\*|[a-zA-Z]:[/\\]?|\.[\\/]\*)['\"]?)(?:\s|$))",
+    re.IGNORECASE,
+)
+
+
+def _check_destructive_command(cfg: Config, cmd: str) -> dict[str, Any] | None:
+    """Block destructive/irreversible shell commands unless explicitly bypassed."""
+    if not cfg.guard_destructive or not cmd.strip():
+        return None
+    for stmt in _split_shell_statements(cmd):
+        s = stmt.strip()
+        if not s or _SKIP_CMD_RE.match(s):
+            continue
+        label = ""
+        if _DESTRUCTIVE_GIT_RESET_RE.match(s):
+            label = "git reset --hard"
+        elif _DESTRUCTIVE_GIT_CLEAN_RE.match(s) and not _GIT_DRY_RUN_RE.search(s):
+            label = "git clean -f"
+        elif _DESTRUCTIVE_GIT_PUSH_RE.match(s):
+            label = "git push --force"
+        elif _DESTRUCTIVE_WIPE_RE.match(s):
+            label = "recursive force delete on root/workspace"
+        if label:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked destructive command (`{label}`) by frostbyte safety guard. "
+                    "Ask the user for explicit confirmation first; once approved, run via `frostbyte bypass -- <cmd>`."
+                ),
+            }
+    return None
+
+
 def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, Any] | None:
     """Block unbounded full-file shell dumps (cat/type/Get-Content) on oversized files."""
     if not cfg.guard_reads or not cmd.strip():
@@ -989,6 +1036,9 @@ def process_hook_payload(
             if lang in {"shell", "sh", "bash", "powershell", "pwsh", "cmd", ""}:
                 code = str(args.get("code", ""))
                 if code and not _INTERACTIVE_FLAG_RE.search(code):
+                    destructive_decision = _check_destructive_command(cfg, code)
+                    if destructive_decision is not None:
+                        return destructive_decision
                     shell_read_decision = _check_shell_read_bypass(cfg, code)
                     if shell_read_decision is not None:
                         return shell_read_decision
@@ -1002,6 +1052,9 @@ def process_hook_payload(
                         else item
                     )
                     if c and not _INTERACTIVE_FLAG_RE.search(c):
+                        destructive_decision = _check_destructive_command(cfg, c)
+                        if destructive_decision is not None:
+                            return destructive_decision
                         shell_read_decision = _check_shell_read_bypass(cfg, c)
                         if shell_read_decision is not None:
                             return shell_read_decision
@@ -1024,6 +1077,9 @@ def process_hook_payload(
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
         cwd_arg = str(args.get("Cwd") or args.get("cwd") or "").strip()
+        destructive_decision = _check_destructive_command(cfg, cmd)
+        if destructive_decision is not None:
+            return destructive_decision
         if cmd.strip() and not args.get("RunPersistent") and not _INTERACTIVE_FLAG_RE.search(cmd):
             shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
             if shell_read_decision is not None:
@@ -1216,27 +1272,51 @@ def _resolve_session_workspace(payload: dict[str, Any] | None) -> Path | None:
     return cwd if cwd.is_dir() else None
 
 
+def _build_session_tool_reminder(cfg: Config) -> str:
+    """Return a compact tool-policy reminder for SessionStart context injection."""
+    discover = (
+        "codebase-memory-mcp (search_graph/get_file_outline/get_code_snippet/trace_path) -> frostbyte map/refs"
+        if cfg.prefer_codebase_memory
+        else "frostbyte map/refs"
+    )
+    return (
+        f"[FrostByte Tool Policy] Discover: {discover}. "
+        "Read: frostbyte read <path> (--outline|--symbol|--start --end) or bounded read_file. "
+        "Write: edit_file or frostbyte edit (avoid full-file write_file overwrite)."
+    )
+
+
 def handle_session_start(
     payload: dict[str, Any] | None = None,
     *,
     config: Config | None = None,
 ) -> dict[str, Any]:
     """Build Antigravity SessionStart injectSteps JSON payload (fail-open -> {})."""
-    _ = config
     try:
         from .batch_tools import session_snapshot
+        from .output_budget import SNAPSHOT_BYTE_CAP, truncate_head_tail_utf8
 
+        cfg = config or Config.from_env()
         workspace = _resolve_session_workspace(payload)
         if workspace is None:
             return {}
-        snapshot = session_snapshot(str(workspace))
+        reminder = _build_session_tool_reminder(cfg)
+        reminder_bytes = len(reminder.encode("utf-8")) + 1
+        snapshot = session_snapshot(
+            str(workspace),
+            max_bytes=max(256, SNAPSHOT_BYTE_CAP - reminder_bytes),
+        )
         if not snapshot or not snapshot.strip():
             return {}
+        combined, _ = truncate_head_tail_utf8(
+            f"{snapshot}\n{reminder}",
+            max_bytes=SNAPSHOT_BYTE_CAP,
+        )
         return {
             "injectSteps": [
                 {
                     "systemMessage": {
-                        "systemMessage": snapshot,
+                        "systemMessage": combined,
                     }
                 }
             ]
