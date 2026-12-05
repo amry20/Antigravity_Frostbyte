@@ -546,6 +546,106 @@ sqz_read_file
             self.assertEqual(len(loaded["cache_diffs"]), 1)
             self.assertEqual(loaded["cache_diffs"][0]["new_tools_hash"], p2["tools_hash"])
 
+    def test_tool_desc_cache_and_llm_summary_path(self) -> None:
+        from frostbyte.prompt_inspector import (
+            TOOL_DESC_CACHE_FILENAME,
+            ToolDescCache,
+            minify_tool_declarations,
+            tool_desc_cache_key,
+        )
+
+        long_desc = (
+            "Search the repository graph for functions, classes, and routes. "
+            "Must use regex syntax in name_pattern and keep limit <= 50. "
+            "Examples: search_graph(name_pattern='.*Handler.*')."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / TOOL_DESC_CACHE_FILENAME
+            cache = ToolDescCache(cache_path)
+            w1 = {"tools": [{"functionDeclarations": [{"name": "search_graph", "description": long_desc}]}]}
+            missing: list[dict] = []
+            minify_tool_declarations(
+                w1,
+                max_desc_chars=90,
+                tool_desc_cache=cache.snapshot(),
+                missing_collector=missing,
+            )
+            self.assertEqual(len(missing), 1)
+            key = missing[0]["key"]
+            self.assertEqual(len(key), 24)
+            self.assertLessEqual(len(w1["tools"][0]["functionDeclarations"][0]["description"]), 90)
+
+            # Persist LLM summary and reload from disk
+            llm_summary = "Search graph for symbols; regex name_pattern, limit<=50."
+            cache.put_many({key: llm_summary})
+            cache2 = ToolDescCache(cache_path)
+            w2 = {"tools": [{"functionDeclarations": [{"name": "search_graph", "description": long_desc}]}]}
+            missing2: list[dict] = []
+            minify_tool_declarations(
+                w2,
+                max_desc_chars=90,
+                tool_desc_cache=cache2.snapshot(),
+                missing_collector=missing2,
+            )
+            self.assertEqual(missing2, [])
+            self.assertEqual(w2["tools"][0]["functionDeclarations"][0]["description"], llm_summary)
+
+    def test_mitm_pipeline_tool_desc_llm_summarize_and_session_pin(self) -> None:
+        import io
+        from unittest import mock
+
+        from frostbyte.mitm_pipeline import MitmPipeline
+        from frostbyte.prompt_inspector import tool_desc_cache_key
+
+        long_desc = (
+            "Execute a command in the workspace shell. "
+            "Always pass WaitMsBeforeAsync between 500 and 10000 and a short toolSummary. "
+            "Avoid interactive commands."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = MitmPipeline(mitm_dir=Path(tmp))
+            pipe.minify_tool_schemas = True
+            pipe.tool_desc_max_chars = 95
+            key = tool_desc_cache_key("run_command", long_desc, 95)
+            llm_summary = "Run workspace command; set WaitMsBeforeAsync 500..10000 & toolSummary."
+            fake_resp_body = json.dumps(
+                {
+                    "response": {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [{"text": json.dumps({key: llm_summary})}]
+                                }
+                            }
+                        ]
+                    }
+                }
+            ).encode("utf-8")
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return fake_resp_body
+
+            class _FakeOpener:
+                def open(self, req, timeout=8.0):
+                    return _FakeResp()
+
+            with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+                saved = pipe._try_llm_summarize_tool_descs(
+                    batch=[{"key": key, "name": "run_command", "max_chars": 95, "description": long_desc}],
+                    upstream_url="https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+                    headers={"Authorization": "Bearer test"},
+                    wrapper_template={"project": "p1"},
+                )
+            self.assertEqual(saved, {key: llm_summary})
+            self.assertEqual(pipe.tool_desc_cache.get(key), llm_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

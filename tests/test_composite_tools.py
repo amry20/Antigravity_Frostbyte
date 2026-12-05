@@ -129,6 +129,80 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("With FrostByte", text)
         self.assertIn("Baseline", text)
 
+    def test_read_slices_symbol_and_outline(self) -> None:
+        py = self.root / "calc.py"
+        py.write_text(
+            "class Calc:\n    def add(self, a: int, b: int) -> int:\n        return a + b\n\n    def mul(self, a: int, b: int) -> int:\n        return a * b\n",
+            encoding="utf-8",
+        )
+        out = read_slices(
+            [
+                {"path": "calc.py", "outline": True},
+                {"path": "calc.py", "symbol": "Calc.add"},
+            ],
+            root=self.root,
+        )
+        self.assertIn("calc.py (outline)", out)
+        self.assertIn("Calc.add", out)
+        self.assertIn("return a + b", out)
+        self.assertNotIn("return a * b", out)
+
+    def test_apply_edits_symbolic_full_and_scoped_and_rollback(self) -> None:
+        py = self.root / "ops.py"
+        orig = (
+            "def first():\n"
+            "    x = 1\n"
+            "    return x\n\n"
+            "def second():\n"
+            "    x = 1\n"
+            "    return x\n"
+        )
+        py.write_text(orig, encoding="utf-8")
+
+        # Scoped edit inside `second` only (leaves `first` untouched)
+        res = apply_edits(
+            [{"path": "ops.py", "symbol": "second", "target": "x = 1", "replacement": "x = 42"}],
+            root=self.root,
+        )
+        self.assertEqual(res["applied"], 1)
+        text = py.read_text(encoding="utf-8")
+        self.assertIn("def first():\n    x = 1", text)
+        self.assertIn("def second():\n    x = 42", text)
+
+        # Full symbol replacement on `first`
+        res2 = apply_edits(
+            [{"path": "ops.py", "symbol": "first", "replacement": "def first():\n    return 99\n"}],
+            root=self.root,
+        )
+        self.assertEqual(res2["applied"], 1)
+        self.assertIn("return 99", py.read_text(encoding="utf-8"))
+
+        # Broken Python syntax in symbol edit rolls back atomically
+        before = py.read_text(encoding="utf-8")
+        res3 = apply_edits(
+            [{"path": "ops.py", "symbol": "first", "replacement": "def first(:\n    return 0\n"}],
+            root=self.root,
+        )
+        self.assertEqual(res3["applied"], 0)
+        self.assertIn("syntax check failed", res3["error"])
+        self.assertEqual(py.read_text(encoding="utf-8"), before)
+
+    def test_mcp_exclude_tools_slims_schema(self) -> None:
+        import os
+        old = os.environ.get("FROSTBYTE_MCP_EXCLUDE_TOOLS")
+        os.environ["FROSTBYTE_MCP_EXCLUDE_TOOLS"] = "fb_fetch,fb_batch"
+        try:
+            res = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.cfg)
+            names = {t["name"] for t in res["result"]["tools"]}
+            self.assertNotIn("fb_fetch", names)
+            self.assertNotIn("fb_batch", names)
+            self.assertIn("fb_apply_edits", names)
+        finally:
+            if old is None:
+                os.environ.pop("FROSTBYTE_MCP_EXCLUDE_TOOLS", None)
+            else:
+                os.environ["FROSTBYTE_MCP_EXCLUDE_TOOLS"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

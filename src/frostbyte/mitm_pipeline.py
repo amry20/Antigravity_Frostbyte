@@ -74,8 +74,10 @@ from frostbyte.quota_tracker import save_quota_auth
 from frostbyte.prompt_inspector import (
     PINNED_SYSTEM_FILENAME,
     PROMPT_CATALOG_FILENAME,
+    TOOL_DESC_CACHE_FILENAME,
     PinnedSystemStore,
     PromptCatalogStore,
+    ToolDescCache,
     compute_context_diff,
     extract_session_pin_key,
     inspect_prompt_components,
@@ -173,6 +175,10 @@ class MitmPipeline:
         self._shaping_cfg_mtime: float = -1.0
         self.prompt_catalog = PromptCatalogStore(d / PROMPT_CATALOG_FILENAME)
         self.pinned_system_store = PinnedSystemStore(d / PINNED_SYSTEM_FILENAME, max_entries=64)
+        self.tool_desc_cache = ToolDescCache(d / TOOL_DESC_CACHE_FILENAME, max_entries=2048)
+        self._tool_desc_lock = threading.Lock()
+        self._tool_desc_inflight: set[str] = set()
+        self._session_tool_desc_snapshots: dict[str, dict[str, str]] = {}
         self._prev_ctx_snap: dict[str, Any] | None = None
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
@@ -553,6 +559,7 @@ class MitmPipeline:
             "chars_removed": 0,
             "est_tokens_removed": 0,
         }
+        td_pin_key = ""
         if not is_helper and not is_checkpoint:
             raw_parts = hash_context_parts(wrapper)
             raw_catalog = inspect_prompt_components(wrapper, contents)
@@ -561,6 +568,14 @@ class MitmPipeline:
                 or self.minify_tool_schemas
                 or self.compact_manifests
             ) and not self._strip_disabled_reason:
+                td_pin_key = extract_session_pin_key(wrapper, contents) or "default"
+                td_snap = self._session_tool_desc_snapshots.get(td_pin_key)
+                if td_snap is None:
+                    if len(self._session_tool_desc_snapshots) >= 64:
+                        self._session_tool_desc_snapshots.clear()
+                    td_snap = self.tool_desc_cache.snapshot()
+                    self._session_tool_desc_snapshots[td_pin_key] = td_snap
+                missing_tool_descs: list[dict[str, Any]] = []
                 strip_res = strip_prompt_components(
                     wrapper,
                     contents,
@@ -568,7 +583,16 @@ class MitmPipeline:
                     minify_tool_schemas=self.minify_tool_schemas,
                     tool_desc_max_chars=self.tool_desc_max_chars,
                     compact_manifests=self.compact_manifests,
+                    tool_desc_cache=td_snap,
+                    missing_tool_descs=missing_tool_descs,
                 )
+                if missing_tool_descs and self.model_condense_enabled:
+                    self._schedule_tool_desc_summarize(
+                        missing_tool_descs,
+                        upstream_url=pretty_url,
+                        headers=req_headers,
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                    )
                 if strip_res["stripped"]:
                     self.stats["prompt_strips"] += 1
                     self.stats["prompt_strip_chars_saved"] += int(strip_res["chars_removed"])
@@ -879,6 +903,8 @@ class MitmPipeline:
                 raw_sig_chars = breakdown["thought_signature_chars"]
                 breakdown = measure_contents_breakdown(result["contents"])
                 if compact_fresh or compact_extended:
+                    if td_pin_key:
+                        self._session_tool_desc_snapshots.pop(td_pin_key, None)
                     record_compaction_epoch(self._mitm_dir.parent / "cache")
                     self.stats["compactions"] += 1
                     self.stats["compact_chars_saved"] += max(0, raw_chars - out_chars)
@@ -1454,3 +1480,150 @@ class MitmPipeline:
         except Exception as exc:
             self._log_debug(f"MODEL-CONDENSE fallback key={cache_key[:12]} err={type(exc).__name__}: {exc}")
         return None
+
+    def _schedule_tool_desc_summarize(
+        self,
+        missing_items: list[dict[str, Any]],
+        *,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+    ) -> None:
+        """Schedule background LLM summarization for uncached tool descriptions."""
+        if not upstream_url.startswith(("http://", "https://")):
+            return
+        batch: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        with self._tool_desc_lock:
+            for item in missing_items:
+                key = str(item.get("key") or "")
+                if not key or key in seen_keys or key in self._tool_desc_inflight:
+                    continue
+                if self.tool_desc_cache.get(key) is not None:
+                    continue
+                seen_keys.add(key)
+                self._tool_desc_inflight.add(key)
+                batch.append(item)
+                if len(batch) >= 12:
+                    break
+        if not batch:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            with self._tool_desc_lock:
+                for item in batch:
+                    self._tool_desc_inflight.discard(str(item.get("key") or ""))
+            return
+
+        async def _runner() -> None:
+            try:
+                await asyncio.to_thread(
+                    self._try_llm_summarize_tool_descs,
+                    batch=batch,
+                    upstream_url=upstream_url,
+                    headers=headers,
+                    wrapper_template=wrapper_template,
+                )
+            finally:
+                with self._tool_desc_lock:
+                    for item in batch:
+                        self._tool_desc_inflight.discard(str(item.get("key") or ""))
+
+        loop.create_task(_runner())
+
+    def _try_llm_summarize_tool_descs(
+        self,
+        *,
+        batch: list[dict[str, Any]],
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+    ) -> dict[str, str]:
+        """Summarize a batch of tool descriptions once via helper LLM and persist to ToolDescCache."""
+        if not batch:
+            return {}
+        lines = [
+            "Summarize each tool description concisely, preserving critical constraints, modes, and rules. "
+            "Return ONLY a JSON object mapping each `key` to its summary string strictly <= `max_chars` characters."
+        ]
+        for item in batch:
+            lines.append(
+                json.dumps(
+                    {
+                        "key": item["key"],
+                        "tool": item["name"],
+                        "max_chars": int(item["max_chars"]),
+                        "description": item["description"][:1200],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        prompt = "\n".join(lines)
+        model = self.model_condense_llm_model or "gemini-2.5-flash-lite"
+        model_lower = model.lower()
+        gen_cfg: dict[str, Any] = (
+            {"thinkingConfig": {"thinkingBudget": 0}, "maxOutputTokens": 1024}
+            if ("2.5" in model_lower or "2-5" in model_lower)
+            else {"thinkingConfig": {"thinkingLevel": "MINIMAL"}, "maxOutputTokens": 1024}
+        )
+        inner_req = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        if wrapper_template is not None:
+            payload = dict(wrapper_template)
+            payload["model"] = model
+            payload["request"] = inner_req
+            if "requestId" in payload:
+                payload["requestId"] = f"tool-desc-{uuid.uuid4()}"
+        else:
+            payload = inner_req
+
+        url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+        fwd_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+        }
+        fwd_headers["Content-Type"] = "application/json"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=self.llm_model_condense_timeout) as resp:
+                resp_bytes = resp.read()
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            text = "\n".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            if text.startswith("```"):
+                text = "\n".join(text.splitlines()[1:])
+                if text.endswith("```"):
+                    text = text[:-3].strip()
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                return {}
+            limits = {str(it["key"]): int(it["max_chars"]) for it in batch}
+            validated: dict[str, str] = {}
+            for k, v in parsed.items():
+                if k in limits and isinstance(v, str):
+                    cleaned = " ".join(v.split()).strip()
+                    if 8 <= len(cleaned) <= limits[k]:
+                        validated[k] = cleaned
+            if validated:
+                self.tool_desc_cache.put_many(validated)
+                self._log_debug(f"TOOL-DESC-CACHE summarized={len(validated)}/{len(batch)} model={model}")
+            return validated
+        except Exception as exc:
+            self._log_debug(f"TOOL-DESC-CACHE err={type(exc).__name__}: {exc}")
+            return {}

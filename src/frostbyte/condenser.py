@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .safe_mode import detect_safe_mode
+
 # CSI, OSC, and 2-byte ESC sequences
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
@@ -280,7 +282,44 @@ def _summarize_json_value(value: Any, max_error_entries: int = 8) -> list[str] |
     return None
 
 
-def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
+_BOOKKEEPING_KEYS = frozenset(
+    {
+        "trace_id",
+        "request_id",
+        "x_request_id",
+        "correlation_id",
+        "debug_info",
+        "internal_id",
+        "__v",
+        "etag",
+    }
+)
+
+
+def strip_json_bookkeeping(value: Any) -> Any:
+    """Recursively drop null/empty values and noisy transport bookkeeping keys."""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if str(k).lower() in _BOOKKEEPING_KEYS:
+                continue
+            sub = strip_json_bookkeeping(v)
+            if sub is None or sub == "" or sub == [] or sub == {}:
+                continue
+            cleaned[k] = sub
+        return cleaned
+    if isinstance(value, list):
+        cleaned_list = []
+        for item in value:
+            sub = strip_json_bookkeeping(item)
+            if sub is None or sub == "" or sub == [] or sub == {}:
+                continue
+            cleaned_list.append(sub)
+        return cleaned_list
+    return value
+
+
+def _try_summarize_json_or_jsonl(text: str, *, body_budget: int | None = None) -> tuple[list[str], str] | None:
     stripped = text.strip()
     if not stripped:
         return None
@@ -291,7 +330,12 @@ def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
     ):
         try:
             parsed = json.loads(stripped)
-            summary = _summarize_json_value(parsed)
+            cleaned_json = strip_json_bookkeeping(parsed)
+            if body_budget is not None:
+                compact = json.dumps(cleaned_json, ensure_ascii=False, separators=(",", ":"))
+                if len(compact.encode("utf-8")) <= body_budget:
+                    return [compact], "json_clean"
+            summary = _summarize_json_value(cleaned_json)
             if summary:
                 return summary, "json"
         except json.JSONDecodeError:
@@ -464,6 +508,21 @@ def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
         )
 
     cleaned = strip_ansi(text)
+    safe = detect_safe_mode(cleaned)
+    if safe.matched:
+        cleaned_out_bytes = len(cleaned.encode("utf-8"))
+        return CondenseResult(
+            text=cleaned,
+            raw_bytes=raw_bytes,
+            out_bytes=cleaned_out_bytes,
+            raw_lines=raw_lines,
+            out_lines=len(cleaned.splitlines()),
+            omitted_lines=0,
+            est_tokens_saved=0,
+            strategy=f"safe_mode:{','.join(safe.reasons)}",
+            condensed=False,
+        )
+
     cleaned_lines = _collapse_whitespace_and_dedup(cleaned.split("\n"))
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
@@ -486,8 +545,11 @@ def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
     omitted = max(0, raw_lines - len(cleaned_lines))
     candidate_lines = cleaned_lines
 
+    header_reserve = 80
+    body_budget = max(128, max_bytes - header_reserve)
+
     if cleaned_bytes > max_bytes:
-        json_summary = _try_summarize_json_or_jsonl(cleaned)
+        json_summary = _try_summarize_json_or_jsonl(cleaned, body_budget=body_budget)
         if json_summary is not None:
             candidate_lines, strategy = json_summary
             omitted = max(0, raw_lines - len(candidate_lines))
@@ -495,8 +557,6 @@ def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
             strategy = "head_tail"
 
     candidate_body = "\n".join(candidate_lines)
-    header_reserve = 80
-    body_budget = max(128, max_bytes - header_reserve)
 
     if len(candidate_body.encode("utf-8")) > body_budget:
         truncated_lines, trunc_omitted = _select_head_signal_tail(candidate_lines, body_budget)

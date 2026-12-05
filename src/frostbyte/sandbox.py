@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from frostbyte.context_store import ContextStore
+from frostbyte.safe_mode import detect_safe_mode
 
 
 _STRIP_ENV_VARS = {
@@ -171,7 +172,7 @@ def execute_code(
         source_id: int | None = None
         output = combined
         if raw_bytes > max_output_bytes:
-            if store is not None:
+            if store is not None and not detect_safe_mode(combined).has_secrets:
                 label = f"exec:{language}" + (f" ({intent[:60]})" if intent else "")
                 idx = store.index_text(label, combined, source_type="auto")
                 source_id = idx.source_id
@@ -224,13 +225,16 @@ def execute_batch(
             max_output_bytes=50_000_000,
             store=None,
         )
-        idx = store.index_text(f"batch:{cmd[:80]}", res.output, source_type="text")
+        source_id = None
+        if not detect_safe_mode(res.output).has_secrets:
+            idx = store.index_text(f"batch:{cmd[:80]}", res.output, source_type="text")
+            source_id = idx.source_id
         return {
             "cmd": cmd,
             "exit_code": res.exit_code,
             "elapsed_ms": res.elapsed_ms,
             "raw_bytes": res.raw_bytes,
-            "source_id": idx.source_id,
+            "source_id": source_id,
         }
 
     with ThreadPoolExecutor(max_workers=min(4, len(commands))) as pool:

@@ -135,15 +135,16 @@ def run_wrapped_command(
         llm_model=config.llm_model,
     )
 
-    cache.put(
-        cmd,
-        effective_cwd,
-        output=result.text,
-        exit_code=exit_code,
-        raw_bytes=result.raw_bytes,
-        out_bytes=result.out_bytes,
-        strategy=result.strategy,
-    )
+    if not result.strategy.startswith("safe_mode"):
+        cache.put(
+            cmd,
+            effective_cwd,
+            output=result.text,
+            exit_code=exit_code,
+            raw_bytes=result.raw_bytes,
+            out_bytes=result.out_bytes,
+            strategy=result.strategy,
+        )
     SavingsLedger(config.ledger_path).record(
         cmd=cmd,
         cwd=effective_cwd,

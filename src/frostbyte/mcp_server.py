@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -100,7 +101,7 @@ _TOOLS = [
     },
     {
         "name": "fb_read_slices",
-        "description": "Read multiple {path, start_line, end_line} line ranges across files in one call (<= 8.8 KB cap).",
+        "description": "Read multiple line ranges, symbols, or file outlines across files in one call (<= 8.8 KB cap).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -112,6 +113,9 @@ _TOOLS = [
                             "path": {"type": "string"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
+                            "symbol": {"type": "string", "description": "Optional symbol name/qualname instead of line range"},
+                            "outline": {"type": "boolean", "description": "Set true to return file symbol outline"},
+                            "signatures_only": {"type": "boolean"},
                         },
                         "required": ["path"],
                     },
@@ -123,7 +127,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate and apply up to 50 multi-file edits in one call, with optional verify command.",
+        "description": "Atomically validate and apply up to 50 literal or symbol-level edits across files, with optional verify.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -133,11 +137,12 @@ _TOOLS = [
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
-                            "target": {"type": "string"},
+                            "symbol": {"type": "string", "description": "Optional symbol qualname for AST-checked full or scoped edit"},
+                            "target": {"type": "string", "description": "Literal snippet to replace (optional when symbol is set)"},
                             "replacement": {"type": "string"},
                             "replace_all": {"type": "boolean"},
                         },
-                        "required": ["path", "target", "replacement"],
+                        "required": ["path", "replacement"],
                     },
                 },
                 "verify": {"type": "string", "description": "Optional shell command to run after all edits succeed"},
@@ -195,7 +200,10 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _TOOLS}}
+        raw_excl = os.environ.get("FROSTBYTE_MCP_EXCLUDE_TOOLS", "")
+        excluded = {t.strip() for t in raw_excl.split(",") if t.strip()}
+        tools = [t for t in _TOOLS if t["name"] not in excluded] if excluded else _TOOLS
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "tools/call":
         name = params.get("name", "")

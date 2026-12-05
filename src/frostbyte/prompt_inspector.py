@@ -14,6 +14,7 @@ from typing import Any
 
 PROMPT_CATALOG_FILENAME = "prompt_catalog.json"
 PINNED_SYSTEM_FILENAME = "pinned_system.json"
+TOOL_DESC_CACHE_FILENAME = "tool_desc_cache.json"
 
 # Recognized Antigravity / IDE static XML prompt tags (used both for categorization
 # and to avoid touching ordinary user messages in contents[0]).
@@ -659,7 +660,77 @@ _DROP_SCHEMA_KEYS = frozenset({"$schema", "$comment", "examples"})
 DEFAULT_TOOL_DESC_MAX_CHARS = 120
 
 
-def _condense_schema_description(text: str, max_chars: int) -> str:
+def tool_desc_cache_key(tool_name: str, description: str, max_chars: int) -> str:
+    """Stable cache key for a tool's top-level description at a given char budget."""
+    collapsed = " ".join((description or "").split())
+    raw = f"{tool_name}\0{int(max_chars)}\0{collapsed}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+class ToolDescCache:
+    """Persistent LRU-bounded cache of LLM-summarized tool descriptions."""
+
+    def __init__(self, path: Path | None = None, *, max_entries: int = 2048) -> None:
+        self.path = path
+        self.max_entries = max(64, int(max_entries))
+        self._entries: OrderedDict[str, str] = OrderedDict()
+        if path is not None and path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                items = data.get("entries", data) if isinstance(data, dict) else {}
+                if isinstance(items, dict):
+                    for k, v in items.items():
+                        if isinstance(k, str) and isinstance(v, str) and v.strip():
+                            self._entries[k] = v.strip()
+                    while len(self._entries) > self.max_entries:
+                        self._entries.popitem(last=False)
+            except Exception:
+                pass
+
+    def snapshot(self) -> dict[str, str]:
+        return dict(self._entries)
+
+    def get(self, key: str) -> str | None:
+        val = self._entries.get(key)
+        if val is not None:
+            self._entries.move_to_end(key)
+        return val
+
+    def put_many(self, updates: dict[str, str]) -> int:
+        added = 0
+        for k, v in updates.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            cleaned = " ".join(v.split()).strip()
+            if not cleaned:
+                continue
+            self._entries[k] = cleaned
+            self._entries.move_to_end(k)
+            added += 1
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        if added and self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"entries": dict(self._entries)}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                tmp.replace(self.path)
+            except Exception:
+                pass
+        return added
+
+
+def _condense_schema_description(
+    text: str,
+    max_chars: int,
+    *,
+    tool_name: str = "",
+    tool_desc_cache: dict[str, str] | None = None,
+    missing_collector: list[dict[str, Any]] | None = None,
+) -> str:
     collapsed = " ".join((text or "").split())
     if not collapsed:
         return ""
@@ -668,6 +739,21 @@ def _condense_schema_description(text: str, max_chars: int) -> str:
         collapsed = stripped
     if len(collapsed) <= max_chars:
         return collapsed
+    if tool_name:
+        key = tool_desc_cache_key(tool_name, collapsed, max_chars)
+        if tool_desc_cache is not None:
+            cached = tool_desc_cache.get(key)
+            if isinstance(cached, str) and cached.strip() and len(cached.strip()) <= max_chars:
+                return cached.strip()
+        if missing_collector is not None:
+            missing_collector.append(
+                {
+                    "key": key,
+                    "name": tool_name,
+                    "description": collapsed,
+                    "max_chars": max_chars,
+                }
+            )
     cut = collapsed[: max_chars - 1].rstrip()
     if " " in cut:
         word_cut = cut.rsplit(" ", 1)[0].rstrip(",;:-")
@@ -725,6 +811,8 @@ def minify_tool_declarations(
     wrapper: dict[str, Any],
     *,
     max_desc_chars: int = DEFAULT_TOOL_DESC_MAX_CHARS,
+    tool_desc_cache: dict[str, str] | None = None,
+    missing_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically condense tool/parameter descriptions in ``tools[].functionDeclarations[]``."""
     if not isinstance(wrapper, dict):
@@ -748,8 +836,15 @@ def minify_tool_declarations(
                 continue
             before_len = len(json.dumps(decl, ensure_ascii=False, separators=(",", ":")))
             new_decl = dict(decl)
+            decl_name = str(decl.get("name") or "").strip()
             if isinstance(decl.get("description"), str):
-                new_decl["description"] = _condense_schema_description(decl["description"], limit)
+                new_decl["description"] = _condense_schema_description(
+                    decl["description"],
+                    limit,
+                    tool_name=decl_name,
+                    tool_desc_cache=tool_desc_cache,
+                    missing_collector=missing_collector,
+                )
             for schema_key in ("parameters", "parametersJsonSchema"):
                 if isinstance(decl.get(schema_key), dict):
                     new_decl[schema_key] = _minify_json_schema(
@@ -779,6 +874,8 @@ def strip_prompt_components(
     minify_tool_schemas: bool = False,
     tool_desc_max_chars: int = DEFAULT_TOOL_DESC_MAX_CHARS,
     compact_manifests: bool = False,
+    tool_desc_cache: dict[str, str] | None = None,
+    missing_tool_descs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Strip disabled tools/blocks and optionally minify active tool schemas or manifests in-place.
 
@@ -922,7 +1019,12 @@ def strip_prompt_components(
 
     minified_tools = 0
     if minify_tool_schemas:
-        min_res = minify_tool_declarations(wrapper, max_desc_chars=tool_desc_max_chars)
+        min_res = minify_tool_declarations(
+            wrapper,
+            max_desc_chars=tool_desc_max_chars,
+            tool_desc_cache=tool_desc_cache,
+            missing_collector=missing_tool_descs,
+        )
         minified_tools = int(min_res["tools_minified"])
         chars_removed += int(min_res["chars_removed"])
 

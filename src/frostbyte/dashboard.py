@@ -15,7 +15,7 @@ from typing import Any
 from . import __version__
 from .config import Config
 from .context_store import ContextStore
-from .ledger import SavingsLedger
+from .ledger import SavingsLedger, estimate_cached_cost_usd
 from .mitm_telemetry import is_ide_helper_turn, load_quota_state, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
 from .prompt_inspector import load_prompt_catalog
@@ -236,6 +236,7 @@ def collect_metrics(
             "est_tokens_saved": total_tokens_saved,
             "cli_tokens_saved": int(cli_summary.get("total_est_tokens_saved", 0)),
             "mitm_tokens_saved": mitm_tokens_saved,
+            "cost_estimate": estimate_cached_cost_usd(total_tokens_saved),
         },
         "cli": {
             "summary": cli_summary,

@@ -254,7 +254,19 @@ def main(argv: list[str] | None = None) -> int:
         if not cmd:
             sys.stderr.write("frostbyte bypass: no command provided\n")
             return 2
-        return run_bypass_command(cmd, cwd=args.cwd, shell_mode=args.shell)
+        rc = run_bypass_command(cmd, cwd=args.cwd, shell_mode=args.shell)
+        SavingsLedger(cfg.ledger_path).record(
+            cmd=cmd,
+            cwd=str(Path(args.cwd).resolve()) if args.cwd else str(Path.cwd()),
+            raw_bytes=0,
+            out_bytes=0,
+            est_tokens_saved=0,
+            exit_code=rc,
+            cached=False,
+            strategy="bypass",
+            session_id=args.sid,
+        )
+        return rc
 
     if args.subcommand == "read":
         exit_code, output = condense_file(

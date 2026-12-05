@@ -3784,15 +3784,17 @@ function render(d) {
   const mitmTok = Number(totals.mitm_tokens_saved || 0);
   const allTok = Math.max(0, cliTok + mitmTok);
 
+  const costEst = totals.cost_estimate || {};
+  const regret = cliSum.regret || {};
   document.getElementById('kpi-total-tokens').textContent = fmtNum(totals.est_tokens_saved);
-  document.getElementById('kpi-total-badge').textContent = `${fmtNum(allTok)} tok`;
+  document.getElementById('kpi-total-badge').textContent = `$${Number(costEst.cached_usd || 0).toFixed(2)} cached`;
   document.getElementById('kpi-total-sub').textContent =
     `CLI (1x): ${fmtNum(cliTok)} · MITM (replay): ${fmtNum(mitmTok)}`;
 
   document.getElementById('kpi-cli-tokens').textContent = fmtNum(cliSum.total_est_tokens_saved);
   document.getElementById('kpi-cli-badge').textContent = `${cliSum.savings_percent || 0}% saved`;
   document.getElementById('kpi-cli-sub').textContent =
-    `${fmtNum(cliSum.total_commands)} commands condensed`;
+    `${fmtNum(cliSum.total_commands)} cmds · regret ${regret.total || 0} (${regret.rate_percent || 0}%)`;
 
   const mitmRaw = Number(mitm.raw_chars || 0) + Number(mitm.tail_raw_chars || 0);
   const mitmSaved = Number(mitm.chars_saved || 0);

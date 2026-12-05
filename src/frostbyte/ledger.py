@@ -14,6 +14,42 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _parse_ts_seconds(ts: str) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def estimate_cached_cost_usd(
+    tokens_saved: int,
+    *,
+    price_per_1m_in: float = 3.0,
+    reread_turns: int = 8,
+    cache_write_mult: float = 1.25,
+    cache_read_mult: float = 0.10,
+) -> dict[str, Any]:
+    """Estimate USD saved under a prompt-cached billing model vs uncached input."""
+    toks = max(0, int(tokens_saved))
+    turns = max(1, int(reread_turns))
+    unit = max(0.0, float(price_per_1m_in)) / 1_000_000.0
+    cached_usd = toks * unit * (cache_write_mult + max(0, turns - 1) * cache_read_mult)
+    uncached_usd = toks * unit * turns
+    return {
+        "cached_usd": round(cached_usd, 4),
+        "uncached_usd": round(uncached_usd, 4),
+        "price_per_1m_in": price_per_1m_in,
+        "reread_turns": turns,
+        "cache_write_mult": cache_write_mult,
+        "cache_read_mult": cache_read_mult,
+    }
+
+
 class SavingsLedger:
     """Append-only JSONL ledger tracking raw vs condensed bytes per command."""
 
@@ -73,6 +109,11 @@ class SavingsLedger:
         total_out = 0
         total_tokens_saved = 0
         cache_hits = 0
+        condensed_count = 0
+        quick_reruns = 0
+        bypasses = 0
+        last_condensed_by_cmd: dict[tuple[str, str], float] = {}
+        last_condensed_by_cwd: dict[str, float] = {}
         by_day: dict[str, dict[str, int]] = defaultdict(
             lambda: {"commands": 0, "raw_bytes": 0, "out_bytes": 0, "est_tokens_saved": 0}
         )
@@ -85,8 +126,11 @@ class SavingsLedger:
             out_b = int(ev.get("out_bytes", 0))
             saved_t = int(ev.get("est_tokens_saved", 0))
             cached = bool(ev.get("cached", False))
+            strategy = str(ev.get("strategy", "")).strip()
             cmd = str(ev.get("cmd", "")).strip() or "(unknown)"
+            cwd = str(ev.get("cwd", "")).strip()
             ts_str = str(ev.get("ts", ""))
+            ts_sec = _parse_ts_seconds(ts_str)
             day = ts_str[:10] if len(ts_str) >= 10 else "unknown"
 
             total_raw += raw_b
@@ -94,6 +138,26 @@ class SavingsLedger:
             total_tokens_saved += saved_t
             if cached:
                 cache_hits += 1
+
+            is_condensed = out_b < raw_b and strategy not in {"bypass", "passthrough"} and not strategy.startswith("safe_mode")
+            if is_condensed:
+                condensed_count += 1
+
+            if ts_sec is not None:
+                if strategy == "bypass":
+                    prev_cwd_ts = last_condensed_by_cwd.get(cwd)
+                    if prev_cwd_ts is not None and 0.0 <= (ts_sec - prev_cwd_ts) <= 120.0:
+                        bypasses += 1
+                elif not cached:
+                    prev_cmd_ts = last_condensed_by_cmd.get((cmd, cwd))
+                    if prev_cmd_ts is not None and 0.0 <= (ts_sec - prev_cmd_ts) <= 120.0:
+                        quick_reruns += 1
+
+                if is_condensed:
+                    last_condensed_by_cmd[(cmd, cwd)] = ts_sec
+                    last_condensed_by_cwd[cwd] = ts_sec
+            elif strategy == "bypass":
+                bypasses += 1
 
             d = by_day[day]
             d["commands"] += 1
@@ -121,6 +185,9 @@ class SavingsLedger:
             {"day": day, **vals} for day, vals in sorted(by_day.items(), reverse=True)
         ]
 
+        regret_total = quick_reruns + bypasses
+        regret_rate = (regret_total / condensed_count * 100.0) if condensed_count > 0 else 0.0
+
         return {
             "total_commands": len(events),
             "cache_hits": cache_hits,
@@ -129,6 +196,13 @@ class SavingsLedger:
             "total_bytes_saved": bytes_saved,
             "savings_percent": round(savings_pct, 1),
             "total_est_tokens_saved": total_tokens_saved,
+            "regret": {
+                "quick_reruns": quick_reruns,
+                "bypasses": bypasses,
+                "total": regret_total,
+                "rate_percent": round(regret_rate, 1),
+            },
+            "cost_estimate": estimate_cached_cost_usd(total_tokens_saved),
             "by_day": daily,
             "top_commands": top_commands,
         }
@@ -139,12 +213,17 @@ def format_stats_report(summary: dict[str, Any]) -> str:
     if summary["total_commands"] == 0:
         return "frostbyte stats: no recorded executions yet."
 
+    regret = summary.get("regret") or {}
+    cost = summary.get("cost_estimate") or {}
     lines = [
         "AntigravityFrostByte Savings Summary",
         f"  Commands : {summary['total_commands']} (cache hits: {summary['cache_hits']})",
         f"  Bytes    : {summary['total_raw_bytes']} -> {summary['total_out_bytes']} "
         f"(saved {summary['total_bytes_saved']} bytes, {summary['savings_percent']}%)",
         f"  Tokens   : ~{summary['total_est_tokens_saved']} est. tokens saved",
+        f"  Est. USD : ${cost.get('cached_usd', 0.0):.4f} (prompt-cached) / ${cost.get('uncached_usd', 0.0):.4f} (uncached)",
+        f"  Regret   : {regret.get('total', 0)} ({regret.get('rate_percent', 0.0)}%; "
+        f"quick reruns: {regret.get('quick_reruns', 0)}, bypasses: {regret.get('bypasses', 0)})",
     ]
     if summary["by_day"]:
         lines.append("By day:")

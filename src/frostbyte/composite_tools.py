@@ -7,12 +7,16 @@ into single local MCP calls capped safely below Antigravity's spill threshold.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
 
 
 _SKIP_DIRS = {
@@ -64,11 +68,29 @@ def read_slices(
         raw_path = str(item.get("path") or "").strip()
         if not raw_path:
             continue
+        symbol_query = str(item.get("symbol") or "").strip()
+        want_outline = bool(item.get("outline", False))
+        signatures_only = bool(item.get("signatures_only", False))
         start_line = max(1, int(item.get("start_line") or 1))
         end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
         path = _resolve_path(raw_path, root)
         if not path.is_file():
             block = f"### {raw_path}\n[error: file not found]\n"
+        elif symbol_query:
+            code, sym_out, _, _, _ = extract_symbol(
+                path,
+                symbol_query,
+                max_bytes=max(512, max_bytes - used_bytes),
+                signatures_only=signatures_only,
+            )
+            block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+        elif want_outline:
+            code, out_out, _, _, _ = format_outline(
+                path,
+                max_bytes=max(512, max_bytes - used_bytes),
+                signatures_only=signatures_only,
+            )
+            block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
         else:
             try:
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -110,6 +132,58 @@ def _apply_single_edit(content: str, target: str, replacement: str, replace_all:
     return None
 
 
+def _apply_symbol_edit(
+    path: Path,
+    content: str,
+    symbol_query: str,
+    *,
+    target: str,
+    replacement: str,
+    replace_all: bool,
+) -> tuple[str | None, str | None]:
+    """Apply a symbol-scoped or full-symbol replacement against ``content``."""
+    raw = content.encode("utf-8")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_path = tmp_root / (path.name or f"target{path.suffix or '.txt'}")
+        tmp_path.write_bytes(raw)
+        index = get_or_build_index(tmp_path, index_dir=tmp_root / "idx")
+
+    sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
+    if sym is None:
+        return None, err_msg or f"symbol '{symbol_query}' not found"
+
+    nl = "\r\n" if "\r\n" in content else "\n"
+    old_span_lf = raw[sym.start_byte : sym.end_byte].decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+    if target:
+        norm_target = target.replace("\r\n", "\n")
+        norm_repl = replacement.replace("\r\n", "\n")
+        count = old_span_lf.count(norm_target)
+        if count == 0:
+            return None, f"target not found inside symbol {sym.qualname}"
+        if count > 1 and not replace_all:
+            return None, f"target matched {count} times inside {sym.qualname}; set replace_all=true"
+        new_span_lf = old_span_lf.replace(norm_target, norm_repl) if replace_all else old_span_lf.replace(norm_target, norm_repl, 1)
+    else:
+        new_span_lf = replacement.replace("\r\n", "\n")
+
+    if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
+        new_span_lf += "\n"
+
+    new_span_bytes = (new_span_lf.replace("\n", nl) if nl == "\r\n" else new_span_lf).encode("utf-8")
+    updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
+    updated = updated_bytes.decode("utf-8", errors="replace")
+
+    if path.suffix.lower() in {".py", ".pyi", ".pyw"}:
+        try:
+            ast.parse(updated)
+        except SyntaxError as exc:
+            return None, f"syntax check failed after symbol edit: {exc.msg} (line {exc.lineno})"
+
+    return updated, None
+
+
 def apply_edits(
     edits: list[dict[str, Any]],
     *,
@@ -130,6 +204,7 @@ def apply_edits(
 
     for idx, item in enumerate(edits, start=1):
         raw_path = str(item.get("path") or "").strip()
+        symbol_query = str(item.get("symbol") or "").strip()
         target = str(item.get("target") if item.get("target") is not None else "")
         replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
         replace_all = bool(item.get("replace_all", False))
@@ -147,10 +222,23 @@ def apply_edits(
             except OSError as exc:
                 errors.append(f"Edit #{idx} ({raw_path}): {exc}")
                 continue
-        updated = _apply_single_edit(staged[path], target, replacement, replace_all)
-        if updated is None:
-            errors.append(f"Edit #{idx} ({raw_path}): target not found")
-            continue
+        if symbol_query:
+            updated, sym_err = _apply_symbol_edit(
+                path,
+                staged[path],
+                symbol_query,
+                target=target,
+                replacement=replacement,
+                replace_all=replace_all,
+            )
+            if updated is None:
+                errors.append(f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}")
+                continue
+        else:
+            updated = _apply_single_edit(staged[path], target, replacement, replace_all)
+            if updated is None:
+                errors.append(f"Edit #{idx} ({raw_path}): target not found")
+                continue
         staged[path] = updated
 
     if errors:
