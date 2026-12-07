@@ -256,6 +256,8 @@ def run_supervisor(
                     str(mitm_port),
                     "--set",
                     "termlog_verbosity=warn",
+                    "--allow-hosts",
+                    r"(.*\.)?googleapis\.com",
                 ]
                 kwargs: dict[str, object] = {
                     "stdin": subprocess.DEVNULL,

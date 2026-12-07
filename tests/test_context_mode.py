@@ -247,6 +247,43 @@ class McpAndCliTests(unittest.TestCase):
             self.assertIn("carrier", text)
             self.assertIn("phase", text)
 
+    def test_cli_module_mcp_initialize_stdio(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        env["FROSTBYTE_DATA_DIR"] = str(self.cfg.data_dir)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+        req = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "frostbyte.cli", "mcp"],
+            input=req,
+            capture_output=True,
+            text=True,
+            env=env,
+            encoding="utf-8",
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        resp = json.loads(proc.stdout.strip())
+        self.assertEqual(resp["id"], 1)
+        self.assertEqual(resp["result"]["serverInfo"]["name"], "frostbyte")
+
 
 if __name__ == "__main__":
     unittest.main()
