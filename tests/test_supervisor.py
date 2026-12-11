@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from frostbyte.cli import _build_parser
 from frostbyte.supervisor import (
+    apply_mitm_proxy_env,
     assign_process_to_job,
+    build_combined_ca_bundle,
     close_job_handle,
     create_kill_on_close_job,
 )
@@ -49,6 +53,26 @@ class SupervisorTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
+
+    def test_apply_mitm_proxy_env_sets_codex_ca_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp)
+            mitm_ca = mitm_dir / "mitmproxy-ca-cert.pem"
+            mitm_ca.write_text(
+                "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+                encoding="utf-8",
+            )
+            env: dict[str, str] = {}
+            apply_mitm_proxy_env(env, host="127.0.0.1", mitm_port=8082, mitm_dir=mitm_dir)
+            bundle = Path(env["CODEX_CA_CERTIFICATE"])
+            self.assertTrue(bundle.is_file())
+            self.assertEqual(bundle, mitm_dir / "frostbyte-ca-bundle.pem")
+            self.assertEqual(env["SSL_CERT_FILE"], str(bundle))
+            self.assertEqual(env["REQUESTS_CA_BUNDLE"], str(bundle))
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(mitm_ca))
+            self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:8082")
+            self.assertIn("-----BEGIN CERTIFICATE-----", bundle.read_text(encoding="utf-8"))
+            self.assertEqual(build_combined_ca_bundle(mitm_dir), bundle)
 
 
 if __name__ == "__main__":

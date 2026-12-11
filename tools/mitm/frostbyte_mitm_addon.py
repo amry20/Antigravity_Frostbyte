@@ -81,5 +81,27 @@ class FrostByteMitmAddon:
         if outcome.rewritten_text is not None:
             flow.response.set_text(outcome.rewritten_text)
 
+    async def websocket_message(self, flow: http.HTTPFlow) -> None:
+        ws = getattr(flow, "websocket", None)
+        if ws is None or not getattr(ws, "messages", None):
+            return
+        msg = ws.messages[-1]
+        if not getattr(msg, "is_text", True):
+            return
+        try:
+            text = msg.content.decode("utf-8") if isinstance(msg.content, (bytes, bytearray)) else str(msg.content)
+        except UnicodeDecodeError:
+            return
+        rewritten = await self.pipeline.process_websocket_message(
+            host=flow.request.pretty_host,
+            path=flow.request.path,
+            message_text=text,
+            from_client=bool(msg.from_client),
+            flow_metadata=flow.metadata,
+            headers=dict(flow.request.headers),
+        )
+        if rewritten is not None:
+            msg.content = rewritten.encode("utf-8") if isinstance(msg.content, (bytes, bytearray)) else rewritten
+
 
 addons = [FrostByteMitmAddon()]

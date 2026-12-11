@@ -45,8 +45,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/4] Installing plugin and MCP server to %%USERPROFILE%%\.gemini\config...
-python -m frostbyte install-plugin
+echo [3/4] Installing plugin and MCP server for Antigravity + OpenAI Codex...
+python -m frostbyte install-plugin --all
 if errorlevel 1 (
     echo.
     echo [ERROR] Failed to install plugin.

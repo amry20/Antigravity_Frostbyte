@@ -16,6 +16,10 @@ QUOTA_STATE_FILENAME = "quota_state.json"
 QUOTA_AUTH_FILENAME = "quota_auth.json"
 QUOTA_HISTORY_FILENAME = "quota_history.jsonl"
 
+CODEX_QUOTA_STATE_FILENAME = "codex_quota_state.json"
+CODEX_QUOTA_AUTH_FILENAME = "codex_quota_auth.json"
+CODEX_QUOTA_HISTORY_FILENAME = "codex_quota_history.jsonl"
+
 _QUOTA_5H_RE = re.compile(r"(?i)(?:\b5\s*h(?:our)?s?\b|five[-_\s]?hour|short[-_\s]?term|\bsession\b)")
 _QUOTA_1W_RE = re.compile(r"(?i)(?:\b1\s*w(?:eek)?\b|\b7\s*d(?:ay)?s?\b|weekly|long[-_\s]?term)")
 
@@ -59,9 +63,13 @@ def default_quota_state() -> dict[str, Any]:
     }
 
 
-def load_quota_state(mitm_dir: Path) -> dict[str, Any]:
+def load_quota_state(
+    mitm_dir: Path,
+    *,
+    state_filename: str = QUOTA_STATE_FILENAME,
+) -> dict[str, Any]:
     state = default_quota_state()
-    raw = read_json_dict(mitm_dir / QUOTA_STATE_FILENAME)
+    raw = read_json_dict(mitm_dir / state_filename)
     if raw is None:
         return state
     for key in (
@@ -85,9 +93,15 @@ def load_quota_state(mitm_dir: Path) -> dict[str, Any]:
     return state
 
 
-def save_quota_state(mitm_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
-    atomic_write_json(mitm_dir / QUOTA_STATE_FILENAME, state, indent=2)
-    record_quota_history(mitm_dir, state)
+def save_quota_state(
+    mitm_dir: Path,
+    state: dict[str, Any],
+    *,
+    state_filename: str = QUOTA_STATE_FILENAME,
+    history_filename: str = QUOTA_HISTORY_FILENAME,
+) -> dict[str, Any]:
+    atomic_write_json(mitm_dir / state_filename, state, indent=2)
+    record_quota_history(mitm_dir, state, history_filename=history_filename)
     return state
 
 
@@ -428,15 +442,16 @@ def merge_quota_state(
         for b in grp.get("buckets") or []:
             if isinstance(b, dict):
                 b_copy = dict(b)
-                classified = _classify_quota_window(
-                    label=f"{b_copy.get('group_name', '')} {b_copy.get('display_name', '')}".strip(),
-                    bucket_id=str(b_copy.get("bucket_id") or ""),
-                    description=str(b_copy.get("description") or ""),
-                    reset_at=str(b_copy.get("reset_at") or ""),
-                    now_dt=now_dt,
-                )
-                if classified != "other" or not b_copy.get("window"):
-                    b_copy["window"] = classified
+                if not b_copy.get("window_locked"):
+                    classified = _classify_quota_window(
+                        label=f"{b_copy.get('group_name', '')} {b_copy.get('display_name', '')}".strip(),
+                        bucket_id=str(b_copy.get("bucket_id") or ""),
+                        description=str(b_copy.get("description") or ""),
+                        reset_at=str(b_copy.get("reset_at") or ""),
+                        now_dt=now_dt,
+                    )
+                    if classified != "other" or not b_copy.get("window"):
+                        b_copy["window"] = classified
                 group_buckets.append(b_copy)
 
     model_buckets: list[dict[str, Any]] = []
@@ -481,17 +496,28 @@ def merge_quota_state(
     return state
 
 
-def load_quota_auth(mitm_dir: Path) -> dict[str, Any]:
-    raw = read_json_dict(mitm_dir / QUOTA_AUTH_FILENAME)
+def load_quota_auth(
+    mitm_dir: Path,
+    *,
+    auth_filename: str = QUOTA_AUTH_FILENAME,
+) -> dict[str, Any]:
+    raw = read_json_dict(mitm_dir / auth_filename)
     if raw is None:
         return {}
     return raw
 
 
-def save_quota_auth(mitm_dir: Path, auth_patch: dict[str, Any]) -> dict[str, Any]:
-    existing = load_quota_auth(mitm_dir)
+def save_quota_auth(
+    mitm_dir: Path,
+    auth_patch: dict[str, Any],
+    *,
+    auth_filename: str = QUOTA_AUTH_FILENAME,
+    extra_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    existing = load_quota_auth(mitm_dir, auth_filename=auth_filename)
     merged = dict(existing)
-    for k in ("host", "authorization", "project", "user_agent", "x_goog_api_client"):
+    keys = ("host", "authorization", "project", "user_agent", "x_goog_api_client", *extra_keys)
+    for k in keys:
         val = auth_patch.get(k)
         if isinstance(val, str) and val.strip():
             merged[k] = val.strip()
@@ -502,7 +528,7 @@ def save_quota_auth(mitm_dir: Path, auth_patch: dict[str, Any]) -> dict[str, Any
                 eps[ek] = ev.strip()
         merged["endpoints"] = eps
     merged["updated_at"] = datetime.now(timezone.utc).isoformat()
-    atomic_write_json(mitm_dir / QUOTA_AUTH_FILENAME, merged, indent=2)
+    atomic_write_json(mitm_dir / auth_filename, merged, indent=2)
     return merged
 
 
@@ -624,6 +650,7 @@ def record_quota_history(
     state: dict[str, Any],
     *,
     min_interval_seconds: float = 300.0,
+    history_filename: str = QUOTA_HISTORY_FILENAME,
 ) -> bool:
     """Persist a quota snapshot to quota_history.jsonl so trends survive restarts."""
     if not isinstance(state, dict):
@@ -649,7 +676,7 @@ def record_quota_history(
         "credits_remaining": _to_float_or_none(tier.get("credits_remaining")),
     }
 
-    hist_path = mitm_dir / QUOTA_HISTORY_FILENAME
+    hist_path = mitm_dir / history_filename
     recent = read_jsonl(hist_path, limit=1)
     if recent:
         last = recent[-1]
@@ -671,8 +698,13 @@ def record_quota_history(
     return True
 
 
-def load_quota_history(mitm_dir: Path, *, limit: int = 240) -> list[dict[str, Any]]:
-    raw = read_jsonl(mitm_dir / QUOTA_HISTORY_FILENAME, limit=limit)
+def load_quota_history(
+    mitm_dir: Path,
+    *,
+    limit: int = 240,
+    history_filename: str = QUOTA_HISTORY_FILENAME,
+) -> list[dict[str, Any]]:
+    raw = read_jsonl(mitm_dir / history_filename, limit=limit)
     parsed: list[tuple[datetime, dict[str, Any]]] = []
     for item in raw:
         if not isinstance(item, dict):
@@ -843,4 +875,546 @@ def summarize_quota_history(
         "last_1h_used_pct": last_1h_used,
         "since_reset": since_reset_info,
     }
+
+
+def _coerce_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _format_codex_plan_name(plan_type: str) -> str:
+    raw = plan_type.strip().lower()
+    if not raw:
+        return ""
+    known = {
+        "free": "ChatGPT Free",
+        "plus": "ChatGPT Plus",
+        "pro": "ChatGPT Pro",
+        "team": "ChatGPT Team",
+        "business": "ChatGPT Business",
+        "enterprise": "ChatGPT Enterprise",
+        "edu": "ChatGPT Edu",
+        "go": "ChatGPT Go",
+    }
+    if raw in known:
+        return known[raw]
+    return f"Codex ({plan_type.strip()})"
+
+
+def _normalize_codex_reset_at(
+    reset_at_val: Any,
+    reset_after_val: Any,
+    *,
+    now_dt: datetime,
+) -> str:
+    epoch = _coerce_float(reset_at_val)
+    if epoch is not None and epoch > 1_000_000_000:
+        try:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
+    if isinstance(reset_at_val, str) and reset_at_val.strip():
+        parsed = _parse_rfc3339(reset_at_val)
+        if parsed is not None:
+            return parsed.isoformat()
+    after_sec = _coerce_float(reset_after_val)
+    if after_sec is not None and after_sec >= 0:
+        return (now_dt + timedelta(seconds=after_sec)).isoformat()
+    return ""
+
+
+def _classify_codex_window(
+    *,
+    window_seconds: float | None,
+    slot_name: str,
+) -> str:
+    if window_seconds is not None and window_seconds > 0:
+        if window_seconds <= 21600.0:
+            return "5h"
+        if window_seconds >= 172800.0:
+            return "1w"
+        return "other"
+    if slot_name == "primary":
+        return "5h"
+    if slot_name == "secondary":
+        return "1w"
+    return "other"
+
+
+def _build_codex_window_bucket(
+    raw_win: dict[str, Any],
+    *,
+    group_name: str,
+    slot_name: str,
+    source: str,
+    now_dt: datetime,
+    force_window: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_win, dict):
+        return None
+    used_raw = _coerce_float(
+        raw_win.get("used_percent")
+        if raw_win.get("used_percent") is not None
+        else raw_win.get("usedPercent")
+    )
+    if used_raw is None:
+        return None
+    used_pct = round(max(0.0, min(100.0, used_raw)), 1)
+    rem_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 1)
+
+    win_sec = _coerce_float(
+        raw_win.get("limit_window_seconds")
+        if raw_win.get("limit_window_seconds") is not None
+        else raw_win.get("limitWindowSeconds")
+    )
+    if win_sec is None:
+        mins = _coerce_float(
+            raw_win.get("window_minutes")
+            if raw_win.get("window_minutes") is not None
+            else raw_win.get("windowDurationMins")
+        )
+        if mins is not None:
+            win_sec = mins * 60.0
+
+    reset_at = _normalize_codex_reset_at(
+        raw_win.get("reset_at") if raw_win.get("reset_at") is not None else raw_win.get("resetsAt"),
+        raw_win.get("reset_after_seconds")
+        if raw_win.get("reset_after_seconds") is not None
+        else raw_win.get("resetAfterSeconds"),
+        now_dt=now_dt,
+    )
+    window = force_window or _classify_codex_window(window_seconds=win_sec, slot_name=slot_name)
+    if window == "5h":
+        disp = "5-Hour Window"
+    elif window == "1w":
+        disp = "1-Week Window"
+    elif win_sec and win_sec > 0:
+        hrs = round(win_sec / 3600.0, 1)
+        disp = f"{hrs:g}h Window"
+    else:
+        disp = f"{slot_name.title()} Window"
+    return {
+        "bucket_id": f"{group_name.lower().replace(' ', '_')}_{slot_name}",
+        "display_name": disp,
+        "group_name": group_name,
+        "remaining_pct": rem_pct,
+        "used_pct": used_pct,
+        "reset_at": reset_at,
+        "description": "",
+        "disabled": False,
+        "window": window,
+        "window_locked": True,
+        "source": source,
+    }
+
+
+def _extract_codex_credits(raw_credits: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_credits, dict):
+        return None
+    has_credits = _coerce_bool(
+        raw_credits.get("has_credits")
+        if raw_credits.get("has_credits") is not None
+        else raw_credits.get("hasCredits")
+    )
+    unlimited = _coerce_bool(raw_credits.get("unlimited"))
+    balance = _coerce_float(raw_credits.get("balance"))
+    if not has_credits and not unlimited and balance is None:
+        return None
+    credits_list: list[dict[str, Any]] = []
+    if balance is not None:
+        credits_list.append({
+            "type": "CODEX_CREDITS",
+            "amount": round(balance, 2),
+        })
+    return {
+        "credits_remaining": round(balance, 2) if balance is not None else None,
+        "credits": credits_list,
+        "unlimited": unlimited,
+    }
+
+
+def _extract_codex_headers(
+    headers: dict[str, str],
+    *,
+    ep_short: str,
+    now_dt: datetime,
+) -> dict[str, Any]:
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items() if k}
+    out: dict[str, Any] = {}
+    groups_buckets: list[dict[str, Any]] = []
+
+    for slot in ("primary", "secondary"):
+        used = _coerce_float(lowered.get(f"x-codex-{slot}-used-percent"))
+        if used is None:
+            continue
+        raw_win = {
+            "used_percent": used,
+            "window_minutes": lowered.get(f"x-codex-{slot}-window-minutes"),
+            "reset_at": lowered.get(f"x-codex-{slot}-reset-at"),
+            "reset_after_seconds": lowered.get(f"x-codex-{slot}-reset-after-seconds"),
+        }
+        b = _build_codex_window_bucket(
+            raw_win,
+            group_name="Codex",
+            slot_name=slot,
+            source=ep_short,
+            now_dt=now_dt,
+        )
+        if b is not None:
+            groups_buckets.append(b)
+
+    if groups_buckets:
+        out["groups"] = [{"group_name": "Codex", "buckets": groups_buckets}]
+
+    plan_type = lowered.get("x-codex-plan-type", "")
+    credits_info = _extract_codex_credits({
+        "has_credits": lowered.get("x-codex-credits-has-credits"),
+        "unlimited": lowered.get("x-codex-credits-unlimited"),
+        "balance": lowered.get("x-codex-credits-balance"),
+    })
+    if plan_type or credits_info:
+        tier: dict[str, Any] = {}
+        if plan_type:
+            tier["id"] = plan_type
+            tier["name"] = _format_codex_plan_name(plan_type)
+        if credits_info:
+            if credits_info["credits_remaining"] is not None:
+                tier["credits_remaining"] = credits_info["credits_remaining"]
+            if credits_info["credits"]:
+                tier["credits"] = credits_info["credits"]
+            if credits_info.get("unlimited"):
+                tier["description"] = "Unlimited credits"
+        if tier:
+            out["tier"] = tier
+    return out
+
+
+def extract_codex_quota(
+    endpoint: str,
+    body: dict[str, Any] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+    now_ts: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Normalize Codex/WHAM usage payloads, WebSocket rateLimits, or x-codex-* headers."""
+    now_dt = (now_ts or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    ep_short = (endpoint or "").strip().split("?")[0].rstrip("/").split("/")[-1] or "codex"
+    result: dict[str, Any] = {
+        "source": ep_short,
+        "captured_at": now_dt.isoformat(),
+    }
+
+    groups: list[dict[str, Any]] = []
+    models: list[dict[str, Any]] = []
+    tier: dict[str, Any] = {}
+
+    if isinstance(body, dict):
+        # Support both WHAM REST (/backend-api/wham/usage) and app-server rateLimits objects
+        rl = body.get("rate_limit") or body.get("rateLimits")
+        if isinstance(rl, dict):
+            codex_buckets: list[dict[str, Any]] = []
+            for slot, keys in (
+                ("primary", ("primary_window", "primary")),
+                ("secondary", ("secondary_window", "secondary")),
+            ):
+                for k in keys:
+                    if isinstance(rl.get(k), dict):
+                        b = _build_codex_window_bucket(
+                            rl[k],
+                            group_name="Codex",
+                            slot_name=slot,
+                            source=ep_short,
+                            now_dt=now_dt,
+                        )
+                        if b is not None:
+                            codex_buckets.append(b)
+                        break
+            if codex_buckets:
+                groups.append({"group_name": "Codex", "buckets": codex_buckets})
+
+        cr = body.get("code_review_rate_limit")
+        if isinstance(cr, dict):
+            cr_buckets: list[dict[str, Any]] = []
+            for slot, keys in (
+                ("primary", ("primary_window", "primary")),
+                ("secondary", ("secondary_window", "secondary")),
+            ):
+                for k in keys:
+                    if isinstance(cr.get(k), dict):
+                        b = _build_codex_window_bucket(
+                            cr[k],
+                            group_name="Code Review",
+                            slot_name=slot,
+                            source=ep_short,
+                            now_dt=now_dt,
+                            force_window="code_review",
+                        )
+                        if b is not None:
+                            cr_buckets.append(b)
+                        break
+            if cr_buckets:
+                groups.append({"group_name": "Code Review", "buckets": cr_buckets})
+
+        addl = body.get("additional_rate_limits") or body.get("additionalRateLimits")
+        if isinstance(addl, list):
+            for entry in addl:
+                if not isinstance(entry, dict):
+                    continue
+                lname = str(
+                    entry.get("limit_name")
+                    or entry.get("limitName")
+                    or entry.get("metered_feature")
+                    or "Additional"
+                ).strip()
+                sub_rl = entry.get("rate_limit") or entry.get("rateLimits")
+                if not isinstance(sub_rl, dict):
+                    continue
+                sub_buckets: list[dict[str, Any]] = []
+                for slot, keys in (
+                    ("primary", ("primary_window", "primary")),
+                    ("secondary", ("secondary_window", "secondary")),
+                ):
+                    for k in keys:
+                        if isinstance(sub_rl.get(k), dict):
+                            b = _build_codex_window_bucket(
+                                sub_rl[k],
+                                group_name=lname,
+                                slot_name=slot,
+                                source=ep_short,
+                                now_dt=now_dt,
+                                force_window=f"addl_{slot}",
+                            )
+                            if b is not None:
+                                sub_buckets.append(b)
+                                models.append({
+                                    "model_id": f"{lname}:{slot}",
+                                    "display_name": f"{lname} ({b['display_name']})",
+                                    "remaining_pct": b["remaining_pct"],
+                                    "used_pct": b["used_pct"],
+                                    "reset_at": b["reset_at"],
+                                    "window": _classify_codex_window(
+                                        window_seconds=_coerce_float(sub_rl[k].get("limit_window_seconds")),
+                                        slot_name=slot,
+                                    ),
+                                    "source": ep_short,
+                                })
+                            break
+                if sub_buckets:
+                    groups.append({"group_name": lname, "buckets": sub_buckets})
+
+        plan_type = str(
+            body.get("plan_type")
+            or body.get("planType")
+            or (rl.get("plan_type") if isinstance(rl, dict) else "")
+            or (rl.get("planType") if isinstance(rl, dict) else "")
+            or ""
+        ).strip()
+        if not plan_type and isinstance(body.get("accounts"), dict):
+            for acc in body["accounts"].values():
+                if isinstance(acc, dict):
+                    ent = acc.get("entitlement")
+                    if isinstance(ent, dict) and ent.get("subscription_plan"):
+                        plan_type = str(ent["subscription_plan"]).strip()
+                        break
+        if plan_type:
+            tier["id"] = plan_type
+            tier["name"] = _format_codex_plan_name(plan_type)
+
+        acct_id = str(body.get("account_id") or "").strip()
+        if acct_id:
+            tier["project"] = acct_id
+
+        credits_raw = body.get("credits")
+        if credits_raw is None and isinstance(rl, dict):
+            credits_raw = rl.get("credits")
+        credits_info = _extract_codex_credits(credits_raw)
+        if credits_info:
+            if credits_info["credits_remaining"] is not None:
+                tier["credits_remaining"] = credits_info["credits_remaining"]
+            if credits_info["credits"]:
+                tier["credits"] = credits_info["credits"]
+            if credits_info.get("unlimited"):
+                tier["description"] = "Unlimited credits"
+
+    if headers:
+        hdr_extracted = _extract_codex_headers(headers, ep_short=ep_short, now_dt=now_dt)
+        if not groups and isinstance(hdr_extracted.get("groups"), list):
+            groups = hdr_extracted["groups"]
+        if isinstance(hdr_extracted.get("tier"), dict):
+            for k, v in hdr_extracted["tier"].items():
+                if k not in tier and v not in ("", None, []):
+                    tier[k] = v
+
+    if groups:
+        result["groups"] = groups
+    if models:
+        result["models"] = models
+    if tier:
+        result["tier"] = tier
+
+    if len(result) <= 2:
+        return None
+    return result
+
+
+def load_codex_quota_state(mitm_dir: Path) -> dict[str, Any]:
+    return load_quota_state(mitm_dir, state_filename=CODEX_QUOTA_STATE_FILENAME)
+
+
+def save_codex_quota_state(mitm_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
+    return save_quota_state(
+        mitm_dir,
+        state,
+        state_filename=CODEX_QUOTA_STATE_FILENAME,
+        history_filename=CODEX_QUOTA_HISTORY_FILENAME,
+    )
+
+
+def load_codex_quota_auth(mitm_dir: Path) -> dict[str, Any]:
+    return load_quota_auth(mitm_dir, auth_filename=CODEX_QUOTA_AUTH_FILENAME)
+
+
+def save_codex_quota_auth(mitm_dir: Path, auth_patch: dict[str, Any]) -> dict[str, Any]:
+    return save_quota_auth(
+        mitm_dir,
+        auth_patch,
+        auth_filename=CODEX_QUOTA_AUTH_FILENAME,
+        extra_keys=("chatgpt_account_id", "cookie"),
+    )
+
+
+def record_codex_quota_history(
+    mitm_dir: Path,
+    state: dict[str, Any],
+    *,
+    min_interval_seconds: float = 300.0,
+) -> bool:
+    return record_quota_history(
+        mitm_dir,
+        state,
+        min_interval_seconds=min_interval_seconds,
+        history_filename=CODEX_QUOTA_HISTORY_FILENAME,
+    )
+
+
+def load_codex_quota_history(mitm_dir: Path, *, limit: int = 240) -> list[dict[str, Any]]:
+    return load_quota_history(
+        mitm_dir,
+        limit=limit,
+        history_filename=CODEX_QUOTA_HISTORY_FILENAME,
+    )
+
+
+def refresh_codex_quota(
+    mitm_dir: Path,
+    *,
+    timeout: float = 6.0,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """Actively query Codex WHAM usage/account endpoints using cached MITM auth context."""
+    auth = load_codex_quota_auth(mitm_dir)
+    host = str(auth.get("host") or "").strip() or "chatgpt.com"
+    authorization = str(auth.get("authorization") or "").strip()
+    cookie = str(auth.get("cookie") or "").strip()
+    if not authorization and not cookie:
+        return {
+            "ok": False,
+            "reason": "no_auth",
+            "error": "No captured Codex auth context yet; send a Codex request in IDE first.",
+        }
+
+    state = load_codex_quota_state(mitm_dir)
+    endpoints_map = auth.get("endpoints") if isinstance(auth.get("endpoints"), dict) else {}
+    candidate_paths: list[str] = []
+    for key, default_path in (
+        ("wham_usage", "/backend-api/wham/usage"),
+        ("wham_accounts", "/backend-api/wham/accounts/check"),
+    ):
+        p = str(endpoints_map.get(key) or default_path).strip()
+        if not p.startswith("/"):
+            p = "/" + p
+        if p not in candidate_paths:
+            candidate_paths.append(p)
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if authorization:
+        headers["Authorization"] = authorization
+    if cookie:
+        headers["Cookie"] = cookie
+    if auth.get("chatgpt_account_id"):
+        headers["chatgpt-account-id"] = str(auth["chatgpt_account_id"])
+    if auth.get("user_agent"):
+        headers["User-Agent"] = str(auth["user_agent"])
+
+    http_opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    refreshed: list[str] = []
+    last_error = ""
+    any_updated = False
+
+    for ep_path in candidate_paths:
+        url = f"https://{host}{ep_path}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with http_opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", errors="replace")
+                resp_headers = dict(getattr(resp, "headers", {}) or {})
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code} from {ep_path}"
+            continue
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+
+        if status < 200 or status >= 300:
+            last_error = f"HTTP {status} from {ep_path}"
+            continue
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            last_error = f"Invalid JSON from {ep_path}"
+            continue
+
+        if not isinstance(data, dict):
+            continue
+
+        extracted = extract_codex_quota(ep_path, data, headers=resp_headers)
+        if extracted:
+            state = merge_quota_state(state, extracted)
+            any_updated = True
+            refreshed.append(ep_path)
+
+    if any_updated:
+        save_codex_quota_state(mitm_dir, state)
+        return {
+            "ok": True,
+            "quota": state,
+            "refreshed_endpoints": refreshed,
+        }
+
+    return {
+        "ok": False,
+        "reason": "upstream_failed",
+        "error": last_error or "Codex quota endpoints returned no quota data.",
+    }
+
 

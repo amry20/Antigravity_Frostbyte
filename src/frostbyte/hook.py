@@ -143,8 +143,19 @@ _INTERACTIVE_FLAG_RE = re.compile(
 
 
 def _valid_session_id(payload: dict[str, Any]) -> str:
-    conv_id = str(payload.get("conversationId", "")).strip()
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
+
+
+_CODEX_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "exec_command", "shell_command"})
+
+
+def _is_codex_hook_payload(payload: dict[str, Any]) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if "toolCall" in payload or "hookEventName" in payload:
+        return False
+    return "hook_event_name" in payload or ("tool_name" in payload and "tool_input" in payload)
 
 
 def _normalize_path(raw_path: str) -> str:
@@ -1000,6 +1011,62 @@ def _check_shell_read_bypass(cfg: Config, cmd: str, cwd: str = "") -> dict[str, 
     return None
 
 
+def _process_codex_pre_tool_use(
+    payload: dict[str, Any],
+    *,
+    config: Config,
+    runner_prefix: str | None = None,
+) -> dict[str, Any]:
+    event_name = str(payload.get("hook_event_name") or "").strip()
+    if event_name and event_name != "PreToolUse":
+        return {}
+    raw_tool_name = str(payload.get("tool_name") or "").strip()
+    tool_input = payload.get("tool_input")
+    if not raw_tool_name or not isinstance(tool_input, dict):
+        return {}
+
+    is_shell = raw_tool_name.lower() in _CODEX_SHELL_TOOL_NAMES
+    cmd_key = "command" if "command" in tool_input else ("cmd" if "cmd" in tool_input else "command")
+    if is_shell:
+        cmd_val = str(tool_input.get(cmd_key) or "")
+        cwd_val = str(tool_input.get("workdir") or payload.get("cwd") or "")
+        mapped_name = "run_command"
+        mapped_args: dict[str, Any] = {"CommandLine": cmd_val}
+        if cwd_val:
+            mapped_args["Cwd"] = cwd_val
+    else:
+        mapped_name = raw_tool_name
+        mapped_args = dict(tool_input)
+
+    inner_payload: dict[str, Any] = {
+        "hookEventName": "PreToolUse",
+        "conversationId": str(payload.get("session_id") or ""),
+        "toolCall": {"name": mapped_name, "args": mapped_args},
+    }
+    res = process_hook_payload(inner_payload, config=config, runner_prefix=runner_prefix)
+    decision = res.get("decision")
+    if decision == "deny":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": str(res.get("reason") or "Blocked by frostbyte guard."),
+            }
+        }
+    overwrite = res.get("overwrite")
+    if is_shell and isinstance(overwrite, dict) and isinstance(overwrite.get("CommandLine"), str):
+        updated_input = dict(tool_input)
+        updated_input[cmd_key] = overwrite["CommandLine"]
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": updated_input,
+            }
+        }
+    return {}
+
+
 def process_hook_payload(
     payload: dict[str, Any],
     *,
@@ -1008,6 +1075,10 @@ def process_hook_payload(
 ) -> dict[str, Any]:
     """Evaluate a PreToolUse JSON payload and return a compliant hook decision."""
     cfg = config or Config.from_env()
+    if _is_codex_hook_payload(payload):
+        if cfg.bypass:
+            return {}
+        return _process_codex_pre_tool_use(payload, config=cfg, runner_prefix=runner_prefix)
     if cfg.bypass:
         return {"decision": "allow"}
 
@@ -1312,6 +1383,13 @@ def handle_session_start(
             f"{snapshot}\n{reminder}",
             max_bytes=SNAPSHOT_BYTE_CAP,
         )
+        if _is_codex_hook_payload(payload or {}):
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": combined,
+                }
+            }
         return {
             "injectSteps": [
                 {

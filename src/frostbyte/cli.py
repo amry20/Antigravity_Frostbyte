@@ -16,8 +16,11 @@ from .hook import main as hook_main
 from .supervisor import run_supervisor
 from .ledger import SavingsLedger, format_stats_report
 from .plugin_installer import (
+    default_codex_home,
     default_plugin_target_dir,
+    install_codex_integration,
     install_plugin,
+    validate_codex_integration,
     validate_plugin_dir,
 )
 from .refs import find_references
@@ -110,9 +113,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("flush", help="Clear cached command outputs")
 
-    p_install = sub.add_parser("install-plugin", help="Install frostbyte plugin to ~/.gemini/config/plugins/frostbyte")
-    p_install.add_argument("--target", help="Custom plugin destination directory")
-    p_install.add_argument("--no-mcp", action="store_true", help="Skip registering frostbyte in mcp_config.json")
+    p_install = sub.add_parser("install-plugin", help="Install frostbyte plugin for Antigravity and/or OpenAI Codex")
+    p_install.add_argument("--target", help="Custom Antigravity plugin destination directory")
+    p_install.add_argument("--no-mcp", action="store_true", help="Skip registering frostbyte MCP server")
+    p_install.add_argument("--codex", action="store_true", help="Install Codex integration (~/.codex) only")
+    p_install.add_argument("--all", action="store_true", help="Install both Antigravity and OpenAI Codex integrations")
 
     sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
 
@@ -404,18 +409,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "install-plugin":
-        target = Path(args.target).expanduser() if args.target else None
-        dest = install_plugin(target_dir=target)
-        issues = validate_plugin_dir(dest)
-        if issues:
-            sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
-            return 1
-        sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
-        if not getattr(args, "no_mcp", False):
-            from .plugin_installer import install_mcp_config
+        only_codex = bool(getattr(args, "codex", False)) and not bool(getattr(args, "all", False))
+        do_antigravity = not only_codex
+        do_codex = bool(getattr(args, "codex", False)) or bool(getattr(args, "all", False))
+        if do_antigravity:
+            target = Path(args.target).expanduser() if args.target else None
+            dest = install_plugin(target_dir=target)
+            issues = validate_plugin_dir(dest)
+            if issues:
+                sys.stderr.write("Plugin validation errors:\n" + "\n".join(f"- {i}" for i in issues) + "\n")
+                return 1
+            sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
+            if not getattr(args, "no_mcp", False):
+                from .plugin_installer import install_mcp_config
 
-            mcp_path = install_mcp_config()
-            sys.stdout.write(f"Registered frostbyte MCP server in {mcp_path}\n")
+                mcp_path = install_mcp_config()
+                sys.stdout.write(f"Registered frostbyte MCP server in {mcp_path}\n")
+        if do_codex:
+            res = install_codex_integration(enable_mcp=not getattr(args, "no_mcp", False))
+            c_issues = validate_codex_integration(require_mcp=not getattr(args, "no_mcp", False))
+            if c_issues:
+                sys.stderr.write("Codex integration errors:\n" + "\n".join(f"- {i}" for i in c_issues) + "\n")
+                return 1
+            sys.stdout.write(
+                f"Installed frostbyte Codex integration to {res['codex_dir']} "
+                f"(hooks={res['hooks_path']}, mcp+plugin={res['config_path']})\n"
+            )
         return 0
 
     if args.subcommand == "checks":
@@ -455,6 +474,9 @@ def main(argv: list[str] | None = None) -> int:
         target = default_plugin_target_dir()
         installed = target.is_dir()
         issues = validate_plugin_dir(target, check_sync=True) if installed else ["Plugin not yet installed"]
+        codex_dir = default_codex_home()
+        codex_installed = (codex_dir / "plugins" / "frostbyte").is_dir()
+        codex_issues = validate_codex_integration(codex_dir) if codex_installed else ["Codex integration not yet installed"]
         report = {
             "version": __version__,
             "python": sys.version.split()[0],
@@ -464,6 +486,9 @@ def main(argv: list[str] | None = None) -> int:
             "plugin_target": str(target),
             "plugin_installed": installed,
             "plugin_issues": issues,
+            "codex_home": str(codex_dir),
+            "codex_installed": codex_installed,
+            "codex_issues": codex_issues,
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
         return 0

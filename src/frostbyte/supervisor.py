@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 from threading import Event, Thread
@@ -146,6 +147,98 @@ def _is_process_running(exe_name: str) -> bool:
         return False
 
 
+def build_combined_ca_bundle(mitm_dir: Path) -> Path | None:
+    """Create a PEM CA bundle combining FrostByte's MITM CA with system root CAs.
+
+    Native clients such as OpenAI's ``codex.exe`` ignore ``NODE_EXTRA_CA_CERTS``
+    and read ``CODEX_CA_CERTIFICATE`` / ``SSL_CERT_FILE`` instead, which replace
+    the system trust store. Combining system roots with ``mitmproxy-ca-cert.pem``
+    keeps both MITM-intercepted and direct/NO_PROXY HTTPS hosts trusted.
+    """
+    mitm_ca = mitm_dir / "mitmproxy-ca-cert.pem"
+    if not mitm_ca.is_file():
+        return None
+    mitm_pem = mitm_ca.read_text(encoding="utf-8", errors="replace").strip()
+    if not mitm_pem:
+        return None
+
+    pems: list[str] = [mitm_pem]
+    seen: set[str] = {mitm_pem}
+
+    enum_certs = getattr(ssl, "enum_certificates", None)
+    der_to_pem = getattr(ssl, "DER_cert_to_PEM_cert", None)
+    if callable(enum_certs) and callable(der_to_pem):
+        for store in ("ROOT", "CA"):
+            try:
+                for cert_bytes, enc_type, _trust in enum_certs(store):
+                    if enc_type == "x509_asn":
+                        pem = der_to_pem(cert_bytes).strip()
+                        if pem and pem not in seen:
+                            seen.add(pem)
+                            pems.append(pem)
+            except Exception:
+                continue
+    else:
+        default_ca = ssl.get_default_verify_paths().cafile
+        candidates = [
+            default_ca,
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            cand_path = Path(cand)
+            if cand_path.is_file():
+                try:
+                    text = cand_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if text:
+                    pems.append(text)
+                    break
+
+    bundle_path = mitm_dir / "frostbyte-ca-bundle.pem"
+    content = "\n".join(pems) + "\n"
+    try:
+        if bundle_path.is_file() and bundle_path.read_text(encoding="utf-8", errors="replace") == content:
+            return bundle_path
+    except OSError:
+        pass
+    bundle_path.write_text(content, encoding="utf-8")
+    return bundle_path
+
+
+def apply_mitm_proxy_env(
+    env: dict[str, str],
+    *,
+    host: str,
+    mitm_port: int,
+    mitm_dir: Path,
+) -> dict[str, str]:
+    """Populate proxy and CA trust environment variables for IDE and Codex child processes."""
+    env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
+    env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
+    no_proxy_hosts = (
+        "localhost,127.0.0.1,"
+        "github.com,*.github.com,"
+        "gitlab.com,*.gitlab.com,"
+        "bitbucket.org,*.bitbucket.org"
+    )
+    existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    merged_no_proxy = f"{existing_no_proxy},{no_proxy_hosts}" if existing_no_proxy else no_proxy_hosts
+    env["NO_PROXY"] = merged_no_proxy
+    env["no_proxy"] = merged_no_proxy
+    mitm_ca = mitm_dir / "mitmproxy-ca-cert.pem"
+    env["NODE_EXTRA_CA_CERTS"] = str(mitm_ca)
+    ca_bundle = build_combined_ca_bundle(mitm_dir) or mitm_ca
+    env["CODEX_CA_CERTIFICATE"] = str(ca_bundle)
+    env["SSL_CERT_FILE"] = str(ca_bundle)
+    env["REQUESTS_CA_BUNDLE"] = str(ca_bundle)
+    return env
+
+
 def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -257,7 +350,7 @@ def run_supervisor(
                     "--set",
                     "termlog_verbosity=warn",
                     "--allow-hosts",
-                    r"(.*\.)?googleapis\.com",
+                    r"(.*\.)?(googleapis\.com|openai\.com|chatgpt\.com)",
                 ]
                 kwargs: dict[str, object] = {
                     "stdin": subprocess.DEVNULL,
@@ -307,19 +400,7 @@ def run_supervisor(
                     env = os.environ.copy()
                     mitm_listening = _is_port_open(host, mitm_port)
                     if mitm_listening:
-                        env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
-                        env["HTTP_PROXY"] = f"http://{host}:{mitm_port}"
-                        no_proxy_hosts = (
-                            "localhost,127.0.0.1,"
-                            "github.com,*.github.com,"
-                            "gitlab.com,*.gitlab.com,"
-                            "bitbucket.org,*.bitbucket.org"
-                        )
-                        existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
-                        merged_no_proxy = f"{existing_no_proxy},{no_proxy_hosts}" if existing_no_proxy else no_proxy_hosts
-                        env["NO_PROXY"] = merged_no_proxy
-                        env["no_proxy"] = merged_no_proxy
-                        env["NODE_EXTRA_CA_CERTS"] = str(mitm_dir / "mitmproxy-ca-cert.pem")
+                        apply_mitm_proxy_env(env, host=host, mitm_port=mitm_port, mitm_dir=mitm_dir)
                     ide_kwargs: dict[str, object] = {
                         "env": env,
                         "stdin": subprocess.DEVNULL,

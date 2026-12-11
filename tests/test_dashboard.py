@@ -851,6 +851,155 @@ class TestDashboard(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_provider_breakdown_gemini_vs_codex(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            cfg, mitm_dir = self._seed_data(Path(tmp_str))
+            with (mitm_dir / "ledger.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({
+                        "ts": "2026-12-10T09:17:30Z",
+                        "host": "chatgpt.com",
+                        "path": "/backend-api/codex/responses",
+                        "messages": 225,
+                        "boundary": 217,
+                        "fresh": True,
+                        "extended": False,
+                        "raw_chars": 400000,
+                        "out_chars": 280000,
+                    })
+                    + "\n"
+                )
+            with (mitm_dir / "usage.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({
+                        "ts": "2026-12-10T09:17:34Z",
+                        "host": "chatgpt.com",
+                        "path": "/backend-api/codex/responses",
+                        "model": "gpt-6.2-sol",
+                        "messages": 225,
+                        "status_code": 200,
+                        "elapsed_ms": 3344,
+                        "turn_kind": "reasoning",
+                        "prompt_tokens": 80000,
+                        "cached_tokens": 72000,
+                        "candidates_tokens": 200,
+                        "thoughts_tokens": 100,
+                        "output_tokens": 300,
+                        "total_tokens": 80300,
+                    })
+                    + "\n"
+                )
+
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            by_prov = metrics["mitm"]["by_provider"]
+            self.assertIn("gemini", by_prov)
+            self.assertIn("codex", by_prov)
+
+            codex = by_prov["codex"]
+            self.assertEqual(codex["requests"], 1)
+            self.assertEqual(codex["chars_saved"], 120000)
+            self.assertEqual(codex["est_tokens_saved"], 30000)
+            self.assertEqual(codex["turns"], 1)
+            self.assertEqual(codex["main_turns"], 1)
+            self.assertEqual(codex["prompt_tokens"], 80000)
+            self.assertEqual(codex["cached_tokens"], 72000)
+            self.assertEqual(codex["uncached_tokens"], 8000)
+            self.assertEqual(codex["output_tokens"], 300)
+            self.assertEqual(codex["cache_hit_pct"], 90.0)
+            self.assertEqual(codex["models"], ["gpt-6.2-sol"])
+
+            gemini = by_prov["gemini"]
+            self.assertEqual(gemini["requests"], 1)
+            self.assertEqual(gemini["chars_saved"], 32000)
+            self.assertGreaterEqual(gemini["turns"], 2)
+            self.assertIn("gemini-4-hydrogen", gemini["models"])
+
+            self.assertEqual(metrics["mitm"]["recent"][0]["provider"], "codex")
+            self.assertEqual(metrics["mitm"]["output_usage"]["recent"][0]["provider"], "codex")
+
+            html = render_dashboard_html()
+            self.assertIn("prov-gemini-mitm", html)
+            self.assertIn("prov-codex-mitm", html)
+            self.assertIn("u-prov-gemini", html)
+            self.assertIn("u-prov-codex", html)
+            self.assertIn("setUsageProvider", html)
+
+    def test_codex_llm_helper_dropdown_and_shaping_api(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        html = render_dashboard_html()
+        for expected in (
+            'id="cfg-codex-chain-enabled"',
+            'id="cfg-codex-chain-llm-enabled"',
+            'id="cfg-codex-chain-summary-model"',
+            'id="cfg-codex-chain-summary-custom"',
+            'id="cfg-codex-chain-token-threshold"',
+            'id="cfg-codex-chain-min-turns"',
+            'value="gpt-5.4-mini"',
+            'value="gpt-5.1-codex-mini"',
+            'value="gpt-4.1-mini"',
+            'value="gpt-6-luna"',
+            'value="__custom__"',
+        ):
+            self.assertIn(expected, html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, mitm_dir = self._seed_data(Path(tmp))
+            handler = make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_port
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps(
+                        {
+                            "codex_chain_reset_enabled": True,
+                            "codex_chain_reset_llm_enabled": False,
+                            "codex_chain_reset_summary_model": "gpt-5.1-codex-mini",
+                            "codex_chain_reset_token_threshold": 95000,
+                            "codex_chain_reset_min_delta_turns": 16,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    sc = body["shaping_config"]
+                    self.assertTrue(sc["codex_chain_reset_enabled"])
+                    self.assertFalse(sc["codex_chain_reset_llm_enabled"])
+                    self.assertEqual(sc["codex_chain_reset_summary_model"], "gpt-5.1-codex-mini")
+                    self.assertEqual(sc["codex_chain_reset_token_threshold"], 95000)
+                    self.assertEqual(sc["codex_chain_reset_min_delta_turns"], 16)
+
+                bad_model = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"codex_chain_reset_summary_model": "   "}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_model:
+                    urllib.request.urlopen(bad_model, timeout=3)
+                self.assertEqual(ctx_model.exception.code, 400)
+
+                bad_thresh = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"codex_chain_reset_token_threshold": 5000}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_thresh:
+                    urllib.request.urlopen(bad_thresh, timeout=3)
+                self.assertEqual(ctx_thresh.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

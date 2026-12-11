@@ -1333,14 +1333,20 @@ class PrefixRewriter:
             )
 
         target = _find_compaction_target(contents, compact_keep_recent_turns)
-        if target == 0 and not is_fresh_user_text_turn(contents[-1]):
+        if target == 0:
+            trailing_fresh_user = is_fresh_user_text_turn(contents[-1])
+            search_end = n - 2 if trailing_fresh_user else n - 1
             last_user_idx = prev_k
-            for u_idx in range(n - 1, prev_k - 1, -1):
+            for u_idx in range(search_end, prev_k - 1, -1):
                 if is_fresh_user_text_turn(contents[u_idx]):
                     last_user_idx = u_idx
                     break
-            active_len = n - last_user_idx
-            if (compact_keep_recent_turns == 0 and best is not None) or active_len >= 12:
+            active_len = (search_end + 1) - last_user_idx
+            if (
+                (compact_keep_recent_turns == 0 and best is not None)
+                or active_len >= 12
+                or (trailing_fresh_user and _all_tool_calls_balanced(contents[:-1]))
+            ):
                 valid_boundaries = [
                     idx
                     for idx in range(n - 2, prev_k, -1)

@@ -84,7 +84,9 @@ def extract_usage_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None
                     has_thought = True
 
     if not isinstance(usage, dict) and not finish_reason and not has_fc and not has_thought:
-        return None
+        from .codex_adapter import extract_openai_usage
+
+        return extract_openai_usage(payload)
 
     u = usage if isinstance(usage, dict) else {}
     prompt_tokens = _int_or_zero(u.get("promptTokenCount"))
@@ -127,6 +129,9 @@ class SSEUsageCollector:
         self._buf = ""
         self.response_bytes = 0
         self.chunks = 0
+        self.response_id = ""
+        self.output_items: list[dict[str, Any]] = []
+        self._streamed_output_items: list[dict[str, Any]] = []
         self.usage: dict[str, Any] = {
             "prompt_tokens": 0,
             "cached_tokens": 0,
@@ -176,6 +181,22 @@ class SSEUsageCollector:
         except ValueError:
             return
         if isinstance(obj, dict):
+            ev_type = str(obj.get("type") or "").strip().lower()
+            if ev_type == "response.output_item.done" and isinstance(obj.get("item"), dict):
+                self._streamed_output_items.append(obj["item"])
+            resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+            rid = resp_obj.get("id")
+            if isinstance(rid, str) and rid.strip():
+                self.response_id = rid.strip()
+            out_list = resp_obj.get("output")
+            if isinstance(out_list, list) and out_list:
+                self.output_items = [it for it in out_list if isinstance(it, dict)]
+            elif not self.output_items and self._streamed_output_items and ev_type in {
+                "response.completed",
+                "response.done",
+                "response.incomplete",
+            }:
+                self.output_items = list(self._streamed_output_items)
             self._merge(extract_usage_from_payload(obj))
 
     def feed(self, chunk: bytes) -> bytes:
@@ -231,6 +252,13 @@ class SSEUsageCollector:
             except ValueError:
                 obj = None
             if isinstance(obj, dict):
+                resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+                rid = resp_obj.get("id")
+                if isinstance(rid, str) and rid.strip():
+                    self.response_id = rid.strip()
+                out_list = resp_obj.get("output")
+                if isinstance(out_list, list) and out_list:
+                    self.output_items = [it for it in out_list if isinstance(it, dict)]
                 self._merge(extract_usage_from_payload(obj))
                 return self.summary()
 

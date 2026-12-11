@@ -13,17 +13,24 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .codex_chain_compactor import CHAIN_STATE_FILENAME as CODEX_CHAIN_STATE_FILENAME
 from .config import Config
 from .context_store import ContextStore
 from .ledger import SavingsLedger, estimate_cached_cost_usd
 from .mitm_telemetry import is_ide_helper_turn, load_quota_state, load_shaping_config, save_shaping_config
 from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
-from .prompt_inspector import load_prompt_catalog
+from .prompt_inspector import load_codex_prompt_catalog, load_prompt_catalog
 from .quota_tracker import (
+    CODEX_QUOTA_HISTORY_FILENAME,
     is_quota_stale,
+    load_codex_quota_auth,
+    load_codex_quota_history,
+    load_codex_quota_state,
     load_quota_auth,
     load_quota_history,
+    record_codex_quota_history,
     refresh_antigravity_quota,
+    refresh_codex_quota,
     summarize_quota_history,
 )
 
@@ -38,7 +45,54 @@ def _is_port_open(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
-from .state_store import read_jsonl as _read_jsonl, read_tail_lines as _read_tail_lines
+from .state_store import read_json_dict as _read_json_dict, read_jsonl as _read_jsonl, read_tail_lines as _read_tail_lines
+
+
+def _detect_provider(host: str = "", path: str = "", model: str = "") -> str:
+    """Classify an MITM/usage event into 'codex' or 'gemini'."""
+    h = (host or "").lower()
+    p = (path or "").lower()
+    m = (model or "").lower().removeprefix("models/")
+    if (
+        "chatgpt.com" in h
+        or "openai.com" in h
+        or "/codex/" in p
+        or m.startswith(("gpt-", "o1", "o3", "o4", "codex"))
+    ):
+        return "codex"
+    return "gemini"
+
+
+def _empty_provider_bucket() -> dict[str, Any]:
+    return {
+        "requests": 0,
+        "rewrites": 0,
+        "tail_rewrites": 0,
+        "compactions": 0,
+        "frozen_hits": 0,
+        "raw_chars": 0,
+        "out_chars": 0,
+        "tail_raw_chars": 0,
+        "tail_out_chars": 0,
+        "chars_saved": 0,
+        "frozen_chars_saved": 0,
+        "est_tokens_saved": 0,
+        "turns": 0,
+        "main_turns": 0,
+        "helper_turns": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "uncached_tokens": 0,
+        "candidates_tokens": 0,
+        "thoughts_tokens": 0,
+        "output_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "main_prompt_tokens": 0,
+        "main_cached_tokens": 0,
+        "main_uncached_tokens": 0,
+        "main_cache_hit_pct": 0.0,
+        "models": [],
+    }
 
 
 def collect_metrics(
@@ -55,6 +109,32 @@ def collect_metrics(
 
     m_dir = mitm_dir or (config.data_dir / "mitm")
     mitm_events = _read_jsonl(m_dir / "ledger.jsonl")
+    by_provider: dict[str, dict[str, Any]] = {
+        "gemini": _empty_provider_bucket(),
+        "codex": _empty_provider_bucket(),
+    }
+    provider_models: dict[str, set[str]] = {"gemini": set(), "codex": set()}
+    annotated_mitm: list[dict[str, Any]] = []
+    for ev in mitm_events:
+        prov = _detect_provider(str(ev.get("host", "")), str(ev.get("path", "")))
+        b = by_provider[prov]
+        b["requests"] += 1
+        b["raw_chars"] += int(ev.get("raw_chars", 0))
+        b["out_chars"] += int(ev.get("out_chars", 0))
+        b["tail_raw_chars"] += int(ev.get("tail_raw_chars", 0))
+        b["tail_out_chars"] += int(ev.get("tail_out_chars", 0))
+        if ev.get("boundary", 0) > 0 and not ev.get("fresh") and not ev.get("extended"):
+            b["frozen_hits"] += 1
+        if not ev.get("fresh") and not ev.get("extended"):
+            b["frozen_chars_saved"] += int(ev.get("prefix_saved_chars", 0))
+        if ev.get("fresh") or ev.get("extended"):
+            b["rewrites"] += 1
+        if ev.get("tail_rewritten"):
+            b["tail_rewrites"] += 1
+        if ev.get("compact_fresh") or ev.get("compact_extended"):
+            b["compactions"] += 1
+        annotated_mitm.append({**ev, "provider": prov})
+
     mitm_raw_chars = sum(int(ev.get("raw_chars", 0)) for ev in mitm_events)
     mitm_out_chars = sum(int(ev.get("out_chars", 0)) for ev in mitm_events)
     mitm_tail_raw_chars = sum(int(ev.get("tail_raw_chars", 0)) for ev in mitm_events)
@@ -76,6 +156,26 @@ def collect_metrics(
     mitm_compactions = sum(
         1 for ev in mitm_events if ev.get("compact_fresh") or ev.get("compact_extended")
     )
+    mitm_codex_chain_resets = sum(1 for ev in mitm_events if ev.get("codex_chain_reset"))
+    codex_chain_raw = _read_json_dict(m_dir / CODEX_CHAIN_STATE_FILENAME)
+    codex_chains_summary = {
+        "active_chains": len(codex_chain_raw) if isinstance(codex_chain_raw, dict) else 0,
+        "total_resets": (
+            sum(int(v.get("reset_count", 0)) for v in codex_chain_raw.values() if isinstance(v, dict))
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+        "max_epoch": (
+            max((int(v.get("active_epoch", 0)) for v in codex_chain_raw.values() if isinstance(v, dict)), default=0)
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+        "prewarmed_summaries": (
+            sum(1 for v in codex_chain_raw.values() if isinstance(v, dict) and isinstance(v.get("pending_summary"), dict))
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+    }
     sig_values = [
         int(ev.get("thought_signature_chars", 0))
         for ev in mitm_events
@@ -168,10 +268,32 @@ def collect_metrics(
         if high_thoughts:
             high_thought_turns += 1
 
+        prov = _detect_provider(
+            str(ev.get("host", "")),
+            str(ev.get("path", "")),
+            str(ev.get("model", "")),
+        )
+        pb = by_provider[prov]
+        pb["turns"] += 1
+        pb["prompt_tokens"] += pt
+        pb["cached_tokens"] += ct
+        pb["uncached_tokens"] += uncached
+        pb["candidates_tokens"] += cand
+        pb["thoughts_tokens"] += th
+        pb["output_tokens"] += out_tok
+        mdl_name = str(ev.get("model", "")).removeprefix("models/").strip()
+        if mdl_name:
+            provider_models[prov].add(mdl_name)
+
         if non_main:
             helper_turns += 1
+            pb["helper_turns"] += 1
         else:
             m_turns += 1
+            pb["main_turns"] += 1
+            pb["main_prompt_tokens"] += pt
+            pb["main_cached_tokens"] += ct
+            pb["main_uncached_tokens"] += uncached
             m_prompt += pt
             m_cached += ct
             m_uncached += uncached
@@ -185,6 +307,7 @@ def collect_metrics(
 
         annotated_usage.append({
             **ev,
+            "provider": prov,
             "uncached_tokens": uncached,
             "is_helper": helper,
             "is_checkpoint": is_checkpoint,
@@ -202,7 +325,16 @@ def collect_metrics(
     quota_history = summarize_quota_history(load_quota_history(m_dir), quota_state)
     quota_auth = load_quota_auth(m_dir)
     quota_refresh_available = bool(quota_auth.get("host") and quota_auth.get("authorization"))
+
+    codex_quota_state = load_codex_quota_state(m_dir)
+    if not (m_dir / CODEX_QUOTA_HISTORY_FILENAME).is_file():
+        record_codex_quota_history(m_dir, codex_quota_state)
+    codex_quota_history = summarize_quota_history(load_codex_quota_history(m_dir), codex_quota_state)
+    codex_quota_auth = load_codex_quota_auth(m_dir)
+    codex_quota_refresh_available = bool(codex_quota_auth.get("authorization") or codex_quota_auth.get("cookie"))
+
     prompt_catalog = load_prompt_catalog(m_dir)
+    codex_prompt_catalog = load_codex_prompt_catalog(m_dir)
     prompt_strip_turns = sum(1 for ev in usage_events if int(ev.get("stripped_count", 0)) > 0)
     prompt_strip_chars = sum(int(ev.get("stripped_chars", 0)) for ev in usage_events)
 
@@ -220,6 +352,25 @@ def collect_metrics(
     plugin_dir = default_plugin_target_dir()
     plugin_installed = plugin_dir.is_dir()
     plugin_issues = validate_plugin_dir(plugin_dir, check_sync=True) if plugin_installed else ["Not installed"]
+
+    for prov, pb in by_provider.items():
+        csaved = max(
+            0,
+            pb["raw_chars"] - pb["out_chars"] + pb["tail_raw_chars"] - pb["tail_out_chars"],
+        )
+        pb["chars_saved"] = csaved
+        pb["est_tokens_saved"] = csaved // 4
+        pb["cache_hit_pct"] = (
+            round((pb["cached_tokens"] / pb["prompt_tokens"]) * 100.0, 1)
+            if pb["prompt_tokens"] > 0
+            else 0.0
+        )
+        pb["main_cache_hit_pct"] = (
+            round((pb["main_cached_tokens"] / pb["main_prompt_tokens"]) * 100.0, 1)
+            if pb["main_prompt_tokens"] > 0
+            else 0.0
+        )
+        pb["models"] = sorted(provider_models[prov])
 
     total_tokens_saved = int(cli_summary.get("total_est_tokens_saved", 0)) + mitm_tokens_saved
 
@@ -247,6 +398,8 @@ def collect_metrics(
             "rewrites": mitm_rewrites,
             "tail_rewrites": mitm_tail_rewrites,
             "compactions": mitm_compactions,
+            "codex_chain_resets": mitm_codex_chain_resets,
+            "codex_chains": codex_chains_summary,
             "thought_sig_chars_latest": mitm_thought_sig_chars_latest,
             "thought_sig_chars_max": mitm_thought_sig_chars_max,
             "frozen_hits": mitm_frozen_hits,
@@ -258,13 +411,22 @@ def collect_metrics(
             "chars_saved": mitm_chars_saved,
             "frozen_chars_saved": mitm_frozen_chars_saved,
             "est_tokens_saved": mitm_tokens_saved,
-            "recent": list(reversed(mitm_events[-25:])),
+            "by_provider": by_provider,
+            "recent": list(reversed(annotated_mitm[-25:])),
             "debug_tail": list(reversed(_read_tail_lines(m_dir / "debug.jsonl", limit=30))),
             "quota": quota_state,
             "quota_history": quota_history,
             "quota_refresh_available": quota_refresh_available,
+            "codex_quota": codex_quota_state,
+            "codex_quota_history": codex_quota_history,
+            "codex_quota_refresh_available": codex_quota_refresh_available,
             "prompt_catalog": {
                 **prompt_catalog,
+                "strip_turns": prompt_strip_turns,
+                "strip_chars_total": prompt_strip_chars,
+            },
+            "codex_prompt_catalog": {
+                **codex_prompt_catalog,
                 "strip_turns": prompt_strip_turns,
                 "strip_chars_total": prompt_strip_chars,
             },
@@ -316,26 +478,37 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
     m_dir = mitm_dir or (config.data_dir / "mitm")
     quota_refresh_lock = threading.Lock()
     last_auto_refresh_ts = [0.0]
+    last_codex_auto_refresh_ts = [0.0]
 
     def _maybe_schedule_quota_refresh(payload: dict[str, Any]) -> None:
         mitm = payload.get("mitm") or {}
-        if not mitm.get("quota_refresh_available"):
-            return
-        if not is_quota_stale(mitm.get("quota"), max_age_seconds=60.0):
-            return
         now = time.monotonic()
-        with quota_refresh_lock:
-            if now - last_auto_refresh_ts[0] < 30.0:
-                return
-            last_auto_refresh_ts[0] = now
 
-        def _bg() -> None:
-            try:
-                refresh_antigravity_quota(m_dir)
-            except Exception:
-                pass
+        if mitm.get("quota_refresh_available") and is_quota_stale(mitm.get("quota"), max_age_seconds=60.0):
+            with quota_refresh_lock:
+                do_ag = (now - last_auto_refresh_ts[0]) >= 30.0
+                if do_ag:
+                    last_auto_refresh_ts[0] = now
+            if do_ag:
+                def _bg_ag() -> None:
+                    try:
+                        refresh_antigravity_quota(m_dir)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_ag, daemon=True).start()
 
-        threading.Thread(target=_bg, daemon=True).start()
+        if mitm.get("codex_quota_refresh_available") and is_quota_stale(mitm.get("codex_quota"), max_age_seconds=60.0):
+            with quota_refresh_lock:
+                do_cx = (now - last_codex_auto_refresh_ts[0]) >= 30.0
+                if do_cx:
+                    last_codex_auto_refresh_ts[0] = now
+            if do_cx:
+                def _bg_cx() -> None:
+                    try:
+                        refresh_codex_quota(m_dir)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_cx, daemon=True).start()
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -371,7 +544,38 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/api/quota/refresh":
-                res = refresh_antigravity_quota(m_dir)
+                provider = ""
+                if "?" in self.path:
+                    qs = self.path.split("?", 1)[1]
+                    for part in qs.split("&"):
+                        if part.startswith("provider="):
+                            provider = part.split("=", 1)[1].strip().lower()
+                if not provider:
+                    try:
+                        clen = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        clen = 0
+                    if 0 < clen <= 4096:
+                        try:
+                            body_obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+                            if isinstance(body_obj, dict):
+                                provider = str(body_obj.get("provider") or "").strip().lower()
+                        except Exception:
+                            pass
+
+                if provider == "codex":
+                    res = refresh_codex_quota(m_dir)
+                elif provider == "all":
+                    ag_res = refresh_antigravity_quota(m_dir)
+                    cx_res = refresh_codex_quota(m_dir)
+                    if ag_res.get("ok") or cx_res.get("ok"):
+                        res = {"ok": True, "antigravity": ag_res, "codex": cx_res}
+                    elif ag_res.get("reason") == "no_auth" and cx_res.get("reason") == "no_auth":
+                        res = {"ok": False, "reason": "no_auth", "error": "No captured auth context yet."}
+                    else:
+                        res = {"ok": False, "reason": "upstream_failed", "antigravity": ag_res, "codex": cx_res}
+                else:
+                    res = refresh_antigravity_quota(m_dir)
                 if res.get("ok"):
                     self._send_json(HTTPStatus.OK, res)
                 elif res.get("reason") == "no_auth":
@@ -409,6 +613,8 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "tail_read_dedup",
                 "pin_system_instruction",
                 "relocate_dynamic_sys_tags",
+                "codex_chain_reset_enabled",
+                "codex_chain_reset_llm_enabled",
             ):
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
@@ -454,6 +660,14 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         {"ok": False, "error": "compact_llm_model must be a non-empty string"},
                     )
                     return
+            if "codex_chain_reset_summary_model" in body:
+                ccsm = body["codex_chain_reset_summary_model"]
+                if not isinstance(ccsm, str) or not ccsm.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "codex_chain_reset_summary_model must be a non-empty string"},
+                    )
+                    return
             if "routine_thinking_level" in body:
                 rtl = body["routine_thinking_level"]
                 if not isinstance(rtl, str) or not rtl.strip():
@@ -494,6 +708,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "native_checkpoint_max_tokens": 16_000,
                 "native_checkpoint_token_threshold": 8_000,
                 "model_condense_min_chars": 500,
+                "codex_chain_reset_idle_sec": 60,
             }
             for int_key, minimum in native_bounds.items():
                 if int_key in body:
@@ -511,6 +726,10 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "compact_keep_recent_turns": 0,
                 "tool_desc_max_chars": 40,
                 "model_condense_budget": 300,
+                "codex_chain_reset_token_threshold": 20_000,
+                "codex_chain_reset_min_delta_turns": 4,
+                "codex_chain_reset_keep_recent_turns": 1,
+                "codex_chain_reset_summary_budget": 2_000,
             }
             for int_key, minimum in compact_bounds.items():
                 if int_key in body:

@@ -72,6 +72,23 @@ def measure_contents_breakdown(contents: list[Any]) -> dict[str, int]:
     return stats
 
 
+_CODEX_OPAQUE_MARKER_RE = re.compile(r"^\s*\[codex:[a-z0-9_]+\]\s*$", re.IGNORECASE)
+_CODEX_HARNESS_WRAPPER_RE = re.compile(
+    r"^\s*<(command_sessions|environment_context|codex_apps_client_time_context|"
+    r"multi_agent_mode|multi_agent_role|permissions\s+instructions|"
+    r"collaboration_mode|user_instructions|turn_aborted|skills_instructions)"
+    r"(?:\s[^>]*)?>[\s\S]*</\1>\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_codex_harness_injection(text: str) -> bool:
+    """Return True if ``text`` is solely a Codex opaque item or harness wrapper block."""
+    if _CODEX_OPAQUE_MARKER_RE.match(text):
+        return True
+    return bool(_CODEX_HARNESS_WRAPPER_RE.match(text))
+
+
 def is_fresh_user_text_turn(msg: Any) -> bool:
     """Return True iff msg is a clean user text turn (no functionCall or functionResponse)."""
     if not isinstance(msg, dict) or msg.get("role") != "user":
@@ -85,8 +102,10 @@ def is_fresh_user_text_turn(msg: Any) -> bool:
             return False
         if "functionResponse" in part or "functionCall" in part:
             return False
-        if not part.get("thought") and isinstance(part.get("text"), str) and part["text"].strip():
-            has_text = True
+        if not part.get("thought") and isinstance(part.get("text"), str):
+            stripped = part["text"].strip()
+            if stripped and not _is_codex_harness_injection(stripped):
+                has_text = True
     return has_text
 
 

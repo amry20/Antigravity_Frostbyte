@@ -1,0 +1,310 @@
+"""Tests for unified 1-project OpenAI Codex support (MITM adapter, hooks, installer)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from frostbyte.codex_adapter import (
+    detect_codex_protocol,
+    extract_openai_usage,
+    parse_codex_request,
+    serialize_codex_request,
+)
+from frostbyte.config import Config
+from frostbyte.hook import handle_hook_stdin, handle_session_start, process_hook_payload
+from frostbyte.mitm_pipeline import MitmPipeline
+from frostbyte.plugin_installer import install_codex_integration, validate_codex_integration
+from frostbyte.usage_collector import SSEUsageCollector
+
+
+def test_codex_responses_lossless_roundtrip_and_reasoning_preserved() -> None:
+    raw_args = '{\n  "cmd": "git status"\n}'
+    body = {
+        "model": "gpt-5.4",
+        "instructions": "You are Codex.",
+        "store": False,
+        "tools": [
+            {"type": "web_search"},
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run a shell command.",
+                "strict": True,
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+            },
+        ],
+        "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Follow AGENTS.md"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check status"}]},
+            {
+                "type": "reasoning",
+                "id": "rs_123",
+                "summary": [{"type": "summary_text", "text": "Need to run git status"}],
+                "encrypted_content": "gAAAA_encrypted_blob",
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": raw_args},
+            {"type": "function_call_output", "call_id": "call_1", "output": "On branch main"},
+        ],
+    }
+
+    proto = detect_codex_protocol("api.openai.com", "/v1/responses", body)
+    assert proto == "responses"
+    wrapper, meta = parse_codex_request(body, proto)
+    assert len(wrapper["contents"]) == 5
+    rebuilt = serialize_codex_request(wrapper, meta)
+    assert rebuilt == body
+    assert rebuilt["input"][3]["arguments"] == raw_args
+    assert rebuilt["input"][2]["encrypted_content"] == "gAAAA_encrypted_blob"
+
+
+def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_path: Path) -> None:
+    pipeline = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    pipeline.externalize_large_responses = True
+    huge_log = ("INFO line ok\n" * 1600) + "ERROR: connection refused at port 8082\n"
+    body = {
+        "model": "gpt-5.4",
+        "instructions": "Be concise.",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect logs"}]},
+            {"type": "function_call", "call_id": "call_log", "name": "exec_command", "arguments": '{"cmd":"cat app.log"}'},
+            {"type": "function_call_output", "call_id": "call_log", "output": huge_log},
+        ],
+    }
+
+    outcome = asyncio.run(
+        pipeline.process_request(
+            host="chatgpt.com",
+            path="/backend-api/codex/responses",
+            method="POST",
+            headers={"content-type": "application/json"},
+            raw_text=json.dumps(body),
+        )
+    )
+    assert outcome.rewritten_text is not None
+    rewritten = json.loads(outcome.rewritten_text)
+    new_out = rewritten["input"][2]["output"]
+    assert "[frostbyte: archived in ContextStore" in new_out
+    assert len(new_out) < len(huge_log) // 2
+
+    # Simulate SSE response with cached_tokens + reasoning_tokens
+    collector = pipeline.should_stream_response(
+        outcome.metadata.get("frostbyte_req"),
+        {"content-type": "text/event-stream"},
+    )
+    assert collector is not None
+    sse_chunk = (
+        'data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}\n\n'
+        'data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.4",'
+        '"usage":{"input_tokens":4000,"input_tokens_details":{"cached_tokens":3200},'
+        '"output_tokens":250,"output_tokens_details":{"reasoning_tokens":80},"total_tokens":4250}}}\n\n'
+    ).encode("utf-8")
+    assert collector.feed(sse_chunk) == sse_chunk
+
+    resp_outcome = pipeline.process_response(
+        host="chatgpt.com",
+        path="/backend-api/codex/responses",
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        metadata={**outcome.metadata, "frostbyte_sse": collector},
+    )
+    assert resp_outcome.usage_entry is not None
+    assert resp_outcome.usage_entry["prompt_tokens"] == 4000
+    assert resp_outcome.usage_entry["cached_tokens"] == 3200
+    assert resp_outcome.usage_entry["thoughts_tokens"] == 80
+    assert resp_outcome.usage_entry["candidates_tokens"] == 170
+    assert resp_outcome.usage_entry["has_function_call"] is True
+
+
+def test_codex_websocket_interception_rewrites_and_records_usage(tmp_path: Path) -> None:
+    pipeline = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    pipeline.externalize_large_responses = True
+    huge_out = "x" * 24000
+    ws_req = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "Code fast.",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": '{"cmd":"ls"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": huge_out},
+        ],
+    }
+    flow_meta: dict = {}
+    rewritten_ws = asyncio.run(
+        pipeline.process_websocket_message(
+            host="api.openai.com",
+            path="/v1/responses",
+            message_text=json.dumps(ws_req),
+            from_client=True,
+            flow_metadata=flow_meta,
+        )
+    )
+    assert rewritten_ws is not None
+    parsed = json.loads(rewritten_ws)
+    assert parsed["type"] == "response.create"
+    assert "[frostbyte: archived in ContextStore" in parsed["input"][2]["output"]
+
+    ws_done = {
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "model": "gpt-5.4",
+            "usage": {
+                "input_tokens": 1200,
+                "input_tokens_details": {"cached_tokens": 900},
+                "output_tokens": 100,
+                "total_tokens": 1300,
+            },
+        },
+    }
+    asyncio.run(
+        pipeline.process_websocket_message(
+            host="api.openai.com",
+            path="/v1/responses",
+            message_text=json.dumps(ws_done),
+            from_client=False,
+            flow_metadata=flow_meta,
+        )
+    )
+    usage_lines = (tmp_path / "mitm" / "usage.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(usage_lines) == 1
+    row = json.loads(usage_lines[0])
+    assert row["cached_tokens"] == 900
+    assert row["model"] == "gpt-5.4"
+
+
+def test_codex_chat_completions_usage_and_roundtrip() -> None:
+    body = {
+        "model": "gpt-5.4",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "tc1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.py"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tc1", "name": "read", "content": "print(1)"},
+        ],
+    }
+    proto = detect_codex_protocol("api.openai.com", "/v1/chat/completions", body)
+    assert proto == "chat_completions"
+    wrapper, meta = parse_codex_request(body, proto)
+    assert serialize_codex_request(wrapper, meta) == body
+
+    u = extract_openai_usage({
+        "model": "gpt-5.4",
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{"id": "1"}]}}],
+        "usage": {
+            "prompt_tokens": 500,
+            "prompt_tokens_details": {"cached_tokens": 400},
+            "completion_tokens": 50,
+            "completion_tokens_details": {"reasoning_tokens": 10},
+            "total_tokens": 550,
+        },
+    })
+    assert u is not None
+    assert u["prompt_tokens"] == 500
+    assert u["cached_tokens"] == 400
+    assert u["thoughts_tokens"] == 10
+    assert u["candidates_tokens"] == 40
+    assert u["has_function_call"] is True
+
+
+def test_codex_hooks_session_start_and_pre_tool_use(tmp_path: Path) -> None:
+    cfg = Config(data_dir=tmp_path / "data")
+
+    ss_resp = handle_session_start(
+        {"hook_event_name": "SessionStart", "session_id": "codex_sess_01", "cwd": str(ROOT)},
+        config=cfg,
+    )
+    assert "hookSpecificOutput" in ss_resp
+    assert ss_resp["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "FrostByte Tool Policy" in ss_resp["hookSpecificOutput"]["additionalContext"]
+
+    deny_resp = process_hook_payload(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex_sess_01",
+            "cwd": str(ROOT),
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm -rf /"},
+        },
+        config=cfg,
+    )
+    assert deny_resp["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    allow_rewrite = json.loads(
+        handle_hook_stdin(
+            json.dumps({
+                "hook_event_name": "PreToolUse",
+                "session_id": "codex_sess_01",
+                "cwd": str(ROOT),
+                "tool_name": "Bash",
+                "tool_input": {"command": "python -m pytest -q", "timeout": 1000},
+            }),
+            config=cfg,
+        )
+    )
+    hso = allow_rewrite["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "allow"
+    assert "exec" in hso["updatedInput"]["command"]
+    assert hso["updatedInput"]["timeout"] == 1000
+
+
+def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path) -> None:
+    codex_home = tmp_path / ".codex"
+    agents_home = tmp_path / ".agents"
+    codex_home.mkdir()
+
+    # Pre-existing user settings that MUST survive installation
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-5.4"\n\n[windows]\nsandbox = "elevated"\n\n[features]\nfast_mode = true\n',
+        encoding="utf-8",
+    )
+    (codex_home / "AGENTS.md").write_text("# My Custom Codex Rules\nKeep tests fast.\n", encoding="utf-8")
+    (codex_home / "hooks.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "echo hi"}]}]}}),
+        encoding="utf-8",
+    )
+
+    install_codex_integration(
+        source_root=ROOT,
+        codex_home=codex_home,
+        agents_home=agents_home,
+        python_executable="C:/Python311/python.exe",
+    )
+    # Run twice to verify idempotency
+    install_codex_integration(
+        source_root=ROOT,
+        codex_home=codex_home,
+        agents_home=agents_home,
+        python_executable="C:/Python311/python.exe",
+    )
+
+    assert validate_codex_integration(codex_home, agents_home=agents_home) == []
+
+    parsed_toml = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    assert parsed_toml["model"] == "gpt-5.4"
+    assert parsed_toml["windows"]["sandbox"] == "elevated"
+    assert parsed_toml["features"]["fast_mode"] is True
+    assert parsed_toml["features"]["codex_hooks"] is True
+    assert parsed_toml["mcp_servers"]["frostbyte"]["args"][1] == "mcp"
+    assert parsed_toml["plugins"]["frostbyte@local"]["enabled"] is True
+
+    agents_txt = (codex_home / "AGENTS.md").read_text(encoding="utf-8")
+    assert "# My Custom Codex Rules" in agents_txt
+    assert agents_txt.count("<!-- FROSTBYTE:BEGIN -->") == 1
+
+    hooks_data = json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))
+    assert len(hooks_data["hooks"]["PreToolUse"]) == 2
+    assert len(hooks_data["hooks"]["SessionStart"]) == 1

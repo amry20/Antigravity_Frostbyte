@@ -266,6 +266,118 @@ def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_CODEX_EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4}
+
+
+def inspect_codex_generation_config(body: dict[str, Any]) -> dict[str, Any]:
+    """Extract safe reasoning/output-cap metadata from a Codex Responses or Chat body."""
+    if not isinstance(body, dict):
+        return {
+            "keys": [],
+            "max_output_tokens": None,
+            "thinking_budget": None,
+            "thinking_level": None,
+        }
+    reasoning = body.get("reasoning")
+    effort: str | None = None
+    if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+        effort = reasoning["effort"].strip().lower() or None
+    elif isinstance(body.get("reasoning_effort"), str):
+        effort = body["reasoning_effort"].strip().lower() or None
+    max_tok = None
+    for k in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+        val = body.get(k)
+        if isinstance(val, int) and not isinstance(val, bool):
+            max_tok = val
+            break
+    keys = [
+        k
+        for k in ("reasoning", "reasoning_effort", "max_output_tokens", "max_completion_tokens", "max_tokens", "verbosity", "text")
+        if k in body
+    ]
+    return {
+        "keys": keys,
+        "max_output_tokens": max_tok,
+        "thinking_budget": None,
+        "thinking_level": effort.upper() if effort else None,
+    }
+
+
+def shape_codex_generation_config(
+    body: dict[str, Any],
+    contents: list[Any],
+    *,
+    adaptive_thinking: bool = False,
+    routine_thinking_level: str = "LOW",
+    max_output_tokens_cap: int = 0,
+    host: str = "",
+) -> dict[str, Any]:
+    """Optionally cap reasoning.effort and output tokens on a Codex request body."""
+    turn_kind = classify_turn_kind(contents)
+    info = inspect_codex_generation_config(body)
+    result: dict[str, Any] = {
+        "shaped": False,
+        "turn_kind": turn_kind,
+        "reason": "",
+        "thinking_budget": info["thinking_budget"],
+        "thinking_level": info["thinking_level"],
+        "max_output_tokens": info["max_output_tokens"],
+    }
+    if not isinstance(body, dict):
+        return result
+
+    reasons: list[str] = []
+    target_effort = (routine_thinking_level or "LOW").strip().lower()
+    if target_effort not in _CODEX_EFFORT_RANK:
+        target_effort = "low"
+
+    # 1. Adaptive reasoning.effort shaping on routine tool turns
+    if adaptive_thinking and turn_kind == "routine_tool":
+        reasoning = body.get("reasoning")
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+            cur_eff = reasoning["effort"].strip().lower()
+            if cur_eff in _CODEX_EFFORT_RANK and _CODEX_EFFORT_RANK[cur_eff] > _CODEX_EFFORT_RANK[target_effort]:
+                new_r = dict(reasoning)
+                new_r["effort"] = target_effort
+                body["reasoning"] = new_r
+                reasons.append(f"reasoning.effort:{cur_eff}->{target_effort}")
+        elif isinstance(body.get("reasoning_effort"), str):
+            cur_eff = body["reasoning_effort"].strip().lower()
+            if cur_eff in _CODEX_EFFORT_RANK and _CODEX_EFFORT_RANK[cur_eff] > _CODEX_EFFORT_RANK[target_effort]:
+                body["reasoning_effort"] = target_effort
+                reasons.append(f"reasoning_effort:{cur_eff}->{target_effort}")
+
+    # 2. Max output tokens guardrail
+    if max_output_tokens_cap > 0:
+        capped = False
+        for k in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+            cur_max = body.get(k)
+            if isinstance(cur_max, int) and not isinstance(cur_max, bool) and cur_max > max_output_tokens_cap:
+                body[k] = max_output_tokens_cap
+                reasons.append(f"{k}:{cur_max}->{max_output_tokens_cap}")
+                capped = True
+                break
+        if (
+            not capped
+            and "api.openai.com" in (host or "").lower()
+            and ("input" in body or "instructions" in body)
+            and "max_output_tokens" not in body
+        ):
+            body["max_output_tokens"] = max_output_tokens_cap
+            reasons.append(f"max_output_tokens:set->{max_output_tokens_cap}")
+
+    if reasons:
+        updated = inspect_codex_generation_config(body)
+        result.update(
+            shaped=True,
+            reason=", ".join(reasons),
+            thinking_budget=updated["thinking_budget"],
+            thinking_level=updated["thinking_level"],
+            max_output_tokens=updated["max_output_tokens"],
+        )
+    return result
+
+
 def _normalize_disabled_components(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
@@ -378,6 +490,27 @@ def default_shaping_config() -> dict[str, Any]:
         "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
+        "codex_chain_reset_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "codex_chain_reset_token_threshold": max(
+            20_000, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_TOKENS", "120000"))
+        ),
+        "codex_chain_reset_min_delta_turns": max(
+            4, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_DELTA_TURNS", "24"))
+        ),
+        "codex_chain_reset_idle_sec": max(0, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_IDLE_SEC", "660"))),
+        "codex_chain_reset_keep_recent_turns": max(
+            1, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_KEEP_RECENT", "4"))
+        ),
+        "codex_chain_reset_summary_model": os.environ.get(
+            "FROSTBYTE_CODEX_CHAIN_RESET_MODEL", "gpt-5.4-mini"
+        ).strip()
+        or "gpt-5.4-mini",
+        "codex_chain_reset_llm_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_LLM", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "codex_chain_reset_summary_budget": max(
+            2_000, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_SUMMARY_BUDGET", "8000"))
+        ),
     }
 
 
@@ -483,6 +616,26 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     ext_min = raw.get("externalize_min_bytes")
     if isinstance(ext_min, int) and not isinstance(ext_min, bool) and ext_min >= 4096:
         cfg["externalize_min_bytes"] = ext_min
+    if isinstance(raw.get("codex_chain_reset_enabled"), bool):
+        cfg["codex_chain_reset_enabled"] = raw["codex_chain_reset_enabled"]
+    if isinstance(raw.get("codex_chain_reset_llm_enabled"), bool):
+        cfg["codex_chain_reset_llm_enabled"] = raw["codex_chain_reset_llm_enabled"]
+    ccr_bounds = {
+        "codex_chain_reset_token_threshold": 20_000,
+        "codex_chain_reset_min_delta_turns": 4,
+        "codex_chain_reset_keep_recent_turns": 1,
+        "codex_chain_reset_summary_budget": 2_000,
+    }
+    for int_key, minimum in ccr_bounds.items():
+        val = raw.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+            cfg[int_key] = val
+    ccr_idle = raw.get("codex_chain_reset_idle_sec")
+    if isinstance(ccr_idle, int) and not isinstance(ccr_idle, bool) and (ccr_idle == 0 or ccr_idle >= 60):
+        cfg["codex_chain_reset_idle_sec"] = ccr_idle
+    ccr_model = raw.get("codex_chain_reset_summary_model")
+    if isinstance(ccr_model, str) and ccr_model.strip():
+        cfg["codex_chain_reset_summary_model"] = ccr_model.strip()
     return cfg
 
 

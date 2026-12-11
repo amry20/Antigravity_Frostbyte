@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 PROMPT_CATALOG_FILENAME = "prompt_catalog.json"
+CODEX_PROMPT_CATALOG_FILENAME = "codex_prompt_catalog.json"
 PINNED_SYSTEM_FILENAME = "pinned_system.json"
 TOOL_DESC_CACHE_FILENAME = "tool_desc_cache.json"
 
-# Recognized Antigravity / IDE static XML prompt tags (used both for categorization
+# Recognized Antigravity / IDE / Codex static XML prompt tags (used both for categorization
 # and to avoid touching ordinary user messages in contents[0]).
 KNOWN_STATIC_XML_TAGS = frozenset({
     "identity",
@@ -36,10 +37,24 @@ KNOWN_STATIC_XML_TAGS = frozenset({
     "rules",
     "memory",
     "knowledge_items",
+    # Codex / OpenAI system instruction tags
+    "permissions instructions",
+    "skills_instructions",
+    "collaboration_mode",
+    "apps_instructions",
+    "environment_context",
+    "AGENTS.md",
+    "user_instructions",
+    "personality",
+    "INSTRUCTIONS",
+    "multi_agent_role",
+    "multi_agent_mode",
+    "codex_apps_client_time_context",
 })
 
-_OPEN_TAG_RE = re.compile(r"^[ \t]*<([a-zA-Z][a-zA-Z0-9_-]{1,48})>[ \t]*$", re.MULTILINE)
+_OPEN_TAG_RE = re.compile(r"^[ \t]*<([a-zA-Z][a-zA-Z0-9_ .-]{1,64})>([ \t]*(?:\r?\n|$))?", re.MULTILINE)
 _SKILL_LINE_RE = re.compile(r"^- ([a-zA-Z0-9_.:-]+)\s+\(([^)]+)\):\s*(.+)$")
+_CODEX_SKILL_LINE_RE = re.compile(r"^- ([a-zA-Z0-9_.:-]+):\s*(.+)$")
 _SUBAGENT_LINE_RE = re.compile(r"^- ([a-zA-Z0-9_.:-]+):\s*(.+)$")
 _MCP_SERVER_HDR_RE = re.compile(r"^# ([^\r\n]+)$", re.MULTILINE)
 _FENCE_RE = re.compile(r"```[\s\S]*?```")
@@ -69,12 +84,15 @@ def _find_top_level_xml_blocks(text: str) -> list[tuple[str, int, int, int, int]
         if not m:
             break
         tag = m.group(1)
-        close_re = re.compile(rf"^[ \t]*</{re.escape(tag)}>[ \t]*(?:\r?\n|$)", re.MULTILINE)
+        standalone = m.group(2) is not None
+        if not standalone and tag not in KNOWN_STATIC_XML_TAGS:
+            pos = m.end()
+            continue
+        if standalone:
+            close_re = re.compile(rf"^[ \t]*</{re.escape(tag)}>[ \t]*(?:\r?\n|$)", re.MULTILINE)
+        else:
+            close_re = re.compile(rf"</{re.escape(tag)}>[ \t]*(?:\r?\n|$)", re.MULTILINE)
         inner_start = m.end()
-        if inner_start < n and text[inner_start : inner_start + 1] == "\r":
-            inner_start += 1
-        if inner_start < n and text[inner_start : inner_start + 1] == "\n":
-            inner_start += 1
         cm = close_re.search(text, inner_start)
         if not cm:
             pos = m.end()
@@ -250,10 +268,15 @@ def _inspect_text_blocks(
             "removable": True,
         })
 
-        if tag == "skills":
-            for sname, sdesc, r_s, r_e in _parse_bullet_entries(
+        if tag in {"skills", "skills_instructions"}:
+            skill_entries = _parse_bullet_entries(
                 inner_text, _SKILL_LINE_RE, header_hint="Available skills:"
-            ):
+            )
+            if not skill_entries:
+                skill_entries = _parse_bullet_entries(
+                    inner_text, _CODEX_SKILL_LINE_RE, header_hint="Available skills"
+                )
+            for sname, sdesc, r_s, r_e in skill_entries:
                 seg = inner_text[r_s:r_e]
                 _add({
                     "id": f"skill:{sname}",
@@ -355,6 +378,27 @@ def _extract_system_parts(wrapper: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _iter_leading_context_contents(contents: Any) -> list[tuple[int, dict[str, Any]]]:
+    """Yield leading ``user``/``system`` messages before the first model or tool-call turn."""
+    if not isinstance(contents, list):
+        return []
+    out: list[tuple[int, dict[str, Any]]] = []
+    for idx, msg in enumerate(contents):
+        if not isinstance(msg, dict):
+            break
+        role = str(msg.get("role") or "user").lower()
+        if role not in {"user", "system"}:
+            break
+        parts = msg.get("parts")
+        if isinstance(parts, list) and any(
+            isinstance(p, dict) and ("functionCall" in p or "functionResponse" in p)
+            for p in parts
+        ):
+            break
+        out.append((idx, msg))
+    return out
+
+
 def inspect_prompt_components(
     wrapper: dict[str, Any],
     contents: list[Any] | None = None,
@@ -384,7 +428,7 @@ def inspect_prompt_components(
                         if cid in seen_ids:
                             continue
                         seen_ids.add(cid)
-                        category = "mcp_tool" if name.lower().startswith("mcp_") else "builtin_tool"
+                        category = "mcp_tool" if name.lower().startswith(("mcp_", "mcp:", "fb_")) else "builtin_tool"
                         components.append({
                             "id": cid,
                             "category": category,
@@ -428,20 +472,18 @@ def inspect_prompt_components(
                 seen_ids=seen_ids,
             )
 
-    if isinstance(contents, list) and contents:
-        first = contents[0]
-        if isinstance(first, dict) and str(first.get("role") or "user").lower() in {"user", "system"}:
-            cparts = first.get("parts")
-            if isinstance(cparts, list):
-                for part in cparts:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        total_raw_chars += _inspect_text_blocks(
-                            part["text"],
-                            source="contents[0]",
-                            require_known_tags=True,
-                            components=components,
-                            seen_ids=seen_ids,
-                        )
+    for idx, msg in _iter_leading_context_contents(contents):
+        cparts = msg.get("parts")
+        if isinstance(cparts, list):
+            for part in cparts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total_raw_chars += _inspect_text_blocks(
+                        part["text"],
+                        source=f"contents[{idx}]",
+                        require_known_tags=True,
+                        components=components,
+                        seen_ids=seen_ids,
+                    )
 
     counts: dict[str, int] = {"total": len(components)}
     for item in components:
@@ -494,6 +536,8 @@ def _compact_skills_inner(
     stripped_ids: list[str],
 ) -> str | None:
     entries = _parse_bullet_entries(inner_text, _SKILL_LINE_RE, header_hint="Available skills:")
+    if not entries:
+        entries = _parse_bullet_entries(inner_text, _CODEX_SKILL_LINE_RE, header_hint="Available skills")
     if not entries:
         return None
     kept_lines: list[str] = []
@@ -601,7 +645,7 @@ def _strip_text_components(
             continue
 
         inner_text = text[inner_start:inner_end]
-        if tag == "skills":
+        if tag in {"skills", "skills_instructions"}:
             if compact_manifests:
                 compacted = _compact_skills_inner(inner_text, disabled, stripped_ids)
                 if compacted is not None:
@@ -609,9 +653,14 @@ def _strip_text_components(
                     if compacted_ids is not None and parent_id not in compacted_ids:
                         compacted_ids.append(parent_id)
                     continue
-            for sname, _, r_s, r_e in _parse_bullet_entries(
+            skill_entries = _parse_bullet_entries(
                 inner_text, _SKILL_LINE_RE, header_hint="Available skills:"
-            ):
+            )
+            if not skill_entries:
+                skill_entries = _parse_bullet_entries(
+                    inner_text, _CODEX_SKILL_LINE_RE, header_hint="Available skills"
+                )
+            for sname, _, r_s, r_e in skill_entries:
                 cid = f"skill:{sname}"
                 if cid in disabled:
                     edits.append((inner_start + r_s, inner_start + r_e, ""))
@@ -988,34 +1037,32 @@ def strip_prompt_components(
         else:
             wrapper.pop("systemInstruction", None)
 
-    # 3. Strip tagged static blocks if Antigravity placed them in contents[0]
-    if isinstance(contents, list) and contents:
-        first = contents[0]
-        if isinstance(first, dict) and str(first.get("role") or "user").lower() in {"user", "system"}:
-            cparts = first.get("parts")
-            if isinstance(cparts, list):
-                new_cparts: list[Any] = []
-                for part in cparts:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        orig = part["text"]
-                        new_text = _strip_text_components(
-                            orig,
-                            disabled,
-                            require_known_tags=True,
-                            stripped_ids=stripped_ids,
-                            compact_manifests=compact_manifests,
-                            compacted_ids=compacted_ids,
-                        )
-                        if len(new_text) < len(orig):
-                            chars_removed += max(0, len(orig) - len(new_text))
-                        if new_text.strip() or len(cparts) == 1:
-                            updated_part = dict(part)
-                            updated_part["text"] = new_text.strip() if new_text != orig else orig
-                            new_cparts.append(updated_part)
-                    else:
-                        new_cparts.append(part)
-                if new_cparts:
-                    first["parts"] = new_cparts
+    # 3. Strip tagged static blocks if Antigravity or Codex placed them in leading contents
+    for _, msg in _iter_leading_context_contents(contents):
+        cparts = msg.get("parts")
+        if isinstance(cparts, list):
+            new_cparts: list[Any] = []
+            for part in cparts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    orig = part["text"]
+                    new_text = _strip_text_components(
+                        orig,
+                        disabled,
+                        require_known_tags=True,
+                        stripped_ids=stripped_ids,
+                        compact_manifests=compact_manifests,
+                        compacted_ids=compacted_ids,
+                    )
+                    if len(new_text) < len(orig):
+                        chars_removed += max(0, len(orig) - len(new_text))
+                    if new_text.strip() or len(cparts) == 1:
+                        updated_part = dict(part)
+                        updated_part["text"] = new_text.strip() if new_text != orig else orig
+                        new_cparts.append(updated_part)
+                else:
+                    new_cparts.append(part)
+            if new_cparts:
+                msg["parts"] = new_cparts
 
     minified_tools = 0
     if minify_tool_schemas:
@@ -1039,9 +1086,13 @@ def strip_prompt_components(
     }
 
 
-def load_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
-    """Load persisted prompt component catalog from ``mitm_dir/prompt_catalog.json``."""
-    path = mitm_dir / PROMPT_CATALOG_FILENAME
+def load_prompt_catalog(
+    mitm_dir: Path,
+    *,
+    filename: str = PROMPT_CATALOG_FILENAME,
+) -> dict[str, Any]:
+    """Load persisted prompt component catalog from ``mitm_dir/<filename>``."""
+    path = mitm_dir / filename
     if not path.is_file():
         return {
             "updated_at": "",
@@ -1081,6 +1132,11 @@ def load_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
         "components": [],
         "cache_diffs": [],
     }
+
+
+def load_codex_prompt_catalog(mitm_dir: Path) -> dict[str, Any]:
+    """Load persisted Codex prompt component catalog from ``mitm_dir/codex_prompt_catalog.json``."""
+    return load_prompt_catalog(mitm_dir, filename=CODEX_PROMPT_CATALOG_FILENAME)
 
 
 class PromptCatalogStore:

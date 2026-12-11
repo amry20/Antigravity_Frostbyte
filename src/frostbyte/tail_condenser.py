@@ -63,7 +63,7 @@ _ERROR_SIGNAL_RE = re.compile(
     r"(?i)\b(?:error|fail(?:ed|ure)?|exception|traceback|assertionerror|panic|fatal|warn(?:ing)?|exit\s+code\s+[1-9]\d*|errno|denied|timeout|refused)\b"
 )
 _SUMMARY_SIGNAL_RE = re.compile(
-    r"(?i)(?:\b(?:passed|failed|skipped|total|saved|summary|result|commit|diff --git)\b|^@@\s|^(?:def|class|async def)\s|[A-Za-z0-9_./\\-]+\.[a-z]{1,4}:\d+)"
+    r"(?i)(?:\b(?:passed|failed|skipped|total|saved|summary|result|commit|diff --git)\b|^@@\s|^(?:def|class|async def)\s|(?<![A-Za-z0-9_./\\-])[A-Za-z0-9_./\\-]+\.[a-z]{1,4}:\d+)"
 )
 _BOILERPLATE_RE = re.compile(r"^[\s\-=_*~#|.+]+$")
 

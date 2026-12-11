@@ -551,10 +551,12 @@ def externalize_large_function_responses(
     ``fb_search`` / ``frostbyte ctx-search`` instead of replaying megabytes.
     """
     if not isinstance(contents, list) or min_bytes < 4096:
-        return {"externalized": 0, "saved_chars": 0}
+        return {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
 
     externalized = 0
     saved_chars = 0
+    ext_raw_chars = 0
+    ext_out_chars = 0
     for msg in contents:
         if not isinstance(msg, dict):
             continue
@@ -603,9 +605,16 @@ def externalize_large_function_responses(
             else:
                 resp[target_key] = stub
             externalized += 1
+            ext_raw_chars += len(raw_text)
+            ext_out_chars += len(stub)
             saved_chars += max(0, len(raw_text) - len(stub))
 
-    return {"externalized": externalized, "saved_chars": saved_chars}
+    return {
+        "externalized": externalized,
+        "saved_chars": saved_chars,
+        "raw_chars": ext_raw_chars,
+        "out_chars": ext_out_chars,
+    }
 
 
 class _HTMLToMarkdownParser:

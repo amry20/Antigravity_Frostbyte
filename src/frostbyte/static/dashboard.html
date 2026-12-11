@@ -1470,17 +1470,23 @@
   </section>
 
   <!-- Antigravity Quota Meters (5-Hour & 1-Week) -->
-  <section id="sec-quota" class="grid-12 section-frame quota-frame" aria-label="Antigravity quota meters">
+  <section id="sec-quota" class="grid-12 section-frame quota-frame" aria-label="Account quota meters">
     <div class="section-frame-head">
       <div class="section-frame-title">
         <span class="section-frame-dot" aria-hidden="true"></span>
-        <span>Antigravity / Gemini Quota</span>
+        <span id="quota-section-title">Antigravity / Gemini Quota</span>
       </div>
-      <span class="pill purple">Account Limits &amp; Burn Rate</span>
+      <div class="toolbar" style="gap:8px;">
+        <div class="chip-group" role="group" aria-label="Quota provider">
+          <button type="button" class="chip active" data-qprov="antigravity" aria-pressed="true" onclick="setQuotaProvider('antigravity', this)">Antigravity</button>
+          <button type="button" class="chip" data-qprov="codex" aria-pressed="false" onclick="setQuotaProvider('codex', this)">Codex</button>
+        </div>
+        <span class="pill purple">Account Limits &amp; Burn Rate</span>
+      </div>
     </div>
     <article class="kpi-card span-6">
       <div class="kpi-head">
-        <span class="kpi-label">Antigravity 5-Hour Quota</span>
+        <span id="quota-5h-label" class="kpi-label">Antigravity 5-Hour Quota</span>
         <div class="quota-head-right">
           <button id="btn-quota-refresh" type="button" class="btn" style="padding:2px 8px;font-size:11px;" onclick="refreshQuotaNow()" title="Fetch latest quota using cached MITM auth">Refresh</button>
           <span id="quota-5h-badge" class="kpi-badge accent">Waiting</span>
@@ -1500,7 +1506,7 @@
 
     <article class="kpi-card span-6">
       <div class="kpi-head">
-        <span class="kpi-label">Antigravity 1-Week Quota</span>
+        <span id="quota-1w-label" class="kpi-label">Antigravity 1-Week Quota</span>
         <div class="quota-head-right">
           <span id="quota-tier-badge" class="pill blue is-hidden">Tier: -</span>
           <span id="quota-1w-badge" class="kpi-badge purple">Waiting</span>
@@ -1659,6 +1665,18 @@
             <span id="leg-mitm-eff" class="stat-tile-val">0.0%</span>
           </div>
         </div>
+        <div class="breakdown-stats" style="margin-top:8px;grid-template-columns:repeat(2,minmax(0,1fr));">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="pill blue" style="padding:1px 6px;font-size:10px;">Gemini</span> MITM Saved</span>
+            <span id="prov-gemini-mitm" class="stat-tile-val">0 tok</span>
+            <span id="prov-gemini-mitm-sub" class="stat-tile-sub">0 reqs · 0 turns · 0% cache</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="pill green" style="padding:1px 6px;font-size:10px;">Codex</span> MITM Saved</span>
+            <span id="prov-codex-mitm" class="stat-tile-val">0 tok</span>
+            <span id="prov-codex-mitm-sub" class="stat-tile-sub">0 reqs · 0 turns · 0% cache</span>
+          </div>
+        </div>
       </div>
     </article>
 
@@ -1772,6 +1790,11 @@
           <span id="usage-count" class="panel-meta">0 turns</span>
         </div>
         <div class="toolbar">
+          <div class="chip-group" role="group" aria-label="Filter usage provider">
+            <button type="button" class="chip active" data-uprov="all" aria-pressed="true" onclick="setUsageProvider('all', this)">All Providers</button>
+            <button type="button" class="chip" data-uprov="gemini" aria-pressed="false" onclick="setUsageProvider('gemini', this)">Gemini</button>
+            <button type="button" class="chip" data-uprov="codex" aria-pressed="false" onclick="setUsageProvider('codex', this)">Codex</button>
+          </div>
           <div class="chip-group" role="group" aria-label="Filter usage model scope">
             <button type="button" class="chip active" data-usage="main" aria-pressed="true" onclick="setUsageScope('main', this)">Main Model</button>
             <button type="button" class="chip" data-usage="all" aria-pressed="false" onclick="setUsageScope('all', this)">All (+Helper)</button>
@@ -1784,6 +1807,18 @@
         </div>
       </div>
       <div class="panel-body" style="padding-bottom:8px;">
+        <div class="breakdown-stats" style="margin-bottom:8px;grid-template-columns:repeat(2,minmax(0,1fr));">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="pill blue" style="padding:1px 6px;font-size:10px;">Gemini</span> Provider Breakdown</span>
+            <span id="u-prov-gemini" class="stat-tile-val">0 turns · 0% cache</span>
+            <span id="u-prov-gemini-sub" class="stat-tile-sub">Prompt: 0 · Cached: 0 · Out: 0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="pill green" style="padding:1px 6px;font-size:10px;">Codex</span> Provider Breakdown</span>
+            <span id="u-prov-codex" class="stat-tile-val">0 turns · 0% cache</span>
+            <span id="u-prov-codex-sub" class="stat-tile-sub">Prompt: 0 · Cached: 0 · Out: 0</span>
+          </div>
+        </div>
         <div class="usage-stats">
           <div class="stat-tile">
             <span class="stat-tile-lbl"><span class="swatch mitm"></span>Output Tokens</span>
@@ -1885,6 +1920,55 @@
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-idle-min-chars">Idle Min Chars</label>
             <input id="cfg-idle-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="80000" />
+          </div>
+        </div>
+
+        <hr class="cfg-divider" />
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-codex-chain-enabled">Codex Chain Reset</label>
+            <select id="cfg-codex-chain-enabled" class="cfg-select">
+              <option value="true">Auto-Reset: ON</option>
+              <option value="false">Auto-Reset: OFF</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-codex-chain-llm-enabled">Codex LLM Helper Mode</label>
+            <select id="cfg-codex-chain-llm-enabled" class="cfg-select" onchange="saveCodexHelperMode(this.value)">
+              <option value="true">LLM Pre-Warm + Deterministic Fallback</option>
+              <option value="false">Deterministic Only (0 API tokens)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-codex-chain-summary-model">Codex LLM Helper Model</label>
+            <select id="cfg-codex-chain-summary-model" class="cfg-select" onchange="onCodexHelperModelChange(this.value)">
+              <option value="gpt-5.4-mini">gpt-5.4-mini (Default)</option>
+              <option value="gpt-5.1-codex-mini">gpt-5.1-codex-mini</option>
+              <option value="gpt-4.1-mini">gpt-4.1-mini</option>
+              <option value="gpt-4o-mini">gpt-4o-mini</option>
+              <option value="gpt-5.4-nano">gpt-5.4-nano</option>
+              <option value="gpt-6-luna">gpt-6-luna</option>
+              <option value="__custom__">Custom model...</option>
+            </select>
+          </div>
+          <div id="cfg-codex-chain-summary-custom-wrap" class="cfg-field" style="display:none;">
+            <label class="cfg-label" for="cfg-codex-chain-summary-custom">Custom Codex Helper Model</label>
+            <input id="cfg-codex-chain-summary-custom" type="text" class="cfg-input mono" value="gpt-5.4-mini" placeholder="e.g. gpt-5.4-mini" />
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-codex-chain-token-threshold">Codex Reset Token Threshold</label>
+            <input id="cfg-codex-chain-token-threshold" type="number" min="20000" step="5000" class="cfg-input mono" value="120000" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-codex-chain-min-turns">Codex Min Delta Turns</label>
+            <input id="cfg-codex-chain-min-turns" type="number" min="4" step="2" class="cfg-input mono" value="24" />
           </div>
         </div>
 
@@ -2105,6 +2189,10 @@
 
         <div class="toolbar" style="justify-content:space-between;">
           <div class="toolbar">
+            <div class="chip-group" role="group" aria-label="Prompt catalog provider">
+              <button type="button" class="chip active" data-pprov="gemini" aria-pressed="true" onclick="setPromptProvider('gemini', this)">Gemini</button>
+              <button type="button" class="chip" data-pprov="codex" aria-pressed="false" onclick="setPromptProvider('codex', this)">Codex</button>
+            </div>
             <input id="prompt-filter" class="search-input" type="search" placeholder="Filter tool, skill, tag..." aria-label="Filter prompt components" oninput="renderPromptInspector(latestData)" />
             <div class="chip-group" role="group" aria-label="Filter prompt component category">
               <button type="button" class="chip active" data-pcat="all" aria-pressed="true" onclick="setPromptCat('all', this)">All</button>
@@ -2156,6 +2244,9 @@ let autoRefresh = true;
 let cliModeFilter = 'all';
 let logModeFilter = 'all';
 let usageScopeFilter = 'main';
+let usageProviderFilter = 'all';
+let quotaProviderFilter = 'auto';
+let promptProviderFilter = 'auto';
 let activeTab = 'overview';
 let latestData = null;
 let plainLogLines = [];
@@ -2292,8 +2383,9 @@ async function refreshQuotaNow() {
     btn.disabled = true;
     btn.textContent = 'Refreshing...';
   }
+  const prov = _resolveQuotaProvider((latestData && latestData.mitm) || {});
   try {
-    const res = await fetch('/api/quota/refresh', { method: 'POST' });
+    const res = await fetch(`/api/quota/refresh?provider=${encodeURIComponent(prov)}`, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
       throw new Error(data.error || ('HTTP ' + res.status));
@@ -2306,7 +2398,7 @@ async function refreshQuotaNow() {
     if (btn) {
       delete btn.dataset.busy;
       btn.textContent = 'Refresh';
-      btn.disabled = !(latestData && latestData.mitm && latestData.mitm.quota_refresh_available);
+      if (latestData) renderQuotaMeters(latestData);
     }
   }
 }
@@ -2356,7 +2448,14 @@ function initConfigDirtyTracking() {
     if (ev.target && ev.target.id) dirtyConfigInputs.add(ev.target.id);
   });
   sec.addEventListener('change', (ev) => {
-    if (ev.target && ev.target.id && ev.target.id !== 'cfg-compactor-priority' && ev.target.id !== 'cfg-compact-mode') {
+    if (
+      ev.target &&
+      ev.target.id &&
+      ev.target.id !== 'cfg-compactor-priority' &&
+      ev.target.id !== 'cfg-compact-mode' &&
+      ev.target.id !== 'cfg-codex-chain-llm-enabled' &&
+      !(ev.target.id === 'cfg-codex-chain-summary-model' && ev.target.value !== '__custom__')
+    ) {
       dirtyConfigInputs.add(ev.target.id);
     }
   });
@@ -2469,6 +2568,52 @@ async function saveCompactMode(mode) {
   await saveShapingPatch({ compact_mode: mode }, 'Summarizer mode updated: ' + mode);
 }
 
+const CODEX_HELPER_MODEL_PRESETS = new Set([
+  'gpt-5.4-mini',
+  'gpt-5.1-codex-mini',
+  'gpt-4.1-mini',
+  'gpt-4o-mini',
+  'gpt-5.4-nano',
+  'gpt-6-luna',
+]);
+
+function toggleCodexCustomModelWrap(isCustom) {
+  const wrap = document.getElementById('cfg-codex-chain-summary-custom-wrap');
+  if (wrap) wrap.style.display = isCustom ? '' : 'none';
+}
+
+function getSelectedCodexHelperModel() {
+  const sel = document.getElementById('cfg-codex-chain-summary-model');
+  const customEl = document.getElementById('cfg-codex-chain-summary-custom');
+  if (!sel) return 'gpt-5.4-mini';
+  if (sel.value === '__custom__') {
+    return (customEl && customEl.value.trim()) || 'gpt-5.4-mini';
+  }
+  return sel.value || 'gpt-5.4-mini';
+}
+
+async function saveCodexHelperMode(val) {
+  const enabled = val === 'true';
+  await saveShapingPatch(
+    { codex_chain_reset_llm_enabled: enabled },
+    'Codex LLM helper ' + (enabled ? 'enabled' : 'disabled (deterministic only)')
+  );
+}
+
+async function onCodexHelperModelChange(val) {
+  const isCustom = val === '__custom__';
+  toggleCodexCustomModelWrap(isCustom);
+  if (isCustom) {
+    const customEl = document.getElementById('cfg-codex-chain-summary-custom');
+    if (customEl) customEl.focus();
+    return;
+  }
+  await saveShapingPatch(
+    { codex_chain_reset_summary_model: val },
+    'Codex LLM helper model updated: ' + val
+  );
+}
+
 function syncNativeProfileSelect() {
   const modelEl = document.getElementById('cfg-native-model');
   const thinkEl = document.getElementById('cfg-native-thinking');
@@ -2513,6 +2658,11 @@ async function saveAllConfig() {
         : 0,
       idle_compact_min_chars: Math.max(20000, parseInt(document.getElementById('cfg-idle-min-chars').value, 10) || 80000),
       prune_idle_skills: pruneIdleSkillsEnabled,
+      codex_chain_reset_enabled: document.getElementById('cfg-codex-chain-enabled').value === 'true',
+      codex_chain_reset_llm_enabled: document.getElementById('cfg-codex-chain-llm-enabled').value === 'true',
+      codex_chain_reset_summary_model: getSelectedCodexHelperModel(),
+      codex_chain_reset_token_threshold: Math.max(20000, parseInt(document.getElementById('cfg-codex-chain-token-threshold').value, 10) || 120000),
+      codex_chain_reset_min_delta_turns: Math.max(4, parseInt(document.getElementById('cfg-codex-chain-min-turns').value, 10) || 24),
       compact_summary_budget: parseInt(document.getElementById('cfg-summary-budget').value, 10),
       compact_keep_recent_turns: Math.max(0, parseInt(document.getElementById('cfg-compact-keep-recent').value, 10) || 0),
       native_checkpoint_model: document.getElementById('cfg-native-model').value.trim(),
@@ -2569,6 +2719,65 @@ function setUsageScope(scope, el) {
   if (latestData) renderOutputUsage(latestData);
 }
 
+function setUsageProvider(provider, el) {
+  usageProviderFilter = provider;
+  document.querySelectorAll('.chip[data-uprov]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  if (latestData) renderOutputUsage(latestData);
+}
+
+function _hasQuotaData(q, refreshAvail) {
+  if (!q || typeof q !== 'object') return Boolean(refreshAvail);
+  const q5 = q.five_hour || {};
+  const q1w = q.one_week || {};
+  return Boolean(
+    refreshAvail
+    || (q5.remaining_pct !== null && q5.remaining_pct !== undefined)
+    || (q1w.remaining_pct !== null && q1w.remaining_pct !== undefined)
+    || (Array.isArray(q.groups) && q.groups.length > 0)
+    || (Array.isArray(q.models) && q.models.length > 0)
+  );
+}
+
+function _resolveQuotaProvider(mitm) {
+  if (quotaProviderFilter !== 'auto') return quotaProviderFilter;
+  const hasAg = _hasQuotaData(mitm.quota, mitm.quota_refresh_available);
+  const hasCx = _hasQuotaData(mitm.codex_quota, mitm.codex_quota_refresh_available);
+  if (!hasAg && hasCx) return 'codex';
+  return 'antigravity';
+}
+
+function setQuotaProvider(provider, el) {
+  quotaProviderFilter = provider;
+  document.querySelectorAll('.chip[data-qprov]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  if (latestData) renderQuotaMeters(latestData);
+}
+
+function _resolvePromptProvider(mitm) {
+  if (promptProviderFilter !== 'auto') return promptProviderFilter;
+  const gComps = (((mitm || {}).prompt_catalog || {}).components) || [];
+  const cComps = (((mitm || {}).codex_prompt_catalog || {}).components) || [];
+  if (!gComps.length && cComps.length) return 'codex';
+  return 'gemini';
+}
+
+function setPromptProvider(provider, el) {
+  promptProviderFilter = provider;
+  document.querySelectorAll('.chip[data-pprov]').forEach(c => {
+    const active = c === el;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  if (latestData) renderPromptInspector(latestData);
+}
+
 function setPromptCat(cat, el) {
   promptCatFilter = cat;
   document.querySelectorAll('.chip[data-pcat]').forEach(c => {
@@ -2586,9 +2795,10 @@ function _setsEqual(a, b) {
 }
 
 function _getVisiblePromptComponents(d) {
-  const comps = Array.isArray((((d || {}).mitm || {}).prompt_catalog || {}).components)
-    ? d.mitm.prompt_catalog.components
-    : [];
+  const mitm = (d || {}).mitm || {};
+  const prov = _resolvePromptProvider(mitm);
+  const catObj = prov === 'codex' ? (mitm.codex_prompt_catalog || {}) : (mitm.prompt_catalog || {});
+  const comps = Array.isArray(catObj.components) ? catObj.components : [];
   const q = ((document.getElementById('prompt-filter') || {}).value || '').trim().toLowerCase();
   return comps.filter(c => {
     const cid = String(c.id || '');
@@ -2904,7 +3114,12 @@ function renderOutputUsage(d) {
     cb.textContent = compactEnabled ? 'Auto-Compact: ON' : 'Auto-Compact: OFF';
   }
   const epochsEl = document.getElementById('cfg-compact-epochs');
-  if (epochsEl) epochsEl.textContent = `${fmtNum(epochs)} epochs`;
+  const cxResets = Number(mitm.codex_chain_resets || 0);
+  if (epochsEl) {
+    epochsEl.textContent = cxResets > 0
+      ? `${fmtNum(epochs)} epochs (${fmtNum(cxResets)} Codex)`
+      : `${fmtNum(epochs)} epochs`;
+  }
 
   const priority = sc.compactor_priority || 'frostbyte_first';
   const shortcutBadge = document.getElementById('cfg-shortcut-badge');
@@ -2925,6 +3140,17 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 100000);
   setInputIfIdle('cfg-idle-ttl-min', idleCompactTtlMin);
   setInputIfIdle('cfg-idle-min-chars', sc.idle_compact_min_chars ?? 80000);
+  setInputIfIdle('cfg-codex-chain-enabled', String(sc.codex_chain_reset_enabled !== false));
+  setInputIfIdle('cfg-codex-chain-llm-enabled', String(sc.codex_chain_reset_llm_enabled !== false));
+  const codexModel = (sc.codex_chain_reset_summary_model || 'gpt-5.4-mini').trim();
+  const isCodexPreset = CODEX_HELPER_MODEL_PRESETS.has(codexModel);
+  if (!dirtyConfigInputs.has('cfg-codex-chain-summary-model') && !dirtyConfigInputs.has('cfg-codex-chain-summary-custom')) {
+    setInputIfIdle('cfg-codex-chain-summary-model', isCodexPreset ? codexModel : '__custom__');
+    setInputIfIdle('cfg-codex-chain-summary-custom', codexModel);
+    toggleCodexCustomModelWrap(!isCodexPreset);
+  }
+  setInputIfIdle('cfg-codex-chain-token-threshold', sc.codex_chain_reset_token_threshold ?? 120000);
+  setInputIfIdle('cfg-codex-chain-min-turns', sc.codex_chain_reset_min_delta_turns ?? 24);
   setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 6000);
   setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 2);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
@@ -2946,13 +3172,40 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-relocate-dyn-sys', String(sc.relocate_dynamic_sys_tags !== false));
   setInputIfIdle('cfg-externalize-responses', String(Boolean(sc.externalize_large_responses)));
 
+  const byProv = mitm.by_provider || {};
+  const gProv = byProv.gemini || {};
+  const cProv = byProv.codex || {};
+  const gEl = document.getElementById('u-prov-gemini');
+  const gSubEl = document.getElementById('u-prov-gemini-sub');
+  if (gEl) gEl.textContent = `${fmtNum(gProv.turns || 0)} turns · ${gProv.cache_hit_pct || 0}% cache`;
+  if (gSubEl) gSubEl.textContent = `Prompt: ${fmtNum(gProv.prompt_tokens || 0)} · Cached: ${fmtNum(gProv.cached_tokens || 0)} · Out: ${fmtNum(gProv.output_tokens || 0)}`;
+  const cEl = document.getElementById('u-prov-codex');
+  const cSubEl = document.getElementById('u-prov-codex-sub');
+  if (cEl) cEl.textContent = `${fmtNum(cProv.turns || 0)} turns · ${cProv.cache_hit_pct || 0}% cache`;
+  if (cSubEl) cSubEl.textContent = `Prompt: ${fmtNum(cProv.prompt_tokens || 0)} · Cached: ${fmtNum(cProv.cached_tokens || 0)} · Out: ${fmtNum(cProv.output_tokens || 0)}`;
+
   const useAll = usageScopeFilter === 'all';
-  const stat = useAll ? outU : mainU;
+  let stat = useAll ? outU : mainU;
+  if (usageProviderFilter !== 'all' && byProv[usageProviderFilter]) {
+    const pb = byProv[usageProviderFilter];
+    const pTurns = Number(pb.turns || 0);
+    const pOut = Number(pb.output_tokens || 0);
+    const pTh = Number(pb.thoughts_tokens || 0);
+    stat = {
+      output_tokens: pOut,
+      candidates_tokens: Number(pb.candidates_tokens || 0),
+      thoughts_tokens: pTh,
+      thoughts_share_pct: pOut > 0 ? Number(((pTh / pOut) * 100).toFixed(1)) : 0.0,
+      avg_output_per_turn: pTurns > 0 ? Math.floor(pOut / pTurns) : 0,
+      uncached_tokens: Number(pb.uncached_tokens || 0),
+      cache_hit_pct: pb.cache_hit_pct || 0,
+    };
+  }
   const mainTurns = Number(mainU.turns || 0);
   const helperTurns = Number(outU.helper_turns || 0);
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
   document.getElementById('usage-count').textContent =
-    `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper · scope: ${usageScopeFilter}` +
+    `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper · ${usageProviderFilter} · ${usageScopeFilter}` +
     (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '');
 
   document.getElementById('u-output-tok').textContent =
@@ -2964,6 +3217,8 @@ function renderOutputUsage(d) {
 
   const allRows = outU.recent || [];
   const usageRows = allRows.filter(r => {
+    const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));
+    if (usageProviderFilter !== 'all' && rProv !== usageProviderFilter) return false;
     if (usageScopeFilter === 'main') return !r.is_helper;
     if (usageScopeFilter === 'anomalies') return Boolean(r.cache_drop || r.high_thoughts || r.turn_kind === 'tool_error');
     return true;
@@ -2981,13 +3236,17 @@ function renderOutputUsage(d) {
     if (r.stripped_count > 0) turnPill += ` <span class="pill purple">-${fmtNum(Math.round((r.stripped_chars || 0) / 4))} stripped</span>`;
     if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
     if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
+    const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));
+    const provPill = rProv === 'codex'
+      ? '<span class="pill green" style="padding:1px 5px;font-size:10px;margin-right:4px;">codex</span>'
+      : '<span class="pill blue" style="padding:1px 5px;font-size:10px;margin-right:4px;">gemini</span>';
     const mdl = String(r.model || '-').replace(/^models\//, '');
     const promptCell = `<span class="bytes-flow">${fmtNum(r.prompt_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.cached_tokens)}<span class="bytes-arrow">/</span>${fmtNum(r.uncached_tokens)}</span>`;
     const outCell = `${fmtNum(r.output_tokens)} <span class="muted">(${fmtNum(r.candidates_tokens)}+${fmtNum(r.thoughts_tokens)})</span>`;
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
       <td>${turnPill}</td>
-      <td class="mono cmd-cell" title="${esc(mdl)}">${esc(mdl)}</td>
+      <td class="mono cmd-cell" title="${esc(mdl)}">${provPill}${esc(mdl)}</td>
       <td class="mono num">${promptCell}</td>
       <td class="mono num">${outCell}</td>
       <td class="mono num">${fmtNum(r.elapsed_ms)}ms</td>
@@ -3010,7 +3269,13 @@ function renderPromptInspector(d) {
   const mitm = (d && d.mitm) || {};
   const outU = mitm.output_usage || {};
   const sc = outU.shaping_config || {};
-  const cat = mitm.prompt_catalog || {};
+  const pProv = _resolvePromptProvider(mitm);
+  document.querySelectorAll('.chip[data-pprov]').forEach(c => {
+    const active = c.getAttribute('data-pprov') === pProv;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  const cat = pProv === 'codex' ? (mitm.codex_prompt_catalog || {}) : (mitm.prompt_catalog || {});
   const savedList = Array.isArray(sc.disabled_prompt_components) ? sc.disabled_prompt_components : [];
   promptSavedDisabled = new Set(savedList);
   if (!promptDraftDirty) {
@@ -3251,8 +3516,9 @@ function toggleQuotaSeries(key) {
 function renderQuotaHistory(d) {
   _lastQuotaRenderData = d;
   const mitm = d.mitm || {};
-  const q = mitm.quota || {};
-  const qh = mitm.quota_history || {};
+  const qProv = _resolveQuotaProvider(mitm);
+  const q = (qProv === 'codex' ? mitm.codex_quota : mitm.quota) || {};
+  const qh = (qProv === 'codex' ? mitm.codex_quota_history : mitm.quota_history) || {};
   const panel = document.getElementById('panel-quota-history');
   if (!panel) return;
   const allPts = Array.isArray(qh.points) ? qh.points : [];
@@ -3737,14 +4003,29 @@ function renderQuotaHistory(d) {
 
 function renderQuotaMeters(d) {
   const mitm = d.mitm || {};
-  const q = mitm.quota || {};
+  const qProv = _resolveQuotaProvider(mitm);
+  const isCodex = qProv === 'codex';
+  document.querySelectorAll('.chip[data-qprov]').forEach(c => {
+    const active = c.getAttribute('data-qprov') === qProv;
+    c.classList.toggle('active', active);
+    c.setAttribute('aria-pressed', String(active));
+  });
+  const titleEl = document.getElementById('quota-section-title');
+  if (titleEl) titleEl.textContent = isCodex ? 'OpenAI / Codex Quota' : 'Antigravity / Gemini Quota';
+  const lbl5h = document.getElementById('quota-5h-label');
+  if (lbl5h) lbl5h.textContent = isCodex ? 'Codex 5-Hour Quota' : 'Antigravity 5-Hour Quota';
+  const lbl1w = document.getElementById('quota-1w-label');
+  if (lbl1w) lbl1w.textContent = isCodex ? 'Codex 1-Week Quota' : 'Antigravity 1-Week Quota';
+
+  const q = (isCodex ? mitm.codex_quota : mitm.quota) || {};
+  const refreshAvail = isCodex ? mitm.codex_quota_refresh_available : mitm.quota_refresh_available;
   const btnQRef = document.getElementById('btn-quota-refresh');
   if (btnQRef && !btnQRef.dataset.busy) {
-    const canRef = Boolean(mitm.quota_refresh_available);
+    const canRef = Boolean(refreshAvail);
     btnQRef.disabled = !canRef;
     btnQRef.title = canRef
-      ? 'Fetch latest quota using cached MITM auth'
-      : 'Send at least one IDE request through MITM first to capture auth';
+      ? `Fetch latest ${isCodex ? 'Codex' : 'Antigravity'} quota using cached MITM auth`
+      : `Send at least one ${isCodex ? 'Codex' : 'IDE'} request through MITM first to capture auth`;
   }
   const tier = q.tier || {};
   const tierBadge = document.getElementById('quota-tier-badge');
@@ -3761,16 +4042,22 @@ function renderQuotaMeters(d) {
   }
 
   const srcs = Array.isArray(q.sources_seen) && q.sources_seen.length ? ` (${q.sources_seen.join(', ')})` : '';
+  const wait5h = isCodex
+    ? 'Waiting for /backend-api/wham/usage or x-codex-* headers via MITM'
+    : 'Waiting for retrieveUserQuotaSummary / fetchAvailableModels via MITM';
+  const wait1w = isCodex
+    ? 'Waiting for Codex weekly window via MITM'
+    : 'Waiting for weekly bucket / loadCodeAssist via MITM';
   renderSingleQuotaCard(
     '5h',
     q.five_hour,
-    srcs ? `Captured${srcs}; no 5h window reported yet` : 'Waiting for retrieveUserQuotaSummary / fetchAvailableModels via MITM',
+    srcs ? `Captured${srcs}; no 5h window reported yet` : wait5h,
     'accent'
   );
   renderSingleQuotaCard(
     '1w',
     q.one_week,
-    srcs ? `Captured${srcs}; no 1-week window reported yet` : 'Waiting for weekly bucket / loadCodeAssist via MITM',
+    srcs ? `Captured${srcs}; no 1-week window reported yet` : wait1w,
     'purple'
   );
 
@@ -3897,6 +4184,18 @@ function render(d) {
   document.getElementById('breakdown-eff').textContent =
     `Ratio: CLI ${cliSum.savings_percent || 0}% · MITM ${mitmEff}%`;
 
+  const byProv = mitm.by_provider || {};
+  const gM = byProv.gemini || {};
+  const cM = byProv.codex || {};
+  const gmEl = document.getElementById('prov-gemini-mitm');
+  const gmSub = document.getElementById('prov-gemini-mitm-sub');
+  if (gmEl) gmEl.textContent = `${fmtNum(gM.est_tokens_saved || 0)} tok`;
+  if (gmSub) gmSub.textContent = `${fmtNum(gM.requests || 0)} reqs · ${fmtNum(gM.turns || 0)} turns · ${gM.cache_hit_pct || 0}% cache`;
+  const cmEl = document.getElementById('prov-codex-mitm');
+  const cmSub = document.getElementById('prov-codex-mitm-sub');
+  if (cmEl) cmEl.textContent = `${fmtNum(cM.est_tokens_saved || 0)} tok`;
+  if (cmSub) cmSub.textContent = `${fmtNum(cM.requests || 0)} reqs · ${fmtNum(cM.turns || 0)} turns · ${cM.cache_hit_pct || 0}% cache`;
+
   renderSparkline((d.cli && d.cli.recent) || []);
 
   renderOutputUsage(d);
@@ -3942,11 +4241,16 @@ function render(d) {
       chars = '<span class="muted">cached prefix</span>';
     }
 
+    const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));
+    const provBadge = rProv === 'codex'
+      ? '<span class="pill green" style="margin-right:4px;">codex</span>'
+      : '<span class="pill blue" style="margin-right:4px;">gemini</span>';
+
     return `<tr>
       <td class="mono">${esc(shortTime(r.ts))}</td>
       <td class="mono num">${fmtNum(r.messages)} / ${fmtNum(boundary)}</td>
       <td class="mono num">${chars}</td>
-      <td>${badge}</td>
+      <td>${provBadge}${badge}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="4" class="empty-cell">No MITM intercepts recorded yet.</td></tr>';
 
