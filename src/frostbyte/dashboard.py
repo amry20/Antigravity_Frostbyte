@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +36,19 @@ from .quota_tracker import (
 )
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+CACHE_TTL_IDLE_SECONDS = 240.0
+
+
+def _parse_iso_ts(raw_ts: Any) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 def _is_port_open(host: str, port: int, timeout: float = 0.2) -> bool:
@@ -204,9 +218,11 @@ def collect_metrics(
     m_output = 0
     helper_turns = 0
     cache_drops = 0
+    ttl_expired_turns = 0
     high_thought_turns = 0
     prev_main_cached_by_sess: dict[str, int] = {}
     prev_main_cb_by_sess: dict[str, int] = {}
+    prev_main_ts_by_sess: dict[str, float] = {}
 
     annotated_usage: list[dict[str, Any]] = []
     for ev in usage_events:
@@ -244,12 +260,33 @@ def collect_metrics(
         )
         prompt_shrank = prev_main_cached >= 10_000 and pt > 0 and pt < int(prev_main_cached * 0.7)
         baseline_reset = is_epoch_reset or prompt_shrank
-        cache_drop = (
+        ev_ts = _parse_iso_ts(ev.get("ts"))
+        raw_idle = ev.get("idle_sec")
+        if raw_idle is not None:
+            try:
+                idle_sec: float | None = max(0.0, float(raw_idle))
+            except (TypeError, ValueError):
+                idle_sec = None
+        else:
+            prev_ts = prev_main_ts_by_sess.get(sess_id)
+            idle_sec = (
+                (ev_ts - prev_ts)
+                if (ev_ts is not None and prev_ts is not None and ev_ts >= prev_ts)
+                else None
+            )
+        raw_cache_drop = (
             (not non_main)
             and (not baseline_reset)
             and prev_main_cached >= 10_000
             and ct < int(prev_main_cached * 0.7)
         )
+        ttl_expired = (
+            raw_cache_drop
+            and ct == 0
+            and idle_sec is not None
+            and idle_sec >= CACHE_TTL_IDLE_SECONDS
+        )
+        cache_drop = raw_cache_drop and (not ttl_expired)
         high_thoughts = th > max(300, cand * 2)
 
         u_prompt += pt
@@ -263,6 +300,8 @@ def collect_metrics(
             u_shaped += 1
         if ev.get("compacted"):
             compacted_turns += 1
+        if ttl_expired:
+            ttl_expired_turns += 1
         if cache_drop:
             cache_drops += 1
         if high_thoughts:
@@ -304,6 +343,8 @@ def collect_metrics(
                 prev_main_cb_by_sess[sess_id] = cb
             if baseline_reset or ct > 0:
                 prev_main_cached_by_sess[sess_id] = ct
+            if ev_ts is not None:
+                prev_main_ts_by_sess[sess_id] = ev_ts
 
         annotated_usage.append({
             **ev,
@@ -312,6 +353,8 @@ def collect_metrics(
             "is_helper": helper,
             "is_checkpoint": is_checkpoint,
             "cache_drop": cache_drop,
+            "ttl_expired": ttl_expired,
+            "idle_sec": round(idle_sec, 1) if idle_sec is not None else None,
             "high_thoughts": high_thoughts,
             "compacted": bool(ev.get("compacted")),
             "thought_signature_chars": int(ev.get("thought_signature_chars", 0)),
@@ -447,6 +490,7 @@ def collect_metrics(
                 "compacted_turns": compacted_turns,
                 "helper_turns": helper_turns,
                 "cache_drops": cache_drops,
+                "ttl_expired_turns": ttl_expired_turns,
                 "high_thought_turns": high_thought_turns,
                 "main": {
                     "turns": m_turns,

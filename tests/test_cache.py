@@ -28,6 +28,10 @@ class TestCache(unittest.TestCase):
         self.assertFalse(is_idempotent_command('rg "$HOME" src/'))
         self.assertFalse(is_idempotent_command('rg "unclosed src/'))
         self.assertFalse(is_idempotent_command("ls > out.txt"))
+        self.assertTrue(is_idempotent_command('git -C "D:\\My Repo" status'))
+        self.assertTrue(is_idempotent_command("git --no-pager diff --stat"))
+        self.assertTrue(is_idempotent_command("Get-ChildItem src | Select-Object Name, Length"))
+        self.assertFalse(is_idempotent_command("Get-ChildItem src | ForEach-Object { rm $_.FullName }"))
 
     def test_put_get_ttl_and_flush(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1333,6 +1333,14 @@ class PrefixRewriter:
             )
 
         target = _find_compaction_target(contents, compact_keep_recent_turns)
+        if best is not None:
+            if target > prev_k:
+                if not _compact_gate(target - prev_k, _span_wire_chars(prev_k, target)):
+                    target = 0
+            else:
+                target = 0
+        elif target > 0 and not _compact_gate(target, _span_wire_chars(0, target)):
+            target = 0
         if target == 0:
             trailing_fresh_user = is_fresh_user_text_turn(contents[-1])
             search_end = n - 2 if trailing_fresh_user else n - 1
@@ -1347,9 +1355,10 @@ class PrefixRewriter:
                 or active_len >= 12
                 or (trailing_fresh_user and _all_tool_calls_balanced(contents[:-1]))
             ):
+                bound_start = n - 1 if trailing_fresh_user else n - 2
                 valid_boundaries = [
                     idx
-                    for idx in range(n - 2, prev_k, -1)
+                    for idx in range(bound_start, prev_k, -1)
                     if is_fresh_user_text_turn(contents[idx]) and is_complete_compaction_boundary(contents[: idx + 1])
                 ]
                 if valid_boundaries:
@@ -1554,6 +1563,7 @@ class PrefixRewriter:
         idle_compact_ttl_sec: float = 0.0,
         idle_compact_min_chars: int = 80_000,
         idle_compact_min_messages: int = 16,
+        restart_compact: bool = False,
         prune_idle_skills: bool = True,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
@@ -1564,14 +1574,15 @@ class PrefixRewriter:
             and idle_compact_ttl_sec > 0
             and idle_seconds >= idle_compact_ttl_sec
         )
+        eager_compact_triggered = bool(idle_triggered or restart_compact)
         eff_compact_min_chars = (
             min(compact_min_chars, max(20_000, int(idle_compact_min_chars)))
-            if idle_triggered
+            if eager_compact_triggered
             else compact_min_chars
         )
         eff_compact_min_messages = (
             min(compact_min_messages, max(4, int(idle_compact_min_messages)))
-            if idle_triggered
+            if eager_compact_triggered
             else compact_min_messages
         )
         if auto_compact:
@@ -1587,7 +1598,11 @@ class PrefixRewriter:
                     drop_old_thoughts=drop_old_thoughts,
                 )
                 if intra_res is not None:
-                    intra_res["idle_compacted"] = bool(idle_triggered)
+                    is_new_intra = bool(intra_res.get("compact_fresh") or intra_res.get("compact_extended"))
+                    intra_res["idle_compacted"] = bool(idle_triggered and is_new_intra)
+                    intra_res["restart_compacted"] = bool(
+                        restart_compact and not idle_triggered and is_new_intra
+                    )
                     return intra_res
             if self.compact_store is not None and len(contents) >= 3:
                 shared_hashes = prefix_hashes(contents)
@@ -1605,7 +1620,11 @@ class PrefixRewriter:
                 prune_idle_skills=prune_idle_skills,
             )
             if compacted_res is not None:
-                compacted_res["idle_compacted"] = bool(idle_triggered)
+                is_new_compact = bool(compacted_res.get("compact_fresh") or compacted_res.get("compact_extended"))
+                compacted_res["idle_compacted"] = bool(idle_triggered and is_new_compact)
+                compacted_res["restart_compacted"] = bool(
+                    restart_compact and not idle_triggered and is_new_compact
+                )
                 return compacted_res
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
             prefix_defer_chars = (

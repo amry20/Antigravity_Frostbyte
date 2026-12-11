@@ -1045,6 +1045,7 @@
   .pill.amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.24); }
   .pill.red { background: var(--red-soft); color: var(--red); border-color: rgba(239, 68, 68, 0.24); }
   .pill.purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167, 139, 250, 0.24); }
+  .pill.muted { background: var(--surface-2); color: var(--muted); border-color: var(--border); }
 
   .empty-cell {
     text-align: center;
@@ -3204,9 +3205,11 @@ function renderOutputUsage(d) {
   const mainTurns = Number(mainU.turns || 0);
   const helperTurns = Number(outU.helper_turns || 0);
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
+  const ttlExpiredCount = Number(outU.ttl_expired_turns || 0);
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper · ${usageProviderFilter} · ${usageScopeFilter}` +
-    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '');
+    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '') +
+    (ttlExpiredCount > 0 ? ` · ${fmtNum(ttlExpiredCount)} ttl` : '');
 
   document.getElementById('u-output-tok').textContent =
     `${fmtNum(stat.output_tokens || 0)} (${fmtNum(stat.candidates_tokens || 0)} text)`;
@@ -3234,6 +3237,10 @@ function renderOutputUsage(d) {
     if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
     if (r.compacted) turnPill += ' <span class="pill blue">compact</span>';
     if (r.stripped_count > 0) turnPill += ` <span class="pill purple">-${fmtNum(Math.round((r.stripped_chars || 0) / 4))} stripped</span>`;
+    if (r.ttl_expired) {
+      const idleLabel = r.idle_sec != null ? `${Math.round(r.idle_sec)}s` : '>=240s';
+      turnPill += ` <span class="pill muted" title="Backend cache TTL expired after ${esc(idleLabel)} idle">ttl expired</span>`;
+    }
     if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
     if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));

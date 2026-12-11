@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 from .cache import CommandCache
 from .config import Config
+from .context_store import ContextStore
 from .ledger import SavingsLedger
 from .llm_condenser import condense_with_optional_llm
+from .safe_mode import detect_safe_mode
 from .symbol_reader import extract_symbol, format_outline
+
+_LISTING_CMD_RE = re.compile(
+    r"^\s*(?:Get-ChildItem|gci|ls|dir|tree|find)\b",
+    re.IGNORECASE,
+)
 
 
 def encode_command_b64(cmd: str) -> str:
@@ -125,38 +134,63 @@ def run_wrapped_command(
     exit_code, raw_output = execute_raw_command(
         cmd, cwd=effective_cwd, shell_mode=shell_mode
     )
+    effective_max_bytes = (
+        max(config.max_bytes, 6144) if _LISTING_CMD_RE.match(cmd) else config.max_bytes
+    )
     result = condense_with_optional_llm(
         raw_output,
         cmd=cmd,
-        max_bytes=config.max_bytes,
+        max_bytes=effective_max_bytes,
+        safe_max_bytes=config.safe_max_bytes,
         llm_enabled=config.llm_enabled,
         llm_min_bytes=config.llm_min_bytes,
         llm_timeout_seconds=config.llm_timeout_seconds,
         llm_model=config.llm_model,
     )
 
+    out_text = result.text
+    out_bytes = result.out_bytes
+    est_tokens_saved = result.est_tokens_saved
+    if result.condensed and result.raw_bytes >= max(effective_max_bytes, 8192):
+        safe_check = detect_safe_mode(raw_output)
+        if not safe_check.has_secrets:
+            try:
+                label = f"cmd:{cmd.strip()[:60]}"
+                idx_res = ContextStore(config.context_db_path).index_text(label, raw_output)
+                hint = (
+                    f"\n[frostbyte: full output ({result.raw_bytes} B) archived in ContextStore "
+                    f"source_id={idx_res.source_id}; query with fb_search(source_id={idx_res.source_id})]"
+                )
+                hint_bytes = len(hint.encode("utf-8"))
+                if out_bytes + hint_bytes < result.raw_bytes:
+                    out_text = out_text + hint
+                    out_bytes += hint_bytes
+                    est_tokens_saved = max(0, (result.raw_bytes - out_bytes) // 4)
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+
     if not result.strategy.startswith("safe_mode"):
         cache.put(
             cmd,
             effective_cwd,
-            output=result.text,
+            output=out_text,
             exit_code=exit_code,
             raw_bytes=result.raw_bytes,
-            out_bytes=result.out_bytes,
+            out_bytes=out_bytes,
             strategy=result.strategy,
         )
     SavingsLedger(config.ledger_path).record(
         cmd=cmd,
         cwd=effective_cwd,
         raw_bytes=result.raw_bytes,
-        out_bytes=result.out_bytes,
-        est_tokens_saved=result.est_tokens_saved,
+        out_bytes=out_bytes,
+        est_tokens_saved=est_tokens_saved,
         exit_code=exit_code,
         cached=False,
         strategy=result.strategy,
         session_id=session_id,
     )
-    return exit_code, result.text
+    return exit_code, out_text
 
 
 def run_bypass_command(

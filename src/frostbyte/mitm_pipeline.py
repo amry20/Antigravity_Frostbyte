@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import threading
@@ -158,11 +159,27 @@ class ResponseOutcome:
     usage_entry: dict[str, Any] | None = None
 
 
+_DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024
+_SEEN_PATHS_LOG_MAX_BYTES = 1 * 1024 * 1024
+
+
+def _rotate_log_if_oversized(path: Path, max_bytes: int) -> None:
+    try:
+        if path.is_file() and path.stat().st_size >= max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 class MitmPipeline:
     def __init__(self, mitm_dir: Path | None = None) -> None:
         d = mitm_dir if mitm_dir is not None else _data_dir()
         self._mitm_dir = d
+        self._debug_write_count = 0
+        self._seen_paths_cache: OrderedDict[tuple[str, str, str], None] = OrderedDict()
+        self._seen_paths_write_count = 0
         self._last_session_response_ts: dict[tuple[str, ...], float] = {}
+        self._restart_compact_checked: set[tuple[str, ...]] = set()
         self._session_activity_path = d / "session_activity.json"
         self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
         self._codex_resp_map_path = d / "codex_resp_sessions.json"
@@ -283,6 +300,7 @@ class MitmPipeline:
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
+        self.restart_compact = bool(cfg.get("restart_compact", True))
         self.prune_idle_skills = bool(cfg.get("prune_idle_skills", True))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
@@ -544,6 +562,9 @@ class MitmPipeline:
         try:
             dbg = self._mitm_dir / "debug.jsonl"
             dbg.parent.mkdir(parents=True, exist_ok=True)
+            if self._debug_write_count % 64 == 0:
+                _rotate_log_if_oversized(dbg, _DEBUG_LOG_MAX_BYTES)
+            self._debug_write_count += 1
             with dbg.open("a", encoding="utf-8") as fh:
                 fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
         except OSError:
@@ -553,12 +574,23 @@ class MitmPipeline:
         self._log_debug(f"{method} {host}{path.split('?')[0][:60]} :: {msg}")
 
     def log_seen_path(self, method: str, host: str, path: str) -> None:
-        """Log every request host+path for diagnostics (small, append-only)."""
+        """Log unique (method, host, path) once per process with size-based rotation."""
+        clean_path = path.split("?")[0]
+        key = (method, host, clean_path)
+        if key in self._seen_paths_cache:
+            self._seen_paths_cache.move_to_end(key)
+            return
+        self._seen_paths_cache[key] = None
+        while len(self._seen_paths_cache) > 2048:
+            self._seen_paths_cache.popitem(last=False)
         try:
             seen = self._mitm_dir / "seen_paths.jsonl"
             seen.parent.mkdir(parents=True, exist_ok=True)
+            if self._seen_paths_write_count % 64 == 0:
+                _rotate_log_if_oversized(seen, _SEEN_PATHS_LOG_MAX_BYTES)
+            self._seen_paths_write_count += 1
             with seen.open("a", encoding="utf-8") as fh:
-                fh.write(f"{time.strftime('%H:%M:%S')} {method} {host}{path.split('?')[0]}\n")
+                fh.write(f"{time.strftime('%H:%M:%S')} {method} {host}{clean_path}\n")
         except OSError:
             pass
 
@@ -699,6 +731,7 @@ class MitmPipeline:
         raw_text: str = "",
         raw_bytes_len: int | None = None,
     ) -> RequestOutcome:
+        req_start_mono = time.monotonic()
         outcome = RequestOutcome()
         req_headers = dict(headers) if headers is not None else {}
         if host not in TARGET_HOSTS:
@@ -1077,6 +1110,11 @@ class MitmPipeline:
             is_helper=is_helper,
             is_checkpoint=is_checkpoint,
         )
+        session_id = (
+            hashlib.sha256(session_pin_key.encode("utf-8")).hexdigest()[:12]
+            if session_pin_key
+            else ""
+        )
         if is_checkpoint:
             rewritten_applied = False
             record_compaction_epoch(self._mitm_dir.parent / "cache")
@@ -1201,11 +1239,21 @@ class MitmPipeline:
                 else 0
             )
             last_resp_mono = self._last_session_response_ts.get(session_key) if session_key is not None else None
+            last_resp_wall = self._last_session_response_wall.get(session_key) if session_key is not None else None
             if last_resp_mono is not None:
                 idle_seconds = max(0.0, time.monotonic() - last_resp_mono)
             else:
-                last_resp_wall = self._last_session_response_wall.get(session_key) if session_key is not None else None
                 idle_seconds = max(0.0, time.time() - last_resp_wall) if last_resp_wall is not None else None
+            restart_triggered = (
+                bool(self.restart_compact)
+                and session_key is not None
+                and not is_prewarm_req
+                and last_resp_mono is None
+                and last_resp_wall is not None
+                and session_key not in self._restart_compact_checked
+            )
+            if session_key is not None and not is_prewarm_req:
+                self._restart_compact_checked.add(session_key)
             ext_res: dict[str, int] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
             if self.externalize_large_responses:
                 ext_res = externalize_large_function_responses(
@@ -1243,10 +1291,19 @@ class MitmPipeline:
                     idle_seconds=idle_seconds,
                     idle_compact_ttl_sec=self.idle_compact_ttl_sec,
                     idle_compact_min_chars=self.idle_compact_min_chars,
+                    restart_compact=restart_triggered,
                     prune_idle_skills=self.prune_idle_skills,
                 )
             if result.get("idle_compacted") and idle_seconds is not None:
                 self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
+            elif result.get("restart_compacted"):
+                idle_desc = f"{idle_seconds:.0f}s" if idle_seconds is not None else "-"
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"RESTART-COMPACT triggered idle={idle_desc} min_chars={self.idle_compact_min_chars}",
+                )
             rewritten_applied = not result.get("skipped")
             if codex_meta is not None and session_pin_key and codex_incremental:
                 chain_body = (
@@ -1447,6 +1504,8 @@ class MitmPipeline:
                     "compact_boundary": compact_boundary,
                     "compact_raw_chars": compact_raw_chars,
                     "compact_out_chars": compact_out_chars,
+                    "session_id": session_id,
+                    "rewrite_ms": round((time.monotonic() - req_start_mono) * 1000.0, 2),
                 })
                 wrapper["contents"] = result["contents"]
                 outcome.metadata["frostbyte_mitm"] = True
@@ -1505,6 +1564,7 @@ class MitmPipeline:
                 out_body = serialize_codex_request(wrapper, codex_meta) if codex_meta is not None else body
             outcome.rewritten_text = json.dumps(out_body, ensure_ascii=False, separators=(",", ":"))
 
+        rewrite_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
         outcome.metadata["frostbyte_req"] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "host": host,
@@ -1525,6 +1585,8 @@ class MitmPipeline:
             "helper_condensed": helper_condensed,
             "session_key": session_key,
             "session_pin_key": session_pin_key,
+            "session_id": session_id,
+            "rewrite_ms": rewrite_ms,
             "is_codex": codex_meta is not None,
             "is_prewarm": is_prewarm_req,
             "compacted": compacted_applied,
@@ -1727,6 +1789,8 @@ class MitmPipeline:
             "is_checkpoint": bool(req_meta.get("is_checkpoint")),
             "status_code": status_code,
             "elapsed_ms": elapsed_ms,
+            "rewrite_ms": req_meta.get("rewrite_ms"),
+            "session_id": req_meta.get("session_id") or "",
             "messages": req_meta["messages"],
             "turn_kind": req_meta["turn_kind"],
             "budget_shaped": req_meta["budget_shaped"],

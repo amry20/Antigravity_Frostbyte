@@ -99,6 +99,24 @@ class TestCondenser(unittest.TestCase):
         self.assertIn("0|svc_0|ok|10", res.text)
         self.assertLessEqual(res.out_bytes, 1500)
 
+    def test_safe_mode_oversized_output_is_capped_and_preserves_signal(self) -> None:
+        filler = "\n".join(f"DEBUG line {i}: " + ("x" * 120) for i in range(600))
+        raw = (
+            "Starting build...\n"
+            + filler
+            + "\nTraceback (most recent call last):\n"
+            + '  File "app.py", line 42, in run\n'
+            + "    raise ValueError('boom')\n"
+            + "ValueError: boom\n"
+            + "\n".join(f"AFTER line {i}" for i in range(50))
+        )
+        res = condense(raw, max_bytes=2048, safe_max_bytes=4096)
+        self.assertTrue(res.condensed)
+        self.assertEqual(res.strategy, "safe_mode:stack_trace+capped")
+        self.assertLessEqual(res.out_bytes, 4096)
+        self.assertIn("Traceback (most recent call last):", res.text)
+        self.assertIn("ValueError: boom", res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1150,6 +1150,114 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 asyncio.run(addon2.request(flow2))
             self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
 
+    def test_addon_restart_compact_triggers_eager_on_short_idle_and_respects_flag(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+
+        def _make_flow(conv_id: str, msg_count: int = 31):
+            contents = []
+            for idx in range(msg_count):
+                if idx % 2 == 0:
+                    contents.append({"role": "user", "parts": [{"text": f"[{conv_id}] Question {idx}: " + "a" * 6000}]})
+                else:
+                    contents.append({"role": "model", "parts": [{"text": f"[{conv_id}] Answer {idx}: " + "b" * 200}]})
+            payload = {
+                "model": "gemini-4-hydrogen",
+                "request": {
+                    "systemInstruction": {
+                        "parts": [{"text": f"<user_information>\nConversation ID: {conv_id}\n</user_information>"}]
+                    },
+                    "contents": contents,
+                },
+            }
+            raw_text = json.dumps(payload)
+
+            class _Headers(dict):
+                pass
+
+            req = SimpleNamespace(
+                pretty_host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                method="POST",
+                headers=_Headers({"content-type": "application/json"}),
+                raw_content=raw_text.encode("utf-8"),
+                get_text=lambda txt=raw_text: txt,
+                set_text=lambda txt: None,
+            )
+            resp = SimpleNamespace(
+                status_code=200,
+                headers=_Headers({"content-type": "application/json"}),
+                raw_content=json.dumps({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+                        "usageMetadata": {"promptTokenCount": 1000, "cachedContentTokenCount": 0, "candidatesTokenCount": 10, "totalTokenCount": 1010},
+                    }
+                }).encode("utf-8"),
+            )
+            return SimpleNamespace(request=req, response=resp, metadata={})
+
+        from frostbyte import mitm_pipeline as pipe_mod
+
+        # Case 1: restart_compact=False -> short idle (20s < 600s TTL) does NOT compact
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon1 = addon_mod.FrostByteMitmAddon()
+            flow1 = _make_flow("44444444-4444-4444-4444-444444444444")
+            with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
+                asyncio.run(addon1.request(flow1))
+                addon1.response(flow1)
+
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon_off = addon_mod.FrostByteMitmAddon()
+            addon_off.auto_compact = True
+            addon_off.compact_mode = "deterministic"
+            addon_off.idle_compact_ttl_sec = 600.0
+            addon_off.idle_compact_min_chars = 50_000
+            addon_off.compact_min_chars = 360_000
+            addon_off.restart_compact = False
+
+            flow2 = _make_flow("44444444-4444-4444-4444-444444444444")
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_020.0):
+                asyncio.run(addon_off.request(flow2))
+            self.assertFalse(flow2.metadata["frostbyte_req"]["compacted"])
+
+        # Case 2: restart_compact=True (default) -> short idle (20s < 600s TTL) DOES compact on turn 1 post-restart
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon1 = addon_mod.FrostByteMitmAddon()
+            flow1 = _make_flow("55555555-5555-5555-5555-555555555555")
+            with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
+                asyncio.run(addon1.request(flow1))
+                addon1.response(flow1)
+
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon_on = addon_mod.FrostByteMitmAddon()
+            addon_on.auto_compact = True
+            addon_on.compact_mode = "deterministic"
+            addon_on.idle_compact_ttl_sec = 600.0
+            addon_on.idle_compact_min_chars = 50_000
+            addon_on.compact_min_chars = 360_000
+            self.assertTrue(addon_on.restart_compact)
+
+            flow2 = _make_flow("55555555-5555-5555-5555-555555555555")
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_020.0):
+                asyncio.run(addon_on.request(flow2))
+            self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
+            debug_log = (Path(tmp_str) / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("RESTART-COMPACT triggered", debug_log)
+
     def test_classify_turn_kind_unwraps_call_mcp_tool_content_reads(self) -> None:
         contents_read = [
             {

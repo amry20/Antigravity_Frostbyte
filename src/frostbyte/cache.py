@@ -11,7 +11,8 @@ from pathlib import Path
 
 _IDEMPOTENT_RE = re.compile(
     r"^\s*(?:"
-    r"git\s+(?:status|diff|log|branch|show|rev-parse|remote\s+-v|tag)"
+    r"git(?:\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)|--no-pager|-c\s+\S+))*\s+"
+    r"(?:status|diff|log|branch|show|rev-parse|remote\s+-v|tag)"
     r"|ls(?:\s|$)"
     r"|dir(?:\s|$)"
     r"|pwd(?:\s|$)"
@@ -31,6 +32,17 @@ _IDEMPOTENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+# Strictly read-only PowerShell projection pipelines (e.g. Get-ChildItem ... | Select-Object ...)
+_READONLY_PS_HEAD_RE = re.compile(
+    r"^\s*(?:Get-ChildItem|gci|Get-Content|Select-String)(?:\s|$)",
+    re.IGNORECASE,
+)
+_READONLY_PS_STAGE_RE = re.compile(
+    r"^\s*(?:Select-Object|Select|Sort-Object|Measure-Object|Format-Table|Format-List)\b",
+    re.IGNORECASE,
+)
+_UNSAFE_PS_STAGE_RE = re.compile(r"[;&`$<>\n]|ForEach-Object|Invoke-|\biex\b|\birm\b", re.IGNORECASE)
 
 # Reject caching if command contains unquoted shell chaining, redirects, or command substitution
 _UNSAFE_SHELL_OP_RE = re.compile(r"[;&|`$<>]")
@@ -79,7 +91,18 @@ def is_idempotent_command(cmd: str) -> bool:
     if not stripped or "\n" in stripped:
         return False
     unquoted = _strip_safe_quoted(stripped)
-    if unquoted is None or _UNSAFE_SHELL_OP_RE.search(unquoted):
+    if unquoted is None:
+        return False
+    if _UNSAFE_SHELL_OP_RE.search(unquoted):
+        # Allow strictly read-only PowerShell object-projection pipelines (no redirects/subexpressions)
+        if "|" in unquoted and not re.search(r"[;&`$<>\n]", unquoted):
+            stages = stripped.split("|")
+            if len(stages) >= 2 and _READONLY_PS_HEAD_RE.match(stages[0]):
+                if all(
+                    _READONLY_PS_STAGE_RE.match(st) and not _UNSAFE_PS_STAGE_RE.search(st)
+                    for st in stages[1:]
+                ):
+                    return True
         return False
     return bool(_IDEMPOTENT_RE.match(stripped))
 

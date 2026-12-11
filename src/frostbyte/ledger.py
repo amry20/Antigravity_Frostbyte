@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any
 
 
+_DISK_SCAN_PREFIXES = ("repo_map_", "refs_")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -108,6 +111,8 @@ class SavingsLedger:
         total_raw = 0
         total_out = 0
         total_tokens_saved = 0
+        cli_tokens_saved = 0
+        disk_scan_tokens_saved = 0
         cache_hits = 0
         condensed_count = 0
         quick_reruns = 0
@@ -136,6 +141,10 @@ class SavingsLedger:
             total_raw += raw_b
             total_out += out_b
             total_tokens_saved += saved_t
+            if strategy.startswith(_DISK_SCAN_PREFIXES):
+                disk_scan_tokens_saved += saved_t
+            else:
+                cli_tokens_saved += saved_t
             if cached:
                 cache_hits += 1
 
@@ -196,6 +205,8 @@ class SavingsLedger:
             "total_bytes_saved": bytes_saved,
             "savings_percent": round(savings_pct, 1),
             "total_est_tokens_saved": total_tokens_saved,
+            "cli_est_tokens_saved": cli_tokens_saved,
+            "disk_scan_est_tokens_saved": disk_scan_tokens_saved,
             "regret": {
                 "quick_reruns": quick_reruns,
                 "bypasses": bypasses,
@@ -221,10 +232,17 @@ def format_stats_report(summary: dict[str, Any]) -> str:
         f"  Bytes    : {summary['total_raw_bytes']} -> {summary['total_out_bytes']} "
         f"(saved {summary['total_bytes_saved']} bytes, {summary['savings_percent']}%)",
         f"  Tokens   : ~{summary['total_est_tokens_saved']} est. tokens saved",
+    ]
+    if summary.get("disk_scan_est_tokens_saved", 0) > 0:
+        lines.append(
+            f"             (CLI stdout/file: ~{summary.get('cli_est_tokens_saved', 0)}, "
+            f"repo_map/refs disk-scan: ~{summary['disk_scan_est_tokens_saved']})"
+        )
+    lines.extend([
         f"  Est. USD : ${cost.get('cached_usd', 0.0):.4f} (prompt-cached) / ${cost.get('uncached_usd', 0.0):.4f} (uncached)",
         f"  Regret   : {regret.get('total', 0)} ({regret.get('rate_percent', 0.0)}%; "
         f"quick reruns: {regret.get('quick_reruns', 0)}, bypasses: {regret.get('bypasses', 0)})",
-    ]
+    ])
     if summary["by_day"]:
         lines.append("By day:")
         for row in summary["by_day"][:7]:

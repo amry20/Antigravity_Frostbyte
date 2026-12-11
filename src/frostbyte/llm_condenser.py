@@ -58,6 +58,7 @@ def condense_with_optional_llm(
     *,
     cmd: str = "",
     max_bytes: int = 2048,
+    safe_max_bytes: int = 32768,
     llm_enabled: bool = False,
     llm_min_bytes: int = 8192,
     llm_timeout_seconds: float = 3.0,
@@ -66,7 +67,9 @@ def condense_with_optional_llm(
     transport: Callable[..., str] | None = None,
 ) -> CondenseResult:
     """Run Level 1 deterministic condenser, optionally refining via LLM for large outputs."""
-    level1 = condense(text, max_bytes=max_bytes)
+    level1 = condense(text, max_bytes=max_bytes, safe_max_bytes=safe_max_bytes)
+    if level1.strategy.startswith("safe_mode"):
+        return level1
     raw_bytes = level1.raw_bytes
 
     key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")

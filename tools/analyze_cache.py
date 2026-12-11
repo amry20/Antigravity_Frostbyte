@@ -42,7 +42,8 @@ def _ts(s: str) -> float:
 def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
     # ledger rows are written at request time with the same ts + messages
     led = {(r.get("ts"), r.get("messages")): r for r in ledger}
-    prev: dict[str, dict] = {}
+    prev_by_key: dict[tuple[str, str], dict] = {}
+    prev_by_cfg: dict[tuple[str, str, str], dict] = {}
     causes = collections.Counter()
     cause_tok = collections.Counter()
     tot = collections.Counter()
@@ -60,6 +61,7 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
         if p <= 0:
             continue
         m = str(r.get("model") or "?")
+        sid = str(r.get("session_id") or "")
         u = p - c
         tot["turns"] += 1
         tot["prompt"] += p
@@ -68,14 +70,28 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
         per_model[m]["cached"] += c
         per_model[m]["turns"] += 1
         lr = led.get((r.get("ts"), r.get("messages")), {})
-        pv = prev.get(m)
-        prev[m] = r
-        if pv is None:
+
+        # Group by (model, session_id) when session_id is available; otherwise fall back to model.
+        group_key = (m, sid)
+        pv = prev_by_key.get(group_key)
+        interleaved_pv = None
+        if not sid and pv is not None:
+            cfg_key = (m, str(r.get("tools_hash") or ""), str(r.get("sys_hash") or ""))
+            if (r.get("tools_hash") != pv.get("tools_hash") or r.get("sys_hash") != pv.get("sys_hash")) and cfg_key in prev_by_cfg:
+                interleaved_pv = prev_by_cfg[cfg_key]
+            prev_by_cfg[cfg_key] = r
+        elif not sid:
+            cfg_key = (m, str(r.get("tools_hash") or ""), str(r.get("sys_hash") or ""))
+            prev_by_cfg[cfg_key] = r
+        prev_by_key[group_key] = r
+
+        cmp_pv = interleaved_pv if interleaved_pv is not None else pv
+        if cmp_pv is None:
             cause, unavoid = "first_turn_of_model", 0
         else:
-            unavoid = max(0, p - int(pv.get("prompt_tokens") or 0))
+            unavoid = max(0, p - int(cmp_pv.get("prompt_tokens") or 0))
             excess = max(0, u - unavoid)
-            gap = _ts(r["ts"]) - _ts(pv["ts"])
+            gap = _ts(r["ts"]) - _ts(cmp_pv["ts"])
             lr_ev = {
                 "compact": r.get("compact_new_epoch", lr.get("compact_fresh") or lr.get("compact_extended")),
                 "prefix": r.get("prefix_advanced", lr.get("fresh") or lr.get("extended")),
@@ -87,26 +103,28 @@ def analyze(usage: list[dict], ledger: list[dict], ttl: int) -> dict:
                 cause = "compact_epoch"
             elif lr_ev["prefix"]:
                 cause = "prefix_boundary_advance"
-            elif r.get("tools_hash") and r.get("tools_hash") != pv.get("tools_hash"):
+            elif gap > ttl:
+                cause = "ttl_gap"
+            elif interleaved_pv is not None:
+                cause = "interleaved_subagent_or_session"
+            elif r.get("tools_hash") and r.get("tools_hash") != cmp_pv.get("tools_hash"):
                 cause = "tools_changed"
-            elif r.get("sys_hash") and r.get("sys_hash") != pv.get("sys_hash"):
+            elif r.get("sys_hash") and r.get("sys_hash") != cmp_pv.get("sys_hash"):
                 cause = "system_prompt_changed"
-            elif r.get("thinking_level_req") != pv.get("thinking_level_req"):
+            elif r.get("thinking_level_req") != cmp_pv.get("thinking_level_req"):
                 cause = "thinking_level_changed"
-            elif r.get("context_config_hash") != pv.get("context_config_hash"):
+            elif r.get("context_config_hash") != cmp_pv.get("context_config_hash"):
                 cause = "config_changed_legacy"
-            elif 0 <= unavoid < 2049 and 0 < (int(pv.get("prompt_tokens") or 0) - c) <= 2056:
+            elif 0 <= unavoid < 2049 and 0 < (int(cmp_pv.get("prompt_tokens") or 0) - c) <= 2056:
                 cause = "implicit_cache_block_window"
             elif lr_ev["tail"]:
                 cause = "tail_rewrite"
-            elif r.get("messages", 0) < pv.get("messages", 0):
+            elif r.get("messages", 0) < cmp_pv.get("messages", 0):
                 cause = "history_shrunk_ide_side"
-            elif gap > ttl:
-                cause = "ttl_gap"
             else:
                 cause = "unexplained"
-        excess_tok = max(0, u - unavoid) if pv is not None else u
-        tot["unavoidable"] += min(u, unavoid) if pv is not None else 0
+        excess_tok = max(0, u - unavoid) if cmp_pv is not None else u
+        tot["unavoidable"] += min(u, unavoid) if cmp_pv is not None else 0
         tot["excess"] += excess_tok
         causes[cause] += 1
         cause_tok[cause] += excess_tok

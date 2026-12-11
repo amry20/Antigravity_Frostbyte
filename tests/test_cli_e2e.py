@@ -308,6 +308,43 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(p_chk.returncode, 0, p_chk.stderr)
             self.assertIn("[frostbyte map: fresh", p_chk.stdout)
 
+    def test_bypass_and_exec_preserve_paths_with_spaces_and_archive_large_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._env(tmp_path / "data")
+            env["FROSTBYTE_MAX_BYTES"] = "1200"
+            spaced_dir = tmp_path / "dir with spaces"
+            spaced_dir.mkdir()
+            script_ok = spaced_dir / "echo_ok.py"
+            script_ok.write_text('print("OK_WITH_SPACES")\n', encoding="utf-8")
+
+            p_byp = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "bypass", "--", sys.executable, str(script_ok)],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_byp.returncode, 0, p_byp.stderr)
+            self.assertEqual(p_byp.stdout.strip(), "OK_WITH_SPACES")
+
+            script_big = spaced_dir / "big_out.py"
+            script_big.write_text(
+                'for i in range(250):\n    print(f"build step {i}: " + "z" * 45)\n',
+                encoding="utf-8",
+            )
+            p_exec = subprocess.run(
+                [sys.executable, "-m", "frostbyte", "exec", "--", sys.executable, str(script_big)],
+                capture_output=True,
+                text=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_exec.returncode, 0, p_exec.stderr)
+            self.assertIn("[frostbyte: condensed", p_exec.stdout)
+            self.assertIn("archived in ContextStore source_id=", p_exec.stdout)
+            self.assertTrue((tmp_path / "data" / "context.db").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

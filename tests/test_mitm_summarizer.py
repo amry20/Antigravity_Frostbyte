@@ -3215,6 +3215,124 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertTrue(out_parts[1]["functionResponse"]["response"].get("frostbyte_mitm_summary"))
             self.assertEqual(out_parts[2]["functionResponse"]["response"]["output"], big_read)
 
+    def test_epoch_compaction_advances_when_keep_recent_turns_lands_at_or_before_prev_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                compact_store=FrozenPrefixStore(tmp_path / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = []
+            # Build 8 initial user Q&A turns -> epoch 1 compacts before the last 6 turns
+            for i in range(8):
+                hist.append({"role": "user", "parts": [{"text": f"Init Q{i}: " + "x" * 12_000}]})
+                hist.append({"role": "model", "parts": [{"text": f"Init A{i}: ok"}]})
+            hist.append({"role": "user", "parts": [{"text": "Start phase 2"}]})
+
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_adv1",
+                compact_min_messages=4,
+                compact_min_chars=20_000,
+                compact_keep_recent_turns=0,
+            )
+            self.assertTrue(res1["compacted"])
+            ep1_boundary = int(res1["compact_boundary"])
+            self.assertGreater(ep1_boundary, 0)
+
+            # Now simulate 1 heavy tool loop (< 6 user turns since ep1_boundary) + fresh user turn
+            hist.append({"role": "model", "parts": [{"text": "Working on phase 2."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue heavy tool work"}]})
+            for j in range(14):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"c{j}", "name": "run_command", "args": {"CommandLine": f"cmd {j}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{j}", "name": "run_command", "response": {"output": f"out {j}\n" * 1100}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Done heavy work."}]})
+            hist.append({"role": "user", "parts": [{"text": "sudah saya restart. coba pantau"}]})
+            hist.append({"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>server restarted</SYSTEM_MESSAGE>"}]})
+
+            from frostbyte.epoch_compactor import _find_compaction_target
+
+            self.assertLessEqual(_find_compaction_target(hist, 6), ep1_boundary)
+
+            res2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_adv1",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=6,
+                idle_seconds=5244.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+                restart_compact=True,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertTrue(res2["compact_extended"])
+            self.assertTrue(res2["idle_compacted"])
+            self.assertGreater(int(res2["compact_boundary"]), ep1_boundary)
+
+    def test_idle_compacted_is_false_when_reusing_old_epoch_without_new_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                compact_store=FrozenPrefixStore(tmp_path / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start task"}]}]
+            for i in range(14):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"i{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"i{i}", "name": "run_command", "response": {"output": f"out {i} detail\n" * 600}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Done."}]})
+            hist.append({"role": "user", "parts": [{"text": "First prompt"}]})
+
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_idle_reuse",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+                idle_seconds=700.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+            )
+            self.assertTrue(res1["compact_fresh"])
+            self.assertTrue(res1["idle_compacted"])
+
+            # Small follow-up after another long idle: reuses old epoch, must NOT claim idle_compacted
+            hist.append({"role": "model", "parts": [{"text": "Short reply"}]})
+            hist.append({"role": "user", "parts": [{"text": "Short follow-up"}]})
+            res2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_idle_reuse",
+                compact_min_messages=64,
+                compact_min_chars=360_000,
+                compact_keep_recent_turns=0,
+                idle_seconds=900.0,
+                idle_compact_ttl_sec=660.0,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=16,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["compact_fresh"])
+            self.assertFalse(res2["compact_extended"])
+            self.assertFalse(res2["idle_compacted"])
+            self.assertFalse(res2["restart_compacted"])
+
 
 if __name__ == "__main__":
     unittest.main()

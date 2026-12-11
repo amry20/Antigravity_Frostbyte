@@ -55,6 +55,35 @@ class TestLedger(unittest.TestCase):
             self.assertIn("AntigravityFrostByte Savings Summary", report)
             self.assertIn("pytest", report)
 
+    def test_summarize_separates_disk_scan_strategies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = SavingsLedger(Path(tmp) / "ledger.jsonl")
+            ledger.record(
+                cmd="pytest",
+                cwd="/proj",
+                raw_bytes=4000,
+                out_bytes=800,
+                est_tokens_saved=800,
+                exit_code=0,
+                strategy="head_tail",
+            )
+            ledger.record(
+                cmd="frostbyte map /proj",
+                cwd="/proj",
+                raw_bytes=400_000,
+                out_bytes=4_000,
+                est_tokens_saved=99_000,
+                exit_code=0,
+                strategy="repo_map_update",
+            )
+            summary = ledger.summarize()
+            self.assertEqual(summary["cli_est_tokens_saved"], 800)
+            self.assertEqual(summary["disk_scan_est_tokens_saved"], 99_000)
+            self.assertEqual(summary["total_est_tokens_saved"], 99_800)
+            report = format_stats_report(summary)
+            self.assertIn("CLI stdout/file: ~800", report)
+            self.assertIn("repo_map/refs disk-scan: ~99000", report)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -199,10 +202,34 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _join_remainder(tokens: list[str]) -> str:
+_SHELL_OPERATORS = frozenset({";", "&&", "||", "|", ">", ">>", "<", "2>&1", "1>&2"})
+
+
+def _quote_token_for_shell(tok: str, *, shell_mode: str = "auto") -> str:
+    if not tok or tok in _SHELL_OPERATORS:
+        return tok
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {"'", '"'}:
+        return tok
+    if not any(ch.isspace() or ch in {'"', "'"} for ch in tok):
+        return tok
+    if os.name == "nt":
+        if shell_mode == "cmd":
+            return subprocess.list2cmdline([tok])
+        return "'" + tok.replace("'", "''") + "'"
+    return shlex.quote(tok)
+
+
+def _join_remainder(tokens: list[str], *, shell_mode: str = "auto") -> str:
     if tokens and tokens[0] == "--":
         tokens = tokens[1:]
-    return " ".join(tokens).strip()
+    if not tokens:
+        return ""
+    if len(tokens) == 1:
+        return tokens[0].strip()
+    quoted = [_quote_token_for_shell(t, shell_mode=shell_mode) for t in tokens]
+    if os.name == "nt" and shell_mode != "cmd" and quoted[0].startswith(("'", '"')):
+        quoted.insert(0, "&")
+    return " ".join(quoted).strip()
 
 
 def _force_utf8_stdio() -> None:
@@ -230,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env()
 
     if args.subcommand == "exec":
-        cmd = decode_command_b64(args.b64) if args.b64 else _join_remainder(args.cmd)
+        cmd = decode_command_b64(args.b64) if args.b64 else _join_remainder(args.cmd, shell_mode=args.shell)
         if not cmd:
             sys.stderr.write("frostbyte exec: no command provided\n")
             return 2
@@ -256,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"frostbyte bypass: {exc}\n")
                 return 2
         else:
-            cmd = _join_remainder(args.cmd)
+            cmd = _join_remainder(args.cmd, shell_mode=args.shell)
         if not cmd:
             sys.stderr.write("frostbyte bypass: no command provided\n")
             return 2

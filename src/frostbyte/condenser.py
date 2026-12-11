@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .safe_mode import detect_safe_mode
+from .safe_mode import detect_safe_mode, safe_mode_signal_indices
 
 # CSI, OSC, and 2-byte ESC sequences
 _ANSI_RE = re.compile(
@@ -387,7 +387,13 @@ def _try_summarize_json_or_jsonl(text: str, *, body_budget: int | None = None) -
     return None
 
 
-def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[str], int]:
+def _select_head_signal_tail(
+    lines: list[str],
+    budget_bytes: int,
+    *,
+    priority_indices: list[int] | None = None,
+    max_signals: int = 40,
+) -> tuple[list[str], int]:
     """Keep head, high-signal lines, and tail within budget_bytes."""
     n = len(lines)
     if n == 0:
@@ -399,11 +405,20 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
     selected: set[int] = set(range(0, head_count))
     selected.update(range(max(0, n - tail_count), n))
 
-    # Preserve signal lines in the middle (up to 40 lines to avoid flooding)
-    signal_indices = [
-        idx for idx in range(head_count, max(head_count, n - tail_count)) if _SIGNAL_RE.search(lines[idx])
-    ]
-    for idx in signal_indices[:40]:
+    # Preserve signal lines in the middle (up to max_signals to avoid flooding)
+    signal_indices: list[int] = []
+    seen_sig: set[int] = set()
+    if priority_indices:
+        for idx in priority_indices:
+            if head_count <= idx < max(head_count, n - tail_count) and idx not in seen_sig:
+                signal_indices.append(idx)
+                seen_sig.add(idx)
+    for idx in range(head_count, max(head_count, n - tail_count)):
+        if idx not in seen_sig and _SIGNAL_RE.search(lines[idx]):
+            signal_indices.append(idx)
+            seen_sig.add(idx)
+    signal_indices = signal_indices[:max_signals]
+    for idx in signal_indices:
         selected.add(idx)
 
     def _render(indices: set[int]) -> tuple[list[str], int]:
@@ -428,7 +443,7 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
     # Progressively trim non-signal middle/head/tail lines until within budget_bytes
     head_idx = list(range(0, head_count))
     tail_idx = list(range(max(0, n - tail_count), n))
-    sig_set = set(signal_indices[:40])
+    sig_set = set(signal_indices)
 
     # Shrink head from the end and tail from the start, keeping at least 3 head & 5 tail
     while total_bytes > budget_bytes and (len(head_idx) > 3 or len(tail_idx) > 5):
@@ -488,7 +503,7 @@ def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
     return full, out_bytes, est_saved
 
 
-def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
+def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -> CondenseResult:
     """Condense raw tool/command text deterministically while preserving signals."""
     raw_bytes = len(text.encode("utf-8"))
     raw_lines_list = text.splitlines()
@@ -511,16 +526,41 @@ def condense(text: str, max_bytes: int = 2048) -> CondenseResult:
     safe = detect_safe_mode(cleaned)
     if safe.matched:
         cleaned_out_bytes = len(cleaned.encode("utf-8"))
+        eff_safe_max = max(max_bytes, safe_max_bytes)
+        if cleaned_out_bytes <= eff_safe_max:
+            return CondenseResult(
+                text=cleaned,
+                raw_bytes=raw_bytes,
+                out_bytes=cleaned_out_bytes,
+                raw_lines=raw_lines,
+                out_lines=len(cleaned.splitlines()),
+                omitted_lines=0,
+                est_tokens_saved=0,
+                strategy=f"safe_mode:{','.join(safe.reasons)}",
+                condensed=False,
+            )
+        # Hard ceiling for oversized safe_mode outputs (e.g., 45MB rg dump matching PEM)
+        safe_lines = cleaned.splitlines()
+        safe_budget = max(512, eff_safe_max - 80)
+        prio = safe_mode_signal_indices(safe_lines, context_lines=2)
+        window_lines, safe_omitted = _select_head_signal_tail(
+            safe_lines,
+            safe_budget,
+            priority_indices=prio,
+            max_signals=120,
+        )
+        safe_body = "\n".join(window_lines)
+        safe_text, safe_out_bytes, safe_saved = _format_with_header(safe_body, raw_bytes)
         return CondenseResult(
-            text=cleaned,
+            text=safe_text,
             raw_bytes=raw_bytes,
-            out_bytes=cleaned_out_bytes,
+            out_bytes=safe_out_bytes,
             raw_lines=raw_lines,
-            out_lines=len(cleaned.splitlines()),
-            omitted_lines=0,
-            est_tokens_saved=0,
-            strategy=f"safe_mode:{','.join(safe.reasons)}",
-            condensed=False,
+            out_lines=len(safe_text.splitlines()),
+            omitted_lines=safe_omitted,
+            est_tokens_saved=safe_saved,
+            strategy=f"safe_mode:{','.join(safe.reasons)}+capped",
+            condensed=True,
         )
 
     cleaned_lines = _collapse_whitespace_and_dedup(cleaned.split("\n"))

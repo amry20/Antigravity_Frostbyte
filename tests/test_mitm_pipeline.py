@@ -109,3 +109,114 @@ def test_mitm_pipeline_processes_json_when_content_type_missing(tmp_path: Path) 
     )
     assert "frostbyte_req" in req_out.metadata
     assert req_out.metadata["frostbyte_req"]["messages"] == 2
+
+
+def test_mitm_pipeline_records_rewrite_ms_session_id_and_rotates_logs(tmp_path: Path) -> None:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import analyze_cache  # noqa: E402
+    from frostbyte.mitm_pipeline import _DEBUG_LOG_MAX_BYTES
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    # Deduplicated seen_paths logging
+    pipe.log_seen_path("POST", "daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse")
+    pipe.log_seen_path("POST", "daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse")
+    seen_lines = (tmp_path / "seen_paths.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(seen_lines) == 1
+
+    # Debug log rotation when oversized
+    dbg = tmp_path / "debug.jsonl"
+    dbg.write_bytes(b"x" * (_DEBUG_LOG_MAX_BYTES + 16))
+    pipe._debug_write_count = 0
+    pipe._log_debug("rotated-check")
+    assert (tmp_path / "debug.jsonl.1").is_file()
+    assert "rotated-check" in dbg.read_text(encoding="utf-8")
+
+    # rewrite_ms and session_id in usage_entry
+    payload = {
+        "model": "gemini-2.5-pro",
+        "contents": [
+            {"role": "user", "parts": [{"text": "pin-conv-123456"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+        ],
+    }
+    req_out = asyncio.run(
+        pipe.process_request(
+            host="generativelanguage.googleapis.com",
+            path="/v1beta/models/gemini-2.5-pro:generateContent",
+            headers={"Content-Type": "application/json"},
+            raw_text=json.dumps(payload),
+        )
+    )
+    req_meta = req_out.metadata["frostbyte_req"]
+    assert isinstance(req_meta["rewrite_ms"], float)
+    assert req_meta["rewrite_ms"] >= 0.0
+    assert len(req_meta["session_id"]) == 12
+
+    resp_bytes = json.dumps(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 200,
+                "candidatesTokenCount": 20,
+                "cachedContentTokenCount": 150,
+                "totalTokenCount": 220,
+            }
+        }
+    ).encode("utf-8")
+    resp_out = pipe.process_response(
+        host="generativelanguage.googleapis.com",
+        path="/v1beta/models/gemini-2.5-pro:generateContent",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=resp_bytes,
+        metadata=req_out.metadata,
+    )
+    assert resp_out.usage_entry is not None
+    assert resp_out.usage_entry["session_id"] == req_meta["session_id"]
+    assert resp_out.usage_entry["rewrite_ms"] == req_meta["rewrite_ms"]
+
+    # analyze_cache attributes ttl_gap before tail_rewrite and groups by session_id
+    usage_rows = [
+        {
+            "ts": "2026-12-11T10:00:00Z",
+            "model": "gemini-2.5-pro",
+            "session_id": "sessA",
+            "status_code": 200,
+            "messages": 4,
+            "prompt_tokens": 10000,
+            "cached_tokens": 9000,
+            "tools_hash": "t1",
+            "sys_hash": "s1",
+            "tail_rewritten": False,
+        },
+        {
+            "ts": "2026-12-11T10:01:00Z",
+            "model": "gemini-2.5-pro",
+            "session_id": "sessB",
+            "status_code": 200,
+            "messages": 2,
+            "prompt_tokens": 5000,
+            "cached_tokens": 0,
+            "tools_hash": "t2",
+            "sys_hash": "s2",
+            "tail_rewritten": False,
+        },
+        {
+            "ts": "2026-12-11T10:10:00Z",
+            "model": "gemini-2.5-pro",
+            "session_id": "sessA",
+            "status_code": 200,
+            "messages": 6,
+            "prompt_tokens": 12000,
+            "cached_tokens": 0,
+            "tools_hash": "t1",
+            "sys_hash": "s1",
+            "tail_rewritten": True,
+        },
+    ]
+    res = analyze_cache.analyze(usage_rows, [], ttl=300)
+    assert res["causes"]["first_turn_of_model"] == 2
+    assert res["causes"]["ttl_gap"] == 1
+    assert res["causes"]["tail_rewrite"] == 0

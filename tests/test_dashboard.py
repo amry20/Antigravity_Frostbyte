@@ -518,6 +518,52 @@ class TestDashboard(unittest.TestCase):
             (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
             self.assertEqual(metrics["mitm"]["output_usage"]["cache_drops"], 0)
+            self.assertEqual(metrics["mitm"]["output_usage"]["ttl_expired_turns"], 0)
+
+    def test_ttl_expired_separated_from_cache_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Turn 1: steady cache
+                {"ts": "2026-12-11T15:07:57Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 624, "prompt_tokens": 70_000, "cached_tokens": 67_000},
+                # Helper turn right before main turn must NOT reset main idle timer
+                {"ts": "2026-12-11T15:15:14Z", "model": "gemini-2.5-flash-lite", "is_helper": True, "messages": 1, "prompt_tokens": 2_000, "cached_tokens": 0},
+                # Turn 2: 437s idle (>= 240s) + cached_tokens=0 -> ttl_expired, NOT cache_drop
+                {"ts": "2026-12-11T15:15:14Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 626, "prompt_tokens": 70_205, "cached_tokens": 0},
+                # Turn 3: 5s later cache recovers
+                {"ts": "2026-12-11T15:15:19Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 628, "prompt_tokens": 71_000, "cached_tokens": 68_000},
+                # Turn 4: 15s later (< 240s) + cached_tokens=0 -> real cache_drop
+                {"ts": "2026-12-11T15:15:34Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 630, "prompt_tokens": 72_000, "cached_tokens": 0},
+                # Turn 5: 5s later recovers again
+                {"ts": "2026-12-11T15:15:39Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 632, "prompt_tokens": 73_000, "cached_tokens": 70_000},
+                # Turn 6: 300s idle (>= 240s) but partial cached_tokens > 0 -> real partial cache_drop
+                {"ts": "2026-12-11T15:20:39Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 634, "prompt_tokens": 74_000, "cached_tokens": 10_000},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["ttl_expired_turns"], 1)
+            self.assertEqual(out_u["cache_drops"], 2)
+            by_ts = {r["ts"]: r for r in out_u["recent"] if not r["is_helper"]}
+            self.assertTrue(by_ts["2026-12-11T15:15:14Z"]["ttl_expired"])
+            self.assertFalse(by_ts["2026-12-11T15:15:14Z"]["cache_drop"])
+            self.assertEqual(by_ts["2026-12-11T15:15:14Z"]["idle_sec"], 437.0)
+            self.assertFalse(by_ts["2026-12-11T15:15:34Z"]["ttl_expired"])
+            self.assertTrue(by_ts["2026-12-11T15:15:34Z"]["cache_drop"])
+            self.assertFalse(by_ts["2026-12-11T15:20:39Z"]["ttl_expired"])
+            self.assertTrue(by_ts["2026-12-11T15:20:39Z"]["cache_drop"])
+
+    def test_dashboard_html_renders_ttl_expired_pill(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        html = render_dashboard_html()
+        self.assertIn("r.ttl_expired", html)
+        self.assertIn("ttl expired", html)
+        self.assertIn("ttl_expired_turns", html)
+        self.assertIn(".pill.muted", html)
 
     def test_shaping_relocate_dynamic_sys_tags_toggle_and_cache_diffs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

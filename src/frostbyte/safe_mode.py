@@ -106,3 +106,27 @@ def detect_safe_mode(text: str) -> SafeModeMatch:
         reasons=tuple(reasons),
         has_secrets=has_secrets,
     )
+
+
+def safe_mode_signal_indices(lines: list[str], *, context_lines: int = 2) -> list[int]:
+    """Return sorted line indices matching safe-mode patterns (plus small surrounding context)."""
+    n = len(lines)
+    if n == 0:
+        return []
+    hits: set[int] = set()
+    for idx, line in enumerate(lines):
+        if (
+            _PEM_RE.search(line)
+            or _CRED_PREFIX_RE.search(line)
+            or _CRED_KV_RE.search(line)
+            or _PY_TRACE_RE.search(line)
+            or _RUST_TRACE_RE.search(line)
+            or _GO_TRACE_RE.search(line)
+            or _AT_FRAME_RE.match(line)
+            or _SQL_DDL_RE.search(line)
+        ):
+            for c in range(max(0, idx - context_lines), min(n, idx + context_lines + 1)):
+                hits.add(c)
+            if len(hits) >= 200:
+                break
+    return sorted(hits)
