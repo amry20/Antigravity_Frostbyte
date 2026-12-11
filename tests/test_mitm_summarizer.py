@@ -847,6 +847,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgA",
                 compact_min_messages=12,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
                 compact_keep_recent_turns=0,
             )
             self.assertTrue(r_a["compacted"])
@@ -864,6 +865,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgB",
                 compact_min_messages=12,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
             )
             self.assertTrue(r_drift["compacted"])
             self.assertEqual(r_drift["compact_boundary"], 18)
@@ -876,6 +878,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgA",
                 compact_min_messages=12,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
             )
             self.assertFalse(r_other_model["compacted"])
 
@@ -890,6 +893,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgB",
                 compact_min_messages=12,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
                 compact_keep_recent_turns=0,
             )
             self.assertTrue(r_epoch2["compacted"])
@@ -904,6 +908,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfgA",
                 compact_min_messages=12,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
             )
             self.assertTrue(r_osc["compacted"])
             self.assertEqual(r_osc["compact_boundary"], r_epoch2["compact_boundary"])
@@ -1531,6 +1536,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 context_config_hash="cfg",
                 compact_min_messages=10,
                 compact_min_chars=5_000,
+                compact_summary_budget=8_000,
                 compact_keep_recent_turns=2,
             )
             self.assertTrue(res["compacted"])

@@ -397,11 +397,22 @@ def _normalize_disabled_components(raw: Any) -> list[str]:
 
 def default_shaping_config() -> dict[str, Any]:
     """Return baseline shaping config from environment variables."""
-    env_disabled = [
-        x.strip()
-        for x in os.environ.get("FROSTBYTE_MITM_DISABLED_PROMPT_COMPONENTS", "").split(",")
-        if x.strip()
-    ]
+    env_disabled_raw = os.environ.get("FROSTBYTE_MITM_DISABLED_PROMPT_COMPONENTS")
+    if env_disabled_raw is None:
+        env_disabled = [
+            "sys:artifacts",
+            "sys:featured_plugins",
+            "sys:guidelines",
+            "sys:messaging",
+            "tool:search_marketplace",
+            "tool:swarm",
+        ]
+    else:
+        env_disabled = [
+            x.strip()
+            for x in env_disabled_raw.split(",")
+            if x.strip()
+        ]
     return {
         # OFF by default: flipping thinkingLevel per turn changes generationConfig and
         # measurably busts the server prompt cache (see tools/analyze_cache.py).
@@ -422,9 +433,9 @@ def default_shaping_config() -> dict[str, Any]:
             else "frostbyte_first"
         ),
         "compact_mode": (
-            "llm_fallback"
-            if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "deterministic").strip().lower() == "llm_fallback"
-            else "deterministic"
+            "deterministic"
+            if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "llm_fallback").strip().lower() == "deterministic"
+            else "llm_fallback"
         ),
         "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-2.5-flash-lite").strip()
         or "gemini-2.5-flash-lite",
@@ -436,8 +447,8 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "prune_idle_skills": os.environ.get("FROSTBYTE_MITM_PRUNE_IDLE_SKILLS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "8000"))),
-        "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "6"))),
+        "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "12000"))),
+        "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "8"))),
         "native_checkpoint_max_tokens": max(
             0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "0"))
         ),
@@ -454,9 +465,9 @@ def default_shaping_config() -> dict[str, Any]:
             else "off"
         ),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
-        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "0").strip().lower()
+        "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "0").strip().lower()
+        "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "tool_desc_max_chars": max(
             40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "120"))
@@ -469,10 +480,10 @@ def default_shaping_config() -> dict[str, Any]:
         "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "model_condense_min_chars": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "6000"))
+            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "8000"))
         ),
         "model_condense_budget": max(
-            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "2000"))
+            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "2500"))
         ),
         "model_condense_mode": (
             "deterministic"
@@ -489,7 +500,7 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "relocate_dynamic_sys_tags": os.environ.get("FROSTBYTE_MITM_RELOCATE_DYNAMIC_SYS_TAGS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "0").strip().lower()
+        "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
         "codex_chain_reset_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET", "1").strip().lower()

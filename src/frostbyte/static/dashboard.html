@@ -1885,8 +1885,8 @@
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-mode">FrostByte Summarizer Mode</label>
             <select id="cfg-compact-mode" class="cfg-select" onchange="saveCompactMode(this.value)">
-              <option value="deterministic">Deterministic (0 API tokens)</option>
               <option value="llm_fallback">LLM + Deterministic Fallback</option>
+              <option value="deterministic">Deterministic (0 API tokens)</option>
             </select>
           </div>
           <div class="cfg-field">
@@ -2059,11 +2059,11 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-summary-budget">FrostByte Summary Budget (chars)</label>
-            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="8000" />
+            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="12000" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-keep-recent">Keep Recent Turns (0 = all old)</label>
-            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="6" />
+            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="8" />
           </div>
         </div>
 
@@ -2101,11 +2101,11 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-min-chars">Min Reply Chars (&gt;= 500)</label>
-            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="6000" />
+            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="8000" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-budget">Reply Summary Budget (chars)</label>
-            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="2000" />
+            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="2500" />
           </div>
         </div>
 
@@ -3152,8 +3152,8 @@ function renderOutputUsage(d) {
   }
   setInputIfIdle('cfg-codex-chain-token-threshold', sc.codex_chain_reset_token_threshold ?? 120000);
   setInputIfIdle('cfg-codex-chain-min-turns', sc.codex_chain_reset_min_delta_turns ?? 24);
-  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 8000);
-  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 6);
+  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 12000);
+  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 8);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
   setInputIfIdle('cfg-native-thinking', sc.native_checkpoint_thinking ?? 'off');
   syncNativeProfileSelect();
@@ -3167,8 +3167,8 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-model-condense-mode', sc.model_condense_mode === 'deterministic' ? 'deterministic' : 'llm_fallback');
   setInputIfIdle('cfg-model-condense-model', sc.model_condense_llm_model || 'gemini-2.5-flash-lite');
   setInputIfIdle('cfg-model-condense-thinking', sc.model_condense_thinking_budget ?? 0);
-  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 6000);
-  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 2000);
+  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 8000);
+  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 2500);
   setInputIfIdle('cfg-pin-system', String(sc.pin_system_instruction !== false));
   setInputIfIdle('cfg-relocate-dyn-sys', String(sc.relocate_dynamic_sys_tags !== false));
   setInputIfIdle('cfg-externalize-responses', String(Boolean(sc.externalize_large_responses)));

@@ -294,7 +294,7 @@ class MitmPipeline:
         self.auto_compact = bool(cfg.get("auto_compact", False))
         self.drop_old_thoughts = bool(cfg.get("drop_old_thoughts", True))
         self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
-        self.compact_mode = str(cfg.get("compact_mode") or "deterministic")
+        self.compact_mode = str(cfg.get("compact_mode") or "llm_fallback")
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
@@ -311,8 +311,8 @@ class MitmPipeline:
         self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
         self.native_checkpoint_thinking = str(cfg.get("native_checkpoint_thinking", "off") or "off").strip().lower()
         new_disabled = list(cfg.get("disabled_prompt_components") or [])
-        new_minify = bool(cfg.get("minify_tool_schemas", False))
-        new_compact_manifests = bool(cfg.get("compact_manifests", False))
+        new_minify = bool(cfg.get("minify_tool_schemas", True))
+        new_compact_manifests = bool(cfg.get("compact_manifests", True))
         new_td_max = int(cfg.get("tool_desc_max_chars", 120))
         if (
             getattr(self, "disabled_prompt_components", None) != new_disabled
@@ -341,7 +341,7 @@ class MitmPipeline:
         self.rewriter.model_condense_budget = self.model_condense_budget
         self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
-        self.externalize_large_responses = bool(cfg.get("externalize_large_responses", False))
+        self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
         self.codex_chain_reset_enabled = bool(cfg.get("codex_chain_reset_enabled", True))
         self.codex_chain_reset_token_threshold = max(

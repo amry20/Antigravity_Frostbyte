@@ -27,14 +27,14 @@ DEFAULT_READ_RESPONSE_BUDGET = 600  # preserve more context for file-read tools 
 DEFAULT_CALL_ARG_BUDGET = 200  # max chars per string arg inside unsigned functionCall.args
 DEFAULT_CALL_CONTENT_BUDGET = 300  # larger budget for file Content/Target/Replacement anchors
 DEFAULT_CALL_ARG_TIER = "content"  # rollout tier: off | safe | content | all
-DEFAULT_MODEL_CONDENSE_MIN_CHARS = 2_500
-DEFAULT_MODEL_CONDENSE_BUDGET = 900
+DEFAULT_MODEL_CONDENSE_MIN_CHARS = 8_000
+DEFAULT_MODEL_CONDENSE_BUDGET = 2_500
 MODEL_CONDENSE_MARKER = "[frostbyte condensed prior reply"
 COMPACT_FORMAT_VERSION = "v2.1"
 DEFAULT_COMPACT_MIN_MESSAGES = 48
 DEFAULT_COMPACT_MIN_CHARS = 240_000
-DEFAULT_COMPACT_SUMMARY_BUDGET = 8_000
-DEFAULT_COMPACT_KEEP_RECENT_TURNS = 6
+DEFAULT_COMPACT_SUMMARY_BUDGET = 12_000
+DEFAULT_COMPACT_KEEP_RECENT_TURNS = 8
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
 from .tool_policy import (
     CURATED_CHECK_TOOLS as _CURATED_CHECK_TOOL_NAMES,

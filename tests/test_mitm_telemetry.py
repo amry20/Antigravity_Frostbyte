@@ -291,14 +291,14 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             defaults = default_shaping_config()
             self.assertFalse(defaults["adaptive_thinking"])
             self.assertTrue(defaults["auto_compact"])
-            self.assertEqual(defaults["compact_mode"], "deterministic")
+            self.assertEqual(defaults["compact_mode"], "llm_fallback")
             self.assertEqual(defaults["compact_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 8192)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
             self.assertEqual(defaults["compact_min_messages"], 48)
             self.assertEqual(defaults["compact_min_chars"], 240_000)
-            self.assertEqual(defaults["compact_summary_budget"], 8_000)
-            self.assertEqual(defaults["compact_keep_recent_turns"], 6)
+            self.assertEqual(defaults["compact_summary_budget"], 12_000)
+            self.assertEqual(defaults["compact_keep_recent_turns"], 8)
         finally:
             for k, v in saved_env.items():
                 if v is not None:
@@ -310,14 +310,14 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 m_dir,
                 {
                     "auto_compact": True,
-                    "compact_mode": "llm_fallback",
+                    "compact_mode": "deterministic",
                     "compact_min_messages": 100,
                     "compact_min_chars": 350_000,
                     "compact_summary_budget": 10_000,
                 },
             )
             self.assertTrue(saved["auto_compact"])
-            self.assertEqual(saved["compact_mode"], "llm_fallback")
+            self.assertEqual(saved["compact_mode"], "deterministic")
             self.assertEqual(saved["compact_min_messages"], 100)
             # Out-of-bounds / boolean ints should be ignored safely
             rejected = save_shaping_config(
@@ -325,7 +325,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 {"auto_compact": "yes", "compact_mode": "bogus", "compact_min_messages": True, "compact_min_chars": 100, "compact_summary_budget": 100},
             )
             self.assertTrue(rejected["auto_compact"])
-            self.assertEqual(rejected["compact_mode"], "llm_fallback")
+            self.assertEqual(rejected["compact_mode"], "deterministic")
             self.assertEqual(rejected["compact_min_messages"], 100)
             self.assertEqual(rejected["compact_chars"] if "compact_chars" in rejected else rejected["compact_min_chars"], 350_000)
             self.assertEqual(load_shaping_config(m_dir)["compact_summary_budget"], 10_000)
@@ -569,7 +569,17 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_str:
             m_dir = Path(tmp_str)
-            self.assertEqual(default_shaping_config()["disabled_prompt_components"], [])
+            self.assertEqual(
+                default_shaping_config()["disabled_prompt_components"],
+                [
+                    "sys:artifacts",
+                    "sys:featured_plugins",
+                    "sys:guidelines",
+                    "sys:messaging",
+                    "tool:search_marketplace",
+                    "tool:swarm",
+                ],
+            )
             saved = save_shaping_config(
                 m_dir,
                 {"disabled_prompt_components": [" sys:featured_plugins ", "skill:caveman", "sys:featured_plugins", ""]},
@@ -586,8 +596,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             m_dir = Path(tmp_str)
             dflt = default_shaping_config()
             self.assertTrue(dflt["model_condense_enabled"])
-            self.assertEqual(dflt["model_condense_min_chars"], 6000)
-            self.assertEqual(dflt["model_condense_budget"], 2000)
+            self.assertEqual(dflt["model_condense_min_chars"], 8000)
+            self.assertEqual(dflt["model_condense_budget"], 2500)
             self.assertEqual(dflt["model_condense_mode"], "llm_fallback")
             self.assertEqual(dflt["model_condense_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(dflt["model_condense_thinking_budget"], 0)
