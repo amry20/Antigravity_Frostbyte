@@ -1946,18 +1946,18 @@
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-codex-chain-summary-model">Codex LLM Helper Model</label>
             <select id="cfg-codex-chain-summary-model" class="cfg-select" onchange="onCodexHelperModelChange(this.value)">
-              <option value="gpt-5.4-mini">gpt-5.4-mini (Default)</option>
+              <option value="gpt-6-luna">gpt-6-luna (Default - Codex)</option>
+              <option value="gpt-5.4-mini">gpt-5.4-mini</option>
               <option value="gpt-5.1-codex-mini">gpt-5.1-codex-mini</option>
               <option value="gpt-4.1-mini">gpt-4.1-mini</option>
               <option value="gpt-4o-mini">gpt-4o-mini</option>
               <option value="gpt-5.4-nano">gpt-5.4-nano</option>
-              <option value="gpt-6-luna">gpt-6-luna</option>
               <option value="__custom__">Custom model...</option>
             </select>
           </div>
           <div id="cfg-codex-chain-summary-custom-wrap" class="cfg-field" style="display:none;">
             <label class="cfg-label" for="cfg-codex-chain-summary-custom">Custom Codex Helper Model</label>
-            <input id="cfg-codex-chain-summary-custom" type="text" class="cfg-input mono" value="gpt-5.4-mini" placeholder="e.g. gpt-5.4-mini" />
+            <input id="cfg-codex-chain-summary-custom" type="text" class="cfg-input mono" value="gpt-6-luna" placeholder="e.g. gpt-6-luna" />
           </div>
         </div>
 
@@ -2585,11 +2585,11 @@ function toggleCodexCustomModelWrap(isCustom) {
 function getSelectedCodexHelperModel() {
   const sel = document.getElementById('cfg-codex-chain-summary-model');
   const customEl = document.getElementById('cfg-codex-chain-summary-custom');
-  if (!sel) return 'gpt-5.4-mini';
+  if (!sel) return 'gpt-6-luna';
   if (sel.value === '__custom__') {
-    return (customEl && customEl.value.trim()) || 'gpt-5.4-mini';
+    return (customEl && customEl.value.trim()) || 'gpt-6-luna';
   }
-  return sel.value || 'gpt-5.4-mini';
+  return sel.value || 'gpt-6-luna';
 }
 
 async function saveCodexHelperMode(val) {
@@ -3142,7 +3142,7 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-idle-min-chars', sc.idle_compact_min_chars ?? 80000);
   setInputIfIdle('cfg-codex-chain-enabled', String(sc.codex_chain_reset_enabled !== false));
   setInputIfIdle('cfg-codex-chain-llm-enabled', String(sc.codex_chain_reset_llm_enabled !== false));
-  const codexModel = (sc.codex_chain_reset_summary_model || 'gpt-5.4-mini').trim();
+  const codexModel = (sc.codex_chain_reset_summary_model || 'gpt-6-luna').trim();
   const isCodexPreset = CODEX_HELPER_MODEL_PRESETS.has(codexModel);
   if (!dirtyConfigInputs.has('cfg-codex-chain-summary-model') && !dirtyConfigInputs.has('cfg-codex-chain-summary-custom')) {
     setInputIfIdle('cfg-codex-chain-summary-model', isCodexPreset ? codexModel : '__custom__');

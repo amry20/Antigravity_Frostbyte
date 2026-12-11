@@ -503,9 +503,9 @@ def default_shaping_config() -> dict[str, Any]:
             1, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_KEEP_RECENT", "4"))
         ),
         "codex_chain_reset_summary_model": os.environ.get(
-            "FROSTBYTE_CODEX_CHAIN_RESET_MODEL", "gpt-5.4-mini"
+            "FROSTBYTE_CODEX_CHAIN_RESET_MODEL", "gpt-6-luna"
         ).strip()
-        or "gpt-5.4-mini",
+        or "gpt-6-luna",
         "codex_chain_reset_llm_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_LLM", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "codex_chain_reset_summary_budget": max(

@@ -12,10 +12,12 @@ a balanced recent tail) once token, turn, or idle thresholds are crossed.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -61,7 +63,45 @@ _STRIP_WS_HEADERS = frozenset(
         "sec-websocket-protocol",
     }
 )
-_SMALL_GPT_FALLBACKS = ("gpt-5.4-mini", "gpt-5.1-codex-mini", "gpt-4.1-mini")
+_SMALL_GPT_FALLBACKS = ("gpt-6-luna", "gpt-5.4-mini", "gpt-5.1-codex-mini", "gpt-4.1-mini")
+_UNSUPPORTED_MODELS_LOCK = threading.Lock()
+_UNSUPPORTED_MODELS_BY_HOST: dict[str, set[str]] = {}
+
+
+def _call_llm_summarizer(
+    fn: Callable[..., tuple[str, str, dict[str, int]]],
+    *,
+    items: list[dict[str, Any]],
+    prior_summary: str,
+    upstream_url: str,
+    headers: dict[str, str],
+    summary_model: str,
+    budget: int,
+    timeout_sec: float,
+    active_model: str = "",
+    on_debug: Callable[[str], None] | None = None,
+) -> tuple[str, str, dict[str, int]]:
+    """Invoke *fn* cleanly, passing optional kwargs only if its signature accepts them."""
+    kwargs: dict[str, Any] = {
+        "items": items,
+        "prior_summary": prior_summary,
+        "upstream_url": upstream_url,
+        "headers": headers,
+        "summary_model": summary_model,
+        "budget": budget,
+        "timeout_sec": timeout_sec,
+    }
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var_kw or "active_model" in params:
+            kwargs["active_model"] = active_model
+        if accepts_var_kw or "on_debug" in params:
+            kwargs["on_debug"] = on_debug
+    except (ValueError, TypeError):
+        pass
+    return fn(**kwargs)
 
 _COMPACT_SYSTEM_PROMPT = (
     "You are an expert coding-session context compactor. Produce a dense, factual, "
@@ -377,9 +417,11 @@ def summarize_codex_transcript_via_llm(
     prior_summary: str,
     upstream_url: str,
     headers: dict[str, str],
-    summary_model: str = "gpt-5.4-mini",
+    summary_model: str = "gpt-6-luna",
     budget: int = 8_000,
     timeout_sec: float = 20.0,
+    active_model: str = "",
+    on_debug: Callable[[str], None] | None = None,
 ) -> tuple[str, str, dict[str, int]]:
     """Call a small GPT model via the live Codex endpoint to produce an informative summary.
 
@@ -397,25 +439,32 @@ def summarize_codex_transcript_via_llm(
     elif target_url.startswith("ws://"):
         target_url = "http://" + target_url[5:]
 
+    host_key = (urllib.parse.urlsplit(target_url).hostname or "").lower()
+
     fwd_headers = {
         k: v
         for k, v in headers.items()
         if k.lower() not in _STRIP_WS_HEADERS
     }
     fwd_headers["Content-Type"] = "application/json"
-    fwd_headers.setdefault("Accept", "text/event-stream")
+    fwd_headers["Accept"] = "text/event-stream"
 
     user_prompt = (
         f"Compact the following coding session history into a rich handoff summary "
         f"(strictly <= {max(1500, budget - 160)} characters):\n\n{digest}"
     )
 
-    candidates: list[str] = []
-    if summary_model:
-        candidates.append(summary_model.strip())
-    for fb in _SMALL_GPT_FALLBACKS:
-        if fb not in candidates:
-            candidates.append(fb)
+    with _UNSUPPORTED_MODELS_LOCK:
+        unsupported = set(_UNSUPPORTED_MODELS_BY_HOST.get(host_key, ()))
+
+    raw_candidates: list[str] = []
+    for m in (summary_model, *_SMALL_GPT_FALLBACKS, active_model):
+        ms = str(m or "").strip()
+        if ms and ms not in raw_candidates:
+            raw_candidates.append(ms)
+    candidates = [m for m in raw_candidates if m not in unsupported]
+    if not candidates and raw_candidates:
+        candidates = [raw_candidates[-1]]
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for model_cand in candidates:
@@ -443,15 +492,34 @@ def summarize_codex_transcript_via_llm(
             with opener.open(req, timeout=timeout_sec) as resp:
                 raw_bytes = resp.read()
             text, usage = parse_codex_sse_or_json_text(raw_bytes)
-            if text and len(text) >= 80:
+            if text and len(text) >= 40:
                 if not text.lstrip().startswith(CHAIN_COMPACT_MARKER):
                     text = f"{CHAIN_COMPACT_MARKER} (model={model_cand})\n{text}"
                 return text[:budget], model_cand, usage
+            if on_debug:
+                on_debug(f"CODEX-CHAIN-LLM short/empty response model={model_cand} chars={len(text)}")
         except urllib.error.HTTPError as exc:
+            err_snippet = ""
+            try:
+                err_snippet = exc.read(240).decode("utf-8", errors="replace").replace("\n", " ").strip()
+            except Exception:
+                pass
+            if on_debug:
+                on_debug(f"CODEX-CHAIN-LLM http={exc.code} model={model_cand} err={err_snippet[:160]}")
             if exc.code in {400, 404, 422}:
+                if host_key and (
+                    exc.code in {404, 422}
+                    or "model" in err_snippet.lower()
+                    or "not supported" in err_snippet.lower()
+                    or "model_not_found" in err_snippet.lower()
+                ):
+                    with _UNSUPPORTED_MODELS_LOCK:
+                        _UNSUPPORTED_MODELS_BY_HOST.setdefault(host_key, set()).add(model_cand)
                 continue
             return "", "", {}
-        except Exception:
+        except Exception as exc:
+            if on_debug:
+                on_debug(f"CODEX-CHAIN-LLM exc model={model_cand} err={type(exc).__name__}: {exc}")
             return "", "", {}
     return "", "", {}
 
@@ -546,7 +614,7 @@ class CodexChainManager:
         min_delta_turns: int = 24,
         idle_sec: float = 660.0,
         keep_recent_turns: int = 4,
-        summary_model: str = "gpt-5.4-mini",
+        summary_model: str = "gpt-6-luna",
         llm_enabled: bool = True,
         summary_budget: int = 8_000,
         llm_timeout_sec: float = 20.0,
@@ -561,7 +629,7 @@ class CodexChainManager:
         self.min_delta_turns = max(4, int(min_delta_turns))
         self.idle_sec = max(0.0, float(idle_sec))
         self.keep_recent_turns = max(1, int(keep_recent_turns))
-        self.summary_model = (summary_model or "gpt-5.4-mini").strip()
+        self.summary_model = (summary_model or "gpt-6-luna").strip()
         self.llm_enabled = bool(llm_enabled)
         self.summary_budget = max(2_000, int(summary_budget))
         self.llm_timeout_sec = max(3.0, float(llm_timeout_sec))
@@ -634,12 +702,14 @@ class CodexChainManager:
         prior_summary = state.prior_summary
         upstream_url = state.last_upstream_url
         headers = dict(state.last_headers)
+        active_model = state.model
         pin_key = state.session_pin_key
         state.summary_inflight = True
 
         def _worker() -> None:
             try:
-                text, used_model, usage = self._llm_summarizer(
+                text, used_model, usage = _call_llm_summarizer(
+                    self._llm_summarizer,
                     items=items_snapshot,
                     prior_summary=prior_summary,
                     upstream_url=upstream_url,
@@ -647,6 +717,8 @@ class CodexChainManager:
                     summary_model=self.summary_model,
                     budget=self.summary_budget,
                     timeout_sec=self.llm_timeout_sec,
+                    active_model=active_model,
+                    on_debug=self._on_debug,
                 )
                 with self._lock:
                     cur = self._states.get(pin_key)
@@ -661,11 +733,17 @@ class CodexChainManager:
                                 "tokens": int(usage.get("output_tokens") or 0),
                             }
                             self._save_locked()
-                if text and self._on_debug:
-                    self._on_debug(
-                        f"CODEX-CHAIN-PREWARM pin={pin_key[:24]} upto={split_idx} "
-                        f"model={used_model} chars={len(text)}"
-                    )
+                if self._on_debug:
+                    if text:
+                        self._on_debug(
+                            f"CODEX-CHAIN-PREWARM pin={pin_key[:24]} upto={split_idx} "
+                            f"model={used_model} chars={len(text)}"
+                        )
+                    else:
+                        self._on_debug(
+                            f"CODEX-CHAIN-PREWARM failed pin={pin_key[:24]} upto={split_idx} "
+                            f"model={self.summary_model}"
+                        )
                 if usage and self._on_llm_usage:
                     self._on_llm_usage(used_model or self.summary_model, usage)
             except Exception as exc:
@@ -738,6 +816,8 @@ class CodexChainManager:
         raw_key = str(body.get("prompt_cache_key") or "").strip()
         prev_resp_id = str(body.get("previous_response_id") or "").strip()
 
+        need_sync_llm = False
+        sync_llm_ctx: dict[str, Any] = {}
         with self._lock:
             state = self._get_or_create_locked(session_pin_key)
             if raw_key and not state.orig_prompt_cache_key:
@@ -814,7 +894,7 @@ class CodexChainManager:
                     idle_seconds is not None
                     and self.idle_sec > 0
                     and idle_seconds >= self.idle_sec
-                    and (state.last_prompt_tokens >= 50_000 or state.delta_turns >= 8)
+                    and (state.last_prompt_tokens >= 30_000 or state.delta_turns >= 6)
                 ):
                     trigger_reason = f"idle={idle_seconds:.0f}s>={self.idle_sec:.0f}s"
 
@@ -835,27 +915,145 @@ class CodexChainManager:
 
             if split_idx > 0:
                 older_items = state.transcript[:split_idx]
-                tail_items = state.transcript[split_idx:]
                 summary_text = ""
                 summary_mode = "deterministic"
 
                 pending = state.pending_summary
+                eff_url = upstream_url or state.last_upstream_url
+                eff_headers = dict(headers or state.last_headers)
+                can_sync_llm = bool(self.llm_enabled and eff_url and eff_headers)
+
                 if pending and isinstance(pending.get("text"), str) and pending["text"].strip():
                     upto_idx = int(pending.get("upto_idx") or 0)
                     if upto_idx >= split_idx:
                         summary_text = pending["text"].strip()
                         summary_mode = f"llm({pending.get('model') or self.summary_model})"
-                    elif upto_idx > 0 and upto_idx < split_idx:
+                    elif 0 < upto_idx < split_idx:
                         gap_items = older_items[upto_idx:]
-                        gap_summary = build_deterministic_codex_summary(
-                            gap_items,
+                        if len(gap_items) >= 4 and can_sync_llm:
+                            need_sync_llm = True
+                            sync_llm_ctx = {
+                                "items": copy.deepcopy(gap_items),
+                                "prior_summary": pending["text"].strip(),
+                                "upstream_url": eff_url,
+                                "headers": eff_headers,
+                                "active_model": state.model,
+                                "expected_epoch": state.active_epoch,
+                                "split_idx": split_idx,
+                                "trigger_reason": trigger_reason,
+                            }
+                        else:
+                            summary_text = build_deterministic_codex_summary(
+                                gap_items,
+                                prior_summary=pending["text"].strip(),
+                                budget=self.summary_budget,
+                            )
+                            summary_mode = f"llm({pending.get('model') or self.summary_model})+delta"
+
+                if not summary_text and not need_sync_llm:
+                    if can_sync_llm:
+                        need_sync_llm = True
+                        sync_llm_ctx = {
+                            "items": copy.deepcopy(older_items),
+                            "prior_summary": state.prior_summary,
+                            "upstream_url": eff_url,
+                            "headers": eff_headers,
+                            "active_model": state.model,
+                            "expected_epoch": state.active_epoch,
+                            "split_idx": split_idx,
+                            "trigger_reason": trigger_reason,
+                        }
+                    else:
+                        summary_text = build_deterministic_codex_summary(
+                            older_items,
+                            prior_summary=state.prior_summary,
+                            budget=self.summary_budget,
+                        )
+                        summary_mode = "deterministic"
+
+                if not need_sync_llm:
+                    self._apply_chain_reset_locked(
+                        state=state,
+                        body=body,
+                        raw_input=raw_input,
+                        incoming_sanitized=incoming_sanitized,
+                        split_idx=split_idx,
+                        summary_text=summary_text,
+                        summary_mode=summary_mode,
+                        trigger_reason=trigger_reason,
+                        meta=meta,
+                    )
+                    return meta
+            else:
+                # No reset on this turn: keep prompt_cache_key aligned to the active epoch,
+                # append delta items, and pre-warm background LLM summary if approaching threshold.
+                if state.active_epoch > 0 and prev_resp_id and state.orig_prompt_cache_key:
+                    body["prompt_cache_key"] = rotate_prompt_cache_key(state.orig_prompt_cache_key, state.active_epoch)
+                    meta["cache_key_rotated"] = True
+
+                if incoming_sanitized:
+                    state.transcript.extend(incoming_sanitized)
+                    if len(state.transcript) > MAX_TRANSCRIPT_ITEMS:
+                        state.transcript = state.transcript[-MAX_TRANSCRIPT_ITEMS:]
+                state.delta_turns += 1
+                meta["epoch"] = state.active_epoch
+                meta["transcript_len"] = len(state.transcript)
+                self._maybe_start_prewarm_locked(state)
+                self._save_locked()
+                return meta
+
+        # Synchronous LLM summarization outside self._lock (3-4s latency acceptable on reset).
+        t0 = time.monotonic()
+        llm_text, used_model, llm_usage = _call_llm_summarizer(
+            self._llm_summarizer,
+            items=sync_llm_ctx["items"],
+            prior_summary=sync_llm_ctx["prior_summary"],
+            upstream_url=sync_llm_ctx["upstream_url"],
+            headers=sync_llm_ctx["headers"],
+            summary_model=self.summary_model,
+            budget=self.summary_budget,
+            timeout_sec=self.llm_timeout_sec,
+            active_model=sync_llm_ctx["active_model"],
+            on_debug=self._on_debug,
+        )
+        dt = time.monotonic() - t0
+        if llm_usage and self._on_llm_usage:
+            self._on_llm_usage(used_model or self.summary_model, llm_usage)
+        if self._on_debug:
+            if llm_text:
+                self._on_debug(
+                    f"CODEX-CHAIN-SYNC-LLM pin={session_pin_key[:24]} "
+                    f"model={used_model or self.summary_model} chars={len(llm_text)} dt={dt:.2f}s"
+                )
+            else:
+                self._on_debug(
+                    f"CODEX-CHAIN-SYNC-LLM fallback=deterministic pin={session_pin_key[:24]} dt={dt:.2f}s"
+                )
+
+        with self._lock:
+            state = self._get_or_create_locked(session_pin_key)
+            eff_split_idx = min(int(sync_llm_ctx["split_idx"]), len(state.transcript))
+            if eff_split_idx <= 0:
+                return meta
+            older_items = state.transcript[:eff_split_idx]
+            if llm_text and llm_text.strip():
+                summary_text = llm_text.strip()
+                summary_mode = f"llm-sync({used_model or self.summary_model})"
+            else:
+                pending = state.pending_summary
+                if pending and isinstance(pending.get("text"), str) and pending["text"].strip():
+                    upto_idx = int(pending.get("upto_idx") or 0)
+                    if upto_idx >= eff_split_idx:
+                        summary_text = pending["text"].strip()
+                        summary_mode = f"llm({pending.get('model') or self.summary_model})"
+                    else:
+                        summary_text = build_deterministic_codex_summary(
+                            older_items[upto_idx:] if upto_idx > 0 else older_items,
                             prior_summary=pending["text"].strip(),
                             budget=self.summary_budget,
                         )
-                        summary_text = gap_summary
                         summary_mode = f"llm({pending.get('model') or self.summary_model})+delta"
-
-                if not summary_text:
+                else:
                     summary_text = build_deterministic_codex_summary(
                         older_items,
                         prior_summary=state.prior_summary,
@@ -863,71 +1061,80 @@ class CodexChainManager:
                     )
                     summary_mode = "deterministic"
 
-                summary_item = {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": summary_text}],
-                }
-
-                # Mutate outgoing request to start a fresh, compact server-side chain.
-                body.pop("previous_response_id", None)
-                state.active_epoch += 1
-                state.reset_count += 1
-                if state.orig_prompt_cache_key:
-                    new_cache_key = rotate_prompt_cache_key(state.orig_prompt_cache_key, state.active_epoch)
-                    body["prompt_cache_key"] = new_cache_key
-                    meta["cache_key_rotated"] = True
-
-                if (not isinstance(body.get("instructions"), str) or not body["instructions"].strip()) and state.instructions:
-                    body["instructions"] = state.instructions
-                if not body.get("tools") and state.tools:
-                    body["tools"] = copy.deepcopy(state.tools)
-
-                new_input: list[dict[str, Any]] = []
-                if state.leading_context_items:
-                    new_input.extend(copy.deepcopy(state.leading_context_items))
-                new_input.append(summary_item)
-                new_input.extend(copy.deepcopy(tail_items))
-                new_input.extend(copy.deepcopy(raw_input))
-                body["input"] = new_input
-
-                prev_tokens = state.last_prompt_tokens
-                state.prior_summary = summary_text
-                state.pending_summary = None
-                state.transcript = [summary_item] + copy.deepcopy(tail_items) + copy.deepcopy(incoming_sanitized)
-                state.delta_turns = 0
-                state.last_prompt_tokens = 0
-
-                meta.update(
-                    {
-                        "reset": True,
-                        "epoch": state.active_epoch,
-                        "summary_mode": summary_mode,
-                        "prev_tokens": prev_tokens,
-                        "split_idx": split_idx,
-                        "transcript_len": len(state.transcript),
-                        "trigger_reason": trigger_reason,
-                    }
-                )
-                self._save_locked()
-                return meta
-
-            # No reset on this turn: keep prompt_cache_key aligned to the active epoch,
-            # append delta items, and pre-warm background LLM summary if approaching threshold.
-            if state.active_epoch > 0 and prev_resp_id and state.orig_prompt_cache_key:
-                body["prompt_cache_key"] = rotate_prompt_cache_key(state.orig_prompt_cache_key, state.active_epoch)
-                meta["cache_key_rotated"] = True
-
-            if incoming_sanitized:
-                state.transcript.extend(incoming_sanitized)
-                if len(state.transcript) > MAX_TRANSCRIPT_ITEMS:
-                    state.transcript = state.transcript[-MAX_TRANSCRIPT_ITEMS:]
-            state.delta_turns += 1
-            meta["epoch"] = state.active_epoch
-            meta["transcript_len"] = len(state.transcript)
-            self._maybe_start_prewarm_locked(state)
-            self._save_locked()
+            self._apply_chain_reset_locked(
+                state=state,
+                body=body,
+                raw_input=raw_input,
+                incoming_sanitized=incoming_sanitized,
+                split_idx=eff_split_idx,
+                summary_text=summary_text,
+                summary_mode=summary_mode,
+                trigger_reason=str(sync_llm_ctx["trigger_reason"]),
+                meta=meta,
+            )
             return meta
+
+    def _apply_chain_reset_locked(
+        self,
+        *,
+        state: CodexChainState,
+        body: dict[str, Any],
+        raw_input: list[Any],
+        incoming_sanitized: list[dict[str, Any]],
+        split_idx: int,
+        summary_text: str,
+        summary_mode: str,
+        trigger_reason: str,
+        meta: dict[str, Any],
+    ) -> None:
+        """Apply chain reset mutation to *body* and *state* while holding ``self._lock``."""
+        tail_items = state.transcript[split_idx:]
+        summary_item = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": summary_text}],
+        }
+
+        body.pop("previous_response_id", None)
+        state.active_epoch += 1
+        state.reset_count += 1
+        if state.orig_prompt_cache_key:
+            new_cache_key = rotate_prompt_cache_key(state.orig_prompt_cache_key, state.active_epoch)
+            body["prompt_cache_key"] = new_cache_key
+            meta["cache_key_rotated"] = True
+
+        if (not isinstance(body.get("instructions"), str) or not body["instructions"].strip()) and state.instructions:
+            body["instructions"] = state.instructions
+        if not body.get("tools") and state.tools:
+            body["tools"] = copy.deepcopy(state.tools)
+
+        new_input: list[dict[str, Any]] = []
+        if state.leading_context_items:
+            new_input.extend(copy.deepcopy(state.leading_context_items))
+        new_input.append(summary_item)
+        new_input.extend(copy.deepcopy(tail_items))
+        new_input.extend(copy.deepcopy(raw_input))
+        body["input"] = new_input
+
+        prev_tokens = state.last_prompt_tokens
+        state.prior_summary = summary_text
+        state.pending_summary = None
+        state.transcript = [summary_item] + copy.deepcopy(tail_items) + copy.deepcopy(incoming_sanitized)
+        state.delta_turns = 0
+        state.last_prompt_tokens = 0
+
+        meta.update(
+            {
+                "reset": True,
+                "epoch": state.active_epoch,
+                "summary_mode": summary_mode,
+                "prev_tokens": prev_tokens,
+                "split_idx": split_idx,
+                "transcript_len": len(state.transcript),
+                "trigger_reason": trigger_reason,
+            }
+        )
+        self._save_locked()
 
     def observe_response(
         self,

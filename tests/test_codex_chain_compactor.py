@@ -438,3 +438,154 @@ def test_codex_mid_session_without_harness_context_never_resets(tmp_path):
     )
     assert res["reset"] is False
     assert req_body["previous_response_id"] == "resp_6"
+
+
+def test_codex_chain_sync_llm_summary_on_idle_reset_without_prewarm(tmp_path: Path) -> None:
+    """When idle reset triggers without a prewarmed summary, sync LLM summary runs on the fly."""
+    calls: list[dict[str, object]] = []
+    usage_events: list[tuple[str, dict[str, int]]] = []
+
+    def fake_llm(**kwargs):
+        calls.append(kwargs)
+        return (
+            f"{CHAIN_COMPACT_MARKER} (model=gpt-6-luna)\nGoal: finish refactor\nFiles: src/app.py",
+            "gpt-6-luna",
+            {"input_tokens": 500, "output_tokens": 45},
+        )
+
+    mgr = CodexChainManager(
+        tmp_path,
+        token_threshold=200_000,
+        min_delta_turns=50,
+        idle_sec=300.0,
+        keep_recent_turns=1,
+        summary_model="gpt-6-luna",
+        llm_enabled=True,
+        llm_summarizer=fake_llm,
+        on_llm_usage=lambda m, u: usage_events.append((m, u)),
+    )
+    pin = "codex:019d9449-8933-7212-a2c3-a6964804eb99"
+    big = "z" * 4500
+    init_body = {
+        "model": "gpt-6.2-sol",
+        "instructions": "Codex base instructions",
+        "tools": [{"type": "function", "name": "exec_command", "description": "run shell"}],
+        "prompt_cache_key": "019d9449-8933-7212-a2c3-a6964804eb99",
+        "input": [
+            _make_user_msg("Task 1 " + big),
+            _make_assistant_msg("Done 1 " + big),
+            _make_user_msg("Task 2 " + big),
+            _make_assistant_msg("Done 2 " + big),
+            _make_user_msg("Task 3 " + big),
+        ],
+    }
+    mgr.process_outgoing_request(
+        body=init_body,
+        session_pin_key=pin,
+        codex_incremental=False,
+        is_prewarm=False,
+        upstream_url="wss://chatgpt.com/backend-api/codex/responses",
+        headers={"authorization": "Bearer tok"},
+    )
+    mgr.observe_response(
+        session_pin_key=pin,
+        response_id="resp_idle_1",
+        prompt_tokens=35_000,
+        output_items=[_make_assistant_msg("Idle checkpoint")],
+    )
+    assert len(calls) == 0  # below prewarm threshold, no prewarm ran
+
+    delta_body = {
+        "model": "gpt-6.2-sol",
+        "previous_response_id": "resp_idle_1",
+        "prompt_cache_key": "019d9449-8933-7212-a2c3-a6964804eb99",
+        "input": [_make_user_msg("Back after break")],
+    }
+    res = mgr.process_outgoing_request(
+        body=delta_body,
+        session_pin_key=pin,
+        codex_incremental=True,
+        is_prewarm=False,
+        upstream_url="wss://chatgpt.com/backend-api/codex/responses",
+        headers={"authorization": "Bearer tok"},
+        idle_seconds=400.0,
+    )
+    assert res["reset"] is True
+    assert res["summary_mode"] == "llm-sync(gpt-6-luna)"
+    assert res["cache_key_rotated"] is True
+    assert "previous_response_id" not in delta_body
+    assert len(calls) == 1
+    assert calls[0]["active_model"] == "gpt-6.2-sol"
+    assert usage_events == [("gpt-6-luna", {"input_tokens": 500, "output_tokens": 45})]
+    assert "Goal: finish refactor" in json.dumps(delta_body["input"])
+
+
+def test_summarize_codex_transcript_via_llm_fallbacks_and_caches_unsupported(monkeypatch) -> None:
+    """If gpt-5.4-mini returns HTTP 400 model_not_found, fall back to gpt-6-luna and cache the skip."""
+    import io
+    import urllib.error
+    import urllib.request
+    from frostbyte import codex_chain_compactor as ccc
+
+    ccc._UNSUPPORTED_MODELS_BY_HOST.clear()
+    tried_models: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeOpener:
+        def open(self, req, timeout=20.0):
+            body = json.loads(req.data.decode("utf-8"))
+            model = body["model"]
+            tried_models.append(model)
+            if model == "gpt-5.4-mini":
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"detail":"The \'gpt-5.4-mini\' model is not supported."}'),
+                )
+            sse = (
+                'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"- Goal: fix Codex summary fallback on ChatGPT accounts\\n- Status: verified ok"}]}],"usage":{"input_tokens":20,"output_tokens":12}}}\n\n'
+            ).encode("utf-8")
+            return _FakeResp(sse)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: _FakeOpener())
+
+    items = [_make_user_msg("Fix summary"), _make_assistant_msg("Working on it")]
+    text1, used1, usage1 = ccc.summarize_codex_transcript_via_llm(
+        items=items,
+        prior_summary="",
+        upstream_url="wss://chatgpt.com/backend-api/codex/responses",
+        headers={"authorization": "Bearer tok"},
+        summary_model="gpt-5.4-mini",
+        active_model="gpt-6.2-sol",
+    )
+    assert used1 == "gpt-6-luna"
+    assert "fix Codex summary" in text1
+    assert usage1 == {"input_tokens": 20, "output_tokens": 12}
+    assert tried_models == ["gpt-5.4-mini", "gpt-6-luna"]
+
+    tried_models.clear()
+    text2, used2, _ = ccc.summarize_codex_transcript_via_llm(
+        items=items,
+        prior_summary="",
+        upstream_url="wss://chatgpt.com/backend-api/codex/responses",
+        headers={"authorization": "Bearer tok"},
+        summary_model="gpt-5.4-mini",
+        active_model="gpt-6.2-sol",
+    )
+    assert used2 == "gpt-6-luna"
+    assert "fix Codex summary" in text2
+    assert tried_models == ["gpt-6-luna"]

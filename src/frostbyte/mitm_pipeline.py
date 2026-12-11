@@ -337,7 +337,7 @@ class MitmPipeline:
             1, int(cfg.get("codex_chain_reset_keep_recent_turns", 4))
         )
         self.codex_chain_reset_summary_model = str(
-            cfg.get("codex_chain_reset_summary_model") or "gpt-5.4-mini"
+            cfg.get("codex_chain_reset_summary_model") or "gpt-6-luna"
         ).strip()
         self.codex_chain_reset_llm_enabled = bool(cfg.get("codex_chain_reset_llm_enabled", True))
         self.codex_chain_reset_summary_budget = max(
@@ -1259,7 +1259,8 @@ class MitmPipeline:
                     if codex_meta.get("nested_ws_response") and isinstance(chain_body.get("response"), dict)
                     else chain_body
                 )
-                codex_chain_res = self.codex_chain_manager.process_outgoing_request(
+                codex_chain_res = await asyncio.to_thread(
+                    self.codex_chain_manager.process_outgoing_request,
                     body=chain_target,
                     session_pin_key=session_pin_key,
                     codex_incremental=True,
