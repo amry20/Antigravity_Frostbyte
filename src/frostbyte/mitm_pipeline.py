@@ -239,11 +239,11 @@ class MitmPipeline:
         )
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_done: set[str] = set()
-        self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "6.0")))
+        self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "12.0")))
         self._model_condense_lock = threading.Lock()
         self._model_condense_done: set[str] = set()
         self.llm_model_condense_timeout = max(
-            1.0, float(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_TIMEOUT", "8.0"))
+            1.0, float(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_TIMEOUT", "12.0"))
         )
         self._quota_auth_cache_key: tuple[str, str, str, str] | None = None
         self._codex_quota_auth_cache_key: tuple[str, str, str, str, str] | None = None
@@ -1960,9 +1960,12 @@ class MitmPipeline:
                 prune_idle_skills=self.prune_idle_skills,
             )
             url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
-            gen_cfg: dict[str, Any] = {"maxOutputTokens": max(512, budget // 3)}
-            if "2.5" in model.lower() or "2-5" in model.lower():
+            gen_cfg: dict[str, Any] = {"maxOutputTokens": max(768, budget // 2)}
+            model_low = model.lower()
+            if "2.5" in model_low or "2-5" in model_low:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
             inner_req = {
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": gen_cfg,

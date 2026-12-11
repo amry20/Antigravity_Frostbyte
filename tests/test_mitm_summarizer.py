@@ -910,9 +910,18 @@ class TestAutoCompactV2(unittest.TestCase):
 
     def test_llm_compaction_prompt_and_pair_helpers(self) -> None:
         seg = self._long_signed_history(2)
-        prompt = build_llm_compaction_prompt(seg, budget=2_000)
+        long_reply = ("HEAD_MARKER " + ("x" * 2600) + " TAIL_VERIFICATION_MARKER")
+        seg_with_long = [*seg, {"role": "model", "parts": [{"text": long_reply}]}]
+        prompt = build_llm_compaction_prompt(seg_with_long, budget=8_000)
         self.assertIn("Extracted Signals", prompt)
         self.assertIn("Conversation Excerpts", prompt)
+        self.assertIn("Root Causes, Findings & Metrics", prompt)
+        self.assertIn("Exact Files & Symbols Modified / Verified", prompt)
+        self.assertIn("HEAD_MARKER", prompt)
+        self.assertIn("TAIL_VERIFICATION_MARKER", prompt)
+        prior_prompt = build_llm_compaction_prompt(seg, budget=8_000, prior_summary="Old verified facts.")
+        self.assertIn("Prior State Handoff", prior_prompt)
+        self.assertIn("Root Causes, Findings & Metrics", prior_prompt)
         pair, stats = build_llm_compaction_pair("Narrative summary of state.", seg, budget=2_000)
         self.assertEqual([m["role"] for m in pair], ["user", "model"])
         self.assertIn("[FROSTBYTE_AUTO_COMPACT format=v2.1 mode=llm", pair[0]["parts"][0]["text"])

@@ -657,7 +657,7 @@ def build_llm_compaction_prompt(
     segment: list[Any],
     *,
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
-    max_input_chars: int = 48_000,
+    max_input_chars: int = 64_000,
     prior_summary: str | None = None,
     raw_segment: list[Any] | None = None,
     prune_idle_skills: bool = True,
@@ -666,7 +666,7 @@ def build_llm_compaction_prompt(
     budget = max(512, int(budget))
     det_pair, _ = build_compaction_pair(
         segment,
-        budget=min(budget, 4_000),
+        budget=min(budget, 6_000),
         prior_summary=None,
         raw_segment=raw_segment,
         prune_idle_skills=prune_idle_skills,
@@ -685,23 +685,29 @@ def build_llm_compaction_prompt(
             if isinstance(fc, dict):
                 name = str(fc.get("name", ""))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                snippets.append(f"[{idx}:{role}:call] {_format_call_preview(name, args, max_len=360)}")
+                snippets.append(f"[{idx}:{role}:call] {_format_call_preview(name, args, max_len=500)}")
                 continue
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 name = str(fr.get("name", ""))
-                resp_text = _extract_response_text(fr.get("response"), budget=600)
-                out = select_key_lines(resp_text, 500) if resp_text else "(empty)"
-                snippets.append(f"[{idx}:{role}:result:{name}] {_WS_RE.sub(' ', out.strip())[:520]}")
+                resp_text = _extract_response_text(fr.get("response"), budget=1_200)
+                out = select_key_lines(resp_text, 900) if resp_text else "(empty)"
+                snippets.append(f"[{idx}:{role}:result:{name}] {_WS_RE.sub(' ', out.strip())[:960]}")
                 continue
             txt = part.get("text")
             if isinstance(txt, str) and txt.strip():
                 if part.get("thought"):
-                    snippets.append(f"[{idx}:{role}:thought] {_WS_RE.sub(' ', txt.strip())[:320]}")
+                    snippets.append(f"[{idx}:{role}:thought] {_WS_RE.sub(' ', txt.strip())[:480]}")
                 else:
                     clean_txt = _clean_user_request_text(txt) if role == "user" else txt.strip()
                     if clean_txt:
-                        snippets.append(f"[{idx}:{role}] {clean_txt[:1200]}")
+                        if len(clean_txt) > 2400:
+                            excerpt = (
+                                f"{clean_txt[:1400]}\n...[truncated {len(clean_txt) - 2300}c]...\n{clean_txt[-900:]}"
+                            )
+                        else:
+                            excerpt = clean_txt
+                        snippets.append(f"[{idx}:{role}] {excerpt}")
 
     total_snippet_chars = sum(len(s) + 1 for s in snippets)
     if total_snippet_chars <= max_input_chars:
@@ -735,23 +741,34 @@ def build_llm_compaction_prompt(
         if prune_idle_skills
         else ""
     )
+    sections_guide = (
+        "Structure the handoff with clear markdown headings and dense, concrete technical bullets (avoid vague one-liners; "
+        "use the character budget to preserve specifics so a fresh model can resume without re-reading files):\n"
+        "- **User Goals & Constraints**: active objectives, explicit user preferences, and scope rules.\n"
+        "- **Root Causes, Findings & Metrics**: exact bug causes, error messages, audit findings, timings, byte/token counts, and thresholds.\n"
+        "- **Architectural & Design Decisions**: chosen approach, rationale (why), and rejected alternatives.\n"
+        "- **Exact Files & Symbols Modified / Verified**: full paths, function/class/constant names, and concrete before -> after behavior.\n"
+        "- **Command, Test & Tool Outcomes**: exact commands run, exit codes, pass/fail counts, and live verification vs unverified items.\n"
+        "- **Open Tasks & Next Steps**: pending work, blockers, or exact next commands."
+    )
     prior_clean = (prior_summary or "").strip()
     if prior_clean:
         return (
-            "Update the Prior State Handoff with the new turns below into a concise, factual state handoff "
-            f"(strictly under {budget} characters). Carry forward still-active user goals, constraints, "
-            "architectural decisions, exact file paths/symbols modified or verified, command/test/tool outcomes, "
-            f"and open tasks from Prior State unless completed or superseded in the new turns.{skill_clause} Do not invent details.\n\n"
+            "Update the Prior State Handoff with the new turns below into a comprehensive, factual state handoff "
+            f"(strictly under {budget} characters). Preserve concrete details (paths, symbols, root causes, metrics, "
+            "decisions, and verified command outputs) from Prior State unless completed or superseded in the new turns."
+            f"{skill_clause} Do not invent details.\n\n"
+            f"{sections_guide}\n\n"
             f"### Prior State Handoff\n{prior_clean}\n\n"
             f"### Extracted Signals (New Turns)\n{det_summary}\n\n"
             f"### Conversation Excerpts (New Turns)\n{transcript}"
         )
 
     return (
-        "Summarize this coding conversation segment into a concise, factual state handoff "
-        f"(strictly under {budget} characters). Preserve: user goals, key architectural decisions, "
-        "exact file paths/symbols modified or verified, command/test/tool outcomes, and open tasks."
-        f"{skill_clause} Do not invent details.\n\n"
+        "Summarize this coding conversation segment into a comprehensive, factual state handoff "
+        f"(strictly under {budget} characters). Do not over-compress into generic summaries; retain concrete "
+        f"technical facts.{skill_clause} Do not invent details.\n\n"
+        f"{sections_guide}\n\n"
         f"### Extracted Signals\n{det_summary}\n\n"
         f"### Conversation Excerpts\n{transcript}"
     )

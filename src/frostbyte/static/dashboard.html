@@ -1898,11 +1898,11 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-min-msgs">Min Messages Trigger</label>
-            <input id="cfg-compact-min-msgs" type="number" min="10" step="1" class="cfg-input mono" value="24" />
+            <input id="cfg-compact-min-msgs" type="number" min="10" step="1" class="cfg-input mono" value="48" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-min-chars">Min Chars Trigger</label>
-            <input id="cfg-compact-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="100000" />
+            <input id="cfg-compact-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="240000" />
           </div>
         </div>
 
@@ -2048,7 +2048,7 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-think-cap">Thinking Budget Cap (0 = uncapped)</label>
-            <input id="cfg-think-cap" type="number" min="0" step="512" class="cfg-input mono" value="4096" />
+            <input id="cfg-think-cap" type="number" min="0" step="512" class="cfg-input mono" value="8192" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-max-out-cap">Max Output Tokens Cap (0 = uncapped)</label>
@@ -2059,11 +2059,11 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-summary-budget">FrostByte Summary Budget (chars)</label>
-            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="6000" />
+            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="8000" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-compact-keep-recent">Keep Recent Turns (0 = all old)</label>
-            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="2" />
+            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="6" />
           </div>
         </div>
 
@@ -2090,22 +2090,22 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-model">Model Condense LLM</label>
-            <input id="cfg-model-condense-model" type="text" class="cfg-input mono" value="gemini-2.5-flash" placeholder="gemini-2.5-flash-lite" />
+            <input id="cfg-model-condense-model" type="text" class="cfg-input mono" value="gemini-2.5-flash-lite" placeholder="gemini-2.5-flash-lite" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-thinking">Condense Thinking Budget (0 = off)</label>
-            <input id="cfg-model-condense-thinking" type="number" min="0" step="256" class="cfg-input mono" value="1024" />
+            <input id="cfg-model-condense-thinking" type="number" min="0" step="256" class="cfg-input mono" value="0" />
           </div>
         </div>
 
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-min-chars">Min Reply Chars (&gt;= 500)</label>
-            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="2500" />
+            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="6000" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-model-condense-budget">Reply Summary Budget (chars)</label>
-            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="900" />
+            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="2000" />
           </div>
         </div>
 
@@ -2676,10 +2676,10 @@ async function saveAllConfig() {
       max_output_tokens_cap: parseInt(document.getElementById('cfg-max-out-cap').value, 10) || 0,
       model_condense_enabled: document.getElementById('cfg-model-condense-enabled').value === 'true',
       model_condense_mode: document.getElementById('cfg-model-condense-mode').value,
-      model_condense_llm_model: document.getElementById('cfg-model-condense-model').value.trim() || 'gemini-2.5-flash',
+      model_condense_llm_model: document.getElementById('cfg-model-condense-model').value.trim() || 'gemini-2.5-flash-lite',
       model_condense_thinking_budget: Math.max(0, parseInt(document.getElementById('cfg-model-condense-thinking').value, 10) || 0),
-      model_condense_min_chars: Math.max(500, parseInt(document.getElementById('cfg-model-condense-min-chars').value, 10) || 2500),
-      model_condense_budget: Math.max(300, parseInt(document.getElementById('cfg-model-condense-budget').value, 10) || 900),
+      model_condense_min_chars: Math.max(500, parseInt(document.getElementById('cfg-model-condense-min-chars').value, 10) || 6000),
+      model_condense_budget: Math.max(300, parseInt(document.getElementById('cfg-model-condense-budget').value, 10) || 2000),
       pin_system_instruction: document.getElementById('cfg-pin-system').value === 'true',
       relocate_dynamic_sys_tags: document.getElementById('cfg-relocate-dyn-sys').value === 'true',
       externalize_large_responses: document.getElementById('cfg-externalize-responses').value === 'true',
@@ -3137,8 +3137,8 @@ function renderOutputUsage(d) {
   updatePriorityCallout(priority);
   setInputIfIdle('cfg-compact-mode', compactMode);
   setInputIfIdle('cfg-compact-llm-model', sc.compact_llm_model || 'gemini-2.5-flash-lite');
-  setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 24);
-  setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 100000);
+  setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 48);
+  setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 240000);
   setInputIfIdle('cfg-idle-ttl-min', idleCompactTtlMin);
   setInputIfIdle('cfg-idle-min-chars', sc.idle_compact_min_chars ?? 80000);
   setInputIfIdle('cfg-codex-chain-enabled', String(sc.codex_chain_reset_enabled !== false));
@@ -3152,8 +3152,8 @@ function renderOutputUsage(d) {
   }
   setInputIfIdle('cfg-codex-chain-token-threshold', sc.codex_chain_reset_token_threshold ?? 120000);
   setInputIfIdle('cfg-codex-chain-min-turns', sc.codex_chain_reset_min_delta_turns ?? 24);
-  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 6000);
-  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 2);
+  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 8000);
+  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 6);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
   setInputIfIdle('cfg-native-thinking', sc.native_checkpoint_thinking ?? 'off');
   syncNativeProfileSelect();
@@ -3161,14 +3161,14 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-native-thresh', sc.native_checkpoint_token_threshold ?? 0);
   setInputIfIdle('cfg-think-level', sc.routine_thinking_level || 'LOW');
   setInputIfIdle('cfg-think-budget', sc.routine_thinking_budget ?? 1024);
-  setInputIfIdle('cfg-think-cap', sc.thinking_budget_cap ?? 4096);
+  setInputIfIdle('cfg-think-cap', sc.thinking_budget_cap ?? 8192);
   setInputIfIdle('cfg-max-out-cap', sc.max_output_tokens_cap ?? 16384);
   setInputIfIdle('cfg-model-condense-enabled', String(sc.model_condense_enabled !== false));
   setInputIfIdle('cfg-model-condense-mode', sc.model_condense_mode === 'deterministic' ? 'deterministic' : 'llm_fallback');
-  setInputIfIdle('cfg-model-condense-model', sc.model_condense_llm_model || 'gemini-2.5-flash');
-  setInputIfIdle('cfg-model-condense-thinking', sc.model_condense_thinking_budget ?? 1024);
-  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 2500);
-  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 900);
+  setInputIfIdle('cfg-model-condense-model', sc.model_condense_llm_model || 'gemini-2.5-flash-lite');
+  setInputIfIdle('cfg-model-condense-thinking', sc.model_condense_thinking_budget ?? 0);
+  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 6000);
+  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 2000);
   setInputIfIdle('cfg-pin-system', String(sc.pin_system_instruction !== false));
   setInputIfIdle('cfg-relocate-dyn-sys', String(sc.relocate_dynamic_sys_tags !== false));
   setInputIfIdle('cfg-externalize-responses', String(Boolean(sc.externalize_large_responses)));

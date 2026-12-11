@@ -31,8 +31,8 @@ CHAIN_COMPACT_MARKER = "[FROSTBYTE_CHAIN_COMPACT]"
 CHAIN_STATE_FILENAME = "codex_chain_state.json"
 MAX_TRACKED_CHAINS = 32
 MAX_TRANSCRIPT_ITEMS = 600
-MAX_ITEM_TEXT_FOR_LLM = 1600
-MAX_LLM_DIGEST_CHARS = 48_000
+MAX_ITEM_TEXT_FOR_LLM = 2400
+MAX_LLM_DIGEST_CHARS = 64_000
 
 _CALL_ITEM_TYPES = frozenset({"function_call", "custom_tool_call", "local_shell_call"})
 _OUTPUT_ITEM_TYPES = frozenset({"function_call_output", "custom_tool_call_output", "local_shell_call_output"})
@@ -105,14 +105,16 @@ def _call_llm_summarizer(
 
 _COMPACT_SYSTEM_PROMPT = (
     "You are an expert coding-session context compactor. Produce a dense, factual, "
-    "high-signal handoff summary so a coding agent can seamlessly continue work on a "
-    "fresh session without losing state. Include ONLY verified facts from the transcript:\n"
-    "1. User goal & active task status\n"
-    "2. Exact files read, created, edited, or deleted (with symbol names/paths)\n"
-    "3. Commands/tests run and exact pass/fail outcomes or errors\n"
-    "4. Key architectural decisions, constraints, and user preferences\n"
-    "5. Open next steps / unresolved blockers\n"
-    "Be concise, structured with markdown headings/bullets, and stay strictly under the requested character budget."
+    "high-signal handoff summary so a coding agent can seamlessly resume work on a "
+    "fresh session without losing state or re-reading files. Do NOT over-compress into "
+    "vague one-liners; use the character budget effectively for verified technical details:\n"
+    "1. User goals, constraints & active task status\n"
+    "2. Root causes, diagnostic findings, exact errors, and key metrics/numbers\n"
+    "3. Exact files/symbols read, created, edited, or deleted (with concrete before -> after behavior)\n"
+    "4. Commands/tests run and exact pass/fail counts, exit codes, or live verification status\n"
+    "5. Architectural & design decisions (with rationale) and user preferences\n"
+    "6. Open tasks, blockers, and exact next steps\n"
+    "Use structured markdown headings/bullets, invent nothing, and stay strictly under the requested character budget."
 )
 
 
@@ -299,21 +301,21 @@ def render_transcript_for_llm(
             if not txt or txt.startswith(CHAIN_COMPACT_MARKER):
                 continue
             if len(txt) > MAX_ITEM_TEXT_FOR_LLM:
-                txt = f"{txt[:1100]}\n...[truncated {len(txt) - 1500}c]...\n{txt[-400:]}"
+                txt = f"{txt[:1400]}\n...[truncated {len(txt) - 2300}c]...\n{txt[-900:]}"
             lines.append(f"[{role}] {txt}")
         elif itype in _CALL_ITEM_TYPES:
             name = str(it.get("name") or itype)
             args = it.get("arguments") if "arguments" in it else it.get("input") or it.get("action") or ""
             args_s = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            if len(args_s) > 600:
-                args_s = args_s[:500] + "..." + args_s[-80:]
+            if len(args_s) > 800:
+                args_s = args_s[:650] + "..." + args_s[-120:]
             lines.append(f"[TOOL_CALL {name}] {args_s}")
         elif itype in _OUTPUT_ITEM_TYPES:
             cid = str(it.get("call_id") or "")[:16]
             out = it.get("output")
             out_s = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
-            if len(out_s) > 900:
-                out_s = f"{out_s[:550]}\n...[truncated {len(out_s) - 850}c]...\n{out_s[-300:]}"
+            if len(out_s) > 1200:
+                out_s = f"{out_s[:750]}\n...[truncated {len(out_s) - 1150}c]...\n{out_s[-400:]}"
             lines.append(f"[TOOL_OUT {cid}] {out_s}")
 
     joined = "\n".join(lines)
