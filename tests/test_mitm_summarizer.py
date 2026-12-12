@@ -3348,6 +3348,197 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertFalse(res2["idle_compacted"])
             self.assertFalse(res2["restart_compacted"])
 
+    def test_runaway_total_tail_compacts_directly_without_prefix_cache_churn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            # 38 messages total (< compact_min_messages=48), > 480k total chars (>= runaway_chars),
+            # with ~380k in 0..30 (>= compact_min_chars=240k, < runaway_chars=480k) and ~120k in 30..38.
+            # Must compact directly in one shot rather than freezing a partial prefix via _apply_prefix.
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start audit"}]}]
+            for i in range(14):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"a{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"a{i}", "name": "run_command", "response": {"output": (f"log {i} " * 4_300)}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Intermediate summary."}]})
+            hist.append({"role": "user", "parts": [{"text": "Keep auditing"}]})
+            for i in range(4):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"b{i}", "name": "run_command", "args": {"CommandLine": f"tail {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"b{i}", "name": "run_command", "response": {"output": (f"tail {i} " * 4_800)}}}]})
+
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_runaway_direct",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(res1["compacted"])
+            self.assertTrue(res1["compact_fresh"])
+            self.assertEqual(res1["compact_boundary"], 30)
+
+            # Follow-up turns reuse the compacted epoch with zero further cache busts
+            hist.append({"role": "model", "parts": [{"functionCall": {"id": "c0", "name": "run_command", "args": {"CommandLine": "next"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "c0", "name": "run_command", "response": {"output": "ok"}}}]})
+            res2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_runaway_direct",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["compact_fresh"])
+            self.assertFalse(res2["compact_extended"])
+            self.assertEqual(res2["compact_boundary"], 30)
+
+    def test_post_epoch_suffix_defers_between_compact_min_and_runaway_240k(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            # Establish Epoch 1 at compact_min_chars=240_000
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Epoch 1 task"}]}]
+            for i in range(25):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "run_command", "args": {"CommandLine": f"step {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "run_command", "response": {"output": f"epoch1 {i} " * 1_600}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Epoch 1 done."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue work"}]})
+
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg240",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            prev_k = r1["compact_boundary"]
+            self.assertGreater(prev_k, 0)
+
+            # Grow post-epoch suffix to ~310k chars (>= 240k compact_min_chars, < 480k runaway_chars)
+            # while delta_msgs < 48: must NOT freeze suffix prefix and cause double cache bust.
+            for i in range(18):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{i}", "name": "run_command", "args": {"CommandLine": f"post {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{i}", "name": "run_command", "response": {"output": (f"post {i} detail\n" * 1_150)}}}]})
+
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg240",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_extended"])
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["compact_boundary"], prev_k)
+            self.assertEqual(r2["boundary"], prev_k)
+
+            # Crossing compact_min_messages=48 at the compaction boundary compacts in a single clean epoch extension.
+            for i in range(18, 34):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"p{i}", "name": "run_command", "args": {"CommandLine": f"post {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"p{i}", "name": "run_command", "response": {"output": (f"post {i} detail\n" * 600)}}}]})
+
+            r3 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg240",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r3["compacted"])
+            self.assertTrue(r3["compact_extended"])
+            self.assertGreater(r3["compact_boundary"], prev_k)
+
+    def test_restart_or_idle_turn_preserves_suffix_defer_threshold_on_existing_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Epoch 1 task"}]}]
+            for i in range(25):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "run_command", "args": {"CommandLine": f"step {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "run_command", "response": {"output": f"epoch1 {i} " * 1_600}}}]})
+            hist.append({"role": "model", "parts": [{"text": "Epoch 1 done."}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue work"}]})
+
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg240",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            prev_k = r1["compact_boundary"]
+
+            # Post-epoch suffix of ~110k chars (> 80k idle threshold, < 480k normal defer)
+            # with delta_msgs < idle_compact_min_messages (24): restart/idle must NOT
+            # lower suffix_defer_chars to 80k and freeze a partial suffix prefix.
+            for i in range(8):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"r{i}", "name": "run_command", "args": {"CommandLine": f"run {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"r{i}", "name": "run_command", "response": {"output": (f"restart {i} line\n" * 1_000)}}}]})
+
+            r2 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg240",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+                restart_compact=True,
+                idle_compact_min_chars=80_000,
+                idle_compact_min_messages=24,
+            )
+            self.assertTrue(r2["compacted"])
+            self.assertFalse(r2["compact_extended"])
+            self.assertFalse(r2["restart_compacted"])
+            self.assertFalse(r2["fresh"])
+            self.assertFalse(r2["extended"])
+            self.assertEqual(r2["compact_boundary"], prev_k)
+            self.assertEqual(r2["boundary"], prev_k)
+
 
 if __name__ == "__main__":
     unittest.main()

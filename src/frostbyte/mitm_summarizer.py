@@ -1227,7 +1227,7 @@ class PrefixRewriter:
                 else base_defer
             )
         elif compact_min_chars <= 360_000:
-            suffix_defer_chars = max(self.extend_min_chars, compact_min_chars)
+            suffix_defer_chars = max(self.extend_min_chars, compact_min_chars * 2)
         else:
             base_defer = max(
                 self.extend_min_chars,
@@ -1283,6 +1283,7 @@ class PrefixRewriter:
         drop_old_thoughts: bool | None = None,
         base_prefix_chars: int = 0,
         prune_idle_skills: bool = True,
+        defer_compact_min_chars: int | None = None,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
             return None
@@ -1325,11 +1326,13 @@ class PrefixRewriter:
 
         min_meaningful_delta = max(compact_summary_budget * 3 // 2, 8_000)
         runaway_chars = max(compact_min_chars * 2, 320_000)
+        tail_total_chars = _span_wire_chars(prev_k, n)
 
         def _compact_gate(delta_msgs: int, span_chars: int, *, min_meaningful: int = min_meaningful_delta) -> bool:
             return span_chars >= min_meaningful and (
                 (delta_msgs >= compact_min_messages and span_chars >= compact_min_chars)
                 or span_chars >= runaway_chars
+                or (tail_total_chars >= runaway_chars and span_chars >= compact_min_chars)
             )
 
         target = _find_compaction_target(contents, compact_keep_recent_turns)
@@ -1353,6 +1356,7 @@ class PrefixRewriter:
             if (
                 (compact_keep_recent_turns == 0 and best is not None)
                 or active_len >= 12
+                or tail_total_chars >= runaway_chars
                 or (trailing_fresh_user and _all_tool_calls_balanced(contents[:-1]))
             ):
                 bound_start = n - 1 if trailing_fresh_user else n - 2
@@ -1379,7 +1383,7 @@ class PrefixRewriter:
                     if compact_keep_recent_turns <= 0
                     else max(8, min(14, compact_keep_recent_turns * 4))
                 )
-                if active_len >= 12 and (n - prev_k) >= max(12, keep_tail + 4):
+                if (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= max(12, keep_tail + 4):
                     for idx in range(n - keep_tail, prev_k + 3, -1):
                         m_at = contents[idx]
                         m_prev = contents[idx - 1]
@@ -1429,11 +1433,14 @@ class PrefixRewriter:
                 out_delta = max(0, out_pair - prev_out) if best is not None else out_pair
                 epoch_key = _epoch_cache_key(hashes[target - 1], model, context_config_hash)
                 self.compact_store.put(epoch_key, target, pair, raw_chars=raw_total, out_chars=out_pair)
+                suffix_compact_min_chars = (
+                    compact_min_chars if defer_compact_min_chars is None else defer_compact_min_chars
+                )
                 out_contents, sres = self._apply_suffix_prefix(
                     pair,
                     list(contents[target:]),
                     epoch_key=epoch_key,
-                    compact_min_chars=compact_min_chars,
+                    compact_min_chars=suffix_compact_min_chars,
                     drop_old_thoughts=drop_old_thoughts,
                     base_prefix_chars=base_prefix_chars,
                 )
@@ -1496,11 +1503,14 @@ class PrefixRewriter:
         if k < n and isinstance(contents[k], dict) and contents[k].get("role") == "model" and len(pair) > 1:
             pair = pair[:1]
         epoch_key = str(best.get("hash") or _epoch_cache_key(hashes[k - 1], model, context_config_hash))
+        suffix_compact_min_chars = (
+            compact_min_chars if defer_compact_min_chars is None else defer_compact_min_chars
+        )
         out_contents, sres = self._apply_suffix_prefix(
             pair,
             list(contents[k:]),
             epoch_key=epoch_key,
-            compact_min_chars=compact_min_chars,
+            compact_min_chars=suffix_compact_min_chars,
             drop_old_thoughts=drop_old_thoughts,
             base_prefix_chars=base_prefix_chars,
         )
@@ -1618,6 +1628,7 @@ class PrefixRewriter:
                 drop_old_thoughts=drop_old_thoughts,
                 base_prefix_chars=base_prefix_chars,
                 prune_idle_skills=prune_idle_skills,
+                defer_compact_min_chars=compact_min_chars,
             )
             if compacted_res is not None:
                 is_new_compact = bool(compacted_res.get("compact_fresh") or compacted_res.get("compact_extended"))
