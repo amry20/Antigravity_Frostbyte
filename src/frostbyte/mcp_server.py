@@ -101,7 +101,7 @@ _TOOLS = [
     },
     {
         "name": "fb_read_slices",
-        "description": "Read multiple line ranges, symbols, or file outlines across files in one call (<= 8.8 KB cap).",
+        "description": "Read multiple line ranges, symbols, file outlines, or ContextStore source_id slices in one call (<= 8.8 KB cap).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -111,13 +111,13 @@ _TOOLS = [
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
+                            "source_id": {"type": "integer", "description": "Optional ContextStore source_id instead of path"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
                             "symbol": {"type": "string", "description": "Optional symbol name/qualname instead of line range"},
                             "outline": {"type": "boolean", "description": "Set true to return file symbol outline"},
                             "signatures_only": {"type": "boolean"},
                         },
-                        "required": ["path"],
                     },
                 },
                 "max_bytes": {"type": "integer", "description": "Max response bytes (default 8000)"},
@@ -346,6 +346,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
+                    context_store=store,
                 )
                 result = _tool_text(text)
             elif name == "fb_apply_edits":

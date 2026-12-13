@@ -159,7 +159,9 @@ def run_wrapped_command(
                 idx_res = ContextStore(config.context_db_path).index_text(label, raw_output)
                 hint = (
                     f"\n[frostbyte: full output ({result.raw_bytes} B) archived in ContextStore "
-                    f"source_id={idx_res.source_id}; query with fb_search(source_id={idx_res.source_id})]"
+                    f"source_id={idx_res.source_id}; read lines via "
+                    f"fb_read_slices(requests=[{{'source_id': {idx_res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
+                    f"or query with fb_search(source_id={idx_res.source_id}, queries=[...])]"
                 )
                 hint_bytes = len(hint.encode("utf-8"))
                 if out_bytes + hint_bytes < result.raw_bytes:

@@ -33,6 +33,7 @@ from .tool_policy import (
     PRESEND_CONDENSE_TOOLS as _PRESEND_CONDENSE_TOOL_NAMES,
     WRITE_TOOLS as _WRITE_TOOL_NAMES,
     is_curated_frostbyte_call as _is_curated_frostbyte_call,
+    is_presend_condense_tool as _is_presend_condense_tool,
 )
 from .tail_condenser import *  # noqa: F401, F403
 from .tail_condenser import (
@@ -47,7 +48,9 @@ from .tail_condenser import (
     _extract_response_text,
     _has_thought_signature,
     _is_droppable_unsigned_thought,
+    _is_error_read_response,
     _is_immutable_part,
+    _is_non_verbatim_read_summary,
     _is_valid_cached_model_summary,
     _make_semantic_arg_stub,
     _norm_dedup_path,
@@ -559,6 +562,8 @@ class PrefixRewriter:
                             norm_path, raw_path, rng = item
                     if fr_name in _READ_TOOL_NAMES or is_mcp_read:
                         resp = fr.get("response")
+                        if _is_error_read_response(resp):
+                            continue
                         fb_path, fb_rng = _extract_read_meta_from_response(resp)
                         if not raw_path and fb_path:
                             raw_path = fb_path
@@ -600,7 +605,7 @@ class PrefixRewriter:
                                     out_chars += out_len
                                     continue
                             if norm_path:
-                                if rng == ":":
+                                if rng == ":" and not _is_non_verbatim_read_summary(resp, resp_rendered):
                                     seen_full.setdefault(norm_path, idx)
                                 seen_rng.setdefault((norm_path, rng), idx)
                                 seen_sha.setdefault((norm_path, sha16), idx)
@@ -615,7 +620,7 @@ class PrefixRewriter:
                         is_curated_cmd = pending_curated_by_id.pop(fr_id)
                     elif pending_curated_by_name.get(fr_name):
                         is_curated_cmd = pending_curated_by_name[fr_name].pop(0)
-                if is_curated_cmd or self.presend_condense_min_chars <= 0 or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES:
+                if is_curated_cmd or self.presend_condense_min_chars <= 0 or not _is_presend_condense_tool(fr_name):
                     continue
                 raw_rendered = _dumps(part)
                 if len(raw_rendered) < self.presend_condense_min_chars:
@@ -907,6 +912,8 @@ class PrefixRewriter:
                             norm_path, raw_path, rng = item
                     if fr_name in _READ_TOOL_NAMES or is_mcp_read:
                         resp = fr.get("response")
+                        if _is_error_read_response(resp):
+                            continue
                         fb_path, fb_rng = _extract_read_meta_from_response(resp)
                         if not raw_path and fb_path:
                             raw_path = fb_path
@@ -950,7 +957,7 @@ class PrefixRewriter:
                                     out_chars += out_len
                                     continue
                             if norm_path:
-                                if rng == ":":
+                                if rng == ":" and not _is_non_verbatim_read_summary(resp, resp_rendered):
                                     seen_full.setdefault(norm_path, cur_pos)
                                 seen_rng.setdefault((norm_path, rng), cur_pos)
                                 seen_sha.setdefault((norm_path, sha16), cur_pos)
@@ -970,7 +977,7 @@ class PrefixRewriter:
                     or is_curated_cmd
                     or (protect_latest_response and part_idx == latest_fr_idx)
                     or self.presend_condense_min_chars <= 0
-                    or fr_name not in _PRESEND_CONDENSE_TOOL_NAMES
+                    or not _is_presend_condense_tool(fr_name)
                 ):
                     continue
                 raw_rendered = _dumps(part)
@@ -1344,6 +1351,11 @@ class PrefixRewriter:
                 target = 0
         elif target > 0 and not _compact_gate(target, _span_wire_chars(0, target)):
             target = 0
+        if target > 0 and _span_wire_chars(target, n) >= runaway_chars:
+            target = 0
+        used_runaway_relaxed = False
+        runaway_cand = 0
+        runaway_fallback_cand = 0
         if target == 0:
             trailing_fresh_user = is_fresh_user_text_turn(contents[-1])
             search_end = n - 2 if trailing_fresh_user else n - 1
@@ -1374,8 +1386,10 @@ class PrefixRewriter:
                     for cand in cands:
                         seg_chars = _span_wire_chars(prev_k, cand)
                         if _compact_gate(cand - prev_k, seg_chars):
-                            target = cand
-                            break
+                            if _span_wire_chars(cand, n) < runaway_chars:
+                                target = cand
+                                break
+                            runaway_cand = cand
             if target == 0:
                 min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
                 keep_tail = (
@@ -1383,8 +1397,136 @@ class PrefixRewriter:
                     if compact_keep_recent_turns <= 0
                     else max(8, min(14, compact_keep_recent_turns * 4))
                 )
-                if (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= max(12, keep_tail + 4):
-                    for idx in range(n - keep_tail, prev_k + 3, -1):
+                eff_keep_tail = (
+                    min(keep_tail, max(4, (n - prev_k) // 2))
+                    if tail_total_chars >= runaway_chars
+                    else keep_tail
+                )
+                min_span = 8 if tail_total_chars >= runaway_chars else max(12, eff_keep_tail + 4)
+
+                def _is_mid_split(idx: int, *, require_prefix_balanced: bool) -> bool:
+                    m_at = contents[idx]
+                    m_prev = contents[idx - 1]
+                    if not (
+                        isinstance(m_at, dict)
+                        and m_at.get("role") == "model"
+                        and not _has_function_response(m_at)
+                        and isinstance(m_prev, dict)
+                        and (m_prev.get("role") == "user" or _has_function_response(m_prev))
+                    ):
+                        return False
+                    if require_prefix_balanced:
+                        return _all_tool_calls_balanced(contents[:idx])
+                    return _all_tool_calls_balanced(contents[idx:])
+
+                if (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= min_span:
+                    for idx in range(n - eff_keep_tail, prev_k + 3, -1):
+                        if _is_mid_split(idx, require_prefix_balanced=True):
+                            seg_chars = _span_wire_chars(prev_k, idx)
+                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid):
+                                target = idx
+                                break
+                    if target == 0 and tail_total_chars >= runaway_chars:
+                        # Runaway fallback: tighten kept tail to 4 msgs and accept >= min_meaningful_mid
+                        # compacted chars so a huge runaway loop never falls back to partial prefix churn.
+                        for kt in (eff_keep_tail, 4):
+                            if (n - prev_k) < kt + 4:
+                                continue
+                            for idx in range(n - kt, prev_k + 3, -1):
+                                if _is_mid_split(idx, require_prefix_balanced=True):
+                                    seg_chars = _span_wire_chars(prev_k, idx)
+                                    if seg_chars >= min_meaningful_mid:
+                                        target = idx
+                                        used_runaway_relaxed = True
+                                        break
+                            if target > 0:
+                                break
+
+            if target == 0 and (
+                tail_total_chars >= runaway_chars
+                or (
+                    (active_len >= 12 or trailing_fresh_user)
+                    and (n - prev_k) >= compact_min_messages
+                    and tail_total_chars >= compact_min_chars
+                )
+            ):
+                # Ancient cancelled/orphaned tool call in earlier history must not brick epoch compaction
+                # when the kept tail [idx:] is completely balanced and no recent turn before idx is unfinished.
+                def _prefix_only_ancient_unbalanced(idx: int) -> bool:
+                    if not _all_tool_calls_balanced(contents[idx:]):
+                        return False
+                    pending: list[tuple[int, str, str]] = []
+                    for pos in range(idx):
+                        msg = contents[pos]
+                        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+                            return False
+                        for part in msg["parts"]:
+                            if not isinstance(part, dict):
+                                return False
+                            if "functionCall" in part:
+                                call = part["functionCall"]
+                                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                                    return False
+                                cid = call.get("id")
+                                pending.append((pos, cid if isinstance(cid, str) else "", call["name"]))
+                            if "functionResponse" in part:
+                                resp = part["functionResponse"]
+                                if not isinstance(resp, dict) or not isinstance(resp.get("name"), str):
+                                    return False
+                                rid = resp.get("id")
+                                match = next(
+                                    (
+                                        pi for pi, (_, cid, cname) in enumerate(pending)
+                                        if cname == resp["name"] and (not isinstance(rid, str) or rid == cid)
+                                    ),
+                                    None,
+                                )
+                                if match is not None:
+                                    pending.pop(match)
+                    if not pending:
+                        return False
+                    # Reject if any unmatched call is within the last 4 messages before the split.
+                    return all(pos <= idx - 5 for pos, _, _ in pending)
+
+                if (
+                    (compact_keep_recent_turns == 0 and best is not None)
+                    or active_len >= 12
+                    or tail_total_chars >= runaway_chars
+                    or trailing_fresh_user
+                ):
+                    bound_start = n - 1 if trailing_fresh_user else n - 2
+                    fallback_bounds = [
+                        idx
+                        for idx in range(bound_start, prev_k + 3, -1)
+                        if is_fresh_user_text_turn(contents[idx])
+                        and isinstance(contents[idx - 1], dict)
+                        and contents[idx - 1].get("role") == "model"
+                        and any(
+                            isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str) and p["text"].strip()
+                            for p in (contents[idx - 1].get("parts") or ())
+                        )
+                        and not any(
+                            isinstance(p, dict) and ("functionCall" in p or "functionResponse" in p)
+                            for p in (contents[idx - 1].get("parts") or ())
+                        )
+                        and _prefix_only_ancient_unbalanced(idx)
+                    ]
+                    if fallback_bounds:
+                        cands = (
+                            [fallback_bounds[0]]
+                            if compact_keep_recent_turns <= 0
+                            else list(reversed(fallback_bounds[: min(len(fallback_bounds), compact_keep_recent_turns)]))
+                        )
+                        for cand in cands:
+                            seg_chars = _span_wire_chars(prev_k, cand)
+                            if _compact_gate(cand - prev_k, seg_chars):
+                                if _span_wire_chars(cand, n) < runaway_chars:
+                                    target = cand
+                                    break
+                                runaway_fallback_cand = cand
+                if target == 0 and (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= 8:
+                    min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
+                    for idx in range(n - 4, prev_k + 3, -1):
                         m_at = contents[idx]
                         m_prev = contents[idx - 1]
                         if (
@@ -1393,22 +1535,34 @@ class PrefixRewriter:
                             and not _has_function_response(m_at)
                             and isinstance(m_prev, dict)
                             and (m_prev.get("role") == "user" or _has_function_response(m_prev))
-                            and _all_tool_calls_balanced(contents[:idx])
+                            and _prefix_only_ancient_unbalanced(idx)
                         ):
                             seg_chars = _span_wire_chars(prev_k, idx)
-                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid):
+                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid) or (
+                                tail_total_chars >= runaway_chars and seg_chars >= min_meaningful_mid
+                            ):
                                 target = idx
+                                if tail_total_chars >= runaway_chars and not _compact_gate(
+                                    idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid
+                                ):
+                                    used_runaway_relaxed = True
                                 break
+        if target == 0 and (runaway_cand > 0 or runaway_fallback_cand > 0):
+            target = runaway_cand or runaway_fallback_cand
         if target > 0:
             should_compact = False
             if best is None:
                 delta_chars = _span_wire_chars(0, target)
-                if _compact_gate(target, delta_chars):
+                if _compact_gate(target, delta_chars) or (
+                    used_runaway_relaxed and tail_total_chars >= runaway_chars
+                ):
                     should_compact = True
             else:
                 if target > prev_k:
                     delta_chars = _span_wire_chars(prev_k, target)
-                    if _compact_gate(target - prev_k, delta_chars):
+                    if _compact_gate(target - prev_k, delta_chars) or (
+                        used_runaway_relaxed and tail_total_chars >= runaway_chars
+                    ):
                         should_compact = True
 
             if should_compact:
@@ -1639,7 +1793,7 @@ class PrefixRewriter:
                 return compacted_res
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
             prefix_defer_chars = (
-                compact_min_chars * 2
+                max(compact_min_chars * 2, 320_000)
                 if compact_min_chars <= 360_000
                 else min(compact_min_chars * 2, 320_000)
             )
@@ -1649,10 +1803,13 @@ class PrefixRewriter:
                 else None
             )
             has_frozen = best_prefix is not None and int(best_prefix.get("len", 0)) >= 3
-            # Give active tool loops 2x headroom above compact_min_chars (capped at
-            # 320k) before falling back to partial _apply_prefix (including n < 3 turns
-            # so a small early turn doesn't freeze a 1-msg entry and defeat defer_prefix).
-            if not has_frozen and _rewritable_chars(contents, drop_old_thoughts=eff_drop) < prefix_defer_chars:
+            # When auto_compact is active with standard thresholds (<= 360k), do not freeze a
+            # brand-new partial prefix via _apply_prefix before epoch compaction runs (prevents
+            # double prefix-cache busts). High-threshold (> 360k) sessions keep the 320k safety valve.
+            if not has_frozen and (
+                compact_min_chars <= 360_000
+                or _rewritable_chars(contents, drop_old_thoughts=eff_drop) < prefix_defer_chars
+            ):
                 defer_prefix = True
 
         if defer_prefix:

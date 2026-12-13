@@ -3539,6 +3539,317 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertEqual(r2["compact_boundary"], prev_k)
             self.assertEqual(r2["boundary"], prev_k)
 
+    def test_auto_compact_skips_partial_prefix_fallback_and_recovers_ancient_orphan_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "epochs.json"),
+                tail_keep=8,
+                min_messages=14,
+                min_chars=14_000,
+                extend_min=20,
+                extend_min_chars=56_000,
+                extend_force_chars=140_000,
+                min_rewrite_savings_chars=16_000,
+            )
+            # Case A: 420k chars (< 480k runaway, < 48 compactable msgs) with compact_min_chars=240_000
+            # must DEFER cleanly instead of freezing a partial _apply_prefix that causes a double
+            # prefix-cache bust; once history grows past 480k / 48 compactable msgs it compacts
+            # directly via epoch compaction in one shot.
+            hist_long: list[dict] = [{"role": "user", "parts": [{"text": "Investigate big repo"}]}]
+            for i in range(28):
+                hist_long.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist_long.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "run_command", "response": {"output": f"out {i} " * 2_500}}}]})
+            r_defer = rw.apply(
+                hist_long,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_nopartial",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertFalse(r_defer["fresh"])
+            self.assertFalse(r_defer["extended"])
+            self.assertFalse(r_defer["compacted"])
+            self.assertEqual(r_defer["boundary"], 0)
+
+            for i in range(28, 36):
+                hist_long.append({"role": "model", "parts": [{"functionCall": {"id": f"c{i}", "name": "run_command", "args": {"CommandLine": f"cmd {i}"}}}]})
+                hist_long.append({"role": "user", "parts": [{"functionResponse": {"id": f"c{i}", "name": "run_command", "response": {"output": f"out {i} " * 2_500}}}]})
+            r_long = rw.apply(
+                hist_long,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_nopartial",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r_long["compacted"])
+            self.assertTrue(r_long["compact_fresh"])
+            self.assertFalse(r_long["extended"])
+
+            # Case B: Ancient cancelled/orphaned functionCall in early turn must NOT brick
+            # epoch compaction when later turns accumulate balanced tool calls past threshold.
+            hist_orphan: list[dict] = [
+                {"role": "user", "parts": [{"text": "Start task"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "orphan_1", "name": "run_command", "args": {"CommandLine": "sleep 99"}}}]},
+                {"role": "model", "parts": [{"text": "User cancelled command; continuing."}]},
+                {"role": "user", "parts": [{"text": "Continue next phase"}]},
+            ]
+            for i in range(26):
+                hist_orphan.append({"role": "model", "parts": [{"functionCall": {"id": f"o{i}", "name": "run_command", "args": {"CommandLine": f"step {i}"}}}]})
+                hist_orphan.append({"role": "user", "parts": [{"functionResponse": {"id": f"o{i}", "name": "run_command", "response": {"output": f"orphan_ok {i} " * 2_000}}}]})
+            r_orphan = rw.apply(
+                hist_orphan,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_orphan",
+                compact_min_messages=48,
+                compact_min_chars=240_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(r_orphan["compacted"])
+            self.assertTrue(r_orphan["compact_fresh"])
+            self.assertGreater(r_orphan["compact_boundary"], 4)
+
+    def test_tail_read_dedup_ignores_error_responses_and_archived_stubs(self) -> None:
+        from frostbyte.tail_condenser import _plan_dedup_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=0,
+                tail_read_dedup=True,
+                model_condense_min_chars=0,
+            )
+            valid_body = "\n".join(f"line_{i} = {i}  # valid file content" for i in range(40))
+            slice_body = "\n".join(f"line_{i} = {i}  # valid slice content" for i in range(15))
+            err_padding = "x" * 450
+
+            # 1. Failed full read_file (status >= 400, error, isError, tool-exec string) must NOT
+            #    poison seen_full/seen_rng/seen_sha for subsequent valid reads of the same file.
+            for idx_case, err_resp in enumerate(
+                [
+                    {"status": 404, "output": f"Not found: {err_padding}"},
+                    {"status_code": 400, "output": f"Bad request: {err_padding}"},
+                    {"error": f"Encountered error in tool execution: missing {err_padding}"},
+                    {"isError": True, "content": [{"type": "text", "text": f"Missing file {err_padding}"}]},
+                    {"output": f"Encountered error in tool execution: file does not exist ({err_padding})"},
+                ]
+            ):
+                contents = [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"functionCall": {"id": f"e{idx_case}", "name": "read_file", "args": {"Path": "src/target.py"}}},
+                            {"functionResponse": {"id": f"e{idx_case}", "name": "read_file", "response": err_resp}},
+                        ],
+                    },
+                    {"role": "model", "parts": [{"text": "Retrying read."}]},
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"functionCall": {"id": f"v{idx_case}", "name": "read_file", "args": {"Path": "src/target.py"}}},
+                            {"functionResponse": {"id": f"v{idx_case}", "name": "read_file", "response": {"output": valid_body}}},
+                        ],
+                    },
+                    {"role": "model", "parts": [{"text": "Checking slice too."}]},
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": f"s{idx_case}",
+                                    "name": "read_file",
+                                    "args": {"Path": "src/target.py", "StartLine": 1, "EndLine": 15},
+                                }
+                            },
+                            {"functionResponse": {"id": f"s{idx_case}", "name": "read_file", "response": {"output": slice_body}}},
+                        ],
+                    },
+                ]
+                res = rw.apply(contents)
+                # The valid full read at msg #3 must stay verbatim (never deduped against error at msg #1)
+                self.assertEqual(
+                    res["contents"][2]["parts"][1]["functionResponse"]["response"]["output"],
+                    valid_body,
+                    msg=f"case {idx_case} poisoned valid read with {err_resp!r}",
+                )
+                # The subsequent slice read at msg #5 should dedup against msg #3 (the valid read), NOT msg #1!
+                slice_out = res["contents"][4]["parts"][1]["functionResponse"]["response"]["output"]
+                self.assertIn("[deduped:", slice_out)
+                self.assertIn("msg #3", slice_out)
+
+            # 2. Valid full read followed by an error read must NOT replace the error with [deduped: ...]
+            valid_then_err = [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "ok1", "name": "read_file", "args": {"Path": "src/deleted.py"}}},
+                        {"functionResponse": {"id": "ok1", "name": "read_file", "response": {"output": valid_body}}},
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Trying again after external change."}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "err2", "name": "read_file", "args": {"Path": "src/deleted.py"}}},
+                        {
+                            "functionResponse": {
+                                "id": "err2",
+                                "name": "read_file",
+                                "response": {"status": 404, "error": f"file does not exist {err_padding}"},
+                            }
+                        },
+                    ],
+                },
+            ]
+            res_vte = rw.apply(valid_then_err)
+            self.assertEqual(
+                res_vte["contents"][2]["parts"][1]["functionResponse"]["response"],
+                {"status": 404, "error": f"file does not exist {err_padding}"},
+            )
+
+            # 3. Intra-message parts tail dedup (n < 3) must also ignore error responses
+            intra_msg = [
+                {"role": "user", "parts": [{"text": "Subagent task"}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "ir0", "name": "read_file", "args": {"Path": "src/intra.py"}}},
+                        {
+                            "functionResponse": {
+                                "id": "ir0",
+                                "name": "read_file",
+                                "response": {"status": 500, "output": f"server error {err_padding}"},
+                            }
+                        },
+                        {"functionCall": {"id": "ir1", "name": "read_file", "args": {"Path": "src/intra.py"}}},
+                        {"functionResponse": {"id": "ir1", "name": "read_file", "response": {"output": valid_body}}},
+                    ],
+                },
+            ]
+            res_intra = rw.apply(intra_msg)
+            self.assertEqual(res_intra["contents"][1]["parts"][3]["functionResponse"]["response"]["output"], valid_body)
+
+            # 4. _plan_dedup_targets (reverse-order superseding) must NOT let a later error supersede an earlier valid read
+            resp_targets, _ = _plan_dedup_targets(valid_then_err, msg_offset=0, label_unit="msg")
+            self.assertEqual(resp_targets, {})
+
+            # 5. Archived ContextStore stub for a full read must NOT set seen_full for later sub-range reads
+            archived_stub = (
+                "line_0 = 0\n\n"
+                "[frostbyte: archived in ContextStore source #9 (20,000 B, 12 chunks). "
+                "Query via fb_search(source_id=9, queries=[...])]\n\n"
+                + ("tail_line\n" * 40)
+            )
+            archived_then_slice = [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionCall": {"id": "a0", "name": "read_file", "args": {"Path": "src/big.py"}}},
+                        {"functionResponse": {"id": "a0", "name": "read_file", "response": {"output": archived_stub}}},
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Need middle slice."}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "a1",
+                                "name": "read_file",
+                                "args": {"Path": "src/big.py", "StartLine": 200, "EndLine": 250},
+                            }
+                        },
+                        {"functionResponse": {"id": "a1", "name": "read_file", "response": {"output": slice_body}}},
+                    ],
+                },
+            ]
+            res_arch = rw.apply(archived_then_slice)
+            self.assertEqual(res_arch["contents"][2]["parts"][1]["functionResponse"]["response"]["output"], slice_body)
+
+    def test_auto_compact_skips_runaway_kept_tail_on_keep_recent_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                compact_store=FrozenPrefixStore(tmp_path / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            # Build 10 user turns where turns 2..9 each carry ~90k chars of tool outputs (~720k > runaway 320k).
+            # With compact_keep_recent_turns=8 and compact_min_chars=80k, _find_compaction_target returns turn 2,
+            # which would leave ~720k chars uncompacted! The compactor must advance past turns 2..6 in a single
+            # step so the kept tail stays < runaway_chars (320k).
+            hist: list[dict] = []
+            turn_starts: list[int] = []
+            for t in range(10):
+                turn_starts.append(len(hist))
+                hist.append({"role": "user", "parts": [{"text": f"Task turn {t}"}]})
+                for j in range(3):
+                    hist.append(
+                        {
+                            "role": "model",
+                            "parts": [{"functionCall": {"id": f"t{t}c{j}", "name": "run_command", "args": {"CommandLine": f"cmd {t}_{j}"}}}],
+                        }
+                    )
+                    hist.append(
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "functionResponse": {
+                                        "id": f"t{t}c{j}",
+                                        "name": "run_command",
+                                        "response": {"output": f"turn {t} step {j} payload\n" * 1200},
+                                    }
+                                }
+                            ],
+                        }
+                    )
+                hist.append({"role": "model", "parts": [{"text": f"Completed turn {t}."}]})
+            hist.append({"role": "user", "parts": [{"text": "Proceed to next step"}]})
+
+            res = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_runaway_tail",
+                compact_min_messages=12,
+                compact_min_chars=80_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(res["compacted"])
+            self.assertTrue(res["compact_fresh"])
+            cbnd = int(res["compact_boundary"])
+            # Must advance past turn 2 (turn_starts[2]) AND keep remaining tail < runaway_chars (320_000).
+            self.assertGreater(cbnd, turn_starts[5])
+            kept_tail_chars = sum(len(json.dumps(m)) for m in hist[cbnd:])
+            self.assertLess(kept_tail_chars, 320_000)
+
+            # Next turn with tiny delta must reuse the epoch (no second cache-busting step forward!)
+            hist2 = hist + [{"role": "model", "parts": [{"text": "All clear."}]}]
+            res2 = rw.apply(
+                hist2,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_runaway_tail",
+                compact_min_messages=12,
+                compact_min_chars=80_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["compact_fresh"])
+            self.assertFalse(res2["compact_extended"])
+            self.assertEqual(int(res2["compact_boundary"]), cbnd)
+
 
 if __name__ == "__main__":
     unittest.main()

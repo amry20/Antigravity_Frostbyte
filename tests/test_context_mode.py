@@ -91,6 +91,79 @@ class ContextStoreTests(unittest.TestCase):
         res2 = externalize_large_function_responses(contents, self.store, min_bytes=4096)
         self.assertEqual(res2["externalized"], 0)
 
+    def test_externalize_nested_mcp_function_response_recursive(self) -> None:
+        big_text = "MCP nested symbol match: nsi_adc_init()\n" * 500
+        contents = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "call_mcp_tool",
+                            "response": {
+                                "result": {
+                                    "content": [
+                                        {"type": "text", "text": big_text},
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "name": "call_mcp_tool",
+                            "response": {
+                                "result": {
+                                    "stdout": big_text,
+                                }
+                            },
+                        }
+                    },
+                ],
+            }
+        ]
+        res1 = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+        self.assertEqual(res1["externalized"], 2)
+        self.assertGreater(res1["saved_chars"], 20_000)
+        stub0 = contents[0]["parts"][0]["functionResponse"]["response"]["result"]["content"][0]["text"]
+        stub1 = contents[0]["parts"][1]["functionResponse"]["response"]["result"]["stdout"]
+        self.assertIn("[frostbyte: archived in ContextStore source #", stub0)
+        self.assertIn("[frostbyte: archived in ContextStore source #", stub1)
+        res2 = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+        self.assertEqual(res2["externalized"], 0)
+
+    def test_externalize_preserve_latest_keeps_fresh_response_until_next_turn(self) -> None:
+        big_text = "Latest telemetry line\n" * 400
+        older_msg = {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big_text}}}],
+        }
+        model_msg = {"role": "model", "parts": [{"text": "Checking latest output."}]}
+        latest_msg = {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_text}}}],
+        }
+        contents = [older_msg, model_msg, latest_msg]
+        res = externalize_large_function_responses(
+            contents,
+            self.store,
+            min_bytes=4096,
+            preserve_latest=True,
+        )
+        self.assertEqual(res["externalized"], 1)
+        self.assertIn("[frostbyte: archived in ContextStore source #", older_msg["parts"][0]["functionResponse"]["response"]["output"])
+        self.assertEqual(latest_msg["parts"][0]["functionResponse"]["response"]["output"], big_text)
+
+    def test_context_store_read_lines(self) -> None:
+        raw = "\n".join(f"row_{i}" for i in range(1, 15))
+        res = self.store.index_text("cmd:rows", raw)
+        sliced = self.store.read_lines(res.source_id, start_line=5, end_line=8)
+        self.assertIsNotNone(sliced)
+        assert sliced is not None
+        self.assertEqual(sliced["total_lines"], 14)
+        self.assertEqual(sliced["lines"], ["5: row_5", "6: row_6", "7: row_7", "8: row_8"])
+        self.assertIsNone(self.store.read_lines(999999, start_line=1, end_line=10))
+
 
 class SandboxTests(unittest.TestCase):
     def test_execute_code_python_and_env_sanitized(self) -> None:

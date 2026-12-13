@@ -554,6 +554,94 @@ def _extract_read_meta_from_response(resp: Any) -> tuple[str, str]:
     return raw_path, rng
 
 
+_ERROR_STATUS_WORDS = frozenset({"error", "failed", "failure", "err", "denied", "not_found", "timeout"})
+_READ_ERROR_TEXT_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"encountered error in tool execution:"
+    r"|error\s+(?:executing|running|calling)\s+tool\b"
+    r"|error\s+reading\s+file\b"
+    r"|failed\s+to\s+read\s+file\b"
+    r"|tool\s+execution\s+failed\b"
+    r"|file\s+does\s+not\s+exist\b"
+    r"|no\s+such\s+file\s+or\s+directory\b"
+    r")"
+)
+_ARCHIVED_CTX_MARKER = "[frostbyte: archived in ContextStore"
+
+
+def _dict_has_read_error(d: dict[str, Any]) -> bool:
+    if d.get("error") or d.get("is_error") or d.get("isError"):
+        return True
+    if d.get("ok") is False or d.get("success") is False:
+        return True
+    for sk in ("status", "status_code", "statusCode", "http_status", "httpStatus"):
+        sv = d.get(sk)
+        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv >= 400:
+            return True
+        if isinstance(sv, str):
+            s_low = sv.strip().lower()
+            if s_low in _ERROR_STATUS_WORDS:
+                return True
+            if s_low.isdigit() and int(s_low) >= 400:
+                return True
+    for ck in ("error_code", "errorCode"):
+        cv = d.get(ck)
+        if cv not in (None, "", 0, False):
+            return True
+    code_val = d.get("code")
+    if isinstance(code_val, (int, float)) and not isinstance(code_val, bool) and code_val >= 400:
+        return True
+    res = d.get("result")
+    if isinstance(res, dict) and _dict_has_read_error(res):
+        return True
+    return False
+
+
+def _is_error_read_response(resp: Any) -> bool:
+    """Return True when a read-tool functionResponse represents an error/failure."""
+    if resp is None:
+        return True
+    if isinstance(resp, str):
+        return (not resp.strip()) or bool(_READ_ERROR_TEXT_PREFIX_RE.match(resp[:240]))
+    if isinstance(resp, list):
+        if not resp:
+            return True
+        for item in resp:
+            if isinstance(item, dict):
+                if _dict_has_read_error(item):
+                    return True
+                txt = item.get("text")
+                if isinstance(txt, str) and _READ_ERROR_TEXT_PREFIX_RE.match(txt[:240]):
+                    return True
+            elif isinstance(item, str) and _READ_ERROR_TEXT_PREFIX_RE.match(item[:240]):
+                return True
+        return False
+    if isinstance(resp, dict):
+        if _dict_has_read_error(resp):
+            return True
+        for tk in ("output", "content", "text", "message", "detail"):
+            val = resp.get(tk)
+            if isinstance(val, str) and _READ_ERROR_TEXT_PREFIX_RE.match(val[:240]):
+                return True
+            if tk == "content" and isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        if _dict_has_read_error(item):
+                            return True
+                        txt = item.get("text")
+                        if isinstance(txt, str) and _READ_ERROR_TEXT_PREFIX_RE.match(txt[:240]):
+                            return True
+        return False
+    return False
+
+
+def _is_non_verbatim_read_summary(resp: Any, resp_rendered: str) -> bool:
+    """Return True if a read response is an archived/condensed stub rather than full verbatim text."""
+    if isinstance(resp, dict) and resp.get("frostbyte_mitm_summary"):
+        return True
+    return _ARCHIVED_CTX_MARKER in resp_rendered
+
+
 def _resolve_mcp_tool(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if name == "call_mcp_tool" and isinstance(args, dict):
         sub_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
@@ -656,6 +744,8 @@ def _plan_dedup_targets(
                 elif fr_name == "call_mcp_tool":
                     continue
                 resp = fr.get("response")
+                if _is_error_read_response(resp):
+                    continue
                 fb_path, fb_rng = _extract_read_meta_from_response(resp)
                 if not raw_path and fb_path:
                     raw_path = fb_path
@@ -675,6 +765,7 @@ def _plan_dedup_targets(
                         "sha": sha16,
                         "raw_len": len(raw_rendered),
                         "raw_bytes": len(raw_rendered.encode("utf-8")),
+                        "non_verbatim": _is_non_verbatim_read_summary(resp, raw_rendered),
                     }
                 )
                 continue
@@ -749,7 +840,7 @@ def _plan_dedup_targets(
 
             if norm_path:
                 latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
-                if ev["rng"] == ":":
+                if ev["rng"] == ":" and not ev.get("non_verbatim"):
                     latest_full_read_by_path.setdefault(norm_path, ref_num)
             latest_read_by_sha.setdefault(ev["sha"], ref_num)
             continue

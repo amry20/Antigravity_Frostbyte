@@ -503,6 +503,8 @@ def default_shaping_config() -> dict[str, Any]:
         "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
+        "externalize_preserve_latest": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         "codex_chain_reset_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "codex_chain_reset_token_threshold": max(
@@ -628,6 +630,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["relocate_dynamic_sys_tags"] = raw["relocate_dynamic_sys_tags"]
     if isinstance(raw.get("externalize_large_responses"), bool):
         cfg["externalize_large_responses"] = raw["externalize_large_responses"]
+    if isinstance(raw.get("externalize_preserve_latest"), bool):
+        cfg["externalize_preserve_latest"] = raw["externalize_preserve_latest"]
     ext_min = raw.get("externalize_min_bytes")
     if isinstance(ext_min, int) and not isinstance(ext_min, bool) and ext_min >= 4096:
         cfg["externalize_min_bytes"] = ext_min

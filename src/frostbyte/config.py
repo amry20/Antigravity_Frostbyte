@@ -47,7 +47,7 @@ class Config:
     """Runtime settings for frostbyte."""
 
     data_dir: Path
-    max_bytes: int = 4096
+    max_bytes: int = 8192
     cache_ttl_seconds: int = 300
     bypass: bool = False
     guard_reads: bool = True
@@ -94,7 +94,7 @@ class Config:
     def from_env(cls) -> "Config":
         return cls(
             data_dir=default_data_dir(),
-            max_bytes=max(256, _env_int("FROSTBYTE_MAX_BYTES", 4096)),
+            max_bytes=max(256, _env_int("FROSTBYTE_MAX_BYTES", 8192)),
             cache_ttl_seconds=max(0, _env_int("FROSTBYTE_CACHE_TTL", 300)),
             bypass=_env_bool("FROSTBYTE_BYPASS", False),
             guard_reads=_env_bool("FROSTBYTE_GUARD_READS", True),

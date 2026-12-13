@@ -63,19 +63,22 @@ def read_slices(
     *,
     root: Path | None = None,
     max_bytes: int = 8000,
+    context_store: Any = None,
 ) -> str:
-    """Read multiple ``{path, start_line, end_line}`` slices in one call."""
+    """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
         return "[frostbyte: no slices requested]"
 
     max_bytes = max(256, int(max_bytes or 8000))
     parts: list[str] = []
     used_bytes = 0
+    resolved_store = context_store
     for item in requests[:25]:
         if not isinstance(item, dict):
             continue
+        raw_sid = item.get("source_id")
         raw_path = str(item.get("path") or "").strip()
-        if not raw_path:
+        if raw_sid is None and not raw_path:
             continue
         symbol_query = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
@@ -88,38 +91,64 @@ def read_slices(
             end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
         except (TypeError, ValueError):
             end_line = start_line + 120
-        path = _resolve_path(raw_path, root)
-        if not path.is_file():
-            block = f"### {raw_path}\n[error: file not found]\n"
-        elif symbol_query:
-            code, sym_out, _, _, _ = extract_symbol(
-                path,
-                symbol_query,
-                max_bytes=max(512, max_bytes - used_bytes),
-                signatures_only=signatures_only,
-            )
-            block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
-        elif want_outline:
-            code, out_out, _, _, _ = format_outline(
-                path,
-                max_bytes=max(512, max_bytes - used_bytes),
-                signatures_only=signatures_only,
-            )
-            block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
-        else:
+        if raw_sid is not None and not raw_path:
             try:
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                total = len(lines)
-                if total == 0:
-                    block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                sid = int(raw_sid)
+                if sid <= 0:
+                    raise ValueError("source_id must be positive")
+            except (TypeError, ValueError):
+                block = f"### source_id={raw_sid}\n[error: invalid source_id]\n"
+            else:
+                if resolved_store is None:
+                    from .config import default_data_dir
+                    from .context_store import ContextStore
+
+                    resolved_store = ContextStore(default_data_dir() / "context.db")
+                src_res = resolved_store.read_lines(sid, start_line=start_line, end_line=end_line)
+                if src_res is None:
+                    block = f"### source_id={sid}\n[error: source_id not found]\n"
+                elif src_res["total_lines"] == 0:
+                    block = f"### source_id={sid} ({src_res['label']}):0-0 (of 0)\n(empty source)\n"
                 else:
-                    s = min(start_line, total)
-                    e = min(end_line, total)
-                    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
-                    body = "\n".join(numbered)
-                    block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
-            except OSError as exc:
-                block = f"### {raw_path}\n[error: {exc}]\n"
+                    body = "\n".join(src_res["lines"])
+                    block = (
+                        f"### source_id={sid} ({src_res['label']}):"
+                        f"{src_res['start_line']}-{src_res['end_line']} (of {src_res['total_lines']})\n"
+                        f"{body}\n"
+                    )
+        else:
+            path = _resolve_path(raw_path, root)
+            if not path.is_file():
+                block = f"### {raw_path}\n[error: file not found]\n"
+            elif symbol_query:
+                code, sym_out, _, _, _ = extract_symbol(
+                    path,
+                    symbol_query,
+                    max_bytes=max(512, max_bytes - used_bytes),
+                    signatures_only=signatures_only,
+                )
+                block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+            elif want_outline:
+                code, out_out, _, _, _ = format_outline(
+                    path,
+                    max_bytes=max(512, max_bytes - used_bytes),
+                    signatures_only=signatures_only,
+                )
+                block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
+            else:
+                try:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    total = len(lines)
+                    if total == 0:
+                        block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                    else:
+                        s = min(start_line, total)
+                        e = min(end_line, total)
+                        numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+                        body = "\n".join(numbered)
+                        block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
+                except OSError as exc:
+                    block = f"### {raw_path}\n[error: {exc}]\n"
 
         b_len = len(block.encode("utf-8", errors="replace"))
         if used_bytes + b_len > max_bytes and parts:

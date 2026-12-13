@@ -26,7 +26,14 @@ PRESEND_CONDENSE_MCP_TOOLS = frozenset(
     {
         "ctx_execute",
         "ctx_batch",
+        "ctx_batch_execute",
         "ctx_search",
+        "ctx_fetch_and_index",
+        "ctx_stats",
+        "fb_execute",
+        "fb_batch",
+        "fb_fetch",
+        "fb_stats",
         "sqz_grep",
         "sqz_list_dir",
         "sqz_recall",
@@ -35,11 +42,54 @@ PRESEND_CONDENSE_MCP_TOOLS = frozenset(
         "trace_path",
         "get_file_outline",
         "get_architecture",
+        "search_code",
+        "index_repository",
+        "list_projects",
+        "index_status",
+        "check_index_coverage",
+        "detect_changes",
+        "compare_graphs",
+        "get_graph_schema",
+        "manage_adr",
+        "ingest_traces",
+        "list_resources",
+        "read_resource",
         "search_web",
+        "web_fetch",
+        "fetch_url",
+        "read_webpage",
+        "fetch_webpage",
+        "grep",
+        "glob",
+        "find_files",
     }
 )
-PRESEND_CONDENSE_TOOLS = EAGER_RESPONSE_TOOLS | frozenset(
-    {"command_status", "read_url_content", "grep_search", "find_by_name", "list_dir", "call_mcp_tool"}
+PRESEND_CONDENSE_TOOLS = (
+    EAGER_RESPONSE_TOOLS
+    | URL_TOOLS
+    | PRESEND_CONDENSE_MCP_TOOLS
+    | frozenset(
+        {
+            "command_status",
+            "manage_task",
+            "grep_search",
+            "find_by_name",
+            "list_dir",
+            "call_mcp_tool",
+            "search_code",
+            "search_web",
+            "bash",
+            "terminal",
+            "read_terminal",
+            "local_shell_call",
+            "local_shell_call_output",
+            "custom_tool_call",
+            "grep",
+            "glob",
+            "find_files",
+            "ripgrep",
+        }
+    )
 )
 CONTENT_READ_TOOLS = frozenset(
     {
@@ -112,11 +162,23 @@ def read_range_key(tool_name: str, args: dict[str, Any]) -> str:
     return f"{start}:{end}:{byte_off}"
 
 
+def is_presend_condense_tool(tool_name: str) -> bool:
+    """Return True when a tool name (direct or MCP-prefixed) is eligible for presend condensation."""
+    norm = str(tool_name or "").strip().lower()
+    if not norm:
+        return False
+    if norm in PRESEND_CONDENSE_TOOLS:
+        return True
+    short = norm.rsplit("__", 1)[-1].rsplit(":", 1)[-1]
+    return short in PRESEND_CONDENSE_TOOLS
+
+
 def is_curated_frostbyte_call(fc_name: str, args: dict[str, Any]) -> bool:
     """Return True when a tool call is already curated/exempt from eager response condensation."""
     if fc_name == "call_mcp_tool":
         tool_name = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
-        return tool_name not in PRESEND_CONDENSE_MCP_TOOLS
+        short_name = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1]
+        return tool_name not in PRESEND_CONDENSE_MCP_TOOLS and short_name not in PRESEND_CONDENSE_MCP_TOOLS
     if fc_name not in EAGER_RESPONSE_TOOLS:
         return False
     cmd = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")

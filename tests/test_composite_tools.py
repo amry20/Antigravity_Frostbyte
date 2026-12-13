@@ -98,6 +98,41 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertFalse(mcp_res["result"].get("isError"))
         self.assertIn("gnss_fix", mcp_res["result"]["content"][0]["text"])
 
+    def test_read_slices_by_context_store_source_id_via_mcp(self) -> None:
+        from frostbyte.context_store import ContextStore
+
+        store = ContextStore(self.cfg.context_db_path)
+        raw = "\n".join(f"diag_line_{i}" for i in range(1, 31))
+        idx = store.index_text("cmd:diag", raw)
+
+        mcp_res = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_read_slices",
+                    "arguments": {
+                        "requests": [
+                            {"source_id": idx.source_id, "start_line": 10, "end_line": 14},
+                        ]
+                    },
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(mcp_res["result"].get("isError"))
+        out = mcp_res["result"]["content"][0]["text"]
+        self.assertIn(f"source_id={idx.source_id}", out)
+        self.assertIn("10: diag_line_10", out)
+        self.assertIn("14: diag_line_14", out)
+        self.assertNotIn("diag_line_15", out)
+        self.assertEqual(Config(data_dir=self.root).max_bytes, 8192)
+        with unittest.mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("FROSTBYTE_MAX_BYTES", None)
+            self.assertEqual(Config.from_env().max_bytes, 8192)
+
     def test_offline_transcript_benchmark(self) -> None:
         t1 = self.root / "t1.jsonl"
         t2 = self.root / "t2.jsonl"

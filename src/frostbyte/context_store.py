@@ -494,6 +494,57 @@ class ContextStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def read_lines(
+        self,
+        source_id: int,
+        *,
+        start_line: int = 1,
+        end_line: int = 200,
+    ) -> dict[str, Any] | None:
+        """Read numbered line slices from an indexed ContextStore source."""
+        if not self.db_path.exists():
+            return None
+        sid = int(source_id)
+        with self._connect() as conn:
+            src = conn.execute(
+                "SELECT id, label, source_type, raw_bytes FROM sources WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if src is None:
+                return None
+            chunk_rows = conn.execute(
+                "SELECT body FROM chunks WHERE source_id = ? ORDER BY id ASC",
+                (sid,),
+            ).fetchall()
+            conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (time.time(), sid))
+
+        joined = "\n".join(str(r["body"]) for r in chunk_rows)
+        all_lines = joined.splitlines()
+        total = len(all_lines)
+        if total == 0:
+            return {
+                "source_id": sid,
+                "label": str(src["label"]),
+                "source_type": str(src["source_type"]),
+                "raw_bytes": int(src["raw_bytes"]),
+                "total_lines": 0,
+                "start_line": 0,
+                "end_line": 0,
+                "lines": [],
+            }
+        s = min(max(1, int(start_line)), total)
+        e = min(max(s, int(end_line)), total)
+        return {
+            "source_id": sid,
+            "label": str(src["label"]),
+            "source_type": str(src["source_type"]),
+            "raw_bytes": int(src["raw_bytes"]),
+            "total_lines": total,
+            "start_line": s,
+            "end_line": e,
+            "lines": [f"{idx}: {all_lines[idx - 1]}" for idx in range(s, e + 1)],
+        }
+
     def purge(self, *, source_id: int | None = None, older_than_days: float | None = None) -> int:
         with self._connect() as conn:
             if source_id is not None:
@@ -544,6 +595,20 @@ _SKIP_EXTERNALIZE_TOOLS = frozenset({
 })
 
 
+_ARCHIVED_MARKER = "[frostbyte: archived in ContextStore"
+_PREFERRED_PAYLOAD_KEYS = ("output", "result", "content", "text", "stdout", "body", "data", "stderr", "error")
+
+
+def _contains_archived_marker(node: Any) -> bool:
+    if isinstance(node, str):
+        return _ARCHIVED_MARKER in node
+    if isinstance(node, dict):
+        return any(_contains_archived_marker(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_contains_archived_marker(item) for item in node)
+    return False
+
+
 def externalize_large_function_responses(
     contents: list[Any],
     store: ContextStore,
@@ -551,21 +616,51 @@ def externalize_large_function_responses(
     min_bytes: int = 16384,
     head_chars: int = 1500,
     tail_chars: int = 600,
+    preserve_latest: bool = False,
 ) -> dict[str, int]:
     """Archive oversized ``functionResponse`` payloads into ``ContextStore`` in-place.
 
-    Replaces payloads >= ``min_bytes`` with a deterministic head+tail preview and
+    Replaces payloads >= ``min_bytes`` (including nested ``dict``/``list`` leaves and
+    oversized structured JSON responses) with a deterministic head+tail preview and
     a ``ContextStore`` source reference so the model can query exact sections via
     ``fb_search`` / ``frostbyte ctx-search`` instead of replaying megabytes.
     """
     if not isinstance(contents, list) or min_bytes < 4096:
         return {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
 
+    def _archive_text(
+        raw_text: str,
+        *,
+        label: str,
+        source_type: str | None = None,
+        preview_text: str | None = None,
+    ) -> tuple[str, int, int] | None:
+        if not isinstance(raw_text, str) or _ARCHIVED_MARKER in raw_text:
+            return None
+        basis = preview_text if preview_text is not None else raw_text
+        raw_bytes = len(basis.encode("utf-8", errors="replace"))
+        if raw_bytes < min_bytes or len(basis) <= head_chars + tail_chars + 256:
+            return None
+        ctype = source_type or ("markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text")
+        res = store.index_text(label, raw_text, source_type=ctype)
+        stub = (
+            f"{basis[:head_chars]}\n\n"
+            f"[frostbyte: archived in ContextStore source #{res.source_id} "
+            f"({raw_bytes:,} B, {res.chunks} chunks). "
+            f"Read lines via fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
+            f"or query via fb_search(source_id={res.source_id}, queries=[...])]\n\n"
+            f"{basis[-tail_chars:]}"
+        )
+        if len(stub) >= len(basis):
+            return None
+        return stub, len(basis), len(stub)
+
     externalized = 0
     saved_chars = 0
     ext_raw_chars = 0
     ext_out_chars = 0
-    for msg in contents:
+    target_msgs = contents[:-1] if preserve_latest else contents
+    for msg in target_msgs:
         if not isinstance(msg, dict):
             continue
         parts = msg.get("parts")
@@ -578,44 +673,92 @@ def externalize_large_function_responses(
             if not isinstance(fr, dict):
                 continue
             tool_name = str(fr.get("name") or "tool").strip()
-            short_name = tool_name.rsplit(":", 1)[-1].lower()
+            short_name = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
             if short_name in _SKIP_EXTERNALIZE_TOOLS:
                 continue
             resp = fr.get("response")
-            target_key: str | None = None
-            raw_text: str | None = None
+            part_raw = 0
+            part_out = 0
+            part_saved = 0
+
+            def _walk_and_externalize(node: Any, path_suffix: str) -> None:
+                nonlocal part_raw, part_out, part_saved
+                if isinstance(node, dict):
+                    seen_keys: set[str] = set()
+                    ordered_keys: list[Any] = []
+                    for pk in _PREFERRED_PAYLOAD_KEYS:
+                        if pk in node:
+                            ordered_keys.append(pk)
+                            seen_keys.add(pk)
+                    for k in list(node.keys()):
+                        if k not in seen_keys:
+                            ordered_keys.append(k)
+                    for k in ordered_keys:
+                        val = node.get(k)
+                        child_suffix = f"{path_suffix}.{k}" if path_suffix else str(k)
+                        if isinstance(val, str):
+                            lbl = f"tool:{tool_name}" if not path_suffix else f"tool:{tool_name}:{child_suffix}"
+                            archived = _archive_text(val, label=lbl)
+                            if archived is not None:
+                                stub, r_len, o_len = archived
+                                node[k] = stub
+                                part_raw += r_len
+                                part_out += o_len
+                                part_saved += max(0, r_len - o_len)
+                        elif isinstance(val, (dict, list)):
+                            _walk_and_externalize(val, child_suffix)
+                elif isinstance(node, list):
+                    for idx, item in enumerate(node):
+                        child_suffix = f"{path_suffix}[{idx}]"
+                        if isinstance(item, str):
+                            archived = _archive_text(item, label=f"tool:{tool_name}:{child_suffix}")
+                            if archived is not None:
+                                stub, r_len, o_len = archived
+                                node[idx] = stub
+                                part_raw += r_len
+                                part_out += o_len
+                                part_saved += max(0, r_len - o_len)
+                        elif isinstance(item, (dict, list)):
+                            _walk_and_externalize(item, child_suffix)
+
             if isinstance(resp, str):
-                raw_text = resp
-            elif isinstance(resp, dict):
-                for key in ("output", "result", "content", "text", "stdout"):
-                    val = resp.get(key)
-                    if isinstance(val, str):
-                        raw_text = val
-                        target_key = key
-                        break
-            if raw_text is None or "[frostbyte: archived in ContextStore" in raw_text:
-                continue
-            raw_bytes = len(raw_text.encode("utf-8"))
-            if raw_bytes < min_bytes or len(raw_text) <= head_chars + tail_chars + 256:
-                continue
-            ctype = "markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text"
-            res = store.index_text(f"tool:{tool_name}", raw_text, source_type=ctype)
-            stub = (
-                f"{raw_text[:head_chars]}\n\n"
-                f"[frostbyte: archived in ContextStore source #{res.source_id} "
-                f"({raw_bytes:,} B, {res.chunks} chunks). "
-                f"Query via fb_search(source_id={res.source_id}, queries=[...]) "
-                f"or `frostbyte ctx-search --source {res.source_id} \"<query>\"`]\n\n"
-                f"{raw_text[-tail_chars:]}"
-            )
-            if target_key is None:
-                fr["response"] = stub
-            else:
-                resp[target_key] = stub
-            externalized += 1
-            ext_raw_chars += len(raw_text)
-            ext_out_chars += len(stub)
-            saved_chars += max(0, len(raw_text) - len(stub))
+                archived = _archive_text(resp, label=f"tool:{tool_name}")
+                if archived is not None:
+                    stub, r_len, o_len = archived
+                    fr["response"] = stub
+                    part_raw += r_len
+                    part_out += o_len
+                    part_saved += max(0, r_len - o_len)
+            elif isinstance(resp, (dict, list)):
+                _walk_and_externalize(resp, "")
+                if part_saved == 0 and not _contains_archived_marker(resp):
+                    compact = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
+                    if (
+                        len(compact.encode("utf-8", errors="replace")) >= min_bytes
+                        and len(compact) > head_chars + tail_chars + 256
+                    ):
+                        pretty = json.dumps(resp, indent=2, ensure_ascii=False)
+                        archived = _archive_text(
+                            pretty,
+                            label=f"tool:{tool_name}",
+                            source_type="text",
+                            preview_text=compact,
+                        )
+                        if archived is not None:
+                            stub, r_len, o_len = archived
+                            new_resp: Any = {"output": stub} if isinstance(resp, dict) else stub
+                            new_len = len(json.dumps(new_resp, ensure_ascii=False, separators=(",", ":")))
+                            if new_len < r_len:
+                                fr["response"] = new_resp
+                                part_raw += r_len
+                                part_out += new_len
+                                part_saved += max(0, r_len - new_len)
+
+            if part_saved > 0:
+                externalized += 1
+                ext_raw_chars += part_raw
+                ext_out_chars += part_out
+                saved_chars += part_saved
 
     return {
         "externalized": externalized,

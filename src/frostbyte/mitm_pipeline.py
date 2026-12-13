@@ -343,6 +343,7 @@ class MitmPipeline:
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
+        self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", True))
         self.codex_chain_reset_enabled = bool(cfg.get("codex_chain_reset_enabled", True))
         self.codex_chain_reset_token_threshold = max(
             20_000, int(cfg.get("codex_chain_reset_token_threshold", 120_000))
@@ -1260,6 +1261,7 @@ class MitmPipeline:
                     contents,
                     self._get_context_store(),
                     min_bytes=self.externalize_min_bytes,
+                    preserve_latest=self.externalize_preserve_latest and codex_meta is None,
                 )
                 if ext_res["externalized"] > 0:
                     ext_modified = True
