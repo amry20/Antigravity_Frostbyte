@@ -182,7 +182,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
     params = req.get("params") or {}
 
     # Notifications have no id
-    if req_id is None and method.startswith("notifications/"):
+    if "id" not in req or (req_id is None and method.startswith("notifications/")):
         return None
 
     if method == "initialize":
@@ -212,11 +212,11 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
         try:
             if name == "fb_execute":
                 res = execute_code(
-                    str(args.get("language", "python")),
-                    str(args.get("code", "")),
-                    timeout_ms=int(args.get("timeout_ms", 30_000)),
+                    str(args.get("language") or "python"),
+                    str(args.get("code") or ""),
+                    timeout_ms=int(args.get("timeout_ms") or 30_000),
                     store=store,
-                    intent=str(args.get("intent", "")),
+                    intent=str(args.get("intent") or ""),
                 )
                 header = f"exit {res.exit_code} · {res.returned_bytes} B (raw {res.raw_bytes} B, {res.elapsed_ms}ms)"
                 result = _tool_text(f"{header}\n{res.output}")
@@ -224,7 +224,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 out = execute_batch(
                     [str(c) for c in (args.get("commands") or [])],
                     [str(q) for q in (args.get("queries") or [])],
-                    timeout_ms=int(args.get("timeout_ms", 30_000)),
+                    timeout_ms=int(args.get("timeout_ms") or 30_000),
                     store=store,
                 )
                 result = _tool_text(out["rendered"])
@@ -246,11 +246,13 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                     f"{idx.raw_bytes} B, reused={idx.reused}"
                 )
             elif name == "fb_search":
+                raw_sid = args.get("source_id")
+                sid_val = int(raw_sid) if raw_sid is not None and str(raw_sid).strip() != "" else None
                 hits = store.search(
                     [str(q) for q in (args.get("queries") or [])],
-                    source_id=args.get("source_id"),
-                    limit=int(args.get("limit", 6)),
-                    max_bytes=int(args.get("max_bytes", 6000)),
+                    source_id=sid_val,
+                    limit=int(args.get("limit") or 6),
+                    max_bytes=int(args.get("max_bytes") or 6000),
                 )
                 if not hits:
                     result = _tool_text("No matches found.")

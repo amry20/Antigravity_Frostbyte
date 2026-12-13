@@ -221,7 +221,13 @@ def execute_batch(
 ) -> dict[str, Any]:
     """Run commands in parallel, index outputs into ContextStore, and search."""
     if not commands:
-        return {"commands": [], "hits": [], "raw_bytes": 0, "returned_bytes": 0}
+        return {
+            "commands": [],
+            "hits": [],
+            "rendered": "No commands provided.",
+            "raw_bytes": 0,
+            "returned_bytes": 0,
+        }
 
     def run_one(cmd: str) -> dict[str, Any]:
         res = execute_code(
@@ -263,8 +269,9 @@ def execute_batch(
     raw_bytes = sum(c["raw_bytes"] for c in cmd_results)
     lines = ["## Batch Summary"]
     for c in cmd_results:
+        src_note = f"source #{c['source_id']}" if c["source_id"] is not None else "not indexed (secret detected)"
         lines.append(
-            f"- `{c['cmd']}` -> exit {c['exit_code']} ({c['raw_bytes']:,} B, source #{c['source_id']})"
+            f"- `{c['cmd']}` -> exit {c['exit_code']} ({c['raw_bytes']:,} B, {src_note})"
         )
     if all_hits:
         lines.append("\n## Search Matches")

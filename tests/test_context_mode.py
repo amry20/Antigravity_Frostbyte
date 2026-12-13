@@ -253,7 +253,7 @@ class McpAndCliTests(unittest.TestCase):
 
         class _FakeHeaders:
             def get(self, k: str, default: str | None = None) -> str | None:
-                return "text/html; charset=utf-8" if k.lower() == "content-type" else default
+                return 'text/html; charset="utf-8"' if k.lower() == "content-type" else default
 
         class _FakeResp:
             headers = _FakeHeaders()

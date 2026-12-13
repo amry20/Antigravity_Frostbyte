@@ -174,33 +174,56 @@ def _find_brace_end(lines: list[str], start_idx: int) -> int:
     """Track brace balance from start_idx (0-based) to find closing line (1-based)."""
     depth = 0
     seen_open = False
+    in_block_comment = False
     for idx in range(start_idx, len(lines)):
         line = lines[idx]
         in_single = False
         in_double = False
         escaped = False
-        for ch in line:
+        i = 0
+        n_chars = len(line)
+        while i < n_chars:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n_chars else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
             if escaped:
                 escaped = False
+                i += 1
                 continue
             if ch == "\\" and (in_single or in_double):
                 escaped = True
+                i += 1
                 continue
+            if not (in_single or in_double):
+                if ch == "/" and nxt == "/":
+                    break
+                if ch == "/" and nxt == "*":
+                    in_block_comment = True
+                    i += 2
+                    continue
             if ch == "'" and not in_double:
                 in_single = not in_single
+                i += 1
                 continue
             if ch == '"' and not in_single:
                 in_double = not in_double
+                i += 1
                 continue
-            if in_single or in_double:
-                continue
-            if ch == "{":
-                depth += 1
-                seen_open = True
-            elif ch == "}" and seen_open:
-                depth -= 1
-                if depth <= 0:
-                    return idx + 1
+            if not (in_single or in_double):
+                if ch == "{":
+                    depth += 1
+                    seen_open = True
+                elif ch == "}" and seen_open:
+                    depth -= 1
+                    if depth <= 0:
+                        return idx + 1
+            i += 1
         if not seen_open and idx > start_idx + 2:
             break
     return start_idx + 1

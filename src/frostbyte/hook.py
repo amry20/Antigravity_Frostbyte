@@ -1131,6 +1131,14 @@ def process_hook_payload(
                             return shell_read_decision
         return {"decision": "allow"}
 
+    if is_mcp and tool_name == "fb_apply_edits":
+        if not args.get("dry_run"):
+            _record_session_edit_guard(cfg, sid)
+            for ed in (args.get("edits") or []):
+                if isinstance(ed, dict) and ed.get("path"):
+                    _invalidate_session_reads(cfg, sid, str(ed["path"]))
+        return {"decision": "allow"}
+
     if is_mcp and tool_name in _MCP_DISCOVERY_DEDUP_ONLY:
         guard_decision = _check_discovery_guard(
             cfg,

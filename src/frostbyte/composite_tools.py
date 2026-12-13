@@ -65,14 +65,22 @@ def read_slices(
     parts: list[str] = []
     used_bytes = 0
     for item in requests[:25]:
+        if not isinstance(item, dict):
+            continue
         raw_path = str(item.get("path") or "").strip()
         if not raw_path:
             continue
         symbol_query = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
-        start_line = max(1, int(item.get("start_line") or 1))
-        end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
+        try:
+            start_line = max(1, int(item.get("start_line") or 1))
+        except (TypeError, ValueError):
+            start_line = 1
+        try:
+            end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
+        except (TypeError, ValueError):
+            end_line = start_line + 120
         path = _resolve_path(raw_path, root)
         if not path.is_file():
             block = f"### {raw_path}\n[error: file not found]\n"
@@ -95,11 +103,14 @@ def read_slices(
             try:
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
                 total = len(lines)
-                s = min(start_line, max(1, total))
-                e = min(end_line, total)
-                numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
-                body = "\n".join(numbered)
-                block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
+                if total == 0:
+                    block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                else:
+                    s = min(start_line, total)
+                    e = min(end_line, total)
+                    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+                    body = "\n".join(numbered)
+                    block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
             except OSError as exc:
                 block = f"### {raw_path}\n[error: {exc}]\n"
 
@@ -298,6 +309,7 @@ def apply_edits(
     verify_res: dict[str, Any] | None = None
     if verify and verify.strip() and not dry_run:
         cwd = str(root.resolve()) if root is not None else str(Path.cwd())
+        eff_timeout = max(1, int(verify_timeout or 30))
         try:
             proc = subprocess.run(
                 verify,
@@ -307,7 +319,7 @@ def apply_edits(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=max(1, verify_timeout),
+                timeout=eff_timeout,
             )
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
             verify_res = {
@@ -315,7 +327,9 @@ def apply_edits(
                 "output": cap_utf8_bytes(combined, max_bytes=3500),
             }
         except subprocess.TimeoutExpired:
-            verify_res = {"exit_code": -1, "output": f"Verify command timed out after {verify_timeout}s"}
+            verify_res = {"exit_code": -1, "output": f"Verify command timed out after {eff_timeout}s"}
+        except OSError as exc:
+            verify_res = {"exit_code": -1, "output": f"Verify command failed to launch: {exc}"}
 
     return {
         "applied": len(edits),
@@ -332,7 +346,7 @@ def _search_with_rg(
     *,
     is_regex: bool,
     limit: int,
-) -> list[str]:
+) -> list[str] | None:
     cmd = [
         rg_bin,
         "--no-heading",
@@ -345,10 +359,11 @@ def _search_with_rg(
     ]
     if not is_regex:
         cmd.append("--fixed-strings")
-    cmd.extend([pattern, str(search_root)])
+    cmd.extend(["--", pattern, str(search_root)])
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -356,10 +371,12 @@ def _search_with_rg(
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    if proc.returncode == 2 and proc.stderr:
-        err_line = proc.stderr.strip().splitlines()[0][:180]
-        return [f"[invalid regex: {err_line}]"]
+        return None
+    if proc.returncode == 2 and not (proc.stdout or "").strip() and proc.stderr:
+        err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+        err_line = next((ln for ln in err_lines if ln.startswith("error:")), err_lines[0])[:180]
+        err_kind = "invalid regex" if is_regex else "search error"
+        return [f"[{err_kind}: {err_line}]"]
     base_root = search_root.parent if search_root.is_file() else search_root
     sep_prefix = str(base_root) + os.sep
     slash_prefix = str(base_root) + "/"
@@ -447,9 +464,8 @@ def batch_search(
             sections.append(f"## `{pattern}`\n[path not found: {sub_path}]")
             continue
 
-        if rg_bin:
-            hits = _search_with_rg(rg_bin, pattern, target_root, is_regex=is_regex, limit=max_results_per_query)
-        else:
+        hits = _search_with_rg(rg_bin, pattern, target_root, is_regex=is_regex, limit=max_results_per_query) if rg_bin else None
+        if hits is None:
             hits = _search_python_fallback(pattern, target_root, is_regex=is_regex, limit=max_results_per_query)
 
         if hits:

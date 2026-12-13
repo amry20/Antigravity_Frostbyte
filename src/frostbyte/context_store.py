@@ -236,10 +236,10 @@ class ContextStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
             conn.commit()
@@ -251,6 +251,7 @@ class ContextStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sources (
@@ -531,8 +532,9 @@ class ContextStore:
 
 
 _SKIP_EXTERNALIZE_TOOLS = frozenset({
-    "fb_search", "fb_execute", "fb_batch_execute", "fb_index",
-    "ctx_search", "ctx_execute", "ctx_index", "ctx_batch_execute",
+    "fb_search", "fb_execute", "fb_batch", "fb_batch_execute", "fb_index",
+    "fb_fetch", "fb_read_slices", "fb_batch_search",
+    "ctx_search", "ctx_execute", "ctx_batch", "ctx_index", "ctx_batch_execute",
 })
 
 
@@ -798,12 +800,15 @@ def fetch_url_to_markdown(
         ctype = str(resp.headers.get("Content-Type") or "text/plain")
         charset = "utf-8"
         if "charset=" in ctype.lower():
-            charset = ctype.lower().split("charset=", 1)[1].split(";", 1)[0].strip() or "utf-8"
+            charset = ctype.lower().split("charset=", 1)[1].split(";", 1)[0].strip().strip("\"' ") or "utf-8"
         raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError(f"Response exceeds {max_bytes:,} byte limit")
     raw_bytes = len(raw)
-    decoded = raw.decode(charset, errors="replace")
+    try:
+        decoded = raw.decode(charset, errors="replace")
+    except LookupError:
+        decoded = raw.decode("utf-8", errors="replace")
     is_html = "html" in ctype.lower() or decoded.lstrip().lower().startswith(("<!doctype html", "<html"))
     markdown = html_to_markdown(decoded) if is_html else decoded.strip()
     return markdown, raw_bytes, ctype

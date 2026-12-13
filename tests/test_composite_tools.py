@@ -258,15 +258,17 @@ class CompositeToolsTests(unittest.TestCase):
 
     def test_batch_search_handles_single_file_and_bad_regex(self) -> None:
         f = self.root / "single.py"
-        f.write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+        f.write_text("alpha = 1\nflag = '--no-heading'\n", encoding="utf-8")
         res = batch_search(
             [
                 {"pattern": "alpha", "path": "single.py"},
+                {"pattern": "--no-heading", "path": "single.py", "regex": False},
                 {"pattern": "[unclosed", "path": "single.py", "regex": True},
             ],
             root=self.root,
         )
         self.assertIn("single.py:1:", res)
+        self.assertIn("single.py:2:", res)
         self.assertIn("[invalid regex:", res)
 
     def test_apply_edits_rolls_back_on_write_oserror(self) -> None:
@@ -299,6 +301,64 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("rolled back", res["error"])
         self.assertEqual(f1.read_bytes(), orig1)
         self.assertEqual(f2.read_bytes(), orig2)
+
+    def test_read_slices_empty_file_and_rg_fallback(self) -> None:
+        from unittest.mock import patch
+        from frostbyte.symbol_reader import extract_symbol
+
+        empty = self.root / "empty.txt"
+        empty.write_text("", encoding="utf-8")
+        out = read_slices([{"path": "empty.txt", "start_line": 1, "end_line": 10}], root=self.root)
+        self.assertIn("empty.txt:0-0 (of 0)", out)
+        self.assertIn("(empty file)", out)
+
+        cfile = self.root / "demo.js"
+        cfile.write_text(
+            "function foo() {\n    // { stray open brace\n    /* } stray close brace */\n    return 1;\n}\nfunction bar() { return 2; }\n",
+            encoding="utf-8",
+        )
+        rc, sym_out, _, _, _ = extract_symbol(cfile, "foo")
+        self.assertEqual(rc, 0)
+        self.assertIn("return 1;", sym_out)
+        self.assertNotIn("bar", sym_out)
+
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            s_out = batch_search([{"pattern": "return 1", "path": "demo.js"}], root=self.root)
+        self.assertIn("demo.js:4:", s_out)
+
+    def test_mcp_null_args_and_notification_without_id(self) -> None:
+        # Notification without "id" must return None per JSON-RPC 2.0
+        self.assertIsNone(handle_mcp_request({"jsonrpc": "2.0", "method": "initialized"}, self.cfg))
+
+        # Null integer args must not raise TypeError
+        mcp_res = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_batch",
+                    "arguments": {"commands": [], "queries": [], "timeout_ms": None},
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(mcp_res["result"].get("isError"))
+        self.assertIn("No commands provided", mcp_res["result"]["content"][0]["text"])
+
+        search_res = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_search",
+                    "arguments": {"queries": ["anything"], "limit": None, "max_bytes": None, "source_id": ""},
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(search_res["result"].get("isError"))
 
 
 

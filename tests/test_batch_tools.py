@@ -103,15 +103,37 @@ def test_split_git_args_preserves_windows_backslashes_and_unquotes() -> None:
 
 def test_batch_search_git_unmatched_quote_and_single_file(tmp_path: Path) -> None:
     target = tmp_path / "only.py"
-    target.write_text("needle = 123\n", encoding="utf-8")
+    target.write_text("needle = 123\nflag = '--no-heading'\n", encoding="utf-8")
     res = batch_search(
         [
             {"type": "git", "pattern": 'log --grep="unclosed'},
             {"type": "text", "pattern": "needle", "path": "only.py"},
+            {"type": "text", "pattern": "--no-heading", "path": "only.py"},
             {"type": "regex", "pattern": "[unclosed", "path": "only.py"},
         ],
         root=str(tmp_path),
     )
     assert "(invalid git query:" in res["text"]
     assert "only.py:1:needle = 123" in res["text"]
+    assert "only.py:2:flag = '--no-heading'" in res["text"]
     assert "(invalid regex:" in res["text"]
+
+
+def test_batch_search_blocks_mutating_git_flags(tmp_path: Path) -> None:
+    res = batch_search(
+        [
+            {"type": "git", "pattern": "branch -D main"},
+            {"type": "git", "pattern": "tag -d v1.0"},
+            {"type": "git", "pattern": "tag new-tag"},
+            {"type": "git", "pattern": "remote add evil https://example.com/r.git"},
+            {"type": "git", "pattern": "log --output=leak.txt"},
+            {"type": "git", "pattern": "status", "path": "missing_dir"},
+        ],
+        root=str(tmp_path),
+    )
+    assert "(blocked mutating git branch flag:" in res["text"]
+    assert "(blocked mutating git tag flag:" in res["text"]
+    assert "(blocked mutating git tag creation)" in res["text"]
+    assert "(blocked non-readonly git remote action:" in res["text"]
+    assert "(blocked unsafe git flag:" in res["text"]
+    assert "(path not found: missing_dir)" in res["text"]

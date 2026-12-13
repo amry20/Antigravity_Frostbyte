@@ -52,6 +52,60 @@ _SAFE_GIT_SUBCOMMANDS = frozenset({
     "remote",
 })
 
+_BLOCKED_GIT_FLAGS = frozenset({
+    "--output", "--ext-diff", "--exec", "--upload-pack", "-c", "--git-dir", "--work-tree",
+})
+_BLOCKED_BRANCH_FLAGS = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy",
+    "--force", "--edit-description", "--set-upstream-to", "--unset-upstream",
+    "--track", "--create-reflog",
+})
+_READONLY_TAG_FLAGS = frozenset({
+    "-l", "--list", "-v", "--verify", "--contains", "--no-contains", "--merged", "--no-merged",
+})
+_READONLY_REMOTE_ACTIONS = frozenset({"show", "get-url", "-v", "--verbose"})
+
+
+def _validate_readonly_git_args(parts: list[str]) -> str | None:
+    """Return an error reason if git args are not strictly read-only, else None."""
+    if not parts:
+        return "(blocked non-readonly git subcommand: '')"
+    subcmd = parts[0].lower()
+    if subcmd not in _SAFE_GIT_SUBCOMMANDS:
+        return f"(blocked non-readonly git subcommand: {subcmd!r})"
+    rest = parts[1:]
+    for tok in rest:
+        if tok == "--":
+            break
+        flag = tok.split("=", 1)[0]
+        if flag in _BLOCKED_GIT_FLAGS:
+            return f"(blocked unsafe git flag: {flag!r})"
+        if subcmd == "branch" and (flag in _BLOCKED_BRANCH_FLAGS or tok.startswith("-u")):
+            return f"(blocked mutating git branch flag: {flag!r})"
+    if subcmd == "tag":
+        has_readonly_flag = False
+        positionals = 0
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in _READONLY_TAG_FLAGS:
+                    has_readonly_flag = True
+                elif flag in {"-d", "-f", "-a", "-s", "-u", "-m", "-F", "--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file", "--cleanup", "--create-reflog"}:
+                    return f"(blocked mutating git tag flag: {flag!r})"
+            else:
+                positionals += 1
+        if positionals > 0 and not has_readonly_flag:
+            return "(blocked mutating git tag creation)"
+    if subcmd == "remote":
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok not in _READONLY_REMOTE_ACTIONS and not tok.startswith("-"):
+                return f"(blocked non-readonly git remote action: {tok!r})"
+    return None
+
 _SKIP_DIRS = frozenset({
     ".git",
     ".hg",
@@ -243,17 +297,21 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
         return idx, header, "(empty pattern)"
 
     if qtype == "git":
+        if not target_path.exists():
+            return idx, header, f"(path not found: {q.get('path')})"
         try:
             parts = _split_git_args(pattern)
         except ValueError as exc:
             return idx, header, f"(invalid git query: {exc})"
-        subcmd = parts[0].lower() if parts else ""
-        if subcmd not in _SAFE_GIT_SUBCOMMANDS:
-            return idx, header, f"(blocked non-readonly git subcommand: {subcmd!r})"
+        git_err = _validate_readonly_git_args(parts)
+        if git_err:
+            return idx, header, git_err
+        git_cwd = target_path.parent if target_path.is_file() else target_path
         try:
             proc = subprocess.run(
                 ["git", *parts],
-                cwd=str(target_path),
+                cwd=str(git_cwd),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -267,19 +325,22 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
 
     if qtype == "glob":
         matches = []
-        for p in target_path.rglob(pattern):
-            if any(part in _SKIP_DIRS for part in p.parts):
-                continue
-            matches.append(p.relative_to(target_path).as_posix())
-            if len(matches) >= limit:
-                break
+        try:
+            for p in target_path.rglob(pattern):
+                if any(part in _SKIP_DIRS for part in p.parts):
+                    continue
+                matches.append(p.relative_to(target_path).as_posix())
+                if len(matches) >= limit:
+                    break
+        except (OSError, ValueError) as exc:
+            return idx, header, f"(glob error: {exc})"
         return idx, header, "\n".join(matches) or "(no matches)"
 
     if qtype == "fuzzy":
         needle = pattern.lower().replace(" ", "")
         scored: list[tuple[int, str]] = []
         for p in _iter_repo_files(target_path):
-            rel = p.relative_to(target_path).as_posix()
+            rel = p.name if p == target_path else p.relative_to(target_path).as_posix()
             low = rel.lower()
             pos = 0
             for ch in needle:
@@ -299,19 +360,22 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
         args = [rg_bin, "--no-heading", "--line-number", "-H", "--max-count", "3"]
         if qtype == "text":
             args.append("-F")
-        args.extend([pattern, str(target_path)])
+        args.extend(["--", pattern, str(target_path)])
         try:
             proc = subprocess.run(
                 args,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=10,
             )
-            if proc.returncode == 2 and proc.stderr:
-                err_line = proc.stderr.strip().splitlines()[0][:180]
-                return idx, header, f"(invalid regex: {err_line})"
+            if proc.returncode == 2 and not (proc.stdout or "").strip() and proc.stderr:
+                err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+                err_line = next((ln for ln in err_lines if ln.startswith("error:")), err_lines[0])[:180]
+                err_kind = "invalid regex" if qtype == "regex" else "search error"
+                return idx, header, f"({err_kind}: {err_line})"
             lines = (proc.stdout or "").splitlines()[:limit]
             rel_lines = []
             base_prefix = target_path.parent if target_path.is_file() else target_path
