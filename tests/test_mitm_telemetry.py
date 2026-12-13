@@ -1409,6 +1409,19 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 # post-rewrite breakdown must report only the outgoing tail signatures (0).
                 self.assertEqual(flow.metadata["frostbyte_req"]["thought_signature_chars"], 0)
 
+    def test_idle_compact_default_ttl_matches_gemini_cache_ttl(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from frostbyte.generation_shaper import default_shaping_config
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        cfg = default_shaping_config()
+        self.assertEqual(cfg["idle_compact_ttl_sec"], 240)
+        self.assertEqual(cfg["restart_compact_min_idle_sec"], 240)
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            self.assertEqual(addon.idle_compact_ttl_sec, 240.0)
+
 
 if __name__ == "__main__":
     unittest.main()

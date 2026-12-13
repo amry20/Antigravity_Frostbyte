@@ -1916,7 +1916,7 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-idle-ttl-min">Idle Timeout (minutes)</label>
-            <input id="cfg-idle-ttl-min" type="number" min="1" step="1" class="cfg-input mono" value="11" />
+            <input id="cfg-idle-ttl-min" type="number" min="1" step="1" class="cfg-input mono" value="4" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-idle-min-chars">Idle Min Chars</label>
@@ -2003,11 +2003,11 @@
         <div class="cfg-row">
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-native-max-tok">Native Max Token Limit (0 = IDE default)</label>
-            <input id="cfg-native-max-tok" type="number" min="0" step="1000" class="cfg-input mono" value="0" />
+            <input id="cfg-native-max-tok" type="number" min="0" step="1000" class="cfg-input mono" value="120000" />
           </div>
           <div class="cfg-field">
             <label class="cfg-label" for="cfg-native-thresh">Native Token Threshold (0 = auto 75%)</label>
-            <input id="cfg-native-thresh" type="number" min="0" step="1000" class="cfg-input mono" value="0" />
+            <input id="cfg-native-thresh" type="number" min="0" step="1000" class="cfg-input mono" value="90000" />
           </div>
         </div>
       </div>
@@ -2257,7 +2257,7 @@ let compactEnabled = false;
 let compactBusy = false;
 let dropThoughtsEnabled = true;
 let idleCompactEnabled = true;
-let idleCompactTtlMin = 11;
+let idleCompactTtlMin = 4;
 let pruneIdleSkillsEnabled = true;
 let dropThoughtsBusy = false;
 let compactMode = 'deterministic';
@@ -2535,7 +2535,7 @@ async function toggleIdleCompact() {
   const btn = document.getElementById('btn-idle-compact');
   if (btn) btn.disabled = true;
   try {
-    const mins = Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min')?.value || String(idleCompactTtlMin), 10) || 11);
+    const mins = Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min')?.value || String(idleCompactTtlMin), 10) || 4);
     const nextEnabled = !idleCompactEnabled;
     await saveShapingPatch(
       { idle_compact_ttl_sec: nextEnabled ? mins * 60 : 0 },
@@ -2655,7 +2655,7 @@ async function saveAllConfig() {
       compact_min_messages: parseInt(document.getElementById('cfg-compact-min-msgs').value, 10),
       compact_min_chars: parseInt(document.getElementById('cfg-compact-min-chars').value, 10),
       idle_compact_ttl_sec: idleCompactEnabled
-        ? Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min').value, 10) || 11) * 60
+        ? Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min').value, 10) || 4) * 60
         : 0,
       idle_compact_min_chars: Math.max(20000, parseInt(document.getElementById('cfg-idle-min-chars').value, 10) || 80000),
       prune_idle_skills: pruneIdleSkillsEnabled,
@@ -3075,7 +3075,7 @@ function renderOutputUsage(d) {
 
   compactEnabled = Boolean(sc.auto_compact);
   dropThoughtsEnabled = sc.drop_old_thoughts !== false;
-  const idleTtlSec = Number(sc.idle_compact_ttl_sec ?? 660);
+  const idleTtlSec = Number(sc.idle_compact_ttl_sec ?? 240);
   idleCompactEnabled = idleTtlSec > 0;
   if (idleTtlSec > 0) {
     idleCompactTtlMin = Math.max(1, Math.round(idleTtlSec / 60));

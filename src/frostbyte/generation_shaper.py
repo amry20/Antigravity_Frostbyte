@@ -441,7 +441,7 @@ def default_shaping_config() -> dict[str, Any]:
         or "gemini-2.5-flash-lite",
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "96"))),
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "360000"))),
-        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "660"))),
+        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "240"))),
         "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "80000"))),
         "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -453,10 +453,10 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "12000"))),
         "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "8"))),
         "native_checkpoint_max_tokens": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "0"))
+            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "120000"))
         ),
         "native_checkpoint_token_threshold": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_TOKEN_THRESHOLD", "0"))
+            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_TOKEN_THRESHOLD", "90000"))
         ),
         "native_checkpoint_model": os.environ.get(
             "FROSTBYTE_MITM_NATIVE_CHECKPOINT_MODEL", "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"

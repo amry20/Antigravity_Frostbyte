@@ -298,7 +298,7 @@ class MitmPipeline:
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
-        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
+        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 240))
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
         self.restart_compact = bool(cfg.get("restart_compact", True))
         self.restart_compact_min_idle_sec = float(cfg.get("restart_compact_min_idle_sec", 240))
