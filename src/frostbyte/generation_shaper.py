@@ -440,9 +440,12 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-2.5-flash-lite").strip()
         or "gemini-2.5-flash-lite",
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "96"))),
-        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "360000"))),
-        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "240"))),
-        "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "80000"))),
+        "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "420000"))),
+        "compact_min_savings_ratio": max(
+            1.0, float(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_SAVINGS_RATIO", "3.0"))
+        ),
+        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "270"))),
+        "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "140000"))),
         "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "restart_compact_min_idle_sec": max(
@@ -451,10 +454,18 @@ def default_shaping_config() -> dict[str, Any]:
         "verify_compact": os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "verify_compact_min_chars": max(
-            16_000, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_CHARS", "40000"))
+            16_000, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_CHARS", "100000"))
         ),
         "verify_compact_min_messages": max(
             6, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_MESSAGES", "12"))
+        ),
+        "verify_compact_cooldown_sec": max(
+            0, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_COOLDOWN_SEC", "180"))
+        ),
+        "speculative_precompact": os.environ.get("FROSTBYTE_MITM_SPECULATIVE_PRECOMPACT", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "speculative_precompact_pct": max(
+            50, min(95, int(os.environ.get("FROSTBYTE_MITM_SPECULATIVE_PRECOMPACT_PCT", "80")))
         ),
         "prune_idle_skills": os.environ.get("FROSTBYTE_MITM_PRUNE_IDLE_SKILLS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -605,6 +616,17 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     vc_min_m = raw.get("verify_compact_min_messages")
     if isinstance(vc_min_m, int) and not isinstance(vc_min_m, bool) and vc_min_m >= 6:
         cfg["verify_compact_min_messages"] = vc_min_m
+    vc_cd = raw.get("verify_compact_cooldown_sec")
+    if isinstance(vc_cd, int) and not isinstance(vc_cd, bool) and (vc_cd == 0 or vc_cd >= 30):
+        cfg["verify_compact_cooldown_sec"] = vc_cd
+    c_ratio = raw.get("compact_min_savings_ratio")
+    if isinstance(c_ratio, (int, float)) and not isinstance(c_ratio, bool) and 1.0 <= float(c_ratio) <= 20.0:
+        cfg["compact_min_savings_ratio"] = float(c_ratio)
+    if isinstance(raw.get("speculative_precompact"), bool):
+        cfg["speculative_precompact"] = raw["speculative_precompact"]
+    sp_pct = raw.get("speculative_precompact_pct")
+    if isinstance(sp_pct, int) and not isinstance(sp_pct, bool) and 50 <= sp_pct <= 95:
+        cfg["speculative_precompact_pct"] = sp_pct
     for int_key, minimum in native_bounds.items():
         val = raw.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and (val == 0 or val >= minimum):

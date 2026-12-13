@@ -33,7 +33,7 @@ DEFAULT_MODEL_CONDENSE_BUDGET = 2_500
 MODEL_CONDENSE_MARKER = "[frostbyte condensed prior reply"
 COMPACT_FORMAT_VERSION = "v2.1"
 DEFAULT_COMPACT_MIN_MESSAGES = 96
-DEFAULT_COMPACT_MIN_CHARS = 360_000
+DEFAULT_COMPACT_MIN_CHARS = 420_000
 DEFAULT_COMPACT_SUMMARY_BUDGET = 12_000
 DEFAULT_COMPACT_KEEP_RECENT_TURNS = 8
 _COMPACT_ACK_TEXT = "Understood. Continuing from the compacted conversation state above."
@@ -1246,17 +1246,23 @@ class FrozenPrefixStore:
         *,
         raw_chars: int = 0,
         out_chars: int = 0,
+        created_at: float | None = None,
     ) -> None:
         existing = self._data.get(prefix_hash)
         if existing is not None and existing.get("len") == length and existing.get("messages") == messages:
+            if created_at is not None and not existing.get("created_at"):
+                existing["created_at"] = float(created_at)
+                self._entry_json[prefix_hash] = _dumps(existing)
             return
-        entry = {
+        entry: dict[str, Any] = {
             "hash": prefix_hash,
             "len": length,
             "messages": messages,
             "raw_chars": raw_chars,
             "out_chars": out_chars,
         }
+        if created_at is not None:
+            entry["created_at"] = float(created_at)
         self._data[prefix_hash] = entry
         self._entry_json[prefix_hash] = _dumps(entry)
         while len(self._data) > self.max_entries:

@@ -16,10 +16,12 @@ from frostbyte.mitm_summarizer import (
     build_llm_compaction_pair,
     build_llm_compaction_prompt,
     condense_helper_contents,
+    consolidate_prior_epoch_state,
     is_fresh_user_text_turn,
     measure_contents_breakdown,
     measure_reread_rate,
     prefix_hashes,
+    sanitize_llm_compaction_summary,
     select_key_lines,
     summarize_segment,
 )
@@ -935,6 +937,100 @@ class TestAutoCompactV2(unittest.TestCase):
         self.assertIn("Narrative summary of state.", pair[0]["parts"][0]["text"])
         self.assertGreater(stats["raw_chars"], stats["out_chars"])
 
+    def test_llm_compaction_downgrades_false_implemented_tags_and_preserves_prior_state(self) -> None:
+        read_only_seg = [
+            {"role": "user", "parts": [{"text": "Give me 5 optimization ideas for frostbyte"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/frostbyte/mitm_summarizer.py"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": "def verify_compact(): pass"}}}
+            ]},
+            {"role": "model", "parts": [{"text": "1. Cooldown & Boundary Guard on verify_compact."}]},
+        ]
+        prompt = build_llm_compaction_prompt(read_only_seg, budget=8_000)
+        self.assertIn("Write-tool edits in this segment: NONE", prompt)
+
+        hallucinated = (
+            "## Architectural & Design Decisions\n"
+            "- 1. **[IMPLEMENTED] Cooldown & Boundary Guard**: Added cooldown in `src/frostbyte/mitm_summarizer.py`.\n"
+            "\n"
+            "## Exact Files & Symbols Modified / Verified\n"
+            "- `src/frostbyte/mitm_summarizer.py`: Verified `verify_compact`.\n"
+        )
+        pair, stats = build_llm_compaction_pair(
+            hallucinated,
+            read_only_seg,
+            budget=8_000,
+            segment=read_only_seg,
+        )
+        out_text = pair[0]["parts"][0]["text"]
+        self.assertEqual(stats["downgraded_implemented_tags"], 1)
+        self.assertNotIn("[IMPLEMENTED]", out_text)
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED]", out_text)
+        self.assertIn("Modified files: none (read-only / analysis segment", out_text)
+
+        # Multi-epoch carryover: keep prior [IMPLEMENTED], keep prior [PROPOSED], downgrade new unedited claims.
+        prior_summary = (
+            "## Architectural & Design Decisions\n"
+            "- **[IMPLEMENTED] Per-Session Isolation**: Indexed `_session_cache_snap` in `src/frostbyte/mitm_pipeline.py`.\n"
+            "- **[PROPOSED - NOT YET IMPLEMENTED] Speculative Pre-Compaction**: Schedule background worker in `src/frostbyte/epoch_compactor.py`.\n"
+        )
+        multi_epoch_llm_out = (
+            "## Architectural & Design Decisions\n"
+            "- **[IMPLEMENTED] Per-Session Isolation**: Indexed `_session_cache_snap` in `src/frostbyte/mitm_pipeline.py`.\n"
+            "- **[IMPLEMENTED] Speculative Pre-Compaction**: Schedule background worker in `src/frostbyte/epoch_compactor.py`.\n"
+            "- **[IMPLEMENTED] Cooldown & Boundary Guard**: Added cooldown in `src/frostbyte/mitm_summarizer.py`.\n"
+        )
+        sanitized = sanitize_llm_compaction_summary(
+            multi_epoch_llm_out,
+            segment=read_only_seg,
+            prior_summary=prior_summary,
+        )
+        lines = sanitized.splitlines()
+        self.assertIn("[IMPLEMENTED] Per-Session Isolation", lines[1])
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED] Speculative Pre-Compaction", lines[2])
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED] Cooldown & Boundary Guard", lines[3])
+
+        # Mixed segment: only a.py edited, b.py only read -> b.py claim downgraded, a.py kept.
+        mixed_seg = [
+            {"role": "user", "parts": [{"text": "Edit a.py and brainstorm b.py"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"id": "w1", "name": "edit_file", "args": {"Path": "src/a.py", "Target": "x", "Replacement": "y"}}},
+                {"functionCall": {"id": "r2", "name": "read_file", "args": {"Path": "src/b.py"}}},
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "w1", "name": "edit_file", "response": {"output": "ok"}}},
+                {"functionResponse": {"id": "r2", "name": "read_file", "response": {"output": "def b(): pass"}}},
+            ]},
+        ]
+        mixed_llm_out = (
+            "## Architectural & Design Decisions\n"
+            "- **[IMPLEMENTED] Fix A**: Updated `src/a.py`.\n"
+            "- **[IMPLEMENTED] Idea B**: Planned refactor for `src/b.py`.\n"
+        )
+        mixed_sanitized = sanitize_llm_compaction_summary(mixed_llm_out, segment=mixed_seg)
+        self.assertIn("[IMPLEMENTED] Fix A", mixed_sanitized)
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED] Idea B", mixed_sanitized)
+
+    def test_consolidate_prior_epoch_state_keeps_proposed_out_of_file_entries(self) -> None:
+        prior = (
+            "## User Requests\n"
+            "- Optimize cache\n\n"
+            "## Exact Files & Symbols Modified / Verified\n"
+            "- `src/a.py` (syms=[foo])\n\n"
+            "## Architectural & Design Decisions\n"
+            "- **[IMPLEMENTED] Fix A**: Updated `src/a.py`.\n"
+            "- **[PROPOSED - NOT YET IMPLEMENTED] Idea B**: Pending in `src/b.py` (read_syms=[bar]).\n"
+        )
+        consolidated = consolidate_prior_epoch_state(prior, budget=2_000, chain_depth=6)
+        self.assertIn("### Prior Open & Proposed Tasks", consolidated)
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED] Idea B", consolidated)
+        files_idx = consolidated.index("### Prior Files")
+        prop_idx = consolidated.index("### Prior Open & Proposed Tasks")
+        self.assertGreater(prop_idx, files_idx)
+        self.assertNotIn("Idea B", consolidated[files_idx:prop_idx])
+
     def test_min_rewrite_savings_skips_small_and_zero_savings_rewrites(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rw = PrefixRewriter(
@@ -1092,7 +1188,7 @@ class TestAutoCompactV2(unittest.TestCase):
                 model="gemini-4-neon",
                 context_config_hash="cfg",
                 compact_min_messages=120,
-                compact_min_chars=400_000,
+                compact_min_chars=500_000,
             )
             self.assertFalse(res["compacted"])
             self.assertTrue(res["fresh"])
@@ -1453,7 +1549,7 @@ class TestAutoCompactV2(unittest.TestCase):
                     model="gemini-4-neon",
                     context_config_hash="cfg",
                     compact_min_messages=120,
-                    compact_min_chars=400_000,
+                    compact_min_chars=500_000,
                 )
             self.assertEqual(mock_ph.call_count, 1)
             self.assertTrue(res["fresh"])
@@ -4320,6 +4416,173 @@ class TestSmartTailCondensation(unittest.TestCase):
                 {"role": "user", "parts": [{"functionResponse": {"id": "f_after", "name": "run_command", "response": {"output": "Command exited with code 1.\n1 failed\n"}}}]},
             ]
             self.assertIsNone(detect_verified_success_in_tail(hist_fail_after))
+
+    def test_verify_compact_cooldown_and_boundary_guard_prevents_double_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=4,
+                min_messages=8,
+                min_chars=4_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Fix bug"}]}]
+            for i in range(4):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "edit_file", "args": {"Path": "a.py", "Target": "x", "Replacement": f"def f{i}(): return {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "edit_file", "response": {"output": "Applied\n" + ("d\n" * 1200)}}}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"t{i}", "name": "run_command", "args": {"CommandLine": "pytest"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"t{i}", "name": "run_command", "response": {"output": "FAILED\n" + ("tb\n" * 1000)}}}]})
+            hist.append({"role": "model", "parts": [{"functionCall": {"id": "p1", "name": "run_command", "args": {"CommandLine": "pytest"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "p1", "name": "run_command", "response": {"output": "Command exited with code 0.\n10 passed\n"}}}]})
+
+            r1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=80,
+                compact_min_chars=300_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+                verify_compact=True,
+                verify_compact_min_chars=25_000,
+                verify_compact_min_messages=10,
+                verify_compact_cooldown_sec=180,
+                now_ts=1000.0,
+            )
+            self.assertTrue(r1["compacted"])
+            self.assertTrue(r1["compact_fresh"])
+            b1 = r1["compact_boundary"]
+
+            # Add another debugging loop + pass (>= 25k new chars), still inside 180s cooldown -> NO double-reset!
+            hist2 = list(hist)
+            for i in range(4, 8):
+                hist2.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "edit_file", "args": {"Path": "a.py", "Target": "x", "Replacement": f"def f{i}(): return {i}"}}}]})
+                hist2.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "edit_file", "response": {"output": "Applied\n" + ("d\n" * 1200)}}}]})
+                hist2.append({"role": "model", "parts": [{"functionCall": {"id": f"t{i}", "name": "run_command", "args": {"CommandLine": "pytest"}}}]})
+                hist2.append({"role": "user", "parts": [{"functionResponse": {"id": f"t{i}", "name": "run_command", "response": {"output": "FAILED\n" + ("tb\n" * 1000)}}}]})
+            hist2.append({"role": "model", "parts": [{"functionCall": {"id": "p2", "name": "run_command", "args": {"CommandLine": "pytest"}}}]})
+            hist2.append({"role": "user", "parts": [{"functionResponse": {"id": "p2", "name": "run_command", "response": {"output": "Command exited with code 0.\n12 passed\n"}}}]})
+
+            r2_cool = rw.apply(
+                hist2,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=80,
+                compact_min_chars=300_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+                verify_compact=True,
+                verify_compact_min_chars=25_000,
+                verify_compact_min_messages=10,
+                verify_compact_cooldown_sec=180,
+                now_ts=1060.0,
+            )
+            self.assertFalse(r2_cool["compact_extended"])
+            self.assertEqual(r2_cool["compact_boundary"], b1)
+
+            # After 180s cooldown expires AND boundary guard clears -> allowed to extend epoch!
+            r3_ready = rw.apply(
+                hist2,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=80,
+                compact_min_chars=300_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+                verify_compact=True,
+                verify_compact_min_chars=25_000,
+                verify_compact_min_messages=10,
+                verify_compact_cooldown_sec=180,
+                now_ts=1200.0,
+            )
+            self.assertTrue(r3_ready["compact_extended"])
+            self.assertGreater(r3_ready["compact_boundary"], b1)
+
+    def test_append_only_tail_freezes_sent_messages_across_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=40,
+                min_chars=240_000,
+                tail_eager_min_chars=0,
+                presend_condense_min_chars=2_000,
+                tail_read_dedup=True,
+                model_condense_min_chars=2_000,
+                drop_old_thoughts=True,
+            )
+            noisy_out = "\n".join(f"[INFO] step {i} ok " + ("z" * 60) for i in range(60))
+            hist1 = [
+                {"role": "user", "parts": [{"text": "Run check"}]},
+                {"role": "model", "parts": [{"thought": True, "text": "thinking " * 40}, {"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "pytest"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "run_command", "response": {"output": noisy_out}}}]},
+            ]
+            r1 = rw.apply(hist1, session_key="sess_A")
+            self.assertTrue(r1.get("tail_rewritten"))
+            sent_t1 = r1["contents"]
+
+            # Even if thresholds/settings tighten on Turn T+1, already-sent Turn T messages stay byte-identical
+            rw.presend_condense_min_chars = 999_999
+            rw.model_condense_min_chars = 999_999
+            hist2 = hist1 + [
+                {"role": "model", "parts": [{"text": "Looks good."}]},
+                {"role": "user", "parts": [{"text": "Proceed"}]},
+            ]
+            r2 = rw.apply(hist2, session_key="sess_A")
+            self.assertEqual(r2["contents"][:len(sent_t1)], sent_t1)
+            self.assertFalse(r2.get("tail_rewritten"))
+
+            # Different session_key does NOT reuse sess_A's frozen tail
+            r_other = rw.apply(hist1, session_key="sess_B")
+            self.assertNotEqual(r_other["contents"][2], sent_t1[2])
+
+    def test_compact_break_even_guard_blocks_low_roi_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                min_messages=40,
+                min_chars=240_000,
+            )
+            hist: list[dict] = []
+            for i in range(12):
+                hist.append({"role": "user", "parts": [{"text": f"Turn {i}: " + ("u" * 2400)}]})
+                hist.append({"role": "model", "parts": [{"text": f"Reply {i}: " + ("m" * 2400)}]})
+            hist.append({"role": "user", "parts": [{"text": "Next turn"}]})
+
+            # With an artificially high savings ratio requirement (e.g. 80x), low-ROI compact is blocked
+            r_blocked = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=16,
+                compact_min_chars=45_000,
+                compact_summary_budget=12_000,
+                compact_keep_recent_turns=2,
+                verify_compact=False,
+                compact_min_savings_ratio=80.0,
+            )
+            self.assertFalse(r_blocked["compacted"])
+
+            # With standard 3.0x savings ratio, high-ROI compact proceeds
+            r_ok = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg",
+                compact_min_messages=16,
+                compact_min_chars=45_000,
+                compact_summary_budget=12_000,
+                compact_keep_recent_turns=2,
+                verify_compact=False,
+                compact_min_savings_ratio=3.0,
+            )
+            self.assertTrue(r_ok["compacted"])
 
 
 if __name__ == "__main__":

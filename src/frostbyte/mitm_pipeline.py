@@ -225,8 +225,9 @@ class MitmPipeline:
         self._tool_desc_inflight: set[str] = set()
         self._session_tool_desc_snapshots: dict[str, dict[str, str]] = {}
         self._session_cache_snap: dict[str, dict[str, Any]] = {}
-        self._prev_ctx_snap: dict[str, Any] | None = None
-        self._prev_codex_ctx_snap: dict[str, Any] | None = None
+        self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = {}
+        self._session_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
+        self._session_codex_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
@@ -240,6 +241,12 @@ class MitmPipeline:
         )
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_done: set[str] = set()
+        self._precompact_lock = threading.Lock()
+        self._precompact_cache: OrderedDict[str, tuple[list[Any], dict[str, Any]]] = OrderedDict()
+        self._precompact_session_best: OrderedDict[str, tuple[int, str, str]] = OrderedDict()
+        self._precompact_inflight: set[str] = set()
+        self._precompact_last_trigger: dict[str, tuple[int, int]] = {}
+        self._allow_speculative_without_auth: bool = False
         self.llm_compact_timeout = max(1.0, float(os.environ.get("FROSTBYTE_MITM_LLM_COMPACT_TIMEOUT", "12.0")))
         self._model_condense_lock = threading.Lock()
         self._model_condense_done: set[str] = set()
@@ -299,13 +306,17 @@ class MitmPipeline:
         self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
-        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 240))
-        self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
+        self.compact_min_savings_ratio = float(cfg.get("compact_min_savings_ratio", 3.0))
+        self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 270))
+        self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 140_000))
         self.restart_compact = bool(cfg.get("restart_compact", True))
         self.restart_compact_min_idle_sec = float(cfg.get("restart_compact_min_idle_sec", 240))
         self.verify_compact = bool(cfg.get("verify_compact", True))
-        self.verify_compact_min_chars = int(cfg.get("verify_compact_min_chars", 40_000))
+        self.verify_compact_min_chars = int(cfg.get("verify_compact_min_chars", 100_000))
         self.verify_compact_min_messages = int(cfg.get("verify_compact_min_messages", 12))
+        self.verify_compact_cooldown_sec = int(cfg.get("verify_compact_cooldown_sec", 180))
+        self.speculative_precompact = bool(cfg.get("speculative_precompact", True))
+        self.speculative_precompact_pct = int(cfg.get("speculative_precompact_pct", 80))
         self.prune_idle_skills = bool(cfg.get("prune_idle_skills", True))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
@@ -1040,6 +1051,33 @@ class MitmPipeline:
 
         context_config_hash = hash_context_config(wrapper)
         context_parts = hash_context_parts(wrapper)
+        session_key, session_pin_key = self._resolve_session_key(
+            wrapper=wrapper,
+            contents=contents,
+            codex_meta=codex_meta,
+            headers=req_headers,
+            model_name=model_name,
+            context_config_hash=context_config_hash,
+            is_helper=is_helper,
+            is_checkpoint=is_checkpoint,
+        )
+        session_id = (
+            hashlib.sha256(session_pin_key.encode("utf-8")).hexdigest()[:12]
+            if session_pin_key
+            else ""
+        )
+        ctx_msg0_tag = ""
+        if contents:
+            try:
+                _m0 = json.dumps(contents[0], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            except Exception:
+                _m0 = str(contents[0])
+            ctx_msg0_tag = hashlib.sha256(_m0.encode("utf-8", errors="replace")).hexdigest()[:12]
+        ctx_snap_key: tuple[str, ...] = (
+            tuple(session_key) + (ctx_msg0_tag,)
+            if session_key is not None
+            else (model_name, context_config_hash, ctx_msg0_tag)
+        )
         if not is_helper and not is_checkpoint and raw_catalog is not None:
             eff_catalog = (
                 inspect_prompt_components(wrapper, contents)
@@ -1053,14 +1091,19 @@ class MitmPipeline:
                     or (not raw_catalog.get("components") and bool(self.codex_prompt_catalog._prev_hashes))
                 )
                 if not skip_codex_catalog:
-                    self._prev_codex_ctx_snap, diff_event = compute_context_diff(
-                        self._prev_codex_ctx_snap,
+                    prev_codex_snap = self._session_codex_ctx_snap.get(ctx_snap_key)
+                    next_codex_snap, diff_event = compute_context_diff(
+                        prev_codex_snap,
                         wrapper,
                         eff_catalog,
                         eff_sys_hash=context_parts["sys_hash"],
                         eff_tools_hash=context_parts["tools_hash"],
                         model=model_name,
                     )
+                    self._session_codex_ctx_snap[ctx_snap_key] = next_codex_snap
+                    self._session_codex_ctx_snap.move_to_end(ctx_snap_key)
+                    while len(self._session_codex_ctx_snap) > 64:
+                        self._session_codex_ctx_snap.popitem(last=False)
                     if diff_event:
                         self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
                     self.codex_prompt_catalog.observe(
@@ -1075,14 +1118,19 @@ class MitmPipeline:
                         cache_diff=diff_event,
                     )
             else:
-                self._prev_ctx_snap, diff_event = compute_context_diff(
-                    self._prev_ctx_snap,
+                prev_ctx_snap = self._session_ctx_snap.get(ctx_snap_key)
+                next_ctx_snap, diff_event = compute_context_diff(
+                    prev_ctx_snap,
                     wrapper,
                     eff_catalog,
                     eff_sys_hash=context_parts["sys_hash"],
                     eff_tools_hash=context_parts["tools_hash"],
                     model=model_name,
                 )
+                self._session_ctx_snap[ctx_snap_key] = next_ctx_snap
+                self._session_ctx_snap.move_to_end(ctx_snap_key)
+                while len(self._session_ctx_snap) > 64:
+                    self._session_ctx_snap.popitem(last=False)
                 if diff_event:
                     self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
                 self.prompt_catalog.observe(
@@ -1099,6 +1147,8 @@ class MitmPipeline:
         cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
         compacted_applied = False
         compact_boundary = 0
+        compact_fresh = False
+        compact_extended = False
         breakdown: dict[str, int] | None = (
             {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
             if is_helper or is_checkpoint
@@ -1107,21 +1157,6 @@ class MitmPipeline:
 
         helper_condensed = False
         ext_modified = False
-        session_key, session_pin_key = self._resolve_session_key(
-            wrapper=wrapper,
-            contents=contents,
-            codex_meta=codex_meta,
-            headers=req_headers,
-            model_name=model_name,
-            context_config_hash=context_config_hash,
-            is_helper=is_helper,
-            is_checkpoint=is_checkpoint,
-        )
-        session_id = (
-            hashlib.sha256(session_pin_key.encode("utf-8")).hexdigest()[:12]
-            if session_pin_key
-            else ""
-        )
         idle_seconds: float | None = None
         if is_checkpoint:
             rewritten_applied = False
@@ -1284,6 +1319,9 @@ class MitmPipeline:
                         path,
                         f"EXTERNALIZE-RESP count={ext_res['externalized']} saved={ext_res['saved_chars']}c",
                     )
+            rewriter_session_key = session_id or (":".join(session_key) if session_key else "")
+            spec_scope = f"{rewriter_session_key}|{model_name}" if rewriter_session_key else model_name
+            spec_hashes = self._get_speculative_hashes(spec_scope)
             if codex_incremental:
                 result = {
                     "skipped": True,
@@ -1310,6 +1348,10 @@ class MitmPipeline:
                     verify_compact=self.verify_compact,
                     verify_compact_min_chars=self.verify_compact_min_chars,
                     verify_compact_min_messages=self.verify_compact_min_messages,
+                    verify_compact_cooldown_sec=self.verify_compact_cooldown_sec,
+                    compact_min_savings_ratio=self.compact_min_savings_ratio,
+                    speculative_boundary_hashes=spec_hashes,
+                    session_key=rewriter_session_key,
                 )
             if result.get("idle_compacted") and idle_seconds is not None:
                 self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
@@ -1443,21 +1485,27 @@ class MitmPipeline:
                 ):
                     delta_start = int(result.get("compact_delta_start", 0))
                     prior_summary = str(result.get("compact_prior_summary", "") or "")
-                    llm_res = await asyncio.to_thread(
-                        self._try_llm_compact,
-                        epoch_key=epoch_key,
+                    llm_res = self._consume_precomputed_epoch(
+                        epoch_key,
                         target=compact_boundary,
-                        segment=list(contents[delta_start:compact_boundary]),
-                        raw_segment=list(contents[:compact_boundary]),
-                        prior_summary=prior_summary or None,
-                        upstream_url=pretty_url,
-                        headers=req_headers,
-                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
-                        model=self.compact_llm_model,
-                        budget=self.compact_summary_budget,
-                        single_user_message=(int(result.get("compact_pair_len", 2)) == 1),
-                        chain_depth=int(result.get("compact_chain_depth") or 1),
+                        session_scope=spec_scope,
                     )
+                    if llm_res is None:
+                        llm_res = await asyncio.to_thread(
+                            self._try_llm_compact,
+                            epoch_key=epoch_key,
+                            target=compact_boundary,
+                            segment=list(contents[delta_start:compact_boundary]),
+                            raw_segment=list(contents[:compact_boundary]),
+                            prior_summary=prior_summary or None,
+                            upstream_url=pretty_url,
+                            headers=req_headers,
+                            wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                            model=self.compact_llm_model,
+                            budget=self.compact_summary_budget,
+                            single_user_message=(int(result.get("compact_pair_len", 2)) == 1),
+                            chain_depth=int(result.get("compact_chain_depth") or 1),
+                        )
                     if llm_res is not None:
                         llm_pair, llm_stats = llm_res
                         compact_out_chars = int(llm_stats["out_chars"])
@@ -1541,6 +1589,26 @@ class MitmPipeline:
                     "tail_rewritten": bool(result.get("tail_rewritten")),
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
+            if (
+                codex_meta is None
+                and auto_compact_active
+                and self.speculative_precompact
+                and self.compact_mode == "llm_fallback"
+                and not (compact_fresh or compact_extended)
+                and not is_prewarm_req
+                and len(contents) >= 8
+            ):
+                self._maybe_schedule_speculative_precompact(
+                    contents=contents,
+                    model_name=model_name,
+                    context_config_hash=context_config_hash,
+                    compact_min_messages=eff_min_messages,
+                    compact_min_chars=eff_min_chars,
+                    upstream_url=pretty_url,
+                    headers=req_headers,
+                    wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                    session_scope=spec_scope,
+                )
 
         if codex_meta is not None and session_pin_key and not codex_incremental:
             obs_body = (
@@ -1827,9 +1895,20 @@ class MitmPipeline:
             and req_meta.get("session_key")
         ):
             skey = str(req_meta["session_key"])
-            prev_snap = self._session_cache_snap.get(skey)
             curr_ct = int(usage.get("cached_tokens") or 0)
             curr_hashes = list(req_meta.get("msg_hashes") or [])
+            lane_root = curr_hashes[0] if curr_hashes else "empty"
+            tracks = self._session_cache_tracks.setdefault(skey, OrderedDict())
+            prev_snap = tracks.get(lane_root)
+            if prev_snap is None and (req_meta.get("compacted") or req_meta.get("compact_new_epoch")) and tracks:
+                for old_root in reversed(list(tracks.keys())):
+                    cand_snap = tracks[old_root]
+                    if (
+                        cand_snap.get("sys_hash") == req_meta.get("sys_hash")
+                        and cand_snap.get("tools_hash") == req_meta.get("tools_hash")
+                    ):
+                        prev_snap = tracks.pop(old_root)
+                        break
             idle_sec = req_meta.get("idle_seconds")
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
             if (
@@ -1878,7 +1957,7 @@ class MitmPipeline:
                     f"reason={cache_drop_reason} prev_ct={prev_ct} curr_ct={curr_ct} "
                     f"pt={usage.get('prompt_tokens')} idle={idle_sec}",
                 )
-            self._session_cache_snap[skey] = {
+            new_snap = {
                 "sys_hash": req_meta.get("sys_hash"),
                 "tools_hash": req_meta.get("tools_hash"),
                 "gen_hash": req_meta.get("gen_hash"),
@@ -1886,8 +1965,15 @@ class MitmPipeline:
                 "msg_hashes": curr_hashes,
                 "cached_tokens": curr_ct,
             }
+            tracks[lane_root] = new_snap
+            tracks.move_to_end(lane_root)
+            while len(tracks) > 16:
+                tracks.popitem(last=False)
+            self._session_cache_snap[skey] = new_snap
             if len(self._session_cache_snap) > 64:
-                self._session_cache_snap.pop(next(iter(self._session_cache_snap)))
+                evicted_skey = next(iter(self._session_cache_snap))
+                self._session_cache_snap.pop(evicted_skey, None)
+                self._session_cache_tracks.pop(evicted_skey, None)
 
         entry = {
             "ts": req_meta["ts"],
@@ -2034,7 +2120,182 @@ class MitmPipeline:
             )
         return None
 
-    def _try_llm_compact(
+    def _get_speculative_hashes(self, session_scope: str) -> set[str] | None:
+        with self._precompact_lock:
+            best = self._precompact_session_best.get(session_scope)
+            if best is None:
+                return None
+            _, raw_prefix_hash, epoch_key = best
+            if epoch_key not in self._precompact_cache:
+                return None
+            return {raw_prefix_hash}
+
+    def _consume_precomputed_epoch(
+        self,
+        epoch_key: str,
+        *,
+        target: int,
+        session_scope: str = "",
+    ) -> tuple[list, dict] | None:
+        if self.rewriter.compact_store is None:
+            return None
+        with self._precompact_lock:
+            hit = self._precompact_cache.pop(epoch_key, None)
+            if session_scope:
+                best = self._precompact_session_best.get(session_scope)
+                if best is not None and best[2] == epoch_key:
+                    self._precompact_session_best.pop(session_scope, None)
+        if hit is None:
+            return None
+        pair, cstats = hit
+        with self._llm_compact_lock:
+            self._llm_compact_done.add(epoch_key)
+            if len(self._llm_compact_done) > 128:
+                self._llm_compact_done.clear()
+                self._llm_compact_done.add(epoch_key)
+        self.rewriter.compact_store.put(
+            epoch_key,
+            target,
+            pair,
+            raw_chars=int(cstats["raw_chars"]),
+            out_chars=int(cstats["out_chars"]),
+            created_at=time.time(),
+        )
+        self._log_debug(
+            f"LLM-COMPACT ok (speculative-hit) epoch={epoch_key[:12]} "
+            f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
+        )
+        return pair, cstats
+
+    def _maybe_schedule_speculative_precompact(
+        self,
+        *,
+        contents: list[Any],
+        model_name: str,
+        context_config_hash: str,
+        compact_min_messages: int,
+        compact_min_chars: int,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        session_scope: str,
+    ) -> None:
+        if not self._allow_speculative_without_auth:
+            has_auth = any(
+                k.lower() in {"authorization", "x-goog-api-key"} and bool(str(v).strip())
+                for k, v in headers.items()
+            )
+            if not has_auth:
+                return
+        plan = self.rewriter.find_speculative_compact_plan(
+            contents,
+            model=model_name,
+            context_config_hash=context_config_hash,
+            compact_min_messages=compact_min_messages,
+            compact_min_chars=compact_min_chars,
+            compact_summary_budget=self.compact_summary_budget,
+            compact_keep_recent_turns=self.compact_keep_recent_turns,
+            ratio=float(self.speculative_precompact_pct) / 100.0,
+        )
+        if plan is None:
+            return
+        epoch_key = str(plan["epoch_key"])
+        with self._llm_compact_lock:
+            if epoch_key in self._llm_compact_done:
+                return
+        with self._precompact_lock:
+            if epoch_key in self._precompact_cache or epoch_key in self._precompact_inflight:
+                return
+            last_trig = self._precompact_last_trigger.get(session_scope)
+            if last_trig is not None:
+                prev_msgs, prev_tail_chars = last_trig
+                if (
+                    int(plan["messages"]) - prev_msgs < 8
+                    and int(plan["tail_chars"]) - prev_tail_chars < 30_000
+                ):
+                    return
+            self._precompact_inflight.add(epoch_key)
+            self._precompact_last_trigger[session_scope] = (
+                int(plan["messages"]),
+                int(plan["tail_chars"]),
+            )
+        target = int(plan["target"])
+        delta_start = int(plan["delta_start"])
+        seg_copy = copy.deepcopy(contents[delta_start:target])
+        raw_copy = copy.deepcopy(contents[:target])
+        headers_copy = dict(headers)
+        tpl_copy = copy.deepcopy(wrapper_template) if wrapper_template is not None else None
+        t = threading.Thread(
+            target=self._run_speculative_precompact,
+            kwargs={
+                "epoch_key": epoch_key,
+                "target": target,
+                "raw_prefix_hash": str(plan["raw_prefix_hash"]),
+                "segment": seg_copy,
+                "raw_segment": raw_copy,
+                "prior_summary": plan["prior_summary"],
+                "upstream_url": upstream_url,
+                "headers": headers_copy,
+                "wrapper_template": tpl_copy,
+                "model": self.compact_llm_model,
+                "budget": self.compact_summary_budget,
+                "single_user_message": bool(plan["single_user_message"]),
+                "chain_depth": int(plan["chain_depth"]),
+                "session_scope": session_scope,
+            },
+            daemon=True,
+        )
+        t.start()
+
+    def _run_speculative_precompact(
+        self,
+        *,
+        epoch_key: str,
+        target: int,
+        raw_prefix_hash: str,
+        segment: list,
+        raw_segment: list,
+        prior_summary: str | None,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+        single_user_message: bool,
+        chain_depth: int,
+        session_scope: str,
+    ) -> None:
+        try:
+            res = self._fetch_llm_compact_pair(
+                epoch_key=epoch_key,
+                target=target,
+                segment=segment,
+                raw_segment=raw_segment,
+                prior_summary=prior_summary,
+                upstream_url=upstream_url,
+                headers=headers,
+                wrapper_template=wrapper_template,
+                model=model,
+                budget=budget,
+                single_user_message=single_user_message,
+                chain_depth=chain_depth,
+                mode_label="speculative",
+            )
+            if res is not None:
+                with self._precompact_lock:
+                    self._precompact_cache[epoch_key] = res
+                    self._precompact_cache.move_to_end(epoch_key)
+                    while len(self._precompact_cache) > 32:
+                        self._precompact_cache.popitem(last=False)
+                    self._precompact_session_best[session_scope] = (target, raw_prefix_hash, epoch_key)
+                    self._precompact_session_best.move_to_end(session_scope)
+                    while len(self._precompact_session_best) > 32:
+                        self._precompact_session_best.popitem(last=False)
+        finally:
+            with self._precompact_lock:
+                self._precompact_inflight.discard(epoch_key)
+
+    def _fetch_llm_compact_pair(
         self,
         *,
         epoch_key: str,
@@ -2049,18 +2310,8 @@ class MitmPipeline:
         raw_segment: list | None = None,
         prior_summary: str | None = None,
         chain_depth: int = 1,
+        mode_label: str = "inline",
     ) -> tuple[list, dict] | None:
-        """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
-        if self.rewriter.compact_store is None:
-            return None
-        with self._llm_compact_lock:
-            if epoch_key in self._llm_compact_done:
-                return None
-            self._llm_compact_done.add(epoch_key)
-            if len(self._llm_compact_done) > 128:
-                self._llm_compact_done.clear()
-                self._llm_compact_done.add(epoch_key)
-
         try:
             full_segment = raw_segment if raw_segment is not None else segment
             prompt = build_llm_compaction_prompt(
@@ -2153,31 +2404,84 @@ class MitmPipeline:
             summary_text = "\n".join(
                 p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
             ).strip()
-            if summary_text and self.rewriter.compact_store is not None:
+            if summary_text:
                 pair, cstats = build_llm_compaction_pair(
                     summary_text,
                     full_segment,
                     budget=budget,
                     single_user_message=single_user_message,
                     chain_depth=chain_depth,
+                    segment=segment,
+                    prior_summary=prior_summary,
                 )
-                self.rewriter.compact_store.put(
-                    epoch_key,
-                    target,
-                    pair,
-                    raw_chars=int(cstats["raw_chars"]),
-                    out_chars=int(cstats["out_chars"]),
-                )
+                downgraded = int(cstats.get("downgraded_implemented_tags") or 0)
+                extra_note = f" downgraded_false_implemented={downgraded}" if downgraded else ""
                 self._log_debug(
-                    f"LLM-COMPACT ok (inline) epoch={epoch_key[:12]} model={model} "
-                    f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
+                    f"LLM-COMPACT ok ({mode_label}) epoch={epoch_key[:12]} model={model} "
+                    f"({cstats['raw_chars']}->{cstats['out_chars']} chars){extra_note}"
                 )
                 return pair, cstats
-            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} reason=empty_summary")
+            self._log_debug(f"LLM-COMPACT fallback ({mode_label}) epoch={epoch_key[:12]} reason=empty_summary")
         except Exception as exc:
-            # Seamless fallback: keep the deterministic pair already stored in compact_store
-            # and never overwrite it asynchronously after this turn seeds the cache.
-            self._log_debug(f"LLM-COMPACT fallback epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
+            self._log_debug(f"LLM-COMPACT fallback ({mode_label}) epoch={epoch_key[:12]} err={type(exc).__name__}: {exc}")
+        return None
+
+    def _try_llm_compact(
+        self,
+        *,
+        epoch_key: str,
+        target: int,
+        segment: list,
+        upstream_url: str,
+        headers: dict[str, str],
+        wrapper_template: dict | None,
+        model: str,
+        budget: int,
+        single_user_message: bool = False,
+        raw_segment: list | None = None,
+        prior_summary: str | None = None,
+        chain_depth: int = 1,
+    ) -> tuple[list, dict] | None:
+        """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
+        if self.rewriter.compact_store is None:
+            return None
+        pre = self._consume_precomputed_epoch(epoch_key, target=target)
+        if pre is not None:
+            return pre
+        with self._llm_compact_lock:
+            if epoch_key in self._llm_compact_done:
+                return None
+            self._llm_compact_done.add(epoch_key)
+            if len(self._llm_compact_done) > 128:
+                self._llm_compact_done.clear()
+                self._llm_compact_done.add(epoch_key)
+
+        res = self._fetch_llm_compact_pair(
+            epoch_key=epoch_key,
+            target=target,
+            segment=segment,
+            upstream_url=upstream_url,
+            headers=headers,
+            wrapper_template=wrapper_template,
+            model=model,
+            budget=budget,
+            single_user_message=single_user_message,
+            raw_segment=raw_segment,
+            prior_summary=prior_summary,
+            chain_depth=chain_depth,
+            mode_label="inline",
+        )
+        if res is not None:
+            pair, cstats = res
+            self.rewriter.compact_store.put(
+                epoch_key,
+                target,
+                pair,
+                raw_chars=int(cstats["raw_chars"]),
+                out_chars=int(cstats["out_chars"]),
+                created_at=time.time(),
+            )
+            return pair, cstats
         return None
 
     def _try_llm_model_condense(

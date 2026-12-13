@@ -297,7 +297,13 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["thinking_budget_cap"], 8192)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
             self.assertEqual(defaults["compact_min_messages"], 96)
-            self.assertEqual(defaults["compact_min_chars"], 360_000)
+            self.assertEqual(defaults["compact_min_chars"], 420_000)
+            self.assertEqual(defaults["idle_compact_min_chars"], 140_000)
+            self.assertEqual(defaults["verify_compact_min_chars"], 100_000)
+            self.assertEqual(defaults["verify_compact_cooldown_sec"], 180)
+            self.assertEqual(defaults["compact_min_savings_ratio"], 3.0)
+            self.assertTrue(defaults["speculative_precompact"])
+            self.assertEqual(defaults["speculative_precompact_pct"], 80)
             self.assertEqual(defaults["restart_compact_min_idle_sec"], 240)
             self.assertEqual(defaults["compact_summary_budget"], 12_000)
             self.assertEqual(defaults["compact_keep_recent_turns"], 8)
@@ -1416,11 +1422,11 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         from frostbyte.mitm_pipeline import MitmPipeline
 
         cfg = default_shaping_config()
-        self.assertEqual(cfg["idle_compact_ttl_sec"], 240)
+        self.assertEqual(cfg["idle_compact_ttl_sec"], 270)
         self.assertEqual(cfg["restart_compact_min_idle_sec"], 240)
         with tempfile.TemporaryDirectory() as tmp_str:
             addon = MitmPipeline(mitm_dir=Path(tmp_str))
-            self.assertEqual(addon.idle_compact_ttl_sec, 240.0)
+            self.assertEqual(addon.idle_compact_ttl_sec, 270.0)
 
     def test_fold_cli_noise_text_is_idempotent_and_saves_chars(self) -> None:
         from frostbyte.mitm_summarizer import _fold_cli_noise_text
@@ -1645,6 +1651,167 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             ))
             hashes2 = list(req2.metadata["frostbyte_req"]["msg_hashes"])
             self.assertEqual(hashes2[:len(hashes1)], hashes1)
+
+    def test_per_session_isolation_prevents_subagent_false_cache_drop(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            parent_sys = {"parts": [{"text": "Main engineer prompt.\nConversation ID: conv-shared-1234"}]}
+            sub_sys = {"parts": [{"text": "Research subagent.\nConversation ID: conv-shared-1234"}]}
+            parent_tools = [{"functionDeclarations": [{"name": "run_command"}, {"name": "edit_file"}]}]
+            sub_tools = [{"functionDeclarations": [{"name": "read_file"}]}]
+            parent_hist = [
+                {"role": "user", "parts": [{"text": "Fix the firmware bug"}]},
+                {"role": "model", "parts": [{"text": "Checking files."}]},
+                {"role": "user", "parts": [{"text": "Step 2"}]},
+                {"role": "model", "parts": [{"text": "Editing code."}]},
+                {"role": "user", "parts": [{"text": "Step 3"}]},
+            ]
+            sub_hist = [
+                {"role": "user", "parts": [{"text": "Search symbol foo in repo"}]},
+            ]
+
+            req_p1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "request": {"systemInstruction": parent_sys, "tools": parent_tools, "contents": parent_hist},
+                }),
+            ))
+            res_p1 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 60000, "cachedContentTokenCount": 50000}}}).encode("utf-8"),
+                metadata=req_p1.metadata,
+            )
+            self.assertIsNone(res_p1.usage_entry["cache_drop_reason"])
+
+            # Interleaved subagent sharing Conversation ID must NOT trigger false tools_changed/messages_shrunk
+            # and must NOT clobber parent's cache snapshot or context diff snapshot.
+            req_s1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "request": {"systemInstruction": sub_sys, "tools": sub_tools, "contents": sub_hist},
+                }),
+            ))
+            res_s1 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 8000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req_s1.metadata,
+            )
+            self.assertIsNone(res_s1.usage_entry["cache_drop_reason"])
+
+            # Parent Turn 2 continues cleanly with cached_tokens preserved and isolated snapshot intact
+            req_p2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "request": {
+                        "systemInstruction": parent_sys,
+                        "tools": parent_tools,
+                        "contents": parent_hist + [
+                            {"role": "model", "parts": [{"text": "Compiled ok"}]},
+                            {"role": "user", "parts": [{"text": "Flash it"}]},
+                        ],
+                    },
+                }),
+            ))
+            res_p2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 62000, "cachedContentTokenCount": 52000}}}).encode("utf-8"),
+                metadata=req_p2.metadata,
+            )
+            self.assertIsNone(res_p2.usage_entry["cache_drop_reason"])
+
+    def test_speculative_background_precompact_eliminates_inline_llm_wait(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        import time
+        from unittest.mock import patch
+        from frostbyte.mitm_pipeline import MitmPipeline
+        from frostbyte.mitm_summarizer import build_llm_compaction_pair
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            addon.auto_compact = True
+            addon.compact_mode = "llm_fallback"
+            addon.compact_min_messages = 16
+            addon.compact_min_chars = 40_000
+            addon.compact_summary_budget = 2_000
+            addon.compact_keep_recent_turns = 2
+            addon.verify_compact = False
+            addon.speculative_precompact = True
+            addon.speculative_precompact_pct = 80
+            addon._allow_speculative_without_auth = True
+
+            # Build ~34k chars (~85% of 40k) across 16 messages with valid boundaries
+            hist: list[dict] = []
+            for i in range(6):
+                hist.append({"role": "user", "parts": [{"text": f"Task {i}: " + ("q" * 2800)}]})
+                hist.append({"role": "model", "parts": [{"text": f"Answer {i}: " + ("a" * 2800)}]})
+            hist.append({"role": "user", "parts": [{"text": "Latest turn 1"}]})
+            hist.append({"role": "model", "parts": [{"text": "Ack 1"}]})
+            hist.append({"role": "user", "parts": [{"text": "Latest turn 2"}]})
+
+            calls: list[str] = []
+
+            def _fake_fetch(**kwargs):
+                calls.append(kwargs["epoch_key"])
+                return build_llm_compaction_pair(
+                    "SPECULATIVE_PRECOMPACT_OK",
+                    kwargs.get("raw_segment") or kwargs["segment"],
+                    budget=kwargs["budget"],
+                    single_user_message=kwargs.get("single_user_message", False),
+                    chain_depth=kwargs.get("chain_depth", 1),
+                    segment=kwargs["segment"],
+                    prior_summary=kwargs.get("prior_summary"),
+                )
+
+            with patch.object(addon, "_fetch_llm_compact_pair", side_effect=_fake_fetch):
+                req1 = asyncio.run(addon.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": hist}}),
+                ))
+                self.assertFalse(req1.metadata["frostbyte_req"]["compacted"])
+                # Wait briefly for speculative background thread to finish
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not addon._precompact_cache:
+                    time.sleep(0.02)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(addon._precompact_cache), 1)
+
+                # Now cross 100% of compact_min_chars (40k): must hit speculative cache with 0 new LLM calls!
+                hist2 = hist + [
+                    {"role": "model", "parts": [{"text": "More details: " + ("m" * 7000)}]},
+                    {"role": "user", "parts": [{"text": "Final step now"}]},
+                ]
+                req2 = asyncio.run(addon.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": hist2}}),
+                ))
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(req2.metadata["frostbyte_req"]["compacted"])
+                assert req2.rewritten_text is not None
+                self.assertIn("SPECULATIVE_PRECOMPACT_OK", req2.rewritten_text)
 
 
 if __name__ == "__main__":

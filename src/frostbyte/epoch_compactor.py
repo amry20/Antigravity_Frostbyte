@@ -559,8 +559,13 @@ def consolidate_prior_epoch_state(
                 cur_bucket = "decisions"
             continue
 
-        # Merge/dedup file lines even if nested inside Prior Epoch State.
-        if cur_bucket == "files" or "sha256:" in ln or "syms=[" in ln or "read_syms=[" in ln or ln.startswith("- Read files:"):
+        # Merge/dedup file lines even if nested inside Prior Epoch State,
+        # but never let tagged [PROPOSED]/[IMPLEMENTED] decision bullets be absorbed into file_entries.
+        is_tagged_decision = "[IMPLEMENTED]" in ln or "[PROPOSED" in ln
+        if (
+            not is_tagged_decision
+            and (cur_bucket == "files" or "sha256:" in ln or "syms=[" in ln or "read_syms=[" in ln or ln.startswith("- Read files:"))
+        ):
             pm = _path_tick_re.search(ln)
             if pm and not ln.startswith("- Read files:"):
                 fpath = pm.group(1).strip()
@@ -577,11 +582,21 @@ def consolidate_prior_epoch_state(
                 file_entries[f"__reads_{len(file_entries)}"] = {"line": ln, "syms": []}
                 continue
 
+        if is_tagged_decision and cur_bucket in {"files", "misc"}:
+            if "[PROPOSED" in ln and ln not in open_tasks:
+                open_tasks.append(ln)
+            elif ln not in decisions:
+                decisions.append(ln)
+            continue
+
         if cur_bucket == "goals":
             if ln not in goals:
                 goals.append(ln)
         elif cur_bucket == "decisions":
-            if ln not in decisions:
+            if "[PROPOSED" in ln:
+                if ln not in open_tasks:
+                    open_tasks.append(ln)
+            elif ln not in decisions:
                 decisions.append(ln)
         elif cur_bucket == "open":
             if ln not in open_tasks:
@@ -590,7 +605,7 @@ def consolidate_prior_epoch_state(
             if ln not in commands:
                 commands.append(ln)
         else:
-            if "[IMPLEMENTED]" in ln or "[PROPOSED" in ln or "root cause" in low:
+            if "[IMPLEMENTED]" in ln or "root cause" in low:
                 if ln not in decisions:
                     decisions.append(ln)
             elif ln not in misc_lines:
@@ -607,6 +622,7 @@ def consolidate_prior_epoch_state(
                 seen_g.add(g)
                 out_lines.append(g if g.startswith("- ") else f"- Goal: {g}")
     if file_entries:
+        out_lines.append("### Prior Files")
         for rec in list(file_entries.values())[-18:]:
             ln = rec["line"]
             if rec["syms"] and "syms=[" in ln:
@@ -614,13 +630,15 @@ def consolidate_prior_epoch_state(
                 ln = re.sub(r"\bsyms=\[[^\]]+\]", f"syms=[{merged}]", ln, count=1)
             out_lines.append(ln)
     if decisions:
+        out_lines.append("### Prior Decisions")
         for d in decisions[-10:]:
             out_lines.append(d if d.startswith("- ") else f"- {d}")
     if commands:
         for c in commands[-4:]:
             out_lines.append(c if c.startswith("- ") else f"- {c}")
     if open_tasks:
-        for o in open_tasks[-6:]:
+        out_lines.append("### Prior Open & Proposed Tasks (keep [PROPOSED - NOT YET IMPLEMENTED] unless edited in new turns)")
+        for o in open_tasks[-8:]:
             out_lines.append(o if o.startswith("- ") else f"- {o}")
     if len(out_lines) <= 2 and misc_lines:
         out_lines.extend(misc_lines[-8:])
@@ -1040,12 +1058,221 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
     return {
         "user_requests": user_requests,
         "writes": list(writes.values()),
+        "write_paths": list(writes.keys()),
         "reads": reads,
         "read_syms": read_syms,
         "commands": commands,
         "tool_outcomes": tool_outcomes,
         "assistant_conclusions": assistant_conclusions,
     }
+
+
+_IMPLEMENTED_TAG_RE = re.compile(r"\[IMPLEMENTED\]", re.IGNORECASE)
+_PROPOSED_TAG_RE = re.compile(r"\[PROPOSED(?:\s*-\s*NOT\s+YET\s+IMPLEMENTED)?\]", re.IGNORECASE)
+_FILE_REF_RE = re.compile(
+    r"`([^`\r\n]+?\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L\d+)?)?)`"
+    r"|\[[^\]\r\n]*\]\((?:file:///)?([^()\r\n]+?\.[A-Za-z0-9]{1,8})(?:#L\d+(?:-L\d+)?)?\)"
+)
+_ITEM_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+_STOP_ITEM_TOKENS = frozenset({
+    "implemented", "proposed", "not", "yet", "verified", "modified", "file", "files",
+    "the", "and", "for", "with", "via", "into", "from", "that", "this", "only",
+    "all", "still", "pending", "open", "item", "items", "none", "read", "prior",
+})
+
+
+def _extract_line_file_refs(line: str) -> list[str]:
+    refs: list[str] = []
+    for m in _FILE_REF_RE.finditer(line):
+        raw = (m.group(1) or m.group(2) or "").strip()
+        if not raw:
+            continue
+        raw = raw.split("#", 1)[0].replace("%20", " ")
+        norm = _norm_dedup_path(raw)
+        if norm and norm not in refs:
+            refs.append(norm)
+    return refs
+
+
+def _extract_item_title_and_tokens(line: str) -> tuple[str, set[str]]:
+    clean = _IMPLEMENTED_TAG_RE.sub(" ", line)
+    clean = _PROPOSED_TAG_RE.sub(" ", clean)
+    clean = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", clean)
+    clean = clean.replace("**", "").replace("`", "")
+    title = clean.split(":", 1)[0].strip().lower()
+    tokens = {
+        tok
+        for tok in _ITEM_TOKEN_RE.findall(clean.lower())
+        if tok not in _STOP_ITEM_TOKENS
+    }
+    return title, tokens
+
+
+def _extract_tagged_items(text: str) -> tuple[list[str], list[str]]:
+    impl: list[str] = []
+    prop: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _PROPOSED_TAG_RE.search(ln):
+            prop.append(ln)
+        elif _IMPLEMENTED_TAG_RE.search(ln):
+            impl.append(ln)
+    return impl, prop
+
+
+def _extract_prior_modified_paths(prior_summary: str) -> set[str]:
+    paths: set[str] = set()
+    in_files_sec = False
+    for raw_ln in (prior_summary or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if ln.startswith("## ") or ln.startswith("### "):
+            in_files_sec = ("file" in low and ("modified" in low or "prior files" in low))
+            continue
+        if in_files_sec:
+            if ln.startswith("- Read files:") or ln.startswith("- Symbol refs:") or "read-only" in low or "modified files: none" in low:
+                continue
+            if "[PROPOSED" in ln:
+                continue
+            for ref in _extract_line_file_refs(ln):
+                paths.add(ref)
+                paths.add(ref.rsplit("/", 1)[-1].lower())
+    return paths
+
+
+def _item_matches_prior(line: str, prior_lines: list[str]) -> bool:
+    if not prior_lines:
+        return False
+    title, toks = _extract_item_title_and_tokens(line)
+    if not title and not toks:
+        return False
+    for pln in prior_lines:
+        ptitle, ptoks = _extract_item_title_and_tokens(pln)
+        if title and ptitle and len(title) >= 6 and (title in ptitle or ptitle in title):
+            return True
+        if toks and ptoks:
+            shared = toks & ptoks
+            min_len = min(len(toks), len(ptoks))
+            union_len = len(toks | ptoks)
+            if len(shared) >= 2 and min_len > 0 and (len(shared) / min_len) >= 0.55:
+                return True
+            if len(shared) >= 4 and union_len > 0 and (len(shared) / union_len) >= 0.45:
+                return True
+    return False
+
+
+def _sanitize_llm_compaction_summary_with_stats(
+    summary_text: str,
+    *,
+    segment: list[Any] | None = None,
+    prior_summary: str | None = None,
+) -> tuple[str, int]:
+    """Deterministically downgrade ungrounded ``[IMPLEMENTED]`` tags based on actual tool writes."""
+    text = (summary_text or "").strip()
+    if not text or segment is None:
+        return text, 0
+
+    signals = _extract_compact_signals(segment)
+    raw_write_paths = signals.get("write_paths") or []
+    seg_write_norms = {_norm_dedup_path(p) for p in raw_write_paths if isinstance(p, str) and p.strip()}
+    seg_write_bases = {p.rsplit("/", 1)[-1].lower() for p in seg_write_norms if p}
+
+    prior_clean = (prior_summary or "").strip()
+    prior_impl, prior_prop = _extract_tagged_items(prior_clean)
+    has_prior_tags = bool(prior_impl or prior_prop)
+    prior_legacy_mod_paths = (
+        _extract_prior_modified_paths(prior_clean) if (prior_clean and not has_prior_tags) else set()
+    )
+
+    def _refs_overlap(refs: list[str], target_set: set[str], target_bases: set[str] | None = None) -> bool:
+        for r in refs:
+            base = r.rsplit("/", 1)[-1].lower()
+            if r in target_set or base in target_set:
+                return True
+            if target_bases is not None and base in target_bases:
+                return True
+        return False
+
+    downgraded = 0
+    out_lines: list[str] = []
+    saw_files_heading = False
+    files_heading_idx = -1
+    has_read_only_note = False
+
+    for raw_ln in text.splitlines():
+        ln = raw_ln
+        low = ln.lower()
+        if "modified files: none" in low or "read-only" in low or "0 write-tool" in low:
+            has_read_only_note = True
+        if _IMPLEMENTED_TAG_RE.search(ln):
+            refs = _extract_line_file_refs(ln)
+            matches_prop = _item_matches_prior(ln, prior_prop)
+            matches_impl = _item_matches_prior(ln, prior_impl)
+            written_in_seg = (
+                bool(seg_write_norms)
+                and (not refs or _refs_overlap(refs, seg_write_norms, seg_write_bases))
+            )
+            keep_implemented = False
+            if matches_prop:
+                # Never auto-upgrade a prior [PROPOSED] item unless a write tool in this segment touched its file(s).
+                keep_implemented = bool(seg_write_norms) and bool(refs) and _refs_overlap(refs, seg_write_norms, seg_write_bases)
+            elif matches_impl:
+                keep_implemented = True
+            elif not seg_write_norms:
+                if prior_legacy_mod_paths and refs and _refs_overlap(refs, prior_legacy_mod_paths):
+                    keep_implemented = True
+                else:
+                    keep_implemented = False
+            else:
+                if not refs:
+                    keep_implemented = True
+                else:
+                    keep_implemented = _refs_overlap(refs, seg_write_norms, seg_write_bases) or (
+                        bool(prior_legacy_mod_paths) and _refs_overlap(refs, prior_legacy_mod_paths)
+                    )
+
+            if not keep_implemented:
+                ln = _IMPLEMENTED_TAG_RE.sub("[PROPOSED - NOT YET IMPLEMENTED]", ln)
+                downgraded += 1
+
+        out_lines.append(ln)
+        if not saw_files_heading and re.match(r"^\s*#{1,3}\s+Exact Files & Symbols Modified", ln, re.IGNORECASE):
+            saw_files_heading = True
+            files_heading_idx = len(out_lines) - 1
+
+    if (
+        saw_files_heading
+        and files_heading_idx >= 0
+        and not seg_write_norms
+        and not prior_impl
+        and not prior_legacy_mod_paths
+        and not has_read_only_note
+    ):
+        out_lines.insert(
+            files_heading_idx + 1,
+            "- Modified files: none (read-only / analysis segment; files listed below were read/inspected only).",
+        )
+
+    return "\n".join(out_lines), downgraded
+
+
+def sanitize_llm_compaction_summary(
+    summary_text: str,
+    *,
+    segment: list[Any] | None = None,
+    prior_summary: str | None = None,
+) -> str:
+    """Downgrade ungrounded ``[IMPLEMENTED]`` tags when no matching file writes occurred."""
+    sanitized, _ = _sanitize_llm_compaction_summary_with_stats(
+        summary_text,
+        segment=segment,
+        prior_summary=prior_summary,
+    )
+    return sanitized
 
 
 def _pack_section(title: str, items: list[str], budget: int) -> str:
@@ -1300,6 +1527,28 @@ def build_llm_compaction_prompt(
         prune_idle_skills=prune_idle_skills,
     )
     det_summary = det_pair[0]["parts"][0]["text"]
+    seg_signals = _extract_compact_signals(segment)
+    write_paths = seg_signals.get("write_paths") or []
+    if write_paths:
+        write_ledger = (
+            f"Write-tool edits in this segment ({len(write_paths)} files): "
+            + ", ".join(f"`{p}`" for p in write_paths[:24])
+            + " — ONLY changes to these files (or items already marked `[IMPLEMENTED]` in Prior State Handoff) may be tagged `[IMPLEMENTED]`."
+        )
+    else:
+        write_ledger = (
+            "Write-tool edits in this segment: NONE (0 edit_file/write_file/fb_apply_edits calls — "
+            "this segment is READ-ONLY / ANALYSIS / DISCUSSION ONLY). Any new idea, proposal, or recommendation "
+            "from this segment MUST be tagged `[PROPOSED - NOT YET IMPLEMENTED]`, NEVER `[IMPLEMENTED]`."
+        )
+    _, prior_prop_items = _extract_tagged_items(prior_summary or "")
+    if prior_prop_items:
+        prop_preview = "\n".join(f"  - {item[:220]}" for item in prior_prop_items[-10:])
+        write_ledger += (
+            "\nPrior `[PROPOSED - NOT YET IMPLEMENTED]` items (MUST remain `[PROPOSED - NOT YET IMPLEMENTED]` "
+            "unless a write tool in this segment actually modified their target file):\n"
+            f"{prop_preview}"
+        )
 
     snippets: list[str] = []
     for idx, msg in enumerate(segment):
@@ -1374,8 +1623,8 @@ def build_llm_compaction_prompt(
         "use the character budget to preserve specifics so a fresh model can resume without re-reading files):\n"
         "- **User Goals & Constraints**: active objectives, explicit user preferences, and scope rules.\n"
         "- **Root Causes, Findings & Metrics**: exact bug causes, error messages, audit findings, timings, byte/token counts, and thresholds.\n"
-        "- **Architectural & Design Decisions**: chosen approach, rationale (why), and rejected alternatives; tag each item as `[IMPLEMENTED]` or `[PROPOSED - NOT YET IMPLEMENTED]` based ONLY on actual tool calls (if a prior `[PROPOSED - NOT YET IMPLEMENTED]` item is implemented in new turns, upgrade it to `[IMPLEMENTED]` only—NEVER output both tags on one item).\n"
-        "- **Exact Files & Symbols Modified / Verified**: full paths, exact function/class/constant names, and concrete before -> after behavior (including exact output format strings/markers/contracts changed). ONLY copy symbol names literally present in `Extracted Signals` (`syms=[...]`), `Conversation Excerpts`, or `Prior State Handoff` — NEVER guess, paraphrase, or invent symbol names from memory. ONLY list files/symbols actually modified or verified by tool calls (`edit_file`/`write_file`/`git diff`/test output); NEVER promote planned/discussed ideas here.\n"
+        "- **Architectural & Design Decisions**: chosen approach, rationale (why), and rejected alternatives; tag each item as `[IMPLEMENTED]` or `[PROPOSED - NOT YET IMPLEMENTED]` based ONLY on actual write-tool calls (`edit_file`/`write_file`/`fb_apply_edits`). If a segment has 0 write-tool calls, NEVER tag any new proposal or brainstorm as `[IMPLEMENTED]`. Keep prior `[PROPOSED - NOT YET IMPLEMENTED]` items as `[PROPOSED - NOT YET IMPLEMENTED]` unless a write tool in the new turns modified their target file (NEVER output both tags on one item).\n"
+        "- **Exact Files & Symbols Modified / Verified**: separate `Modified:` vs `Read/Inspected only:` (if 0 write-tool calls ran in this segment, explicitly write `Modified: none (read-only)`). List full paths, exact function/class/constant names, and concrete before -> after behavior. ONLY copy symbol names literally present in `Extracted Signals` (`syms=[...]`), `Conversation Excerpts`, or `Prior State Handoff` — NEVER guess, paraphrase, or invent symbol names from memory. NEVER promote planned/discussed ideas into modified files.\n"
         "- **Command, Test & Tool Outcomes**: exact commands run, exit codes, pass/fail counts, and live verification vs unverified items.\n"
         "- **Open Tasks & Next Steps**: pending work, blockers, exact next commands, and ALL `[PROPOSED - NOT YET IMPLEMENTED]` ideas not yet written to code."
     )
@@ -1409,7 +1658,7 @@ def build_llm_compaction_prompt(
             f"{skill_clause}{chain_clause}{grounding_clause} Do not invent details.\n\n"
             f"{sections_guide}\n\n"
             f"{prior_heading}\n{prior_block}\n\n"
-            f"### Extracted Signals (New Turns)\n{det_summary}\n\n"
+            f"### Extracted Signals (New Turns)\n{write_ledger}\n\n{det_summary}\n\n"
             f"### Conversation Excerpts (New Turns)\n{transcript}"
         )
 
@@ -1418,7 +1667,7 @@ def build_llm_compaction_prompt(
         f"(strictly under {budget} characters). Do not over-compress into generic summaries; retain concrete "
         f"technical facts.{skill_clause}{grounding_clause} Do not invent details.\n\n"
         f"{sections_guide}\n\n"
-        f"### Extracted Signals\n{det_summary}\n\n"
+        f"### Extracted Signals\n{write_ledger}\n\n{det_summary}\n\n"
         f"### Conversation Excerpts\n{transcript}"
     )
 
@@ -1430,6 +1679,8 @@ def build_llm_compaction_pair(
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
     single_user_message: bool = False,
     chain_depth: int = 1,
+    segment: list[Any] | None = None,
+    prior_summary: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair."""
     budget = max(512, int(budget))
@@ -1439,7 +1690,11 @@ def build_llm_compaction_pair(
         f"compacted_messages={len(raw_segment)} raw_chars={breakdown['total_chars']} "
         f"thought_sig_chars={breakdown['thought_signature_chars']}]\n"
     )
-    body = (summary_text or "").strip()
+    body, downgraded_tags = _sanitize_llm_compaction_summary_with_stats(
+        summary_text,
+        segment=segment,
+        prior_summary=prior_summary,
+    )
     max_body = max(128, budget - len(header))
     if len(body) > max_body:
         body = body[: max(0, max_body - 1)] + "…"
@@ -1457,6 +1712,7 @@ def build_llm_compaction_pair(
         "out_chars": out_chars,
         "thought_signature_chars": breakdown["thought_signature_chars"],
         "thought_signature_count": breakdown["thought_signature_count"],
+        "downgraded_implemented_tags": downgraded_tags,
     }
 
 
