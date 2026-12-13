@@ -605,6 +605,29 @@ def _compact_mcp_servers_inner(
     return compacted
 
 
+def _compact_subagents_inner(
+    inner_text: str,
+    disabled: set[str],
+    stripped_ids: list[str],
+) -> str | None:
+    entries = _parse_bullet_entries(inner_text, _SUBAGENT_LINE_RE, header_hint="Available subagents:")
+    if not entries:
+        return None
+    kept_lines: list[str] = []
+    for aname, adesc, _, _ in entries:
+        cid = f"subagent:{aname}"
+        if cid in disabled:
+            if cid not in stripped_ids:
+                stripped_ids.append(cid)
+            continue
+        short_desc = _compact_first_sentence(adesc, 160)
+        kept_lines.append(f"- {aname}: {short_desc}" if short_desc else f"- {aname}")
+    compacted = ("Available subagents:\n" + "\n".join(kept_lines) + "\n") if kept_lines else ""
+    if len(compacted) >= len(inner_text):
+        return None
+    return compacted
+
+
 def _strip_text_components(
     text: str,
     disabled: set[str],
@@ -688,6 +711,13 @@ def _strip_text_components(
                     if cid not in stripped_ids:
                         stripped_ids.append(cid)
         elif tag == "subagents":
+            if compact_manifests:
+                compacted = _compact_subagents_inner(inner_text, disabled, stripped_ids)
+                if compacted is not None:
+                    edits.append((inner_start, inner_end, compacted))
+                    if compacted_ids is not None and parent_id not in compacted_ids:
+                        compacted_ids.append(parent_id)
+                    continue
             for aname, _, r_s, r_e in _parse_bullet_entries(
                 inner_text, _SUBAGENT_LINE_RE, header_hint="Available subagents:"
             ):

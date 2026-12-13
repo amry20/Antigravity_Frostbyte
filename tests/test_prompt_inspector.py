@@ -646,6 +646,33 @@ sqz_read_file
             self.assertEqual(saved, {key: llm_summary})
             self.assertEqual(pipe.tool_desc_cache.get(key), llm_summary)
 
+    def test_compact_manifests_compacts_subagents_and_strips_disabled(self) -> None:
+        verbose_subagents = (
+            "<subagents>\n"
+            "## Invoking Subagents\n"
+            + ("Long verbose boilerplate explaining invoke_subagent and send_message rules. " * 12)
+            + "\nAvailable subagents:\n"
+            "- self: Inherit parent agent config.\n"
+            "- research: Read-only codebase explorer. " + ("Extra redundant guidance. " * 20) + "\n"
+            "- browser: Chrome DevTools UI automation subagent. " + ("Never probe localhost with curl. " * 40) + "\n"
+            "</subagents>"
+        )
+        wrapper = {"systemInstruction": {"role": "user", "parts": [{"text": verbose_subagents}]}}
+        sres = strip_prompt_components(
+            wrapper,
+            disabled_ids=["subagent:self"],
+            compact_manifests=True,
+        )
+        self.assertTrue(sres["stripped"])
+        self.assertGreaterEqual(sres["compacted_manifests"], 1)
+        self.assertIn("subagent:self", sres["stripped_ids"])
+        out = wrapper["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("- research: Read-only codebase explorer.", out)
+        self.assertIn("- browser: Chrome DevTools UI automation subagent.", out)
+        self.assertNotIn("- self:", out)
+        self.assertNotIn("Never probe localhost with curl.", out)
+        self.assertLess(len(out), 400)
+
 
 if __name__ == "__main__":
     unittest.main()

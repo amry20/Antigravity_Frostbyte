@@ -209,6 +209,44 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         }]
         self.assertEqual(classify_turn_kind(mixed), "tool_error")
 
+    def test_fb_read_slices_and_benign_zero_failures_stay_routine_tool(self) -> None:
+        # Unwrapped call_mcp_tool -> fb_read_slices with error text in source code stays routine_tool
+        mcp_contents = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call_1",
+                            "name": "default_api:call_mcp_tool",
+                            "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": {}},
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_1",
+                            "name": "default_api:call_mcp_tool",
+                            "response": {"output": "15: _ERROR_TEXT_RE = 'error failed timeout'"},
+                        }
+                    }
+                ],
+            },
+        ]
+        self.assertEqual(classify_turn_kind(mcp_contents), "routine_tool")
+
+        # Benign zero-failure / null-error outputs stay routine_tool
+        for ok_resp in (
+            {"output": "342 passed, 0 failed in 1.2s"},
+            {"output": '{"error": null, "errors": [], "failed": 0}'},
+        ):
+            ok_contents = [{"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": ok_resp}}]}]
+            self.assertEqual(classify_turn_kind(ok_contents), "routine_tool")
+
     def test_shape_generation_config_noop_when_disabled(self) -> None:
         wrapper = {"generationConfig": {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingBudget": 8192}}}
         contents = [{"role": "user", "parts": [{"functionResponse": {"name": "read", "response": {"output": "ok"}}}]}]

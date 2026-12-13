@@ -17,7 +17,10 @@ _ERROR_TEXT_RE = re.compile(
 )
 _THINKING_LEVEL_RANK = {"MINIMAL": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
 from .tool_policy import CONTENT_READ_TOOLS as _CONTENT_READ_TOOL_NAMES
-_BENIGN_ZERO_ERR_RE = re.compile(r"(?i)\b(?:0|no)\s+errors?\b|\berrors?\s*[=:]\s*(?:0|none|false|['\"]replace['\"])")
+_BENIGN_ZERO_ERR_RE = re.compile(
+    r"(?i)\b(?:0|no)\s+(?:errors?|failed|failures?)\b"
+    r"|(?:\\?[\"'])?\b(?:errors?|failed|failures?)\b(?:\\?[\"'])?\s*[=:]\s*(?:0|none|false|null|\[\]|\\?['\"]replace\\?['\"])"
+)
 
 
 def classify_turn_kind(contents: list[Any]) -> str:
