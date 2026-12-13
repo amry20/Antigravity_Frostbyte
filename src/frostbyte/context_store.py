@@ -627,6 +627,114 @@ def _contains_archived_marker(node: Any) -> bool:
     return False
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_PIN_EXIT_CODE_RES = (
+    re.compile(r"(?im)\bcommand\s+exited\s+with\s+code\s+(-?\d+)\b"),
+    re.compile(r"(?im)\bexit(?:ed)?(?:\s+with)?\s+code[:=\s]+(-?\d+)\b"),
+    re.compile(r"(?im)\breturncode[:=\s]+(-?\d+)\b"),
+    re.compile(r'"(?:exit_code|returncode|exitCode)"\s*:\s*(-?\d+)'),
+)
+_PIN_EXCEPTION_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Panic|Fatal|Failure))\b")
+_PIN_METRIC_RES = (
+    re.compile(
+        r"(?i)\b(\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|warnings?)"
+        r"(?:\s*,\s*\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|warnings?))*"
+        r"(?:\s+in\s+[\d.]+s)?)"
+    ),
+    re.compile(r"(?i)\b(Ran\s+\d+\s+tests?\s+in\s+[\d.]+s(?:\s*\n\s*(?:OK|FAILED[^\r\n]{0,40}))?)"),
+    re.compile(r"(?i)\b(test result:\s*(?:ok|FAILED)\b[^\r\n]{0,60})"),
+    re.compile(r"(?i)\b((?:total|count|matched|matches|files|rows|items|symbols|saved|errors|failures)\s*[:=]\s*[\d,]+)\b"),
+)
+_PIN_ERR_LINE_RE = re.compile(
+    r"(?im)^(?:FAILED\s+[^\r\n]+|ERROR[:\s]+[^\r\n]+|FATAL[:\s]+[^\r\n]+|"
+    r"[A-Z][A-Za-z0-9_]*(?:Error|Exception|Panic|Fatal|Failure):\s*[^\r\n]+)$"
+)
+
+
+def _extract_semantic_pins(
+    raw_text: str,
+    *,
+    extra_meta: dict[str, Any] | None = None,
+    max_chars: int = 280,
+) -> str:
+    """Extract compact deterministic semantic pins (exit code, exceptions, metrics, err line) from large tool text."""
+    if not isinstance(raw_text, str) or not raw_text:
+        return ""
+    total_lines = raw_text.count("\n") + 1
+    if len(raw_text) > 400_000:
+        scan = f"{raw_text[:200_000]}\n{raw_text[-200_000:]}"
+    else:
+        scan = raw_text
+    scan = _ANSI_RE.sub("", scan)
+
+    exit_code: str | None = None
+    for pat in _PIN_EXIT_CODE_RES:
+        m = pat.search(scan)
+        if m:
+            exit_code = m.group(1)
+            break
+    if exit_code is None and isinstance(extra_meta, dict):
+        for k in ("exit_code", "returncode", "exitCode", "code"):
+            v = extra_meta.get(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                exit_code = str(v)
+                break
+
+    exceptions: list[str] = []
+    seen_exc: set[str] = set()
+    for m in _PIN_EXCEPTION_RE.finditer(scan):
+        name = m.group(1)
+        if name not in seen_exc:
+            seen_exc.add(name)
+            exceptions.append(name)
+            if len(exceptions) >= 4:
+                break
+
+    metrics: list[str] = []
+    seen_metrics: set[str] = set()
+    for pat in _PIN_METRIC_RES:
+        for m in pat.finditer(scan):
+            val = " ".join(m.group(1).split()).strip()
+            low = val.lower()
+            if val and low not in seen_metrics:
+                seen_metrics.add(low)
+                metrics.append(val[:72])
+                if len(metrics) >= 2:
+                    break
+        if len(metrics) >= 2:
+            break
+
+    err_sig = ""
+    if (exit_code is not None and exit_code != "0") or exceptions:
+        err_matches = _PIN_ERR_LINE_RE.findall(scan)
+        if err_matches:
+            # Prefer specific Exception: message or FAILED summary near the end of output.
+            chosen = ""
+            for cand in reversed(err_matches):
+                c_clean = " ".join(cand.split()).strip()
+                if c_clean:
+                    chosen = c_clean
+                    if ":" in c_clean and not c_clean.startswith("ERROR:"):
+                        break
+            if chosen:
+                err_sig = chosen[:96].replace('"', "'")
+
+    parts = [f"lines={total_lines:,}"]
+    if exit_code is not None:
+        parts.append(f"exit_code={exit_code}")
+    if exceptions:
+        parts.append(f"exceptions=[{', '.join(exceptions)}]")
+    if metrics:
+        parts.append(f"metrics=[{'; '.join(metrics)}]")
+    if err_sig:
+        parts.append(f'err="{err_sig}"')
+
+    joined = " | ".join(parts)
+    if len(joined) > max_chars:
+        joined = joined[: max(0, max_chars - 1)].rstrip() + "…"
+    return joined
+
+
 def externalize_large_function_responses(
     contents: list[Any],
     store: ContextStore,
@@ -652,6 +760,7 @@ def externalize_large_function_responses(
         label: str,
         source_type: str | None = None,
         preview_text: str | None = None,
+        extra_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int, int] | None:
         if not isinstance(raw_text, str):
             return None
@@ -665,10 +774,12 @@ def externalize_large_function_responses(
             return None
         ctype = source_type or ("markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text")
         res = store.index_text(label, raw_text, source_type=ctype)
+        pins = _extract_semantic_pins(raw_text, extra_meta=extra_meta)
+        pin_clause = f" Pins: {pins}." if pins else ""
         stub = (
             f"{basis[:head_chars]}\n\n"
             f"[frostbyte: archived in ContextStore source #{res.source_id} "
-            f"({raw_bytes:,} B, {res.chunks} chunks). "
+            f"({raw_bytes:,} B, {res.chunks} chunks).{pin_clause} "
             f"Read lines via fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
             f"or query via fb_search(source_id={res.source_id}, queries=[...])]\n\n"
             f"{basis[-tail_chars:]}"
@@ -699,6 +810,7 @@ def externalize_large_function_responses(
             if short_name in _SKIP_EXTERNALIZE_TOOLS:
                 continue
             resp = fr.get("response")
+            resp_meta = resp if isinstance(resp, dict) else None
             part_raw = 0
             part_out = 0
             part_saved = 0
@@ -720,7 +832,7 @@ def externalize_large_function_responses(
                         child_suffix = f"{path_suffix}.{k}" if path_suffix else str(k)
                         if isinstance(val, str):
                             lbl = f"tool:{tool_name}" if not path_suffix else f"tool:{tool_name}:{child_suffix}"
-                            archived = _archive_text(val, label=lbl)
+                            archived = _archive_text(val, label=lbl, extra_meta=resp_meta)
                             if archived is not None:
                                 stub, r_len, o_len = archived
                                 node[k] = stub
@@ -733,7 +845,7 @@ def externalize_large_function_responses(
                     for idx, item in enumerate(node):
                         child_suffix = f"{path_suffix}[{idx}]"
                         if isinstance(item, str):
-                            archived = _archive_text(item, label=f"tool:{tool_name}:{child_suffix}")
+                            archived = _archive_text(item, label=f"tool:{tool_name}:{child_suffix}", extra_meta=resp_meta)
                             if archived is not None:
                                 stub, r_len, o_len = archived
                                 node[idx] = stub

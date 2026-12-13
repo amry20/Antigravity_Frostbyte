@@ -448,6 +448,14 @@ def default_shaping_config() -> dict[str, Any]:
         "restart_compact_min_idle_sec": max(
             0, int(os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT_MIN_IDLE_SEC", "240"))
         ),
+        "verify_compact": os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "verify_compact_min_chars": max(
+            16_000, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_CHARS", "40000"))
+        ),
+        "verify_compact_min_messages": max(
+            6, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_MESSAGES", "12"))
+        ),
         "prune_idle_skills": os.environ.get("FROSTBYTE_MITM_PRUNE_IDLE_SKILLS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "12000"))),
@@ -506,7 +514,7 @@ def default_shaping_config() -> dict[str, Any]:
         "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
-        "externalize_preserve_latest": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "1").strip().lower()
+        "externalize_preserve_latest": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "codex_chain_reset_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -589,6 +597,14 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     rc_min_idle = raw.get("restart_compact_min_idle_sec")
     if isinstance(rc_min_idle, int) and not isinstance(rc_min_idle, bool) and (rc_min_idle == 0 or rc_min_idle >= 60):
         cfg["restart_compact_min_idle_sec"] = rc_min_idle
+    if isinstance(raw.get("verify_compact"), bool):
+        cfg["verify_compact"] = raw["verify_compact"]
+    vc_min_c = raw.get("verify_compact_min_chars")
+    if isinstance(vc_min_c, int) and not isinstance(vc_min_c, bool) and vc_min_c >= 16_000:
+        cfg["verify_compact_min_chars"] = vc_min_c
+    vc_min_m = raw.get("verify_compact_min_messages")
+    if isinstance(vc_min_m, int) and not isinstance(vc_min_m, bool) and vc_min_m >= 6:
+        cfg["verify_compact_min_messages"] = vc_min_m
     for int_key, minimum in native_bounds.items():
         val = raw.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and (val == 0 or val >= minimum):

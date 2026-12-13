@@ -25,6 +25,8 @@ from .epoch_compactor import (
     _has_function_response,
     _is_complete_boundary_at,
     _legacy_epoch_cache_key,
+    detect_verified_success_in_tail,
+    extract_compact_chain_depth,
     prune_idle_skill_messages,
 )
 from .tool_policy import (
@@ -63,6 +65,85 @@ from .tail_condenser import (
     _summarize_part,
     _tokenize,
 )
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CLI_NOISY_PROGRESS_LINE_RE = re.compile(
+    r"^\s*(?:Compiling|Downloading|Downloaded|Checking|Fetching|Resolving|Installing|Updating|Building|Linking|PASSED\b|\.{3,}|\[[0-9/ ]+\]\s+(?:Compiling|Building|CC|CXX|LD)\b)"
+)
+
+
+def _fold_cli_noise_text(text: str) -> str:
+    """Deterministically strip ANSI escapes, resolve CR overwrites, and fold noisy build/test runs."""
+    if not text or len(text) < 400:
+        return text
+    cleaned = _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
+    out_lines: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p]
+            raw_line = parts[-1] if parts else ""
+        out_lines.append(raw_line.rstrip())
+
+    # Collapse consecutive identical lines (>2) and long noisy build/download runs (>4).
+    folded: list[str] = []
+    i = 0
+    n = len(out_lines)
+    while i < n:
+        line = out_lines[i]
+        # Run of identical lines
+        j = i + 1
+        while j < n and out_lines[j] == line:
+            j += 1
+        if j - i >= 3:
+            folded.append(line)
+            folded.append(f"... [{j - i - 1} identical lines folded]")
+            i = j
+            continue
+        # Run of noisy build/progress lines
+        if _CLI_NOISY_PROGRESS_LINE_RE.match(line):
+            k = i + 1
+            while k < n and _CLI_NOISY_PROGRESS_LINE_RE.match(out_lines[k]):
+                k += 1
+            if k - i >= 5:
+                folded.append(line)
+                folded.append(f"... [{k - i - 2} build/progress lines folded]")
+                folded.append(out_lines[k - 1])
+                i = k
+                continue
+        folded.append(line)
+        i += 1
+    return "\n".join(folded)
+
+
+def _fold_cli_noise_part(part: dict[str, Any]) -> dict[str, Any] | None:
+    """Fold deterministic CLI noise inside a run_command/command_status functionResponse part."""
+    fr = part.get("functionResponse")
+    if not isinstance(fr, dict):
+        return None
+    resp = fr.get("response")
+    changed = False
+    if isinstance(resp, str) and len(resp) >= 800:
+        folded = _fold_cli_noise_text(resp)
+        if len(resp) - len(folded) >= 200:
+            new_resp: Any = folded
+            changed = True
+        else:
+            new_resp = resp
+    elif isinstance(resp, dict):
+        new_resp = dict(resp)
+        for key in ("output", "stdout", "stderr", "result", "content"):
+            val = new_resp.get(key)
+            if isinstance(val, str) and len(val) >= 800:
+                folded = _fold_cli_noise_text(val)
+                if len(val) - len(folded) >= 200:
+                    new_resp[key] = folded
+                    changed = True
+    else:
+        return None
+    if not changed:
+        return None
+    return {"functionResponse": {**fr, "response": new_resp}}
+
 
 class PrefixRewriter:
     """Serves stable rewrites of history prefixes, extending the boundary lazily."""
@@ -615,6 +696,18 @@ class PrefixRewriter:
                                 seen_sha.setdefault(("", sha16), idx)
                         continue
 
+                if fr_name in _CURATED_CHECK_TOOL_NAMES or fr_name in {"run_command", "command_status", "read_terminal"}:
+                    folded_part = _fold_cli_noise_part(part)
+                    if folded_part is not None:
+                        raw_len = len(_dumps(part))
+                        out_len = len(_dumps(folded_part))
+                        if raw_len - out_len >= 200:
+                            if new_parts is None:
+                                new_parts = list(msg["parts"])
+                            new_parts[part_idx] = folded_part
+                            part = folded_part
+                            raw_chars += raw_len
+                            out_chars += out_len
                 is_curated_cmd = False
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
                     fr_id = fr.get("id")
@@ -967,6 +1060,18 @@ class PrefixRewriter:
                                 seen_sha.setdefault(("", sha16), cur_pos)
                         continue
 
+                if fr_name in _CURATED_CHECK_TOOL_NAMES or fr_name in {"run_command", "command_status", "read_terminal"}:
+                    folded_part = _fold_cli_noise_part(part)
+                    if folded_part is not None:
+                        raw_len = len(_dumps(part))
+                        out_len = len(_dumps(folded_part))
+                        if raw_len - out_len >= 200:
+                            if new_parts is None:
+                                new_parts = list(msg["parts"])
+                            new_parts[part_idx] = folded_part
+                            part = folded_part
+                            raw_chars += raw_len
+                            out_chars += out_len
                 is_curated_cmd = False
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
                     fr_id = fr.get("id")
@@ -1293,6 +1398,9 @@ class PrefixRewriter:
         base_prefix_chars: int = 0,
         prune_idle_skills: bool = True,
         defer_compact_min_chars: int | None = None,
+        verify_compact: bool = True,
+        verify_compact_min_chars: int = 40_000,
+        verify_compact_min_messages: int = 12,
     ) -> dict[str, Any] | None:
         if self.compact_store is None or len(contents) < 3:
             return None
@@ -1344,12 +1452,26 @@ class PrefixRewriter:
         min_meaningful_delta = max(compact_summary_budget * 3 // 2, 8_000)
         runaway_chars = max(compact_min_chars * 2, 320_000)
         tail_total_chars = tail_wire_cum[-1]
+        verify_info: dict[str, Any] | None = None
+        verify_triggered = False
+        eff_min_messages = compact_min_messages
+        eff_min_chars = compact_min_chars
+        if (
+            verify_compact
+            and (n - prev_k) >= max(6, int(verify_compact_min_messages))
+            and tail_total_chars >= max(min_meaningful_delta, int(verify_compact_min_chars))
+        ):
+            verify_info = detect_verified_success_in_tail(contents, start_idx=prev_k)
+            if verify_info is not None:
+                verify_triggered = True
+                eff_min_messages = min(compact_min_messages, max(6, int(verify_compact_min_messages)))
+                eff_min_chars = min(compact_min_chars, max(min_meaningful_delta, int(verify_compact_min_chars)))
 
         def _compact_gate(delta_msgs: int, span_chars: int, *, min_meaningful: int = min_meaningful_delta) -> bool:
             return span_chars >= min_meaningful and (
-                (delta_msgs >= compact_min_messages and span_chars >= compact_min_chars)
+                (delta_msgs >= eff_min_messages and span_chars >= eff_min_chars)
                 or span_chars >= runaway_chars
-                or (tail_total_chars >= runaway_chars and span_chars >= compact_min_chars)
+                or (tail_total_chars >= runaway_chars and span_chars >= eff_min_chars)
             )
 
         target = 0
@@ -1357,7 +1479,7 @@ class PrefixRewriter:
         runaway_cand = 0
         runaway_fallback_cand = 0
 
-        if tail_total_chars >= max(min_meaningful_delta, compact_min_chars):
+        if tail_total_chars >= max(min_meaningful_delta, eff_min_chars):
             (
                 prefix_balanced,
                 prefix_ancient_max_pos,
@@ -1550,6 +1672,32 @@ class PrefixRewriter:
                                 if tail_total_chars >= runaway_chars and not gate_ok:
                                     used_runaway_relaxed = True
                                 break
+        if target == 0 and verify_triggered and verify_info is not None:
+            v_call_idx = int(verify_info["call_idx"])
+            v_upper = min(n - 2, v_call_idx)
+            for idx in range(v_upper, prev_k + 2, -1):
+                if _is_complete_boundary_at(contents, idx, prefix_balanced):
+                    seg_chars = _span_wire_chars(prev_k, idx)
+                    if _compact_gate(idx - prev_k, seg_chars):
+                        target = idx
+                        break
+            if target == 0:
+                for idx in range(v_upper, prev_k + 2, -1):
+                    if not prefix_balanced[idx]:
+                        continue
+                    m_at = contents[idx]
+                    m_prev = contents[idx - 1]
+                    if (
+                        isinstance(m_at, dict)
+                        and m_at.get("role") == "model"
+                        and not _has_function_response(m_at)
+                        and isinstance(m_prev, dict)
+                        and (m_prev.get("role") == "user" or _has_function_response(m_prev))
+                    ):
+                        seg_chars = _span_wire_chars(prev_k, idx)
+                        if _compact_gate(idx - prev_k, seg_chars):
+                            target = idx
+                            break
         if target == 0 and (runaway_cand > 0 or runaway_fallback_cand > 0):
             target = runaway_cand or runaway_fallback_cand
         if target > 0:
@@ -1571,6 +1719,8 @@ class PrefixRewriter:
             if should_compact:
                 single_user = isinstance(contents[target], dict) and contents[target].get("role") == "model"
                 prior_summary = _extract_compact_body(list(best["messages"])) if best is not None else ""
+                prev_chain_depth = extract_compact_chain_depth(list(best["messages"])) if best is not None else 0
+                next_chain_depth = prev_chain_depth + 1
                 delta_start = int(best["len"]) if (best is not None and prior_summary) else 0
                 segment = contents[delta_start:target]
                 raw_segment = contents[:target]
@@ -1581,6 +1731,7 @@ class PrefixRewriter:
                     prior_summary=prior_summary or None,
                     raw_segment=raw_segment,
                     prune_idle_skills=prune_idle_skills,
+                    chain_depth=next_chain_depth,
                 )
                 raw_total = int(cstats["raw_chars"])
                 out_pair = int(cstats["out_chars"])
@@ -1630,11 +1781,15 @@ class PrefixRewriter:
                     "compact_boundary": target,
                     "compact_delta_start": delta_start,
                     "compact_prior_summary": prior_summary,
+                    "compact_chain_depth": next_chain_depth,
                     "compact_epoch_key": epoch_key,
                     "compact_pair_len": len(pair),
                     "compacted": True,
                     "compact_fresh": best is None,
                     "compact_extended": best is not None,
+                    "verify_compacted": bool(
+                        verify_triggered and verify_info is not None and target <= int(verify_info["call_idx"])
+                    ),
                     "compact_raw_chars": raw_total,
                     "compact_out_chars": out_pair,
                     "compact_prev_out": prev_out,
@@ -1732,6 +1887,9 @@ class PrefixRewriter:
         idle_compact_min_messages: int = 16,
         restart_compact: bool = False,
         prune_idle_skills: bool = True,
+        verify_compact: bool = True,
+        verify_compact_min_chars: int = 40_000,
+        verify_compact_min_messages: int = 12,
     ) -> dict[str, Any]:
         """Rewrite the frozen prefix and newly visible noisy tool responses."""
         defer_prefix = False
@@ -1786,6 +1944,9 @@ class PrefixRewriter:
                 base_prefix_chars=base_prefix_chars,
                 prune_idle_skills=prune_idle_skills,
                 defer_compact_min_chars=compact_min_chars,
+                verify_compact=verify_compact,
+                verify_compact_min_chars=verify_compact_min_chars,
+                verify_compact_min_messages=verify_compact_min_messages,
             )
             if compacted_res is not None:
                 is_new_compact = bool(compacted_res.get("compact_fresh") or compacted_res.get("compact_extended"))

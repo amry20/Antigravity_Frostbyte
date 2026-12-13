@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import difflib
 import hashlib
 import json
 import math
@@ -334,6 +335,197 @@ def _basename_hint(path_val: str) -> str:
     return parts[-1] if parts else ""
 
 
+def _make_edit_diff_summary(
+    target: str,
+    replacement: str,
+    *,
+    budget: int,
+    path_hint: str = "",
+    condense_fn: Condenser | None = None,
+) -> str:
+    """Build a compact unified diff summary for Target/Replacement edit pairs."""
+    t_lines = target.splitlines()
+    r_lines = replacement.splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            t_lines,
+            r_lines,
+            fromfile=path_hint or "before",
+            tofile=path_hint or "after",
+            n=1,
+            lineterm="",
+        )
+    )
+    adds = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    dels = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    path_part = f" path={path_hint}" if path_hint else ""
+    header = f"[frostbyte: diff{path_part} -{dels}/+{adds}L]"
+    body_lines = [ln for ln in diff_lines[2:]]  # skip --- / +++ headers
+    if not body_lines:
+        return f"{header} (no line changes)"
+    body = "\n".join(body_lines)
+    max_body = max(60, budget - len(header) - 1)
+    if len(body) > max_body:
+        fn = condense_fn or select_key_lines
+        condensed = fn(body, max_body)
+        body = condensed if condensed and len(condensed) <= max_body else (body[: max_body - 1] + "…")
+    return f"{header}\n{body}"
+
+
+_JSON_ANOMALY_RE = re.compile(r"\b(?:error|fail(?:ed|ure)?|exception|traceback|critical|fatal|denied|timeout)\b", re.IGNORECASE)
+
+
+def _compress_json_list(items: list[Any], *, head_keep: int = 3, tail_keep: int = 2, max_anomalies: int = 3) -> list[Any]:
+    n = len(items)
+    if n <= head_keep + tail_keep + 2:
+        return items
+    keep_indices: list[int] = list(range(head_keep))
+    kept_set = set(keep_indices)
+    anomalies_added = 0
+    for idx in range(head_keep, n - tail_keep):
+        if anomalies_added >= max_anomalies:
+            break
+        rendered = items[idx] if isinstance(items[idx], str) else json.dumps(items[idx], ensure_ascii=False, separators=(",", ":"))
+        if _JSON_ANOMALY_RE.search(rendered):
+            keep_indices.append(idx)
+            kept_set.add(idx)
+            anomalies_added += 1
+    tail_start = max(head_keep, n - tail_keep)
+    for idx in range(tail_start, n):
+        if idx not in kept_set:
+            keep_indices.append(idx)
+            kept_set.add(idx)
+
+    sample_keys: list[str] = []
+    for it in items[:5]:
+        if isinstance(it, dict):
+            for k in it.keys():
+                if str(k) not in sample_keys:
+                    sample_keys.append(str(k))
+                if len(sample_keys) >= 8:
+                    break
+        if len(sample_keys) >= 8:
+            break
+
+    out: list[Any] = []
+    prev_idx = -1
+    for idx in keep_indices:
+        if prev_idx != -1 and idx - prev_idx > 1:
+            omitted = idx - prev_idx - 1
+            marker: Any = (
+                {"_frostbyte_omitted": omitted, "_total_items": n, **({"_keys": sample_keys} if sample_keys else {})}
+                if isinstance(items[0], dict)
+                else f"... [{omitted} of {n} items omitted] ..."
+            )
+            out.append(marker)
+        out.append(items[idx])
+        prev_idx = idx
+    return out
+
+
+def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
+    """Compress homogeneous JSON arrays/lists in tool responses while preserving head, tail, and anomalies."""
+    obj: Any = resp
+    if isinstance(resp, dict):
+        # Unwrap common {"output": "..."} / {"result": "..."} JSON strings
+        if len(resp) == 1:
+            only_val = next(iter(resp.values()))
+            if isinstance(only_val, str) and only_val.lstrip().startswith(("{", "[")):
+                try:
+                    obj = json.loads(only_val)
+                except ValueError:
+                    obj = resp
+    elif isinstance(resp, str) and resp.lstrip().startswith(("{", "[")):
+        try:
+            obj = json.loads(resp)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    changed = False
+
+    def _walk(node: Any, depth: int = 0) -> Any:
+        nonlocal changed
+        if depth > 3:
+            return node
+        if isinstance(node, list) and len(node) >= 10:
+            compressed = _compress_json_list(node)
+            if len(compressed) < len(node):
+                changed = True
+                return compressed
+            return node
+        if isinstance(node, dict):
+            return {k: _walk(v, depth + 1) for k, v in node.items()}
+        return node
+
+    comp_obj = _walk(obj)
+    if not changed:
+        return None
+    rendered = json.dumps(comp_obj, ensure_ascii=False, separators=(",", ":"))
+    raw_len = len(resp if isinstance(resp, str) else _dumps(resp))
+    if len(rendered) >= int(raw_len * 0.78):
+        return None
+    if len(rendered) > budget:
+        return rendered[: max(1, budget - 1)] + "…"
+    return rendered
+
+
+_TRACEBACK_ERR_SIG_RE = re.compile(
+    r"^(?:FAILED\b|E\s+|\w*(?:Error|Exception)\s*:|fatal:|error:|AssertionError\b|SyntaxError\b|TypeError\b|ValueError\b|Command exited with code [1-9])",
+    re.IGNORECASE,
+)
+_TRACEBACK_FRAME_RE = re.compile(r'^\s*File "[^"]+", line \d+')
+
+
+def _fold_failed_traceback(text: str, *, budget: int) -> str | None:
+    """Fold verbose failed command/test tracebacks into exit status + error signatures + last frames."""
+    if not text or len(text) <= budget:
+        return None
+    lower = text.lower()
+    is_failure = (
+        "traceback (most recent call last)" in lower
+        or ("command exited with code " in lower and "command exited with code 0" not in lower)
+        or "\nfailed " in lower
+        or text.startswith("FAILED ")
+    )
+    if not is_failure:
+        return None
+
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines() if ln.strip()]
+    if len(lines) < 8:
+        return None
+
+    head = lines[:2]
+    frames: list[str] = []
+    sigs: list[str] = []
+    for ln in lines[2:]:
+        if _TRACEBACK_FRAME_RE.match(ln):
+            frames.append(ln.strip())
+        elif _TRACEBACK_ERR_SIG_RE.match(ln.strip()):
+            sigs.append(ln.strip())
+
+    if not sigs and not frames:
+        return None
+
+    kept: list[str] = []
+    seen_ln: set[str] = set()
+    for ln in [*head, *frames[-2:], *sigs[:4]]:
+        if ln not in seen_ln:
+            seen_ln.add(ln)
+            kept.append(ln)
+    if lines[-1] not in seen_ln and len(kept) < 8:
+        kept.append(lines[-1])
+
+    omitted = max(0, len(lines) - len(kept))
+    summary = "\n".join([*head, f"... [{omitted} traceback/log lines folded] ...", *kept[len(head):]])
+    if len(summary) >= int(len(text) * 0.75):
+        return None
+    if len(summary) > budget:
+        return summary[: max(1, budget - 1)] + "…"
+    return summary
+
+
 def _make_semantic_arg_stub(
     value: str,
     *,
@@ -382,7 +574,33 @@ def _condense_call_args(
                 break
     out: dict[str, Any] = {}
     changed = False
+    handled_keys: set[str] = set()
+    if norm_tier == "all":
+        for t_key, r_key in (("Target", "Replacement"), ("target", "replacement"), ("TargetContent", "ReplacementContent")):
+            t_val = obj.get(t_key)
+            r_val = obj.get(r_key)
+            eff_pair_budget = max(budget, DEFAULT_CALL_CONTENT_BUDGET)
+            if (
+                isinstance(t_val, str)
+                and isinstance(r_val, str)
+                and (len(t_val) > eff_pair_budget or len(r_val) > eff_pair_budget)
+            ):
+                diff_summary = _make_edit_diff_summary(
+                    t_val,
+                    r_val,
+                    budget=eff_pair_budget * 2,
+                    path_hint=cur_path,
+                    condense_fn=condense_fn,
+                )
+                stub_ref = f"[see diff summary in {r_key}]"
+                if len(diff_summary) + len(stub_ref) < len(t_val) + len(r_val):
+                    out[t_key] = stub_ref
+                    out[r_key] = diff_summary
+                    handled_keys.update({t_key, r_key})
+                    changed = True
     for k, v in obj.items():
+        if k in handled_keys:
+            continue
         kl = k.lower()
         eff_budget = 0
         if kl in _CALL_ARG_SAFE_KEYS:
@@ -486,7 +704,13 @@ def _summarize_part(
         rendered = _extract_response_text(resp, budget=budget)
         if len(rendered) <= budget:
             return part
-        condensed = condense_fn(rendered, budget)
+        condensed: str | None = None
+        if name not in _READ_TOOL_NAMES:
+            condensed = _compress_structural_json(resp, budget=budget)
+            if condensed is None:
+                condensed = _fold_failed_traceback(rendered, budget=budget)
+        if condensed is None:
+            condensed = condense_fn(rendered, budget)
         if not condensed:
             condensed = rendered[: budget - 1] + "…"
         if len(condensed) >= len(raw_rendered):

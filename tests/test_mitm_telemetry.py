@@ -1422,6 +1422,230 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             addon = MitmPipeline(mitm_dir=Path(tmp_str))
             self.assertEqual(addon.idle_compact_ttl_sec, 240.0)
 
+    def test_fold_cli_noise_text_is_idempotent_and_saves_chars(self) -> None:
+        from frostbyte.mitm_summarizer import _fold_cli_noise_text
+
+        raw_lines = [
+            "\x1b[32mCompiling\x1b[0m crate_a v0.1.0",
+            "\x1b[32mCompiling\x1b[0m crate_b v0.1.0",
+            "\x1b[32mCompiling\x1b[0m crate_c v0.1.0",
+            "\x1b[32mCompiling\x1b[0m crate_d v0.1.0",
+            "\x1b[32mCompiling\x1b[0m crate_e v0.1.0",
+            "\x1b[32mCompiling\x1b[0m crate_f v0.1.0",
+            "progress 10%\rprogress 50%\rprogress 100%",
+            "warning: unused var",
+            "warning: unused var",
+            "warning: unused var",
+            "warning: unused var",
+            "error[E0425]: cannot find value `x`" + (" " * 250),
+        ]
+        raw = "\n".join(raw_lines)
+        folded = _fold_cli_noise_text(raw)
+        self.assertNotIn("\x1b[", folded)
+        self.assertIn("build/progress lines folded", folded)
+        self.assertIn("identical lines folded", folded)
+        self.assertIn("progress 100%", folded)
+        self.assertNotIn("progress 10%", folded)
+        self.assertEqual(_fold_cli_noise_text(folded), folded)
+
+    def test_cache_drop_diff_diagnoses_generation_config_change(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            base_contents = [
+                {"role": "user", "parts": [{"text": "hello " * 20}]},
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "run tool"}]},
+            ]
+            body1 = {
+                "model": "gemini-4-hydrogen",
+                "request": {
+                    "contents": base_contents,
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+                },
+            }
+            req1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps(body1),
+            ))
+            sse1 = json.dumps({"response": {"usageMetadata": {"promptTokenCount": 25000, "cachedContentTokenCount": 20000}}}).encode("utf-8")
+            res1 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=sse1,
+                metadata=req1.metadata,
+            )
+            self.assertIsNone(res1.usage_entry["cache_drop_reason"])
+
+            body2 = {
+                "model": "gemini-4-hydrogen",
+                "request": {
+                    "contents": base_contents + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "next"}]}],
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}},
+                },
+            }
+            req2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps(body2),
+            ))
+            sse2 = json.dumps({"response": {"usageMetadata": {"promptTokenCount": 26000, "cachedContentTokenCount": 0}}}).encode("utf-8")
+            res2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=sse2,
+                metadata=req2.metadata,
+            )
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "generationConfig_changed")
+
+    def test_cache_drop_diff_diagnoses_partial_drop_and_last_prev_msg_mutation(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon = MitmPipeline(mitm_dir=mitm_dir)
+            base_contents = [
+                {"role": "user", "parts": [{"text": "hello " * 20}]},
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "initial tool output"}]},
+            ]
+            body1 = {"model": "gemini-4-hydrogen", "request": {"contents": base_contents}}
+            req1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps(body1),
+            ))
+            sse1 = json.dumps({"response": {"usageMetadata": {"promptTokenCount": 60000, "cachedContentTokenCount": 50000}}}).encode("utf-8")
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=sse1,
+                metadata=req1.metadata,
+            )
+
+            mutated_contents = [
+                base_contents[0],
+                base_contents[1],
+                {"role": "user", "parts": [{"text": "mutated contents[-3]"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "next"}]},
+            ]
+            body2 = {"model": "gemini-4-hydrogen", "request": {"contents": mutated_contents}}
+            req2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps(body2),
+            ))
+            sse2 = json.dumps({"response": {"usageMetadata": {"promptTokenCount": 62000, "cachedContentTokenCount": 8587}}}).encode("utf-8")
+            res2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=sse2,
+                metadata=req2.metadata,
+            )
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "msg[2]_changed")
+            debug_lines = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("CACHE-DROP-DIFF", debug_lines)
+            self.assertIn("prev_ct=50000 curr_ct=8587", debug_lines)
+
+    def test_cache_drop_diff_ignores_minor_cached_token_fluctuation(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            base_contents = [
+                {"role": "user", "parts": [{"text": "hello " * 20}]},
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "run tool"}]},
+            ]
+            req1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": base_contents}}),
+            ))
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 60000, "cachedContentTokenCount": 50000}}}).encode("utf-8"),
+                metadata=req1.metadata,
+            )
+
+            req2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "request": {"contents": base_contents + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "next"}]}]},
+                }),
+            ))
+            res2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 62000, "cachedContentTokenCount": 45000}}}).encode("utf-8"),
+                metadata=req2.metadata,
+            )
+            self.assertIsNone(res2.usage_entry["cache_drop_reason"])
+
+    def test_externalize_preserve_latest_disabled_by_default_keeps_prefix_stable(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            addon = MitmPipeline(mitm_dir=Path(tmp_str))
+            self.assertFalse(addon.externalize_preserve_latest)
+            huge_out = "telemetry row ok\n" * 1500
+            turn1_contents = [
+                {"role": "user", "parts": [{"text": "check logs"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "cat log"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge_out}}}]},
+            ]
+            req1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": turn1_contents}}),
+            ))
+            self.assertIsNotNone(req1.rewritten_text)
+            assert req1.rewritten_text is not None
+            self.assertIn("[frostbyte: archived in ContextStore source #", req1.rewritten_text)
+            hashes1 = list(req1.metadata["frostbyte_req"]["msg_hashes"])
+
+            turn2_contents = turn1_contents + [
+                {"role": "model", "parts": [{"text": "got it"}]},
+                {"role": "user", "parts": [{"text": "continue"}]},
+            ]
+            req2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": turn2_contents}}),
+            ))
+            hashes2 = list(req2.metadata["frostbyte_req"]["msg_hashes"])
+            self.assertEqual(hashes2[:len(hashes1)], hashes1)
+
 
 if __name__ == "__main__":
     unittest.main()

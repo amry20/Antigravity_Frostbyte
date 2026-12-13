@@ -1,6 +1,6 @@
 # AntigravityFrostByte (`frostbyte`) — Project Memory
 
-Diperbarui: 2026-12-13. Status: aktif & teruji (`python -m pytest -q`: `307 passed`).
+Diperbarui: 2026-12-13. Status: aktif & teruji (`python -m pytest -q`: `321 passed`).
 
 ## Apa ini
 Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** untuk agent Antigravity/Gemini CLI. Tujuan: menahan pertumbuhan token context dengan mengondensasi output tool **sebelum** masuk context, bukan memangkas rules.
@@ -43,5 +43,7 @@ hook PreToolUse (frostbyte) → tangkap run_command, view_file, read_url_content
 
 ## Referensi
 - Format hook plugin rtk lama: `hooks.json` PreToolUse matcher `run_command`, command = binary eksternal, timeout 10 dtk.
+- Auto-Compact V2 lanjutan (`epoch_compactor.py`, `mitm_summarizer.py`, `mitm_pipeline.py`, `generation_shaper.py`): read-symbol map (`read_syms=[...]` dari `read_file`/`get_file_outline`/`fb_batch_search`), recursive epoch chaining (`chain_depth > 3` -> `consolidate_prior_epoch_state`), dan verification-gated micro-compaction (`verify_compact=True`, `verify_compact_min_chars=40_000`, `verify_compact_min_messages=12`).
+- Cache Prefix Stability (`context_store.py`, `mitm_pipeline.py`, `generation_shaper.py`, `mitm_telemetry.py`): `externalize_preserve_latest` di-default `False` (dan di `%LOCALAPPDATA%\frostbyte\mitm\shaping_config.json`) agar stubbing pesan tidak memutasi `contents[-1]` turn `T` pada turn `T+1` (`cache_drop_reason` di `usage.jsonl` melacak mutasi prefix historis).
 - Rules pendamping rtk lama: output dianggap hasil lengkap; re-run via `rtk bypass <cmd>` bila tak terpakai.
 - Latar arsitektur thin-agent ada di memory sesi QwenWork (30 Nov 2026).

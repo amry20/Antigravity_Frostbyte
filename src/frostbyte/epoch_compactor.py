@@ -356,22 +356,442 @@ def _legacy_epoch_cache_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _format_write_anchor(tool_name: str, path: str, args: dict[str, Any]) -> str:
+_EXTRACT_SYMBOL_RE = re.compile(
+    r"^[ \t]*(?:async\s+def|def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"|^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*="
+    r"|^([A-Z][A-Z0-9_]{2,})\s*=",
+    re.MULTILINE,
+)
+
+
+_SEARCH_SYMBOL_TOOLS = frozenset({
+    "get_file_outline",
+    "search_graph",
+    "search_code",
+    "grep_search",
+    "find_by_name",
+    "fb_search",
+    "fb_batch_search",
+    "ctx_search",
+    "trace_path",
+})
+_LINE_PREFIX_RE = re.compile(r"^\s*\d+[:|]\s?")
+_OUTLINE_LINE_RE = re.compile(
+    r"^(?:def|async\s+def|class|method|function|struct|enum|interface|type|const)\s*\|\s*([A-Za-z_][A-Za-z0-9_.]*)"
+)
+_SEARCH_HIT_RE = re.compile(r"^([^\r\n:]{1,180}):(\d+):(.*)$")
+_FROSTBYTE_OUTLINE_HDR_RE = re.compile(r"^\[frostbyte (?:outline|symbol):\s*([^\]\s]+)")
+_CHAIN_DEPTH_RE = re.compile(r"\bchain_depth=(\d+)\b")
+
+_VERIFY_CMD_RE = re.compile(
+    r"(?i)(?:^|[\s;&|])(?:"
+    r"pytest|py\.test|python\s+-m\s+(?:pytest|unittest)|unittest|nosetests|tox|nox|"
+    r"cargo\s+(?:test|check|build)|go\s+(?:test|build|vet)|"
+    r"npm\s+(?:test|run\s+(?:test|build|lint|typecheck|check))|"
+    r"(?:yarn|pnpm)\s+(?:test|build|check)|vitest|jest|mocha|playwright|"
+    r"ctest|cmake\s+--build|ninja|make\b|idf\.py\s+build|"
+    r"mvn\s+(?:test|verify|package)|gradle\s+(?:test|check|build)|"
+    r"dotnet\s+(?:test|build)|mypy|pyright|ruff\s+check|flake8|eslint|tsc\b"
+    r")"
+)
+_VERIFY_EXIT0_RE = re.compile(
+    r"(?im)(?:\bcommand\s+exited\s+with\s+code\s+0\b|"
+    r"\bexit(?:ed)?(?:\s+with)?\s+code[:=\s]+0\b|"
+    r"\breturncode[:=\s]+0\b|"
+    r'"(?:exit_code|returncode|exitCode)"\s*:\s*0\b)'
+)
+_VERIFY_PASS_METRICS_RE = re.compile(
+    r"(?im)(?:\b\d+\s+passed\b|\bRan\s+\d+\s+tests?\s+in\s+[\d.]+s\s*(?:\r?\n\s*OK\b)?|"
+    r"\btest result:\s*ok\b|\bProject build complete\b|\bAll tests passed\b)"
+)
+_VERIFY_FAIL_RE = re.compile(
+    r"(?im)(?:\bcommand\s+exited\s+with\s+code\s+[1-9]\d*\b|"
+    r"\bexit(?:ed)?(?:\s+with)?\s+code[:=\s]+[1-9]\d*\b|"
+    r"\breturncode[:=\s]+[1-9]\d*\b|"
+    r'"(?:exit_code|returncode|exitCode)"\s*:\s*[1-9]\d*\b|'
+    r"\b\d+\s+(?:failed|errors?)\b|\bFAILED\b|Traceback \(most recent call last\):|"
+    r"\bAssertionError\b|\bfatal error:)"
+)
+
+
+def _extract_defined_symbols(raw: str, max_symbols: int = 8) -> list[str]:
+    """Extract exact function/class/constant names defined in an edit or write payload."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in _EXTRACT_SYMBOL_RE.finditer(raw):
+        sym = next((g for g in m.groups() if g), "")
+        if sym and sym not in seen:
+            seen.add(sym)
+            out.append(sym)
+            if len(out) >= max_symbols:
+                break
+    return out
+
+
+def _add_read_sym(read_syms: dict[str, list[str]], path: str, sym: str, *, max_per_path: int = 12) -> None:
+    p = (path or "").strip() or "_search"
+    s = (sym or "").strip()
+    if not s or len(s) > 80:
+        return
+    bucket = read_syms.setdefault(p, [])
+    if s not in bucket and len(bucket) < max_per_path:
+        bucket.append(s)
+
+
+def _extract_read_symbols_by_path(
+    resp_text: str,
+    *,
+    default_path: str = "",
+    max_per_path: int = 12,
+) -> dict[str, list[str]]:
+    """Extract defined/referenced symbols from read_file, outline, and search responses."""
+    out: dict[str, list[str]] = {}
+    if not resp_text:
+        return out
+
+    cur_path = (default_path or "").strip()
+    hdr_m = _FROSTBYTE_OUTLINE_HDR_RE.match(resp_text.lstrip())
+    if hdr_m and not cur_path:
+        cur_path = hdr_m.group(1).strip()
+
+    cleaned_lines: list[str] = []
+    for raw_ln in resp_text.splitlines()[:320]:
+        ln = raw_ln.rstrip()
+        if not ln:
+            continue
+        out_m = _OUTLINE_LINE_RE.match(ln.strip())
+        if out_m:
+            _add_read_sym(out, cur_path, out_m.group(1), max_per_path=max_per_path)
+            continue
+        hit_m = _SEARCH_HIT_RE.match(ln)
+        if hit_m:
+            hit_path = hit_m.group(1).strip()
+            code_part = hit_m.group(3).lstrip()
+            if hit_path and not hit_path.startswith(" ") and ("/" in hit_path or "\\" in hit_path or "." in hit_path):
+                for sym in _extract_defined_symbols(code_part, max_symbols=4):
+                    _add_read_sym(out, hit_path, sym, max_per_path=max_per_path)
+                continue
+        stripped_ln = _LINE_PREFIX_RE.sub("", ln, count=1)
+        cleaned_lines.append(stripped_ln)
+
+    if cleaned_lines:
+        for sym in _extract_defined_symbols("\n".join(cleaned_lines), max_symbols=max_per_path):
+            _add_read_sym(out, cur_path, sym, max_per_path=max_per_path)
+    return out
+
+
+def extract_compact_chain_depth(messages_or_text: Any) -> int:
+    """Return the compaction epoch chain depth from a compaction pair or summary string."""
+    if isinstance(messages_or_text, list):
+        txt = _extract_compact_body_raw(messages_or_text)
+    elif isinstance(messages_or_text, str):
+        txt = messages_or_text
+    else:
+        return 0
+    if not txt:
+        return 0
+    m = _CHAIN_DEPTH_RE.search(txt.splitlines()[0])
+    if m:
+        return max(1, int(m.group(1)))
+    prior_hits = txt.count("## Prior Epoch State") + txt.count("## Consolidated Epoch Archive")
+    return max(1, 1 + prior_hits)
+
+
+def _extract_compact_body_raw(messages: list[Any]) -> str:
+    if not messages or not isinstance(messages[0], dict):
+        return ""
+    parts = messages[0].get("parts") or []
+    return "\n".join(
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+    ).strip()
+
+
+def consolidate_prior_epoch_state(
+    prior_summary: str,
+    *,
+    budget: int,
+    chain_depth: int,
+) -> str:
+    """Recursively consolidate multi-epoch prior state when chain depth > 3.
+
+    Deduplicates file entries by path (preserving latest sha256 and merging syms/read_syms),
+    retains root + latest goals, key decisions/root causes, and open tasks, while pruning
+    superseded intermediate trial-and-error command logs.
+    """
+    prior_clean = (prior_summary or "").strip()
+    if not prior_clean or budget <= 128:
+        return prior_clean
+
+    goals: list[str] = []
+    decisions: list[str] = []
+    open_tasks: list[str] = []
+    commands: list[str] = []
+    file_entries: dict[str, dict[str, Any]] = {}
+    misc_lines: list[str] = []
+
+    cur_bucket = "misc"
+    _path_tick_re = re.compile(r"`([^`\r\n]+)`")
+    _syms_re = re.compile(r"\b(read_syms|syms)=\[([^\]]+)\]")
+
+    for raw_ln in prior_clean.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("[FROSTBYTE_AUTO_COMPACT") or ln.startswith("Earlier turns were deterministically compacted"):
+            continue
+        low = ln.lower()
+        if ln.startswith("## "):
+            if "goal" in low or "request" in low:
+                cur_bucket = "goals"
+            elif "file" in low or "symbol" in low:
+                cur_bucket = "files"
+            elif "decision" in low or "root cause" in low or "finding" in low or "conclusion" in low:
+                cur_bucket = "decisions"
+            elif "open" in low or "next" in low or "pending" in low:
+                cur_bucket = "open"
+            elif "command" in low or "tool outcome" in low:
+                cur_bucket = "commands"
+            elif "prior epoch" in low or "consolidated epoch" in low:
+                cur_bucket = "misc"
+            else:
+                cur_bucket = "decisions"
+            continue
+
+        # Merge/dedup file lines even if nested inside Prior Epoch State.
+        if cur_bucket == "files" or "sha256:" in ln or "syms=[" in ln or "read_syms=[" in ln or ln.startswith("- Read files:"):
+            pm = _path_tick_re.search(ln)
+            if pm and not ln.startswith("- Read files:"):
+                fpath = pm.group(1).strip()
+                norm_p = _norm_dedup_path(fpath) or fpath
+                rec = file_entries.setdefault(norm_p, {"line": ln, "syms": []})
+                rec["line"] = ln
+                for sm in _syms_re.finditer(ln):
+                    for s in sm.group(2).split(","):
+                        sc = s.strip()
+                        if sc and sc not in rec["syms"]:
+                            rec["syms"].append(sc)
+                continue
+            elif ln.startswith("- Read files:") or ln.startswith("- Symbol refs:"):
+                file_entries[f"__reads_{len(file_entries)}"] = {"line": ln, "syms": []}
+                continue
+
+        if cur_bucket == "goals":
+            if ln not in goals:
+                goals.append(ln)
+        elif cur_bucket == "decisions":
+            if ln not in decisions:
+                decisions.append(ln)
+        elif cur_bucket == "open":
+            if ln not in open_tasks:
+                open_tasks.append(ln)
+        elif cur_bucket == "commands":
+            if ln not in commands:
+                commands.append(ln)
+        else:
+            if "[IMPLEMENTED]" in ln or "[PROPOSED" in ln or "root cause" in low:
+                if ln not in decisions:
+                    decisions.append(ln)
+            elif ln not in misc_lines:
+                misc_lines.append(ln)
+
+    out_lines: list[str] = [
+        f"Consolidated across {max(1, chain_depth - 1)} prior epochs (intermediate trial-and-error logs pruned):"
+    ]
+    if goals:
+        kept_goals = [goals[0], *goals[-2:]] if len(goals) > 3 else goals
+        seen_g: set[str] = set()
+        for g in kept_goals:
+            if g not in seen_g:
+                seen_g.add(g)
+                out_lines.append(g if g.startswith("- ") else f"- Goal: {g}")
+    if file_entries:
+        for rec in list(file_entries.values())[-18:]:
+            ln = rec["line"]
+            if rec["syms"] and "syms=[" in ln:
+                merged = ", ".join(rec["syms"][:12])
+                ln = re.sub(r"\bsyms=\[[^\]]+\]", f"syms=[{merged}]", ln, count=1)
+            out_lines.append(ln)
+    if decisions:
+        for d in decisions[-10:]:
+            out_lines.append(d if d.startswith("- ") else f"- {d}")
+    if commands:
+        for c in commands[-4:]:
+            out_lines.append(c if c.startswith("- ") else f"- {c}")
+    if open_tasks:
+        for o in open_tasks[-6:]:
+            out_lines.append(o if o.startswith("- ") else f"- {o}")
+    if len(out_lines) <= 2 and misc_lines:
+        out_lines.extend(misc_lines[-8:])
+
+    packed: list[str] = []
+    used = 0
+    for ln in out_lines:
+        add = len(ln) + (1 if packed else 0)
+        if used + add > budget:
+            break
+        packed.append(ln)
+        used += add
+    return "\n".join(packed) if packed else prior_clean[:budget]
+
+
+def detect_verified_success_in_tail(
+    contents: list[Any],
+    *,
+    start_idx: int = 0,
+) -> dict[str, Any] | None:
+    """Detect a recent verified test/build pass (exit code 0) following prior debugging noise."""
+    n = len(contents)
+    if n - start_idx < 6:
+        return None
+
+    pending_cmds: dict[str, tuple[int, str, bool]] = {}
+    pending_cmd_queue: list[tuple[int, str, bool]] = []
+    prior_failures = 0
+    prior_writes = 0
+    latest_pass: dict[str, Any] | None = None
+    has_failure_after_pass = False
+
+    for idx in range(start_idx, n):
+        msg = contents[idx]
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                name = str(fc.get("name", ""))
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                eff_name, _ = _resolve_mcp_tool(name, args)
+                call_id = fc.get("id")
+                if eff_name in _WRITE_TOOL_NAMES:
+                    prior_writes += 1
+                elif name in _EAGER_RESPONSE_TOOL_NAMES or eff_name in {"fb_execute", "ctx_execute"}:
+                    cmd = ""
+                    for ck in ("CommandLine", "command", "cmd", "script", "code"):
+                        cv = args.get(ck)
+                        if isinstance(cv, str) and cv.strip():
+                            cmd = _WS_RE.sub(" ", cv.strip())[:160]
+                            break
+                    is_verify_cmd = bool(_VERIFY_CMD_RE.search(cmd))
+                    entry = (idx, cmd or eff_name, is_verify_cmd)
+                    if isinstance(call_id, str) and call_id:
+                        pending_cmds[call_id] = entry
+                    else:
+                        pending_cmd_queue.append(entry)
+                continue
+
+            fr = part.get("functionResponse")
+            if isinstance(fr, dict):
+                name = str(fr.get("name", ""))
+                call_id = fr.get("id")
+                if name in _EAGER_RESPONSE_TOOL_NAMES or name == "call_mcp_tool" or name in {"fb_execute", "ctx_execute"}:
+                    cmd_idx = idx - 1
+                    cmd_label = name
+                    is_verify_cmd = False
+                    if isinstance(call_id, str) and call_id in pending_cmds:
+                        cmd_idx, cmd_label, is_verify_cmd = pending_cmds.pop(call_id)
+                    elif name in _EAGER_RESPONSE_TOOL_NAMES and pending_cmd_queue:
+                        cmd_idx, cmd_label, is_verify_cmd = pending_cmd_queue.pop(0)
+                    elif not (name in _EAGER_RESPONSE_TOOL_NAMES or name in {"fb_execute", "ctx_execute"}):
+                        continue
+
+                    resp_text = _extract_response_text(fr.get("response"), budget=4_000)
+                    if not resp_text:
+                        continue
+                    has_fail = bool(_VERIFY_FAIL_RE.search(resp_text))
+                    has_pass_metric = bool(_VERIFY_PASS_METRICS_RE.search(resp_text))
+                    has_exit0 = bool(_VERIFY_EXIT0_RE.search(resp_text))
+                    if has_fail:
+                        prior_failures += 1
+                        if latest_pass is not None:
+                            has_failure_after_pass = True
+                    elif (is_verify_cmd and has_exit0) or (has_pass_metric and (has_exit0 or not _ERROR_SIGNAL_RE.search(resp_text))):
+                        latest_pass = {
+                            "call_idx": cmd_idx,
+                            "resp_idx": idx,
+                            "cmd": cmd_label,
+                            "prior_failures": prior_failures,
+                            "prior_writes": prior_writes,
+                        }
+                        has_failure_after_pass = False
+
+    if latest_pass is None or has_failure_after_pass:
+        return None
+    if int(latest_pass["resp_idx"]) < n - 6:
+        return None
+    if int(latest_pass["call_idx"]) <= start_idx + 2:
+        return None
+    if int(latest_pass["prior_failures"]) < 1 and int(latest_pass["prior_writes"]) < 2:
+        return None
+    return latest_pass
+
+
+def _format_write_anchor(
+    tool_name: str,
+    path: str,
+    args: dict[str, Any],
+    *,
+    prev_anchor: str = "",
+) -> str:
     raw = ""
-    for key in ("Content", "content", "Replacement", "replacement", "CodeContent", "TargetContent"):
+    for key in (
+        "Content",
+        "content",
+        "Replacement",
+        "replacement",
+        "ReplacementContent",
+        "CodeContent",
+        "TargetContent",
+    ):
         val = args.get(key)
         if isinstance(val, str) and val:
             raw = val
             break
     if not raw:
-        return f"- `{path}` ({tool_name})"
+        edits_list = args.get("Edits") or args.get("edits") or args.get("ReplacementChunks")
+        if isinstance(edits_list, list):
+            chunks = [
+                str(
+                    item.get("Replacement")
+                    or item.get("replacement")
+                    or item.get("ReplacementContent")
+                    or ""
+                )
+                for item in edits_list
+                if isinstance(item, dict)
+            ]
+            raw = "\n".join(c for c in chunks if c)
+    syms: list[str] = []
+    if prev_anchor:
+        m = re.search(r"\bsyms=\[([^\]]+)\]", prev_anchor)
+        if m:
+            for s in m.group(1).split(","):
+                s_clean = s.strip()
+                if s_clean and s_clean not in syms:
+                    syms.append(s_clean)
+    if raw:
+        for s in _extract_defined_symbols(raw, max_symbols=8):
+            if s not in syms:
+                syms.append(s)
+                if len(syms) >= 12:
+                    break
+    if not raw:
+        syms_part = f" syms=[{', '.join(syms)}]" if syms else ""
+        return f"- `{path}` ({tool_name}{syms_part})"
     lines = raw.splitlines()
     raw_bytes = len(raw.encode("utf-8"))
     sha8 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     head = next((ln.strip() for ln in lines if ln.strip()), "")[:80]
     tail = next((ln.strip() for ln in reversed(lines) if ln.strip()), "")[:80]
     preview = head if (not tail or tail == head) else f"{head} ... {tail}"
-    return f"- `{path}` ({tool_name}, {len(lines)}L/{raw_bytes}B sha256:{sha8}) | `{preview}`"
+    syms_part = f" syms=[{', '.join(syms)}]" if syms else ""
+    return f"- `{path}` ({tool_name}, {len(lines)}L/{raw_bytes}B sha256:{sha8}{syms_part}) | `{preview}`"
 
 
 def _format_call_preview(name: str, args: dict[str, Any], max_len: int = 120) -> str:
@@ -434,10 +854,13 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
     writes: dict[str, str] = {}
     reads: list[str] = []
     reads_seen: set[str] = set()
+    read_syms: dict[str, list[str]] = {}
     pending_cmds: dict[str, str] = {}
     pending_cmd_queue: list[str] = []
     pending_tools: dict[str, str] = {}
     pending_tool_queue: list[str] = []
+    pending_read_meta: dict[str, tuple[str, str]] = {}
+    pending_read_meta_queue: list[tuple[str, str, str]] = []
     commands: list[tuple[str, str]] = []
     tool_outcomes: list[tuple[str, str]] = []
     assistant_conclusions: list[str] = []
@@ -475,14 +898,44 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                 if eff_name in _WRITE_TOOL_NAMES:
                     path = _extract_path_from_args(eff_args)
                     if path:
-                        writes.pop(path, None)
-                        writes[path] = _format_write_anchor(name, path, args)
+                        prev_anchor = writes.pop(path, "")
+                        writes[path] = _format_write_anchor(eff_name, path, eff_args, prev_anchor=prev_anchor)
+                    elif isinstance(eff_args.get("edits"), list):
+                        per_path_edits: dict[str, list[dict[str, Any]]] = {}
+                        for ed in eff_args["edits"]:
+                            if not isinstance(ed, dict):
+                                continue
+                            ed_path = str(ed.get("path") or ed.get("Path") or "").strip()
+                            if ed_path:
+                                per_path_edits.setdefault(ed_path, []).append(ed)
+                        for ed_path, ed_items in per_path_edits.items():
+                            prev_anchor = writes.pop(ed_path, "")
+                            writes[ed_path] = _format_write_anchor(
+                                eff_name,
+                                ed_path,
+                                {"edits": ed_items},
+                                prev_anchor=prev_anchor,
+                            )
                     label = _format_call_preview(name, args)
-                elif eff_name in _READ_TOOL_NAMES:
+                elif eff_name in _READ_TOOL_NAMES or eff_name in _SEARCH_SYMBOL_TOOLS:
                     path = _extract_path_from_args(eff_args)
-                    if path and path not in reads_seen:
+                    if not path:
+                        for sk in ("SearchPath", "search_path", "DirectoryPath", "dir"):
+                            sv = eff_args.get(sk)
+                            if isinstance(sv, str) and sv.strip():
+                                path = sv.strip()
+                                break
+                    if eff_name in _READ_TOOL_NAMES and path and path not in reads_seen:
                         reads_seen.add(path)
                         reads.append(path)
+                    for sym_key in ("symbol", "Symbol", "node_id"):
+                        sv = eff_args.get(sym_key)
+                        if isinstance(sv, str) and sv.strip():
+                            _add_read_sym(read_syms, path or "_search", sv.strip())
+                    if isinstance(call_id, str) and call_id:
+                        pending_read_meta[call_id] = (eff_name, path)
+                    else:
+                        pending_read_meta_queue.append((name, eff_name, path))
                     label = _format_call_preview(name, args)
                 elif name in _EAGER_RESPONSE_TOOL_NAMES:
                     cmd = ""
@@ -518,6 +971,10 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                     else:
                         cmd_label = name
                     commands.append((cmd_label, _WS_RE.sub(" ", out_summary.strip())[:240]))
+                    if resp_text and _FROSTBYTE_OUTLINE_HDR_RE.match(resp_text.lstrip()):
+                        for rpath, rsyms in _extract_read_symbols_by_path(resp_text).items():
+                            for rs in rsyms:
+                                _add_read_sym(read_syms, rpath, rs)
                 else:
                     if isinstance(call_id, str) and call_id in pending_tools:
                         tool_label = pending_tools.pop(call_id)
@@ -525,7 +982,38 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
                         tool_label = pending_tool_queue.pop(0)
                     else:
                         tool_label = name
-                    resp_text = _extract_response_text(fr.get("response"), budget=260)
+                    read_eff_name = ""
+                    read_path = ""
+                    if isinstance(call_id, str) and call_id in pending_read_meta:
+                        read_eff_name, read_path = pending_read_meta.pop(call_id)
+                    elif pending_read_meta_queue and (
+                        pending_read_meta_queue[0][0] == name
+                        or name in _READ_TOOL_NAMES
+                        or name in _SEARCH_SYMBOL_TOOLS
+                    ):
+                        _, read_eff_name, read_path = pending_read_meta_queue.pop(0)
+                    elif name in _READ_TOOL_NAMES or name in _SEARCH_SYMBOL_TOOLS:
+                        read_eff_name = name
+
+                    is_read_or_search = read_eff_name in _READ_TOOL_NAMES or read_eff_name in _SEARCH_SYMBOL_TOOLS
+                    resp_text = _extract_response_text(
+                        fr.get("response"), budget=16_000 if is_read_or_search else 260
+                    )
+                    if is_read_or_search and resp_text:
+                        if not read_path and read_eff_name in _READ_TOOL_NAMES:
+                            meta_path, _ = _extract_read_meta_from_response(fr.get("response"))
+                            if meta_path:
+                                read_path = meta_path
+                                if meta_path not in reads_seen:
+                                    reads_seen.add(meta_path)
+                                    reads.append(meta_path)
+                        if len(read_syms) < 30:
+                            for rpath, rsyms in _extract_read_symbols_by_path(
+                                resp_text, default_path=read_path
+                            ).items():
+                                for rs in rsyms:
+                                    _add_read_sym(read_syms, rpath, rs)
+
                     if name in _READ_TOOL_NAMES or name in _WRITE_TOOL_NAMES:
                         if resp_text and _ERROR_SIGNAL_RE.search(resp_text):
                             err_summary = select_key_lines(resp_text, 200)
@@ -553,6 +1041,7 @@ def _extract_compact_signals(segment: list[Any]) -> dict[str, Any]:
         "user_requests": user_requests,
         "writes": list(writes.values()),
         "reads": reads,
+        "read_syms": read_syms,
         "commands": commands,
         "tool_outcomes": tool_outcomes,
         "assistant_conclusions": assistant_conclusions,
@@ -673,15 +1162,23 @@ def build_compaction_pair(
     prior_summary: str | None = None,
     raw_segment: list[Any] | None = None,
     prune_idle_skills: bool = True,
+    chain_depth: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Deterministically compact completed history into a clean (user, model) pair within budget."""
     budget = max(512, int(budget))
     stats_segment = raw_segment if raw_segment is not None else segment
     breakdown = measure_contents_breakdown(stats_segment)
     signals = _extract_compact_signals(segment)
+    prior_clean = (prior_summary or "").strip()
+    if chain_depth is not None:
+        eff_depth = max(1, int(chain_depth))
+    elif prior_clean:
+        eff_depth = max(2, extract_compact_chain_depth(prior_clean) + 1)
+    else:
+        eff_depth = 1
 
     header = (
-        f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} "
+        f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} chain_depth={eff_depth} "
         f"compacted_messages={len(stats_segment)} raw_chars={breakdown['total_chars']} "
         f"thought_sig_chars={breakdown['thought_signature_chars']}]\n"
         "Earlier turns were deterministically compacted to drop stale thought signatures; "
@@ -697,12 +1194,29 @@ def build_compaction_pair(
     req_items = [f"- {r}" for r in reqs]
 
     write_items = list(reversed(signals["writes"]))
+    read_syms: dict[str, list[str]] = signals.get("read_syms") or {}
     reads_filtered = [
         p for p in signals["reads"]
         if not (prune_idle_skills and extract_skill_name_from_path(p))
     ]
+    reads_set = set(reads_filtered)
     if reads_filtered:
-        write_items = [*write_items, "- Read files: " + ", ".join(f"`{p}`" for p in reads_filtered[-20:])]
+        read_parts = []
+        for p in reads_filtered[-20:]:
+            syms = read_syms.get(p) or []
+            if syms:
+                read_parts.append(f"`{p}` (read_syms=[{', '.join(syms[:8])}])")
+            else:
+                read_parts.append(f"`{p}`")
+        write_items = [*write_items, "- Read files: " + ", ".join(read_parts)]
+    extra_sym_refs = [
+        (p, syms)
+        for p, syms in read_syms.items()
+        if syms and p not in reads_set and not (prune_idle_skills and extract_skill_name_from_path(p))
+    ]
+    if extra_sym_refs:
+        ref_parts = [f"`{p}` (read_syms=[{', '.join(syms[:8])}])" for p, syms in extra_sym_refs[-10:]]
+        write_items = [*write_items, "- Symbol refs: " + ", ".join(ref_parts)]
 
     cmd_items = [f"- `{cmd}` -> {out}" for cmd, out in reversed(signals["commands"][-15:])]
     tool_items = [f"- `{tool}` -> {out}" for tool, out in reversed(signals["tool_outcomes"][-15:])]
@@ -710,11 +1224,20 @@ def build_compaction_pair(
 
     rem = max(0, budget - len(header))
     sections_spec: list[tuple[str, list[str], int]] = []
-    prior_clean = (prior_summary or "").strip()
     if prior_clean:
-        prior_lines = [ln for ln in prior_clean.splitlines() if ln.strip()]
-        sections_spec.append(("## Prior Epoch State", prior_lines, int(rem * 0.35)))
-        new_rem = int(rem * 0.65)
+        if eff_depth > 3:
+            consolidated = consolidate_prior_epoch_state(
+                prior_clean,
+                budget=max(256, int(rem * 0.32)),
+                chain_depth=eff_depth,
+            )
+            prior_lines = [ln for ln in consolidated.splitlines() if ln.strip()]
+            sections_spec.append((f"## Consolidated Epoch Archive (epochs 1..{eff_depth - 1})", prior_lines, int(rem * 0.32)))
+            new_rem = int(rem * 0.68)
+        else:
+            prior_lines = [ln for ln in prior_clean.splitlines() if ln.strip()]
+            sections_spec.append(("## Prior Epoch State", prior_lines, int(rem * 0.35)))
+            new_rem = int(rem * 0.65)
     else:
         new_rem = rem
 
@@ -765,12 +1288,13 @@ def build_llm_compaction_prompt(
     prior_summary: str | None = None,
     raw_segment: list[Any] | None = None,
     prune_idle_skills: bool = True,
+    chain_depth: int | None = None,
 ) -> str:
     """Build a compact prompt for a small LLM to summarize ``segment`` into a structured handoff."""
     budget = max(512, int(budget))
     det_pair, _ = build_compaction_pair(
         segment,
-        budget=min(budget, 6_000),
+        budget=min(budget, 9_000),
         prior_summary=None,
         raw_segment=raw_segment,
         prune_idle_skills=prune_idle_skills,
@@ -850,20 +1374,41 @@ def build_llm_compaction_prompt(
         "use the character budget to preserve specifics so a fresh model can resume without re-reading files):\n"
         "- **User Goals & Constraints**: active objectives, explicit user preferences, and scope rules.\n"
         "- **Root Causes, Findings & Metrics**: exact bug causes, error messages, audit findings, timings, byte/token counts, and thresholds.\n"
-        "- **Architectural & Design Decisions**: chosen approach, rationale (why), and rejected alternatives.\n"
-        "- **Exact Files & Symbols Modified / Verified**: full paths, function/class/constant names, and concrete before -> after behavior.\n"
+        "- **Architectural & Design Decisions**: chosen approach, rationale (why), and rejected alternatives; tag each item as `[IMPLEMENTED]` or `[PROPOSED - NOT YET IMPLEMENTED]` based ONLY on actual tool calls (if a prior `[PROPOSED - NOT YET IMPLEMENTED]` item is implemented in new turns, upgrade it to `[IMPLEMENTED]` only—NEVER output both tags on one item).\n"
+        "- **Exact Files & Symbols Modified / Verified**: full paths, exact function/class/constant names, and concrete before -> after behavior (including exact output format strings/markers/contracts changed). ONLY copy symbol names literally present in `Extracted Signals` (`syms=[...]`), `Conversation Excerpts`, or `Prior State Handoff` — NEVER guess, paraphrase, or invent symbol names from memory. ONLY list files/symbols actually modified or verified by tool calls (`edit_file`/`write_file`/`git diff`/test output); NEVER promote planned/discussed ideas here.\n"
         "- **Command, Test & Tool Outcomes**: exact commands run, exit codes, pass/fail counts, and live verification vs unverified items.\n"
-        "- **Open Tasks & Next Steps**: pending work, blockers, or exact next commands."
+        "- **Open Tasks & Next Steps**: pending work, blockers, exact next commands, and ALL `[PROPOSED - NOT YET IMPLEMENTED]` ideas not yet written to code."
+    )
+    grounding_clause = (
+        " Strictly distinguish IMPLEMENTED & VERIFIED changes from PROPOSED/PLANNED ideas; "
+        "never state a feature or edit was implemented unless actual file-edit tool calls or tool outputs confirm it; "
+        "never paraphrase or invent function/class/constant names—copy exact identifiers verbatim from `syms=[...]`, `read_syms=[...]`, or tool calls."
     )
     prior_clean = (prior_summary or "").strip()
     if prior_clean:
+        eff_depth = max(2, int(chain_depth)) if chain_depth is not None else max(2, extract_compact_chain_depth(prior_clean) + 1)
+        if eff_depth > 3:
+            prior_block = consolidate_prior_epoch_state(
+                prior_clean,
+                budget=max(1_200, int(budget * 0.45)),
+                chain_depth=eff_depth,
+            )
+            prior_heading = f"### Prior State Handoff (Consolidated Epochs 1..{eff_depth - 1})"
+            chain_clause = (
+                f" Prior State spans {eff_depth - 1} compacted epochs: fold older completed epochs into a concise "
+                "archived block while keeping active goals, exact paths/symbols (`syms`/`read_syms`), root causes, decisions, and open tasks verbatim."
+            )
+        else:
+            prior_block = prior_clean
+            prior_heading = "### Prior State Handoff"
+            chain_clause = ""
         return (
             "Update the Prior State Handoff with the new turns below into a comprehensive, factual state handoff "
             f"(strictly under {budget} characters). Preserve concrete details (paths, symbols, root causes, metrics, "
             "decisions, and verified command outputs) from Prior State unless completed or superseded in the new turns."
-            f"{skill_clause} Do not invent details.\n\n"
+            f"{skill_clause}{chain_clause}{grounding_clause} Do not invent details.\n\n"
             f"{sections_guide}\n\n"
-            f"### Prior State Handoff\n{prior_clean}\n\n"
+            f"{prior_heading}\n{prior_block}\n\n"
             f"### Extracted Signals (New Turns)\n{det_summary}\n\n"
             f"### Conversation Excerpts (New Turns)\n{transcript}"
         )
@@ -871,7 +1416,7 @@ def build_llm_compaction_prompt(
     return (
         "Summarize this coding conversation segment into a comprehensive, factual state handoff "
         f"(strictly under {budget} characters). Do not over-compress into generic summaries; retain concrete "
-        f"technical facts.{skill_clause} Do not invent details.\n\n"
+        f"technical facts.{skill_clause}{grounding_clause} Do not invent details.\n\n"
         f"{sections_guide}\n\n"
         f"### Extracted Signals\n{det_summary}\n\n"
         f"### Conversation Excerpts\n{transcript}"
@@ -884,12 +1429,13 @@ def build_llm_compaction_pair(
     *,
     budget: int = DEFAULT_COMPACT_SUMMARY_BUDGET,
     single_user_message: bool = False,
+    chain_depth: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair."""
     budget = max(512, int(budget))
     breakdown = measure_contents_breakdown(raw_segment)
     header = (
-        f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} mode=llm "
+        f"[FROSTBYTE_AUTO_COMPACT format={COMPACT_FORMAT_VERSION} mode=llm chain_depth={max(1, int(chain_depth))} "
         f"compacted_messages={len(raw_segment)} raw_chars={breakdown['total_chars']} "
         f"thought_sig_chars={breakdown['thought_signature_chars']}]\n"
     )

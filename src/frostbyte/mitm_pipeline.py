@@ -224,6 +224,7 @@ class MitmPipeline:
         self._tool_desc_lock = threading.Lock()
         self._tool_desc_inflight: set[str] = set()
         self._session_tool_desc_snapshots: dict[str, dict[str, str]] = {}
+        self._session_cache_snap: dict[str, dict[str, Any]] = {}
         self._prev_ctx_snap: dict[str, Any] | None = None
         self._prev_codex_ctx_snap: dict[str, Any] | None = None
         self._refresh_shaping_config(force=True)
@@ -302,6 +303,9 @@ class MitmPipeline:
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
         self.restart_compact = bool(cfg.get("restart_compact", True))
         self.restart_compact_min_idle_sec = float(cfg.get("restart_compact_min_idle_sec", 240))
+        self.verify_compact = bool(cfg.get("verify_compact", True))
+        self.verify_compact_min_chars = int(cfg.get("verify_compact_min_chars", 40_000))
+        self.verify_compact_min_messages = int(cfg.get("verify_compact_min_messages", 12))
         self.prune_idle_skills = bool(cfg.get("prune_idle_skills", True))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
@@ -344,7 +348,7 @@ class MitmPipeline:
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
-        self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", True))
+        self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", False))
         self.codex_chain_reset_enabled = bool(cfg.get("codex_chain_reset_enabled", True))
         self.codex_chain_reset_token_threshold = max(
             20_000, int(cfg.get("codex_chain_reset_token_threshold", 120_000))
@@ -847,6 +851,7 @@ class MitmPipeline:
                 gen_cfg_post_guard["thinking_level"] != gen_cfg_before["thinking_level"]
                 or gen_cfg_post_guard["thinking_budget"] != gen_cfg_before["thinking_budget"]
             )
+            idle_seconds: float | None = None
             if is_checkpoint:
                 if model_forced:
                     self._debug_req(
@@ -1117,6 +1122,7 @@ class MitmPipeline:
             if session_pin_key
             else ""
         )
+        idle_seconds: float | None = None
         if is_checkpoint:
             rewritten_applied = False
             record_compaction_epoch(self._mitm_dir.parent / "cache")
@@ -1301,6 +1307,9 @@ class MitmPipeline:
                     idle_compact_min_chars=self.idle_compact_min_chars,
                     restart_compact=restart_triggered,
                     prune_idle_skills=self.prune_idle_skills,
+                    verify_compact=self.verify_compact,
+                    verify_compact_min_chars=self.verify_compact_min_chars,
+                    verify_compact_min_messages=self.verify_compact_min_messages,
                 )
             if result.get("idle_compacted") and idle_seconds is not None:
                 self._debug_req(method, host, path, f"IDLE-COMPACT triggered idle={idle_seconds:.0f}s ttl={self.idle_compact_ttl_sec:.0f}s")
@@ -1311,6 +1320,13 @@ class MitmPipeline:
                     host,
                     path,
                     f"RESTART-COMPACT triggered idle={idle_desc} min_chars={self.idle_compact_min_chars}",
+                )
+            elif result.get("verify_compacted"):
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"VERIFY-COMPACT triggered boundary={result.get('compact_boundary')} depth={result.get('compact_chain_depth', 1)}",
                 )
             rewritten_applied = not result.get("skipped")
             if codex_meta is not None and session_pin_key and codex_incremental:
@@ -1440,6 +1456,7 @@ class MitmPipeline:
                         model=self.compact_llm_model,
                         budget=self.compact_summary_budget,
                         single_user_message=(int(result.get("compact_pair_len", 2)) == 1),
+                        chain_depth=int(result.get("compact_chain_depth") or 1),
                     )
                     if llm_res is not None:
                         llm_pair, llm_stats = llm_res
@@ -1574,6 +1591,15 @@ class MitmPipeline:
                 out_body = serialize_codex_request(wrapper, codex_meta) if codex_meta is not None else body
             outcome.rewritten_text = json.dumps(out_body, ensure_ascii=False, separators=(",", ":"))
 
+        msg_hashes: list[str] = []
+        if not is_helper and not is_checkpoint and session_key and isinstance(wrapper.get("contents"), list):
+            for _m in wrapper["contents"]:
+                try:
+                    _m_raw = json.dumps(_m, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                except Exception:
+                    _m_raw = str(_m)
+                msg_hashes.append(hashlib.sha256(_m_raw.encode("utf-8", errors="replace")).hexdigest()[:16])
+
         rewrite_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
         outcome.metadata["frostbyte_req"] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1615,6 +1641,8 @@ class MitmPipeline:
             "thought_signature_chars": breakdown["thought_signature_chars"],
             "thought_signature_count": breakdown["thought_signature_count"],
             "context_config_hash": context_config_hash,
+            "idle_seconds": idle_seconds,
+            "msg_hashes": msg_hashes,
             **context_parts,
             **cache_events,
             "start_mono": time.monotonic(),
@@ -1790,6 +1818,77 @@ class MitmPipeline:
             self._strip_disabled_reason = f"upstream 400 on stripped prompt ({req_meta.get('stripped_ids', [])[:4]})"
             self._debug_req(method, host, path, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
 
+        cache_drop_reason = ""
+        if (
+            status_code == 200
+            and not req_meta.get("is_helper")
+            and not req_meta.get("is_checkpoint")
+            and not req_meta.get("is_prewarm")
+            and req_meta.get("session_key")
+        ):
+            skey = str(req_meta["session_key"])
+            prev_snap = self._session_cache_snap.get(skey)
+            curr_ct = int(usage.get("cached_tokens") or 0)
+            curr_hashes = list(req_meta.get("msg_hashes") or [])
+            idle_sec = req_meta.get("idle_seconds")
+            prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
+            if (
+                prev_snap is not None
+                and prev_ct > 0
+                and (curr_ct == 0 or (prev_ct >= 10_000 and curr_ct < int(prev_ct * 0.7)))
+                and (idle_sec is None or float(idle_sec) < float(self.idle_compact_ttl_sec))
+            ):
+                if req_meta.get("sys_hash") != prev_snap.get("sys_hash"):
+                    cache_drop_reason = "system_changed"
+                elif req_meta.get("tools_hash") != prev_snap.get("tools_hash"):
+                    cache_drop_reason = "tools_changed"
+                elif req_meta.get("gen_hash") != prev_snap.get("gen_hash"):
+                    cache_drop_reason = "generationConfig_changed"
+                elif req_meta.get("compact_new_epoch"):
+                    cache_drop_reason = "compact_new_epoch"
+                elif req_meta.get("compact_boundary") != prev_snap.get("compact_boundary"):
+                    cache_drop_reason = "compact_boundary_changed"
+                else:
+                    prev_hashes = list(prev_snap.get("msg_hashes") or [])
+                    if len(curr_hashes) < len(prev_hashes):
+                        cache_drop_reason = f"messages_shrunk({len(prev_hashes)}->{len(curr_hashes)})"
+                    else:
+                        mismatch_idx = next(
+                            (
+                                idx
+                                for idx in range(min(len(prev_hashes), len(curr_hashes)))
+                                if prev_hashes[idx] != curr_hashes[idx]
+                            ),
+                            None,
+                        )
+                        prefix_limit = (
+                            len(prev_hashes)
+                            if len(curr_hashes) > len(prev_hashes)
+                            else max(0, len(prev_hashes) - 1)
+                        )
+                        if mismatch_idx is not None and mismatch_idx < prefix_limit:
+                            cache_drop_reason = f"msg[{mismatch_idx}]_changed"
+                        else:
+                            cache_drop_reason = "upstream_eviction"
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"CACHE-DROP-DIFF sess={req_meta.get('session_id') or '-'} "
+                    f"reason={cache_drop_reason} prev_ct={prev_ct} curr_ct={curr_ct} "
+                    f"pt={usage.get('prompt_tokens')} idle={idle_sec}",
+                )
+            self._session_cache_snap[skey] = {
+                "sys_hash": req_meta.get("sys_hash"),
+                "tools_hash": req_meta.get("tools_hash"),
+                "gen_hash": req_meta.get("gen_hash"),
+                "compact_boundary": req_meta.get("compact_boundary"),
+                "msg_hashes": curr_hashes,
+                "cached_tokens": curr_ct,
+            }
+            if len(self._session_cache_snap) > 64:
+                self._session_cache_snap.pop(next(iter(self._session_cache_snap)))
+
         entry = {
             "ts": req_meta["ts"],
             "host": req_meta["host"],
@@ -1816,6 +1915,7 @@ class MitmPipeline:
             "thought_signature_chars": int(req_meta.get("thought_signature_chars", 0)),
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],
+            "cache_drop_reason": cache_drop_reason or None,
             **{k: req_meta.get(k) for k in (
                 "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
             )},
@@ -1948,6 +2048,7 @@ class MitmPipeline:
         single_user_message: bool = False,
         raw_segment: list | None = None,
         prior_summary: str | None = None,
+        chain_depth: int = 1,
     ) -> tuple[list, dict] | None:
         """Run fast LLM compaction inline before forwarding so the epoch prefix never mutates post-cache."""
         if self.rewriter.compact_store is None:
@@ -1968,6 +2069,7 @@ class MitmPipeline:
                 prior_summary=prior_summary,
                 raw_segment=full_segment,
                 prune_idle_skills=self.prune_idle_skills,
+                chain_depth=chain_depth,
             )
             url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
             gen_cfg: dict[str, Any] = {"maxOutputTokens": max(768, budget // 2)}
@@ -2057,6 +2159,7 @@ class MitmPipeline:
                     full_segment,
                     budget=budget,
                     single_user_message=single_user_message,
+                    chain_depth=chain_depth,
                 )
                 self.rewriter.compact_store.put(
                     epoch_key,

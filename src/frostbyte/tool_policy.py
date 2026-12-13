@@ -9,7 +9,14 @@ from typing import Any
 FILE_READ_TOOLS = frozenset({"view_file", "read_file", "open_file", "sqz_read_file"})
 MITM_READ_TOOLS = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
 WRITE_TOOLS = frozenset(
-    {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"}
+    {
+        "write_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "fb_apply_edits",
+    }
 )
 DISCOVERY_TOOLS = frozenset(
     {"grep_search", "find_by_name", "list_dir", "search_code", "sqz_grep", "sqz_list_dir"}

@@ -566,12 +566,12 @@ class TestSelectKeyLines(unittest.TestCase):
         self.assertEqual(out_safe[0]["parts"][0]["functionCall"]["args"]["Content"], long_content)
         self.assertLessEqual(len(out_safe[0]["parts"][2]["functionCall"]["args"]["Arguments"]["code"]), 260)
 
-        # Tier='all': condenses Target & Replacement with semantic anchor as well
+        # Tier='all': condenses Target & Replacement into semantic diff summary
         out_all, _, _ = summarize_segment(seg, call_arg_budget=260, call_arg_tier="all")
         fc_edit_all = out_all[0]["parts"][1]["functionCall"]
-        self.assertIn("[frostbyte: condensed path=app.py", fc_edit_all["args"]["Target"])
-        self.assertLessEqual(len(fc_edit_all["args"]["Target"]), 400)
-        self.assertLessEqual(len(fc_edit_all["args"]["Replacement"]), 400)
+        self.assertEqual(fc_edit_all["args"]["Target"], "[see diff summary in Replacement]")
+        self.assertIn("[frostbyte: diff path=app.py", fc_edit_all["args"]["Replacement"])
+        self.assertLessEqual(len(fc_edit_all["args"]["Replacement"]), 650)
         self.assertIn("AssertionError", fc_edit_all["args"]["Replacement"])
 
         # Tier='off' or call_arg_budget=0 disables condensation
@@ -922,6 +922,8 @@ class TestAutoCompactV2(unittest.TestCase):
         self.assertIn("Conversation Excerpts", prompt)
         self.assertIn("Root Causes, Findings & Metrics", prompt)
         self.assertIn("Exact Files & Symbols Modified / Verified", prompt)
+        self.assertIn("[IMPLEMENTED]", prompt)
+        self.assertIn("[PROPOSED - NOT YET IMPLEMENTED]", prompt)
         self.assertIn("HEAD_MARKER", prompt)
         self.assertIn("TAIL_VERIFICATION_MARKER", prompt)
         prior_prompt = build_llm_compaction_prompt(seg, budget=8_000, prior_summary="Old verified facts.")
@@ -3943,6 +3945,381 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertFalse(res2["compact_fresh"])
             self.assertEqual(res2["compact_boundary"], res1["compact_boundary"])
             self.assertLess(elapsed_ms, 500.0)
+
+
+class TestSmartTailCondensation(unittest.TestCase):
+    def test_structural_json_compression_preserves_head_tail_and_anomalies(self) -> None:
+        from frostbyte.tail_condenser import _summarize_part
+
+        items = [{"path": f"src/file_{i}.py", "line": i, "status": "ok"} for i in range(30)]
+        items[14] = {"path": "src/broken.py", "line": 42, "status": "error: syntax"}
+        part = {
+            "functionResponse": {
+                "name": "grep_search",
+                "response": {"output": json.dumps(items)},
+            }
+        }
+        out = _summarize_part(
+            part,
+            text_threshold=400,
+            response_budget=800,
+            condense_fn=lambda t, b: t[:b],
+        )
+        rendered = out["functionResponse"]["response"]["output"]
+        self.assertIn("_frostbyte_omitted", rendered)
+        self.assertIn("src/file_0.py", rendered)
+        self.assertIn("src/broken.py", rendered)
+        self.assertIn("src/file_29.py", rendered)
+
+    def test_semantic_edit_diff_summary_for_target_replacement_pair(self) -> None:
+        from frostbyte.tail_condenser import _condense_call_args
+
+        target = "\n".join([f"line_{i} = {i}" for i in range(25)])
+        replacement = "\n".join([f"line_{i} = {i}" if i != 12 else "line_12 = 999  # fixed" for i in range(25)])
+        args = {
+            "Path": "D:/repo/app.py",
+            "Target": target,
+            "Replacement": replacement,
+        }
+        new_args, changed = _condense_call_args(
+            args,
+            budget=200,
+            condense_fn=lambda t, b: t[:b],
+            tier="all",
+        )
+        self.assertTrue(changed)
+        self.assertEqual(new_args["Target"], "[see diff summary in Replacement]")
+        self.assertIn("[frostbyte: diff path=app.py -1/+1L]", new_args["Replacement"])
+        self.assertIn("+line_12 = 999  # fixed", new_args["Replacement"])
+
+    def test_failed_attempt_traceback_folding_keeps_error_signature(self) -> None:
+        from frostbyte.tail_condenser import _summarize_part
+
+        frames = "\n".join([f'  File "src/mod_{i}.py", line {10 + i}, in fn_{i}\n    call_{i}()' for i in range(15)])
+        tb = (
+            "Command exited with code 1.\n"
+            "Duration: 3s\n"
+            "Traceback (most recent call last):\n"
+            f"{frames}\n"
+            "AssertionError: expected 200 != 500\n"
+            "FAILED tests/test_api.py::test_health - AssertionError\n"
+        )
+        part = {
+            "functionResponse": {
+                "name": "run_command",
+                "response": {"output": tb},
+            }
+        }
+        out = _summarize_part(
+            part,
+            text_threshold=400,
+            response_budget=600,
+            condense_fn=lambda t, b: t[:b],
+        )
+        rendered = out["functionResponse"]["response"]["output"]
+        self.assertIn("Command exited with code 1.", rendered)
+        self.assertIn("traceback/log lines folded", rendered)
+        self.assertIn("AssertionError: expected 200 != 500", rendered)
+        self.assertIn("FAILED tests/test_api.py::test_health", rendered)
+
+    def test_compaction_preserves_exact_defined_symbols_across_edits(self) -> None:
+        from frostbyte.epoch_compactor import build_compaction_pair, build_llm_compaction_prompt
+
+        seg = [
+            {"role": "user", "parts": [{"text": "Implement JSON compression and diff summary"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": "src/frostbyte/tail_condenser.py",
+                                "Replacement": (
+                                    "# header comment\n"
+                                    "def _make_edit_diff_summary(target, replacement):\n"
+                                    "    return ''\n"
+                                    "def _compress_json_list(items):\n"
+                                    "    return items\n"
+                                    "# footer\n"
+                                ),
+                            },
+                        }
+                    },
+                    {
+                        "functionCall": {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": "src/frostbyte/tail_condenser.py",
+                                "Edits": [
+                                    {
+                                        "Target": "old",
+                                        "Replacement": (
+                                            "class Helper:\n"
+                                            "    def _fold_traceback_or_logs(self, text):\n"
+                                            "        return text\n"
+                                        ),
+                                    }
+                                ],
+                            },
+                        }
+                    },
+                ],
+            },
+            {"role": "user", "parts": [{"text": "ok"}]},
+            {"role": "model", "parts": [{"text": "done"}]},
+        ]
+        pair, _ = build_compaction_pair(seg, budget=4000)
+        det_text = pair[0]["parts"][0]["text"]
+        self.assertIn("syms=[_make_edit_diff_summary, _compress_json_list, Helper, _fold_traceback_or_logs]", det_text)
+
+        prompt = build_llm_compaction_prompt(seg, budget=8000)
+        self.assertIn("syms=[_make_edit_diff_summary, _compress_json_list, Helper, _fold_traceback_or_logs]", prompt)
+        self.assertIn("NEVER guess, paraphrase, or invent symbol names", prompt)
+        self.assertIn("NEVER output both tags on one item", prompt)
+
+    def test_compaction_extracts_symbols_from_mcp_fb_apply_edits(self) -> None:
+        from frostbyte.epoch_compactor import build_compaction_pair
+
+        seg = [
+            {"role": "user", "parts": [{"text": "Edit two files via fb_apply_edits"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_apply_edits",
+                                "Arguments": {
+                                    "edits": [
+                                        {
+                                            "path": "src/a.py",
+                                            "target": "old_a",
+                                            "replacement": "def helper_a():\n    return 1\n",
+                                        },
+                                        {
+                                            "path": "src/b.py",
+                                            "target": "old_b",
+                                            "replacement": "class HelperB:\n    def run(self):\n        pass\n",
+                                        },
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                ],
+            },
+            {"role": "user", "parts": [{"text": "ok"}]},
+            {"role": "model", "parts": [{"text": "done"}]},
+        ]
+        pair, _ = build_compaction_pair(seg, budget=4000)
+        det_text = pair[0]["parts"][0]["text"]
+        self.assertIn("`src/a.py` (fb_apply_edits", det_text)
+        self.assertIn("syms=[helper_a]", det_text)
+        self.assertIn("`src/b.py` (fb_apply_edits", det_text)
+        self.assertIn("syms=[HelperB, run]", det_text)
+
+    def test_compaction_extracts_read_symbol_map(self) -> None:
+        from frostbyte.epoch_compactor import build_compaction_pair, build_llm_compaction_prompt
+
+        seg = [
+            {"role": "user", "parts": [{"text": "Inspect symbols before editing"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/core.py"}}},
+                    {
+                        "functionCall": {
+                            "id": "r2",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_batch_search",
+                                "Arguments": {"queries": ["_compact_gate"]},
+                            },
+                        }
+                    },
+                    {
+                        "functionCall": {
+                            "id": "r3",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "codebase-memory",
+                                "ToolName": "get_file_outline",
+                                "Arguments": {"file_path": "src/graph.py"},
+                            },
+                        }
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "r1",
+                            "name": "read_file",
+                            "response": {
+                                "output": "Showing lines 1-20\n1: class CoreEngine:\n2:     def run_loop(self):\n3:         pass\n"
+                            },
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "id": "r2",
+                            "name": "call_mcp_tool",
+                            "response": {
+                                "output": "src/mitm_summarizer.py:1451:def _compact_gate(delta_msgs: int, span_chars: int) -> bool:\n"
+                            },
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "id": "r3",
+                            "name": "call_mcp_tool",
+                            "response": {
+                                "output": "[frostbyte outline: src/graph.py (3 symbols)]\nclass | GraphStore\nmethod | GraphStore.query\n"
+                            },
+                        }
+                    },
+                ],
+            },
+            {"role": "model", "parts": [{"text": "Read core and outline."}]},
+        ]
+        pair, _ = build_compaction_pair(seg, budget=4_000)
+        det_text = pair[0]["parts"][0]["text"]
+        self.assertIn("`src/core.py` (read_syms=[CoreEngine, run_loop])", det_text)
+        self.assertIn("`src/mitm_summarizer.py` (read_syms=[_compact_gate])", det_text)
+        self.assertIn("`src/graph.py` (read_syms=[GraphStore, GraphStore.query])", det_text)
+
+        prompt = build_llm_compaction_prompt(seg, budget=8_000)
+        self.assertIn("read_syms=[CoreEngine, run_loop]", prompt)
+        self.assertIn("`read_syms=[...]`", prompt)
+
+    def test_recursive_epoch_chaining_consolidates_when_depth_exceeds_3(self) -> None:
+        from frostbyte.epoch_compactor import (
+            build_compaction_pair,
+            build_llm_compaction_pair,
+            build_llm_compaction_prompt,
+            extract_compact_chain_depth,
+        )
+
+        # Simulate a prior summary already at chain_depth=3 with repeated edits & noisy commands
+        prior_epoch3 = (
+            "[FROSTBYTE_AUTO_COMPACT format=v2.1 mode=llm chain_depth=3 compacted_messages=120 raw_chars=400000 thought_sig_chars=80000]\n"
+            "## User Goals & Constraints\n"
+            "- Root Goal: Stabilize prefix cache and context compaction.\n"
+            "- Mid Goal: Check JSON list folding.\n"
+            "- Latest Goal: Verify verification-gated micro-compaction.\n"
+            "## Exact Files & Symbols Modified / Verified\n"
+            "- `src/frostbyte/epoch_compactor.py` (edit_file, 10L/400B sha256:11111111 syms=[old_sym])\n"
+            "- `src/frostbyte/epoch_compactor.py` (edit_file, 20L/900B sha256:22222222 syms=[new_sym])\n"
+            "## Architectural & Design Decisions\n"
+            "- Keep epoch boundaries balanced `[IMPLEMENTED]`.\n"
+            "## Command, Test & Tool Outcomes\n"
+            "- `pytest -k old1` -> failed\n"
+            "- `pytest -k old2` -> passed\n"
+            "## Open Tasks & Next Steps\n"
+            "- Run full regression suite.\n"
+        )
+        self.assertEqual(extract_compact_chain_depth(prior_epoch3), 3)
+
+        new_seg = [
+            {"role": "user", "parts": [{"text": "Finish remaining checks"}]},
+            {"role": "model", "parts": [{"text": "All remaining checks passed."}]},
+        ]
+        pair, _ = build_compaction_pair(new_seg, budget=4_000, prior_summary=prior_epoch3)
+        det_text = pair[0]["parts"][0]["text"]
+        self.assertIn("chain_depth=4", det_text)
+        self.assertIn("## Consolidated Epoch Archive (epochs 1..3)", det_text)
+        # Deduplicated file entry retains latest sha256:22222222 and merges old_sym + new_sym
+        self.assertIn("sha256:22222222", det_text)
+        self.assertNotIn("sha256:11111111", det_text)
+        self.assertIn("old_sym", det_text)
+        self.assertIn("new_sym", det_text)
+
+        prompt = build_llm_compaction_prompt(new_seg, budget=6_000, prior_summary=prior_epoch3)
+        self.assertIn("### Prior State Handoff (Consolidated Epochs 1..3)", prompt)
+        self.assertIn("spans 3 compacted epochs", prompt)
+
+        llm_pair, _ = build_llm_compaction_pair("Final summary", new_seg, budget=4_000, chain_depth=4)
+        self.assertIn("chain_depth=4", llm_pair[0]["parts"][0]["text"])
+
+    def test_verification_gated_micro_compaction(self) -> None:
+        from frostbyte.epoch_compactor import detect_verified_success_in_tail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                compact_store=FrozenPrefixStore(Path(tmp) / "compact.json"),
+                tail_keep=4,
+                min_messages=8,
+                min_chars=4_000,
+                extend_min=10,
+                extend_min_chars=20_000,
+                extend_force_chars=50_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            # Build a single-turn debugging loop (~55k chars total, well below 160k compact_min_chars)
+            # ending with a passing pytest run after earlier failures.
+            hist: list[dict] = [
+                {"role": "user", "parts": [{"text": "Fix the parser bug and run pytest"}]},
+            ]
+            for i in range(4):
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"e{i}", "name": "edit_file", "args": {"Path": "parser.py", "Target": "x", "Replacement": f"def fix_{i}():\n    return {i}\n"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"e{i}", "name": "edit_file", "response": {"output": "Applied edit\n" + ("diff line\n" * 600)}}}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"t{i}", "name": "run_command", "args": {"CommandLine": "python -m pytest tests/test_parser.py -q"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"t{i}", "name": "run_command", "response": {"output": "FAILED tests/test_parser.py::test_edge - AssertionError\n" + ("traceback line\n" * 500)}}}]})
+            # Final passing verification turn
+            hist.append({"role": "model", "parts": [{"functionCall": {"id": "pass1", "name": "run_command", "args": {"CommandLine": "python -m pytest tests/test_parser.py -q"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "pass1", "name": "run_command", "response": {"output": "Command exited with code 0.\n12 passed in 0.42s\n"}}}]})
+
+            vinfo = detect_verified_success_in_tail(hist)
+            self.assertIsNotNone(vinfo)
+            self.assertGreaterEqual(int(vinfo["prior_failures"]), 1)
+
+            # With verify_compact=False, 55k < compact_min_chars=160k so no compaction happens
+            res_off = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_v_off",
+                compact_min_messages=40,
+                compact_min_chars=160_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+                verify_compact=False,
+            )
+            self.assertFalse(res_off["compacted"])
+
+            # With verify_compact=True, micro-compaction fires at verified pass boundary,
+            # keeping the passing test call + response verbatim in the tail!
+            res_on = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_v_on",
+                compact_min_messages=40,
+                compact_min_chars=160_000,
+                compact_summary_budget=4_000,
+                compact_keep_recent_turns=2,
+                verify_compact=True,
+                verify_compact_min_chars=30_000,
+                verify_compact_min_messages=10,
+            )
+            self.assertTrue(res_on["compacted"])
+            self.assertTrue(res_on.get("verify_compacted"))
+            self.assertEqual(res_on["contents"][-2:], hist[-2:])
+            self.assertIn("syms=[fix_0, fix_1, fix_2, fix_3]", res_on["contents"][0]["parts"][0]["text"])
+
+            # If a subsequent command fails after the pass, detect_verified_success_in_tail returns None
+            hist_fail_after = list(hist) + [
+                {"role": "model", "parts": [{"functionCall": {"id": "f_after", "name": "run_command", "args": {"CommandLine": "python -m pytest -q"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "f_after", "name": "run_command", "response": {"output": "Command exited with code 1.\n1 failed\n"}}}]},
+            ]
+            self.assertIsNone(detect_verified_success_in_tail(hist_fail_after))
 
 
 if __name__ == "__main__":
