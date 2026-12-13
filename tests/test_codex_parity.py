@@ -604,6 +604,8 @@ def test_codex_idle_compact_tracks_session_across_incremental_chain_and_restart(
 
     mitm_dir = tmp_path / "mitm"
     pipe = MitmPipeline(mitm_dir)
+    pipe.auto_compact = True
+    pipe.compactor_priority = "frostbyte_first"
     pipe.idle_compact_ttl_sec = 660.0
     pipe.idle_compact_min_chars = 2_000
     pipe.compact_min_messages = 100
@@ -674,6 +676,8 @@ def test_codex_idle_compact_tracks_session_across_incremental_chain_and_restart(
 
     # Simulate proxy restart + 15 min idle elapsed before Codex full-history reconnect
     pipe2 = MitmPipeline(mitm_dir)
+    pipe2.auto_compact = True
+    pipe2.compactor_priority = "frostbyte_first"
     pipe2.idle_compact_ttl_sec = 660.0
     pipe2.idle_compact_min_chars = 2_000
     pipe2.compact_min_messages = 100
@@ -725,6 +729,8 @@ def test_codex_idle_compact_tracks_session_via_prompt_cache_key(tmp_path: Path) 
 
     mitm_dir = tmp_path / "mitm"
     pipe = MitmPipeline(mitm_dir)
+    pipe.auto_compact = True
+    pipe.compactor_priority = "frostbyte_first"
     pipe.idle_compact_ttl_sec = 660.0
     pipe.idle_compact_min_chars = 2_000
     pipe.compact_min_messages = 100
@@ -837,6 +843,8 @@ def test_codex_ws_prewarm_does_not_reset_idle_or_mark_reconnect_incremental(tmp_
     from frostbyte.mitm_pipeline import MitmPipeline
 
     pipe = MitmPipeline(tmp_path / "mitm")
+    pipe.auto_compact = True
+    pipe.compactor_priority = "frostbyte_first"
     pipe.externalize_large_responses = True
     pipe.idle_compact_ttl_sec = 660.0
     pipe.idle_compact_min_chars = 2_000

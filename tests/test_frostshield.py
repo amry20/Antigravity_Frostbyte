@@ -1,0 +1,437 @@
+"""Focused unit tests for FrostShield (Pre-Slimmer, Truth Anchor, Arg Vault, Auto-Slice)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+
+class TestFrostShield(unittest.TestCase):
+    def test_session_truth_tracks_writes_reads_commands_and_mcp_unwrap(self) -> None:
+        from frostbyte.session_truth import SessionTruthTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionTruthTracker(Path(tmp) / "session_truth.json")
+            contents = [
+                {"role": "user", "parts": [{"text": "Fix dashboard.py and run pytest"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "c1",
+                                "name": "read_file",
+                                "args": {"Path": "src/frostbyte/hook.py"},
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "id": "c2",
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "frostbyte",
+                                    "ToolName": "fb_apply_edits",
+                                    "Arguments": {"edits": [{"path": "src/frostbyte/dashboard.py"}]},
+                                },
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "id": "c3",
+                                "name": "run_command",
+                                "args": {"CommandLine": "python -m pytest -q"},
+                            }
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": "ok"}}},
+                        {
+                            "functionResponse": {
+                                "id": "c2",
+                                "name": "call_mcp_tool",
+                                "response": {"output": "Applied 1 edit"},
+                            }
+                        },
+                        {
+                            "functionResponse": {
+                                "id": "c3",
+                                "name": "run_command",
+                                "response": {"output": "328 passed in 19.2s\nCommand exited with code 0"},
+                            }
+                        },
+                    ],
+                },
+            ]
+            entry = store.observe_request("sess-1", contents)
+            self.assertIn("src/frostbyte/dashboard.py", entry["verified_writes"])
+            self.assertIn("src/frostbyte/hook.py", entry["read_only_files"])
+            self.assertEqual(len(entry["recent_commands"]), 1)
+            self.assertTrue(entry["recent_commands"][0]["ok"])
+
+            anchor = store.render_anchor_block("sess-1")
+            self.assertIn("<frostbyte_verified_ground_truth>", anchor)
+            self.assertIn("src/frostbyte/dashboard.py", anchor)
+            self.assertIn("[READ_ONLY] src/frostbyte/hook.py", anchor)
+            self.assertIn("[CMD_OK]", anchor)
+
+            # Persistence across reload
+            reloaded = SessionTruthTracker(Path(tmp) / "session_truth.json")
+            self.assertIn("src/frostbyte/dashboard.py", reloaded.render_anchor_block("sess-1"))
+
+    def test_slim_checkpoint_contents_preserves_tail_and_valid_pairs(self) -> None:
+        from frostbyte.generation_shaper import slim_checkpoint_contents
+
+        contents: list[dict] = []
+        big_arg = "x = 1\n" * 1200
+        big_resp = "line ok\n" * 1200
+        for i in range(14):
+            contents.append({"role": "user", "parts": [{"text": f"Step {i}"}]})
+            contents.append(
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": "internal thought " * 40},
+                        {
+                            "functionCall": {"id": f"fc_{i}", "name": "write_to_file", "args": {"CodeContent": big_arg}},
+                            "thoughtSignature": "sig_" + ("A" * 500),
+                        },
+                    ],
+                }
+            )
+            contents.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": f"fc_{i}", "name": "write_to_file", "response": {"output": big_resp}}}
+                    ],
+                }
+            )
+        contents.append(
+            {
+                "role": "user",
+                "parts": [{"text": "Write a continuation summary.\nWrap your response in <summary></summary> tags."}],
+            }
+        )
+
+        res = slim_checkpoint_contents(
+            contents,
+            preslim_enabled=True,
+            keep_tail_msgs=8,
+            min_chars=25_000,
+            ground_truth_block="<frostbyte_verified_ground_truth>\nVERIFIED_WRITES:\n  - a.py\n</frostbyte_verified_ground_truth>",
+        )
+        self.assertTrue(res["slimmed"])
+        self.assertTrue(res["ground_truth_injected"])
+        self.assertGreater(res["saved_chars"], res["raw_chars"] * 0.5)
+        out = res["contents"]
+        self.assertIn("<frostbyte_verified_ground_truth>", out[-1]["parts"][0]["text"])
+        # Active tail preserves full un-condensed args & responses while stripping thoughtSignatures for Flash-Lite
+        tail_fc_args = [
+            p["functionCall"]["args"].get("CodeContent", "")
+            for m in out[-8:-1]
+            for p in (m.get("parts") or [])
+            if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)
+        ]
+        self.assertTrue(any(len(a) > 2000 for a in tail_fc_args))
+        # Old prefix tool args are condensed and all thoughtSignatures are stripped
+        old_fc_args = [
+            p["functionCall"]["args"].get("CodeContent", "")
+            for m in out[:3]
+            for p in (m.get("parts") or [])
+            if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)
+        ]
+        self.assertTrue(all(len(a) < 500 for a in old_fc_args))
+
+    def test_archive_frozen_tool_args_archives_unsigned_only_and_respects_tail(self) -> None:
+        from frostbyte.context_store import ContextStore
+        from frostbyte.tail_condenser import archive_frozen_tool_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cstore = ContextStore(Path(tmp) / "ctx.sqlite")
+            big_code = "def f():\n    return 42\n" * 200
+            msgs = []
+            # 16 messages total (8 pairs); keep_tail_msgs=8 protects last 8 (indices 8..15)
+            for i in range(8):
+                if i == 2:
+                    # call_mcp_tool wrapping fb_execute (nested Arguments.code)
+                    fc_part: dict = {
+                        "functionCall": {
+                            "id": f"c_{i}",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_execute",
+                                "Arguments": {"language": "python", "code": big_code},
+                            },
+                        }
+                    }
+                elif i == 3:
+                    # call_mcp_tool wrapping fb_apply_edits (nested Arguments.edits)
+                    fc_part = {
+                        "functionCall": {
+                            "id": f"c_{i}",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_apply_edits",
+                                "Arguments": {
+                                    "edits": [{"path": "src/a.py", "target": big_code, "replacement": "pass"}]
+                                },
+                            },
+                        }
+                    }
+                else:
+                    fc_part = {
+                        "functionCall": {
+                            "id": f"c_{i}",
+                            "name": "write_to_file",
+                            "args": {"TargetFile": f"f{i}.py", "CodeContent": big_code},
+                        }
+                    }
+                if i == 1:
+                    # Signed Gemini functionCall must NEVER be mutated
+                    fc_part["thoughtSignature"] = "signed_bytes"
+                msgs.append({"role": "model", "parts": [fc_part]})
+                fr_resp = (
+                    {"isError": True, "output": "syntax error"}
+                    if i == 4
+                    else {"output": "ok"}
+                )
+                msgs.append(
+                    {
+                        "role": "user",
+                        "parts": [{"functionResponse": {"id": f"c_{i}", "name": fc_part["functionCall"]["name"], "response": fr_resp}}],
+                    }
+                )
+
+            out, cnt, saved = archive_frozen_tool_args(
+                msgs,
+                context_store=cstore,
+                min_chars=1500,
+                keep_tail_msgs=8,
+                total_messages=len(msgs),
+                msg_offset=0,
+            )
+            # Archived: i=0 (idx 0), i=2 (idx 4, nested Arguments.code), i=3 (idx 6, nested Arguments.edits)
+            # Untouched: i=1 (signed), i=4 (idx 8 in tail AND errored), i=5..7 (in tail)
+            self.assertEqual(cnt, 3)
+            self.assertGreater(saved, 2400)
+            self.assertIn("[frostbyte: archived in ContextStore source_id=", out[0]["parts"][0]["functionCall"]["args"]["CodeContent"])
+            self.assertEqual(out[2]["parts"][0]["functionCall"]["args"]["CodeContent"], big_code)
+            self.assertIn("[frostbyte: archived in ContextStore source_id=", out[4]["parts"][0]["functionCall"]["args"]["Arguments"]["code"])
+            self.assertIn("[frostbyte: archived in ContextStore source_id=", out[6]["parts"][0]["functionCall"]["args"]["Arguments"]["edits"][0]["target"])
+            self.assertEqual(out[8]["parts"][0]["functionCall"]["args"]["CodeContent"], big_code)
+
+            # Errored call in frozen zone (not in tail) must ALSO stay verbatim
+            err_msgs = [
+                {"role": "model", "parts": [{"functionCall": {"id": "e1", "name": "write_to_file", "args": {"CodeContent": big_code}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "e1", "name": "write_to_file", "response": {"isError": True, "output": "failed"}}}]},
+            ] + [{"role": "user", "parts": [{"text": f"pad {k}"}]} for k in range(10)]
+            err_out, err_cnt, _ = archive_frozen_tool_args(
+                err_msgs, context_store=cstore, min_chars=1500, keep_tail_msgs=8, total_messages=len(err_msgs)
+            )
+            self.assertEqual(err_cnt, 0)
+            self.assertEqual(err_out[0]["parts"][0]["functionCall"]["args"]["CodeContent"], big_code)
+
+    def test_hook_auto_slice_respects_shaping_config_override(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.hook import process_hook_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_py = Path(tmp) / "big.py"
+            big_py.write_text("\n".join(f"x_{i} = {i}" for i in range(260)), encoding="utf-8")
+            mitm_dir = Path(tmp) / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            (mitm_dir / "shaping_config.json").write_text(
+                json.dumps({"frostshield_enabled": True, "frostshield_auto_slice_read": False}),
+                encoding="utf-8",
+            )
+            payload = {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(big_py)}}}
+            cfg = Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            res = process_hook_payload(payload, config=cfg)
+            self.assertEqual(res["decision"], "deny")
+
+            (mitm_dir / "shaping_config.json").write_text(
+                json.dumps({"frostshield_enabled": True, "frostshield_auto_slice_read": True}),
+                encoding="utf-8",
+            )
+            res_on = process_hook_payload(payload, config=cfg)
+            self.assertEqual(res_on["decision"], "allow")
+            self.assertEqual(res_on["overwrite"], {"StartLine": 1, "EndLine": 200})
+
+    def test_100_turn_replay_cache_integrity_checkpoint_compression_and_latency(self) -> None:
+        import asyncio
+        import hashlib
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = MitmPipeline(mitm_dir=Path(tmp))
+            pipe.frostshield_enabled = True
+            pipe.frostshield_checkpoint_preslim = True
+            pipe.frostshield_ground_truth = True
+            pipe.frostshield_archive_tool_args = True
+
+            sys_inst = {"parts": [{"text": "You are a coding assistant.\nConversation ID: conv-replay-100"}]}
+            tools = [{"functionDeclarations": [{"name": "write_to_file"}, {"name": "read_file"}, {"name": "run_command"}]}]
+            contents: list[dict] = []
+            prev_out_hashes: list[str] = []
+            prev_prefix_key = ""
+            rewrite_times_ms: list[float] = []
+            unintended_cache_drops = 0
+            hit_turns = 0
+
+            big_code = "def step():\n    return 1\n" * 180
+            big_resp = "ok row\n" * 300
+
+            for turn in range(100):
+                contents.append({"role": "user", "parts": [{"text": f"Turn {turn}: implement step_{turn}"}]})
+                if turn % 3 == 0:
+                    fc_name, fc_args = "write_to_file", {"TargetFile": f"src/mod_{turn}.py", "CodeContent": big_code}
+                    fr_out = "wrote file ok"
+                elif turn % 3 == 1:
+                    fc_name, fc_args = "read_file", {"Path": f"src/read_{turn}.py"}
+                    fr_out = big_resp
+                else:
+                    fc_name, fc_args = "run_command", {"CommandLine": "python -m pytest -q"}
+                    fr_out = "10 passed in 0.4s\nCommand exited with code 0"
+
+                contents.append(
+                    {
+                        "role": "model",
+                        "parts": [{"functionCall": {"id": f"fc_{turn}", "name": fc_name, "args": fc_args}}],
+                    }
+                )
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [{"functionResponse": {"id": f"fc_{turn}", "name": fc_name, "response": {"output": fr_out}}}],
+                    }
+                )
+                contents.append({"role": "model", "parts": [{"text": f"Completed step {turn}."}]})
+
+                req_payload = {
+                    "model": "gemini-4-hydrogen",
+                    "request": {"systemInstruction": sys_inst, "tools": tools, "contents": contents},
+                }
+                req_res = asyncio.run(
+                    pipe.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        raw_text=json.dumps(req_payload),
+                    )
+                )
+                meta = req_res.metadata["frostbyte_req"]
+                rewrite_times_ms.append(float(meta.get("rewrite_ms") or 0.0))
+                self.assertFalse(meta.get("compacted"))
+
+                out_obj = json.loads(req_res.rewritten_text) if req_res.rewritten_text else req_payload
+                out_contents = out_obj["request"]["contents"]
+                out_hashes = [
+                    hashlib.sha256(json.dumps(m, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+                    for m in out_contents
+                ]
+                # Simulate real Gemini server prefix KV cache: 95% hit if prior prefix stayed byte-identical
+                prefix_match = bool(prev_out_hashes) and out_hashes[: len(prev_out_hashes)] == prev_out_hashes
+                if turn > 0 and prefix_match:
+                    hit_turns += 1
+                prompt_tok = 10_000 + turn * 400
+                cached_tok = int(prompt_tok * 0.95) if prefix_match else 0
+                prev_out_hashes = out_hashes
+
+                res_out = pipe.process_response(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    status_code=200,
+                    headers={"content-type": "application/json"},
+                    raw_content=json.dumps(
+                        {
+                            "response": {
+                                "usageMetadata": {
+                                    "promptTokenCount": prompt_tok,
+                                    "cachedContentTokenCount": cached_tok,
+                                    "candidatesTokenCount": 50,
+                                }
+                            }
+                        }
+                    ).encode("utf-8"),
+                    metadata=req_res.metadata,
+                )
+                if turn > 0 and res_out.usage_entry.get("cache_drop_reason") and not meta.get("prefix_advanced"):
+                    unintended_cache_drops += 1
+                prev_prefix_key = out_hashes[0]
+
+            self.assertTrue(prev_prefix_key)
+            # Zero unintended cache drops on any non-prefix-advance regular turn, and >= 93% prefix-preserving turns
+            self.assertEqual(unintended_cache_drops, 0)
+            self.assertGreaterEqual(hit_turns / 99.0, 0.93)
+            avg_rewrite_ms = sum(rewrite_times_ms) / len(rewrite_times_ms)
+            self.assertLessEqual(avg_rewrite_ms, 200.0)
+
+            # Now issue an Antigravity native checkpoint request over the 400-message history
+            cp_contents = contents + [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "You have been working on the task described above.\n"
+                                "Write a continuation summary.\n"
+                                "Wrap your response in <summary></summary> tags."
+                            )
+                        }
+                    ],
+                }
+            ]
+            self.assertGreaterEqual(len(cp_contents), 100)
+            cp_raw = json.dumps({"model": "gemini-4-hydrogen", "request": {"systemInstruction": sys_inst, "contents": cp_contents}})
+            cp_res = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:generateContent",
+                    raw_text=cp_raw,
+                )
+            )
+            self.assertIsNotNone(cp_res.rewritten_text)
+            assert cp_res.rewritten_text is not None
+            cp_out = json.loads(cp_res.rewritten_text)["request"]["contents"]
+            cp_out_bytes = len(json.dumps(cp_out).encode("utf-8"))
+            cp_raw_bytes = len(json.dumps(cp_contents).encode("utf-8"))
+            compression_ratio = 1.0 - (cp_out_bytes / cp_raw_bytes)
+            self.assertGreaterEqual(compression_ratio, 0.55)
+
+            # 100% valid functionCall <-> functionResponse pairing on remaining messages
+            fc_ids = [
+                p["functionCall"]["id"]
+                for m in cp_out
+                for p in (m.get("parts") or [])
+                if isinstance(p, dict) and isinstance(p.get("functionCall"), dict)
+            ]
+            fr_ids = [
+                p["functionResponse"]["id"]
+                for m in cp_out
+                for p in (m.get("parts") or [])
+                if isinstance(p, dict) and isinstance(p.get("functionResponse"), dict)
+            ]
+            self.assertEqual(fc_ids, fr_ids)
+
+            # Ground truth accurately includes written file + command outcome and distinguishes read-only
+            anchor_text = cp_out[-1]["parts"][0]["text"]
+            self.assertIn("<frostbyte_verified_ground_truth>", anchor_text)
+            self.assertIn("src/mod_99.py", anchor_text)
+            self.assertIn("[CMD_OK]", anchor_text)
+            self.assertNotIn("[VERIFIED_WRITTEN] src/read_", anchor_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

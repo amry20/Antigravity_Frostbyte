@@ -96,8 +96,17 @@ def extract_usage_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None
     total_tokens = _int_or_zero(u.get("totalTokenCount"))
     output_tokens = candidates_tokens + thoughts_tokens
     model_version = resp.get("modelVersion") if isinstance(resp.get("modelVersion"), str) else ""
+    usage_metadata_keys = [str(k) for k in u.keys()] if u else []
+    _std_usage_keys = {
+        "promptTokenCount",
+        "cachedContentTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+        "totalTokenCount",
+    }
+    usage_extra = {str(k): v for k, v in u.items() if k not in _std_usage_keys} if u else {}
 
-    return {
+    out_usage: dict[str, Any] = {
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "candidates_tokens": candidates_tokens,
@@ -109,6 +118,11 @@ def extract_usage_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None
         "has_function_call": has_fc,
         "has_thought_parts": has_thought,
     }
+    if usage_metadata_keys:
+        out_usage["usage_metadata_keys"] = usage_metadata_keys
+    if usage_extra:
+        out_usage["usage_extra"] = usage_extra
+    return out_usage
 
 
 class SSEUsageCollector:
@@ -143,6 +157,8 @@ class SSEUsageCollector:
             "finish_reason": "",
             "has_function_call": False,
             "has_thought_parts": False,
+            "usage_metadata_keys": [],
+            "usage_extra": {},
         }
 
     def _merge(self, item: dict[str, Any] | None) -> None:
@@ -158,6 +174,11 @@ class SSEUsageCollector:
             self.usage["finish_reason"] = item["finish_reason"]
         self.usage["has_function_call"] = self.usage["has_function_call"] or bool(item["has_function_call"])
         self.usage["has_thought_parts"] = self.usage["has_thought_parts"] or bool(item["has_thought_parts"])
+        for uk in item.get("usage_metadata_keys") or []:
+            if uk not in self.usage["usage_metadata_keys"]:
+                self.usage["usage_metadata_keys"].append(uk)
+        if isinstance(item.get("usage_extra"), dict) and item["usage_extra"]:
+            self.usage["usage_extra"].update(item["usage_extra"])
 
     def _consume_text(self, text: str, *, flush: bool = False) -> None:
         self._buf += text

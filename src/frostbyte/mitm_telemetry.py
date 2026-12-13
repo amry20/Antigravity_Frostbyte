@@ -18,6 +18,7 @@ from .generation_shaper import (
     is_native_checkpoint_request,
     load_shaping_config,
     resolve_generate_model_id,
+    rewrite_fetch_config_flags,
     rewrite_native_checkpoint_config,
     save_shaping_config,
     shape_generation_config,

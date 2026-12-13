@@ -81,9 +81,16 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_default, {"decision": "allow"})
 
-            # Guard enabled without StartLine/EndLine: deny with frostbyte read hint
-            res_guard = process_hook_payload(
+            # Default Auto-Slice Read Guard ON: rewrites unbounded read_file to 1..200
+            res_auto = process_hook_payload(
                 payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_auto["decision"], "allow")
+            self.assertEqual(res_auto["overwrite"], {"StartLine": 1, "EndLine": 200})
+
+            # Auto-slice OFF without StartLine/EndLine: deny with frostbyte read hint
+            res_guard = process_hook_payload(
+                payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_auto_slice_read=False)
             )
             self.assertEqual(res_guard["decision"], "deny")
             self.assertIn("frostbyte read", res_guard["reason"])
@@ -126,7 +133,7 @@ class TestHookContract(unittest.TestCase):
                 },
             }
             res_read_file = process_hook_payload(
-                read_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+                read_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_auto_slice_read=False)
             )
             self.assertEqual(res_read_file["decision"], "deny")
             self.assertIn("frostbyte read", res_read_file["reason"])
@@ -385,7 +392,7 @@ class TestHookContract(unittest.TestCase):
 
             res_default = process_hook_payload(
                 payload,
-                config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200),
+                config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_auto_slice_read=False),
             )
             self.assertEqual(res_default["decision"], "deny")
             self.assertIn("codebase-memory-mcp", res_default["reason"])
@@ -397,6 +404,7 @@ class TestHookContract(unittest.TestCase):
                     data_dir=Path(tmp),
                     guard_reads=True,
                     guard_read_max_lines=200,
+                    guard_auto_slice_read=False,
                     prefer_codebase_memory=False,
                 ),
             )

@@ -43,6 +43,7 @@ from .tool_policy import (
 from .tail_condenser import *  # noqa: F401, F403
 from .tail_condenser import (
     _apply_text_block_dedups,
+    archive_frozen_tool_args,
     _condense_call_args,
     _default_condense,
     _dumps,
@@ -174,6 +175,10 @@ class PrefixRewriter:
         min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
         drop_old_thoughts: bool = False,
         condense_fn: Condenser | None = None,
+        context_store: Any = None,
+        archive_tool_args_enabled: bool = False,
+        archive_tool_args_min_chars: int = 1500,
+        archive_tool_args_keep_tail_msgs: int = 32,
     ) -> None:
         self.store = store
         self.compact_store = compact_store
@@ -197,6 +202,12 @@ class PrefixRewriter:
         self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
         self.drop_old_thoughts = bool(drop_old_thoughts)
         self.condense_fn = condense_fn
+        self.context_store = context_store
+        self.archive_tool_args_enabled = bool(archive_tool_args_enabled)
+        self.archive_tool_args_min_chars = max(400, int(archive_tool_args_min_chars))
+        self.archive_tool_args_keep_tail_msgs = max(8, int(archive_tool_args_keep_tail_msgs))
+        self._last_vault_archived = 0
+        self._last_vault_saved = 0
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
         self._model_summary_cache: OrderedDict[str, str] = OrderedDict()
         self._tail_frozen: OrderedDict[tuple[str, int, str], dict[str, Any]] = OrderedDict()
@@ -209,10 +220,26 @@ class PrefixRewriter:
         *,
         msg_offset: int = 0,
         drop_old_thoughts: bool | None = None,
+        total_messages: int = 0,
     ) -> tuple[list[Any], int, int]:
         eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
-        return summarize_segment(
-            messages,
+        self._last_vault_archived = 0
+        self._last_vault_saved = 0
+        work_messages = messages
+        if self.archive_tool_args_enabled and work_messages:
+            work_messages, v_cnt, v_saved = archive_frozen_tool_args(
+                work_messages,
+                context_store=self.context_store,
+                min_chars=self.archive_tool_args_min_chars,
+                keep_tail_msgs=self.archive_tool_args_keep_tail_msgs,
+                total_messages=total_messages,
+                msg_offset=msg_offset,
+            )
+            self._last_vault_archived = v_cnt
+            self._last_vault_saved = v_saved
+        raw_orig = sum(len(_dumps(m)) for m in messages)
+        rewritten, _seg_raw, out_chars = summarize_segment(
+            work_messages,
             text_threshold=self.text_threshold,
             response_budget=self.response_budget,
             call_arg_budget=self.call_arg_budget,
@@ -221,6 +248,7 @@ class PrefixRewriter:
             msg_offset=msg_offset,
             drop_old_thoughts=eff_drop,
         )
+        return rewritten, raw_orig, out_chars
 
     def _find_best(self, hashes: list[str], limit: int) -> dict | None:
         for entry in self.store.entries():
@@ -2417,7 +2445,9 @@ class PrefixRewriter:
         best = self._find_best(hashes, n)
 
         if best is None:
-            rewritten, raw, out = self._rewrite(contents[:target], drop_old_thoughts=drop_old_thoughts)
+            rewritten, raw, out = self._rewrite(
+                contents[:target], drop_old_thoughts=drop_old_thoughts, total_messages=n
+            )
             saved = raw - out
             required_fresh = self.min_rewrite_savings_chars
             if base_prefix_chars > 0 and self.min_rewrite_savings_chars > 0:
@@ -2428,7 +2458,14 @@ class PrefixRewriter:
                 stats["skipped"] = True
                 return {"contents": contents, **stats}
             self.store.put(hashes[target - 1], target, rewritten, raw_chars=raw, out_chars=out)
-            stats.update(boundary=target, fresh=True, raw_chars=raw, out_chars=out)
+            stats.update(
+                boundary=target,
+                fresh=True,
+                raw_chars=raw,
+                out_chars=out,
+                vault_archived_count=self._last_vault_archived,
+                vault_saved_chars=self._last_vault_saved,
+            )
             return {"contents": rewritten + contents[target:], **stats}
 
         k = best["len"]
@@ -2457,7 +2494,9 @@ class PrefixRewriter:
             return {"contents": best["messages"] + contents[k:], **stats}
 
         # Boundary advances only when both message count/char delta and cache-break-even savings clear thresholds.
-        seg, raw, out = self._rewrite(contents[k:target], msg_offset=k, drop_old_thoughts=drop_old_thoughts)
+        seg, raw, out = self._rewrite(
+            contents[k:target], msg_offset=k, drop_old_thoughts=drop_old_thoughts, total_messages=n
+        )
         seg_saved = raw - out
         prev_out = int(best.get("out_chars", 0))
         # Gemini invalidates the entire contents cache on any prefix mutation (down to sys+tools),
@@ -2481,7 +2520,14 @@ class PrefixRewriter:
         total_raw = int(best.get("raw_chars", 0)) + raw
         total_out = int(best.get("out_chars", 0)) + out
         self.store.put(hashes[target - 1], target, combined, raw_chars=total_raw, out_chars=total_out)
-        stats.update(boundary=target, extended=True, raw_chars=raw, out_chars=out)
+        stats.update(
+            boundary=target,
+            extended=True,
+            raw_chars=raw,
+            out_chars=out,
+            vault_archived_count=self._last_vault_archived,
+            vault_saved_chars=self._last_vault_saved,
+        )
         return {"contents": combined + contents[target:], **stats}
 
 

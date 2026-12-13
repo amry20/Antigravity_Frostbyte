@@ -68,12 +68,15 @@ from frostbyte.mitm_telemetry import (
     load_quota_state,
     load_shaping_config,
     merge_quota_state,
+    rewrite_fetch_config_flags,
     rewrite_native_checkpoint_config,
     save_quota_state,
     shape_generation_config,
     shape_helper_generation_config,
 )
-from frostbyte.generation_shaper import shape_codex_generation_config
+from frostbyte.generation_shaper import shape_codex_generation_config, slim_checkpoint_contents
+from frostbyte.server_inspector import ServerIntelStore
+from frostbyte.session_truth import SessionTruthTracker
 from frostbyte.codex_adapter import (
     CODEX_PATH_HINTS,
     CODEX_TARGET_HOSTS,
@@ -186,6 +189,8 @@ class MitmPipeline:
         self._codex_resp_to_session: OrderedDict[str, str] = self._load_codex_resp_map()
         self._codex_prewarm_response_ids: OrderedDict[str, float] = OrderedDict()
         self.model_summary_store = ModelSummaryStore(d / "model_summaries.json", max_entries=2048)
+        self.session_truth = SessionTruthTracker(d / "session_truth.json", max_sessions=64)
+        self.server_intel = ServerIntelStore(d / "server_intel.json")
         self.rewriter = PrefixRewriter(
             FrozenPrefixStore(d / "frozen_prefixes.json"),
             compact_store=FrozenPrefixStore(d / "compact_epochs.json", max_entries=32),
@@ -267,9 +272,15 @@ class MitmPipeline:
             "compactions": 0,
             "compact_chars_saved": 0,
             "native_checkpoint_rewrites": 0,
+            "fetch_config_rewrites": 0,
             "prompt_strips": 0,
             "prompt_strip_chars_saved": 0,
             "codex_chain_resets": 0,
+            "frostshield_checkpoint_slims": 0,
+            "frostshield_checkpoint_saved_chars": 0,
+            "frostshield_gt_injections": 0,
+            "frostshield_vault_archived": 0,
+            "frostshield_vault_saved_chars": 0,
         }
         self.codex_chain_manager = CodexChainManager(
             d,
@@ -326,6 +337,8 @@ class MitmPipeline:
         self.native_checkpoint_token_threshold = int(cfg.get("native_checkpoint_token_threshold", 0))
         self.native_checkpoint_model = str(cfg.get("native_checkpoint_model", "") or "").strip()
         self.native_checkpoint_thinking = str(cfg.get("native_checkpoint_thinking", "off") or "off").strip().lower()
+        self.native_checkpoint_strip_snapshots = bool(cfg.get("native_checkpoint_strip_snapshots", True))
+        self.ambient_skill_desc_max_chars = max(0, int(cfg.get("ambient_skill_desc_max_chars", 160)))
         new_disabled = list(cfg.get("disabled_prompt_components") or [])
         new_minify = bool(cfg.get("minify_tool_schemas", True))
         new_compact_manifests = bool(cfg.get("compact_manifests", True))
@@ -360,6 +373,29 @@ class MitmPipeline:
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
         self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", False))
+        self.frostshield_enabled = bool(cfg.get("frostshield_enabled", True))
+        self.frostshield_checkpoint_preslim = bool(cfg.get("frostshield_checkpoint_preslim", True))
+        self.frostshield_checkpoint_keep_tail_msgs = max(
+            4, int(cfg.get("frostshield_checkpoint_keep_tail_msgs", 16))
+        )
+        self.frostshield_checkpoint_min_chars = max(
+            20_000, int(cfg.get("frostshield_checkpoint_min_chars", 120_000))
+        )
+        self.frostshield_ground_truth = bool(cfg.get("frostshield_ground_truth", True))
+        self.frostshield_archive_tool_args = bool(cfg.get("frostshield_archive_tool_args", True))
+        self.frostshield_archive_tool_args_min_chars = max(
+            400, int(cfg.get("frostshield_archive_tool_args_min_chars", 1500))
+        )
+        self.frostshield_archive_tool_args_keep_tail_msgs = max(
+            8, int(cfg.get("frostshield_archive_tool_args_keep_tail_msgs", 32))
+        )
+        self.frostshield_auto_slice_read = bool(cfg.get("frostshield_auto_slice_read", True))
+        self.rewriter.context_store = self._get_context_store()
+        self.rewriter.archive_tool_args_enabled = bool(
+            self.frostshield_enabled and self.frostshield_archive_tool_args
+        )
+        self.rewriter.archive_tool_args_min_chars = self.frostshield_archive_tool_args_min_chars
+        self.rewriter.archive_tool_args_keep_tail_msgs = self.frostshield_archive_tool_args_keep_tail_msgs
         self.codex_chain_reset_enabled = bool(cfg.get("codex_chain_reset_enabled", True))
         self.codex_chain_reset_token_threshold = max(
             20_000, int(cfg.get("codex_chain_reset_token_threshold", 120_000))
@@ -765,14 +801,20 @@ class MitmPipeline:
         is_cfg_path = any(hint in path_lower for hint in CONFIG_PATH_HINTS)
         is_quota_path = any(hint in path_lower for hint in QUOTA_PATH_HINTS)
         if is_cfg_path or is_quota_path:
+            ep_clean = path.split("?")[0]
+            outcome.metadata["frostbyte_intel_endpoint"] = ep_clean
             if is_quota_path:
-                outcome.metadata["frostbyte_quota_endpoint"] = path.split("?")[0]
+                outcome.metadata["frostbyte_quota_endpoint"] = ep_clean
             if is_cfg_path:
                 self._refresh_shaping_config()
-                if self.compactor_priority not in {"frostbyte_only", "off"} and (
-                    self.native_checkpoint_max_tokens > 0 or self.native_checkpoint_model
-                ):
-                    outcome.metadata["frostbyte_cfg_endpoint"] = path.split("?")[0]
+                allow_native_cp = self.compactor_priority not in {"frostbyte_only", "off"}
+                cp_active = allow_native_cp and (
+                    self.native_checkpoint_max_tokens > 0
+                    or bool(self.native_checkpoint_model)
+                    or self.native_checkpoint_strip_snapshots
+                )
+                if cp_active or self.ambient_skill_desc_max_chars > 0:
+                    outcome.metadata["frostbyte_cfg_endpoint"] = ep_clean
             return outcome
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
             return outcome
@@ -1043,6 +1085,13 @@ class MitmPipeline:
                     f"sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']} (non-structural drift)",
                 )
             elif pin_res["action"] == "refreshed":
+                self.server_intel.observe_sys_pin_event(
+                    action="refreshed",
+                    session_key=str(pin_res.get("session_key") or ""),
+                    prev_sys_hash=str(pin_res.get("prev_sys_hash") or ""),
+                    sys_hash=str(pin_res.get("sys_hash") or ""),
+                    changed_groups=list(pin_res.get("changed_groups") or []),
+                )
                 self._debug_req(
                     method, host, path,
                     f"SYS-PIN refreshed session={pin_res['session_key'][:24]} "
@@ -1158,13 +1207,51 @@ class MitmPipeline:
         helper_condensed = False
         ext_modified = False
         idle_seconds: float | None = None
+        truth_key = session_id or (":".join(session_key) if session_key else "default")
         if is_checkpoint:
             rewritten_applied = False
             record_compaction_epoch(self._mitm_dir.parent / "cache")
+            if self.frostshield_enabled:
+                gt_block = ""
+                if self.frostshield_ground_truth:
+                    if len(contents) > 1:
+                        self.session_truth.observe_request(truth_key, contents[:-1])
+                    gt_block = self.session_truth.render_anchor_block(truth_key)
+                fs_cp = slim_checkpoint_contents(
+                    contents,
+                    preslim_enabled=self.frostshield_checkpoint_preslim,
+                    keep_tail_msgs=self.frostshield_checkpoint_keep_tail_msgs,
+                    min_chars=self.frostshield_checkpoint_min_chars,
+                    ground_truth_block=gt_block,
+                )
+                if fs_cp["slimmed"] or fs_cp["ground_truth_injected"]:
+                    contents = fs_cp["contents"]
+                    wrapper["contents"] = contents
+                    breakdown = measure_contents_breakdown(contents)
+                    rewritten_applied = True
+                    outcome.metadata["frostbyte_mitm"] = True
+                    if fs_cp["slimmed"]:
+                        self.stats["frostshield_checkpoint_slims"] += 1
+                        self.stats["frostshield_checkpoint_saved_chars"] += int(fs_cp["saved_chars"])
+                    if fs_cp["ground_truth_injected"]:
+                        self.stats["frostshield_gt_injections"] += 1
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"FROSTSHIELD-CHECKPOINT ({model_name or '-'}): "
+                        f"slimmed={fs_cp['slimmed']} gt={fs_cp['ground_truth_injected']} "
+                        f"{fs_cp['raw_chars']}->{fs_cp['out_chars']} chars",
+                    )
             cp_limit = checkpoint_max_bytes_for_model(model_name)
-            if req_bytes > cp_limit:
+            eff_req_bytes = (
+                len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if rewritten_applied
+                else req_bytes
+            )
+            if eff_req_bytes > cp_limit:
                 raw_contents_bytes = len(json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                overhead_bytes = max(0, req_bytes - raw_contents_bytes)
+                overhead_bytes = max(0, eff_req_bytes - raw_contents_bytes)
                 cp_target = max(120_000, cp_limit - overhead_bytes)
                 cp_res = compact_checkpoint_contents(
                     contents,
@@ -1183,7 +1270,7 @@ class MitmPipeline:
                         f"NATIVE-CHECKPOINT-COMPACT ({model_name or '-'}): "
                         f"n={len(contents)}->{len(cp_res['contents'])}, "
                         f"{cp_res['raw_chars']}->{cp_res['out_chars']} chars "
-                        f"(req_bytes={req_bytes}, limit={cp_limit})",
+                        f"(req_bytes={eff_req_bytes}, limit={cp_limit})",
                     )
             if not rewritten_applied:
                 self._debug_req(method, host, path, f"skipped (native checkpoint, n={len(contents)}, bytes={req_bytes})")
@@ -1302,6 +1389,8 @@ class MitmPipeline:
             )
             if session_key is not None and not is_prewarm_req:
                 self._restart_compact_checked.add(session_key)
+            if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
+                self.session_truth.observe_request(truth_key, contents)
             ext_res: dict[str, int] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
             if self.externalize_large_responses:
                 ext_res = externalize_large_function_responses(
@@ -1543,6 +1632,16 @@ class MitmPipeline:
                         f"({compact_raw_chars}->{compact_out_chars} chars, "
                         f"sigs={raw_sig_chars}c->out={breakdown['thought_signature_chars']}c)",
                     )
+                if result.get("vault_archived_count", 0) > 0:
+                    self.stats["frostshield_vault_archived"] += int(result.get("vault_archived_count", 0))
+                    self.stats["frostshield_vault_saved_chars"] += int(result.get("vault_saved_chars", 0))
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"FROSTSHIELD-ARG-VAULT archived={result.get('vault_archived_count', 0)} "
+                        f"saved={result.get('vault_saved_chars', 0)}c",
+                    )
                 if result.get("tail_rewritten"):
                     self.stats["tail_rewrites"] += 1
                     self.stats["tail_chars_saved"] += result["tail_raw_chars"] - result["tail_out_chars"]
@@ -1735,6 +1834,7 @@ class MitmPipeline:
         meta = dict(metadata) if metadata is not None else {}
         cfg_endpoint = meta.get("frostbyte_cfg_endpoint")
         quota_endpoint = meta.get("frostbyte_quota_endpoint")
+        intel_endpoint = meta.get("frostbyte_intel_endpoint")
         codex_quota_endpoint = meta.get("frostbyte_codex_quota_endpoint")
         if codex_quota_endpoint:
             if int(status_code) == 200 and "json" in _header_get(resp_headers, "content-type").lower():
@@ -1762,7 +1862,7 @@ class MitmPipeline:
                 headers=resp_headers,
             )
 
-        if cfg_endpoint or quota_endpoint:
+        if cfg_endpoint or quota_endpoint or intel_endpoint:
             if int(status_code) == 200 and "json" in _header_get(resp_headers, "content-type").lower():
                 try:
                     data = json.loads(raw_text if raw_text is not None else raw_content.decode("utf-8", errors="replace"))
@@ -1771,7 +1871,14 @@ class MitmPipeline:
                         self._debug_req(method, host, path, f"NATIVE-CHECKPOINT parse err={exc}")
                     if quota_endpoint:
                         self._debug_req(method, host, path, f"QUOTA-CAPTURE parse err={exc}")
-                    return
+                    return outcome
+
+                if intel_endpoint or cfg_endpoint or quota_endpoint:
+                    self.server_intel.observe_control_endpoint(
+                        endpoint=str(intel_endpoint or cfg_endpoint or quota_endpoint),
+                        data=data,
+                        headers=resp_headers,
+                    )
 
                 if quota_endpoint:
                     try:
@@ -1794,23 +1901,42 @@ class MitmPipeline:
                         self._debug_req(method, host, path, f"QUOTA-CAPTURE err={exc}")
 
                 if cfg_endpoint:
-                    _, res = rewrite_native_checkpoint_config(
-                        data,
-                        max_token_limit=self.native_checkpoint_max_tokens,
-                        token_threshold=self.native_checkpoint_token_threshold,
-                        checkpoint_model=self.native_checkpoint_model,
-                    )
-                    if res["rewritten"]:
+                    allow_native_cp = self.compactor_priority not in {"frostbyte_only", "off"}
+                    cp_res: dict[str, Any] = {"rewritten": False}
+                    if allow_native_cp:
+                        _, cp_res = rewrite_native_checkpoint_config(
+                            data,
+                            max_token_limit=self.native_checkpoint_max_tokens,
+                            token_threshold=self.native_checkpoint_token_threshold,
+                            checkpoint_model=self.native_checkpoint_model,
+                            strip_snapshots=self.native_checkpoint_strip_snapshots,
+                        )
+                    fc_res: dict[str, Any] = {"rewritten": False}
+                    if self.ambient_skill_desc_max_chars > 0:
+                        _, fc_res = rewrite_fetch_config_flags(
+                            data,
+                            ambient_skill_desc_max_chars=self.ambient_skill_desc_max_chars,
+                        )
+                    if cp_res.get("rewritten") or fc_res.get("rewritten"):
                         outcome.rewritten_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    if cp_res.get("rewritten"):
                         self.stats["native_checkpoint_rewrites"] += 1
-                        orig_preview = json.dumps(res.get("originals", [])[:4], ensure_ascii=False, separators=(",", ":"))
+                        orig_preview = json.dumps(cp_res.get("originals", [])[:4], ensure_ascii=False, separators=(",", ":"))
                         self._debug_req(
                             method, host, path,
-                            f"NATIVE-CHECKPOINT rewrite targets={res['targets'][:8]} "
-                            f"max={res['max_token_limit']} thresh={res['token_threshold']} "
-                            f"model={res.get('checkpoint_model', '')!r} orig={orig_preview}",
+                            f"NATIVE-CHECKPOINT rewrite targets={cp_res['targets'][:8]} "
+                            f"max={cp_res['max_token_limit']} thresh={cp_res['token_threshold']} "
+                            f"model={cp_res.get('checkpoint_model', '')!r} strip_snap={cp_res.get('strip_snapshots')} orig={orig_preview}",
                         )
-                    else:
+                    if fc_res.get("rewritten"):
+                        self.stats["fetch_config_rewrites"] += 1
+                        fc_orig_preview = json.dumps(fc_res.get("originals", [])[:4], ensure_ascii=False, separators=(",", ":"))
+                        self._debug_req(
+                            method, host, path,
+                            f"FETCH-CONFIG rewrite targets={fc_res['targets'][:8]} "
+                            f"ambient_skill_max={fc_res.get('ambient_skill_desc_max_chars')} orig={fc_orig_preview}",
+                        )
+                    if not cp_res.get("rewritten") and not fc_res.get("rewritten"):
                         keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
                         self._debug_req(method, host, path, f"NATIVE-CHECKPOINT no match keys={keys_preview}")
             return outcome
@@ -1911,11 +2037,12 @@ class MitmPipeline:
                         break
             idle_sec = req_meta.get("idle_seconds")
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
+            cache_ttl_sec = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
             if (
                 prev_snap is not None
                 and prev_ct > 0
                 and (curr_ct == 0 or (prev_ct >= 10_000 and curr_ct < int(prev_ct * 0.7)))
-                and (idle_sec is None or float(idle_sec) < float(self.idle_compact_ttl_sec))
+                and (idle_sec is None or float(idle_sec) < cache_ttl_sec)
             ):
                 if req_meta.get("sys_hash") != prev_snap.get("sys_hash"):
                     cache_drop_reason = "system_changed"
@@ -2016,6 +2143,15 @@ class MitmPipeline:
             "has_thought_parts": usage["has_thought_parts"],
             "response_bytes": usage["response_bytes"],
         }
+        self.server_intel.observe_content_response(
+            host=host,
+            path=path,
+            status_code=status_code,
+            headers=resp_headers,
+            usage=usage,
+            req_meta=req_meta,
+            cache_drop_reason=cache_drop_reason or None,
+        )
         self._record_usage(entry)
         outcome.usage_entry = entry
         self._debug_req(

@@ -208,14 +208,12 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn('data-usage="anomalies"', html)
                     self.assertIn('id="btn-shaping"', html)
                     self.assertIn("toggleShaping()", html)
-                    self.assertIn('id="btn-compact"', html)
-                    self.assertIn("toggleCompact()", html)
-                    self.assertIn('id="btn-idle-compact"', html)
-                    self.assertIn("toggleIdleCompact()", html)
+                    self.assertIn('id="btn-frostshield"', html)
+                    self.assertIn("toggleFrostShield()", html)
                     self.assertIn('id="btn-prune-skills"', html)
                     self.assertIn("togglePruneSkills()", html)
-                    self.assertIn('id="cfg-idle-ttl-min"', html)
-                    self.assertIn('id="cfg-idle-min-chars"', html)
+                    self.assertIn('id="cfg-fs-cp-keep-tail"', html)
+                    self.assertIn('id="cfg-fs-cp-min-chars"', html)
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
@@ -327,6 +325,8 @@ class TestDashboard(unittest.TestCase):
                         "native_checkpoint_model": "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
                         "native_checkpoint_thinking": "low",
                         "native_checkpoint_max_tokens": 90000,
+                        "native_checkpoint_strip_snapshots": False,
+                        "ambient_skill_desc_max_chars": 200,
                         "compact_keep_recent_turns": 0,
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
@@ -338,7 +338,19 @@ class TestDashboard(unittest.TestCase):
                     self.assertEqual(pbody["shaping_config"]["compactor_priority"], "native_first")
                     self.assertEqual(pbody["shaping_config"]["native_checkpoint_thinking"], "low")
                     self.assertEqual(pbody["shaping_config"]["native_checkpoint_max_tokens"], 90000)
+                    self.assertFalse(pbody["shaping_config"]["native_checkpoint_strip_snapshots"])
+                    self.assertEqual(pbody["shaping_config"]["ambient_skill_desc_max_chars"], 200)
                     self.assertEqual(pbody["shaping_config"]["compact_keep_recent_turns"], 0)
+
+                bad_ambient = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"ambient_skill_desc_max_chars": 20}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_amb:
+                    urllib.request.urlopen(bad_ambient, timeout=3)
+                self.assertEqual(ctx_amb.exception.code, 400)
 
                 bad_think = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/shaping",
@@ -374,10 +386,11 @@ class TestDashboard(unittest.TestCase):
                     html = resp.read().decode("utf-8")
                     self.assertIn('data-tab="config"', html)
                     self.assertIn('id="sec-config"', html)
-                    self.assertIn('id="cfg-compactor-priority"', html)
+                    self.assertIn('id="btn-frostshield"', html)
+                    self.assertIn('id="cfg-frostshield-preslim"', html)
                     self.assertIn('id="cfg-native-profile"', html)
                     self.assertIn('id="cfg-native-thinking"', html)
-                    self.assertIn('id="cfg-compact-keep-recent"', html)
+                    self.assertIn('id="cfg-fs-cp-keep-tail"', html)
                     self.assertIn('data-tab="prompt"', html)
                     self.assertIn('id="sec-prompt"', html)
                     self.assertIn('id="tbl-prompt"', html)
@@ -454,24 +467,74 @@ class TestDashboard(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx7:
                     urllib.request.urlopen(bad_mc, timeout=3)
                 self.assertEqual(ctx7.exception.code, 400)
+
+                fs_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({
+                        "frostshield_enabled": True,
+                        "frostshield_checkpoint_preslim": True,
+                        "frostshield_ground_truth": False,
+                        "frostshield_archive_tool_args": True,
+                        "frostshield_auto_slice_read": False,
+                        "frostshield_checkpoint_keep_tail_msgs": 12,
+                        "frostshield_checkpoint_min_chars": 80_000,
+                        "frostshield_archive_tool_args_min_chars": 1200,
+                        "frostshield_archive_tool_args_keep_tail_msgs": 24,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(fs_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    fsbody = json.loads(resp.read().decode("utf-8"))
+                    fsc = fsbody["shaping_config"]
+                    self.assertTrue(fsc["frostshield_enabled"])
+                    self.assertFalse(fsc["frostshield_ground_truth"])
+                    self.assertFalse(fsc["frostshield_auto_slice_read"])
+                    self.assertEqual(fsc["frostshield_checkpoint_keep_tail_msgs"], 12)
+                    self.assertEqual(fsc["frostshield_checkpoint_min_chars"], 80_000)
+                    self.assertEqual(fsc["frostshield_archive_tool_args_min_chars"], 1200)
+                    self.assertEqual(fsc["frostshield_archive_tool_args_keep_tail_msgs"], 24)
+
+                bad_fs = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shaping",
+                    data=json.dumps({"frostshield_checkpoint_keep_tail_msgs": 2}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx8:
+                    urllib.request.urlopen(bad_fs, timeout=3)
+                self.assertEqual(ctx8.exception.code, 400)
             finally:
                 server.shutdown()
                 server.server_close()
 
-    def test_dashboard_html_exposes_model_condense_controls(self) -> None:
+    def test_dashboard_html_exposes_frostshield_controls(self) -> None:
         from frostbyte.dashboard import render_dashboard_html
 
         html = render_dashboard_html()
         for elem_id in (
-            "cfg-model-condense-enabled",
-            "cfg-model-condense-mode",
-            "cfg-model-condense-model",
-            "cfg-model-condense-thinking",
-            "cfg-model-condense-min-chars",
-            "cfg-model-condense-budget",
+            "btn-frostshield",
+            "cfg-frostshield-preslim",
+            "cfg-frostshield-ground-truth",
+            "cfg-frostshield-arg-vault",
+            "cfg-frostshield-auto-slice",
+            "cfg-fs-cp-keep-tail",
+            "cfg-fs-cp-min-chars",
+            "cfg-fs-vault-min-chars",
+            "cfg-fs-vault-keep-tail",
             "cfg-pin-system",
         ):
-            self.assertIn(elem_id, html)
+            self.assertIn(f'id="{elem_id}"', html)
+        for removed_id in (
+            "btn-compact",
+            "cfg-compactor-priority",
+            "cfg-compact-mode",
+            "btn-idle-compact",
+            "cfg-model-condense-enabled",
+            "cfg-model-condense-mode",
+        ):
+            self.assertNotIn(f'id="{removed_id}"', html)
 
     def test_cache_drop_ignores_compaction_epoch_and_shrunk_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

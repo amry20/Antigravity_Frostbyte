@@ -1801,9 +1801,9 @@
             <button type="button" class="chip" data-usage="all" aria-pressed="false" onclick="setUsageScope('all', this)">All (+Helper)</button>
             <button type="button" class="chip" data-usage="anomalies" aria-pressed="false" onclick="setUsageScope('anomalies', this)">Anomalies</button>
           </div>
-          <button id="btn-cfg-shortcut" type="button" class="btn" onclick="openConfigTab()" title="Open Config tab to configure Compactor Priority & Shaping">
-            <span id="cfg-shortcut-dot" class="dot" aria-hidden="true"></span>
-            <span id="cfg-shortcut-badge">Compactor: FrostByte First</span>
+          <button id="btn-cfg-shortcut" type="button" class="btn" onclick="openConfigTab()" title="Open Config tab to configure FrostShield &amp; Output Shaping">
+            <span id="cfg-shortcut-dot" class="dot on" aria-hidden="true"></span>
+            <span id="cfg-shortcut-badge">FrostShield: ON</span>
           </button>
         </div>
       </div>
@@ -1853,75 +1853,80 @@
     <article class="panel span-6">
       <div class="panel-head">
         <div class="panel-title-wrap">
-          <h2>Compactor Priority &amp; Auto-Compact</h2>
-          <span id="cfg-compact-epochs" class="panel-meta">0 epochs</span>
+          <h2>FrostShield &amp; Session Guard</h2>
+          <span id="cfg-frostshield-stats" class="panel-meta">0 vaulted</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <button id="btn-drop-thoughts" type="button" class="btn" aria-pressed="true" onclick="toggleDropThoughts()" title="Drop old unsigned thought=True text in frozen prefix (keeps thoughtSignature intact)">Drop Thoughts: ON</button>
-          <button id="btn-compact" type="button" class="btn" aria-pressed="false" onclick="toggleCompact()" title="Toggle FrostByte Auto-Compact ON/OFF (live, no restart)">
-            <span id="compact-dot" class="dot" aria-hidden="true"></span>
-            <span id="compact-badge">Auto-Compact: OFF</span>
+          <button id="btn-frostshield" type="button" class="btn active" aria-pressed="true" onclick="toggleFrostShield()" title="Toggle FrostShield ON/OFF (live, no restart)">
+            <span id="frostshield-dot" class="dot on" aria-hidden="true"></span>
+            <span id="frostshield-badge">FrostShield: ON</span>
           </button>
         </div>
       </div>
       <div class="panel-body cfg-stack">
-        <div class="cfg-field">
-          <label class="cfg-label" for="cfg-compactor-priority">Compactor Priority (Yang Didahulukan)</label>
-          <select id="cfg-compactor-priority" class="cfg-select" onchange="saveCompactorPriority(this.value)">
-            <option value="frostbyte_first">FrostByte First (Layer 1: FrostByte Auto-Compact → Layer 2: IDE Native)</option>
-            <option value="native_first">IDE Native First (Layer 1: IDE Native Checkpointer → Layer 2: FrostByte Fallback)</option>
-            <option value="frostbyte_only">FrostByte Only (Skip IDE Native Checkpointer Rewrite)</option>
-            <option value="native_only">IDE Native Only (Disable FrostByte Auto-Compact)</option>
-            <option value="off">Disabled (Both Compactors Off)</option>
-          </select>
-          <div id="cfg-priority-desc" class="cfg-callout">
-            Layer 1: FrostByte compacts locally at ~40k tokens (zero main-model quota). Layer 2: IDE Native checkpointer acts as safety net with Flash-Lite.
-          </div>
+        <div id="cfg-frostshield-desc" class="cfg-callout">
+          FrostShield preserves your frozen prompt cache and active tail without destructive mid-session Auto-Compact or Model Condense: Checkpoint Pre-Slimmer, Verified Ground Truth Anchor, Frozen Tool-Arg Vault, and Auto-Slice Read Guard.
         </div>
-
-        <hr class="cfg-divider" />
 
         <div class="cfg-row">
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-compact-mode">FrostByte Summarizer Mode</label>
-            <select id="cfg-compact-mode" class="cfg-select" onchange="saveCompactMode(this.value)">
-              <option value="llm_fallback">LLM + Deterministic Fallback</option>
-              <option value="deterministic">Deterministic (0 API tokens)</option>
+            <label class="cfg-label" for="cfg-frostshield-preslim">Checkpoint Pre-Slimmer</label>
+            <select id="cfg-frostshield-preslim" class="cfg-select">
+              <option value="true">ON (Slim oversized tool payloads on native checkpoints)</option>
+              <option value="false">OFF</option>
             </select>
           </div>
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-compact-llm-model">FrostByte Summarizer Model</label>
-            <input id="cfg-compact-llm-model" type="text" class="cfg-input mono" value="gemini-2.5-flash-lite" placeholder="gemini-2.5-flash-lite" />
+            <label class="cfg-label" for="cfg-frostshield-ground-truth">Truth Anchor (Checkpoints)</label>
+            <select id="cfg-frostshield-ground-truth" class="cfg-select">
+              <option value="true">ON (Inject verified session truth into checkpoint prompt)</option>
+              <option value="false">OFF</option>
+            </select>
           </div>
         </div>
 
         <div class="cfg-row">
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-compact-min-msgs">Min Messages Trigger</label>
-            <input id="cfg-compact-min-msgs" type="number" min="10" step="1" class="cfg-input mono" value="48" />
+            <label class="cfg-label" for="cfg-frostshield-arg-vault">Arg Vault (Frozen Tool Args)</label>
+            <select id="cfg-frostshield-arg-vault" class="cfg-select">
+              <option value="true">ON (Archive oversized frozen functionCall args)</option>
+              <option value="false">OFF</option>
+            </select>
           </div>
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-compact-min-chars">Min Chars Trigger</label>
-            <input id="cfg-compact-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="240000" />
+            <label class="cfg-label" for="cfg-frostshield-auto-slice">Auto-Slice Read Guard</label>
+            <select id="cfg-frostshield-auto-slice" class="cfg-select">
+              <option value="true">ON (Auto-slice unbounded read_file / view_file to 1..200)</option>
+              <option value="false">OFF</option>
+            </select>
           </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-row" style="align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-          <button id="btn-idle-compact" type="button" class="btn active" aria-pressed="true" onclick="toggleIdleCompact()" title="Compact older turns automatically after a period of session inactivity">Idle Auto-Compact: ON</button>
-          <button id="btn-prune-skills" type="button" class="btn active" aria-pressed="true" onclick="togglePruneSkills()" title="Drop stale SKILL.md bodies when compacting or after idle timeout">Prune Idle Skills: ON</button>
         </div>
 
         <div class="cfg-row">
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-idle-ttl-min">Idle Timeout (minutes)</label>
-            <input id="cfg-idle-ttl-min" type="number" min="1" step="1" class="cfg-input mono" value="4" />
+            <label class="cfg-label" for="cfg-fs-cp-keep-tail">Checkpoint Keep Tail Msgs</label>
+            <input id="cfg-fs-cp-keep-tail" type="number" min="4" step="2" class="cfg-input mono" value="16" />
           </div>
           <div class="cfg-field">
-            <label class="cfg-label" for="cfg-idle-min-chars">Idle Min Chars</label>
-            <input id="cfg-idle-min-chars" type="number" min="20000" step="5000" class="cfg-input mono" value="80000" />
+            <label class="cfg-label" for="cfg-fs-cp-min-chars">Checkpoint Min Chars</label>
+            <input id="cfg-fs-cp-min-chars" type="number" min="20000" step="10000" class="cfg-input mono" value="120000" />
           </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-fs-vault-min-chars">Arg Vault Min Chars</label>
+            <input id="cfg-fs-vault-min-chars" type="number" min="400" step="100" class="cfg-input mono" value="1500" />
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-fs-vault-keep-tail">Arg Vault Keep Tail Msgs</label>
+            <input id="cfg-fs-vault-keep-tail" type="number" min="8" step="2" class="cfg-input mono" value="32" />
+          </div>
+        </div>
+
+        <div class="cfg-row" style="align-items:center; gap:8px; flex-wrap:wrap;">
+          <button id="btn-prune-skills" type="button" class="btn active" aria-pressed="true" onclick="togglePruneSkills()" title="Drop stale SKILL.md bodies after idle timeout">Prune Idle Skills: ON</button>
         </div>
 
         <hr class="cfg-divider" />
@@ -2010,6 +2015,20 @@
             <input id="cfg-native-thresh" type="number" min="0" step="1000" class="cfg-input mono" value="90000" />
           </div>
         </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-native-strip-snapshots">Strip Checkpointer Snapshots</label>
+            <select id="cfg-native-strip-snapshots" class="cfg-select">
+              <option value="true">ON (Strip artifact/task/subagent snapshots)</option>
+              <option value="false">OFF (Keep IDE default snapshots)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-ambient-skill-max-chars">Ambient Skill Desc Max Chars (0 = IDE default)</label>
+            <input id="cfg-ambient-skill-max-chars" type="number" min="0" step="20" class="cfg-input mono" value="160" />
+          </div>
+        </div>
       </div>
     </article>
 
@@ -2056,58 +2075,7 @@
           </div>
         </div>
 
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-summary-budget">FrostByte Summary Budget (chars)</label>
-            <input id="cfg-summary-budget" type="number" min="2000" step="500" class="cfg-input mono" value="12000" />
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-compact-keep-recent">Keep Recent Turns (0 = all old)</label>
-            <input id="cfg-compact-keep-recent" type="number" min="0" step="1" class="cfg-input mono" value="8" />
-          </div>
-        </div>
-
         <hr class="cfg-divider" />
-
-        <span class="cfg-hint">Model Reply Pre-Send Condense (cache-safe: summarizes oversized frontier replies before turn N+1).</span>
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-enabled">Model Reply Condense</label>
-            <select id="cfg-model-condense-enabled" class="cfg-select">
-              <option value="true">ON (Cache-safe pre-send)</option>
-              <option value="false">OFF</option>
-            </select>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-mode">Model Condense Mode</label>
-            <select id="cfg-model-condense-mode" class="cfg-select">
-              <option value="llm_fallback">LLM + Deterministic Fallback</option>
-              <option value="deterministic">Deterministic (0 API tokens)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-model">Model Condense LLM</label>
-            <input id="cfg-model-condense-model" type="text" class="cfg-input mono" value="gemini-2.5-flash-lite" placeholder="gemini-2.5-flash-lite" />
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-thinking">Condense Thinking Budget (0 = off)</label>
-            <input id="cfg-model-condense-thinking" type="number" min="0" step="256" class="cfg-input mono" value="0" />
-          </div>
-        </div>
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-min-chars">Min Reply Chars (&gt;= 500)</label>
-            <input id="cfg-model-condense-min-chars" type="number" min="500" step="250" class="cfg-input mono" value="8000" />
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="cfg-model-condense-budget">Reply Summary Budget (chars)</label>
-            <input id="cfg-model-condense-budget" type="number" min="300" step="100" class="cfg-input mono" value="2500" />
-          </div>
-        </div>
 
         <div class="cfg-row">
           <div class="cfg-field">
@@ -2253,15 +2221,11 @@ let latestData = null;
 let plainLogLines = [];
 let shapingEnabled = false;
 let shapingBusy = false;
-let compactEnabled = false;
-let compactBusy = false;
+let frostShieldEnabled = true;
+let frostShieldBusy = false;
 let dropThoughtsEnabled = true;
-let idleCompactEnabled = true;
-let idleCompactTtlMin = 4;
 let pruneIdleSkillsEnabled = true;
 let dropThoughtsBusy = false;
-let compactMode = 'deterministic';
-let compactModeBusy = false;
 let promptCatFilter = 'all';
 let promptSavedDisabled = new Set();
 let promptDraftDisabled = new Set();
@@ -2452,8 +2416,6 @@ function initConfigDirtyTracking() {
     if (
       ev.target &&
       ev.target.id &&
-      ev.target.id !== 'cfg-compactor-priority' &&
-      ev.target.id !== 'cfg-compact-mode' &&
       ev.target.id !== 'cfg-codex-chain-llm-enabled' &&
       !(ev.target.id === 'cfg-codex-chain-summary-model' && ev.target.value !== '__custom__')
     ) {
@@ -2502,15 +2464,19 @@ async function toggleShaping() {
   }
 }
 
-async function toggleCompact() {
-  if (compactBusy) return;
-  compactBusy = true;
-  const btn = document.getElementById('btn-compact');
+async function toggleFrostShield() {
+  if (frostShieldBusy) return;
+  frostShieldBusy = true;
+  const btn = document.getElementById('btn-frostshield');
   if (btn) btn.disabled = true;
   try {
-    await saveShapingPatch({ auto_compact: !compactEnabled });
+    const nextEnabled = !frostShieldEnabled;
+    await saveShapingPatch(
+      { frostshield_enabled: nextEnabled },
+      `FrostShield ${nextEnabled ? 'enabled' : 'disabled'}`
+    );
   } finally {
-    compactBusy = false;
+    frostShieldBusy = false;
     if (btn) btn.disabled = false;
   }
 }
@@ -2531,21 +2497,6 @@ async function toggleDropThoughts() {
   }
 }
 
-async function toggleIdleCompact() {
-  const btn = document.getElementById('btn-idle-compact');
-  if (btn) btn.disabled = true;
-  try {
-    const mins = Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min')?.value || String(idleCompactTtlMin), 10) || 4);
-    const nextEnabled = !idleCompactEnabled;
-    await saveShapingPatch(
-      { idle_compact_ttl_sec: nextEnabled ? mins * 60 : 0 },
-      `Idle auto-compact ${nextEnabled ? `enabled (${mins}m)` : 'disabled'}`
-    );
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
 async function togglePruneSkills() {
   const btn = document.getElementById('btn-prune-skills');
   if (btn) btn.disabled = true;
@@ -2558,15 +2509,6 @@ async function togglePruneSkills() {
   } finally {
     if (btn) btn.disabled = false;
   }
-}
-
-async function saveCompactorPriority(priority) {
-  updatePriorityCallout(priority);
-  await saveShapingPatch({ compactor_priority: priority }, 'Priority updated: ' + priority);
-}
-
-async function saveCompactMode(mode) {
-  await saveShapingPatch({ compact_mode: mode }, 'Summarizer mode updated: ' + mode);
 }
 
 const CODEX_HELPER_MODEL_PRESETS = new Set([
@@ -2649,37 +2591,31 @@ async function saveAllConfig() {
   if (btn) btn.disabled = true;
   try {
     const patch = {
-      compactor_priority: document.getElementById('cfg-compactor-priority').value,
-      compact_mode: document.getElementById('cfg-compact-mode').value,
-      compact_llm_model: document.getElementById('cfg-compact-llm-model').value.trim(),
-      compact_min_messages: parseInt(document.getElementById('cfg-compact-min-msgs').value, 10),
-      compact_min_chars: parseInt(document.getElementById('cfg-compact-min-chars').value, 10),
-      idle_compact_ttl_sec: idleCompactEnabled
-        ? Math.max(1, parseInt(document.getElementById('cfg-idle-ttl-min').value, 10) || 4) * 60
-        : 0,
-      idle_compact_min_chars: Math.max(20000, parseInt(document.getElementById('cfg-idle-min-chars').value, 10) || 80000),
+      frostshield_enabled: frostShieldEnabled,
+      frostshield_checkpoint_preslim: document.getElementById('cfg-frostshield-preslim').value === 'true',
+      frostshield_ground_truth: document.getElementById('cfg-frostshield-ground-truth').value === 'true',
+      frostshield_archive_tool_args: document.getElementById('cfg-frostshield-arg-vault').value === 'true',
+      frostshield_auto_slice_read: document.getElementById('cfg-frostshield-auto-slice').value === 'true',
+      frostshield_checkpoint_keep_tail_msgs: Math.max(4, parseInt(document.getElementById('cfg-fs-cp-keep-tail').value, 10) || 16),
+      frostshield_checkpoint_min_chars: Math.max(20000, parseInt(document.getElementById('cfg-fs-cp-min-chars').value, 10) || 120000),
+      frostshield_archive_tool_args_min_chars: Math.max(400, parseInt(document.getElementById('cfg-fs-vault-min-chars').value, 10) || 1500),
+      frostshield_archive_tool_args_keep_tail_msgs: Math.max(8, parseInt(document.getElementById('cfg-fs-vault-keep-tail').value, 10) || 32),
       prune_idle_skills: pruneIdleSkillsEnabled,
       codex_chain_reset_enabled: document.getElementById('cfg-codex-chain-enabled').value === 'true',
       codex_chain_reset_llm_enabled: document.getElementById('cfg-codex-chain-llm-enabled').value === 'true',
       codex_chain_reset_summary_model: getSelectedCodexHelperModel(),
       codex_chain_reset_token_threshold: Math.max(20000, parseInt(document.getElementById('cfg-codex-chain-token-threshold').value, 10) || 120000),
       codex_chain_reset_min_delta_turns: Math.max(4, parseInt(document.getElementById('cfg-codex-chain-min-turns').value, 10) || 24),
-      compact_summary_budget: parseInt(document.getElementById('cfg-summary-budget').value, 10),
-      compact_keep_recent_turns: Math.max(0, parseInt(document.getElementById('cfg-compact-keep-recent').value, 10) || 0),
       native_checkpoint_model: document.getElementById('cfg-native-model').value.trim(),
       native_checkpoint_thinking: document.getElementById('cfg-native-thinking').value,
       native_checkpoint_max_tokens: parseInt(document.getElementById('cfg-native-max-tok').value, 10) || 0,
       native_checkpoint_token_threshold: parseInt(document.getElementById('cfg-native-thresh').value, 10) || 0,
+      native_checkpoint_strip_snapshots: document.getElementById('cfg-native-strip-snapshots').value === 'true',
+      ambient_skill_desc_max_chars: parseInt(document.getElementById('cfg-ambient-skill-max-chars').value, 10) || 0,
       routine_thinking_level: document.getElementById('cfg-think-level').value,
       routine_thinking_budget: parseInt(document.getElementById('cfg-think-budget').value, 10) || 0,
       thinking_budget_cap: parseInt(document.getElementById('cfg-think-cap').value, 10) || 0,
       max_output_tokens_cap: parseInt(document.getElementById('cfg-max-out-cap').value, 10) || 0,
-      model_condense_enabled: document.getElementById('cfg-model-condense-enabled').value === 'true',
-      model_condense_mode: document.getElementById('cfg-model-condense-mode').value,
-      model_condense_llm_model: document.getElementById('cfg-model-condense-model').value.trim() || 'gemini-2.5-flash-lite',
-      model_condense_thinking_budget: Math.max(0, parseInt(document.getElementById('cfg-model-condense-thinking').value, 10) || 0),
-      model_condense_min_chars: Math.max(500, parseInt(document.getElementById('cfg-model-condense-min-chars').value, 10) || 6000),
-      model_condense_budget: Math.max(300, parseInt(document.getElementById('cfg-model-condense-budget').value, 10) || 2000),
       pin_system_instruction: document.getElementById('cfg-pin-system').value === 'true',
       relocate_dynamic_sys_tags: document.getElementById('cfg-relocate-dyn-sys').value === 'true',
       externalize_large_responses: document.getElementById('cfg-externalize-responses').value === 'true',
@@ -3015,27 +2951,6 @@ function renderSparkline(cliRows) {
   svg.innerHTML = grid + `<line x1="0" y1="${h - botPad}" x2="${w}" y2="${h - botPad}" stroke="var(--border)" stroke-width="1"/>` + bars;
 }
 
-const PRIORITY_LABELS = {
-  frostbyte_first: 'FrostByte First',
-  native_first: 'IDE Native First',
-  frostbyte_only: 'FrostByte Only',
-  native_only: 'IDE Native Only',
-  off: 'Disabled',
-};
-
-const PRIORITY_DESCRIPTIONS = {
-  frostbyte_first: 'Layer 1: FrostByte Auto-Compact runs early (~40k tokens, zero main-model quota). Layer 2: IDE Native Checkpointer acts as safety net with Flash-Lite.',
-  native_first: 'Layer 1: IDE Native Checkpointer runs first (using Flash-Lite). Layer 2: FrostByte Auto-Compact is deferred to emergency fallback (>=240k chars / 80 msgs).',
-  frostbyte_only: 'FrostByte Auto-Compact only. IDE Native Checkpointer fetchConfig rewrite is skipped.',
-  native_only: 'IDE Native Checkpointer (Flash-Lite) only. FrostByte Auto-Compact is disabled.',
-  off: 'Both FrostByte Auto-Compact and IDE Native Checkpointer rewrite are disabled.',
-};
-
-function updatePriorityCallout(priority) {
-  const desc = document.getElementById('cfg-priority-desc');
-  if (desc) desc.textContent = PRIORITY_DESCRIPTIONS[priority] || PRIORITY_DESCRIPTIONS.frostbyte_first;
-}
-
 function setInputIfIdle(id, val) {
   const el = document.getElementById(id);
   if (el && !dirtyConfigInputs.has(id) && document.activeElement !== el && val !== undefined && val !== null) {
@@ -3073,21 +2988,9 @@ function renderOutputUsage(d) {
     shapedTurnsEl.textContent = `${fmtNum(outU.budget_shaped_turns || 0)} shaped turns`;
   }
 
-  compactEnabled = Boolean(sc.auto_compact);
+  frostShieldEnabled = sc.frostshield_enabled !== false;
   dropThoughtsEnabled = sc.drop_old_thoughts !== false;
-  const idleTtlSec = Number(sc.idle_compact_ttl_sec ?? 240);
-  idleCompactEnabled = idleTtlSec > 0;
-  if (idleTtlSec > 0) {
-    idleCompactTtlMin = Math.max(1, Math.round(idleTtlSec / 60));
-  }
   pruneIdleSkillsEnabled = sc.prune_idle_skills !== false;
-
-  const btnIdleCompact = document.getElementById('btn-idle-compact');
-  if (btnIdleCompact) {
-    btnIdleCompact.classList.toggle('active', idleCompactEnabled);
-    btnIdleCompact.setAttribute('aria-pressed', String(idleCompactEnabled));
-    btnIdleCompact.textContent = idleCompactEnabled ? 'Idle Auto-Compact: ON' : 'Idle Auto-Compact: OFF';
-  }
   const btnPruneSkills = document.getElementById('btn-prune-skills');
   if (btnPruneSkills) {
     btnPruneSkills.classList.toggle('active', pruneIdleSkillsEnabled);
@@ -3100,47 +3003,45 @@ function renderOutputUsage(d) {
     btnDropThoughts.setAttribute('aria-pressed', String(dropThoughtsEnabled));
     btnDropThoughts.textContent = dropThoughtsEnabled ? 'Drop Thoughts: ON' : 'Drop Thoughts: OFF';
   }
-  const btnCompact = document.getElementById('btn-compact');
-  const dotCompact = document.getElementById('compact-dot');
-  const cb = document.getElementById('compact-badge');
-  const epochs = Number(mitm.compactions || 0);
-  if (btnCompact) {
-    btnCompact.classList.toggle('active', compactEnabled);
-    btnCompact.setAttribute('aria-pressed', String(compactEnabled));
+  const btnFs = document.getElementById('btn-frostshield');
+  const dotFs = document.getElementById('frostshield-dot');
+  const badgeFs = document.getElementById('frostshield-badge');
+  if (btnFs) {
+    btnFs.classList.toggle('active', frostShieldEnabled);
+    btnFs.setAttribute('aria-pressed', String(frostShieldEnabled));
   }
-  if (dotCompact) {
-    dotCompact.className = compactEnabled ? 'dot on' : 'dot off';
+  if (dotFs) {
+    dotFs.className = frostShieldEnabled ? 'dot on' : 'dot off';
   }
-  if (cb) {
-    cb.textContent = compactEnabled ? 'Auto-Compact: ON' : 'Auto-Compact: OFF';
+  if (badgeFs) {
+    badgeFs.textContent = frostShieldEnabled ? 'FrostShield: ON' : 'FrostShield: OFF';
   }
-  const epochsEl = document.getElementById('cfg-compact-epochs');
+  const fsStatsEl = document.getElementById('cfg-frostshield-stats');
   const cxResets = Number(mitm.codex_chain_resets || 0);
-  if (epochsEl) {
-    epochsEl.textContent = cxResets > 0
-      ? `${fmtNum(epochs)} epochs (${fmtNum(cxResets)} Codex)`
-      : `${fmtNum(epochs)} epochs`;
+  if (fsStatsEl) {
+    const extCount = Number(mitm.externalized_responses || 0);
+    fsStatsEl.textContent = cxResets > 0
+      ? `${fmtNum(extCount)} vaulted · ${fmtNum(cxResets)} Codex resets`
+      : `${fmtNum(extCount)} vaulted`;
   }
 
-  const priority = sc.compactor_priority || 'frostbyte_first';
   const shortcutBadge = document.getElementById('cfg-shortcut-badge');
   const shortcutDot = document.getElementById('cfg-shortcut-dot');
   if (shortcutBadge) {
-    shortcutBadge.textContent = `Compactor: ${PRIORITY_LABELS[priority] || priority}`;
+    shortcutBadge.textContent = frostShieldEnabled ? 'FrostShield: ON' : 'FrostShield: OFF';
   }
   if (shortcutDot) {
-    shortcutDot.className = priority === 'off' ? 'dot off' : 'dot on';
+    shortcutDot.className = frostShieldEnabled ? 'dot on' : 'dot off';
   }
 
-  compactMode = sc.compact_mode === 'llm_fallback' ? 'llm_fallback' : 'deterministic';
-  setInputIfIdle('cfg-compactor-priority', priority);
-  updatePriorityCallout(priority);
-  setInputIfIdle('cfg-compact-mode', compactMode);
-  setInputIfIdle('cfg-compact-llm-model', sc.compact_llm_model || 'gemini-2.5-flash-lite');
-  setInputIfIdle('cfg-compact-min-msgs', sc.compact_min_messages ?? 48);
-  setInputIfIdle('cfg-compact-min-chars', sc.compact_min_chars ?? 240000);
-  setInputIfIdle('cfg-idle-ttl-min', idleCompactTtlMin);
-  setInputIfIdle('cfg-idle-min-chars', sc.idle_compact_min_chars ?? 80000);
+  setInputIfIdle('cfg-frostshield-preslim', String(sc.frostshield_checkpoint_preslim !== false));
+  setInputIfIdle('cfg-frostshield-ground-truth', String(sc.frostshield_ground_truth !== false));
+  setInputIfIdle('cfg-frostshield-arg-vault', String(sc.frostshield_archive_tool_args !== false));
+  setInputIfIdle('cfg-frostshield-auto-slice', String(sc.frostshield_auto_slice_read !== false));
+  setInputIfIdle('cfg-fs-cp-keep-tail', sc.frostshield_checkpoint_keep_tail_msgs ?? 16);
+  setInputIfIdle('cfg-fs-cp-min-chars', sc.frostshield_checkpoint_min_chars ?? 120000);
+  setInputIfIdle('cfg-fs-vault-min-chars', sc.frostshield_archive_tool_args_min_chars ?? 1500);
+  setInputIfIdle('cfg-fs-vault-keep-tail', sc.frostshield_archive_tool_args_keep_tail_msgs ?? 32);
   setInputIfIdle('cfg-codex-chain-enabled', String(sc.codex_chain_reset_enabled !== false));
   setInputIfIdle('cfg-codex-chain-llm-enabled', String(sc.codex_chain_reset_llm_enabled !== false));
   const codexModel = (sc.codex_chain_reset_summary_model || 'gpt-6-luna').trim();
@@ -3152,23 +3053,17 @@ function renderOutputUsage(d) {
   }
   setInputIfIdle('cfg-codex-chain-token-threshold', sc.codex_chain_reset_token_threshold ?? 120000);
   setInputIfIdle('cfg-codex-chain-min-turns', sc.codex_chain_reset_min_delta_turns ?? 24);
-  setInputIfIdle('cfg-summary-budget', sc.compact_summary_budget ?? 12000);
-  setInputIfIdle('cfg-compact-keep-recent', sc.compact_keep_recent_turns ?? 8);
   setInputIfIdle('cfg-native-model', sc.native_checkpoint_model ?? 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE');
   setInputIfIdle('cfg-native-thinking', sc.native_checkpoint_thinking ?? 'off');
   syncNativeProfileSelect();
   setInputIfIdle('cfg-native-max-tok', sc.native_checkpoint_max_tokens ?? 0);
   setInputIfIdle('cfg-native-thresh', sc.native_checkpoint_token_threshold ?? 0);
+  setInputIfIdle('cfg-native-strip-snapshots', String(sc.native_checkpoint_strip_snapshots !== false));
+  setInputIfIdle('cfg-ambient-skill-max-chars', sc.ambient_skill_desc_max_chars ?? 160);
   setInputIfIdle('cfg-think-level', sc.routine_thinking_level || 'LOW');
   setInputIfIdle('cfg-think-budget', sc.routine_thinking_budget ?? 1024);
   setInputIfIdle('cfg-think-cap', sc.thinking_budget_cap ?? 8192);
   setInputIfIdle('cfg-max-out-cap', sc.max_output_tokens_cap ?? 16384);
-  setInputIfIdle('cfg-model-condense-enabled', String(sc.model_condense_enabled !== false));
-  setInputIfIdle('cfg-model-condense-mode', sc.model_condense_mode === 'deterministic' ? 'deterministic' : 'llm_fallback');
-  setInputIfIdle('cfg-model-condense-model', sc.model_condense_llm_model || 'gemini-2.5-flash-lite');
-  setInputIfIdle('cfg-model-condense-thinking', sc.model_condense_thinking_budget ?? 0);
-  setInputIfIdle('cfg-model-condense-min-chars', sc.model_condense_min_chars ?? 8000);
-  setInputIfIdle('cfg-model-condense-budget', sc.model_condense_budget ?? 2500);
   setInputIfIdle('cfg-pin-system', String(sc.pin_system_instruction !== false));
   setInputIfIdle('cfg-relocate-dyn-sys', String(sc.relocate_dynamic_sys_tags !== false));
   setInputIfIdle('cfg-externalize-responses', String(Boolean(sc.externalize_large_responses)));

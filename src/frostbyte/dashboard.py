@@ -659,6 +659,12 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "relocate_dynamic_sys_tags",
                 "codex_chain_reset_enabled",
                 "codex_chain_reset_llm_enabled",
+                "frostshield_enabled",
+                "frostshield_checkpoint_preslim",
+                "frostshield_ground_truth",
+                "frostshield_archive_tool_args",
+                "frostshield_auto_slice_read",
+                "native_checkpoint_strip_snapshots",
             ):
                 if bool_key in body and not isinstance(body[bool_key], bool):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{bool_key} must be boolean"})
@@ -751,6 +757,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
             native_bounds = {
                 "native_checkpoint_max_tokens": 16_000,
                 "native_checkpoint_token_threshold": 8_000,
+                "ambient_skill_desc_max_chars": 40,
                 "model_condense_min_chars": 500,
                 "codex_chain_reset_idle_sec": 60,
                 "restart_compact_min_idle_sec": 60,
@@ -775,6 +782,10 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "codex_chain_reset_min_delta_turns": 4,
                 "codex_chain_reset_keep_recent_turns": 1,
                 "codex_chain_reset_summary_budget": 2_000,
+                "frostshield_checkpoint_keep_tail_msgs": 4,
+                "frostshield_checkpoint_min_chars": 20_000,
+                "frostshield_archive_tool_args_min_chars": 400,
+                "frostshield_archive_tool_args_keep_tail_msgs": 8,
             }
             for int_key, minimum in compact_bounds.items():
                 if int_key in body:

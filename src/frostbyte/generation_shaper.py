@@ -422,15 +422,15 @@ def default_shaping_config() -> dict[str, Any]:
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
         "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "8192")),
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
-        "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "1").strip().lower()
+        "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "drop_old_thoughts": os.environ.get("FROSTBYTE_MITM_DROP_OLD_THOUGHTS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "compactor_priority": (
-            os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
-            if os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "frostbyte_first").strip().lower()
+            os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "native_only").strip().lower()
+            if os.environ.get("FROSTBYTE_MITM_COMPACTOR_PRIORITY", "native_only").strip().lower()
             in {"frostbyte_first", "native_first", "frostbyte_only", "native_only", "off"}
-            else "frostbyte_first"
+            else "native_only"
         ),
         "compact_mode": (
             "deterministic"
@@ -444,14 +444,14 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_min_savings_ratio": max(
             1.0, float(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_SAVINGS_RATIO", "3.0"))
         ),
-        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "270"))),
+        "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "0"))),
         "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "140000"))),
-        "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "1").strip().lower()
+        "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "restart_compact_min_idle_sec": max(
             0, int(os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT_MIN_IDLE_SEC", "240"))
         ),
-        "verify_compact": os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT", "1").strip().lower()
+        "verify_compact": os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "verify_compact_min_chars": max(
             16_000, int(os.environ.get("FROSTBYTE_MITM_VERIFY_COMPACT_MIN_CHARS", "100000"))
@@ -486,6 +486,13 @@ def default_shaping_config() -> dict[str, Any]:
             in {"auto", "off", "low"}
             else "off"
         ),
+        "native_checkpoint_strip_snapshots": os.environ.get(
+            "FROSTBYTE_MITM_NATIVE_CHECKPOINT_STRIP_SNAPSHOTS", "1"
+        ).strip().lower()
+        in {"1", "true", "yes", "on"},
+        "ambient_skill_desc_max_chars": (
+            lambda v: 0 if v == 0 else max(40, v)
+        )(max(0, int(os.environ.get("FROSTBYTE_MITM_AMBIENT_SKILL_DESC_MAX_CHARS", "160")))),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
         "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -499,7 +506,7 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "tail_read_dedup": os.environ.get("FROSTBYTE_MITM_TAIL_READ_DEDUP", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "1").strip().lower()
+        "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "model_condense_min_chars": max(
             0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "8000"))
@@ -508,11 +515,33 @@ def default_shaping_config() -> dict[str, Any]:
             300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "2500"))
         ),
         "model_condense_mode": (
-            "deterministic"
-            if os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODE", "llm_fallback").strip().lower()
-            == "deterministic"
-            else "llm_fallback"
+            "llm_fallback"
+            if os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODE", "deterministic").strip().lower()
+            == "llm_fallback"
+            else "deterministic"
         ),
+        "frostshield_enabled": os.environ.get("FROSTBYTE_SHIELD", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "frostshield_checkpoint_preslim": os.environ.get("FROSTBYTE_SHIELD_CHECKPOINT_PRESLIM", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "frostshield_checkpoint_keep_tail_msgs": max(
+            4, int(os.environ.get("FROSTBYTE_SHIELD_CHECKPOINT_KEEP_TAIL_MSGS", "16"))
+        ),
+        "frostshield_checkpoint_min_chars": max(
+            20_000, int(os.environ.get("FROSTBYTE_SHIELD_CHECKPOINT_MIN_CHARS", "120000"))
+        ),
+        "frostshield_ground_truth": os.environ.get("FROSTBYTE_SHIELD_GROUND_TRUTH", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "frostshield_archive_tool_args": os.environ.get("FROSTBYTE_SHIELD_ARCHIVE_TOOL_ARGS", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
+        "frostshield_archive_tool_args_min_chars": max(
+            400, int(os.environ.get("FROSTBYTE_SHIELD_ARCHIVE_TOOL_ARGS_MIN_CHARS", "1500"))
+        ),
+        "frostshield_archive_tool_args_keep_tail_msgs": max(
+            8, int(os.environ.get("FROSTBYTE_SHIELD_ARCHIVE_TOOL_ARGS_KEEP_TAIL_MSGS", "32"))
+        ),
+        "frostshield_auto_slice_read": os.environ.get("FROSTBYTE_GUARD_AUTO_SLICE_READ", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         "model_condense_llm_model": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MODEL", "gemini-2.5-flash-lite").strip()
         or "gemini-2.5-flash-lite",
         "model_condense_thinking_budget": max(
@@ -598,6 +627,7 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     native_bounds = {
         "native_checkpoint_max_tokens": 16_000,
         "native_checkpoint_token_threshold": 8_000,
+        "ambient_skill_desc_max_chars": 40,
     }
     idle_ttl = raw.get("idle_compact_ttl_sec")
     if isinstance(idle_ttl, int) and not isinstance(idle_ttl, bool) and (idle_ttl == 0 or idle_ttl >= 60):
@@ -637,6 +667,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     nc_thinking = raw.get("native_checkpoint_thinking")
     if isinstance(nc_thinking, str) and nc_thinking.strip().lower() in {"auto", "off", "low"}:
         cfg["native_checkpoint_thinking"] = nc_thinking.strip().lower()
+    if isinstance(raw.get("native_checkpoint_strip_snapshots"), bool):
+        cfg["native_checkpoint_strip_snapshots"] = raw["native_checkpoint_strip_snapshots"]
     if "disabled_prompt_components" in raw and isinstance(raw.get("disabled_prompt_components"), list):
         cfg["disabled_prompt_components"] = _normalize_disabled_components(raw["disabled_prompt_components"])
     if isinstance(raw.get("minify_tool_schemas"), bool):
@@ -699,6 +731,25 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     ccr_model = raw.get("codex_chain_reset_summary_model")
     if isinstance(ccr_model, str) and ccr_model.strip():
         cfg["codex_chain_reset_summary_model"] = ccr_model.strip()
+    for fs_bool in (
+        "frostshield_enabled",
+        "frostshield_checkpoint_preslim",
+        "frostshield_ground_truth",
+        "frostshield_archive_tool_args",
+        "frostshield_auto_slice_read",
+    ):
+        if isinstance(raw.get(fs_bool), bool):
+            cfg[fs_bool] = raw[fs_bool]
+    fs_bounds = {
+        "frostshield_checkpoint_keep_tail_msgs": 4,
+        "frostshield_checkpoint_min_chars": 20_000,
+        "frostshield_archive_tool_args_min_chars": 400,
+        "frostshield_archive_tool_args_keep_tail_msgs": 8,
+    }
+    for fs_int, minimum in fs_bounds.items():
+        val = raw.get(fs_int)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+            cfg[fs_int] = val
     return cfg
 
 
@@ -733,6 +784,15 @@ _THRESHOLD_KEYS = ("token_threshold", "tokenThreshold")
 _CHECKPOINT_MODEL_KEYS = ("checkpoint_model", "checkpointModel")
 _USE_LAST_PLANNER_KEYS = ("use_last_planner_model", "useLastPlannerModel")
 _MAX_OUTPUT_KEYS = ("max_output_tokens", "maxOutputTokens")
+_SNAPSHOT_INCLUDE_KEYS = (
+    "include_artifact_snapshots",
+    "includeArtifactSnapshots",
+    "include_running_task_snapshots",
+    "includeRunningTaskSnapshots",
+    "include_subagent_snapshots",
+    "includeSubagentSnapshots",
+)
+_AMBIENT_SKILL_DESC_FLAG_NAMES = {"ambient_skill_description_max_chars", "ambientSkillDescriptionMaxChars"}
 _CAMEL_HINT_KEYS = ("maxTokenLimit", "maxTokenCeiling", "tokenThreshold", "checkpointModel", "useLastPlannerModel", "maxOutputTokens")
 _CHECKPOINT_STRATEGY_MODEL = "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL"
 _CHECKPOINT_MODEL_MAX_OUTPUT_CAP = 8192
@@ -752,6 +812,7 @@ def _patch_checkpointer_block(
     eff_threshold: int,
     checkpoint_model: str = "",
     originals: list[dict[str, Any]] | None = None,
+    strip_snapshots: bool = False,
 ) -> bool:
     snapshot = dict(block)
     changed = False
@@ -803,6 +864,12 @@ def _patch_checkpointer_block(
                 block[key] = str(_CHECKPOINT_MODEL_MAX_OUTPUT_CAP) if isinstance(raw, str) else _CHECKPOINT_MODEL_MAX_OUTPUT_CAP
                 changed = True
 
+    if strip_snapshots:
+        for key in _SNAPSHOT_INCLUDE_KEYS:
+            if key in block and block[key] is not False:
+                block[key] = False
+                changed = True
+
     if changed and originals is not None:
         originals.append(snapshot)
     return changed
@@ -814,21 +881,36 @@ def _patch_checkpointer_value(
     eff_threshold: int,
     checkpoint_model: str = "",
     originals: list[dict[str, Any]] | None = None,
+    strip_snapshots: bool = False,
 ) -> tuple[Any, bool]:
     if isinstance(val, dict):
         # Handle protobuf Value / experiment wrapper dicts like {"stringValue": "{...}"}
-        known_keys = (*_MAX_LIMIT_KEYS, *_THRESHOLD_KEYS, *_CHECKPOINT_MODEL_KEYS, *_USE_LAST_PLANNER_KEYS, "strategy")
+        known_keys = (
+            *_MAX_LIMIT_KEYS,
+            *_THRESHOLD_KEYS,
+            *_CHECKPOINT_MODEL_KEYS,
+            *_USE_LAST_PLANNER_KEYS,
+            *_SNAPSHOT_INCLUDE_KEYS,
+            "strategy",
+        )
         if not any(k in val for k in known_keys):
             for vf in _EXPERIMENT_VALUE_FIELDS:
                 if vf in val:
                     new_inner, patched = _patch_checkpointer_value(
-                        val[vf], max_token_limit, eff_threshold, checkpoint_model, originals
+                        val[vf],
+                        max_token_limit,
+                        eff_threshold,
+                        checkpoint_model,
+                        originals,
+                        strip_snapshots,
                     )
                     if patched:
                         val[vf] = new_inner
                         return val, True
                     return val, False
-        return val, _patch_checkpointer_block(val, max_token_limit, eff_threshold, checkpoint_model, originals)
+        return val, _patch_checkpointer_block(
+            val, max_token_limit, eff_threshold, checkpoint_model, originals, strip_snapshots
+        )
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.startswith("{"):
@@ -837,7 +919,7 @@ def _patch_checkpointer_value(
             except ValueError:
                 return val, False
             if isinstance(parsed, dict) and _patch_checkpointer_block(
-                parsed, max_token_limit, eff_threshold, checkpoint_model, originals
+                parsed, max_token_limit, eff_threshold, checkpoint_model, originals, strip_snapshots
             ):
                 return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), True
     return val, False
@@ -849,16 +931,18 @@ def rewrite_native_checkpoint_config(
     max_token_limit: int,
     token_threshold: int = 0,
     checkpoint_model: str = "",
+    strip_snapshots: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Clamp native Antigravity checkpointer token limits and model inside CloudCode responses.
 
     Rewrites ``CASCADE_USE_EXPERIMENT_CHECKPOINTER`` (dict or JSON string) and
     ``checkpointConfig`` / ``checkpointerConfig`` blocks in-place so the IDE's
-    native checkpointer triggers ``/compact`` at ``max_token_limit`` and
-    optionally uses ``checkpoint_model`` via ``CHECKPOINT_STRATEGY_CHECKPOINT_MODEL``.
+    native checkpointer triggers ``/compact`` at ``max_token_limit``,
+    optionally uses ``checkpoint_model`` via ``CHECKPOINT_STRATEGY_CHECKPOINT_MODEL``,
+    and optionally strips auxiliary snapshot attachments (artifacts/tasks/subagents).
     """
     eff_model = checkpoint_model.strip()
-    if (max_token_limit <= 0 and not eff_model) or not isinstance(payload, (dict, list)):
+    if (max_token_limit <= 0 and not eff_model and not strip_snapshots) or not isinstance(payload, (dict, list)):
         return payload, {
             "rewritten": False,
             "targets": [],
@@ -866,6 +950,7 @@ def rewrite_native_checkpoint_config(
             "max_token_limit": max_token_limit,
             "token_threshold": token_threshold,
             "checkpoint_model": eff_model,
+            "strip_snapshots": strip_snapshots,
         }
 
     eff_threshold = (
@@ -883,7 +968,7 @@ def rewrite_native_checkpoint_config(
                 for vf in _EXPERIMENT_VALUE_FIELDS:
                     if vf in node:
                         new_val, patched = _patch_checkpointer_value(
-                            node[vf], max_token_limit, eff_threshold, eff_model, originals
+                            node[vf], max_token_limit, eff_threshold, eff_model, originals, strip_snapshots
                         )
                         if patched:
                             node[vf] = new_val
@@ -892,7 +977,7 @@ def rewrite_native_checkpoint_config(
                 k_str = str(k)
                 if k_str in _CHECKPOINTER_FLAG_NAMES or k_str.lower() in _CHECKPOINTER_KEY_NAMES:
                     new_val, patched = _patch_checkpointer_value(
-                        v, max_token_limit, eff_threshold, eff_model, originals
+                        v, max_token_limit, eff_threshold, eff_model, originals, strip_snapshots
                     )
                     if patched:
                         node[k] = new_val
@@ -920,6 +1005,95 @@ def rewrite_native_checkpoint_config(
         "max_token_limit": max_token_limit,
         "token_threshold": eff_threshold,
         "checkpoint_model": eff_model,
+        "strip_snapshots": strip_snapshots,
+    }
+
+
+def _patch_scalar_int_cap(val: Any, max_val: int) -> tuple[Any, bool, Any]:
+    """Clamp scalar int / proto3 string-int / protobuf Value wrapper to ``max_val`` if <= 0 or > max_val."""
+    if isinstance(val, dict):
+        for vf in ("intValue", "stringValue", "value"):
+            if vf in val and val[vf] is not None:
+                new_inner, patched, orig_inner = _patch_scalar_int_cap(val[vf], max_val)
+                if patched:
+                    val[vf] = new_inner
+                    return val, True, orig_inner
+                return val, False, val[vf]
+        return val, False, val
+    num = _coerce_pos_int(val)
+    if num is not None:
+        if num <= 0 or num > max_val:
+            return (str(max_val) if isinstance(val, str) else max_val), True, val
+        return val, False, val
+    if val == "":
+        return str(max_val), True, val
+    return val, False, val
+
+
+def rewrite_fetch_config_flags(
+    payload: Any,
+    *,
+    ambient_skill_desc_max_chars: int = 0,
+) -> tuple[Any, dict[str, Any]]:
+    """Rewrite upstream ``fetchConfig`` experiment flags to curb static/ambient prompt bloat.
+
+    Currently caps ``ambient_skill_description_max_chars`` when ``ambient_skill_desc_max_chars > 0``
+    and upstream leaves it uncapped (``0`` / ``<= 0``) or larger than the configured cap.
+    """
+    eff_cap = max(0, int(ambient_skill_desc_max_chars or 0))
+    if eff_cap <= 0 or not isinstance(payload, (dict, list)):
+        return payload, {
+            "rewritten": False,
+            "targets": [],
+            "originals": [],
+            "ambient_skill_desc_max_chars": eff_cap,
+        }
+
+    targets: list[str] = []
+    originals: list[dict[str, Any]] = []
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            if any(node.get(f) in _AMBIENT_SKILL_DESC_FLAG_NAMES for f in _EXPERIMENT_NAME_FIELDS):
+                flag_name = next(
+                    (str(node[f]) for f in _EXPERIMENT_NAME_FIELDS if node.get(f) in _AMBIENT_SKILL_DESC_FLAG_NAMES),
+                    "ambient_skill_description_max_chars",
+                )
+                patched_flag = False
+                for vf in ("intValue", "stringValue", "value"):
+                    if vf in node and node[vf] is not None:
+                        new_v, patched, orig_v = _patch_scalar_int_cap(node[vf], eff_cap)
+                        if patched:
+                            node[vf] = new_v
+                            targets.append(f"{path}.{vf}")
+                            originals.append({flag_name: orig_v})
+                        patched_flag = True
+                        break
+                if not patched_flag:
+                    node["stringValue"] = str(eff_cap)
+                    targets.append(f"{path}.stringValue")
+                    originals.append({flag_name: None})
+            for k, v in list(node.items()):
+                k_str = str(k)
+                if k_str in _AMBIENT_SKILL_DESC_FLAG_NAMES:
+                    new_v, patched, orig_v = _patch_scalar_int_cap(v, eff_cap)
+                    if patched:
+                        node[k] = new_v
+                        targets.append(f"{path}.{k_str}")
+                        originals.append({k_str: orig_v})
+                elif isinstance(v, (dict, list)):
+                    _walk(v, f"{path}.{k_str}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                if isinstance(item, (dict, list)):
+                    _walk(item, f"{path}[{idx}]")
+
+    _walk(payload, "$")
+    return payload, {
+        "rewritten": bool(targets),
+        "targets": targets,
+        "originals": originals,
+        "ambient_skill_desc_max_chars": eff_cap,
     }
 
 
@@ -1001,5 +1175,189 @@ def guard_native_checkpoint_request(
             wrapper["generationConfig"] = gc_dict
 
     return {"is_checkpoint": True, "forced": forced, "orig_model": orig_model, "model": final_model}
+
+
+def _trim_text_head_tail(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    if limit < 64:
+        return text[:limit]
+    head = max(32, int(limit * 0.65))
+    tail = max(16, limit - head - 20)
+    return text[:head].rstrip() + "\n...[trimmed]...\n" + text[-tail:].lstrip()
+
+
+def _compact_checkpoint_fc(fc: dict[str, Any]) -> dict[str, Any]:
+    name = str(fc.get("name") or "")
+    args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+    compact_args: dict[str, Any] = {}
+    for k in ("Path", "AbsolutePath", "TargetFile", "path", "file", "CommandLine", "command", "intent", "ServerName", "ToolName", "Tool", "query", "Query"):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            compact_args[k] = " ".join(v.split())[:140]
+    if len(compact_args) < len(args):
+        compact_args["_slim"] = True
+    out: dict[str, Any] = {"name": name, "args": compact_args}
+    if fc.get("id") is not None:
+        out["id"] = fc["id"]
+    return out
+
+
+def _compact_checkpoint_fr(fr: dict[str, Any]) -> dict[str, Any]:
+    name = str(fr.get("name") or "")
+    resp = fr.get("response")
+    tag = "TOOL_OK"
+    brief = ""
+    if isinstance(resp, dict):
+        if resp.get("error"):
+            tag = "TOOL_ERR"
+            brief = " ".join(str(resp["error"]).split())[:140]
+        elif resp.get("ok") is False:
+            tag = "TOOL_ERR"
+            brief = " ".join(str(resp.get("output") or resp.get("message") or "").split())[:140]
+        else:
+            raw = resp.get("output") or resp.get("content") or resp.get("result") or ""
+            brief = " ".join(str(raw).split())[:140]
+    elif resp is not None:
+        brief = " ".join(str(resp).split())[:140]
+    summary = f"[{tag}] {name}" + (f": {brief}" if brief else "")
+    out: dict[str, Any] = {"name": name, "response": {"output": summary}}
+    if fr.get("id") is not None:
+        out["id"] = fr["id"]
+    return out
+
+
+def slim_checkpoint_contents(
+    contents: list[Any],
+    *,
+    preslim_enabled: bool = True,
+    keep_tail_msgs: int = 16,
+    min_chars: int = 120_000,
+    ground_truth_block: str = "",
+) -> dict[str, Any]:
+    """FrostShield :: Checkpoint Slimmer + Truth Anchor injector for native checkpoint calls.
+
+    Preserves all user/model text and recent active-tail messages while stripping old
+    thoughtSignatures and condensing old tool call/response dumps deterministically.
+    """
+    if not isinstance(contents, list) or not contents:
+        return {
+            "contents": contents,
+            "slimmed": False,
+            "ground_truth_injected": False,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "saved_chars": 0,
+        }
+
+    msg_sizes = [len(json.dumps(m, separators=(",", ":"), ensure_ascii=False)) for m in contents]
+    raw_chars = sum(msg_sizes)
+    n = len(contents)
+    eff_keep = max(4, int(keep_tail_msgs))
+    should_slim = bool(preslim_enabled) and raw_chars >= max(20_000, int(min_chars)) and n > eff_keep + 2
+
+    tail_start = max(0, n - 1 - eff_keep)
+    if should_slim:
+        # Preserve at least 32,000 raw chars in the active tail (within safe bounds)
+        tail_chars = sum(msg_sizes[tail_start : n - 1])
+        min_tail_start = max(2, n // 4)
+        while tail_start > min_tail_start and tail_chars < 32_000:
+            tail_start -= 1
+            tail_chars += msg_sizes[tail_start]
+        # Never split across an active functionCall -> functionResponse pair
+        while tail_start > 0:
+            msg = contents[tail_start]
+            has_fr = isinstance(msg, dict) and any(
+                isinstance(p, dict) and "functionResponse" in p for p in (msg.get("parts") or [])
+            )
+            if not has_fr:
+                break
+            tail_start -= 1
+        if tail_start <= 0:
+            should_slim = False
+
+    out_msgs: list[dict[str, Any]] = []
+    if should_slim:
+        for idx in range(n - 1):
+            msg = contents[idx]
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "user")
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                continue
+            new_parts: list[dict[str, Any]] = []
+            is_old = idx < tail_start
+            for p in parts:
+                if not isinstance(p, dict):
+                    continue
+                if p.get("thought") is True:
+                    continue
+                if is_old:
+                    if isinstance(p.get("functionCall"), dict):
+                        new_parts.append({"functionCall": _compact_checkpoint_fc(p["functionCall"])})
+                        continue
+                    if isinstance(p.get("functionResponse"), dict):
+                        new_parts.append({"functionResponse": _compact_checkpoint_fr(p["functionResponse"])})
+                        continue
+                    if isinstance(p.get("text"), str):
+                        cap = 2000 if role == "user" else 2500
+                        new_parts.append({"text": _trim_text_head_tail(p["text"], cap)})
+                        continue
+                else:
+                    clean_p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
+                    if isinstance(clean_p.get("text"), str) and len(clean_p["text"]) > 24_000:
+                        clean_p["text"] = _trim_text_head_tail(clean_p["text"], 24_000)
+                    new_parts.append(clean_p)
+            if new_parts:
+                if out_msgs and out_msgs[-1].get("role") == role:
+                    out_msgs[-1]["parts"].extend(new_parts)
+                else:
+                    out_msgs.append({"role": role, "parts": new_parts})
+    else:
+        for idx in range(n - 1):
+            msg = contents[idx]
+            if isinstance(msg, dict):
+                out_msgs.append(dict(msg))
+
+    # Clone final checkpoint prompt message and optionally inject ground-truth anchor
+    last_msg = contents[-1]
+    gt_injected = False
+    gt_block = (ground_truth_block or "").strip()
+    if isinstance(last_msg, dict):
+        last_parts = [dict(p) if isinstance(p, dict) else p for p in (last_msg.get("parts") or [])]
+        if gt_block:
+            already = any(
+                isinstance(p, dict) and "<frostbyte_verified_ground_truth>" in str(p.get("text") or "")
+                for p in last_parts
+            )
+            if not already:
+                injected = False
+                for p in last_parts:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        p["text"] = f"{gt_block}\n\n{p['text']}"
+                        injected = True
+                        break
+                if not injected:
+                    last_parts.insert(0, {"text": gt_block})
+                gt_injected = True
+        out_msgs.append({**last_msg, "parts": last_parts})
+
+    out_chars = sum(len(json.dumps(m, separators=(",", ":"), ensure_ascii=False)) for m in out_msgs)
+    slimmed = should_slim and out_chars < raw_chars
+    if should_slim and not slimmed:
+        # Fallback if slimming didn't reduce size
+        fallback_msgs = [dict(m) if isinstance(m, dict) else m for m in contents[:-1]] + [out_msgs[-1]]
+        out_msgs = fallback_msgs
+        out_chars = sum(len(json.dumps(m, separators=(",", ":"), ensure_ascii=False)) for m in out_msgs)
+
+    return {
+        "contents": out_msgs,
+        "slimmed": slimmed,
+        "ground_truth_injected": gt_injected,
+        "raw_chars": raw_chars,
+        "out_chars": out_chars,
+        "saved_chars": max(0, raw_chars - out_chars) if slimmed else 0,
+    }
 
 

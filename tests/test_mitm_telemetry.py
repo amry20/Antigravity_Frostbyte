@@ -20,6 +20,7 @@ from frostbyte.mitm_telemetry import (
     is_native_checkpoint_request,
     load_shaping_config,
     resolve_generate_model_id,
+    rewrite_fetch_config_flags,
     rewrite_native_checkpoint_config,
     save_shaping_config,
     shape_generation_config,
@@ -291,7 +292,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         try:
             defaults = default_shaping_config()
             self.assertFalse(defaults["adaptive_thinking"])
-            self.assertTrue(defaults["auto_compact"])
+            self.assertFalse(defaults["auto_compact"])
+            self.assertEqual(defaults["compactor_priority"], "native_only")
             self.assertEqual(defaults["compact_mode"], "llm_fallback")
             self.assertEqual(defaults["compact_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 8192)
@@ -307,6 +309,15 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["restart_compact_min_idle_sec"], 240)
             self.assertEqual(defaults["compact_summary_budget"], 12_000)
             self.assertEqual(defaults["compact_keep_recent_turns"], 8)
+            self.assertTrue(defaults["frostshield_enabled"])
+            self.assertTrue(defaults["frostshield_checkpoint_preslim"])
+            self.assertTrue(defaults["frostshield_ground_truth"])
+            self.assertTrue(defaults["frostshield_archive_tool_args"])
+            self.assertTrue(defaults["frostshield_auto_slice_read"])
+            self.assertEqual(defaults["frostshield_checkpoint_keep_tail_msgs"], 16)
+            self.assertEqual(defaults["frostshield_checkpoint_min_chars"], 120_000)
+            self.assertEqual(defaults["frostshield_archive_tool_args_min_chars"], 1500)
+            self.assertEqual(defaults["frostshield_archive_tool_args_keep_tail_msgs"], 32)
         finally:
             for k, v in saved_env.items():
                 if v is not None:
@@ -456,6 +467,89 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertFalse(cc["useLastPlannerModel"])
         self.assertEqual(cc["checkpointModel"], "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE")
 
+    def test_rewrite_native_checkpoint_config_strips_snapshots(self) -> None:
+        payload = {
+            "availableExperiences": [
+                {
+                    "name": "gemini-3.8-flash-tiered",
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": json.dumps(
+                                    {
+                                        "max_token_limit": "256000",
+                                        "token_threshold": "50000",
+                                        "include_artifact_snapshots": True,
+                                        "include_running_task_snapshots": True,
+                                        "include_subagent_snapshots": True,
+                                        "include_conversation_log": False,
+                                        "include_last_user_message": True,
+                                    }
+                                )
+                            }
+                        }
+                    },
+                }
+            ],
+            "checkpointConfig": {
+                "includeArtifactSnapshots": True,
+                "includeRunningTaskSnapshots": True,
+                "includeSubagentSnapshots": True,
+                "includeConversationLog": True,
+            },
+        }
+        _, res = rewrite_native_checkpoint_config(
+            payload,
+            max_token_limit=0,
+            checkpoint_model="",
+            strip_snapshots=True,
+        )
+        self.assertTrue(res["rewritten"])
+        self.assertTrue(res["strip_snapshots"])
+        exp_cfg = json.loads(
+            payload["availableExperiences"][0]["surfaceConfig"]["modelExperiments"][
+                "CASCADE_USE_EXPERIMENT_CHECKPOINTER"
+            ]["stringValue"]
+        )
+        self.assertFalse(exp_cfg["include_artifact_snapshots"])
+        self.assertFalse(exp_cfg["include_running_task_snapshots"])
+        self.assertFalse(exp_cfg["include_subagent_snapshots"])
+        # Core context flags must remain untouched
+        self.assertFalse(exp_cfg["include_conversation_log"])
+        self.assertTrue(exp_cfg["include_last_user_message"])
+        # CamelCase block also stripped
+        cc = payload["checkpointConfig"]
+        self.assertFalse(cc["includeArtifactSnapshots"])
+        self.assertFalse(cc["includeRunningTaskSnapshots"])
+        self.assertFalse(cc["includeSubagentSnapshots"])
+        self.assertTrue(cc["includeConversationLog"])
+
+    def test_rewrite_fetch_config_flags_clamps_ambient_skill_desc(self) -> None:
+        payload = {
+            "experimentConfig": {
+                "experimentFlags": [
+                    {"name": "ambient_skill_description_max_chars", "stringValue": "0"},
+                    {"name": "ambient_injection_enabled", "boolValue": True},
+                ]
+            },
+            "flat": {"ambient_skill_description_max_chars": 500},
+            "tighter": {"ambientSkillDescriptionMaxChars": "100"},
+        }
+        _, res = rewrite_fetch_config_flags(payload, ambient_skill_desc_max_chars=160)
+        self.assertTrue(res["rewritten"])
+        self.assertEqual(res["ambient_skill_desc_max_chars"], 160)
+        self.assertEqual(
+            payload["experimentConfig"]["experimentFlags"][0]["stringValue"],
+            "160",
+        )
+        self.assertEqual(payload["flat"]["ambient_skill_description_max_chars"], 160)
+        # Tighter positive server limit (100 < 160) is preserved
+        self.assertEqual(payload["tighter"]["ambientSkillDescriptionMaxChars"], "100")
+
+        # Disabled (0) is a no-op
+        _, noop = rewrite_fetch_config_flags({"ambient_skill_description_max_chars": "0"}, ambient_skill_desc_max_chars=0)
+        self.assertFalse(noop["rewritten"])
+
     def test_resolve_generate_model_id(self):
         self.assertEqual(
             resolve_generate_model_id("MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"),
@@ -603,10 +697,10 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             m_dir = Path(tmp_str)
             dflt = default_shaping_config()
-            self.assertTrue(dflt["model_condense_enabled"])
+            self.assertFalse(dflt["model_condense_enabled"])
             self.assertEqual(dflt["model_condense_min_chars"], 8000)
             self.assertEqual(dflt["model_condense_budget"], 2500)
-            self.assertEqual(dflt["model_condense_mode"], "llm_fallback")
+            self.assertEqual(dflt["model_condense_mode"], "deterministic")
             self.assertEqual(dflt["model_condense_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(dflt["model_condense_thinking_budget"], 0)
 
@@ -1147,6 +1241,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
+            addon1.auto_compact = True
+            addon1.compactor_priority = "frostbyte_first"
 
             from frostbyte import mitm_pipeline as pipe_mod
             flow1 = _make_flow("33333333-3333-3333-3333-333333333333")
@@ -1158,6 +1254,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon2 = addon_mod.FrostByteMitmAddon()
             addon2.auto_compact = True
+            addon2.compactor_priority = "frostbyte_first"
+            addon2.restart_compact = True
             addon2.compact_mode = "deterministic"
             addon2.idle_compact_ttl_sec = 600.0
             addon2.idle_compact_min_chars = 50_000
@@ -1232,6 +1330,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
+            addon1.auto_compact = True
+            addon1.compactor_priority = "frostbyte_first"
             flow1 = _make_flow("44444444-4444-4444-4444-444444444444")
             with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
                 asyncio.run(addon1.request(flow1))
@@ -1255,6 +1355,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
+            addon1.auto_compact = True
+            addon1.compactor_priority = "frostbyte_first"
             flow1 = _make_flow("55555555-5555-5555-5555-555555555555")
             with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
                 asyncio.run(addon1.request(flow1))
@@ -1263,6 +1365,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon_warm = addon_mod.FrostByteMitmAddon()
             addon_warm.auto_compact = True
+            addon_warm.compactor_priority = "frostbyte_first"
+            addon_warm.restart_compact = True
             addon_warm.compact_mode = "deterministic"
             addon_warm.idle_compact_ttl_sec = 600.0
             addon_warm.idle_compact_min_chars = 50_000
@@ -1279,6 +1383,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
+            addon1.auto_compact = True
+            addon1.compactor_priority = "frostbyte_first"
             flow1 = _make_flow("66666666-6666-6666-6666-666666666666")
             with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
                 asyncio.run(addon1.request(flow1))
@@ -1287,6 +1393,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon_on = addon_mod.FrostByteMitmAddon()
             addon_on.auto_compact = True
+            addon_on.compactor_priority = "frostbyte_first"
+            addon_on.restart_compact = True
             addon_on.compact_mode = "deterministic"
             addon_on.idle_compact_ttl_sec = 600.0
             addon_on.idle_compact_min_chars = 50_000
@@ -1422,11 +1530,11 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         from frostbyte.mitm_pipeline import MitmPipeline
 
         cfg = default_shaping_config()
-        self.assertEqual(cfg["idle_compact_ttl_sec"], 270)
+        self.assertEqual(cfg["idle_compact_ttl_sec"], 0)
         self.assertEqual(cfg["restart_compact_min_idle_sec"], 240)
         with tempfile.TemporaryDirectory() as tmp_str:
             addon = MitmPipeline(mitm_dir=Path(tmp_str))
-            self.assertEqual(addon.idle_compact_ttl_sec, 270.0)
+            self.assertEqual(addon.idle_compact_ttl_sec, 0.0)
 
     def test_fold_cli_noise_text_is_idempotent_and_saves_chars(self) -> None:
         from frostbyte.mitm_summarizer import _fold_cli_noise_text
@@ -1751,6 +1859,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             addon = MitmPipeline(mitm_dir=Path(tmp_str))
             addon.auto_compact = True
+            addon.compactor_priority = "frostbyte_first"
             addon.compact_mode = "llm_fallback"
             addon.compact_min_messages = 16
             addon.compact_min_chars = 40_000

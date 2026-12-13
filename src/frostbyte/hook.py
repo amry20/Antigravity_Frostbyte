@@ -692,6 +692,23 @@ def _strip_outer_quotes(token: str) -> str:
     return token
 
 
+def _effective_auto_slice_read(cfg: Config) -> bool:
+    if not cfg.guard_auto_slice_read:
+        return False
+    shaping_path = cfg.data_dir / "mitm" / "shaping_config.json"
+    if shaping_path.is_file():
+        try:
+            raw = json.loads(shaping_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("frostshield_enabled") is False:
+                    return False
+                if isinstance(raw.get("frostshield_auto_slice_read"), bool):
+                    return raw["frostshield_auto_slice_read"]
+        except Exception:
+            pass
+    return True
+
+
 def _build_read_guard_hint(cfg: Config, abs_path: str, suffix: str) -> str:
     if suffix in _DATA_LOG_SUFFIXES:
         return (
@@ -1248,6 +1265,38 @@ def process_hook_payload(
                     exceeds_lines = line_count is not None and line_count > cfg.guard_read_max_lines
                     exceeds_bytes = byte_size is not None and byte_size > cfg.guard_read_max_bytes
                     if exceeds_lines or exceeds_bytes:
+                        if (
+                            _effective_auto_slice_read(cfg)
+                            and exceeds_lines
+                            and not is_mcp
+                            and tool_name in {"read_file", "view_file"}
+                            and suffix not in _DATA_LOG_SUFFIXES
+                        ):
+                            slice_end_target = cfg.guard_read_max_lines
+                            slice_cap = cfg.guard_read_max_bytes * 2
+                            slice_bytes = _slice_byte_size_up_to(file_path, 1, slice_end_target, slice_cap)
+                            if slice_bytes is not None and slice_bytes <= slice_cap:
+                                overwrite_args: dict[str, Any] = (
+                                    {"offset": 1, "limit": slice_end_target}
+                                    if tool_name == "sqz_read_file"
+                                    else {"StartLine": 1, "EndLine": slice_end_target}
+                                )
+                                eff_args = {**args, **overwrite_args}
+                                dedup_decision = _check_and_record_session_read(
+                                    cfg,
+                                    sid=sid,
+                                    tool_name=tool_name,
+                                    abs_path=abs_path,
+                                    args=eff_args,
+                                    step_idx=step_idx,
+                                )
+                                if dedup_decision is not None:
+                                    return dedup_decision
+                                _reset_discovery_streak(cfg, sid)
+                                return {
+                                    "decision": "allow",
+                                    "overwrite": overwrite_args,
+                                }
                         reason_prefix = (
                             f"File exceeds {cfg.guard_read_max_lines} lines."
                             if exceeds_lines

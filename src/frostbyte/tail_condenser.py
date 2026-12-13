@@ -1561,3 +1561,302 @@ def _hash_of(messages: list[Any], k: int) -> str:
     return h.hexdigest()
 
 
+_VAULT_ARG_KEYS = frozenset(
+    {
+        "content",
+        "codecontent",
+        "target",
+        "replacement",
+        "targetcontent",
+        "replacementcontent",
+        "code",
+        "commandline",
+        "command",
+    }
+)
+
+
+def _archive_text_value(
+    context_store: Any,
+    *,
+    label: str,
+    text: str,
+    kind: str,
+    path_hint: str = "",
+) -> str:
+    preview = " ".join(text[:120].split())
+    p_part = f" path={path_hint}" if path_hint else ""
+    if context_store is not None:
+        try:
+            res = context_store.index_text(label, text, source_type="auto")
+            sid = int(getattr(res, "source_id", 0) or 0)
+            if sid > 0:
+                return (
+                    f"[frostbyte: archived in ContextStore source_id={sid} ({len(text)} chars, {kind})"
+                    f"{p_part}; read via fb_read_slices]"
+                )
+        except Exception:
+            pass
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"[frostbyte: arg vaulted sha={digest} ({len(text)} chars, {kind}){p_part} preview={preview!r}]"
+
+
+def _fr_has_error(resp: Any) -> bool:
+    if isinstance(resp, dict):
+        if resp.get("isError") or resp.get("error") or resp.get("ok") is False:
+            return True
+        txt = resp.get("output") or resp.get("content") or resp.get("result") or ""
+        if isinstance(txt, str) and (
+            "Encountered error in tool execution:" in txt
+            or re.search(r"Command exited with code\s+[1-9]\d*", txt)
+        ):
+            return True
+    elif isinstance(resp, str) and "Encountered error in tool execution:" in resp:
+        return True
+    return False
+
+
+def _meets_vault_savings(orig_len: int, stub_len: int, eff_min: int) -> bool:
+    if orig_len <= 0 or stub_len >= orig_len:
+        return False
+    min_saved = 800 if eff_min >= 1500 else max(300, eff_min // 2)
+    return (orig_len - stub_len) >= min_saved and stub_len < int(orig_len * 0.35)
+
+
+def _extract_path_hint(args: dict[str, Any], default: str = "") -> str:
+    for pk in ("Path", "AbsolutePath", "TargetFile", "path", "file"):
+        pv = args.get(pk)
+        if isinstance(pv, str) and pv.strip() and len(pv) <= 300:
+            return _basename_hint(pv.strip())
+    return default
+
+
+def _archive_arg_dict(
+    args: dict[str, Any],
+    *,
+    fc_name: str,
+    context_store: Any,
+    eff_min: int,
+    parent_path_hint: str = "",
+    allow_nested_arguments: bool = True,
+) -> tuple[dict[str, Any], int, int, bool]:
+    """Archive oversized string/edits fields in an args dict (including call_mcp_tool Arguments)."""
+    path_hint = _extract_path_hint(args, parent_path_hint)
+    if allow_nested_arguments and isinstance(args.get("Arguments"), dict) and not path_hint:
+        path_hint = _extract_path_hint(args["Arguments"], "")
+    new_args: dict[str, Any] = {}
+    archived_count = 0
+    saved_chars = 0
+    args_changed = False
+
+    for ak, av in args.items():
+        if (
+            ak.lower() in _VAULT_ARG_KEYS
+            and isinstance(av, str)
+            and len(av) >= eff_min
+            and not av.startswith("[frostbyte:")
+        ):
+            stub = _archive_text_value(
+                context_store,
+                label=f"arg:{fc_name}:{path_hint or ak}",
+                text=av,
+                kind=f"{fc_name}.{ak}",
+                path_hint=path_hint,
+            )
+            if _meets_vault_savings(len(av), len(stub), eff_min):
+                new_args[ak] = stub
+                archived_count += 1
+                saved_chars += len(av) - len(stub)
+                args_changed = True
+                continue
+        elif ak.lower() == "edits" and isinstance(av, list):
+            new_edits: list[Any] = []
+            edits_changed = False
+            for item in av:
+                if not isinstance(item, dict):
+                    new_edits.append(item)
+                    continue
+                new_item = dict(item)
+                epath = str(item.get("path") or item.get("Path") or path_hint or "")
+                for ek in ("Target", "Replacement", "target", "replacement"):
+                    ev = item.get(ek)
+                    if (
+                        isinstance(ev, str)
+                        and len(ev) >= eff_min
+                        and not ev.startswith("[frostbyte:")
+                    ):
+                        stub = _archive_text_value(
+                            context_store,
+                            label=f"arg:{fc_name}:{epath or ek}",
+                            text=ev,
+                            kind=f"{fc_name}.{ek}",
+                            path_hint=_basename_hint(epath) if epath else "",
+                        )
+                        if _meets_vault_savings(len(ev), len(stub), eff_min):
+                            new_item[ek] = stub
+                            archived_count += 1
+                            saved_chars += len(ev) - len(stub)
+                            edits_changed = True
+                new_edits.append(new_item)
+            if edits_changed:
+                new_args[ak] = new_edits
+                args_changed = True
+                continue
+        elif allow_nested_arguments and ak == "Arguments" and isinstance(av, dict):
+            sub_name = str(args.get("ToolName") or fc_name)
+            sub_args, sub_cnt, sub_saved, sub_changed = _archive_arg_dict(
+                av,
+                fc_name=sub_name,
+                context_store=context_store,
+                eff_min=eff_min,
+                parent_path_hint=path_hint,
+                allow_nested_arguments=False,
+            )
+            if sub_changed:
+                new_args[ak] = sub_args
+                archived_count += sub_cnt
+                saved_chars += sub_saved
+                args_changed = True
+                continue
+        new_args[ak] = av
+
+    return new_args, archived_count, saved_chars, args_changed
+
+
+def archive_frozen_tool_args(
+    messages: list[Any],
+    *,
+    context_store: Any = None,
+    min_chars: int = 1500,
+    keep_tail_msgs: int = 32,
+    total_messages: int = 0,
+    msg_offset: int = 0,
+) -> tuple[list[Any], int, int]:
+    """FrostShield :: Arg Vault — archive oversized frozen tool args & responses to ContextStore.
+
+    Designed to run ONCE when a prefix segment is frozen into ``FrozenPrefixStore``.
+    Never touches signed Gemini functionCall parts (``thoughtSignature``), failed/unpaired
+    tool calls, or active tail messages.
+    Returns ``(out_messages, archived_count, saved_chars)``.
+    """
+    eff_min = max(400, int(min_chars))
+    eff_keep = max(8, int(keep_tail_msgs))
+    out_messages: list[Any] = []
+    archived_count = 0
+    saved_chars = 0
+
+    # Pair functionCall -> functionResponse across the segment so errored or unpaired calls stay verbatim
+    pending_by_id: dict[str, tuple[int, int]] = {}
+    pending_by_name: dict[str, list[tuple[int, int]]] = {}
+    fc_has_ok_response: dict[tuple[int, int], bool] = {}
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+            continue
+        for p_idx, p in enumerate(msg["parts"]):
+            if not isinstance(p, dict):
+                continue
+            fc = p.get("functionCall")
+            if isinstance(fc, dict):
+                fc_id = fc.get("id")
+                fc_name = str(fc.get("name") or "")
+                if isinstance(fc_id, str) and fc_id:
+                    pending_by_id[fc_id] = (m_idx, p_idx)
+                elif fc_name:
+                    pending_by_name.setdefault(fc_name, []).append((m_idx, p_idx))
+                continue
+            fr = p.get("functionResponse")
+            if isinstance(fr, dict):
+                fr_id = fr.get("id")
+                fr_name = str(fr.get("name") or "")
+                matched_key: tuple[int, int] | None = None
+                if isinstance(fr_id, str) and fr_id in pending_by_id:
+                    matched_key = pending_by_id.pop(fr_id)
+                elif fr_name and fr_name in pending_by_name and pending_by_name[fr_name]:
+                    matched_key = pending_by_name[fr_name].pop(0)
+                if matched_key is not None:
+                    fc_has_ok_response[matched_key] = not _fr_has_error(fr.get("response"))
+
+    for m_idx, msg in enumerate(messages):
+        global_idx = msg_offset + m_idx
+        if total_messages > 0 and (total_messages - global_idx) <= eff_keep:
+            out_messages.append(msg)
+            continue
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+            out_messages.append(msg)
+            continue
+
+        msg_changed = False
+        new_parts: list[Any] = []
+        for p_idx, p in enumerate(msg["parts"]):
+            if not isinstance(p, dict):
+                new_parts.append(p)
+                continue
+
+            # 1. Unsigned functionCall args with successful functionResponse (never mutate signed functionCalls)
+            fc = p.get("functionCall")
+            if (
+                isinstance(fc, dict)
+                and fc_has_ok_response.get((m_idx, p_idx)) is True
+                and "thoughtSignature" not in p
+                and "thought_signature" not in p
+                and "thoughtSignature" not in fc
+                and "thought_signature" not in fc
+                and isinstance(fc.get("args"), dict)
+            ):
+                fc_name = str(fc.get("name") or "tool")
+                new_args, a_cnt, a_saved, args_changed = _archive_arg_dict(
+                    fc["args"],
+                    fc_name=fc_name,
+                    context_store=context_store,
+                    eff_min=eff_min,
+                )
+                if args_changed:
+                    archived_count += a_cnt
+                    saved_chars += a_saved
+                    new_parts.append({**p, "functionCall": {**fc, "args": new_args}})
+                    msg_changed = True
+                    continue
+
+            # 2. Frozen functionResponse payloads >= eff_min (never has thoughtSignature)
+            fr = p.get("functionResponse")
+            if isinstance(fr, dict):
+                resp = fr.get("response")
+                if isinstance(resp, dict) and (
+                    resp.get("frostbyte_mitm_dedup")
+                    or resp.get("frostbyte_arg_vault")
+                    or resp.get("frostbyte_externalized")
+                ):
+                    new_parts.append(p)
+                    continue
+                raw_str = resp if isinstance(resp, str) else _dumps(resp)
+                if len(raw_str) >= eff_min and "[frostbyte: archived in ContextStore" not in raw_str[:220]:
+                    fr_name = str(fr.get("name") or "tool")
+                    stub = _archive_text_value(
+                        context_store,
+                        label=f"resp:{fr_name}",
+                        text=raw_str,
+                        kind=fr_name,
+                    )
+                    new_fr = dict(fr)
+                    new_fr["response"] = {
+                        "frostbyte_arg_vault": True,
+                        "original_chars": len(raw_str),
+                        "output": stub,
+                    }
+                    new_part = {**p, "functionResponse": new_fr}
+                    new_len = len(_dumps(new_part))
+                    old_len = len(_dumps(p))
+                    if _meets_vault_savings(old_len, new_len, eff_min):
+                        new_parts.append(new_part)
+                        archived_count += 1
+                        saved_chars += old_len - new_len
+                        msg_changed = True
+                        continue
+
+            new_parts.append(p)
+
+        out_messages.append({**msg, "parts": new_parts} if msg_changed else msg)
+
+    return out_messages, archived_count, saved_chars
+
+

@@ -1209,6 +1209,7 @@ class TestAutoCompactV2(unittest.TestCase):
             addon = mod.FrostByteMitmAddon()
             addon.compact_mode = "llm_fallback"
             addon.auto_compact = True
+            addon.compactor_priority = "frostbyte_first"
             addon.compact_min_messages = 10
             addon.compact_min_chars = 5_000
             addon.compact_keep_recent_turns = 0
@@ -1434,6 +1435,7 @@ class TestAutoCompactV2(unittest.TestCase):
             spec.loader.exec_module(mod)
             addon = mod.FrostByteMitmAddon()
             addon.auto_compact = True
+            addon.frostshield_enabled = False
             addon.compact_min_messages = 10
             addon.compact_min_chars = 5_000
 
