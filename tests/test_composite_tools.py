@@ -203,6 +203,104 @@ class CompositeToolsTests(unittest.TestCase):
             else:
                 os.environ["FROSTBYTE_MCP_EXCLUDE_TOOLS"] = old
 
+    def test_apply_edits_preserves_lf_and_crlf_line_endings(self) -> None:
+        lf_file = self.root / "lf.py"
+        crlf_file = self.root / "crlf.py"
+        lf_file.write_bytes(b"def a():\n    x = 1\n    return x\n")
+        crlf_file.write_bytes(b"def b():\r\n    y = 2\r\n    return y\r\n")
+
+        res = apply_edits(
+            [
+                {"path": "lf.py", "target": "x = 1", "replacement": "x = 10\n    x += 1"},
+                {"path": "crlf.py", "target": "y = 2", "replacement": "y = 20\n    y += 1"},
+            ],
+            root=self.root,
+        )
+        self.assertEqual(res["applied"], 2)
+        lf_raw = lf_file.read_bytes()
+        crlf_raw = crlf_file.read_bytes()
+        self.assertNotIn(b"\r\n", lf_raw)
+        self.assertEqual(lf_raw, b"def a():\n    x = 10\n    x += 1\n    return x\n")
+        self.assertIn(b"\r\n", crlf_raw)
+        self.assertEqual(crlf_raw, b"def b():\r\n    y = 20\r\n    y += 1\r\n    return y\r\n")
+
+        # Symbol edit also preserves CRLF and LF separately
+        res_sym = apply_edits(
+            [
+                {"path": "lf.py", "symbol": "a", "target": "return x", "replacement": "return x + 1"},
+                {"path": "crlf.py", "symbol": "b", "target": "return y", "replacement": "return y + 1"},
+            ],
+            root=self.root,
+        )
+        self.assertEqual(res_sym["applied"], 2)
+        self.assertNotIn(b"\r\n", lf_file.read_bytes())
+        self.assertEqual(crlf_file.read_bytes(), b"def b():\r\n    y = 20\r\n    y += 1\r\n    return y + 1\r\n")
+
+    def test_apply_edits_rejects_ambiguous_literal_without_replace_all(self) -> None:
+        f = self.root / "dup.py"
+        original = b"VAL = 1\nOTHER = 2\nVAL = 1\n"
+        f.write_bytes(original)
+
+        bad = apply_edits(
+            [{"path": "dup.py", "target": "VAL = 1", "replacement": "VAL = 9"}],
+            root=self.root,
+        )
+        self.assertEqual(bad["applied"], 0)
+        self.assertIn("matched 2 times", bad["error"])
+        self.assertEqual(f.read_bytes(), original)
+
+        ok = apply_edits(
+            [{"path": "dup.py", "target": "VAL = 1", "replacement": "VAL = 9", "replace_all": True}],
+            root=self.root,
+        )
+        self.assertEqual(ok["applied"], 1)
+        self.assertEqual(f.read_bytes(), b"VAL = 9\nOTHER = 2\nVAL = 9\n")
+
+    def test_batch_search_handles_single_file_and_bad_regex(self) -> None:
+        f = self.root / "single.py"
+        f.write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+        res = batch_search(
+            [
+                {"pattern": "alpha", "path": "single.py"},
+                {"pattern": "[unclosed", "path": "single.py", "regex": True},
+            ],
+            root=self.root,
+        )
+        self.assertIn("single.py:1:", res)
+        self.assertIn("[invalid regex:", res)
+
+    def test_apply_edits_rolls_back_on_write_oserror(self) -> None:
+        from unittest.mock import patch
+
+        f1 = self.root / "one.py"
+        f2 = self.root / "two.py"
+        orig1 = b"A = 1\n"
+        orig2 = b"B = 2\n"
+        f1.write_bytes(orig1)
+        f2.write_bytes(orig2)
+
+        real_write_bytes = Path.write_bytes
+
+        def flaky_write_bytes(self_path: Path, data: bytes) -> int:
+            if self_path.name == "two.py":
+                raise PermissionError("simulated disk lock")
+            return real_write_bytes(self_path, data)
+
+        with patch.object(Path, "write_bytes", flaky_write_bytes):
+            res = apply_edits(
+                [
+                    {"path": "one.py", "target": "A = 1", "replacement": "A = 99"},
+                    {"path": "two.py", "target": "B = 2", "replacement": "B = 88"},
+                ],
+                root=self.root,
+            )
+
+        self.assertEqual(res["applied"], 0)
+        self.assertIn("rolled back", res["error"])
+        self.assertEqual(f1.read_bytes(), orig1)
+        self.assertEqual(f2.read_bytes(), orig2)
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1102,7 +1102,7 @@ def process_hook_payload(
 
     if is_mcp and tool_name in _MCP_SHELL_EXEC_NAMES:
         _reset_discovery_streak(cfg, sid)
-        if tool_name == "ctx_execute":
+        if tool_name in {"ctx_execute", "fb_execute"}:
             lang = str(args.get("language") or "shell").strip().lower()
             if lang in {"shell", "sh", "bash", "powershell", "pwsh", "cmd", ""}:
                 code = str(args.get("code", ""))
@@ -1113,7 +1113,7 @@ def process_hook_payload(
                     shell_read_decision = _check_shell_read_bypass(cfg, code)
                     if shell_read_decision is not None:
                         return shell_read_decision
-        elif tool_name == "ctx_batch":
+        elif tool_name in {"ctx_batch", "fb_batch"}:
             cmds = args.get("commands")
             if isinstance(cmds, list):
                 for item in cmds:

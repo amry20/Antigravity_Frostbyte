@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import time
@@ -189,6 +188,8 @@ def run_checks(
 
 
 def _iter_repo_files(root: Path, limit: int = 4000) -> list[Path]:
+    if root.is_file():
+        return [root]
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
@@ -197,6 +198,36 @@ def _iter_repo_files(root: Path, limit: int = 4000) -> list[Path]:
             if len(out) >= limit:
                 return out
     return out
+
+
+def _split_git_args(pattern: str) -> list[str]:
+    """Tokenize git subcommand arguments while preserving Windows backslashes."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    has_token = False
+    for ch in pattern:
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            in_quote = ch
+            has_token = True
+        elif ch.isspace():
+            if has_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                has_token = False
+        else:
+            buf.append(ch)
+            has_token = True
+    if in_quote is not None:
+        raise ValueError("No closing quotation")
+    if has_token:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[int, str, str]:
@@ -212,7 +243,10 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
         return idx, header, "(empty pattern)"
 
     if qtype == "git":
-        parts = shlex.split(pattern, posix=(os.name != "nt"))
+        try:
+            parts = _split_git_args(pattern)
+        except ValueError as exc:
+            return idx, header, f"(invalid git query: {exc})"
         subcmd = parts[0].lower() if parts else ""
         if subcmd not in _SAFE_GIT_SUBCOMMANDS:
             return idx, header, f"(blocked non-readonly git subcommand: {subcmd!r})"
@@ -262,7 +296,7 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
     # text / regex search: prefer rg if available
     rg_bin = shutil.which("rg")
     if rg_bin:
-        args = [rg_bin, "--no-heading", "--line-number", "--max-count", "3"]
+        args = [rg_bin, "--no-heading", "--line-number", "-H", "--max-count", "3"]
         if qtype == "text":
             args.append("-F")
         args.extend([pattern, str(target_path)])
@@ -275,9 +309,13 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
                 errors="replace",
                 timeout=10,
             )
+            if proc.returncode == 2 and proc.stderr:
+                err_line = proc.stderr.strip().splitlines()[0][:180]
+                return idx, header, f"(invalid regex: {err_line})"
             lines = (proc.stdout or "").splitlines()[:limit]
             rel_lines = []
-            prefix = str(target_path) + os.sep
+            base_prefix = target_path.parent if target_path.is_file() else target_path
+            prefix = str(base_prefix) + os.sep
             for ln in lines:
                 rel_lines.append(ln[len(prefix):] if ln.startswith(prefix) else ln)
             return idx, header, "\n".join(rel_lines) or "(no matches)"
@@ -285,14 +323,17 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
             pass
 
     # Pure-Python fallback
-    rx = re.compile(re.escape(pattern) if qtype == "text" else pattern)
+    try:
+        rx = re.compile(re.escape(pattern) if qtype == "text" else pattern)
+    except re.error as exc:
+        return idx, header, f"(invalid regex: {exc})"
     hits: list[str] = []
     for p in _iter_repo_files(target_path):
         try:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        rel = p.relative_to(target_path).as_posix()
+        rel = p.name if p == target_path else p.relative_to(target_path).as_posix()
         for lno, ln in enumerate(text.splitlines(), 1):
             if rx.search(ln):
                 hits.append(f"{rel}:{lno}:{ln.strip()[:120]}")

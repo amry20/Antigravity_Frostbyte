@@ -113,23 +113,45 @@ def read_slices(
     return cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
 
 
-def _apply_single_edit(content: str, target: str, replacement: str, replace_all: bool) -> str | None:
-    if not target:
-        return None
-    if target in content:
-        return content.replace(target, replacement) if replace_all else content.replace(target, replacement, 1)
+def _normalize_newlines(text: str, nl: str) -> str:
+    lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    return lf.replace("\n", "\r\n") if nl == "\r\n" else lf
 
-    # Whitespace-trimmed line-block fallback for CRLF / trailing-space tolerance
-    norm_content = content.replace("\r\n", "\n")
-    norm_target = target.replace("\r\n", "\n")
-    if norm_target in norm_content:
+
+def _apply_single_edit(
+    content: str,
+    target: str,
+    replacement: str,
+    replace_all: bool,
+) -> tuple[str | None, str | None]:
+    if not target:
+        return None, "target cannot be empty"
+    file_nl = "\r\n" if "\r\n" in content else "\n"
+
+    exact_count = content.count(target)
+    if exact_count > 0:
+        if exact_count > 1 and not replace_all:
+            return None, f"target matched {exact_count} times; refine target or set replace_all=true"
+        repl_matched = _normalize_newlines(replacement, file_nl) if ("\n" in replacement or "\r" in replacement) else replacement
+        updated = content.replace(target, repl_matched) if replace_all else content.replace(target, repl_matched, 1)
+        return updated, None
+
+    # Line-ending tolerance fallback (CRLF <-> LF)
+    norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+    norm_target = target.replace("\r\n", "\n").replace("\r", "\n")
+    norm_count = norm_content.count(norm_target)
+    if norm_count > 0:
+        if norm_count > 1 and not replace_all:
+            return None, f"target matched {norm_count} times; refine target or set replace_all=true"
+        norm_repl = replacement.replace("\r\n", "\n").replace("\r", "\n")
         updated = (
-            norm_content.replace(norm_target, replacement)
+            norm_content.replace(norm_target, norm_repl)
             if replace_all
-            else norm_content.replace(norm_target, replacement, 1)
+            else norm_content.replace(norm_target, norm_repl, 1)
         )
-        return updated.replace("\n", "\r\n") if "\r\n" in content else updated
-    return None
+        return (_normalize_newlines(updated, file_nl), None)
+
+    return None, "target not found"
 
 
 def _apply_symbol_edit(
@@ -199,6 +221,7 @@ def apply_edits(
         return {"applied": 0, "files": [], "error": f"Too many edits ({len(edits)} > 50 limit)"}
 
     staged: dict[Path, str] = {}
+    originals: dict[Path, bytes] = {}
     display_names: dict[Path, str] = {}
     errors: list[str] = []
 
@@ -217,9 +240,11 @@ def apply_edits(
             continue
         if path not in staged:
             try:
-                staged[path] = path.read_text(encoding="utf-8")
+                raw_bytes = path.read_bytes()
+                originals[path] = raw_bytes
+                staged[path] = raw_bytes.decode("utf-8")
                 display_names[path] = raw_path
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 errors.append(f"Edit #{idx} ({raw_path}): {exc}")
                 continue
         if symbol_query:
@@ -235,9 +260,9 @@ def apply_edits(
                 errors.append(f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}")
                 continue
         else:
-            updated = _apply_single_edit(staged[path], target, replacement, replace_all)
+            updated, edit_err = _apply_single_edit(staged[path], target, replacement, replace_all)
             if updated is None:
-                errors.append(f"Edit #{idx} ({raw_path}): target not found")
+                errors.append(f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}")
                 continue
         staged[path] = updated
 
@@ -250,9 +275,23 @@ def apply_edits(
 
     written: list[str] = []
     if not dry_run:
-        for path, new_text in staged.items():
-            path.write_text(new_text, encoding="utf-8")
-            written.append(display_names[path])
+        written_paths: list[Path] = []
+        try:
+            for path, new_text in staged.items():
+                path.write_bytes(new_text.encode("utf-8"))
+                written_paths.append(path)
+                written.append(display_names[path])
+        except OSError as exc:
+            for prev_path in reversed(written_paths):
+                try:
+                    prev_path.write_bytes(originals[prev_path])
+                except OSError:
+                    pass
+            return {
+                "applied": 0,
+                "files": [],
+                "error": f"Write failed (rolled back {len(written_paths)} file(s)): {exc}",
+            }
     else:
         written = [display_names[p] for p in staged]
 
@@ -298,6 +337,7 @@ def _search_with_rg(
         rg_bin,
         "--no-heading",
         "--line-number",
+        "-H",
         "--color",
         "never",
         "--max-count",
@@ -317,12 +357,20 @@ def _search_with_rg(
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
+    if proc.returncode == 2 and proc.stderr:
+        err_line = proc.stderr.strip().splitlines()[0][:180]
+        return [f"[invalid regex: {err_line}]"]
+    base_root = search_root.parent if search_root.is_file() else search_root
+    sep_prefix = str(base_root) + os.sep
+    slash_prefix = str(base_root) + "/"
     hits: list[str] = []
     for line in (proc.stdout or "").splitlines():
         try:
             rel_part = line
-            if str(search_root) in line:
-                rel_part = line.replace(str(search_root) + os.sep, "").replace(str(search_root) + "/", "")
+            if rel_part.startswith(sep_prefix):
+                rel_part = rel_part[len(sep_prefix):]
+            elif rel_part.startswith(slash_prefix):
+                rel_part = rel_part[len(slash_prefix):]
             hits.append(rel_part[:220])
         except Exception:
             hits.append(line[:220])
@@ -338,24 +386,32 @@ def _search_python_fallback(
     is_regex: bool,
     limit: int,
 ) -> list[str]:
-    rx = re.compile(pattern if is_regex else re.escape(pattern))
+    try:
+        rx = re.compile(pattern if is_regex else re.escape(pattern))
+    except re.error as exc:
+        return [f"[invalid regex: {exc}]"]
     hits: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(search_root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
-        for fname in filenames:
-            fpath = Path(dirpath) / fname
-            try:
-                if fpath.stat().st_size > 512_000:
-                    continue
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+    if search_root.is_file():
+        files = [(search_root, search_root.name)]
+    else:
+        files = []
+        for dirpath, dirnames, filenames in os.walk(search_root):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                files.append((fpath, str(fpath.relative_to(search_root))))
+    for fpath, rel in files:
+        try:
+            if fpath.stat().st_size > 512_000:
                 continue
-            rel = str(fpath.relative_to(search_root))
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                if rx.search(line):
-                    hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
-                    if len(hits) >= limit:
-                        return hits
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if rx.search(line):
+                hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                if len(hits) >= limit:
+                    return hits
     return hits
 
 

@@ -122,6 +122,19 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("hello-batch", res["rendered"])
             self.assertIn("exit 2", res["rendered"])
 
+    def test_execute_batch_skips_search_when_secret_output_unindexed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContextStore(Path(tmp) / "ctx.db")
+            store.index_text("existing", "unrelated secret_marker_hit text", source_type="text")
+            res = execute_batch(
+                commands=["echo ghp_1234567890abcdefghij123456 secret_marker_hit"],
+                queries=["secret_marker_hit"],
+                store=store,
+                timeout_ms=10_000,
+            )
+            self.assertIsNone(res["commands"][0]["source_id"])
+            self.assertEqual(res["hits"], [])
+
 
 class McpAndCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -208,6 +221,35 @@ class McpAndCliTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             fetch_url_to_markdown("http://127.0.0.1:8787/")
+
+        # Fail-closed on DNS resolution failure
+        import socket
+        from frostbyte.context_store import _validate_public_http_url
+
+        with patch("socket.getaddrinfo", side_effect=OSError("DNS failed")):
+            with self.assertRaises(ValueError):
+                _validate_public_http_url("https://nonexistent.invalid/")
+
+        with patch("socket.getaddrinfo", return_value=[]):
+            with self.assertRaises(ValueError):
+                _validate_public_http_url("https://empty-dns.invalid/")
+
+        # Block unspecified 0.0.0.0 and IPv4-mapped IPv6 ::ffff:127.0.0.1
+        with self.assertRaises(ValueError):
+            _validate_public_http_url("http://0.0.0.0:8080/")
+        with self.assertRaises(ValueError):
+            _validate_public_http_url("http://[::ffff:127.0.0.1]/")
+
+        # Redirect SSRF protection: 302 to loopback/private/file must raise ValueError
+        from frostbyte.context_store import _make_safe_redirect_handler
+        import urllib.request
+
+        handler = _make_safe_redirect_handler()
+        req = urllib.request.Request("https://example.com/start")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8787/secret")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
 
         class _FakeHeaders:
             def get(self, k: str, default: str | None = None) -> str | None:

@@ -724,6 +724,25 @@ class TestHookContract(unittest.TestCase):
             self.assertEqual(r_ctx_cat["decision"], "deny")
             self.assertIn("frostbyte read", r_ctx_cat["reason"])
 
+            # 2b) call_mcp_tool wrapping fb_execute with destructive git reset --hard -> denied
+            r_fb_destr = process_hook_payload(
+                {
+                    "conversationId": sid,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "frostbyte",
+                            "ToolName": "fb_execute",
+                            "Arguments": {"language": "shell", "code": "git reset --hard"},
+                        },
+                    },
+                },
+                config=cfg,
+            )
+            self.assertEqual(r_fb_destr["decision"], "deny")
+            self.assertIn("git reset --hard", r_fb_destr["reason"])
+
             # 3) codebase-memory-mcp distinct calls do NOT trip discovery burst limit (>3),
             #    while an exact duplicate call IS denied
             for idx in range(5):

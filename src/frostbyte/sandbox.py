@@ -185,7 +185,14 @@ def execute_code(
                 if source_id is not None
                 else f"[frostbyte: output truncated {raw_bytes:,} -> {max_output_bytes:,} B]"
             )
-            output = f"{head}\n...\n{tail}\n\n{hint}".strip() if tail else f"{head[:max_output_bytes]}\n\n{hint}"
+            output = f"{head}\n...\n{tail}\n\n{hint}".strip() if tail else f"{head}\n\n{hint}".strip()
+            if len(output.encode("utf-8", errors="replace")) > max_output_bytes:
+                hint_block = f"\n\n{hint}"
+                hint_bytes = len(hint_block.encode("utf-8", errors="replace"))
+                body_budget = max(64, max_output_bytes - hint_bytes)
+                raw_body = f"{head}\n...\n{tail}".strip() if tail else head
+                clipped_body = raw_body.encode("utf-8", errors="replace")[:body_budget].decode("utf-8", errors="ignore").rstrip()
+                output = f"{clipped_body}{hint_block}".strip()
 
         return ExecResult(
             exit_code=exit_code,
@@ -243,6 +250,8 @@ def execute_batch(
     all_hits = []
     if queries:
         for cr in cmd_results:
+            if cr["source_id"] is None:
+                continue
             hits = store.search(
                 queries,
                 source_id=cr["source_id"],

@@ -81,3 +81,37 @@ def test_plugin_hooks_json_has_session_start() -> None:
     ss = data["frostbyte"]["SessionStart"]
     assert isinstance(ss, list) and ss
     assert "--session-start" in ss[0]["command"]
+
+
+def test_split_git_args_preserves_windows_backslashes_and_unquotes() -> None:
+    from frostbyte.batch_tools import _split_git_args
+
+    assert _split_git_args(r"log -n 5 -- src\frostbyte\cli.py") == [
+        "log",
+        "-n",
+        "5",
+        "--",
+        r"src\frostbyte\cli.py",
+    ]
+    assert _split_git_args(r'log --grep="fix bug" -- "src\my dir\cli.py"') == [
+        "log",
+        "--grep=fix bug",
+        "--",
+        r"src\my dir\cli.py",
+    ]
+
+
+def test_batch_search_git_unmatched_quote_and_single_file(tmp_path: Path) -> None:
+    target = tmp_path / "only.py"
+    target.write_text("needle = 123\n", encoding="utf-8")
+    res = batch_search(
+        [
+            {"type": "git", "pattern": 'log --grep="unclosed'},
+            {"type": "text", "pattern": "needle", "path": "only.py"},
+            {"type": "regex", "pattern": "[unclosed", "path": "only.py"},
+        ],
+        root=str(tmp_path),
+    )
+    assert "(invalid git query:" in res["text"]
+    assert "only.py:1:needle = 123" in res["text"]
+    assert "(invalid regex:" in res["text"]

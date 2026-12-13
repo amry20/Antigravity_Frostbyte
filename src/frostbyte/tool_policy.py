@@ -17,7 +17,7 @@ DISCOVERY_TOOLS = frozenset(
 MCP_DISCOVERY_TOOLS = frozenset(
     {"get_code_snippet", "get_file_outline", "search_graph", "trace_path", "query_graph", "get_architecture"}
 )
-MCP_SHELL_EXEC_TOOLS = frozenset({"ctx_execute", "ctx_batch"})
+MCP_SHELL_EXEC_TOOLS = frozenset({"ctx_execute", "ctx_batch", "fb_execute", "fb_batch"})
 URL_TOOLS = frozenset({"read_url_content", "web_fetch", "fetch_url", "read_webpage", "fetch_webpage"})
 
 EAGER_RESPONSE_TOOLS = frozenset({"run_command", "exec_command", "shell_command"})

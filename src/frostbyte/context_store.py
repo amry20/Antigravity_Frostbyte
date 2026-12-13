@@ -728,17 +728,48 @@ def _validate_public_http_url(url: str) -> str:
     host = parsed.hostname
     try:
         infos = socket.getaddrinfo(host, None)
-    except OSError:
-        infos = []
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve host for URL {url!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"No DNS records resolved for URL {url!r}")
     for info in infos:
         ip_str = info[4][0].split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        except ValueError as exc:
+            raise ValueError(f"Invalid resolved address for URL {url!r}: {ip_str!r}") from exc
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
             raise ValueError(f"Blocked non-public address for URL {url!r}: {ip_str}")
     return parsed.geturl()
+
+
+def _make_safe_redirect_handler(max_redirects: int = 5):
+    import urllib.request
+    from urllib.parse import urljoin
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def __init__(self) -> None:
+            self._hops = 0
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            self._hops += 1
+            if self._hops > max_redirects:
+                raise ValueError(f"Too many HTTP redirects (> {max_redirects})")
+            target = urljoin(req.full_url, newurl)
+            safe_target = _validate_public_http_url(target)
+            return super().redirect_request(req, fp, code, msg, headers, safe_target)
+
+    return _SafeRedirectHandler()
 
 
 def fetch_url_to_markdown(
@@ -758,7 +789,12 @@ def fetch_url_to_markdown(
             "Accept": "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+        opener = urllib.request.build_opener(_make_safe_redirect_handler())
+        resp_ctx = opener.open(req, timeout=timeout)
+    else:
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+    with resp_ctx as resp:
         ctype = str(resp.headers.get("Content-Type") or "text/plain")
         charset = "utf-8"
         if "charset=" in ctype.lower():
