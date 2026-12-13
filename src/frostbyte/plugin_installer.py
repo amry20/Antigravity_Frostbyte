@@ -192,6 +192,110 @@ def validate_plugin_dir(
     return errors
 
 
+_SHADOW_DIR_RE = re.compile(r"\.(?:pre-|bak|backup|old)", re.IGNORECASE)
+
+
+def audit_gemini_hygiene(
+    gemini_dir: Path | None = None,
+    *,
+    rule_warn_bytes: int = 8192,
+) -> dict[str, Any]:
+    """Read-only hygiene audit for shadow `.pre-*`/backup plugin/skill dirs, duplicate skills, and oversized rules."""
+    base = gemini_dir or (Path.home() / ".gemini")
+    shadow_dirs: list[str] = []
+    skill_roots: dict[str, list[str]] = {}
+    rule_files: list[dict[str, Any]] = []
+    oversized_rules: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    scan_dirs = [
+        base / "config" / "plugins",
+        base / "config" / "skills",
+        base / "antigravity" / "skills",
+    ]
+    for root in scan_dirs:
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if _SHADOW_DIR_RE.search(entry.name):
+                shadow_dirs.append(str(entry))
+                continue
+            if (entry / "SKILL.md").is_file():
+                skill_roots.setdefault(entry.name, []).append(str(entry))
+            skills_sub = entry / "skills"
+            if skills_sub.is_dir():
+                try:
+                    for sk in sorted(skills_sub.iterdir(), key=lambda p: p.name.lower()):
+                        if sk.is_dir():
+                            if _SHADOW_DIR_RE.search(sk.name):
+                                shadow_dirs.append(str(sk))
+                            elif (sk / "SKILL.md").is_file():
+                                skill_roots.setdefault(sk.name, []).append(str(sk))
+                except OSError:
+                    pass
+
+    duplicate_skills = {name: paths for name, paths in sorted(skill_roots.items()) if len(paths) > 1}
+
+    candidate_rules: list[Path] = []
+    for p in (base / "GEMINI.md", base / "AGENTS.md"):
+        if p.is_file():
+            candidate_rules.append(p)
+    rules_dir = base / "config" / "rules"
+    if rules_dir.is_dir():
+        candidate_rules.extend(sorted(rules_dir.glob("*.md")))
+    plugins_dir = base / "config" / "plugins"
+    if plugins_dir.is_dir():
+        try:
+            for pdir in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
+                if not pdir.is_dir() or _SHADOW_DIR_RE.search(pdir.name):
+                    continue
+                rsub = pdir / "rules"
+                if rsub.is_dir():
+                    candidate_rules.extend(sorted(rsub.glob("*.md")))
+        except OSError:
+            pass
+
+    seen_rules: set[Path] = set()
+    total_rule_bytes = 0
+    for rf in candidate_rules:
+        resolved = rf.resolve()
+        if resolved in seen_rules:
+            continue
+        seen_rules.add(resolved)
+        try:
+            size = rf.stat().st_size
+        except OSError:
+            continue
+        total_rule_bytes += size
+        item = {"path": str(rf), "bytes": size}
+        rule_files.append(item)
+        if size > rule_warn_bytes:
+            oversized_rules.append(item)
+
+    if shadow_dirs:
+        warnings.append(f"Found {len(shadow_dirs)} shadow/backup plugin or skill dir(s) that may cause duplicate injection.")
+    if duplicate_skills:
+        warnings.append(f"Found {len(duplicate_skills)} duplicate skill name(s): {', '.join(list(duplicate_skills)[:5])}")
+    if oversized_rules:
+        warnings.append(f"Found {len(oversized_rules)} rule file(s) > {rule_warn_bytes} B.")
+
+    return {
+        "gemini_dir": str(base),
+        "shadow_dirs": shadow_dirs,
+        "duplicate_skills": duplicate_skills,
+        "rule_files": rule_files,
+        "oversized_rules": oversized_rules,
+        "total_rule_bytes": total_rule_bytes,
+        "warnings": warnings,
+    }
+
+
 # ---------------------------------------------------------------------------
 # OpenAI Codex (CLI + Antigravity IDE Codex Extension) integration
 # ---------------------------------------------------------------------------

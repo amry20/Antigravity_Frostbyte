@@ -70,6 +70,8 @@ class Config:
     llm_timeout_seconds: float = 3.0
     llm_model: str = "gemini-2.5-flash"
     safe_max_bytes: int = 32768
+    anti_stall_hook: bool = True
+    anti_stall_max_retries: int = 1
 
     @property
     def cache_dir(self) -> Path:
@@ -118,4 +120,6 @@ class Config:
             llm_timeout_seconds=max(0.5, _env_float("FROSTBYTE_LLM_TIMEOUT", 3.0)),
             llm_model=os.environ.get("FROSTBYTE_LLM_MODEL", "gemini-2.5-flash"),
             safe_max_bytes=max(4096, _env_int("FROSTBYTE_SAFE_MAX_BYTES", 32768)),
+            anti_stall_hook=_env_bool("FROSTBYTE_ANTI_STALL_HOOK", True),
+            anti_stall_max_retries=max(0, min(3, _env_int("FROSTBYTE_ANTI_STALL_MAX_RETRIES", 1))),
         )

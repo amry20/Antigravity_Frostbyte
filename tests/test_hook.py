@@ -11,7 +11,12 @@ from unittest import mock
 
 import tests._path  # noqa: F401
 from frostbyte.config import Config
-from frostbyte.hook import handle_hook_stdin, process_hook_payload, record_compaction_epoch
+from frostbyte.hook import (
+    handle_hook_stdin,
+    handle_post_invocation,
+    process_hook_payload,
+    record_compaction_epoch,
+)
 from frostbyte.ledger import SavingsLedger
 from frostbyte.runner import decode_command_b64
 
@@ -945,6 +950,69 @@ class TestHookContract(unittest.TestCase):
                     config=cfg,
                 )
                 self.assertEqual(res["decision"], "allow", msg=f"Expected allow for: {safe_cmd}")
+
+    def test_post_invocation_anti_stall_retries_once_and_ignores_normal_or_tool_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), anti_stall_hook=True, anti_stall_max_retries=1)
+
+            # 1. Empty response triggers force_continue once
+            res1 = handle_post_invocation({"conversationId": "conv-stall-1", "response": ""}, config=cfg)
+            self.assertEqual(res1.get("terminationBehavior"), "force_continue")
+            self.assertIn("injectSteps", res1)
+
+            # 2. Second consecutive stall stops retrying (returns {}) and resets
+            res2 = handle_post_invocation({"conversationId": "conv-stall-1", "response": "   "}, config=cfg)
+            self.assertEqual(res2, {})
+
+            # 3. Premature promise without tool calls triggers force_continue once
+            res3 = handle_post_invocation(
+                {"conversationId": "conv-stall-2", "text": "Let me inspect `src/app.py` now:"},
+                config=cfg,
+            )
+            self.assertEqual(res3.get("terminationBehavior"), "force_continue")
+
+            # 4. Normal substantive answer does NOT trigger force_continue
+            res4 = handle_post_invocation(
+                {"conversationId": "conv-normal", "text": "Build succeeded: 12 tests passed in 0.4s."},
+                config=cfg,
+            )
+            self.assertEqual(res4, {})
+
+            # 5. Tool call present does NOT trigger force_continue even with short text
+            res5 = handle_post_invocation(
+                {
+                    "conversationId": "conv-tool",
+                    "text": "Let me check that:",
+                    "toolCalls": [{"name": "read_file"}],
+                },
+                config=cfg,
+            )
+            self.assertEqual(res5, {})
+
+            # 6. User cancel / safety stop reason never retries
+            res6 = handle_post_invocation(
+                {"conversationId": "conv-cancel", "text": "", "stopReason": "USER_CANCEL"},
+                config=cfg,
+            )
+            self.assertEqual(res6, {})
+
+            # 7. Routing via handle_hook_stdin with hookEventName=PostInvocation
+            raw_out = handle_hook_stdin(
+                json.dumps(
+                    {
+                        "hookEventName": "PostInvocation",
+                        "conversationId": "conv-stdin",
+                        "text": "Saya akan mengecek config dulu...",
+                    }
+                ),
+                config=cfg,
+            )
+            parsed = json.loads(raw_out)
+            self.assertEqual(parsed.get("terminationBehavior"), "force_continue")
+
+            # 8. Disabled via config returns {}
+            cfg_off = Config(data_dir=Path(tmp), anti_stall_hook=False)
+            self.assertEqual(handle_post_invocation({"conversationId": "conv-off", "text": ""}, config=cfg_off), {})
 
 
 if __name__ == "__main__":

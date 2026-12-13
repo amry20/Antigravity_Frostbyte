@@ -18,6 +18,13 @@
           }
         ]
       }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python ./scripts/hook_entry.py --post-invocation",
+        "timeout": 5
+      }
     ]
   }
 }

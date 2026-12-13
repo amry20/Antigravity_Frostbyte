@@ -186,9 +186,9 @@ def record_compaction_epoch(cache_dir: Path | None = None, *, ts: float | None =
                 prev_epoch = float(prev_data.get("ts", 0.0) or 0.0)
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             prev_epoch = 0.0
-    stamp = float(time.time() if ts is None else ts)
+    stamp = float(max(time.time(), datetime.now(timezone.utc).timestamp()) + 1e-5 if ts is None else ts)
     if ts is None and stamp <= prev_epoch:
-        stamp = prev_epoch + 1e-6
+        stamp = prev_epoch + 1e-5
     try:
         epoch_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = epoch_path.with_name(f".{epoch_path.name}.tmp.{os.getpid()}")
@@ -1460,6 +1460,173 @@ def handle_session_start(
         return {}
 
 
+_STALL_ABORT_REASONS = frozenset(
+    {"USER_CANCEL", "CANCELLED", "CANCELED", "ABORT", "ABORTED", "SAFETY", "RECITATION", "BLOCKLIST"}
+)
+_PREMATURE_PROMISE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:i(?:'ll| will)(?:\s+now)?|let me|i am going to|going to)\s+"
+    r"(?:check|read|inspect|run|search|look|fix|edit|update|verify|open|list|investigate|analyze|test|check\s+out)"
+    r"|(?:sekarang\s+)?saya\s+akan\s+(?:mengecek|memeriksa|membaca|menjalankan|mencari|memperbaiki|mengubah|melihat|memverifikasi|membuka)"
+    r"|sebentar,?\s+(?:saya|aku)\s+(?:cek|periksa|baca|jalankan|lihat)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_post_invocation_text(payload: dict[str, Any]) -> str:
+    for key in ("text", "output", "modelResponse", "response", "assistantMessage", "message"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            return val
+        if isinstance(val, dict):
+            for sub in ("text", "content", "output"):
+                sv = val.get(sub)
+                if isinstance(sv, str):
+                    return sv
+            parts = val.get("parts")
+            if isinstance(parts, list):
+                joined = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+                if joined:
+                    return joined
+    candidates = payload.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        c0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = c0.get("content") if isinstance(c0.get("content"), dict) else {}
+        parts = content.get("parts")
+        if isinstance(parts, list):
+            return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+    return ""
+
+
+def _count_post_invocation_tool_calls(payload: dict[str, Any]) -> int:
+    for key in ("toolCalls", "toolUses", "functionCalls", "tool_calls"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return len(val)
+    resp = payload.get("response") or payload.get("modelResponse")
+    if isinstance(resp, dict):
+        for key in ("toolCalls", "toolUses", "functionCalls"):
+            val = resp.get(key)
+            if isinstance(val, list):
+                return len(val)
+        parts = resp.get("parts")
+        if isinstance(parts, list):
+            return sum(1 for p in parts if isinstance(p, dict) and "functionCall" in p)
+    return 0
+
+
+def _looks_like_premature_stall(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if len(stripped) > 320 or "```" in stripped:
+        return False
+    if _PREMATURE_PROMISE_RE.search(stripped):
+        # Promise announcement ending with ellipsis/colon or a short single-sentence stub
+        if stripped.endswith((":", "...", "…")) or (len(stripped) <= 160 and "\n" not in stripped):
+            return True
+    return False
+
+
+def _post_invocation_state_path(cfg: Config) -> Path:
+    return cfg.cache_dir / "post_invocation_state.json"
+
+
+def _load_post_invocation_state(path: Path) -> dict[str, int]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): int(v) for k, v in raw.items() if isinstance(v, int)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_post_invocation_state(path: Path, state: dict[str, int]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep bounded to last 64 keys
+        if len(state) > 64:
+            keys = list(state.keys())[-64:]
+            state = {k: state[k] for k in keys}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def handle_post_invocation(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Detect premature empty/promise-only stops and inject 1x force_continue (fail-open -> {})."""
+    try:
+        cfg = config or Config.from_env()
+        if cfg.bypass or not cfg.anti_stall_hook or cfg.anti_stall_max_retries <= 0:
+            return {}
+        data = payload if isinstance(payload, dict) else {}
+        conv_id = str(
+            data.get("conversationId")
+            or data.get("trajectoryId")
+            or data.get("cascadeId")
+            or data.get("sessionId")
+            or data.get("session_id")
+            or "default"
+        ).strip() or "default"
+        state_path = _post_invocation_state_path(cfg)
+        state = _load_post_invocation_state(state_path)
+
+        stop_reason = str(
+            data.get("stopReason") or data.get("finishReason") or data.get("terminationReason") or ""
+        ).strip().upper()
+        if any(tok in stop_reason for tok in _STALL_ABORT_REASONS):
+            if conv_id in state:
+                state.pop(conv_id, None)
+                _save_post_invocation_state(state_path, state)
+            return {}
+
+        if _count_post_invocation_tool_calls(data) > 0:
+            if conv_id in state:
+                state.pop(conv_id, None)
+                _save_post_invocation_state(state_path, state)
+            return {}
+
+        text = _extract_post_invocation_text(data)
+        if not _looks_like_premature_stall(text):
+            if conv_id in state:
+                state.pop(conv_id, None)
+                _save_post_invocation_state(state_path, state)
+            return {}
+
+        retries = state.get(conv_id, 0)
+        if retries >= cfg.anti_stall_max_retries:
+            state.pop(conv_id, None)
+            _save_post_invocation_state(state_path, state)
+            return {}
+
+        state[conv_id] = retries + 1
+        _save_post_invocation_state(state_path, state)
+        return {
+            "terminationBehavior": "force_continue",
+            "injectSteps": [
+                {
+                    "userMessage": {
+                        "items": [
+                            {
+                                "text": "Continue and execute the next concrete tool call or provide the final answer directly."
+                            }
+                        ]
+                    }
+                }
+            ],
+        }
+    except Exception:
+        return {}
+
+
 def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     """Parse raw stdin JSON (stripping optional UTF-8 BOM) and return JSON output."""
     cleaned = raw_input.lstrip("\ufeff").strip()
@@ -1475,12 +1642,37 @@ def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
     if event_name == "SessionStart":
         return json.dumps(handle_session_start(payload, config=config), ensure_ascii=False)
+    if event_name == "PostInvocation":
+        return json.dumps(handle_post_invocation(payload, config=config), ensure_ascii=False)
 
     try:
         response = process_hook_payload(payload, config=config)
     except Exception:
         response = {"decision": "allow"}
     return json.dumps(response, ensure_ascii=False)
+
+
+def post_invocation_main() -> int:
+    """PostInvocation hook CLI entrypoint: reads stdin, writes anti-stall JSON, always exits 0."""
+    reconf = getattr(sys.stdout, "reconfigure", None)
+    if reconf:
+        try:
+            reconf(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    cleaned = raw.lstrip("\ufeff").strip()
+    payload: dict[str, Any] | None = None
+    if cleaned:
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            payload = None
+    sys.stdout.write(json.dumps(handle_post_invocation(payload), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
 
 
 def session_start_main() -> int:

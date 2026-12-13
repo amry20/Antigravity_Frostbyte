@@ -19,6 +19,7 @@ from .hook import main as hook_main
 from .supervisor import run_supervisor
 from .ledger import SavingsLedger, format_stats_report
 from .plugin_installer import (
+    audit_gemini_hygiene,
     default_codex_home,
     default_plugin_target_dir,
     install_codex_integration,
@@ -523,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             "codex_home": str(codex_dir),
             "codex_installed": codex_installed,
             "codex_issues": codex_issues,
+            "hygiene": audit_gemini_hygiene(),
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
         return 0

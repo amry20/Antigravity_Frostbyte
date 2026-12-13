@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from frostbyte.plugin_installer import (
+    audit_gemini_hygiene,
     check_plugin_sync,
     install_mcp_config,
     install_plugin,
@@ -68,3 +69,23 @@ def test_install_mcp_config_preserves_existing_servers(tmp_path: Path) -> None:
         "command": "python3",
         "args": ["-m", "frostbyte.cli", "mcp"],
     }
+
+
+def test_audit_gemini_hygiene_detects_shadow_dups_and_oversized_rules(tmp_path: Path) -> None:
+    gdir = tmp_path / ".gemini"
+    (gdir / "config" / "plugins" / "my-plug.pre-2026").mkdir(parents=True)
+    (gdir / "config" / "plugins" / "my-plug" / "rules").mkdir(parents=True)
+    (gdir / "config" / "plugins" / "my-plug" / "rules" / "AGENTS.md").write_text("x" * 100, encoding="utf-8")
+    (gdir / "config" / "skills" / "dup-skill").mkdir(parents=True)
+    (gdir / "config" / "skills" / "dup-skill" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    (gdir / "antigravity" / "skills" / "dup-skill").mkdir(parents=True)
+    (gdir / "antigravity" / "skills" / "dup-skill" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    (gdir / "GEMINI.md").write_text("r" * 9000, encoding="utf-8")
+
+    rep = audit_gemini_hygiene(gdir, rule_warn_bytes=8192)
+    assert len(rep["shadow_dirs"]) == 1
+    assert "my-plug.pre-2026" in rep["shadow_dirs"][0]
+    assert "dup-skill" in rep["duplicate_skills"]
+    assert len(rep["oversized_rules"]) == 1
+    assert rep["total_rule_bytes"] == 9100
+    assert len(rep["warnings"]) == 3
