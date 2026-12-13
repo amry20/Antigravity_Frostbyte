@@ -32,7 +32,7 @@ def encode_command_b64(cmd: str) -> str:
 
 def decode_command_b64(token: str) -> str:
     """Decode a base64-encoded UTF-8 command string."""
-    return base64.b64decode(token.encode("ascii")).decode("utf-8")
+    return base64.b64decode(token.encode("ascii"), validate=True).decode("utf-8")
 
 
 def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:

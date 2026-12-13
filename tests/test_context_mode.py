@@ -234,11 +234,24 @@ class McpAndCliTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _validate_public_http_url("https://empty-dns.invalid/")
 
-        # Block unspecified 0.0.0.0 and IPv4-mapped IPv6 ::ffff:127.0.0.1
+        # Block unspecified 0.0.0.0, IPv4-mapped IPv6 ::ffff:127.0.0.1, and embedded credentials
         with self.assertRaises(ValueError):
             _validate_public_http_url("http://0.0.0.0:8080/")
         with self.assertRaises(ValueError):
             _validate_public_http_url("http://[::ffff:127.0.0.1]/")
+        with self.assertRaises(ValueError):
+            _validate_public_http_url("https://user:pass@example.com/")
+
+        # ContextStore.index_file rejects missing and binary NUL-byte files
+        from frostbyte.context_store import ContextStore
+
+        local_store = ContextStore(self.cfg.context_db_path)
+        bin_file = Path(self.cfg.data_dir) / "sample.bin"
+        bin_file.write_bytes(b"\x00\x01\x02\x03")
+        with self.assertRaises(ValueError):
+            local_store.index_file(bin_file)
+        with self.assertRaises(FileNotFoundError):
+            local_store.index_file(Path(self.cfg.data_dir) / "does_not_exist.txt")
 
         # Redirect SSRF protection: 302 to loopback/private/file must raise ValueError
         from frostbyte.context_store import _make_safe_redirect_handler
@@ -325,6 +338,83 @@ class McpAndCliTests(unittest.TestCase):
         resp = json.loads(proc.stdout.strip())
         self.assertEqual(resp["id"], 1)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "frostbyte")
+
+    def test_mcp_malformed_requests_and_bool_source_id(self) -> None:
+        non_dict = handle_mcp_request(["not", "an", "object"], self.cfg)  # type: ignore[arg-type]
+        self.assertEqual(non_dict["error"]["code"], -32600)
+
+        bad_params = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": []}, self.cfg)
+        self.assertEqual(bad_params["error"]["code"], -32602)
+
+        bad_args = handle_mcp_request(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fb_stats", "arguments": []}},
+            self.cfg,
+        )
+        self.assertEqual(bad_args["error"]["code"], -32602)
+
+        bool_sid = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "fb_search", "arguments": {"queries": ["foo"], "source_id": True}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(bool_sid["result"].get("isError"))
+        self.assertIn("source_id", bool_sid["result"]["content"][0]["text"])
+
+        bad_method = handle_mcp_request({"jsonrpc": "2.0", "id": None, "method": None}, self.cfg)  # type: ignore[dict-item]
+        self.assertEqual(bad_method["error"]["code"], -32600)
+
+        bool_limit = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "fb_search", "arguments": {"queries": ["foo"], "limit": True}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(bool_limit["result"].get("isError"))
+        self.assertIn("limit must be an integer", bool_limit["result"]["content"][0]["text"])
+
+        empty_idx = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "fb_index", "arguments": {"label": "empty"}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(empty_idx["result"].get("isError"))
+
+        from frostbyte.runner import decode_command_b64
+        with self.assertRaises(ValueError):
+            decode_command_b64("!!!")
+
+    def test_concurrent_identical_index_and_ctx_search_hint(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        store = ContextStore(self.cfg.context_db_path)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(
+                    lambda i: store.index_text(f"dup:{i}", "identical payload for concurrent race"),
+                    range(8),
+                )
+            )
+        self.assertEqual(len({r.source_id for r in results}), 1)
+
+        big = execute_code(
+            "python",
+            "print('X' * 12000)",
+            max_output_bytes=1024,
+            store=store,
+            timeout_ms=10_000,
+        )
+        self.assertIn("frostbyte ctx-search --source", big.output)
 
 
 if __name__ == "__main__":

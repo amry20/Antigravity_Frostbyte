@@ -326,6 +326,7 @@ class ContextStore:
         now = time.time()
 
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT id, label, source_type, chunk_count, raw_bytes FROM sources WHERE content_hash = ?",
                 (digest,),
@@ -376,7 +377,12 @@ class ContextStore:
     def index_file(self, path: Path, *, label: str | None = None, source_type: str = "auto") -> IndexResult:
         """Read a file from disk and index it into FTS5."""
         p = Path(path)
-        text = p.read_text(encoding="utf-8", errors="replace")
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {p}")
+        raw = p.read_bytes()
+        if b"\x00" in raw[:1024]:
+            raise ValueError(f"Cannot index binary file: {p}")
+        text = raw.decode("utf-8", errors="replace")
         if source_type == "auto":
             ext = p.suffix.lower()
             if ext in {".md", ".markdown"}:
@@ -727,6 +733,8 @@ def _validate_public_http_url(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Unsupported or invalid URL: {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"Credentials in URL are not allowed: {url!r}")
     host = parsed.hostname
     try:
         infos = socket.getaddrinfo(host, None)

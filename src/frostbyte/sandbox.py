@@ -50,6 +50,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
                 check=False,
+                timeout=5,
             )
         else:
             import signal
@@ -137,6 +138,7 @@ def execute_code(
     try:
         argv = _resolve_runner(language, script_path)
         popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
@@ -157,7 +159,21 @@ def execute_code(
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_process_tree(proc)
-            stdout, stderr = proc.communicate()
+            try:
+                stdout, stderr = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if pipe is not None:
+                            pipe.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+                stdout, stderr = "", ""
 
         combined = stdout or ""
         if stderr:
@@ -181,7 +197,7 @@ def execute_code(
             tail = "\n".join(lines[-15:]) if len(lines) > 35 else ""
             hint = (
                 f"[frostbyte: output {raw_bytes:,} B > {max_output_bytes:,} B cap; "
-                f"indexed as source #{source_id}. Search: frostbyte search --source {source_id} \"<query>\"]"
+                f"indexed as source #{source_id}. Search: frostbyte ctx-search --source {source_id} \"<query>\"]"
                 if source_id is not None
                 else f"[frostbyte: output truncated {raw_bytes:,} -> {max_output_bytes:,} B]"
             )

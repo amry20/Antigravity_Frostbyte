@@ -175,11 +175,44 @@ def _tool_text(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": cap_utf8_bytes(text, max_bytes=8800)}]}
 
 
+def _opt_int(args: dict[str, Any], key: str, default: int, *, minimum: int, maximum: int) -> int:
+    val = args.get(key)
+    if val is None or val == "":
+        num = default
+    elif isinstance(val, bool):
+        raise ValueError(f"{key} must be an integer")
+    else:
+        num = int(val)
+    return max(minimum, min(maximum, num))
+
+
 def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
     """Handle a single JSON-RPC 2.0 MCP request; returns None for notifications."""
-    method = req.get("method", "")
+    if not isinstance(req, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+    raw_method = req.get("method")
     req_id = req.get("id")
-    params = req.get("params") or {}
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id if isinstance(req_id, (str, int)) and not isinstance(req_id, bool) else None,
+            "error": {"code": -32600, "message": "Invalid Request: expected string method"},
+        }
+    method = raw_method
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        if "id" not in req or (req_id is None and method.startswith("notifications/")):
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected object"},
+        }
+    params = raw_params or {}
 
     # Notifications have no id
     if "id" not in req or (req_id is None and method.startswith("notifications/")):
@@ -207,24 +240,37 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
 
     if method == "tools/call":
         name = params.get("name", "")
-        args = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+            }
+        args = raw_args or {}
         store = ContextStore(cfg.context_db_path)
         try:
             if name == "fb_execute":
                 res = execute_code(
                     str(args.get("language") or "python"),
                     str(args.get("code") or ""),
-                    timeout_ms=int(args.get("timeout_ms") or 30_000),
+                    timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
                     store=store,
                     intent=str(args.get("intent") or ""),
                 )
                 header = f"exit {res.exit_code} · {res.returned_bytes} B (raw {res.raw_bytes} B, {res.elapsed_ms}ms)"
                 result = _tool_text(f"{header}\n{res.output}")
             elif name == "fb_batch":
+                raw_cmds = args.get("commands")
+                raw_qs = args.get("queries")
+                if raw_cmds is not None and not isinstance(raw_cmds, list):
+                    raise ValueError("commands must be a list")
+                if raw_qs is not None and not isinstance(raw_qs, list):
+                    raise ValueError("queries must be a list")
                 out = execute_batch(
-                    [str(c) for c in (args.get("commands") or [])],
-                    [str(q) for q in (args.get("queries") or [])],
-                    timeout_ms=int(args.get("timeout_ms") or 30_000),
+                    [str(c) for c in (raw_cmds or [])],
+                    [str(q) for q in (raw_qs or [])],
+                    timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
                     store=store,
                 )
                 result = _tool_text(out["rendered"])
@@ -233,26 +279,33 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                     idx = store.index_file(
                         Path(str(args["path"])),
                         label=str(args.get("label") or args["path"]),
-                        source_type=str(args.get("source_type", "auto")),
+                        source_type=str(args.get("source_type") or "auto"),
+                    )
+                elif args.get("content") is not None:
+                    idx = store.index_text(
+                        str(args.get("label") or "untitled"),
+                        str(args.get("content") or ""),
+                        source_type=str(args.get("source_type") or "auto"),
                     )
                 else:
-                    idx = store.index_text(
-                        str(args.get("label", "untitled")),
-                        str(args.get("content", "")),
-                        source_type=str(args.get("source_type", "auto")),
-                    )
+                    raise ValueError("Either 'content' or 'path' must be provided")
                 result = _tool_text(
                     f"Indexed source #{idx.source_id} ({idx.label}): {idx.chunks} chunks, "
                     f"{idx.raw_bytes} B, reused={idx.reused}"
                 )
             elif name == "fb_search":
                 raw_sid = args.get("source_id")
+                if isinstance(raw_sid, bool):
+                    raise ValueError("source_id must be an integer")
                 sid_val = int(raw_sid) if raw_sid is not None and str(raw_sid).strip() != "" else None
+                raw_qs = args.get("queries")
+                if raw_qs is not None and not isinstance(raw_qs, list):
+                    raise ValueError("queries must be a list")
                 hits = store.search(
-                    [str(q) for q in (args.get("queries") or [])],
+                    [str(q) for q in (raw_qs or [])],
                     source_id=sid_val,
-                    limit=int(args.get("limit") or 6),
-                    max_bytes=int(args.get("max_bytes") or 6000),
+                    limit=_opt_int(args, "limit", 6, minimum=1, maximum=50),
+                    max_bytes=_opt_int(args, "max_bytes", 6000, minimum=256, maximum=8800),
                 )
                 if not hits:
                     result = _tool_text("No matches found.")
@@ -266,11 +319,11 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 result = _tool_text(json.dumps(store.stats(), indent=2))
             elif name == "fb_fetch":
                 res = fetch_and_index(
-                    str(args.get("url", "")),
+                    str(args.get("url") or ""),
                     store,
                     label=str(args.get("label") or ""),
                     query=str(args.get("query") or ""),
-                    max_search_bytes=int(args.get("max_bytes") or 4000),
+                    max_search_bytes=_opt_int(args, "max_bytes", 4000, minimum=256, maximum=8800),
                 )
                 lines = [
                     f"Fetched & indexed {res['url']} as source #{res['source_id']} "
@@ -287,14 +340,20 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 )
                 result = _tool_text("\n".join(lines))
             elif name == "fb_read_slices":
+                raw_reqs = args.get("requests")
+                if raw_reqs is not None and not isinstance(raw_reqs, list):
+                    raise ValueError("requests must be a list")
                 text = read_slices(
-                    list(args.get("requests") or []),
-                    max_bytes=min(8800, int(args.get("max_bytes") or 8000)),
+                    list(raw_reqs or []),
+                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)
             elif name == "fb_apply_edits":
+                raw_edits = args.get("edits")
+                if raw_edits is not None and not isinstance(raw_edits, list):
+                    raise ValueError("edits must be a list")
                 res = apply_edits(
-                    list(args.get("edits") or []),
+                    list(raw_edits or []),
                     verify=args.get("verify"),
                     dry_run=bool(args.get("dry_run", False)),
                 )
@@ -311,10 +370,13 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                         lines.append(f"verify exit={v['exit_code']}\n{v['output']}")
                     result = _tool_text("\n".join(lines))
             elif name == "fb_batch_search":
+                raw_qs = args.get("queries")
+                if raw_qs is not None and not isinstance(raw_qs, list):
+                    raise ValueError("queries must be a list")
                 text = batch_search(
-                    list(args.get("queries") or []),
-                    max_results_per_query=int(args.get("max_results_per_query") or 12),
-                    max_bytes=min(8800, int(args.get("max_bytes") or 8000)),
+                    list(raw_qs or []),
+                    max_results_per_query=_opt_int(args, "max_results_per_query", 12, minimum=1, maximum=50),
+                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)
             else:

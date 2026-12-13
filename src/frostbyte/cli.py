@@ -233,8 +233,8 @@ def _join_remainder(tokens: list[str], *, shell_mode: str = "auto") -> str:
 
 
 def _force_utf8_stdio() -> None:
-    """Reconfigure stdout/stderr to UTF-8 so header markers (→, …) survive Windows cp1252 consoles."""
-    for stream in (sys.stdout, sys.stderr):
+    """Reconfigure stdio streams to UTF-8 so non-ASCII markers survive Windows cp1252 consoles."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if reconf:
             try:
@@ -257,7 +257,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env()
 
     if args.subcommand == "exec":
-        cmd = decode_command_b64(args.b64) if args.b64 else _join_remainder(args.cmd, shell_mode=args.shell)
+        if args.b64:
+            try:
+                cmd = decode_command_b64(args.b64)
+            except ValueError as exc:
+                sys.stderr.write(f"frostbyte exec: {exc}\n")
+                return 2
+        else:
+            cmd = _join_remainder(args.cmd, shell_mode=args.shell)
         if not cmd:
             sys.stderr.write("frostbyte exec: no command provided\n")
             return 2
@@ -544,15 +551,19 @@ def main(argv: list[str] | None = None) -> int:
         from .context_store import ContextStore
 
         store = ContextStore(cfg.context_db_path)
-        if args.path == "-":
-            text = sys.stdin.read()
-            idx = store.index_text(args.label or "stdin", text, source_type=args.source_type)
-        else:
-            p = Path(args.path)
-            if not p.is_file():
-                sys.stderr.write(f"frostbyte ctx-index: file not found: {p}\n")
-                return 1
-            idx = store.index_file(p, label=args.label, source_type=args.source_type)
+        try:
+            if args.path == "-":
+                text = sys.stdin.read()
+                idx = store.index_text(args.label or "stdin", text, source_type=args.source_type)
+            else:
+                p = Path(args.path)
+                if not p.is_file():
+                    sys.stderr.write(f"frostbyte ctx-index: file not found: {p}\n")
+                    return 1
+                idx = store.index_file(p, label=args.label, source_type=args.source_type)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"frostbyte ctx-index: {exc}\n")
+            return 1
         sys.stdout.write(
             f"Indexed source #{idx.source_id} ({idx.label}): {idx.chunks} chunks, "
             f"{idx.raw_bytes:,} B, type={idx.source_type}, reused={idx.reused}\n"
@@ -658,13 +669,17 @@ def main(argv: list[str] | None = None) -> int:
         from .context_store import ContextStore, fetch_and_index
 
         store = ContextStore(cfg.context_db_path)
-        res = fetch_and_index(
-            args.url,
-            store,
-            label=args.label,
-            query=args.query,
-            max_search_bytes=args.max_bytes,
-        )
+        try:
+            res = fetch_and_index(
+                args.url,
+                store,
+                label=args.label,
+                query=args.query,
+                max_search_bytes=args.max_bytes,
+            )
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"frostbyte ctx-fetch: {exc}\n")
+            return 1
         sys.stdout.write(
             f"Fetched & indexed source #{res['source_id']} ({res['label']}): "
             f"{res['raw_bytes']:,} B raw -> {res['markdown_bytes']:,} B md, {res['chunks']} chunks\n"

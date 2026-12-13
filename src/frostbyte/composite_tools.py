@@ -32,6 +32,12 @@ _SKIP_DIRS = {
     ".next",
 }
 
+_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
+    ".tar", ".exe", ".dll", ".so", ".dylib", ".bin", ".db", ".sqlite",
+    ".pyc", ".pyo", ".whl", ".woff", ".woff2", ".ttf",
+}
+
 
 def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
     """Strictly cap text at ``max_bytes`` UTF-8 bytes without splitting codepoints."""
@@ -62,6 +68,7 @@ def read_slices(
     if not requests:
         return "[frostbyte: no slices requested]"
 
+    max_bytes = max(256, int(max_bytes or 8000))
     parts: list[str] = []
     used_bytes = 0
     for item in requests[:25]:
@@ -121,6 +128,8 @@ def read_slices(
         parts.append(block)
         used_bytes += b_len
 
+    if not parts:
+        return "[frostbyte: no valid slices requested]"
     return cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
 
 
@@ -204,7 +213,7 @@ def _apply_symbol_edit(
     if (old_span_lf.endswith("\n") or sym.end_byte < len(raw)) and new_span_lf and not new_span_lf.endswith("\n"):
         new_span_lf += "\n"
 
-    new_span_bytes = (new_span_lf.replace("\n", nl) if nl == "\r\n" else new_span_lf).encode("utf-8")
+    new_span_bytes = _normalize_newlines(new_span_lf, nl).encode("utf-8")
     updated_bytes = raw[: sym.start_byte] + new_span_bytes + raw[sym.end_byte :]
     updated = updated_bytes.decode("utf-8", errors="replace")
 
@@ -237,6 +246,9 @@ def apply_edits(
     errors: list[str] = []
 
     for idx, item in enumerate(edits, start=1):
+        if not isinstance(item, dict):
+            errors.append(f"Edit #{idx}: expected object")
+            continue
         raw_path = str(item.get("path") or "").strip()
         symbol_query = str(item.get("symbol") or "").strip()
         target = str(item.get("target") if item.get("target") is not None else "")
@@ -315,6 +327,7 @@ def apply_edits(
                 verify,
                 shell=True,
                 cwd=cwd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -418,12 +431,17 @@ def _search_python_fallback(
                 fpath = Path(dirpath) / fname
                 files.append((fpath, str(fpath.relative_to(search_root))))
     for fpath, rel in files:
+        if fpath.suffix.lower() in _BINARY_EXTS:
+            continue
         try:
             if fpath.stat().st_size > 512_000:
                 continue
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
+            raw = fpath.read_bytes()
         except OSError:
             continue
+        if b"\x00" in raw[:1024]:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), start=1):
             if rx.search(line):
                 hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
@@ -443,6 +461,8 @@ def batch_search(
     if not queries:
         return "[frostbyte: no search queries provided]"
 
+    max_results_per_query = max(1, min(50, int(max_results_per_query or 12)))
+    max_bytes = max(256, int(max_bytes or 8000))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
     sections: list[str] = []
@@ -452,10 +472,12 @@ def batch_search(
             pattern = item
             sub_path = None
             is_regex = True
-        else:
+        elif isinstance(item, dict):
             pattern = str(item.get("pattern") or item.get("query") or "")
             sub_path = item.get("path")
             is_regex = bool(item.get("regex", True))
+        else:
+            continue
 
         if not pattern:
             continue
@@ -473,4 +495,6 @@ def batch_search(
         else:
             sections.append(f"## `{pattern}` (0 hits)")
 
+    if not sections:
+        return "[frostbyte: no valid search queries provided]"
     return cap_utf8_bytes("\n\n".join(sections), max_bytes=max_bytes)

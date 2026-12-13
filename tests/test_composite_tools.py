@@ -360,6 +360,54 @@ class CompositeToolsTests(unittest.TestCase):
         )
         self.assertFalse(search_res["result"].get("isError"))
 
+        # fb_execute must close stdin (DEVNULL) so input() fails with EOF instead of reading MCP pipe
+        exec_res = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_execute",
+                    "arguments": {"language": "python", "code": "import sys; print(repr(sys.stdin.read()))"},
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(exec_res["result"].get("isError"))
+        self.assertIn("''", exec_res["result"]["content"][0]["text"])
+
+        # Non-list parameters must return clean isError instead of iterating strings
+        bad_list = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_read_slices",
+                    "arguments": {"requests": "not-a-list"},
+                },
+            },
+            self.cfg,
+        )
+        self.assertTrue(bad_list["result"].get("isError"))
+
+        # Malformed edit item returns clean error
+        bad_edit = apply_edits(["not-a-dict"], root=self.root)  # type: ignore[list-item]
+        self.assertEqual(bad_edit["applied"], 0)
+        self.assertIn("expected object", bad_edit["error"])
+
+    def test_fallback_skips_binary_and_empty_inputs_return_notice(self) -> None:
+        from unittest.mock import patch
+
+        (self.root / "blob.bin").write_bytes(b"\x00\xffneedle_here\x00")
+        (self.root / "clean.txt").write_text("needle_here\n", encoding="utf-8")
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            out = batch_search([{"pattern": "needle_here"}], root=self.root)
+        self.assertIn("clean.txt:1:", out)
+        self.assertNotIn("blob.bin", out)
+        self.assertIn("no valid search queries", batch_search([{}], root=self.root))
+        self.assertIn("no valid slices", read_slices([{}], root=self.root))
+
 
 
 if __name__ == "__main__":

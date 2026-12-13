@@ -123,17 +123,50 @@ def test_batch_search_blocks_mutating_git_flags(tmp_path: Path) -> None:
     res = batch_search(
         [
             {"type": "git", "pattern": "branch -D main"},
+            {"type": "git", "pattern": "branch new-branch"},
+            {"type": "git", "pattern": "branch -v new-branch"},
             {"type": "git", "pattern": "tag -d v1.0"},
             {"type": "git", "pattern": "tag new-tag"},
             {"type": "git", "pattern": "remote add evil https://example.com/r.git"},
             {"type": "git", "pattern": "log --output=leak.txt"},
             {"type": "git", "pattern": "status", "path": "missing_dir"},
+            {"type": "text", "pattern": "anything", "limit": None},
         ],
         root=str(tmp_path),
     )
     assert "(blocked mutating git branch flag:" in res["text"]
+    assert "(blocked mutating git branch creation)" in res["text"]
     assert "(blocked mutating git tag flag:" in res["text"]
     assert "(blocked mutating git tag creation)" in res["text"]
     assert "(blocked non-readonly git remote action:" in res["text"]
     assert "(blocked unsafe git flag:" in res["text"]
     assert "(path not found: missing_dir)" in res["text"]
+
+    from frostbyte.batch_tools import _validate_readonly_git_args
+
+    assert _validate_readonly_git_args(["branch", "-a"]) is None
+    assert _validate_readonly_git_args(["branch", "--list", "main"]) is None
+    assert _validate_readonly_git_args(["branch", "--merged", "main"]) is None
+
+
+def test_batch_search_missing_path_and_binary_skip_and_empty_check(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    (tmp_path / "payload.bin").write_bytes(b"\x00\x01secret_token\x02")
+    (tmp_path / "notes.txt").write_text("secret_token\n", encoding="utf-8")
+
+    with patch("frostbyte.batch_tools.shutil.which", return_value=None):
+        res = batch_search(
+            [
+                {"type": "regex", "pattern": "anything", "path": "missing_dir"},
+                {"type": "text", "pattern": "secret_token"},
+            ],
+            root=str(tmp_path),
+        )
+    assert "(path not found: missing_dir)" in res["text"]
+    assert "notes.txt:1:secret_token" in res["text"]
+    assert "payload.bin" not in res["text"]
+
+    chk = run_checks(["   "])
+    assert chk["failed"] == 1
+    assert "(empty command)" in chk["text"]

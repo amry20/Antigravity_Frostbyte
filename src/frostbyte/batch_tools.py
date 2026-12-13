@@ -82,6 +82,27 @@ def _validate_readonly_git_args(parts: list[str]) -> str | None:
             return f"(blocked unsafe git flag: {flag!r})"
         if subcmd == "branch" and (flag in _BLOCKED_BRANCH_FLAGS or tok.startswith("-u")):
             return f"(blocked mutating git branch flag: {flag!r})"
+    if subcmd == "branch":
+        branch_readonly_flags = {"-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged"}
+        has_list_filter = False
+        positionals = 0
+        skip_next = False
+        for tok in rest:
+            if tok == "--":
+                break
+            if skip_next:
+                skip_next = False
+                continue
+            if tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in branch_readonly_flags:
+                    has_list_filter = True
+                    if "=" not in tok and flag in {"--contains", "--no-contains", "--merged", "--no-merged"}:
+                        skip_next = True
+            else:
+                positionals += 1
+        if positionals > 0 and not has_list_filter:
+            return "(blocked mutating git branch creation)"
     if subcmd == "tag":
         has_readonly_flag = False
         positionals = 0
@@ -154,13 +175,22 @@ def _run_one_check(
     compact: bool,
 ) -> dict[str, Any]:
     if isinstance(spec, str):
-        raw_cmd = spec
+        raw_cmd = spec.strip()
         cwd = default_cwd
         timeout = default_timeout
     else:
         raw_cmd = str(spec.get("command") or spec.get("cmd") or "").strip()
         cwd = str(spec.get("cwd") or default_cwd or "") or None
-        timeout = max(1, min(150, int(spec.get("timeout", default_timeout))))
+        timeout = max(1, min(150, int(spec.get("timeout") or default_timeout)))
+
+    if not raw_cmd:
+        return {
+            "index": idx,
+            "command": raw_cmd,
+            "returncode": 2,
+            "elapsed_ms": 0,
+            "text": "[FAIL(rc=2)] (empty command) (0ms)",
+        }
 
     effective_cmd = unwrap_windows_shell_wrapper(raw_cmd) if os.name == "nt" else raw_cmd
     t0 = time.perf_counter()
@@ -169,6 +199,7 @@ def _run_one_check(
             effective_cmd,
             shell=True,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -290,15 +321,15 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
     target_path = Path(q["path"]) if q.get("path") else default_root
     if not target_path.is_absolute():
         target_path = (default_root / target_path).resolve()
-    limit = max(1, min(50, int(q.get("limit", 20))))
+    limit = max(1, min(50, int(q.get("limit") or 20)))
     header = f"## [{idx + 1}] {qtype}: {pattern}"
 
     if not pattern:
         return idx, header, "(empty pattern)"
+    if not target_path.exists():
+        return idx, header, f"(path not found: {q.get('path')})"
 
     if qtype == "git":
-        if not target_path.exists():
-            return idx, header, f"(path not found: {q.get('path')})"
         try:
             parts = _split_git_args(pattern)
         except ValueError as exc:
@@ -392,11 +423,21 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
     except re.error as exc:
         return idx, header, f"(invalid regex: {exc})"
     hits: list[str] = []
+    _bin_exts = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
+        ".tar", ".exe", ".dll", ".so", ".dylib", ".bin", ".db", ".sqlite",
+        ".pyc", ".pyo", ".whl", ".woff", ".woff2", ".ttf",
+    }
     for p in _iter_repo_files(target_path):
+        if p.suffix.lower() in _bin_exts:
+            continue
         try:
-            text = p.read_text(encoding="utf-8", errors="ignore")
+            raw = p.read_bytes()
         except OSError:
             continue
+        if b"\x00" in raw[:1024]:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
         rel = p.name if p == target_path else p.relative_to(target_path).as_posix()
         for lno, ln in enumerate(text.splitlines(), 1):
             if rx.search(ln):
