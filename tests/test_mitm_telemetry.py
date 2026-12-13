@@ -283,6 +283,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             "FROSTBYTE_MITM_MAX_OUTPUT_TOKENS",
             "FROSTBYTE_MITM_COMPACT_MIN_MESSAGES",
             "FROSTBYTE_MITM_COMPACT_MIN_CHARS",
+            "FROSTBYTE_MITM_RESTART_COMPACT_MIN_IDLE_SEC",
             "FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET",
             "FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS",
         )
@@ -295,8 +296,9 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["compact_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(defaults["thinking_budget_cap"], 8192)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
-            self.assertEqual(defaults["compact_min_messages"], 48)
-            self.assertEqual(defaults["compact_min_chars"], 240_000)
+            self.assertEqual(defaults["compact_min_messages"], 96)
+            self.assertEqual(defaults["compact_min_chars"], 360_000)
+            self.assertEqual(defaults["restart_compact_min_idle_sec"], 240)
             self.assertEqual(defaults["compact_summary_budget"], 12_000)
             self.assertEqual(defaults["compact_keep_recent_turns"], 8)
         finally:
@@ -1160,7 +1162,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 asyncio.run(addon2.request(flow2))
             self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
 
-    def test_addon_restart_compact_triggers_eager_on_short_idle_and_respects_flag(self) -> None:
+    def test_addon_restart_compact_respects_ttl_guard_and_flag(self) -> None:
         import asyncio
         import json
         import sys
@@ -1220,7 +1222,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
         from frostbyte import mitm_pipeline as pipe_mod
 
-        # Case 1: restart_compact=False -> short idle (20s < 600s TTL) does NOT compact
+        # Case 1: restart_compact=False -> even post-TTL restart idle (260s < 600s idle_compact_ttl_sec) does NOT compact
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
@@ -1239,15 +1241,39 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             addon_off.restart_compact = False
 
             flow2 = _make_flow("44444444-4444-4444-4444-444444444444")
-            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_020.0):
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_260.0):
                 asyncio.run(addon_off.request(flow2))
             self.assertFalse(flow2.metadata["frostbyte_req"]["compacted"])
 
-        # Case 2: restart_compact=True (default) -> short idle (20s < 600s TTL) DOES compact on turn 1 post-restart
+        # Case 2: restart_compact=True + short idle (20s < 240s min idle guard) -> preserves warm KV cache
         with tempfile.TemporaryDirectory() as tmp_str:
             with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
                 addon1 = addon_mod.FrostByteMitmAddon()
             flow1 = _make_flow("55555555-5555-5555-5555-555555555555")
+            with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
+                asyncio.run(addon1.request(flow1))
+                addon1.response(flow1)
+
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon_warm = addon_mod.FrostByteMitmAddon()
+            addon_warm.auto_compact = True
+            addon_warm.compact_mode = "deterministic"
+            addon_warm.idle_compact_ttl_sec = 600.0
+            addon_warm.idle_compact_min_chars = 50_000
+            addon_warm.compact_min_chars = 360_000
+            self.assertTrue(addon_warm.restart_compact)
+            self.assertEqual(addon_warm.restart_compact_min_idle_sec, 240.0)
+
+            flow2 = _make_flow("55555555-5555-5555-5555-555555555555")
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_020.0):
+                asyncio.run(addon_warm.request(flow2))
+            self.assertFalse(flow2.metadata["frostbyte_req"]["compacted"])
+
+        # Case 3: restart_compact=True + post-TTL idle (260s >= 240s guard, < 600s idle_compact_ttl_sec) -> DOES compact
+        with tempfile.TemporaryDirectory() as tmp_str:
+            with patch.object(addon_mod, "_data_dir", return_value=Path(tmp_str)):
+                addon1 = addon_mod.FrostByteMitmAddon()
+            flow1 = _make_flow("66666666-6666-6666-6666-666666666666")
             with patch.object(pipe_mod.time, "monotonic", return_value=100.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_000.0):
                 asyncio.run(addon1.request(flow1))
                 addon1.response(flow1)
@@ -1261,8 +1287,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             addon_on.compact_min_chars = 360_000
             self.assertTrue(addon_on.restart_compact)
 
-            flow2 = _make_flow("55555555-5555-5555-5555-555555555555")
-            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_020.0):
+            flow2 = _make_flow("66666666-6666-6666-6666-666666666666")
+            with patch.object(pipe_mod.time, "monotonic", return_value=50.0), patch.object(pipe_mod.time, "time", return_value=1_700_000_260.0):
                 asyncio.run(addon_on.request(flow2))
             self.assertTrue(flow2.metadata["frostbyte_req"]["compacted"])
             debug_log = (Path(tmp_str) / "debug.jsonl").read_text(encoding="utf-8")

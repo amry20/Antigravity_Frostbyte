@@ -156,11 +156,102 @@ def _all_tool_calls_balanced(messages: list[Any]) -> bool:
     return not pending
 
 
-def is_complete_compaction_boundary(contents: list[Any]) -> bool:
-    """Require a finished model answer and paired tool calls before a new user turn."""
-    if len(contents) < 3 or not is_fresh_user_text_turn(contents[-1]):
+def _compute_prefix_call_balance(
+    contents: list[Any],
+) -> tuple[list[bool], list[int], int, int]:
+    """Single O(N) pass computing prefix tool-call balance and ancient-unbalanced state.
+
+    Returns ``(prefix_balanced, prefix_ancient_max_pos, max_unmatched_fc_pos, max_orphan_fr_pos)``:
+    - ``prefix_balanced[idx]`` equals ``_all_tool_calls_balanced(contents[:idx])``.
+    - ``prefix_ancient_max_pos[idx]`` is the largest message index of any unmatched
+      ``functionCall`` in ``contents[:idx]`` (ignoring orphan ``functionResponse``),
+      or ``-2`` when none exist or a malformed message/part was encountered.
+    - ``max_unmatched_fc_pos`` is the largest index of any ``functionCall`` unmatched
+      by the end of ``contents`` (``-1`` if none or if malformed).
+    - ``max_orphan_fr_pos`` is the largest index of an orphan ``functionResponse``
+      encountered while ``contents[:pos]`` was structurally valid (``-1`` if none).
+    """
+    n = len(contents)
+    prefix_balanced = [False] * (n + 1)
+    prefix_ancient_max_pos = [-2] * (n + 1)
+    prefix_balanced[0] = True
+    strict_valid = True
+    strict_pending: list[tuple[str, str]] = []
+    loose_valid = True
+    loose_pending: list[tuple[int, str, str]] = []
+    max_orphan_fr_pos = -1
+
+    for pos, msg in enumerate(contents):
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+            strict_valid = False
+            loose_valid = False
+        else:
+            for part in msg["parts"]:
+                if not isinstance(part, dict):
+                    strict_valid = False
+                    loose_valid = False
+                    break
+                if "functionCall" in part:
+                    call = part["functionCall"]
+                    if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                        strict_valid = False
+                        loose_valid = False
+                        break
+                    cid = call.get("id")
+                    cid_str = cid if isinstance(cid, str) else ""
+                    cname = call["name"]
+                    if strict_valid:
+                        strict_pending.append((cid_str, cname))
+                    if loose_valid:
+                        loose_pending.append((pos, cid_str, cname))
+                if "functionResponse" in part:
+                    resp = part["functionResponse"]
+                    if not isinstance(resp, dict) or not isinstance(resp.get("name"), str):
+                        strict_valid = False
+                        loose_valid = False
+                        break
+                    rid = resp.get("id")
+                    rname = resp["name"]
+                    if strict_valid:
+                        match = next(
+                            (
+                                i for i, (cid, cname) in enumerate(strict_pending)
+                                if cname == rname and (not isinstance(rid, str) or rid == cid)
+                            ),
+                            None,
+                        )
+                        if match is None:
+                            strict_valid = False
+                        else:
+                            strict_pending.pop(match)
+                    if loose_valid:
+                        match_l = next(
+                            (
+                                i for i, (_, cid, cname) in enumerate(loose_pending)
+                                if cname == rname and (not isinstance(rid, str) or rid == cid)
+                            ),
+                            None,
+                        )
+                        if match_l is None:
+                            max_orphan_fr_pos = pos
+                        else:
+                            loose_pending.pop(match_l)
+        prefix_balanced[pos + 1] = strict_valid and not strict_pending
+        prefix_ancient_max_pos[pos + 1] = loose_pending[-1][0] if (loose_valid and loose_pending) else -2
+
+    max_unmatched_fc_pos = loose_pending[-1][0] if (loose_valid and loose_pending) else -1
+    return prefix_balanced, prefix_ancient_max_pos, max_unmatched_fc_pos, max_orphan_fr_pos
+
+
+def _is_complete_boundary_at(
+    contents: list[Any],
+    idx: int,
+    prefix_balanced: list[bool] | None = None,
+) -> bool:
+    """O(1) equivalent of ``is_complete_compaction_boundary(contents[:idx + 1])``."""
+    if idx < 2 or idx >= len(contents) or not is_fresh_user_text_turn(contents[idx]):
         return False
-    previous = contents[-2]
+    previous = contents[idx - 1]
     if not isinstance(previous, dict) or previous.get("role") != "model":
         return False
     final_parts = previous.get("parts")
@@ -177,12 +268,23 @@ def is_complete_compaction_boundary(contents: list[Any]) -> bool:
         for part in final_parts
     ):
         return False
-    return _all_tool_calls_balanced(contents[:-1])
+    if prefix_balanced is not None:
+        return prefix_balanced[idx]
+    return _all_tool_calls_balanced(contents[:idx])
+
+
+def is_complete_compaction_boundary(contents: list[Any]) -> bool:
+    """Require a finished model answer and paired tool calls before a new user turn."""
+    if len(contents) < 3:
+        return False
+    return _is_complete_boundary_at(contents, len(contents) - 1)
 
 
 def _find_compaction_target(
     contents: list[Any],
     keep_recent_turns: int = DEFAULT_COMPACT_KEEP_RECENT_TURNS,
+    *,
+    prefix_balanced: list[bool] | None = None,
 ) -> int:
     """Pick the compaction split boundary before ``contents[-1]``.
 
@@ -196,8 +298,10 @@ def _find_compaction_target(
     if n < 3:
         return 0
     keep = max(0, int(keep_recent_turns))
+    if prefix_balanced is None and n >= 12:
+        prefix_balanced, _, _, _ = _compute_prefix_call_balance(contents)
 
-    if is_complete_compaction_boundary(contents):
+    if _is_complete_boundary_at(contents, n - 1, prefix_balanced):
         if keep == 0:
             return n - 1
         start_idx = n - 2
@@ -206,7 +310,7 @@ def _find_compaction_target(
         for idx in range(n - 2, 0, -1):
             if not is_fresh_user_text_turn(contents[idx]):
                 break
-            if is_complete_compaction_boundary(contents[: idx + 1]):
+            if _is_complete_boundary_at(contents, idx, prefix_balanced):
                 anchor = idx
                 break
         if anchor == 0:
@@ -219,7 +323,7 @@ def _find_compaction_target(
 
     valid: list[int] = []
     for idx in range(start_idx, 0, -1):
-        if is_fresh_user_text_turn(contents[idx]) and is_complete_compaction_boundary(contents[: idx + 1]):
+        if _is_complete_boundary_at(contents, idx, prefix_balanced):
             valid.append(idx)
             if len(valid) >= keep:
                 return valid[-1]

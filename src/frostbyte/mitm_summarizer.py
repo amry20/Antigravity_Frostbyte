@@ -17,11 +17,13 @@ from .epoch_compactor import *  # noqa: F401, F403
 from .epoch_compactor import (
     _all_tool_calls_balanced,
     _clean_user_request_text,
+    _compute_prefix_call_balance,
     _epoch_cache_key,
     _extract_compact_body,
     _find_compaction_target,
     _find_safe_parts_compact_cutoff,
     _has_function_response,
+    _is_complete_boundary_at,
     _legacy_epoch_cache_key,
     prune_idle_skill_messages,
 )
@@ -1307,33 +1309,41 @@ class PrefixRewriter:
             suffix_hashes = prefix_hashes(contents[prev_k:], seed=suffix_seed)
             best_suffix = self._find_best(suffix_hashes, n - prev_k)
 
+        tail_wire_cum = [0]
+        acc = 0
+        if best is not None and best_suffix is not None:
+            sk = int(best_suffix["len"])
+            frozen_msgs = best_suffix.get("messages") or ()
+            for i in range(n - prev_k):
+                if i < sk:
+                    acc += len(_dumps(frozen_msgs[i])) if i < len(frozen_msgs) else 0
+                else:
+                    acc += len(_dumps(contents[prev_k + i]))
+                tail_wire_cum.append(acc)
+        elif best is None and best_prefix is not None:
+            fk = int(best_prefix["len"])
+            frozen_msgs = best_prefix.get("messages") or ()
+            for i in range(n):
+                if i < fk:
+                    acc += len(_dumps(frozen_msgs[i])) if i < len(frozen_msgs) else 0
+                else:
+                    acc += len(_dumps(contents[i]))
+                tail_wire_cum.append(acc)
+        else:
+            for i in range(n - prev_k):
+                acc += len(_dumps(contents[prev_k + i]))
+                tail_wire_cum.append(acc)
+
         def _span_wire_chars(start: int, end: int) -> int:
             if end <= start:
                 return 0
-            if best is not None and best_suffix is not None and start >= prev_k:
-                sk = int(best_suffix["len"])
-                frozen_end = prev_k + sk
-                frozen_msgs = best_suffix.get("messages") or ()
-                if end <= frozen_end:
-                    return sum(len(_dumps(m)) for m in frozen_msgs[start - prev_k : end - prev_k])
-                if start < frozen_end:
-                    return sum(len(_dumps(m)) for m in frozen_msgs[start - prev_k :]) + sum(
-                        len(_dumps(m)) for m in contents[frozen_end:end]
-                    )
-            elif best is None and best_prefix is not None:
-                fk = int(best_prefix["len"])
-                frozen_msgs = best_prefix.get("messages") or ()
-                if end <= fk:
-                    return sum(len(_dumps(m)) for m in frozen_msgs[start:end])
-                if start < fk:
-                    return sum(len(_dumps(m)) for m in frozen_msgs[start:]) + sum(
-                        len(_dumps(m)) for m in contents[fk:end]
-                    )
+            if start >= prev_k:
+                return tail_wire_cum[end - prev_k] - tail_wire_cum[start - prev_k]
             return sum(len(_dumps(m)) for m in contents[start:end])
 
         min_meaningful_delta = max(compact_summary_budget * 3 // 2, 8_000)
         runaway_chars = max(compact_min_chars * 2, 320_000)
-        tail_total_chars = _span_wire_chars(prev_k, n)
+        tail_total_chars = tail_wire_cum[-1]
 
         def _compact_gate(delta_msgs: int, span_chars: int, *, min_meaningful: int = min_meaningful_delta) -> bool:
             return span_chars >= min_meaningful and (
@@ -1342,180 +1352,61 @@ class PrefixRewriter:
                 or (tail_total_chars >= runaway_chars and span_chars >= compact_min_chars)
             )
 
-        target = _find_compaction_target(contents, compact_keep_recent_turns)
-        if best is not None:
-            if target > prev_k:
-                if not _compact_gate(target - prev_k, _span_wire_chars(prev_k, target)):
-                    target = 0
-            else:
-                target = 0
-        elif target > 0 and not _compact_gate(target, _span_wire_chars(0, target)):
-            target = 0
-        if target > 0 and _span_wire_chars(target, n) >= runaway_chars:
-            target = 0
+        target = 0
         used_runaway_relaxed = False
         runaway_cand = 0
         runaway_fallback_cand = 0
-        if target == 0:
-            trailing_fresh_user = is_fresh_user_text_turn(contents[-1])
-            search_end = n - 2 if trailing_fresh_user else n - 1
-            last_user_idx = prev_k
-            for u_idx in range(search_end, prev_k - 1, -1):
-                if is_fresh_user_text_turn(contents[u_idx]):
-                    last_user_idx = u_idx
-                    break
-            active_len = (search_end + 1) - last_user_idx
-            if (
-                (compact_keep_recent_turns == 0 and best is not None)
-                or active_len >= 12
-                or tail_total_chars >= runaway_chars
-                or (trailing_fresh_user and _all_tool_calls_balanced(contents[:-1]))
-            ):
-                bound_start = n - 1 if trailing_fresh_user else n - 2
-                valid_boundaries = [
-                    idx
-                    for idx in range(bound_start, prev_k, -1)
-                    if is_fresh_user_text_turn(contents[idx]) and is_complete_compaction_boundary(contents[: idx + 1])
-                ]
-                if valid_boundaries:
-                    cands = (
-                        [valid_boundaries[0]]
-                        if compact_keep_recent_turns <= 0
-                        else list(reversed(valid_boundaries[: min(len(valid_boundaries), compact_keep_recent_turns)]))
-                    )
-                    for cand in cands:
-                        seg_chars = _span_wire_chars(prev_k, cand)
-                        if _compact_gate(cand - prev_k, seg_chars):
-                            if _span_wire_chars(cand, n) < runaway_chars:
-                                target = cand
-                                break
-                            runaway_cand = cand
+
+        if tail_total_chars >= max(min_meaningful_delta, compact_min_chars):
+            (
+                prefix_balanced,
+                prefix_ancient_max_pos,
+                max_unmatched_fc_pos,
+                max_orphan_fr_pos,
+            ) = _compute_prefix_call_balance(contents)
+            target = _find_compaction_target(
+                contents,
+                compact_keep_recent_turns,
+                prefix_balanced=prefix_balanced,
+            )
+            if best is not None:
+                if target > prev_k:
+                    if not _compact_gate(target - prev_k, _span_wire_chars(prev_k, target)):
+                        target = 0
+                else:
+                    target = 0
+            elif target > 0 and not _compact_gate(target, _span_wire_chars(0, target)):
+                target = 0
+            if target > 0 and _span_wire_chars(target, n) >= runaway_chars:
+                target = 0
             if target == 0:
-                min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
-                keep_tail = (
-                    max(4, min(8, (n - prev_k) // 4))
-                    if compact_keep_recent_turns <= 0
-                    else max(8, min(14, compact_keep_recent_turns * 4))
-                )
-                eff_keep_tail = (
-                    min(keep_tail, max(4, (n - prev_k) // 2))
-                    if tail_total_chars >= runaway_chars
-                    else keep_tail
-                )
-                min_span = 8 if tail_total_chars >= runaway_chars else max(12, eff_keep_tail + 4)
-
-                def _is_mid_split(idx: int, *, require_prefix_balanced: bool) -> bool:
-                    m_at = contents[idx]
-                    m_prev = contents[idx - 1]
-                    if not (
-                        isinstance(m_at, dict)
-                        and m_at.get("role") == "model"
-                        and not _has_function_response(m_at)
-                        and isinstance(m_prev, dict)
-                        and (m_prev.get("role") == "user" or _has_function_response(m_prev))
-                    ):
-                        return False
-                    if require_prefix_balanced:
-                        return _all_tool_calls_balanced(contents[:idx])
-                    return _all_tool_calls_balanced(contents[idx:])
-
-                if (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= min_span:
-                    for idx in range(n - eff_keep_tail, prev_k + 3, -1):
-                        if _is_mid_split(idx, require_prefix_balanced=True):
-                            seg_chars = _span_wire_chars(prev_k, idx)
-                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid):
-                                target = idx
-                                break
-                    if target == 0 and tail_total_chars >= runaway_chars:
-                        # Runaway fallback: tighten kept tail to 4 msgs and accept >= min_meaningful_mid
-                        # compacted chars so a huge runaway loop never falls back to partial prefix churn.
-                        for kt in (eff_keep_tail, 4):
-                            if (n - prev_k) < kt + 4:
-                                continue
-                            for idx in range(n - kt, prev_k + 3, -1):
-                                if _is_mid_split(idx, require_prefix_balanced=True):
-                                    seg_chars = _span_wire_chars(prev_k, idx)
-                                    if seg_chars >= min_meaningful_mid:
-                                        target = idx
-                                        used_runaway_relaxed = True
-                                        break
-                            if target > 0:
-                                break
-
-            if target == 0 and (
-                tail_total_chars >= runaway_chars
-                or (
-                    (active_len >= 12 or trailing_fresh_user)
-                    and (n - prev_k) >= compact_min_messages
-                    and tail_total_chars >= compact_min_chars
-                )
-            ):
-                # Ancient cancelled/orphaned tool call in earlier history must not brick epoch compaction
-                # when the kept tail [idx:] is completely balanced and no recent turn before idx is unfinished.
-                def _prefix_only_ancient_unbalanced(idx: int) -> bool:
-                    if not _all_tool_calls_balanced(contents[idx:]):
-                        return False
-                    pending: list[tuple[int, str, str]] = []
-                    for pos in range(idx):
-                        msg = contents[pos]
-                        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
-                            return False
-                        for part in msg["parts"]:
-                            if not isinstance(part, dict):
-                                return False
-                            if "functionCall" in part:
-                                call = part["functionCall"]
-                                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
-                                    return False
-                                cid = call.get("id")
-                                pending.append((pos, cid if isinstance(cid, str) else "", call["name"]))
-                            if "functionResponse" in part:
-                                resp = part["functionResponse"]
-                                if not isinstance(resp, dict) or not isinstance(resp.get("name"), str):
-                                    return False
-                                rid = resp.get("id")
-                                match = next(
-                                    (
-                                        pi for pi, (_, cid, cname) in enumerate(pending)
-                                        if cname == resp["name"] and (not isinstance(rid, str) or rid == cid)
-                                    ),
-                                    None,
-                                )
-                                if match is not None:
-                                    pending.pop(match)
-                    if not pending:
-                        return False
-                    # Reject if any unmatched call is within the last 4 messages before the split.
-                    return all(pos <= idx - 5 for pos, _, _ in pending)
-
+                trailing_fresh_user = is_fresh_user_text_turn(contents[-1])
+                search_end = n - 2 if trailing_fresh_user else n - 1
+                last_user_idx = prev_k
+                for u_idx in range(search_end, prev_k - 1, -1):
+                    if is_fresh_user_text_turn(contents[u_idx]):
+                        last_user_idx = u_idx
+                        break
+                active_len = (search_end + 1) - last_user_idx
+                max_cands = max(1, compact_keep_recent_turns)
                 if (
                     (compact_keep_recent_turns == 0 and best is not None)
                     or active_len >= 12
                     or tail_total_chars >= runaway_chars
-                    or trailing_fresh_user
+                    or (trailing_fresh_user and prefix_balanced[n - 1])
                 ):
                     bound_start = n - 1 if trailing_fresh_user else n - 2
-                    fallback_bounds = [
-                        idx
-                        for idx in range(bound_start, prev_k + 3, -1)
-                        if is_fresh_user_text_turn(contents[idx])
-                        and isinstance(contents[idx - 1], dict)
-                        and contents[idx - 1].get("role") == "model"
-                        and any(
-                            isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str) and p["text"].strip()
-                            for p in (contents[idx - 1].get("parts") or ())
-                        )
-                        and not any(
-                            isinstance(p, dict) and ("functionCall" in p or "functionResponse" in p)
-                            for p in (contents[idx - 1].get("parts") or ())
-                        )
-                        and _prefix_only_ancient_unbalanced(idx)
-                    ]
-                    if fallback_bounds:
+                    valid_boundaries: list[int] = []
+                    for idx in range(bound_start, prev_k, -1):
+                        if _is_complete_boundary_at(contents, idx, prefix_balanced):
+                            valid_boundaries.append(idx)
+                            if len(valid_boundaries) >= max_cands:
+                                break
+                    if valid_boundaries:
                         cands = (
-                            [fallback_bounds[0]]
+                            [valid_boundaries[0]]
                             if compact_keep_recent_turns <= 0
-                            else list(reversed(fallback_bounds[: min(len(fallback_bounds), compact_keep_recent_turns)]))
+                            else list(reversed(valid_boundaries[: min(len(valid_boundaries), compact_keep_recent_turns)]))
                         )
                         for cand in cands:
                             seg_chars = _span_wire_chars(prev_k, cand)
@@ -1523,28 +1414,140 @@ class PrefixRewriter:
                                 if _span_wire_chars(cand, n) < runaway_chars:
                                     target = cand
                                     break
-                                runaway_fallback_cand = cand
-                if target == 0 and (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= 8:
+                                runaway_cand = cand
+                if target == 0:
                     min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
-                    for idx in range(n - 4, prev_k + 3, -1):
+                    keep_tail = (
+                        max(4, min(8, (n - prev_k) // 4))
+                        if compact_keep_recent_turns <= 0
+                        else max(8, min(14, compact_keep_recent_turns * 4))
+                    )
+                    eff_keep_tail = (
+                        min(keep_tail, max(4, (n - prev_k) // 2))
+                        if tail_total_chars >= runaway_chars
+                        else keep_tail
+                    )
+                    min_span = 8 if tail_total_chars >= runaway_chars else max(12, eff_keep_tail + 4)
+
+                    def _is_mid_split(idx: int, *, require_prefix_balanced: bool) -> bool:
                         m_at = contents[idx]
                         m_prev = contents[idx - 1]
-                        if (
+                        if not (
                             isinstance(m_at, dict)
                             and m_at.get("role") == "model"
                             and not _has_function_response(m_at)
                             and isinstance(m_prev, dict)
                             and (m_prev.get("role") == "user" or _has_function_response(m_prev))
-                            and _prefix_only_ancient_unbalanced(idx)
                         ):
+                            return False
+                        if require_prefix_balanced:
+                            return prefix_balanced[idx]
+                        return _all_tool_calls_balanced(contents[idx:])
+
+                    if (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= min_span:
+                        for idx in range(n - eff_keep_tail, prev_k + 3, -1):
                             seg_chars = _span_wire_chars(prev_k, idx)
-                            if _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid) or (
-                                tail_total_chars >= runaway_chars and seg_chars >= min_meaningful_mid
+                            if not _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid):
+                                break
+                            if _is_mid_split(idx, require_prefix_balanced=True):
+                                target = idx
+                                break
+                        if target == 0 and tail_total_chars >= runaway_chars:
+                            # Runaway fallback: tighten kept tail to 4 msgs and accept >= min_meaningful_mid
+                            # compacted chars so a huge runaway loop never falls back to partial prefix churn.
+                            for kt in (eff_keep_tail, 4):
+                                if (n - prev_k) < kt + 4:
+                                    continue
+                                for idx in range(n - kt, prev_k + 3, -1):
+                                    seg_chars = _span_wire_chars(prev_k, idx)
+                                    if seg_chars < min_meaningful_mid:
+                                        break
+                                    if _is_mid_split(idx, require_prefix_balanced=True):
+                                        target = idx
+                                        used_runaway_relaxed = True
+                                        break
+                                if target > 0:
+                                    break
+
+                if target == 0 and (
+                    tail_total_chars >= runaway_chars
+                    or (
+                        (active_len >= 12 or trailing_fresh_user)
+                        and (n - prev_k) >= compact_min_messages
+                        and tail_total_chars >= compact_min_chars
+                    )
+                ):
+                    # Ancient cancelled/orphaned tool call in earlier history must not brick epoch compaction
+                    # when the kept tail [idx:] is completely balanced and no recent turn before idx is unfinished.
+                    def _prefix_only_ancient_unbalanced(idx: int) -> bool:
+                        max_pos = prefix_ancient_max_pos[idx]
+                        if max_pos < 0 or max_pos > idx - 5:
+                            return False
+                        if idx <= max_unmatched_fc_pos or idx <= max_orphan_fr_pos:
+                            return False
+                        return _all_tool_calls_balanced(contents[idx:])
+
+                    if (
+                        (compact_keep_recent_turns == 0 and best is not None)
+                        or active_len >= 12
+                        or tail_total_chars >= runaway_chars
+                        or trailing_fresh_user
+                    ):
+                        bound_start = n - 1 if trailing_fresh_user else n - 2
+                        fallback_bounds: list[int] = []
+                        for idx in range(bound_start, prev_k + 3, -1):
+                            if (
+                                is_fresh_user_text_turn(contents[idx])
+                                and isinstance(contents[idx - 1], dict)
+                                and contents[idx - 1].get("role") == "model"
+                                and any(
+                                    isinstance(p, dict)
+                                    and not p.get("thought")
+                                    and isinstance(p.get("text"), str)
+                                    and p["text"].strip()
+                                    for p in (contents[idx - 1].get("parts") or ())
+                                )
+                                and not any(
+                                    isinstance(p, dict) and ("functionCall" in p or "functionResponse" in p)
+                                    for p in (contents[idx - 1].get("parts") or ())
+                                )
+                                and _prefix_only_ancient_unbalanced(idx)
+                            ):
+                                fallback_bounds.append(idx)
+                                if len(fallback_bounds) >= max_cands:
+                                    break
+                        if fallback_bounds:
+                            cands = (
+                                [fallback_bounds[0]]
+                                if compact_keep_recent_turns <= 0
+                                else list(reversed(fallback_bounds[: min(len(fallback_bounds), compact_keep_recent_turns)]))
+                            )
+                            for cand in cands:
+                                seg_chars = _span_wire_chars(prev_k, cand)
+                                if _compact_gate(cand - prev_k, seg_chars):
+                                    if _span_wire_chars(cand, n) < runaway_chars:
+                                        target = cand
+                                        break
+                                    runaway_fallback_cand = cand
+                    if target == 0 and (active_len >= 12 or tail_total_chars >= runaway_chars) and (n - prev_k) >= 8:
+                        min_meaningful_mid = max(compact_summary_budget * 2, min(60_000, compact_min_chars))
+                        for idx in range(n - 4, prev_k + 3, -1):
+                            seg_chars = _span_wire_chars(prev_k, idx)
+                            gate_ok = _compact_gate(idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid)
+                            if not gate_ok and not (tail_total_chars >= runaway_chars and seg_chars >= min_meaningful_mid):
+                                break
+                            m_at = contents[idx]
+                            m_prev = contents[idx - 1]
+                            if (
+                                isinstance(m_at, dict)
+                                and m_at.get("role") == "model"
+                                and not _has_function_response(m_at)
+                                and isinstance(m_prev, dict)
+                                and (m_prev.get("role") == "user" or _has_function_response(m_prev))
+                                and _prefix_only_ancient_unbalanced(idx)
                             ):
                                 target = idx
-                                if tail_total_chars >= runaway_chars and not _compact_gate(
-                                    idx - prev_k, seg_chars, min_meaningful=min_meaningful_mid
-                                ):
+                                if tail_total_chars >= runaway_chars and not gate_ok:
                                     used_runaway_relaxed = True
                                 break
         if target == 0 and (runaway_cand > 0 or runaway_fallback_cand > 0):

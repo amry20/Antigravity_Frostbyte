@@ -753,6 +753,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "native_checkpoint_token_threshold": 8_000,
                 "model_condense_min_chars": 500,
                 "codex_chain_reset_idle_sec": 60,
+                "restart_compact_min_idle_sec": 60,
             }
             for int_key, minimum in native_bounds.items():
                 if int_key in body:

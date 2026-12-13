@@ -489,6 +489,21 @@ class McpAndCliTests(unittest.TestCase):
         )
         self.assertIn("frostbyte ctx-search --source", big.output)
 
+    def test_index_text_reuses_fresh_duplicate_without_rechunking(self) -> None:
+        from unittest.mock import patch
+
+        store = ContextStore(self.cfg.context_db_path)
+        payload = "\n".join(f"line {i}: telemetry sample {i * 7}" for i in range(400))
+        first = store.index_text("mitm:turn1", payload)
+        self.assertGreater(first.chunks, 0)
+        self.assertFalse(first.reused)
+
+        with patch("frostbyte.context_store.chunk_text", side_effect=AssertionError("should not re-chunk fresh duplicate")):
+            second = store.index_text("mitm:turn2", payload)
+        self.assertEqual(second.source_id, first.source_id)
+        self.assertEqual(second.chunks, first.chunks)
+        self.assertTrue(second.reused)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -301,6 +301,7 @@ class MitmPipeline:
         self.idle_compact_ttl_sec = float(cfg.get("idle_compact_ttl_sec", 660))
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 80_000))
         self.restart_compact = bool(cfg.get("restart_compact", True))
+        self.restart_compact_min_idle_sec = float(cfg.get("restart_compact_min_idle_sec", 240))
         self.prune_idle_skills = bool(cfg.get("prune_idle_skills", True))
         self.compact_summary_budget = int(cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET))
         self.compact_keep_recent_turns = int(
@@ -1093,10 +1094,10 @@ class MitmPipeline:
         cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
         compacted_applied = False
         compact_boundary = 0
-        breakdown = (
-            measure_contents_breakdown(contents)
-            if not is_helper and not is_checkpoint
-            else {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
+        breakdown: dict[str, int] | None = (
+            {"thought_signature_chars": 0, "thought_signature_count": 0, "thought_text_chars": 0}
+            if is_helper or is_checkpoint
+            else None
         )
 
         helper_condensed = False
@@ -1252,6 +1253,11 @@ class MitmPipeline:
                 and last_resp_mono is None
                 and last_resp_wall is not None
                 and session_key not in self._restart_compact_checked
+                and (
+                    self.restart_compact_min_idle_sec <= 0
+                    or idle_seconds is None
+                    or idle_seconds >= self.restart_compact_min_idle_sec
+                )
             )
             if session_key is not None and not is_prewarm_req:
                 self._restart_compact_checked.add(session_key)
@@ -1369,6 +1375,8 @@ class MitmPipeline:
                 chain_prev_chars = int(codex_chain_res.get("prev_tokens") or 0) * 4 if codex_chain_reset else 0
                 if codex_chain_reset and chain_prev_chars > chain_out_chars:
                     self.stats["compact_chars_saved"] += chain_prev_chars - chain_out_chars
+                if breakdown is None:
+                    breakdown = measure_contents_breakdown(contents)
                 self._record({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "host": host,
@@ -1456,9 +1464,9 @@ class MitmPipeline:
                 elif result["boundary"] > 0:
                     self.stats["frozen_hits"] += 1
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
-                raw_sig_chars = breakdown["thought_signature_chars"]
                 breakdown = measure_contents_breakdown(result["contents"])
                 if compact_fresh or compact_extended:
+                    raw_sig_chars = measure_contents_breakdown(contents)["thought_signature_chars"]
                     if td_pin_key:
                         self._session_tool_desc_snapshots.pop(td_pin_key, None)
                     record_compaction_epoch(self._mitm_dir.parent / "cache")

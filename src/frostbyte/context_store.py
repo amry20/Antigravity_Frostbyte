@@ -321,11 +321,30 @@ class ContextStore:
         max_chunk_chars: int = 2800,
     ) -> IndexResult:
         """Index text content into FTS5. Deduplicates by SHA-256 content hash."""
-        raw_bytes = len(content.encode("utf-8", errors="replace"))
-        digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
+        encoded = content.encode("utf-8", errors="replace")
+        raw_bytes = len(encoded)
+        digest = hashlib.sha256(encoded).hexdigest()
         now = time.time()
 
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, label, source_type, chunk_count, raw_bytes, last_accessed FROM sources WHERE content_hash = ?",
+                (digest,),
+            ).fetchone()
+            if existing is not None:
+                if now - float(existing["last_accessed"] or 0.0) >= 300.0:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (now, existing["id"]))
+                return IndexResult(
+                    source_id=int(existing["id"]),
+                    label=str(existing["label"]),
+                    source_type=str(existing["source_type"]),
+                    chunks=int(existing["chunk_count"]),
+                    raw_bytes=int(existing["raw_bytes"]),
+                    reused=True,
+                )
+
+            detected, chunks = chunk_text(content, source_type=source_type, max_chunk_chars=max_chunk_chars)
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT id, label, source_type, chunk_count, raw_bytes FROM sources WHERE content_hash = ?",
@@ -342,7 +361,6 @@ class ContextStore:
                     reused=True,
                 )
 
-            detected, chunks = chunk_text(content, source_type=source_type, max_chunk_chars=max_chunk_chars)
             cur = conn.execute(
                 """
                 INSERT INTO sources(label, source_type, content_hash, raw_bytes, chunk_count, created_at, last_accessed)
@@ -635,11 +653,15 @@ def externalize_large_function_responses(
         source_type: str | None = None,
         preview_text: str | None = None,
     ) -> tuple[str, int, int] | None:
-        if not isinstance(raw_text, str) or _ARCHIVED_MARKER in raw_text:
+        if not isinstance(raw_text, str):
             return None
         basis = preview_text if preview_text is not None else raw_text
-        raw_bytes = len(basis.encode("utf-8", errors="replace"))
-        if raw_bytes < min_bytes or len(basis) <= head_chars + tail_chars + 256:
+        if len(basis) <= head_chars + tail_chars + 256 or len(basis) * 4 < min_bytes:
+            return None
+        if _ARCHIVED_MARKER in raw_text:
+            return None
+        raw_bytes = len(basis) if basis.isascii() else len(basis.encode("utf-8", errors="replace"))
+        if raw_bytes < min_bytes:
             return None
         ctype = source_type or ("markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text")
         res = store.index_text(label, raw_text, source_type=ctype)

@@ -3850,6 +3850,100 @@ class TestAutoCompactV2(unittest.TestCase):
             self.assertFalse(res2["compact_extended"])
             self.assertEqual(int(res2["compact_boundary"]), cbnd)
 
+    def test_prefix_call_balance_matches_reference(self) -> None:
+        from frostbyte.epoch_compactor import (
+            _all_tool_calls_balanced,
+            _compute_prefix_call_balance,
+        )
+
+        hist = [
+            {"role": "user", "parts": [{"text": "Start"}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "a"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": "ok"}}}]},
+            # Ancient unmatched call at idx=3
+            {"role": "model", "parts": [{"functionCall": {"id": "orphan_call", "name": "run_command", "args": {"CommandLine": "x"}}}]},
+            {"role": "user", "parts": [{"text": "cancelled"}]},
+            # Orphan response without call at idx=5
+            {"role": "user", "parts": [{"functionResponse": {"id": "ghost_resp", "name": "read_file", "response": {"output": "x"}}}]},
+            # Two parallel calls matched across two responses
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"id": "p1", "name": "a", "args": {}}},
+                    {"functionCall": {"id": "p2", "name": "b", "args": {}}},
+                ],
+            },
+            {"role": "user", "parts": [{"functionResponse": {"id": "p1", "name": "a", "response": {"ok": 1}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "p2", "name": "b", "response": {"ok": 2}}}]},
+            {"role": "model", "parts": [{"text": "Done"}]},
+        ]
+        all_bal, ancient_max_pos, max_unmatched_fc_pos, max_orphan_fr_pos = _compute_prefix_call_balance(hist)
+        self.assertEqual(len(all_bal), len(hist) + 1)
+        self.assertEqual(len(ancient_max_pos), len(hist) + 1)
+        self.assertEqual(max_unmatched_fc_pos, 3)
+        self.assertEqual(max_orphan_fr_pos, 5)
+        for idx in range(len(hist) + 1):
+            self.assertEqual(all_bal[idx], _all_tool_calls_balanced(hist[:idx]), f"mismatch all_bal at idx={idx}")
+        # At idx=4..6, unmatched call at 3 is pending; at idx=7..8, p1/p2 at 6 are pending; at idx=9..10, max pending is 3
+        self.assertEqual(ancient_max_pos[3], -2)
+        self.assertEqual(ancient_max_pos[4], 3)
+        self.assertEqual(ancient_max_pos[7], 6)
+        self.assertEqual(ancient_max_pos[9], 3)
+        self.assertEqual(ancient_max_pos[10], 3)
+
+    def test_large_history_epoch_reuse_stays_fast(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                compact_store=FrozenPrefixStore(tmp_path / "epochs.json"),
+                tail_keep=4,
+                min_messages=10,
+                min_rewrite_savings_chars=16_000,
+            )
+            hist: list[dict] = [
+                {"role": "user", "parts": [{"text": "Start"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "orphan_0", "name": "read_file", "args": {"Path": "a.py"}}}]},
+                {"role": "user", "parts": [{"text": "cancelled"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+            ]
+            for i in range(520):
+                hist.append({"role": "user", "parts": [{"text": f"Turn {i}"}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"id": f"id_{i}", "name": "run_command", "args": {"CommandLine": f"c {i}"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"id": f"id_{i}", "name": "run_command", "response": {"output": "payload " * 200}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done {i}."}]})
+
+            res1 = rw.apply(
+                hist,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_fast",
+                compact_min_messages=48,
+                compact_min_chars=120_000,
+                compact_keep_recent_turns=8,
+            )
+            self.assertTrue(res1["compacted"])
+            self.assertTrue(res1["compact_fresh"])
+
+            hist2 = hist + [{"role": "user", "parts": [{"text": "Next"}]}]
+            t0 = time.perf_counter()
+            res2 = rw.apply(
+                hist2,
+                auto_compact=True,
+                model="gemini-4-hydrogen",
+                context_config_hash="cfg_fast",
+                compact_min_messages=48,
+                compact_min_chars=120_000,
+                compact_keep_recent_turns=8,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(res2["compacted"])
+            self.assertFalse(res2["compact_fresh"])
+            self.assertEqual(res2["compact_boundary"], res1["compact_boundary"])
+            self.assertLess(elapsed_ms, 500.0)
+
 
 if __name__ == "__main__":
     unittest.main()
