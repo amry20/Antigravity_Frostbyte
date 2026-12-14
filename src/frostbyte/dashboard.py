@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -583,6 +584,32 @@ def render_dashboard_html() -> str:
     return _DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
 
 
+_RECENT_COLLAB_LOCK = threading.Lock()
+_RECENT_COLLAB_DISPATCHES: dict[str, tuple[float, str]] = {}
+
+
+def _dedup_collab_dispatch(relay_id: str, purpose: str, prompt_val: str) -> str:
+    """Return existing task_id if an identical collab dispatch arrived within 2.5s."""
+    key = f"{relay_id}|{purpose}|{hashlib.sha256(prompt_val[:320].encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    now = time.monotonic()
+    with _RECENT_COLLAB_LOCK:
+        stale = [k for k, (ts, _) in _RECENT_COLLAB_DISPATCHES.items() if (now - ts) > 6.0]
+        for k in stale:
+            _RECENT_COLLAB_DISPATCHES.pop(k, None)
+        prev = _RECENT_COLLAB_DISPATCHES.get(key)
+        if prev and (now - prev[0]) <= 2.5:
+            return prev[1]
+    return ""
+
+
+def _remember_collab_dispatch(relay_id: str, purpose: str, prompt_val: str, task_id: str) -> None:
+    if not task_id:
+        return
+    key = f"{relay_id}|{purpose}|{hashlib.sha256(prompt_val[:320].encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    with _RECENT_COLLAB_LOCK:
+        _RECENT_COLLAB_DISPATCHES[key] = (time.monotonic(), task_id)
+
+
 def _web_relay_base_dir(config: Config) -> Path | None:
     if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
         return None
@@ -690,8 +717,21 @@ def _annotate_and_merge_web_relay_turns(
 
 def _collect_web_relay_status(config: Config) -> dict[str, Any]:
     rdir = _web_relay_base_dir(config)
-    state = web_relay_store.load_state(base_dir=rdir)
-    cookie_str = web_relay_store.load_cookie(base_dir=rdir)
+    active_acct_id = web_relay_store.get_active_account_id(base_dir=rdir)
+    accounts = web_relay_store.list_accounts(base_dir=rdir)
+    state = web_relay_store.load_state(base_dir=rdir, account_id=active_acct_id)
+    cookie_str = web_relay_store.load_cookie(base_dir=rdir, account_id=active_acct_id)
+    usage = web_relay_store.summarize_account_usage(state)
+    usage_totals = {
+        "accounts_count": len(accounts),
+        "logged_in_accounts": sum(1 for a in accounts if a.get("logged_in")),
+        "total_requests": sum(int((a.get("usage") or {}).get("total_requests") or 0) for a in accounts),
+        "pro_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("pro") or {}).get("requests") or 0) for a in accounts),
+        "fast_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("fast") or {}).get("requests") or 0) for a in accounts),
+        "auto_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("auto") or {}).get("requests") or 0) for a in accounts),
+        "est_total_tokens": sum(int((a.get("usage") or {}).get("est_total_tokens") or 0) for a in accounts),
+        "rate_limited_accounts": sum(1 for a in accounts if a.get("quota_status") == "rate_limited"),
+    }
     health = (
         web_relay_client.check_cookie_health(web_relay_client.cookie_to_dict(cookie_str))
         if cookie_str
@@ -724,6 +764,10 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
     )
     return {
         "ok": True,
+        "active_account_id": active_acct_id,
+        "accounts": accounts,
+        "usage": usage,
+        "usage_totals": usage_totals,
         "logged_in": bool(state.get("logged_in")),
         "has_cookie": bool(cookie_str),
         "account_email": str(state.get("account_email") or ""),
@@ -889,16 +933,71 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 else:
                     self._send_json(HTTPStatus.BAD_GATEWAY, res)
                 return
+            if path == "/api/web-relay/accounts/select":
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                rdir = _web_relay_base_dir(config)
+                acct_id = str(body.get("account_id") or "").strip()
+                try:
+                    web_relay_store.set_active_account(acct_id, base_dir=rdir)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/accounts/add":
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                rdir = _web_relay_base_dir(config)
+                acct_id = str(body.get("account_id") or "").strip()
+                label = str(body.get("label") or "").strip()
+                authuser = str(body.get("authuser") or "0").strip() or "0"
+                activate = bool(body.get("activate", True))
+                try:
+                    web_relay_store.create_or_update_account(
+                        acct_id,
+                        label=label,
+                        authuser=authuser,
+                        activate=activate,
+                        base_dir=rdir,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/accounts/delete":
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                rdir = _web_relay_base_dir(config)
+                acct_id = str(body.get("account_id") or "").strip()
+                try:
+                    web_relay_store.delete_account(acct_id, base_dir=rdir)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
             if path == "/api/web-relay/browser-login":
                 body = self._read_json_body(max_bytes=16384)
                 if body is None:
                     return
+                rdir = _web_relay_base_dir(config)
                 authuser = str(body.get("authuser") or "0").strip() or "0"
+                raw_acct = str(body.get("account_id") or "").strip()
                 try:
-                    web_relay_cdp.start_browser_login(
-                        authuser=authuser,
-                        base_dir=_web_relay_base_dir(config),
-                    )
+                    active_acct = web_relay_store.get_active_account_id(base_dir=rdir)
+                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else active_acct
+                    cdp_kw: dict[str, Any] = {"authuser": authuser, "base_dir": rdir}
+                    if raw_acct and acct_id != active_acct:
+                        cdp_kw["account_id"] = acct_id
+                    web_relay_cdp.start_browser_login(**cdp_kw)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
                 except FileNotFoundError as exc:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
                     return
@@ -919,12 +1018,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 raw_cookie = str(body.get("cookie") or "").strip()
                 authuser = str(body.get("authuser") or "0").strip() or "0"
                 verify = bool(body.get("verify", True))
+                raw_acct = str(body.get("account_id") or "").strip()
                 try:
+                    active_acct = web_relay_store.get_active_account_id(base_dir=rdir)
+                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else active_acct
                     if raw_cookie:
                         parsed = web_relay_client.parse_cookie_input(raw_cookie)
-                        web_relay_store.save_cookie(parsed, base_dir=rdir)
+                        web_relay_store.save_cookie(parsed, base_dir=rdir, account_id=acct_id)
                     else:
-                        parsed = web_relay_store.load_cookie(base_dir=rdir)
+                        parsed = web_relay_store.load_cookie(base_dir=rdir, account_id=acct_id)
                     if not parsed:
                         self._send_json(
                             HTTPStatus.BAD_REQUEST,
@@ -932,7 +1034,10 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         )
                         return
                     if verify:
-                        web_relay_client.sync_session(parsed, authuser=authuser, base_dir=rdir)
+                        if raw_acct and acct_id != active_acct:
+                            web_relay_client.sync_session(parsed, authuser=authuser, account_id=acct_id, base_dir=rdir)
+                        else:
+                            web_relay_client.sync_session(parsed, authuser=authuser, base_dir=rdir)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -942,9 +1047,16 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
                 return
             if path == "/api/web-relay/models/refresh":
+                body = self._read_json_body(max_bytes=16384) or {}
                 rdir = _web_relay_base_dir(config)
-                state = web_relay_store.load_state(base_dir=rdir)
-                cookie_str = web_relay_store.load_cookie(base_dir=rdir)
+                raw_acct = str(body.get("account_id") or "").strip()
+                try:
+                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else web_relay_store.get_active_account_id(base_dir=rdir)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                state = web_relay_store.load_state(base_dir=rdir, account_id=acct_id)
+                cookie_str = web_relay_store.load_cookie(base_dir=rdir, account_id=acct_id)
                 if not cookie_str:
                     self._send_json(
                         HTTPStatus.CONFLICT,
@@ -962,7 +1074,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         ),
                     )
                     if models:
-                        web_relay_store.update_state({"available_models": models}, base_dir=rdir)
+                        web_relay_store.update_state({"available_models": models}, base_dir=rdir, account_id=acct_id)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
                     return
@@ -1012,19 +1124,56 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     job["relay_dir"] = str(rdir)
                 if not job.get("collab_dir") and cdir is not None:
                     job["collab_dir"] = str(cdir)
+                if not job.get("mitm_dir"):
+                    job["mitm_dir"] = str((Path(config.data_dir).expanduser().resolve() / "mitm"))
                 eff_rdir = Path(job["relay_dir"]) if job.get("relay_dir") else rdir
+                eff_relay_id = str(job.get("relay_id") or job.get("session_key") or "default")
+                if job.get("cwd") and not eff_relay_id.startswith("ws_"):
+                    eff_relay_id = smart_router.build_collab_relay_id(eff_relay_id, workspace_cwd=str(job["cwd"]))
+                job["relay_id"] = eff_relay_id
+                eff_purpose = str(job.get("purpose") or "qa")
+                if eff_purpose in ("mid_task_check", "post_fix_review"):
+                    try:
+                        sess_k = collab_blackboard.validate_session_key(str(job.get("session_key") or "default"))
+                        bpath, _ = collab_blackboard._board_paths(sess_k, cdir)
+                        if bpath.is_file():
+                            board_now = collab_blackboard.load_blackboard(sess_k, base_dir=cdir)
+                            cur_dh = ""
+                            if job.get("cwd"):
+                                cur_dh = smart_router.compute_git_diff_hash(Path(str(job["cwd"])))
+                            if collab_blackboard.is_diff_approved(board_now, cur_dh):
+                                self._send_json(
+                                    HTTPStatus.OK,
+                                    {
+                                        "ok": True,
+                                        "skipped": True,
+                                        "status": "approved",
+                                        "reason": "consensus_approved",
+                                    },
+                                )
+                                return
+                    except Exception:
+                        pass
                 task_id = str(job.get("task_id") or "").strip()
                 if not task_id:
+                    dup_tid = _dedup_collab_dispatch(eff_relay_id, eff_purpose, prompt_val)
+                    if dup_tid:
+                        existing_t = web_relay_store.load_task(dup_tid, base_dir=eff_rdir)
+                        if isinstance(existing_t, dict) and str(existing_t.get("status") or "") == "running":
+                            self._send_json(HTTPStatus.OK, {"ok": True, "task_id": dup_tid, "status": "running", "deduplicated": True})
+                            return
                     task = web_relay_client.start_background_turn(
                         prompt=prompt_val,
                         model=str(job.get("model") or "auto"),
                         effort=str(job.get("effort") or "auto"),
-                        relay_id=str(job.get("relay_id") or job.get("session_key") or "default"),
+                        relay_id=eff_relay_id,
                         timeout=max(20, min(300, int(job.get("timeout") or 90))),
+                        collab_managed=True,
                         base_dir=eff_rdir,
                     )
                     task_id = str(task.get("task_id") or "")
                     job["task_id"] = task_id
+                    _remember_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, task_id)
                 smart_router.trigger_collab_job_thread(job)
                 resp_payload: dict[str, Any] = {"ok": True, "task_id": task_id, "status": "running"}
                 try:
@@ -1036,10 +1185,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     if isinstance(done, dict):
                         st_val = str(done.get("status") or "running")
                         ans = str(done.get("display_text") or done.get("text") or "").strip()
-                        resp_payload["status"] = st_val
-                        if st_val == "completed" and ans and not smart_router._NEEDS_CONTEXT_REPLY_RE.search(ans):
-                            resp_payload["text"] = ans[:16000]
-                            resp_payload["model_display"] = str(done.get("model_display") or done.get("model") or "")
+                        if st_val == "completed" and ans and smart_router._NEEDS_CONTEXT_REPLY_RE.search(ans):
+                            resp_payload["status"] = "running"
+                        else:
+                            resp_payload["status"] = st_val
+                            if st_val == "completed" and ans:
+                                resp_payload["text"] = ans[:16000]
+                                resp_payload["model_display"] = str(done.get("model_display") or done.get("model") or "")
                 self._send_json(HTTPStatus.OK, resp_payload)
                 return
             if path == "/api/web-relay/auto-route/clear":
@@ -1048,8 +1200,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
                 return
             if path == "/api/web-relay/logout":
+                body = self._read_json_body(max_bytes=16384) or {}
                 rdir = _web_relay_base_dir(config)
-                web_relay_store.clear_cookie(base_dir=rdir)
+                raw_acct = str(body.get("account_id") or "").strip()
+                try:
+                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else web_relay_store.get_active_account_id(base_dir=rdir)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                web_relay_store.clear_cookie(base_dir=rdir, account_id=acct_id)
                 web_relay_store.update_state(
                     {
                         "logged_in": False,
@@ -1060,6 +1219,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         "synced_at": "",
                     },
                     base_dir=rdir,
+                    account_id=acct_id,
                 )
                 self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
                 return

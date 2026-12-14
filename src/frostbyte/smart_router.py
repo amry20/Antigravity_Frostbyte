@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -57,6 +58,10 @@ _PRO_HINT_RE = re.compile(
     r"\b(?:arsitektur|architecture|design|desain|trade-?off|bandingkan|compare|strategi|rencana|plan|review|audit|struktur|refactor\s+plan)\b",
     re.IGNORECASE,
 )
+_TEST_OR_SMOKE_RE = re.compile(
+    r"\b(?:smoke[\s_-]*test|unit[\s_-]*test|integration[\s_-]*test|test[\s_-]*(?:code|suite|only|run|case|script|relay|pakai|apapun|python|ke\s+web)|(?:tes|test)\s+(?:relay|web|script|python|cdp|login|apapun)|script\s+python|uji[\s_-]*coba|pytest|unittest|vitest|jest)\b",
+    re.IGNORECASE,
+)
 _PROJECT_OVERVIEW_RE = re.compile(
     r"\b(?:project|proyek|repo(?:sitory)?|workspace|codebase|arsitektur|architecture|struktur|overview|pelajari|pahami|audit|review)\b",
     re.IGNORECASE,
@@ -93,7 +98,27 @@ _NEEDS_CONTEXT_REPLY_RE = re.compile(
     r"(?:tidak|belum)\s+(?:bisa\s+)?(?:melihat|mengakses)\s+(?:file|kode|workspace)\s+lokal)",
     re.IGNORECASE,
 )
-_FILE_HINT_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|c|h|cpp|hpp|go|rs|java|kt|json|ya?ml|toml|md|sh|ps1|html|css))\b")
+_FILE_HINT_RE = re.compile(
+    r"([A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|c|h|cpp|hpp|go|rs|java|kt|json|ya?ml|toml|md|sh|ps1|html|css)(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*))?)\b"
+)
+_PATH_WITH_SLASH_RE = re.compile(
+    r"(?:^|[\s,`\"'(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*))?)(?=$|[\s,`\"'),;:])"
+)
+_TRUNCATION_COMPLAINT_RE = re.compile(
+    r"(?:truncated|omitted|cut\s*off|terpotong|did\s+not\s+expand\s+NEEDS_CONTEXT)",
+    re.IGNORECASE,
+)
+_UNVERIFIED_REASON_RE = re.compile(
+    r"(?:cannot\s+(?:be\s+)?(?:verified|verify|confirm)|unable\s+to\s+verify|re-?run\s+review\s+with\s+untruncated|cannot\s+(?:inspect|review))",
+    re.IGNORECASE,
+)
+
+
+def _is_truncation_complaint_without_bug(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_TRUNCATION_COMPLAINT_RE.search(raw) and _UNVERIFIED_REASON_RE.search(raw))
 
 
 def normalize_route_policy(raw: Any, *, auto_route_enabled: bool | None = None) -> str:
@@ -168,6 +193,23 @@ def read_quota_pressure(mitm_dir: Path | None) -> dict[str, Any]:
     }
 
 
+def _strip_routing_body(text: str) -> str:
+    """Exclude raw diff/status/code-dump and FrostByte boilerplate from keyword heuristics."""
+    raw = str(text or "")
+    for marker in ("\n### Git Diff", "\n### Diff", "\n### Git Status", "\n### File:", "\n### Workspace Tree", "\n### Recent ", "\n```diff"):
+        idx = raw.find(marker)
+        if idx > 0:
+            raw = raw[:idx]
+    m_goal = re.search(r"(?im)^(?:Task\s+)?Goal:\s*(.+)$", raw)
+    if m_goal:
+        parts = [m_goal.group(1).strip()]
+        m_mod = re.search(r"(?im)^Modified Files:\s*(.+)$", raw)
+        if m_mod:
+            parts.append(f"Modified Files: {m_mod.group(1).strip()}")
+        return "\n".join(parts)
+    return raw.strip()
+
+
 def pick_smart_web_model(
     prompt: str,
     *,
@@ -177,22 +219,49 @@ def pick_smart_web_model(
     purpose: str = "qa",
 ) -> tuple[str, str]:
     """Select (model_alias, effort) dynamically when preferred_model is smart/auto."""
+    text = str(prompt or "").strip()
+    header_text = _strip_routing_body(text)
+    test_probe_text = re.sub(r"(?im)^Recent Verification Invoked[^\r\n]*\r?\n?", "", header_text)
+    is_test_prompt = bool(_TEST_OR_SMOKE_RE.search(test_probe_text))
+
+    def _apply_max_cap(m_alias: str, eff: str) -> tuple[str, str]:
+        st_cap = state if isinstance(state, dict) else {}
+        max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
+        max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
+        if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
+            m_norm = str(m_alias or "").strip().lower()
+            if m_norm in ("pro", "4-neon", "neon", "thinking", "ultra", "auto", ""):
+                return "fast", ("low" if eff == "low" else max_eff)
+        return m_alias, eff
+
     pref = str(preferred_model or "auto").strip().lower()
     if pref and pref not in ("auto", "smart"):
+        if is_test_prompt and pref in ("pro", "4-neon", "neon", "thinking", "ultra"):
+            return "fast", "low"
         if pref == "thinking":
-            return pref, "high"
-        if pref == "pro":
-            return pref, "medium"
-        if pref in ("fast", "flash-lite", "flash-plus"):
-            return pref, "low"
-        return pref, "auto"
+            return _apply_max_cap(pref, "high")
+        if pref in ("pro", "4-neon", "neon"):
+            return _apply_max_cap("pro", "medium")
+        if pref in ("fast", "flash-lite", "flash-plus", "hydrogen", "4-hydrogen"):
+            return "fast" if "hydrogen" in pref else pref, "low"
+        return _apply_max_cap(pref, "auto")
 
     hint = str(router_hint or "").strip().lower()
-    text = str(prompt or "").strip()
+    if purpose == "post_fix_review":
+        m_mod = re.search(r"(?im)^Modified Files:\s*(.+)$", header_text)
+        if m_mod:
+            mod_items = [x.strip().replace("\\", "/") for x in m_mod.group(1).split(",") if x.strip()]
+            if mod_items and all(
+                p.startswith("tests/") or "/tests/" in p or Path(p).name.startswith("test_")
+                for p in mod_items
+            ):
+                return "fast", "low"
+    if is_test_prompt:
+        return "fast", "low"
     rank = {"fast": 1, "pro": 2, "thinking": 3}
-    if purpose in ("consult", "hybrid_pack") or _THINKING_HINT_RE.search(text):
+    if purpose == "hybrid_pack" or _THINKING_HINT_RE.search(test_probe_text):
         floor = "thinking"
-    elif purpose in ("plan", "post_fix_review") or _PRO_HINT_RE.search(text) or len(text) >= 240:
+    elif _PRO_HINT_RE.search(test_probe_text):
         floor = "pro"
     else:
         floor = "fast"
@@ -206,6 +275,7 @@ def pick_smart_web_model(
 
     # Capability guard against synced available_models if populated
     st = state if isinstance(state, dict) else {}
+    chosen, effort = _apply_max_cap(chosen, effort)
     avail = [m for m in (st.get("available_models") or []) if isinstance(m, dict)]
     if avail:
         target_enum = web_relay_client.MODE_CATEGORY_SPECS.get(chosen, ("", 0))[0]
@@ -214,10 +284,10 @@ def pick_smart_web_model(
             if chosen == "thinking":
                 pro_enum = web_relay_client.MODE_CATEGORY_SPECS["pro"][0]
                 if any(str(m.get("mode_category") or "") == pro_enum for m in avail):
-                    return "pro", "high"
+                    return _apply_max_cap("pro", "high")
             best_alias, best_eff = web_relay_client.pick_best_account_model(st)
-            return best_alias or "auto", best_eff or effort
-    return chosen, effort
+            return _apply_max_cap(best_alias or "auto", best_eff or effort)
+    return _apply_max_cap(chosen, effort)
 
 
 def _build_helper_url(auth: dict[str, Any]) -> str:
@@ -238,7 +308,20 @@ DEFAULT_HELPER_ROUTER_MODEL = (
     os.environ.get("FROSTBYTE_SMART_ROUTER_MODEL", "gemini-3.5-flash-lite").strip()
     or "gemini-3.5-flash-lite"
 )
+DEFAULT_HELPER_CONTEXT_MODEL = (
+    os.environ.get("FROSTBYTE_HELPER_CONTEXT_MODEL", "").strip()
+    or DEFAULT_HELPER_ROUTER_MODEL
+)
 DEFAULT_HELPER_TIMEOUT_SEC = 2.8
+
+_HELPER_CONTEXT_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "targets": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "reason": {"type": "STRING"},
+    },
+    "required": ["targets"],
+}
 
 _ROUTER_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -413,16 +496,27 @@ def _slugify_topic(raw: str, max_len: int = 24) -> str:
     return cleaned[:max_len].strip("-")
 
 
-def _extract_file_hints(text: str, extra_hints: list[str] | None = None) -> list[str]:
+def _extract_file_hints(
+    text: str,
+    extra_hints: list[str] | None = None,
+    *,
+    allow_bare_dirs: bool = False,
+) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for cand in [*(extra_hints or []), *_FILE_HINT_RE.findall(str(text or ""))]:
+    raw_cands: list[Any] = [*(extra_hints or []), *_FILE_HINT_RE.findall(str(text or "")), *_PATH_WITH_SLASH_RE.findall(str(text or ""))]
+    if allow_bare_dirs:
+        for tok in re.split(r"[\s,;]+", str(text or "")):
+            cleaned_tok = tok.strip("`\"'()[]{}")
+            if cleaned_tok and re.fullmatch(r"[A-Za-z0-9_.-]+/?", cleaned_tok):
+                raw_cands.append(cleaned_tok)
+    for cand in raw_cands:
         c = str(cand or "").strip().strip("`\"'()[]{}")
         if not c or c in seen or has_sensitive_file_hint(c):
             continue
         seen.add(c)
         out.append(c)
-        if len(out) >= 4:
+        if len(out) >= 8:
             break
     return out
 
@@ -472,6 +566,136 @@ def is_workspace_diff_relevant(
     return True
 
 
+def _split_path_spec(raw: str) -> tuple[str, str]:
+    """Split optional `:symbol` or `:start-end` suffix while preserving Windows drive colons."""
+    s = str(raw or "").strip()
+    idx = s.rfind(":")
+    if idx >= 2:
+        cand_spec = s[idx + 1 :].strip()
+        if re.fullmatch(r"(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*)", cand_spec):
+            return s[:idx].strip(), cand_spec
+    return s, ""
+
+
+def _resolve_workspace_target(
+    root: Path,
+    base_rel: str,
+    tree_entries: list[str] | None = None,
+) -> Path | None:
+    if not base_rel or has_sensitive_file_hint(base_rel):
+        return None
+    p_raw = Path(base_rel)
+    target = p_raw.resolve() if p_raw.is_absolute() else (root / p_raw).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    if target.exists():
+        return target
+    if tree_entries:
+        norm_rel = base_rel.replace("\\", "/").lstrip("./").rstrip("/").lower()
+        # 1) Suffix match handles partial paths like `frostbyte/web_relay_store.py` -> `src/frostbyte/web_relay_store.py`
+        if norm_rel:
+            for rel_e in tree_entries:
+                rel_low = rel_e.rstrip("/").lower()
+                if (rel_low == norm_rel or rel_low.endswith("/" + norm_rel)) and not has_sensitive_file_hint(rel_e):
+                    cand = (root / rel_e).resolve()
+                    try:
+                        cand.relative_to(root)
+                    except ValueError:
+                        continue
+                    if cand.exists():
+                        return cand
+        # 2) Basename match when a bare filename was passed
+        if "/" not in norm_rel:
+            for rel_e in tree_entries:
+                if Path(rel_e).name.lower() == norm_rel and not has_sensitive_file_hint(rel_e):
+                    cand = (root / rel_e).resolve()
+                    try:
+                        cand.relative_to(root)
+                    except ValueError:
+                        continue
+                    if cand.exists():
+                        return cand
+    return None
+
+
+def _slice_file_by_spec(target: Path, rel_posix: str, spec: str, max_bytes: int) -> tuple[str, str]:
+    """Extract whole-prefix, line-range (`10-50`), or AST/regex symbol slice bounded to `max_bytes`."""
+    raw_bytes = target.read_bytes()
+    cap = max(256, int(max_bytes))
+    if not spec:
+        raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
+        if len(raw_bytes) > cap:
+            raw_text = raw_text.rstrip() + f"\n... [truncated; use NEEDS_CONTEXT: {rel_posix}:start-end or {rel_posix}:symbol]"
+        return rel_posix, raw_text
+
+    full_text = raw_bytes[: min(len(raw_bytes), 512_000)].decode("utf-8", errors="replace")
+    lines = full_text.splitlines()
+    if not lines:
+        return f"{rel_posix}:{spec}", ""
+
+    start_ln = 1
+    end_ln = min(len(lines), 80)
+    m_range = re.fullmatch(r"(\d+)(?:-(\d+))?", spec)
+    if m_range:
+        a = max(1, int(m_range.group(1)))
+        if m_range.group(2):
+            b = max(a, int(m_range.group(2)))
+            start_ln, end_ln = a, min(len(lines), b)
+        else:
+            start_ln = max(1, a - 20)
+            end_ln = min(len(lines), a + 40)
+    else:
+        found_span: tuple[int, int] | None = None
+        if target.suffix.lower() == ".py":
+            try:
+                tree = ast.parse(full_text)
+                parts = [p for p in spec.split(".") if p]
+                if len(parts) == 2:
+                    cls_name, mem_name = parts
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                            for child in node.body:
+                                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == mem_name:
+                                    found_span = (int(child.lineno), int(getattr(child, "end_lineno", None) or (child.lineno + 80)))
+                                    break
+                        if found_span is not None:
+                            break
+                if found_span is None:
+                    leaf = parts[-1] if parts else spec
+                    for node in ast.walk(tree):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == leaf:
+                            found_span = (int(node.lineno), int(getattr(node, "end_lineno", None) or (node.lineno + 80)))
+                            break
+            except SyntaxError:
+                found_span = None
+        if found_span is None:
+            leaf = spec.split(".")[-1]
+            sym_re = re.compile(rf"^\s*(?:async\s+def|def|class|function|fn|func)\s+{re.escape(leaf)}\b")
+            for idx_ln, ln_txt in enumerate(lines, start=1):
+                if sym_re.search(ln_txt):
+                    found_span = (idx_ln, min(len(lines), idx_ln + 80))
+                    break
+        if found_span is not None:
+            start_ln = max(1, found_span[0])
+            end_ln = min(len(lines), found_span[1])
+        else:
+            raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
+            return rel_posix, raw_text + f"\n... [symbol '{spec}' not found; use NEEDS_CONTEXT: {rel_posix}:start-end]"
+
+    out_lines: list[str] = []
+    used = 0
+    for ln_no in range(start_ln, end_ln + 1):
+        row = f"L{ln_no}: {lines[ln_no - 1]}"
+        if used + len(row) + 1 > cap and out_lines:
+            out_lines.append(f"... [truncated at L{ln_no - 1}/{end_ln}; use NEEDS_CONTEXT: {rel_posix}:{ln_no}-{end_ln}]")
+            break
+        out_lines.append(row)
+        used += len(row) + 1
+    return f"{rel_posix}:{start_ln}-{end_ln}", "\n".join(out_lines)
+
+
 def pack_local_context(
     prompt: str,
     hints: list[str] | None = None,
@@ -480,11 +704,39 @@ def pack_local_context(
     max_files: int = 2,
     max_file_bytes: int = 4096,
     max_total_bytes: int = 8192,
+    allow_bare_dirs: bool = False,
 ) -> tuple[str, list[str], list[str]]:
-    """Read bounded read-only local slices for hybrid_pack / Loop A after secret scrubbing."""
+    """Read bounded read-only local file, line/symbol slice, or folder entries with equal per-file budgeting."""
     root = (cwd or Path.cwd()).resolve()
-    candidates = _extract_file_hints(prompt, hints)
+    candidates = _extract_file_hints(prompt, hints, allow_bare_dirs=allow_bare_dirs)
     if not candidates:
+        return "", [], []
+
+    need_tree_lookup = any(
+        not (root / _split_path_spec(c)[0]).exists()
+        for c in candidates
+        if _split_path_spec(c)[0]
+    )
+    tree_entries: list[str] | None = None
+    if need_tree_lookup and root.is_dir():
+        _, tree_entries = pack_workspace_tree(root, max_entries=250, max_bytes=12000)
+
+    resolved: list[tuple[Path, str]] = []
+    seen_targets: set[tuple[Path, str]] = set()
+    for rel in candidates:
+        if len(resolved) >= max_files:
+            break
+        base_rel, spec = _split_path_spec(rel)
+        target = _resolve_workspace_target(root, base_rel, tree_entries)
+        if target is None:
+            continue
+        key = (target, spec if target.is_file() else "")
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        resolved.append(key)
+
+    if not resolved:
         return "", [], []
 
     blocks: list[str] = []
@@ -492,35 +744,47 @@ def pack_local_context(
     redacted_kinds: list[str] = []
     used_bytes = 0
 
-    for rel in candidates:
-        if len(included_files) >= max_files or used_bytes >= max_total_bytes:
+    for idx, (target, spec) in enumerate(resolved):
+        rem_files = max(1, len(resolved) - idx)
+        rem_budget = max(0, max_total_bytes - used_bytes)
+        if rem_budget < 200 and included_files:
             break
-        if has_sensitive_file_hint(rel):
-            continue
-        p_raw = Path(rel)
-        target = p_raw.resolve() if p_raw.is_absolute() else (root / p_raw).resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            # Never escape workspace root
+        per_cap = max(512, min(max_file_bytes, (rem_budget // rem_files) - 64))
+        if target.is_dir():
+            try:
+                children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                continue
+            listing: list[str] = []
+            for ch in children[:40]:
+                if ch.name in _SKIP_TREE_DIRS or has_sensitive_file_hint(ch.name):
+                    continue
+                listing.append(f"- {ch.name}{'/' if ch.is_dir() else ''}")
+            if not listing:
+                continue
+            rel_dir_str = target.relative_to(root).as_posix().rstrip("/")
+            dir_label = f"{rel_dir_str}/" if rel_dir_str and rel_dir_str != "." else "./"
+            chunk = f"### Folder: {dir_label}\n" + "\n".join(listing)[:per_cap]
+            blocks.append(chunk)
+            included_files.append(dir_label)
+            used_bytes += len(chunk)
             continue
         if not target.is_file():
             continue
+        rel_posix = target.relative_to(root).as_posix()
         try:
-            raw_bytes = target.read_bytes()[: max(256, max_file_bytes)]
-            snippet = raw_bytes.decode("utf-8", errors="replace")
+            header_label, snippet = _slice_file_by_spec(target, rel_posix, spec, per_cap)
         except OSError:
             continue
         cleaned, kinds = scrub_secrets(snippet)
         redacted_kinds.extend(kinds)
-        chunk = f"### File: {target.relative_to(root).as_posix()}\n```\n{cleaned}\n```"
-        if used_bytes + len(chunk) > max_total_bytes and included_files:
-            break
+        chunk = f"### File: {header_label}\n```\n{cleaned}\n```"
         blocks.append(chunk)
-        included_files.append(target.relative_to(root).as_posix())
+        included_files.append(rel_posix)
         used_bytes += len(chunk)
 
     return "\n\n".join(blocks), included_files, sorted(set(redacted_kinds))
+
 
 
 _SKIP_TREE_DIRS = frozenset(
@@ -707,6 +971,410 @@ def pack_project_overview(
     return "\n\n".join(blocks), included_files, sorted(set(redacted_kinds))
 
 
+def collect_file_fingerprints(rel_files: list[str], *, cwd: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return `{rel_posix: {'mtime_ns': int, 'size': int}}` for readable files in workspace."""
+    root = (cwd or Path.cwd()).resolve()
+    out: dict[str, dict[str, Any]] = {}
+    for rel in rel_files or []:
+        base_rel, _ = _split_path_spec(str(rel or ""))
+        if not base_rel or base_rel.endswith("/") or has_sensitive_file_hint(base_rel):
+            continue
+        cand = (root / base_rel).resolve()
+        try:
+            cand.relative_to(root)
+            if not cand.is_file():
+                continue
+            st = cand.stat()
+            out[cand.relative_to(root).as_posix()] = {
+                "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+                "size": int(st.st_size),
+            }
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def filter_unseen_or_changed_hints(
+    hints: list[str],
+    *,
+    cwd: Path | None,
+    relay_id: str,
+    relay_dir: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Separate hints needing fresh reads from whole-file hints already unchanged in active relay history."""
+    if not hints or not relay_id:
+        return list(hints or []), []
+    try:
+        rel = web_relay_store.load_relay(relay_id, base_dir=relay_dir)
+    except Exception:
+        return list(hints), []
+    if not str(rel.get("conversation_id") or "").strip():
+        return list(hints), []
+    seen = rel.get("seen_files") if isinstance(rel.get("seen_files"), dict) else {}
+    if not seen:
+        return list(hints), []
+    root = (cwd or Path.cwd()).resolve()
+    to_pack: list[str] = []
+    already_seen: list[str] = []
+    for h in hints:
+        base_rel, spec = _split_path_spec(str(h or ""))
+        if spec or not base_rel or base_rel.endswith("/"):
+            to_pack.append(h)
+            continue
+        target = _resolve_workspace_target(root, base_rel)
+        if target is None or not target.is_file():
+            to_pack.append(h)
+            continue
+        try:
+            rel_posix = target.relative_to(root).as_posix()
+            st = target.stat()
+            prev = seen.get(rel_posix)
+            cur_mtime = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+            cur_size = int(st.st_size)
+            if (
+                isinstance(prev, dict)
+                and int(prev.get("mtime_ns") or -1) == cur_mtime
+                and int(prev.get("size") or -1) == cur_size
+            ):
+                already_seen.append(rel_posix)
+                continue
+        except (OSError, ValueError):
+            pass
+        to_pack.append(h)
+    return to_pack, already_seen
+
+
+def _build_symbol_and_search_index(
+    query_text: str,
+    *,
+    root: Path,
+    target_files: list[str] | None = None,
+    max_files: int = 8,
+    max_bytes: int = 5000,
+) -> str:
+    """Build AST symbol outline + keyword line hits so Helper LLM can pick exact file:start-end slices."""
+    if not root.is_dir():
+        return ""
+    tokens = [
+        tok
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", str(query_text or ""))
+        if tok.lower() not in {
+            "the", "and", "for", "with", "that", "this", "from", "file", "files",
+            "yang", "untuk", "dari", "pada", "atau", "dan", "tidak", "masih", "bisa",
+            "needs_context", "web_relay", "helper", "gemini", "context", "please",
+        }
+    ]
+    seen_toks: list[str] = []
+    for t in tokens:
+        if t.lower() not in {x.lower() for x in seen_toks}:
+            seen_toks.append(t)
+        if len(seen_toks) >= 8:
+            break
+
+    cand_paths: list[Path] = []
+    seen_p: set[Path] = set()
+    _, tree_entries = pack_workspace_tree(root, max_entries=220, max_bytes=10000)
+    for rel in target_files or []:
+        base_rel, _ = _split_path_spec(str(rel or ""))
+        if not base_rel:
+            continue
+        tp = _resolve_workspace_target(root, base_rel, tree_entries)
+        if tp is not None and tp.is_file() and tp not in seen_p:
+            seen_p.add(tp)
+            cand_paths.append(tp)
+
+    # Also score workspace files by keyword matches in filename or body when target_files is sparse
+    if len(cand_paths) < max_files and seen_toks:
+        scored: list[tuple[int, Path]] = []
+        for rel_e in tree_entries:
+            if rel_e.endswith("/") or has_sensitive_file_hint(rel_e):
+                continue
+            fp = (root / rel_e).resolve()
+            if fp in seen_p or not fp.is_file():
+                continue
+            try:
+                if fp.stat().st_size > 260_000:
+                    continue
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            low_rel = rel_e.lower()
+            low_txt = txt.lower()
+            sc = sum(3 for t in seen_toks if t.lower() in low_rel) + sum(1 for t in seen_toks if t.lower() in low_txt)
+            if sc > 0:
+                scored.append((sc, fp))
+        scored.sort(key=lambda x: (-x[0], x[1].as_posix()))
+        for _, fp in scored:
+            if len(cand_paths) >= max_files:
+                break
+            seen_p.add(fp)
+            cand_paths.append(fp)
+
+    sections: list[str] = []
+    used = 0
+    for fp in cand_paths[:max_files]:
+        if used >= max_bytes:
+            break
+        try:
+            rel_posix = fp.relative_to(root).as_posix()
+            raw = fp.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            continue
+        lines_out: list[str] = [f"## {rel_posix}"]
+        if fp.suffix.lower() == ".py":
+            try:
+                tree = ast.parse(raw)
+                syms: list[str] = []
+                for node in ast.iter_child_nodes(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        syms.append(f"{node.name}:L{node.lineno}-{getattr(node, 'end_lineno', node.lineno)}")
+                    elif isinstance(node, ast.ClassDef):
+                        syms.append(f"class {node.name}:L{node.lineno}-{getattr(node, 'end_lineno', node.lineno)}")
+                        for sub in node.body:
+                            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                syms.append(f"{node.name}.{sub.name}:L{sub.lineno}-{getattr(sub, 'end_lineno', sub.lineno)}")
+                if syms:
+                    lines_out.append("Symbols: " + ", ".join(syms[:28]))
+            except SyntaxError:
+                pass
+        if seen_toks:
+            hits: list[str] = []
+            for idx, ln in enumerate(raw.splitlines(), start=1):
+                low_ln = ln.lower()
+                if any(t.lower() in low_ln for t in seen_toks):
+                    hits.append(f"L{idx}: {ln.strip()[:100]}")
+                    if len(hits) >= 6:
+                        break
+            if hits:
+                lines_out.append("Matches: " + " | ".join(hits))
+        if len(lines_out) > 1:
+            blk = "\n".join(lines_out)
+            sections.append(blk)
+            used += len(blk) + 2
+    return "\n\n".join(sections)[:max_bytes]
+
+
+def resolve_needs_context_with_helper(
+    needs_text: str,
+    hints: list[str] | None = None,
+    *,
+    cwd: Path | None = None,
+    mitm_dir: Path | None = None,
+    seen_ctx: set[str] | None = None,
+    purpose: str = "qa",
+    prompt_context: str = "",
+    max_files: int = 5,
+    max_file_bytes: int = 4096,
+    max_total_bytes: int = 12288,
+) -> tuple[str, list[str], list[str], bool]:
+    """Use Helper LLM (gemini-3.5-flash*) + symbol/grep index to read exact local slices for Web Gemini."""
+    seen = seen_ctx or set()
+    explicit_groups = [
+        m.group(1).strip()
+        for m in _NEEDS_CONTEXT_REPLY_RE.finditer(needs_text or "")
+        if m.lastindex and m.group(1) and m.group(1).strip()
+    ]
+    has_explicit_group = bool(explicit_groups)
+    if has_explicit_group:
+        loop_hints = _extract_file_hints("\n".join(explicit_groups), None, allow_bare_dirs=True)
+        if not loop_hints:
+            loop_hints = list(hints or [])
+    else:
+        loop_hints = _extract_file_hints(needs_text, hints, allow_bare_dirs=True)
+
+    fresh_hints = [h for h in loop_hints if h not in seen]
+    eff_hints = fresh_hints or loop_hints
+    all_exact_slices = bool(eff_hints) and all(
+        bool(_split_path_spec(h)[1]) or str(h).rstrip().endswith("/") for h in eff_hints
+    )
+
+    resolved_by_helper = False
+    ctx_block = ""
+    files_added: list[str] = []
+    root = (cwd or Path.cwd()).resolve()
+
+    if all_exact_slices:
+        ctx_block, files_added, _ = pack_local_context(
+            "",
+            eff_hints,
+            cwd=cwd,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+            allow_bare_dirs=has_explicit_group,
+        )
+
+    # Invoke Helper LLM with symbol outlines & grep hits whenever targets lack :line/:symbol specs,
+    # deterministic path lookup returned empty, or any requested path was missing (e.g. guessed name).
+    need_helper_lookup = bool(
+        mitm_dir is not None
+        and root.is_dir()
+        and (not all_exact_slices or not ctx_block or len(files_added) < min(len(eff_hints), max_files))
+    )
+    if need_helper_lookup:
+        tree_txt, tree_entries = pack_workspace_tree(root, max_entries=120, max_bytes=3500)
+        bare_files = [_split_path_spec(h)[0] for h in eff_hints if _split_path_spec(h)[0]]
+        unresolved_hints = [
+            h for h in eff_hints
+            if _resolve_workspace_target(root, _split_path_spec(h)[0], tree_entries) is None
+        ]
+        sym_index = _build_symbol_and_search_index(
+            f"{needs_text}\n{prompt_context}",
+            root=root,
+            target_files=bare_files,
+            max_files=8,
+            max_bytes=5000,
+        )
+        if tree_txt or sym_index:
+            helper_prompt = (
+                f"You are Helper ({DEFAULT_HELPER_CONTEXT_MODEL}) locating & reading exact code slices for Web Gemini.\n"
+                "NEVER pick bare file roots starting at Line 1 imports if a specific function/class/logic matches the request.\n"
+                "Pick up to 5 exact `path/file.py:start-end` or `path/file.py:symbol` targets from the Symbol & Match Index / Workspace Files.\n\n"
+                + (f"Already packed files (prefer OTHER matching files/slices): {', '.join(files_added)}\n" if files_added else "")
+                + (f"Unresolved requested paths (pick closest real workspace files): {', '.join(unresolved_hints)}\n\n" if unresolved_hints else "")
+                + (f"Symbol & Match Index:\n{sym_index}\n\n" if sym_index else "")
+                + (f"Workspace Files:\n{tree_txt}\n\n" if tree_txt else "")
+                + f"Web Gemini Request:\n{str(needs_text or '')[:1200]}"
+                + (f"\n\nTask Context:\n{str(prompt_context or '')[:400]}" if prompt_context else "")
+            )
+            h_res = call_helper_llm_json(
+                helper_prompt,
+                mitm_dir=mitm_dir,
+                timeout_sec=max(4.5, DEFAULT_HELPER_TIMEOUT_SEC),
+                helper_model=DEFAULT_HELPER_CONTEXT_MODEL,
+                max_tokens=256,
+                response_schema=_HELPER_CONTEXT_SCHEMA,
+            )
+            if isinstance(h_res, dict) and isinstance(h_res.get("targets"), list):
+                h_targets = [
+                    str(t).strip()
+                    for t in h_res["targets"]
+                    if str(t).strip() and str(t).strip() not in seen
+                ][:max_files]
+                if h_targets:
+                    rem_budget = max(1024, max_total_bytes - len(ctx_block))
+                    packed_set = set(files_added)
+                    extra_targets = [
+                        t for t in h_targets
+                        if (tp := _resolve_workspace_target(root, _split_path_spec(t)[0], tree_entries)) is None
+                        or tp.relative_to(root).as_posix() not in packed_set
+                    ]
+                    if not extra_targets and not ctx_block:
+                        extra_targets = h_targets
+                    h_block, h_files, _ = pack_local_context(
+                        "",
+                        extra_targets,
+                        cwd=cwd,
+                        max_files=max(1, max_files - len(files_added)) if ctx_block else max_files,
+                        max_file_bytes=max_file_bytes,
+                        max_total_bytes=rem_budget if ctx_block else max_total_bytes,
+                        allow_bare_dirs=True,
+                    ) if extra_targets else ("", [], [])
+                    if h_block:
+                        if ctx_block:
+                            ctx_block = (ctx_block + "\n\n" + h_block).strip()
+                            for hf in h_files:
+                                if hf not in files_added:
+                                    files_added.append(hf)
+                        else:
+                            ctx_block = h_block
+                            files_added = h_files
+                        eff_hints = list(dict.fromkeys([*eff_hints, *extra_targets]))
+                        resolved_by_helper = True
+
+    if not ctx_block:
+        pack_source = "" if (has_explicit_group and eff_hints) else (str(needs_text or "") + "\n" + str(prompt_context or ""))
+        ctx_block, files_added, _ = pack_local_context(
+            pack_source,
+            eff_hints,
+            cwd=cwd,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+            allow_bare_dirs=has_explicit_group,
+        )
+
+    if purpose == "post_fix_review" and cwd and cwd.is_dir():
+        diff_extra, diff_names = pack_git_diff_context(cwd=cwd, max_bytes=max_total_bytes, target_paths=eff_hints)
+        if diff_extra:
+            ctx_block = (diff_extra + ("\n\n" + ctx_block if ctx_block else "")).strip()
+            for dn in diff_names:
+                if dn not in files_added:
+                    files_added.append(dn)
+
+    return ctx_block, files_added, eff_hints, resolved_by_helper
+
+
+def pack_workspace_tree(
+    cwd: Path | None = None,
+    *,
+    max_entries: int = 90,
+    max_bytes: int = 3200,
+) -> tuple[str, list[str]]:
+    """Return a compact, secret-safe folder & file listing of the workspace."""
+    root = (cwd or Path.cwd()).resolve()
+    if not root.is_dir():
+        return "", []
+    entries: list[str] = []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            for ln in proc.stdout.splitlines():
+                rel = ln.strip().replace("\\", "/")
+                if not rel or has_sensitive_file_hint(rel):
+                    continue
+                if any(part in _SKIP_TREE_DIRS for part in rel.split("/")):
+                    continue
+                entries.append(rel)
+                if len(entries) >= max_entries:
+                    break
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if not entries:
+        for cur, dirs, files in os.walk(root):
+            cur_p = Path(cur)
+            rel_cur = cur_p.relative_to(root)
+            depth = len(rel_cur.parts)
+            dirs[:] = sorted(
+                d for d in dirs if d not in _SKIP_TREE_DIRS and not has_sensitive_file_hint(d)
+            )
+            if depth >= 3:
+                dirs[:] = []
+            for fn in sorted(files):
+                if has_sensitive_file_hint(fn):
+                    continue
+                rel_fp = (rel_cur / fn).as_posix() if depth > 0 else fn
+                entries.append(rel_fp)
+                if len(entries) >= max_entries:
+                    break
+            if len(entries) >= max_entries:
+                break
+
+    if not entries:
+        return "", []
+    folders = sorted({str(Path(e).parent.as_posix()) + "/" for e in entries if "/" in e})
+    lines = [
+        f"Workspace folder & file list (repo={root.name}, {len(entries)} files):",
+    ]
+    if folders:
+        lines.append("Folders: " + ", ".join(folders[:24]))
+    lines.append("Files:")
+    for e in entries:
+        lines.append(f"- {e}")
+    body = "\n".join(lines)[:max_bytes]
+    cleaned, _ = scrub_secrets(body)
+    return cleaned, entries
+
+
 def classify_prompt_hybrid(
     prompt: str,
     *,
@@ -829,15 +1497,15 @@ def classify_prompt_hybrid(
             "Intent + Precondition Decision Matrix (do NOT match surface keywords blindly):\n"
             "Step 1 — Execution vs Read-Only (`mutates_or_executes`):\n"
             "- Does the user want file edits or local command execution NOW (write/fix code, apply a pending Fix Plan, run tests/build, git commit/push, flash)?\n"
-            "- If NO (read-only: understand/study repo, audit, review, explain, diagnose, plan, Q&A) -> NEVER pick `tools`! Pick `hybrid_pack` (needs workspace facts) or `web_relay` (conceptual / session-log Q&A).\n"
-            "- If YES -> pick `tools`.\n"
+            "- If NO (read-only: understand/study repo, audit, review, explain, diagnose, plan, Q&A) -> NEVER pick `tools`! Pick `hybrid_pack` (needs workspace facts, e.g. 'apa ada yang salah di project ini' / 'cek bug di repo') or `web_relay` (conceptual / session-log Q&A).\n"
+            "- If YES (including explicit directives like 'kerjakan', 'terapkan', 'lakukan', 'fix', 'implement') -> pick `tools`.\n"
             "Step 2 — Scope & Evidence Precondition (check Workspace & Session State):\n"
             "- `meta_orchestrator_audit`: true if user asks to audit/diagnose FrostByte's own orchestrator, router, hooks, Blackboard, Web Relay, or 3-engineer runtime behavior (NOT the app code in `workspace_repo`). When true: pick `route='web_relay'`, `needs_runtime_brief=true`, `needs_project_overview=false`, `needs_local_context=false`, `needs_git_diff=false` (unless `workspace_repo` is FrostByte/Super RTK and specific `.py` files are requested).\n"
             "- `needs_project_overview`: true ONLY if user wants to understand/audit the `workspace_repo` project itself (false when `meta_orchestrator_audit=true`).\n"
             "- `needs_local_context`: true if specific files from `workspace_entries` / `git_modified_files` / prompt are needed; put ONLY real relevant paths in `target_hints`.\n"
             "- `needs_git_diff`: true ONLY if `git_modified_files` is non-empty AND relevant to the user's question (false if clean or prompt asks about an unrelated repo/topic).\n"
             "- `needs_runtime_brief`: true when `meta_orchestrator_audit=true` OR asking about FrostByte session logs, routing, or previous turns.\n"
-            "- `web_model`: 'fast' (short Q&A/status), 'pro' (audit/review/project overview/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
+            "- `web_model`: 'fast' (short Q&A/status, ANY smoke tests, unit tests, Python test scripts, or web relay tests — NEVER 'pro' for tests), 'pro' (non-test production audit/review/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
@@ -969,8 +1637,19 @@ def build_topical_relay_id(base_conv_id: str, relay_topic: str = "") -> str:
     return web_relay_store.validate_relay_id(combined)
 
 
-def build_collab_relay_id(base_conv_id: str) -> str:
-    """Return single persistent background collab relay_id (`<sid>__collab`) per IDE session."""
+def build_collab_relay_id(
+    base_conv_id: str,
+    *,
+    workspace_cwd: Path | str | None = None,
+    project_tag: str = "",
+) -> str:
+    """Return persistent workspace-scoped relay_id (`ws_<hash12>`), or legacy `<sid>__collab` when cwd omitted."""
+    if workspace_cwd is not None and str(workspace_cwd).strip():
+        return web_relay_store.build_workspace_relay_id(
+            workspace_cwd,
+            fallback_id=base_conv_id or "default",
+            project_tag=project_tag,
+        )
     base = web_relay_store.validate_relay_id(base_conv_id) if base_conv_id else "default"
     if base.endswith("__collab"):
         return base
@@ -1041,7 +1720,9 @@ def build_prespin_prompt(user_prompt: str, *, hints: list[str] | None = None, cw
             diff_txt = d_raw
     parts = [
         "[FrostByte 3-Engineer Mini Team | Stage-1 Pre-Fix Review | Your Role: Senior Reviewer (Read-Only)] "
-        "Provide a concise Fix Plan (max 5 bullets: File | Root-Cause Risk | Concrete Change | Edge Case | Verify) for the Executor. Be brief and concrete.",
+        "Use this persistent workspace chat history first (do NOT re-ask for unchanged files already discussed). "
+        "If an unread slice is truly required, emit `NEEDS_CONTEXT: path/file.py:start-end`. "
+        "When ready, end with `NEEDS_LOCAL_TOOLS:` followed by a concrete `FIX_PLAN:` (max 5 bullets: File [path+symbol/lines] | Root-Cause Idea | Concrete Change | Edge Case | Verify [exact cmd]) so Executor/Helper acts directly without re-scanning files.",
         f"Task:\n{scrubbed_q}",
     ]
     if diff_txt:
@@ -1051,23 +1732,40 @@ def build_prespin_prompt(user_prompt: str, *, hints: list[str] | None = None, cw
     return "\n\n".join(parts)
 
 
+def parse_review_verdict(text: str) -> str:
+    """Return 'approved' for LGTM:, 'rejected' for FIX_NEEDED:, else ''."""
+    raw = str(text or "").strip()
+    if not raw or _is_truncation_complaint_without_bug(raw):
+        return ""
+    up = raw.lstrip().upper()
+    if up.startswith("LGTM"):
+        return "approved"
+    if up.startswith("FIX_NEEDED"):
+        return "rejected"
+    return ""
+
+
 def build_post_fix_review_prompt(
     diff_block: str,
     *,
     last_user_text: str = "",
     changed_files: list[str] | None = None,
+    test_summary: str = "",
 ) -> str:
     """Build concise Stage-2 Post-Fix Patch Review prompt after Main IDE Model edits."""
     scrubbed_q, _ = scrub_secrets(last_user_text[:400])
-    scrubbed_diff, _ = scrub_secrets(diff_block[:4500])
+    scrubbed_diff, _ = scrub_secrets(diff_block[:8000])
     files_str = ", ".join(changed_files[:6]) if changed_files else "(working tree)"
+    test_line = f"Recent Verification Invoked (exit status unverified): {scrub_secrets(test_summary[:240])[0]}\n" if test_summary else ""
     return (
         "[FrostByte 3-Engineer Mini Team | Stage-2 Post-Fix Review | Your Role: Senior Reviewer (Read-Only)]\n"
         f"Task Goal: {scrubbed_q or '(coding/bug fix)'}\n"
         f"Modified Files: {files_str}\n"
+        f"{test_line}"
         "Inspect the patch below for bugs, regressions, edge cases, or missing tests.\n"
+        "- If you need an exact unread file/line slice before deciding (do not re-ask unchanged files already in chat history), reply ONLY with: NEEDS_CONTEXT: path/file.py:start-end, other.py:symbol\n"
         "- If the patch is sound and clean, start your reply with `LGTM:` followed by max 2 short verification checks.\n"
-        "- If you spot a real bug, regression, or risky gap, start with `FIX_NEEDED:` followed by a concise `Fix Plan` (File | Risk | Change | Verify).\n\n"
+        "- If you spot a real bug, regression, or risky gap, start with `FIX_NEEDED:` followed by a concrete `FIX_PLAN:` (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) for Executor/Helper.\n\n"
         f"{scrubbed_diff}"
     )
 
@@ -1098,6 +1796,7 @@ def pack_git_diff_context(
     cwd: Path | None = None,
     *,
     max_bytes: int = 6144,
+    target_paths: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Collect read-only git status + diff --stat + per-file budgeted diff, secret-scrubbed."""
     root = (cwd or Path.cwd()).resolve()
@@ -1111,6 +1810,19 @@ def pack_git_diff_context(
         if top.returncode != 0 or not top.stdout.strip():
             return "", []
         repo_root = Path(top.stdout.strip()).resolve()
+        safe_targets: list[str] = []
+        for tp in target_paths or []:
+            cand = str(tp or "").strip()
+            if not cand or has_sensitive_file_hint(cand):
+                continue
+            p_abs = (root / cand).resolve() if not Path(cand).is_absolute() else Path(cand).resolve()
+            try:
+                rel_p = p_abs.relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            if rel_p and rel_p not in safe_targets:
+                safe_targets.append(rel_p)
+        pathspec = ["--", *safe_targets] if safe_targets else []
         st = subprocess.run(
             ["git", "-C", str(repo_root), "status", "-sb"],
             capture_output=True,
@@ -1120,7 +1832,7 @@ def pack_git_diff_context(
         diff_range: list[str] = []
         diff_src = "working_tree"
         df = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "-U3"],
+            ["git", "-C", str(repo_root), "diff", "-U3", *pathspec],
             capture_output=True,
             text=True,
             timeout=1.5,
@@ -1129,7 +1841,7 @@ def pack_git_diff_context(
         if not diff_txt.strip():
             diff_range = ["HEAD~1..HEAD"]
             df_head = subprocess.run(
-                ["git", "-C", str(repo_root), "diff", "HEAD~1..HEAD", "-U3"],
+                ["git", "-C", str(repo_root), "diff", "HEAD~1..HEAD", "-U3", *pathspec],
                 capture_output=True,
                 text=True,
                 timeout=1.5,
@@ -1139,7 +1851,7 @@ def pack_git_diff_context(
         if not diff_txt.strip():
             return "", []
         stat_proc = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", *diff_range, "--stat"],
+            ["git", "-C", str(repo_root), "diff", *diff_range, "--stat", *pathspec],
             capture_output=True,
             text=True,
             timeout=1.0,
@@ -1240,9 +1952,10 @@ def pack_collab_brief(
     """Build a compact (<2.2 KB), secret-free collaboration brief so Web Relay acts as Senior Reviewer."""
     lines = [
         "[FrostByte 3-Engineer Mini Team | Your Role: Senior Reviewer & Architect (Read-Only)]",
-        "Team roles: Helper (gemini-3.5-flash-lite) = Dispatcher/Evidence Packer | You (Web Relay) = Senior Reviewer/Reasoner | Main IDE Model = Executor/Verifier.",
-        "Handoff tags: If you ONLY need another read-only local file/function snippet before concluding, write `NEEDS_CONTEXT: <file_or_symbol>` (Helper will fetch it). "
-        "ONLY write `NEEDS_LOCAL_TOOLS: <reason>` if file edits or terminal/test execution must start now. For audits/reviews, end with a concise `Fix Plan` (File | Risk | Change | Verify).",
+        f"Team roles: Helper ({DEFAULT_HELPER_CONTEXT_MODEL}) = Dispatcher/File Reader | You (Web Relay) = Senior Reviewer/Reasoner | Main IDE Model = Executor/Verifier.",
+        "History & Context Rules: Leverage existing workspace chat history first; do NOT re-ask for files already sent unless changed. "
+        "If an unread local file, line range, or symbol is truly needed, reply ONLY with `NEEDS_CONTEXT: path/file.py:symbol_or_start-end` (Helper will read and send it).",
+        "Directive Rule: Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]`) so Main Model executes directly without searching files.",
     ]
     if decision:
         lines.append(
@@ -1256,12 +1969,15 @@ def pack_collab_brief(
     if include_logs:
         try:
             st = web_relay_store.load_state(base_dir=relay_dir)
+            acct_id = web_relay_store.get_active_account_id(base_dir=relay_dir)
+            wr_usage = web_relay_store.summarize_account_usage(st)
             cstats = collab_blackboard.summarize_collab_stats(base_dir=collab_dir)
             lines.append(
                 f"Orchestrator State: policy={st.get('auto_route_policy','smart')} model={st.get('auto_route_model','smart')} "
-                f"logged_in={bool(st.get('logged_in'))} boards={cstats.get('active_boards',0)} "
-                f"pending={cstats.get('pending_tasks',0)} total_consults={cstats.get('total_consults',0)} "
-                f"escalations={cstats.get('escalations',0)}"
+                f"account={acct_id} logged_in={bool(st.get('logged_in'))} "
+                f"wr_req={wr_usage.get('total_requests',0)} wr_pro_24h={wr_usage.get('last_24h_pro_requests',0)} wr_quota={wr_usage.get('quota_status','ok')} "
+                f"boards={cstats.get('active_boards',0)} pending={cstats.get('pending_tasks',0)} "
+                f"total_consults={cstats.get('total_consults',0)} escalations={cstats.get('escalations',0)}"
             )
         except Exception:
             pass
@@ -1298,13 +2014,16 @@ def pack_collab_brief(
             b = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             lines.append(
                 f"Blackboard: error_streak={b.get('tool_error_streak',0)} thoughts_streak={b.get('high_thoughts_streak',0)} "
-                f"consults={b.get('consult_count',0)} last_route={b.get('last_route') or '-'}"
+                f"consults={b.get('consult_count',0)} last_route={b.get('last_route') or '-'} "
+                f"consensus={b.get('consensus') or 'none'} round={int(b.get('review_round') or 0)}"
             )
             lex = b.get("last_exec_summary")
             if isinstance(lex, dict) and lex:
                 lines.append(
                     f"Last Exec Summary: files={','.join((lex.get('files_changed') or [])[:5]) or '-'} "
-                    f"diff_hash={lex.get('diff_hash') or '-'} reviewed={bool(lex.get('review_triggered'))} at={lex.get('updated_at_iso') or '-'}"
+                    f"diff_hash={lex.get('diff_hash') or '-'} reviewed={bool(lex.get('review_triggered'))} "
+                    f"consensus={b.get('consensus') or lex.get('verdict') or 'none'} round={int(b.get('review_round') or 0)} "
+                    f"at={lex.get('updated_at_iso') or '-'}"
                 )
         except Exception:
             pass
@@ -1323,19 +2042,20 @@ def _wait_until_terminal(
     """Poll wait_for_task in <=25s chunks past curl max-time grace (timeout_s + 22s)."""
     deadline = time.monotonic() + max(5.0, float(timeout_s) + 22.0)
     last: dict[str, Any] | None = None
-    while True:
-        rem = deadline - time.monotonic()
-        if rem <= 0.0:
-            break
-        chunk = min(25.0, rem)
-        last = web_relay_client.wait_for_task(task_id, wait_seconds=chunk, base_dir=base_dir)
-        if last is None or str(last.get("status") or "") != "running":
-            return last
+    with web_relay_client.raw_worker_polling():
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            chunk = min(25.0, rem)
+            last = web_relay_client.wait_for_task(task_id, wait_seconds=chunk, base_dir=base_dir)
+            if last is None or str(last.get("status") or "") != "running":
+                return last
     return last
 
 
 def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
-    """Execute a background collaboration job: dispatch Web Relay + Loop A (max 2 hops) + update Blackboard."""
+    """Execute a background collaboration job: dispatch Web Relay + multi-hop Loop A + update Blackboard."""
     session_key = collab_blackboard.validate_session_key(str(job.get("session_key") or "default"))
     collab_dir_raw = job.get("collab_dir")
     collab_dir = Path(collab_dir_raw) if collab_dir_raw else None
@@ -1351,7 +2071,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     model = str(job.get("model") or "auto").strip() or "auto"
     effort = str(job.get("effort") or "auto").strip() or "auto"
     relay_id = str(job.get("relay_id") or session_key).strip() or session_key
-    max_hops = max(1, min(2, int(job.get("max_hops") or 2)))
+    if cwd is not None and str(cwd).strip() and not relay_id.startswith("ws_"):
+        relay_id = build_collab_relay_id(relay_id, workspace_cwd=cwd)
+    max_hops = max(1, min(4, int(job.get("max_hops") or 2)))
     timeout_s = max(20, min(300, int(job.get("timeout") or 180)))
     hints = [str(x) for x in (job.get("hints") or []) if str(x).strip()]
     task_id = str(job.get("task_id") or "").strip()
@@ -1363,9 +2085,11 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             effort=effort,
             relay_id=relay_id,
             timeout=timeout_s,
+            collab_managed=bool(job.get("collab_managed", False)),
             base_dir=relay_dir,
         )
         task_id = str(task.get("task_id") or "")
+    root_task_id = task_id
 
     collab_blackboard.set_pending_web_task(
         session_key,
@@ -1380,39 +2104,102 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         base_dir=collab_dir,
     )
 
-    final_task = _wait_until_terminal(task_id, timeout_s=timeout_s, base_dir=relay_dir)
-    if not isinstance(final_task, dict):
-        collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
-        return {"ok": False, "task_id": task_id, "status": "missing"}
-
-    status = str(final_task.get("status") or "")
-    text = str(final_task.get("display_text") or final_task.get("text") or "").strip()
+    final_task: dict[str, Any] | None = None
+    status = ""
+    text = ""
     hops_used = 1
+    model_label = model
+    seen_ctx: set[str] = set()
 
-    # Loop A: Autonomous Helper <-> Web Relay grounding (max 1 follow-up hop = total 2 hops)
-    ctx_match = _NEEDS_CONTEXT_REPLY_RE.search(text) if status == "completed" else None
-    if status == "completed" and hops_used < max_hops and ctx_match is not None:
-        loop_hints = list(hints)
-        if ctx_match.lastindex and ctx_match.group(1):
-            loop_hints = _extract_file_hints(ctx_match.group(1), loop_hints)
-        ctx_block, files_added, _ = pack_local_context(
-            text + "\n" + prompt,
-            loop_hints,
-            cwd=cwd,
-            max_files=2,
-            max_file_bytes=3072,
-            max_total_bytes=6144,
-        )
-        cid = str(final_task.get("conversation_id") or "")
-        req_id = str(final_task.get("request_id") or "")
-        resp_id = str(final_task.get("response_id") or "")
-        if ctx_block and cid and req_id and resp_id:
+    try:
+        final_task = _wait_until_terminal(task_id, timeout_s=timeout_s, base_dir=relay_dir)
+        if not isinstance(final_task, dict):
+            collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
+            return {"ok": False, "task_id": task_id, "status": "missing"}
+
+        status = str(final_task.get("status") or "")
+        text = str(final_task.get("display_text") or final_task.get("text") or "").strip()
+
+        # Loop A: Multi-hop Helper <-> Web Relay grounding (files, folders, & targeted diffs)
+        eff_mitm_dir: Path | None = None
+        if job.get("mitm_dir"):
+            eff_mitm_dir = Path(str(job["mitm_dir"]))
+        elif (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip():
+            eff_mitm_dir = Path((os.environ.get("FROSTBYTE_MITM_DIR") or "").strip())
+        elif collab_dir is not None and (collab_dir.parent / "mitm").is_dir():
+            eff_mitm_dir = collab_dir.parent / "mitm"
+        elif relay_dir is not None and (relay_dir.parent / "mitm").is_dir():
+            eff_mitm_dir = relay_dir.parent / "mitm"
+        elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            from .state_store import resolve_mitm_dir
+            eff_mitm_dir = resolve_mitm_dir()
+        while status == "completed" and hops_used < max_hops:
+            ctx_match = _NEEDS_CONTEXT_REPLY_RE.search(text)
+            if ctx_match is None:
+                break
+            ctx_block, files_added, eff_hints, resolved_by_helper = resolve_needs_context_with_helper(
+                text,
+                hints,
+                cwd=cwd or Path.cwd(),
+                mitm_dir=eff_mitm_dir,
+                seen_ctx=seen_ctx,
+                purpose=purpose,
+                prompt_context=prompt,
+                max_files=4,
+                max_file_bytes=3072,
+                max_total_bytes=8192,
+            )
+            if not eff_hints and seen_ctx:
+                break
+            if not ctx_block:
+                break
+            seen_ctx.update(eff_hints)
+            seen_ctx.update(files_added)
+            if relay_id and files_added:
+                try:
+                    fps = collect_file_fingerprints(files_added, cwd=cwd)
+                    if fps:
+                        web_relay_store.mark_relay_seen_files(
+                            relay_id,
+                            fps,
+                            workspace_path=str(cwd or ""),
+                            base_dir=relay_dir,
+                        )
+                except Exception:
+                    pass
+            cid = str(final_task.get("conversation_id") or "")
+            req_id = str(final_task.get("request_id") or "")
+            resp_id = str(final_task.get("response_id") or "")
+            if not (cid and req_id and resp_id):
+                break
+            reader_tag = DEFAULT_HELPER_CONTEXT_MODEL if resolved_by_helper else "Helper"
+            if purpose == "post_fix_review":
+                proto_tail = (
+                    "\n\n[Stage-2 Review Protocol]\n"
+                    "- If you still need an unread slice: `NEEDS_CONTEXT: path/file.py:start-end`\n"
+                    "- If sound: start with `LGTM:` + max 2 short checks.\n"
+                    "- If buggy: start with `FIX_NEEDED:` + `FIX_PLAN:`."
+                )
+            elif purpose == "mid_task_check":
+                proto_tail = (
+                    "\n\n[Mid-Task Check Protocol]\n"
+                    "- Start with `ON_TRACK:` (1 short sentence) or `WATCH_OUT:` (1-2 crisp bullets)."
+                )
+            else:
+                proto_tail = (
+                    "\n\n[3-Engineer Protocol]\n"
+                    "- Do NOT re-ask files already in chat history.\n"
+                    "- For another slice: `NEEDS_CONTEXT: path/file.py:start-end`\n"
+                    "- For edits/commands: start with `NEEDS_LOCAL_TOOLS:` + `FIX_PLAN:`.\n"
+                    "- Otherwise provide your grounded final answer directly."
+                )
             followup_prompt = (
-                "Here is the local read-only context requested (secrets redacted). "
-                "Please provide your concise grounded answer directly:\n\n" + ctx_block
+                f"Requested local context ({reader_tag}, secrets redacted):\n\n"
+                + ctx_block
+                + proto_tail
             )
             hops_used += 1
-            t2 = web_relay_client.start_background_turn(
+            t_next = web_relay_client.start_background_turn(
                 prompt=followup_prompt,
                 model=model,
                 effort=effort,
@@ -1423,72 +2210,181 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 timeout=timeout_s,
                 base_dir=relay_dir,
             )
-            task_id2 = str(t2.get("task_id") or "")
+            task_id_next = str(t_next.get("task_id") or "")
             collab_blackboard.set_pending_web_task(
                 session_key,
-                task_id=task_id2,
+                task_id=task_id_next,
                 purpose=purpose,
                 model=model,
                 relay_id=relay_id,
-                prompt_preview=f"[hop 2] {', '.join(files_added)}",
+                prompt_preview=f"[hop {hops_used}] {', '.join(files_added)}",
                 hops_used=hops_used,
                 max_hops=max_hops,
                 status="running",
                 base_dir=collab_dir,
             )
-            t2_done = _wait_until_terminal(task_id2, timeout_s=timeout_s, base_dir=relay_dir)
-            if isinstance(t2_done, dict) and str(t2_done.get("status") or "") == "completed":
-                final_task = t2_done
+            t_next_done = _wait_until_terminal(task_id_next, timeout_s=timeout_s, base_dir=relay_dir)
+            if isinstance(t_next_done, dict) and str(t_next_done.get("status") or "") == "completed":
+                final_task = t_next_done
                 status = "completed"
-                text = str(t2_done.get("display_text") or t2_done.get("text") or "").strip()
-                task_id = task_id2
+                text = str(t_next_done.get("display_text") or t_next_done.get("text") or "").strip()
+                task_id = task_id_next
+            else:
+                if isinstance(t_next_done, dict):
+                    final_task = t_next_done
+                    status = str(t_next_done.get("status") or status)
+                    text = str(t_next_done.get("display_text") or t_next_done.get("text") or "").strip()
+                    task_id = task_id_next
+                break
 
-    model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
-    if status == "completed" and text:
-        low_txt = text.lower()
-        is_lgtm_review = purpose == "post_fix_review" and text.lstrip().upper().startswith("LGTM")
-        is_ok_mid_check = purpose == "mid_task_check" and text.lstrip().upper().startswith(("ON_TRACK", "OK", "LGTM"))
-        if not is_lgtm_review and not is_ok_mid_check and (
-            purpose in ("plan", "consult", "post_fix_review")
-            or (purpose == "hybrid_pack" and "fix plan" in low_txt)
-        ):
-            collab_blackboard.set_last_audit_plan(
+        model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+        if status == "completed" and text:
+            low_txt = text.lower()
+            verdict = parse_review_verdict(text) if purpose == "post_fix_review" else ""
+            is_lgtm_review = verdict == "approved"
+            is_ok_mid_check = purpose == "mid_task_check" and text.lstrip().upper().startswith(("ON_TRACK", "OK", "LGTM"))
+            is_trunc_only = purpose == "post_fix_review" and _is_truncation_complaint_without_bug(text)
+            rev_diff_hash = str(job.get("diff_hash") or "").strip()
+            explicit_round = job.get("review_round")
+            if explicit_round is not None:
+                rev_round = int(explicit_round)
+            elif purpose == "post_fix_review":
+                cur_b = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+                cur_rr = int(cur_b.get("review_round") or 0)
+                rev_round = (cur_rr + 1) if verdict == "rejected" else cur_rr
+            else:
+                rev_round = 1
+
+            if purpose == "post_fix_review":
+                if verdict == "approved":
+                    collab_blackboard.set_consensus_state(
+                        session_key,
+                        consensus="approved",
+                        approved_diff_hash=rev_diff_hash,
+                        signoff_note=text[:500],
+                        review_round=rev_round,
+                        model=model_label,
+                        task_id=task_id,
+                        base_dir=collab_dir,
+                    )
+                    collab_blackboard.add_advisory_note(
+                        session_key,
+                        source="web_relay",
+                        purpose="post_fix_review",
+                        model=model_label,
+                        task_id=task_id,
+                        text=f"[3-Engineer Consensus: LGTM | round={rev_round}] {text[:300]}",
+                        ttl_sec=180.0,
+                        base_dir=collab_dir,
+                    )
+                elif verdict == "rejected":
+                    collab_blackboard.set_consensus_state(
+                        session_key,
+                        consensus="rejected",
+                        approved_diff_hash="",
+                        signoff_note=text[:600],
+                        review_round=rev_round,
+                        model=model_label,
+                        task_id=task_id,
+                        base_dir=collab_dir,
+                    )
+                elif is_trunc_only:
+                    collab_blackboard.update_blackboard(
+                        session_key,
+                        {"last_review_diff_hash": "", "consensus": "pending"},
+                        base_dir=collab_dir,
+                    )
+                else:
+                    # Ambiguous reply without LGTM:/FIX_NEEDED: stays pending (never auto-approved)
+                    collab_blackboard.set_consensus_state(
+                        session_key,
+                        consensus="pending",
+                        approved_diff_hash="",
+                        signoff_note=text[:400],
+                        review_round=rev_round,
+                        model=model_label,
+                        task_id=task_id,
+                        base_dir=collab_dir,
+                    )
+
+            if purpose in ("qa", "hybrid_pack", "plan") and (
+                "NEEDS_LOCAL_TOOLS:" in text or text.lstrip().upper().startswith("FIX_PLAN:")
+            ):
+                collab_blackboard.update_blackboard(
+                    session_key,
+                    {"last_route": "tools", "requires_post_review": True, "consensus": "pending"},
+                    base_dir=collab_dir,
+                )
+            if not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and (
+                purpose in ("plan", "consult", "post_fix_review")
+                or (purpose == "hybrid_pack" and ("fix plan" in low_txt or "fix_plan:" in low_txt or "needs_local_tools:" in low_txt))
+            ):
+                collab_blackboard.set_last_audit_plan(
+                    session_key,
+                    text=text,
+                    model=model_label,
+                    task_id=task_id,
+                    purpose=purpose,
+                    ttl_sec=600.0,
+                    base_dir=collab_dir,
+                )
+            if not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
+                adv_text = (
+                    f"[3-Engineer Consensus: FIX_NEEDED | round={rev_round}] {text}"
+                    if (purpose == "post_fix_review" and verdict == "rejected")
+                    else text
+                )
+                collab_blackboard.add_advisory_note(
+                    session_key,
+                    source="web_relay",
+                    purpose=purpose,
+                    model=model_label,
+                    task_id=task_id,
+                    text=adv_text,
+                    ttl_sec=180.0,
+                    base_dir=collab_dir,
+                )
+            collab_blackboard.update_blackboard(
                 session_key,
-                text=text,
-                model=model_label,
-                task_id=task_id,
-                purpose=purpose,
-                ttl_sec=600.0,
+                {
+                    "pending_web_task": {
+                        "task_id": task_id,
+                        "purpose": purpose,
+                        "model": model_label,
+                        "relay_id": relay_id,
+                        "hops_used": hops_used,
+                        "max_hops": max_hops,
+                        "status": "completed",
+                        "created_at": time.time(),
+                    }
+                },
                 base_dir=collab_dir,
             )
-        if not is_lgtm_review and not is_ok_mid_check and not (job.get("suppress_advisory") and hops_used == 1):
-            collab_blackboard.add_advisory_note(
-                session_key,
-                source="web_relay",
-                purpose=purpose,
-                model=model_label,
-                task_id=task_id,
-                text=text,
-                ttl_sec=180.0,
-                base_dir=collab_dir,
-            )
-        collab_blackboard.update_blackboard(
-            session_key,
-            {
-                "pending_web_task": {
-                    "task_id": task_id,
-                    "purpose": purpose,
-                    "model": model_label,
-                    "relay_id": relay_id,
+            return {"ok": True, "task_id": task_id, "status": "completed", "hops_used": hops_used, "model": model_label}
+    finally:
+        if root_task_id and web_relay_store.TASK_ID_RE.fullmatch(root_task_id):
+            if isinstance(final_task, dict) and (task_id != root_task_id or bool(final_task.get("collab_managed"))):
+                root_updates: dict[str, Any] = {
+                    "collab_done": True,
                     "hops_used": hops_used,
-                    "max_hops": max_hops,
-                    "status": "completed",
-                    "created_at": time.time(),
+                    "next_task_id": task_id,
                 }
-            },
-            base_dir=collab_dir,
-        )
-        return {"ok": True, "task_id": task_id, "status": "completed", "hops_used": hops_used, "model": model_label}
+                if task_id != root_task_id:
+                    root_updates.update(
+                        {
+                            "status": str(final_task.get("status") or status or "completed"),
+                            "display_text": final_task.get("display_text") or text,
+                            "text": final_task.get("text") or text,
+                            "model_display": final_task.get("model_display") or model_label,
+                            "conversation_id": final_task.get("conversation_id") or "",
+                            "request_id": final_task.get("request_id") or "",
+                            "response_id": final_task.get("response_id") or "",
+                            "errors": final_task.get("errors") or [],
+                        }
+                    )
+                web_relay_store.update_task(root_task_id, root_updates, base_dir=relay_dir)
+            else:
+                web_relay_store.update_task(root_task_id, {"collab_done": True}, base_dir=relay_dir)
 
     # Never raise a false escalation while task is still actively streaming
     if status == "running":
@@ -1496,6 +2392,19 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
 
     # Foreground-supervised dispatches (fb-web-relay) report errors inline; clear pending_web_task
     # on terminal failure without raising a duplicate next-turn escalation advisory.
+    if purpose == "post_fix_review":
+        collab_blackboard.update_blackboard(
+            session_key,
+            {
+                "last_review_diff_hash": "",
+                "consensus": "error",
+                "approved_diff_hash": "",
+                "pending_web_task": {},
+            },
+            base_dir=collab_dir,
+        )
+        return {"ok": False, "task_id": task_id, "status": status or "failed", "hops_used": hops_used}
+
     if job.get("suppress_advisory"):
         collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
         return {"ok": False, "task_id": task_id, "status": status or "failed", "hops_used": hops_used}
@@ -1510,6 +2419,159 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         base_dir=collab_dir,
     )
     return {"ok": False, "task_id": task_id, "status": status or "failed", "hops_used": hops_used}
+
+
+def follow_web_task_chain(
+    task: dict[str, Any] | None,
+    *,
+    base_dir: Path | str | None = None,
+    max_hops: int = 4,
+) -> dict[str, Any] | None:
+    """Follow ``next_task_id`` pointers on direct/auto-resolved web relay tasks."""
+    cur = task
+    seen_ids: set[str] = set()
+    for _ in range(max(1, max_hops)):
+        if not isinstance(cur, dict):
+            break
+        cur_id = str(cur.get("task_id") or "").strip()
+        if cur_id:
+            seen_ids.add(cur_id)
+        nxt_id = str(cur.get("next_task_id") or "").strip()
+        if not nxt_id or nxt_id == cur_id or nxt_id in seen_ids:
+            break
+        nxt = web_relay_store.load_task(nxt_id, base_dir=base_dir)
+        if not isinstance(nxt, dict):
+            break
+        cur = nxt
+    return cur
+
+
+def auto_resolve_direct_needs_context_task(
+    task: dict[str, Any] | None,
+    *,
+    cwd: Path | None = None,
+    mitm_dir: Path | None = None,
+    relay_dir: Path | str | None = None,
+    wait_seconds: float = 0.0,
+    max_hops: int = 2,
+) -> dict[str, Any] | None:
+    """Automatically fulfill NEEDS_CONTEXT replies on direct MCP web_chat/reply/status calls via Helper LLM."""
+    cur = follow_web_task_chain(task, base_dir=relay_dir)
+    if not isinstance(cur, dict):
+        return cur
+    if bool(cur.get("collab_managed")):
+        return cur
+
+    eff_mitm = mitm_dir
+    if eff_mitm is None:
+        env_mitm = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+        if env_mitm:
+            eff_mitm = Path(env_mitm)
+        elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from .state_store import resolve_mitm_dir
+                eff_mitm = resolve_mitm_dir()
+            except Exception:
+                eff_mitm = None
+
+    seen_ctx: set[str] = set()
+    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
+    hops = int(cur.get("auto_resolve_hop") or 0)
+
+    while hops < max(1, max_hops):
+        if str(cur.get("status") or "") != "completed":
+            break
+        if str(cur.get("next_task_id") or "").strip():
+            nxt = follow_web_task_chain(cur, base_dir=relay_dir)
+            if isinstance(nxt, dict) and nxt is not cur:
+                cur = nxt
+                continue
+            break
+        text = str(cur.get("display_text") or cur.get("text") or "").strip()
+        if not text or _NEEDS_CONTEXT_REPLY_RE.search(text) is None:
+            break
+        cid = str(cur.get("conversation_id") or "")
+        req_id = str(cur.get("request_id") or "")
+        resp_id = str(cur.get("response_id") or "")
+        if not (cid and req_id and resp_id):
+            break
+
+        ctx_block, files_added, eff_hints, resolved_by_helper = resolve_needs_context_with_helper(
+            text,
+            None,
+            cwd=cwd,
+            mitm_dir=eff_mitm,
+            seen_ctx=seen_ctx,
+            purpose="qa",
+            prompt_context=str(cur.get("prompt") or ""),
+            max_files=5,
+            max_file_bytes=4096,
+            max_total_bytes=12288,
+        )
+        if not ctx_block or (not eff_hints and seen_ctx):
+            break
+        seen_ctx.update(eff_hints)
+        seen_ctx.update(files_added)
+
+        relay_id = str(cur.get("relay_id") or "")
+        if relay_id and files_added:
+            try:
+                fps = collect_file_fingerprints(files_added, cwd=cwd)
+                if fps:
+                    web_relay_store.mark_relay_seen_files(
+                        relay_id,
+                        fps,
+                        workspace_path=str(cwd or ""),
+                        base_dir=relay_dir,
+                    )
+            except Exception:
+                pass
+
+        reader_tag = DEFAULT_HELPER_CONTEXT_MODEL if resolved_by_helper else "Helper"
+        followup_prompt = (
+            f"Here is the local read-only context read by {reader_tag} (secrets redacted):\n\n"
+            + ctx_block
+            + "\n\n[FrostByte 3-Engineer Protocol]\n"
+            "- Do NOT re-ask for files already sent in this workspace chat history.\n"
+            "- If you still need an unread slice, reply with: NEEDS_CONTEXT: path/file.py:symbol_or_start-end\n"
+            "- Once you reach a conclusion requiring edits/commands, ALWAYS start with `NEEDS_LOCAL_TOOLS:` followed by `FIX_PLAN:` (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify) so Main Model executes directly without re-scanning files.\n"
+            "- Otherwise provide your complete, grounded final answer directly."
+        )
+        hops += 1
+        cur_tid = str(cur.get("task_id") or "")
+        t_next = web_relay_client.start_background_turn(
+            prompt=followup_prompt,
+            model=cur.get("model"),
+            effort=cur.get("effort"),
+            relay_id=relay_id,
+            conversation_id=cid,
+            parent_request_id=req_id,
+            parent_response_id=resp_id,
+            timeout=int(cur.get("timeout") or 180),
+            base_dir=relay_dir,
+        )
+        nxt_tid = str(t_next.get("task_id") or "")
+        if nxt_tid:
+            web_relay_store.update_task(
+                nxt_tid,
+                {"auto_resolve_hop": hops, "auto_resolved_from": cur_tid},
+                base_dir=relay_dir,
+            )
+            if cur_tid and web_relay_store.TASK_ID_RE.fullmatch(cur_tid):
+                web_relay_store.update_task(
+                    cur_tid,
+                    {"next_task_id": nxt_tid},
+                    base_dir=relay_dir,
+                )
+        rem_wait = max(0.0, deadline - time.monotonic())
+        if rem_wait > 0.0 and nxt_tid:
+            waited = web_relay_client.wait_for_task(nxt_tid, wait_seconds=rem_wait, base_dir=relay_dir)
+            cur = waited if isinstance(waited, dict) else t_next
+        else:
+            cur = web_relay_store.load_task(nxt_tid, base_dir=relay_dir) or t_next
+            break
+
+    return cur
 
 
 def trigger_collab_job_async(

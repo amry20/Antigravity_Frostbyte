@@ -2153,7 +2153,7 @@
             <span id="wr-session-status" class="stat-tile-val">Not Logged In</span>
           </div>
           <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch mitm"></span>Account</span>
+            <span class="stat-tile-lbl"><span class="swatch mitm"></span>Active Account</span>
             <span id="wr-account-email" class="stat-tile-val">-</span>
           </div>
           <div class="stat-tile">
@@ -2163,6 +2163,33 @@
           <div class="stat-tile">
             <span class="stat-tile-lbl"><span class="swatch think"></span>Recommended Model</span>
             <span id="wr-recommended" class="stat-tile-val">auto (auto)</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch main"></span>Web Relay Usage</span>
+            <span id="wr-usage-summary" class="stat-tile-val">0 req (0 Pro)</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch cache"></span>Quota / Rate Limit</span>
+            <span id="wr-quota-status" class="stat-tile-val">Healthy</span>
+          </div>
+        </div>
+
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-account-select">Active Web Relay Account</label>
+            <select id="wr-account-select" class="cfg-select" onchange="selectWebRelayAccount(this.value)">
+              <option value="default">default</option>
+            </select>
+            <span id="wr-account-hint" class="cfg-hint">Setiap akun punya cookie, state, profil browser CDP, &amp; statistik usage terpisah.</span>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-new-account-id">Manage Web Relay Accounts</label>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input id="wr-new-account-id" type="text" class="cfg-input mono" placeholder="e.g. akun2 / backup" />
+              <button id="btn-wr-add-account" type="button" class="btn active" onclick="addWebRelayAccount()">+ Add Account</button>
+              <button id="btn-wr-del-account" type="button" class="btn" onclick="deleteWebRelayAccount()">Delete</button>
+            </div>
+            <span class="cfg-hint">Tambah akun lalu klik <strong>Login via Browser (CDP)</strong> atau tempel cookie untuk akun terpilih.</span>
           </div>
         </div>
 
@@ -2233,6 +2260,18 @@
         <div class="cfg-actions">
           <span id="wr-save-status" class="status-text">Ready.</span>
           <button id="btn-wr-save-cookie" type="button" class="btn" onclick="submitWebRelayCookie()">Save &amp; Verify Cookie</button>
+        </div>
+
+        <hr class="cfg-divider" />
+
+        <div class="cfg-field">
+          <label class="cfg-label">Web Relay Accounts &amp; Usage (<span id="wr-accounts-count">1</span>)</label>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Account</th><th>Email</th><th>Session</th><th>Usage (Auto / Fast / Pro)</th><th>Est. Tokens</th><th>Quota Status</th><th>Action</th></tr></thead>
+              <tbody id="tbl-wr-accounts"><tr><td colspan="7" class="empty-cell">No accounts configured.</td></tr></tbody>
+            </table>
+          </div>
         </div>
 
         <hr class="cfg-divider" />
@@ -4478,7 +4517,74 @@ function renderWebRelay(d) {
   const btnCancel = document.getElementById('btn-wr-browser-cancel');
 
   if (sessEl) sessEl.textContent = d.logged_in ? 'Logged In' : (d.has_cookie ? 'Cookie Saved (Unverified)' : 'Not Logged In');
-  if (emailEl) emailEl.textContent = d.account_email || '-';
+  const activeAcct = String(d.active_account_id || 'default');
+  if (emailEl) emailEl.textContent = d.account_email ? `${activeAcct} (${d.account_email})` : activeAcct;
+  const usageEl = document.getElementById('wr-usage-summary');
+  const quotaEl = document.getElementById('wr-quota-status');
+  const u = (d.usage && typeof d.usage === 'object') ? d.usage : {};
+  const byM = (u.by_model && typeof u.by_model === 'object') ? u.by_model : {};
+  const cAuto = (byM.auto && byM.auto.requests) || 0;
+  const cFast = (byM.fast && byM.fast.requests) || 0;
+  const cPro = (byM.pro && byM.pro.requests) || 0;
+  const estTok = Number(u.est_total_tokens || 0);
+  const tokLabel = estTok >= 1000 ? `${(estTok / 1000).toFixed(1)}k` : String(estTok);
+  if (usageEl) usageEl.textContent = `${u.total_requests || 0} req (A:${cAuto} F:${cFast} P:${cPro}) · ~${tokLabel} tok`;
+  if (quotaEl) {
+    const qs = String(u.quota_status || 'ok');
+    quotaEl.textContent = qs === 'rate_limited'
+      ? (u.quota_reason || 'Rate Limited')
+      : (qs === 'warning' ? (u.quota_reason || 'High Pro Usage') : `Healthy (${u.last_24h_pro_requests || 0} Pro/24h)`);
+  }
+
+  const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+  const acctSel = document.getElementById('wr-account-select');
+  const delBtn = document.getElementById('btn-wr-del-account');
+  if (acctSel && accounts.length) {
+    const prevFocus = document.activeElement === acctSel;
+    acctSel.innerHTML = accounts.map(a => {
+      const aid = String(a.account_id || 'default');
+      const mail = a.account_email ? ` (${a.account_email})` : '';
+      const stTxt = a.logged_in ? 'Logged In' : (a.has_cookie ? 'Cookie' : 'Not Logged In');
+      const au = a.usage || {};
+      const qTxt = a.quota_status === 'rate_limited' ? ' · RATE LIMITED' : (a.quota_status === 'warning' ? ' · WARN' : '');
+      return `<option value="${esc(aid)}">${esc(aid)}${esc(mail)} — ${esc(stTxt)} · ${au.total_requests || 0} req${esc(qTxt)}</option>`;
+    }).join('');
+    if (!prevFocus) acctSel.value = activeAcct;
+  }
+  if (delBtn) delBtn.disabled = accounts.length <= 1;
+  const acEl = document.getElementById('wr-accounts-count');
+  if (acEl) acEl.textContent = String(accounts.length);
+  const tblAccts = document.getElementById('tbl-wr-accounts');
+  if (tblAccts) {
+    tblAccts.innerHTML = accounts.map(a => {
+      const aid = String(a.account_id || 'default');
+      const au = a.usage || {};
+      const abm = au.by_model || {};
+      const nA = (abm.auto && abm.auto.requests) || 0;
+      const nF = (abm.fast && abm.fast.requests) || 0;
+      const nP = (abm.pro && abm.pro.requests) || 0;
+      const tok = Number(au.est_total_tokens || 0);
+      const qst = String(a.quota_status || au.quota_status || 'ok');
+      const qPill = qst === 'rate_limited'
+        ? `<span class="pill red">${esc(au.quota_reason || 'Rate Limited')}</span>`
+        : (qst === 'warning' ? `<span class="pill amber">${esc(au.quota_reason || 'Warning')}</span>` : '<span class="pill green">OK</span>');
+      const sessPill = a.logged_in
+        ? '<span class="pill green">Logged In</span>'
+        : (a.has_cookie ? '<span class="pill amber">Unverified</span>' : '<span class="pill">Logged Out</span>');
+      const actBtn = a.is_active
+        ? '<span class="pill green">Active</span>'
+        : `<button type="button" class="btn" onclick="selectWebRelayAccount('${esc(aid)}')">Use</button>`;
+      return `<tr>
+        <td class="mono">${esc(aid)}</td>
+        <td>${esc(a.account_email || '-')}</td>
+        <td>${sessPill}</td>
+        <td class="mono">${au.total_requests || 0} (${nA} / ${nF} / ${nP})</td>
+        <td class="mono">${tok.toLocaleString()}</td>
+        <td>${qPill}</td>
+        <td>${actBtn}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="7" class="empty-cell">No accounts configured.</td></tr>';
+  }
   const ch = d.cookie_health || {};
   if (healthEl) {
     if (!d.has_cookie && !ch.cookie_count) {
@@ -4641,8 +4747,36 @@ function _getWebRelayAuthuser() {
   return ((el && el.value) || '0').trim() || '0';
 }
 
+function _getWebRelayAccountId() {
+  const el = document.getElementById('wr-account-select');
+  return ((el && el.value) || '').trim();
+}
+
+async function selectWebRelayAccount(accountId) {
+  const aid = String(accountId || '').trim();
+  if (!aid) return;
+  await _postWebRelay('/api/web-relay/accounts/select', { account_id: aid }, `Switching Web Relay account to ${aid}...`);
+}
+
+async function addWebRelayAccount() {
+  const inp = document.getElementById('wr-new-account-id');
+  const aid = inp ? inp.value.trim() : '';
+  if (!aid) {
+    showBanner('Enter an account ID (e.g. akun2 or work) first.', true);
+    return;
+  }
+  const ok = await _postWebRelay('/api/web-relay/accounts/add', { account_id: aid, authuser: _getWebRelayAuthuser(), activate: true }, `Adding account ${aid}...`);
+  if (ok && inp) inp.value = '';
+}
+
+async function deleteWebRelayAccount() {
+  const aid = _getWebRelayAccountId();
+  if (!aid) return;
+  await _postWebRelay('/api/web-relay/accounts/delete', { account_id: aid }, `Deleting account ${aid}...`);
+}
+
 async function startWebRelayBrowserLogin() {
-  await _postWebRelay('/api/web-relay/browser-login', { authuser: _getWebRelayAuthuser() }, 'Launching isolated browser...');
+  await _postWebRelay('/api/web-relay/browser-login', { authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId() }, 'Launching isolated browser...');
 }
 
 async function cancelWebRelayBrowserLogin() {
@@ -4656,16 +4790,16 @@ async function submitWebRelayCookie() {
     showBanner('Paste Copy as cURL or Cookie header first.', true);
     return;
   }
-  const ok = await _postWebRelay('/api/web-relay/login', { cookie: raw, authuser: _getWebRelayAuthuser(), verify: true }, 'Saving & verifying cookie...');
+  const ok = await _postWebRelay('/api/web-relay/login', { cookie: raw, authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId(), verify: true }, 'Saving & verifying cookie...');
   if (ok && ta) ta.value = '';
 }
 
 async function verifySavedWebRelayCookie() {
-  await _postWebRelay('/api/web-relay/login', { authuser: _getWebRelayAuthuser(), verify: true }, 'Verifying saved cookie...');
+  await _postWebRelay('/api/web-relay/login', { authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId(), verify: true }, 'Verifying saved cookie...');
 }
 
 async function refreshWebRelayModels() {
-  await _postWebRelay('/api/web-relay/models/refresh', {}, 'Refreshing models...');
+  await _postWebRelay('/api/web-relay/models/refresh', { account_id: _getWebRelayAccountId() }, 'Refreshing models...');
 }
 
 async function saveWebRelayAutoRoute() {
@@ -4685,7 +4819,7 @@ async function clearWebRelayRouteLogs() {
 }
 
 async function logoutWebRelay() {
-  await _postWebRelay('/api/web-relay/logout', {}, 'Clearing cookie...');
+  await _postWebRelay('/api/web-relay/logout', { account_id: _getWebRelayAccountId() }, 'Clearing cookie...');
 }
 
 refreshNow();

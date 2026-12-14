@@ -412,8 +412,15 @@ class BrowserLoginManager:
         *,
         authuser: str = "0",
         timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+        account_id: str | None = None,
         base_dir: Path | str | None = None,
+        headless: bool = False,
+        if_idle: bool = False,
     ) -> dict[str, Any]:
+        with self._lock:
+            if if_idle and self._state.get("active"):
+                return dict(self._state)
+
         browser = find_cdp_browser()
         if browser is None:
             raise FileNotFoundError(
@@ -430,9 +437,12 @@ class BrowserLoginManager:
         if prev_proc is not None or prev_port:
             _close_cdp_browser(prev_port, prev_proc)
 
-        relay_dir = web_relay_store.resolve_web_relay_dir(base_dir)
-        profile_dir = (relay_dir / "browser_profile").resolve()
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        eff_acct = (
+            web_relay_store.validate_account_id(account_id)
+            if account_id
+            else web_relay_store.get_active_account_id(base_dir)
+        )
+        profile_dir = web_relay_store.resolve_account_browser_profile(eff_acct, base_dir=base_dir)
         port = _allocate_loopback_port()
 
         target_url = GEMINI_LOGIN_URL
@@ -447,8 +457,10 @@ class BrowserLoginManager:
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
-            target_url,
         ]
+        if headless:
+            cmd.extend(["--headless=new", "--disable-gpu"])
+        cmd.append(target_url)
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         proc = subprocess.Popen(
             cmd,
@@ -465,7 +477,8 @@ class BrowserLoginManager:
             self._state = {
                 "status": "waiting_login",
                 "active": True,
-                "message": f"Opened {browser_name}. Sign in to Google & wait for Gemini to load...",
+                "account_id": eff_acct,
+                "message": f"Opened {browser_name} for account '{eff_acct}'. Sign in to Google & wait for Gemini to load...",
                 "error": "",
                 "browser_name": browser_name,
                 "browser_path": str(browser_path),
@@ -477,7 +490,7 @@ class BrowserLoginManager:
 
         worker = threading.Thread(
             target=self._poll_loop,
-            args=(proc, port, authuser, float(timeout_seconds), base_dir, cancel_ev),
+            args=(proc, port, authuser, float(timeout_seconds), base_dir, cancel_ev, eff_acct),
             daemon=True,
         )
         with self._lock:
@@ -493,6 +506,7 @@ class BrowserLoginManager:
         timeout_seconds: float,
         base_dir: Path | str | None,
         cancel_ev: threading.Event,
+        account_id: str | None = None,
     ) -> None:
         deadline = time.monotonic() + max(10.0, timeout_seconds)
         last_cookie_sig = ""
@@ -539,15 +553,18 @@ class BrowserLoginManager:
                                         "message": "Captured cookies; verifying Gemini Web session...",
                                     })
                             try:
-                                synced = web_relay_client.sync_session(
-                                    cookie_str,
-                                    authuser=authuser,
-                                    base_dir=base_dir,
-                                )
+                                sync_kw: dict[str, Any] = {
+                                    "authuser": authuser,
+                                    "base_dir": base_dir,
+                                }
+                                if account_id and account_id != web_relay_store.get_active_account_id(base_dir):
+                                    sync_kw["account_id"] = account_id
+                                synced = web_relay_client.sync_session(cookie_str, **sync_kw)
                             except Exception:
                                 synced = {"logged_in": False}
                             if synced.get("logged_in"):
-                                web_relay_store.save_cookie(cookie_str, base_dir=base_dir)
+                                web_relay_store.save_cookie(cookie_str, base_dir=base_dir, account_id=account_id)
+                                web_relay_store.mark_cdp_refreshed(base_dir=base_dir, account_id=account_id)
                                 email = str(synced.get("account_email") or "")
                                 mcount = len(synced.get("available_models") or [])
                                 with self._lock:
@@ -598,15 +615,27 @@ class BrowserLoginManager:
 
 
 _DEFAULT_MANAGER = BrowserLoginManager()
+_ENSURE_SESSION_LOCK = threading.Lock()
+_LAST_INTERACTIVE_LOGIN_TS = 0.0
 
 
 def start_browser_login(
     *,
     authuser: str = "0",
     timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
+    headless: bool = False,
+    if_idle: bool = False,
 ) -> dict[str, Any]:
-    return _DEFAULT_MANAGER.start(authuser=authuser, timeout_seconds=timeout_seconds, base_dir=base_dir)
+    return _DEFAULT_MANAGER.start(
+        authuser=authuser,
+        timeout_seconds=timeout_seconds,
+        account_id=account_id,
+        base_dir=base_dir,
+        headless=headless,
+        if_idle=if_idle,
+    )
 
 
 def get_browser_login_status() -> dict[str, Any]:
@@ -621,10 +650,18 @@ def login_via_browser_blocking(
     *,
     authuser: str = "0",
     timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
+    headless: bool = False,
 ) -> dict[str, Any]:
     """CLI helper: launch browser CDP login and block until completion or timeout."""
-    start_browser_login(authuser=authuser, timeout_seconds=timeout_seconds, base_dir=base_dir)
+    start_browser_login(
+        authuser=authuser,
+        timeout_seconds=timeout_seconds,
+        account_id=account_id,
+        base_dir=base_dir,
+        headless=headless,
+    )
     deadline = time.monotonic() + max(10.0, timeout_seconds) + 5.0
     while time.monotonic() < deadline:
         st = get_browser_login_status()
@@ -632,3 +669,188 @@ def login_via_browser_blocking(
             return st
         time.sleep(0.5)
     return cancel_browser_login()
+
+
+def ensure_web_relay_session(
+    *,
+    interactive_fallback: bool = True,
+    authuser: str = "0",
+    account_id: str | None = None,
+    base_dir: Path | str | None = None,
+    interactive_cooldown_sec: float = 1800.0,
+    headless_timeout_sec: float = 18.0,
+    force_cdp: bool = False,
+) -> dict[str, Any]:
+    """Single-flight session keepalive: 1) optional cookie sync -> 2) silent headless CDP -> 3) interactive CDP."""
+    global _LAST_INTERACTIVE_LOGIN_TS
+    if not _ENSURE_SESSION_LOCK.acquire(blocking=False):
+        return {"status": "busy", "method": "skipped_overlap", "logged_in": False}
+    try:
+        cur_status = get_browser_login_status()
+        if cur_status.get("active"):
+            return {"status": "waiting_login", "method": "already_active", "logged_in": False}
+
+        eff_acct = (
+            web_relay_store.validate_account_id(account_id)
+            if account_id
+            else web_relay_store.get_active_account_id(base_dir)
+        )
+        # 1) Fast HTTP keepalive using existing saved cookie (skipped when force_cdp=True)
+        ck = web_relay_store.load_cookie(base_dir, account_id=eff_acct)
+        if ck and not force_cdp:
+            try:
+                synced = web_relay_client.sync_session(cookie_str=ck, authuser=authuser, account_id=eff_acct, base_dir=base_dir)
+                if synced.get("logged_in"):
+                    return {
+                        "status": "logged_in",
+                        "method": "sync_session",
+                        "logged_in": True,
+                        "account_id": eff_acct,
+                        "account_email": str(synced.get("account_email") or ""),
+                    }
+            except Exception:
+                pass
+
+        if find_cdp_browser() is None:
+            return {"status": "skipped", "method": "no_browser", "logged_in": False}
+
+        # 2) Silent headless CDP refresh if persistent profile already exists
+        profile_dir = web_relay_store.resolve_account_browser_profile(eff_acct, base_dir=base_dir, ensure=False)
+        if profile_dir.is_dir():
+            try:
+                res_hl = login_via_browser_blocking(
+                    authuser=authuser,
+                    timeout_seconds=headless_timeout_sec,
+                    account_id=eff_acct,
+                    base_dir=base_dir,
+                    headless=True,
+                )
+                if res_hl.get("status") == "logged_in":
+                    web_relay_store.mark_cdp_refreshed(base_dir=base_dir, account_id=eff_acct)
+                    return {
+                        "status": "logged_in",
+                        "method": "cdp_headless",
+                        "logged_in": True,
+                        "account_id": eff_acct,
+                        "account_email": str(res_hl.get("account_email") or ""),
+                    }
+            except Exception:
+                pass
+
+        # 3) Non-blocking visible CDP login window (cooldown-guarded)
+        if interactive_fallback:
+            now_m = time.monotonic()
+            if _LAST_INTERACTIVE_LOGIN_TS <= 0.0 or (now_m - _LAST_INTERACTIVE_LOGIN_TS) >= max(60.0, float(interactive_cooldown_sec)):
+                _LAST_INTERACTIVE_LOGIN_TS = now_m
+                st_int = start_browser_login(
+                    authuser=authuser,
+                    timeout_seconds=DEFAULT_LOGIN_TIMEOUT_S,
+                    account_id=eff_acct,
+                    base_dir=base_dir,
+                    headless=False,
+                    if_idle=True,
+                )
+                return {
+                    "status": str(st_int.get("status") or "waiting_login"),
+                    "method": "cdp_interactive",
+                    "logged_in": False,
+                    "message": str(st_int.get("message") or ""),
+                }
+            return {"status": "cooldown", "method": "interactive_cooldown", "logged_in": False}
+
+        return {"status": "expired", "method": "headless_failed", "logged_in": False}
+    finally:
+        _ENSURE_SESSION_LOCK.release()
+
+
+_CDP_USE_LOCK = threading.Lock()
+
+
+def maybe_refresh_cdp_before_use(
+    *,
+    account_id: str | None = None,
+    base_dir: Path | str | None = None,
+    max_uses: int | None = None,
+    force: bool = False,
+    interactive_fallback: bool = True,
+    headless_timeout_sec: float = 18.0,
+) -> dict[str, Any]:
+    """Trigger CDP cookie refresh before Web Relay use on first use or every `max_uses` (default 2) uses."""
+    with _CDP_USE_LOCK:
+        eff_acct = (
+            web_relay_store.validate_account_id(account_id)
+            if account_id
+            else web_relay_store.get_active_account_id(base_dir)
+        )
+        need_cdp, uses, reason = web_relay_store.should_trigger_cdp_refresh(
+            max_uses=max_uses,
+            base_dir=base_dir,
+            account_id=eff_acct,
+        )
+        if not force and not need_cdp:
+            return {"triggered": False, "status": "fresh", "uses": uses, "reason": ""}
+        eff_reason = "forced" if force and not reason else reason
+        try:
+            res = ensure_web_relay_session(
+                interactive_fallback=interactive_fallback,
+                account_id=eff_acct,
+                base_dir=base_dir,
+                headless_timeout_sec=headless_timeout_sec,
+                force_cdp=True,
+            )
+            return {"triggered": True, "uses": uses, "reason": eff_reason, **res}
+        except Exception as exc:
+            return {"triggered": True, "uses": uses, "reason": eff_reason, "status": "error", "logged_in": False, "error": str(exc)}
+
+
+def start_web_relay_keepalive_thread(
+    *,
+    stop_event: threading.Event,
+    base_dir: Path | str | None = None,
+    auto_cdp_login: bool = True,
+    interval_minutes: float = 5.0,
+    startup_delay_sec: float = 1.0,
+    on_log: Any = None,
+) -> threading.Thread:
+    """Spawn a daemon thread that verifies/refreshes Gemini Web session at startup and periodically."""
+    interval_sec = max(60.0, float(interval_minutes) * 60.0) if interval_minutes > 0 else 0.0
+
+    def _emit(msg: str) -> None:
+        if callable(on_log):
+            try:
+                on_log(msg)
+            except Exception:
+                pass
+
+    def _loop() -> None:
+        if startup_delay_sec > 0 and stop_event.wait(startup_delay_sec):
+            return
+        first_run = True
+        while not stop_event.is_set():
+            try:
+                res = ensure_web_relay_session(
+                    interactive_fallback=bool(auto_cdp_login),
+                    base_dir=base_dir,
+                )
+                method = str(res.get("method") or "")
+                if res.get("logged_in"):
+                    if first_run or method == "cdp_headless":
+                        email = str(res.get("account_email") or "").strip()
+                        who = f" ({email})" if email else ""
+                        _emit(f"[ok] Web Relay session active via {method}{who}")
+                elif method == "cdp_interactive":
+                    _emit("[info] Gemini Web session expired; opened CDP browser login window.")
+                elif first_run and method == "no_browser":
+                    _emit("[warn] Auto-CDP login skipped: Chromium/Edge browser not found.")
+            except Exception as exc:
+                if first_run:
+                    _emit(f"[warn] Web Relay keepalive error: {exc}")
+            first_run = False
+            if interval_sec <= 0.0:
+                return
+            if stop_event.wait(interval_sec):
+                return
+
+    t = threading.Thread(target=_loop, name="frostbyte-web-relay-keepalive", daemon=True)
+    t.start()
+    return t

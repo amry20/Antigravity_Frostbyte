@@ -22,7 +22,8 @@ if str(SRC) not in sys.path:
 from frostbyte import collab_blackboard, smart_router, web_relay_client, web_relay_store  # noqa: E402
 from frostbyte.config import Config  # noqa: E402
 from frostbyte.dashboard import make_handler  # noqa: E402
-from frostbyte.hook import handle_pre_invocation  # noqa: E402
+from frostbyte.hook import handle_pre_invocation, process_hook_payload  # noqa: E402
+from frostbyte.mitm_pipeline import MitmPipeline  # noqa: E402
 from frostbyte.quota_tracker import save_quota_auth  # noqa: E402
 
 
@@ -59,6 +60,26 @@ class TestSmartCollab(unittest.TestCase):
     def test_smart_web_model_selection_and_capability_guard(self) -> None:
         self.assertEqual(smart_router.pick_smart_web_model("Apa itu MQTT?", preferred_model="smart"), ("fast", "low"))
         self.assertEqual(
+            smart_router.pick_smart_web_model("Jalankan smoke test dan review test code pytest", preferred_model="smart", purpose="plan"),
+            ("fast", "low"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Modified Files: tests/test_web_relay.py\nInspect the patch below",
+                preferred_model="smart",
+                purpose="post_fix_review",
+            ),
+            ("fast", "low"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Modified Files: tests\\test_web_relay.py\nInspect the patch below",
+                preferred_model="smart",
+                purpose="post_fix_review",
+            ),
+            ("fast", "low"),
+        )
+        self.assertEqual(
             smart_router.pick_smart_web_model("Bandingkan arsitektur MQTT vs CoAP untuk telemetry", preferred_model="smart"),
             ("pro", "medium"),
         )
@@ -85,6 +106,52 @@ class TestSmartCollab(unittest.TestCase):
                 state=state_no_think,
             ),
             ("pro", "high"),
+        )
+        # Test/smoke/Python-script requests stay on fast/low even when post_fix_review diff contains 'bug'/'error'
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Task Goal: pakai script python untuk test ke web relay jangan model Neon\nModified Files: src/frostbyte/hook.py\n\n### Git Diff\n+ fixed bug and deadlock error",
+                preferred_model="smart",
+                purpose="post_fix_review",
+                state=state_no_think,
+            ),
+            ("fast", "low"),
+        )
+        # Routine non-test post_fix_review ignores boilerplate 'bug'/'Review'/'Plan' and Recent Verification pytest -> stays fast/low
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "[FrostByte 3-Engineer Mini Team | Stage-2 Post-Fix Review]\nTask Goal: Perbaiki alur auth\nModified Files: src/frostbyte/hook.py\nRecent Verification Invoked (exit status unverified): python -m pytest -q\nInspect the patch below for bugs\n\n### Git Diff\n+ fixed bug thread timeout",
+                preferred_model="smart",
+                purpose="post_fix_review",
+                state=state_no_think,
+            ),
+            ("fast", "low"),
+        )
+        # Architectural Task Goal in post_fix_review still selects pro/medium cleanly
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Task Goal: Bandingkan arsitektur auth proxy\nModified Files: src/frostbyte/hook.py\nInspect the patch below for bugs",
+                preferred_model="smart",
+                purpose="post_fix_review",
+                state=state_no_think,
+            ),
+            ("pro", "medium"),
+        )
+        # Explicit pro/neon override is capped to fast/low for smoke/test prompts
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "smoke test web relay dengan script python",
+                preferred_model="pro",
+            ),
+            ("fast", "low"),
+        )
+        # Long (>240 chars) Q&A/log-paste prompts without architecture/deep-debug keywords stay fast/low
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Saya lihat kenapa saat mengirim data ada error seperti ini?\n" + ("17:26:33 web_relay failed 12896 chars 0 chars 77125ms\n" * 5),
+                preferred_model="smart",
+            ),
+            ("fast", "low"),
         )
 
     def test_stage_b_helper_gatekeeper_and_timeout_fallback(self) -> None:
@@ -867,14 +934,16 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIsNotNone(note)
             self.assertIsNone(collab_blackboard.pop_last_audit_plan("sess-p", base_dir=collab_dir))
 
-            # Post-fix review: LGTM stays silent; FIX_NEEDED publishes plan & advisory
+            # Post-fix review: LGTM records consensus=approved + brief sign-off note; FIX_NEEDED publishes plan & rejected state
             with (
                 patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_rev0001", "status": "running"}),
                 patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_rev0001", "status": "completed", "display_text": "LGTM: patch is clean."}),
             ):
                 smart_router.run_collab_job({"session_key": "sess-rev-lgtm", "purpose": "post_fix_review", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
             b_lgtm = collab_blackboard.load_blackboard("sess-rev-lgtm", base_dir=collab_dir)
-            self.assertEqual(b_lgtm["advisory_notes"], [])
+            self.assertEqual(b_lgtm["consensus"], "approved")
+            self.assertEqual(len(b_lgtm["advisory_notes"]), 1)
+            self.assertIn("[3-Engineer Consensus: LGTM", b_lgtm["advisory_notes"][0]["text"])
             self.assertEqual(b_lgtm["last_audit_plan"], {})
 
             with (
@@ -1381,7 +1450,8 @@ class TestSmartCollab(unittest.TestCase):
                 {
                     "role": "user",
                     "parts": [{"text": "[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task=none | fb_sid=conv-unified-1]\nhi"}],
-                }
+                },
+                *[{"role": "model", "parts": [{"text": f"tool step {i}"}]} for i in range(18)],
             ]
             self.assertEqual(mitm_pipeline._extract_fb_session_id(contents_with_sid), "conv-unified-1")
 
@@ -1660,7 +1730,11 @@ class TestSmartCollab(unittest.TestCase):
             m_thr.assert_called_once()
             self.assertEqual(m_thr.call_args.args[0]["purpose"], "mid_task_check")
             self.assertEqual(m_thr.call_args.args[0]["session_key"], "conv-unified-1")
-            self.assertEqual(m_thr.call_args.args[0]["relay_id"], "conv-unified-1__collab")
+            b_unified = collab_blackboard.load_blackboard("conv-unified-1", base_dir=collab_dir)
+            self.assertEqual(
+                m_thr.call_args.args[0]["relay_id"],
+                smart_router.build_collab_relay_id("conv-unified-1", workspace_cwd=b_unified.get("workspace_cwd")),
+            )
 
     def test_two_thread_per_session_routing_keeps_main_and_collab_unified(self) -> None:
         import os
@@ -1723,9 +1797,1155 @@ class TestSmartCollab(unittest.TestCase):
                     {"conversationId": "sess-2thread", "invocationNum": 0, "lastUserInput": "pertanyaan kedua"}
                 )
 
-            self.assertEqual(seen_rids, ["sess-2thread", "sess-2thread"])
-            self.assertIn("relay_id=sess-2thread", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
-            self.assertIn("relay_id=sess-2thread", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
+            expected_ws_rid = smart_router.build_collab_relay_id("sess-2thread", workspace_cwd=Path.cwd())
+            self.assertEqual(seen_rids, [expected_ws_rid, expected_ws_rid])
+            self.assertIn(f"relay_id={expected_ws_rid}", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertIn(f"relay_id={expected_ws_rid}", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_workspace_tree_folder_loop_a_multihop_and_truncation_guard(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            (ws / "src" / "pkg").mkdir(parents=True)
+            (ws / "src" / "pkg" / "app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+            (ws / ".env").write_text("SECRET_KEY=supersecret\n", encoding="utf-8")
+            relay_dir = root / "web_relay"
+            collab_dir = root / "collab"
+
+            tree_txt, tree_entries = smart_router.pack_workspace_tree(ws)
+            self.assertIn("src/pkg/app.py", tree_entries)
+            self.assertNotIn(".env", tree_txt)
+
+            # Folder request in pack_local_context
+            folder_ctx, folder_added, _ = smart_router.pack_local_context(
+                "NEEDS_CONTEXT: src/pkg/",
+                ["src/pkg/"],
+                cwd=ws,
+                allow_bare_dirs=True,
+            )
+            self.assertIn("### Folder: src/pkg/", folder_ctx)
+            self.assertIn("- app.py", folder_ctx)
+            self.assertEqual(folder_added, ["src/pkg/"])
+
+            # 3-hop Loop A: tree -> folder -> file -> final grounded answer mirrored to root task
+            t1 = web_relay_store.create_task(prompt="tree", relay_id="r1", collab_managed=True, base_dir=relay_dir)
+            web_relay_store.update_task(
+                t1["task_id"],
+                {
+                    "status": "completed",
+                    "conversation_id": "c1",
+                    "request_id": "req1",
+                    "response_id": "resp1",
+                    "display_text": "NEEDS_CONTEXT: src/pkg/",
+                    "text": "NEEDS_CONTEXT: src/pkg/",
+                },
+                base_dir=relay_dir,
+            )
+            # Before run_collab_job finishes, external wait_for_task still sees running!
+            ext_mid = web_relay_client.wait_for_task(t1["task_id"], wait_seconds=0.0, base_dir=relay_dir)
+            self.assertEqual(ext_mid["status"], "running")
+
+            hop_prompts: list[str] = []
+
+            def _fake_start(**kw: Any) -> dict[str, Any]:
+                hop_prompts.append(str(kw.get("prompt") or ""))
+                hop_idx = len(hop_prompts) + 1
+                tk = web_relay_store.create_task(prompt=str(kw.get("prompt") or ""), relay_id="r1", base_dir=relay_dir)
+                reply = (
+                    "NEEDS_CONTEXT: src/pkg/app.py"
+                    if hop_idx == 2
+                    else "NEEDS_LOCAL_TOOLS: FIX_PLAN: fix return value in src/pkg/app.py"
+                )
+                web_relay_store.update_task(
+                    tk["task_id"],
+                    {
+                        "status": "completed",
+                        "conversation_id": "c1",
+                        "request_id": f"req{hop_idx}",
+                        "response_id": f"resp{hop_idx}",
+                        "display_text": reply,
+                        "text": reply,
+                    },
+                    base_dir=relay_dir,
+                )
+                return tk
+
+            with patch.object(web_relay_client, "start_background_turn", side_effect=_fake_start):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "sess-mh",
+                        "purpose": "hybrid_pack",
+                        "prompt": "apa ada yang salah di project ini",
+                        "model": "pro",
+                        "relay_id": "r1",
+                        "task_id": t1["task_id"],
+                        "max_hops": 4,
+                        "collab_managed": True,
+                        "collab_dir": str(collab_dir),
+                        "relay_dir": str(relay_dir),
+                        "cwd": str(ws),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hops_used"], 3)
+            self.assertEqual(len(hop_prompts), 2)
+            self.assertIn("### Folder: src/pkg/", hop_prompts[0])
+            self.assertIn("### File: src/pkg/app.py", hop_prompts[1])
+
+            ext_done = web_relay_client.wait_for_task(t1["task_id"], wait_seconds=0.0, base_dir=relay_dir)
+            self.assertEqual(ext_done["status"], "completed")
+            self.assertTrue(ext_done["collab_done"])
+            self.assertIn("FIX_PLAN:", ext_done["display_text"])
+            plan = collab_blackboard.pop_last_audit_plan("sess-mh", base_dir=collab_dir)
+            self.assertIsNotNone(plan)
+
+            # Truncation complaint in post_fix_review must NOT pollute last_audit_plan or advisory_notes
+            t_trunc = web_relay_store.create_task(prompt="review", relay_id="r1__collab", base_dir=relay_dir)
+            trunc_reply = (
+                "FIX_NEEDED: The review payload truncated all core implementation hunks (950 insertions, ~90% omitted) "
+                "and did not expand NEEDS_CONTEXT, so the changes cannot be verified as safe."
+            )
+            web_relay_store.update_task(
+                t_trunc["task_id"],
+                {"status": "completed", "display_text": trunc_reply, "text": trunc_reply},
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": "sess-trunc",
+                    "purpose": "post_fix_review",
+                    "prompt": "review",
+                    "model": "pro",
+                    "relay_id": "r1__collab",
+                    "task_id": t_trunc["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                    "cwd": str(ws),
+                }
+            )
+            self.assertIsNone(collab_blackboard.pop_last_audit_plan("sess-trunc", base_dir=collab_dir))
+            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-trunc", base_dir=collab_dir))
+
+    def test_pack_local_context_equal_budget_symbol_slice_and_blackboard_exec_summary(self) -> None:
+        import os
+        from frostbyte import mitm_pipeline
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            pkg = ws / "src" / "frostbyte"
+            pkg.mkdir(parents=True)
+            big_lines = ["# header\n"] * 30 + ["def target_fn():\n", "    return 'ok-sym'\n"] + ["# tail\n"] * 120
+            (pkg / "hook.py").write_text("".join(big_lines), encoding="utf-8")
+            (pkg / "smart_router.py").write_text("# router\n" * 200, encoding="utf-8")
+            (pkg / "collab_blackboard.py").write_text("# blackboard\n" * 200, encoding="utf-8")
+
+            # 1) Bare filenames + equal budget: all 3 files must be included without dropping file #3
+            ctx_3, files_3, _ = smart_router.pack_local_context(
+                "NEEDS_CONTEXT: hook.py, smart_router.py, collab_blackboard.py",
+                ["hook.py", "smart_router.py", "collab_blackboard.py"],
+                cwd=ws,
+                max_files=5,
+                max_file_bytes=4096,
+                max_total_bytes=3600,
+                allow_bare_dirs=True,
+            )
+            self.assertEqual(
+                files_3,
+                ["src/frostbyte/hook.py", "src/frostbyte/smart_router.py", "src/frostbyte/collab_blackboard.py"],
+            )
+            self.assertIn("### File: src/frostbyte/collab_blackboard.py", ctx_3)
+
+            # 2) Symbol slicing and line-range slicing
+            sym_ctx, _, _ = smart_router.pack_local_context(
+                "NEEDS_CONTEXT: src/frostbyte/hook.py:target_fn",
+                ["src/frostbyte/hook.py:target_fn"],
+                cwd=ws,
+                max_files=2,
+                max_total_bytes=4096,
+            )
+            self.assertIn("src/frostbyte/hook.py:31-32", sym_ctx)
+            self.assertIn("L31: def target_fn():", sym_ctx)
+
+            rng_ctx, _, _ = smart_router.pack_local_context(
+                "NEEDS_CONTEXT: src/frostbyte/hook.py:29-33",
+                ["src/frostbyte/hook.py:29-33"],
+                cwd=ws,
+                max_files=2,
+                max_total_bytes=4096,
+            )
+            self.assertIn("L29: # header", rng_ctx)
+            self.assertIn("L32:     return 'ok-sym'", rng_ctx)
+
+            # 3) Protocol hint in pack_collab_brief
+            brief = smart_router.pack_collab_brief(session_key="s-proto", collab_dir=root / "collab")
+            self.assertIn("path/file.py:symbol_or_start-end", brief)
+
+            # 4) MITM watchdog refreshes Last Exec Summary when working-tree diff_hash changes mid-turn
+            collab_dir = root / "collab"
+            relay_dir = root / "web_relay"
+            mitm_dir = root / "mitm"
+            mitm_dir.mkdir()
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=relay_dir,
+            )
+            collab_blackboard.update_blackboard(
+                "sess-lex",
+                {
+                    "last_route": "tools",
+                    "goal_summary": "fix bug",
+                    "workspace_cwd": str(ws),
+                    "last_exec_summary": {"goal": "fix bug", "diff_hash": "oldhash", "files_changed": [], "review_triggered": True},
+                },
+                base_dir=collab_dir,
+            )
+            pipe = mitm_pipeline.MitmPipeline(mitm_dir=mitm_dir)
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="newhash99"),
+                patch.object(smart_router, "collect_workspace_telemetry", return_value={"git_modified_files": ["src/frostbyte/hook.py"]}),
+            ):
+                pipe._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "deadbeef",
+                        "collab_session_id": "sess-lex",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "routine_tool",
+                        "has_function_call": True,
+                        "thoughts_tokens": 10,
+                        "output_tokens": 50,
+                    }
+                )
+            b_after = collab_blackboard.load_blackboard("sess-lex", base_dir=collab_dir)
+            lex = b_after.get("last_exec_summary") or {}
+            self.assertEqual(lex.get("diff_hash"), "newhash99")
+            self.assertEqual(lex.get("files_changed"), ["src/frostbyte/hook.py"])
+            self.assertFalse(lex.get("review_triggered"))
+
+    def test_loop_a_explicit_line_range_priority_and_closed_loop_consensus_gate(self) -> None:
+        import os
+        from frostbyte import hook
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            pkg = ws / "src" / "frostbyte"
+            pkg.mkdir(parents=True)
+            (pkg / "smart_router.py").write_text("# router head\n" * 60, encoding="utf-8")
+            hook_lines = [f"# hook line {i}\n" for i in range(1, 50)]
+            hook_lines[29] = "def important_mid_fn():\n"
+            hook_lines[30] = "    return 'target-slice'\n"
+            (pkg / "hook.py").write_text("".join(hook_lines), encoding="utf-8")
+            (pkg / "collab_blackboard.py").write_text(
+                "".join(f"# bb line {i}\n" for i in range(1, 30)), encoding="utf-8"
+            )
+            relay_dir = root / "web_relay"
+            collab_dir = root / "collab"
+
+            # 1) Loop A Hop 2 must prioritize explicit NEEDS_CONTEXT line ranges over Hop 1 hints
+            t1 = web_relay_store.create_task(prompt="init", relay_id="r-slice", collab_managed=True, base_dir=relay_dir)
+            web_relay_store.update_task(
+                t1["task_id"],
+                {
+                    "status": "completed",
+                    "conversation_id": "c1",
+                    "request_id": "rq1",
+                    "response_id": "rs1",
+                    "display_text": "NEEDS_CONTEXT: src/frostbyte/hook.py:29-33, src/frostbyte/collab_blackboard.py:1-10",
+                    "text": "NEEDS_CONTEXT: src/frostbyte/hook.py:29-33, src/frostbyte/collab_blackboard.py:1-10",
+                },
+                base_dir=relay_dir,
+            )
+            hop2_prompts: list[str] = []
+
+            def _fake_hop2(**kw: Any) -> dict[str, Any]:
+                hop2_prompts.append(str(kw.get("prompt") or ""))
+                t2 = web_relay_store.create_task(prompt=hop2_prompts[-1], relay_id="r-slice", base_dir=relay_dir)
+                web_relay_store.update_task(
+                    t2["task_id"],
+                    {"status": "completed", "display_text": "LGTM: verified slices.", "text": "LGTM: verified slices."},
+                    base_dir=relay_dir,
+                )
+                return t2
+
+            with patch.object(web_relay_client, "start_background_turn", side_effect=_fake_hop2):
+                smart_router.run_collab_job(
+                    {
+                        "session_key": "sess-slice",
+                        "purpose": "qa",
+                        "prompt": "inspect hook.py and smart_router.py",
+                        "hints": ["src/frostbyte/smart_router.py", "src/frostbyte/hook.py"],
+                        "relay_id": "r-slice",
+                        "task_id": t1["task_id"],
+                        "max_hops": 2,
+                        "collab_managed": True,
+                        "collab_dir": str(collab_dir),
+                        "relay_dir": str(relay_dir),
+                        "cwd": str(ws),
+                    }
+                )
+            self.assertEqual(len(hop2_prompts), 1)
+            self.assertIn("L30: def important_mid_fn():", hop2_prompts[0])
+            self.assertIn("### File: src/frostbyte/collab_blackboard.py:1-10", hop2_prompts[0])
+            self.assertNotIn("### File: src/frostbyte/smart_router.py", hop2_prompts[0])
+
+            # 2) Closed-loop Consensus: FIX_NEEDED -> PostInvocation force_continue -> test -> LGTM -> approved -> edit resets
+            sess = "sess-cons"
+            collab_blackboard.update_blackboard(
+                sess,
+                {
+                    "last_route": "tools",
+                    "requires_post_review": True,
+                    "consensus": "pending",
+                    "goal_summary": "fix bug",
+                },
+                base_dir=collab_dir,
+            )
+            t_rej = web_relay_store.create_task(prompt="rev1", relay_id=f"{sess}__collab", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_rej["task_id"],
+                {
+                    "status": "completed",
+                    "display_text": "FIX_NEEDED: Missing boundary check in hook.py:30.",
+                    "text": "FIX_NEEDED: Missing boundary check in hook.py:30.",
+                },
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": sess,
+                    "purpose": "post_fix_review",
+                    "prompt": "rev1",
+                    "diff_hash": "hash1",
+                    "review_round": 1,
+                    "relay_id": f"{sess}__collab",
+                    "task_id": t_rej["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                    "cwd": str(ws),
+                }
+            )
+            b_rej = collab_blackboard.load_blackboard(sess, base_dir=collab_dir)
+            self.assertEqual(b_rej["consensus"], "rejected")
+            self.assertEqual(b_rej["approved_diff_hash"], "")
+            self.assertEqual(b_rej["review_round"], 1)
+
+            cfg = Config(data_dir=root / "data")
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                gate_out = hook.handle_post_invocation(
+                    {
+                        "conversationId": sess,
+                        "modelResponse": {"parts": [{"text": "Selesai memperbaiki semuanya."}]},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(gate_out.get("terminationBehavior"), "force_continue")
+                self.assertIn("FIX_NEEDED", gate_out["injectSteps"][0]["userMessage"]["items"][0]["text"])
+
+                # Record test evidence via PreToolUse run_command
+                hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sess,
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python -m pytest -q"}},
+                    },
+                    config=cfg,
+                )
+
+            b_test = collab_blackboard.load_blackboard(sess, base_dir=collab_dir)
+            self.assertIn("pytest", (b_test.get("last_test_summary") or {}).get("command", ""))
+
+            # Round 2 LGTM approves diff_hash="hash2" and allows clean stop
+            t_ok = web_relay_store.create_task(prompt="rev2", relay_id=f"{sess}__collab", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_ok["task_id"],
+                {"status": "completed", "display_text": "LGTM: Boundary check and pytest verified.", "text": "LGTM: Boundary check and pytest verified."},
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": sess,
+                    "purpose": "post_fix_review",
+                    "prompt": "rev2",
+                    "diff_hash": "hash2",
+                    "review_round": 2,
+                    "relay_id": f"{sess}__collab",
+                    "task_id": t_ok["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                    "cwd": str(ws),
+                }
+            )
+            b_ok = collab_blackboard.load_blackboard(sess, base_dir=collab_dir)
+            self.assertEqual(b_ok["consensus"], "approved")
+            self.assertEqual(b_ok["approved_diff_hash"], "hash2")
+            self.assertEqual(b_ok["review_round"], 2)
+
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                stop_ok = hook.handle_post_invocation(
+                    {
+                        "conversationId": sess,
+                        "modelResponse": {"parts": [{"text": "Semua terverifikasi dan disetujui."}]},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(stop_ok, {})
+
+                # Subsequent edit invalidates prior approval back to pending
+                hook._record_session_edit_guard(cfg, sess)
+            b_reset = collab_blackboard.load_blackboard(sess, base_dir=collab_dir)
+            self.assertEqual(b_reset["consensus"], "pending")
+            self.assertEqual(b_reset["approved_diff_hash"], "")
+
+            # Legacy blackboard JSON lacking consensus keys + invalid status fallback
+            legacy_path = collab_dir / "legacy-sess.json"
+            legacy_path.write_text('{"session_key": "legacy-sess", "goal_summary": "old", "review_round": null}\n', encoding="utf-8")
+            b_legacy = collab_blackboard.load_blackboard("legacy-sess", base_dir=collab_dir)
+            self.assertEqual(b_legacy["consensus"], "none")
+            self.assertEqual(b_legacy["review_round"], 0)
+            self.assertEqual(b_legacy["last_test_summary"], {})
+            b_invalid = collab_blackboard.set_consensus_state("legacy-sess", consensus="bogus", base_dir=collab_dir)
+            self.assertEqual(b_invalid["consensus"], "none")
+
+            # Rejection increments review_round, approval keeps rework count intact, and PostInvocation gates by gate_retries even if review_round > 2
+            collab_blackboard.update_blackboard(
+                "sess-rr",
+                {"last_route": "tools", "requires_post_review": True, "consensus": "pending", "review_round": 0},
+                base_dir=collab_dir,
+            )
+            t_rr_ok = web_relay_store.create_task(prompt="rr1", relay_id="sess-rr__collab", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_rr_ok["task_id"],
+                {"status": "completed", "display_text": "LGTM: clean.", "text": "LGTM: clean."},
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": "sess-rr",
+                    "purpose": "post_fix_review",
+                    "prompt": "rr1",
+                    "diff_hash": "h1",
+                    "relay_id": "sess-rr__collab",
+                    "task_id": t_rr_ok["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                }
+            )
+            self.assertEqual(collab_blackboard.load_blackboard("sess-rr", base_dir=collab_dir)["review_round"], 0)
+
+            collab_blackboard.update_blackboard("sess-rr", {"review_round": 4, "consensus": "rejected", "signoff_note": "FIX_NEEDED: x"}, base_dir=collab_dir)
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                gate_hi = hook.handle_post_invocation(
+                    {"conversationId": "sess-rr", "modelResponse": {"parts": [{"text": "Done."}]}},
+                    config=cfg,
+                )
+            self.assertEqual(gate_hi.get("terminationBehavior"), "force_continue")
+
+            # Worker failure/timeout clears last_review_diff_hash and sets consensus="error" without escalation_flag
+            collab_blackboard.update_blackboard(
+                "sess-err",
+                {"last_review_diff_hash": "hash-locked", "consensus": "pending"},
+                base_dir=collab_dir,
+            )
+            t_err = web_relay_store.create_task(prompt="rev-err", relay_id="sess-err__collab", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_err["task_id"],
+                {"status": "failed", "errors": [{"message": "timeout"}]},
+                base_dir=relay_dir,
+            )
+            res_err = smart_router.run_collab_job(
+                {
+                    "session_key": "sess-err",
+                    "purpose": "post_fix_review",
+                    "prompt": "rev-err",
+                    "diff_hash": "hash-locked",
+                    "relay_id": "sess-err__collab",
+                    "task_id": t_err["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                }
+            )
+            self.assertFalse(res_err["ok"])
+            b_err = collab_blackboard.load_blackboard("sess-err", base_dir=collab_dir)
+            self.assertEqual(b_err["consensus"], "error")
+            self.assertEqual(b_err["last_review_diff_hash"], "")
+            self.assertFalse(b_err["escalation_flag"])
+
+            # Ambiguous post_fix_review reply (no LGTM:/FIX_NEEDED:) stays pending
+            t_amb = web_relay_store.create_task(prompt="rev-amb", relay_id="sess-amb__collab", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_amb["task_id"],
+                {"status": "completed", "display_text": "Looks interesting, maybe check imports.", "text": "Looks interesting, maybe check imports."},
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": "sess-amb",
+                    "purpose": "post_fix_review",
+                    "prompt": "rev-amb",
+                    "diff_hash": "hash-amb",
+                    "relay_id": "sess-amb__collab",
+                    "task_id": t_amb["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                }
+            )
+            self.assertEqual(collab_blackboard.load_blackboard("sess-amb", base_dir=collab_dir)["consensus"], "pending")
+
+            # MITM STOP bypasses 45s cooldown for new unapproved diff_hash, but respects review_round >= 2
+            import time as _time
+            from frostbyte import mitm_pipeline
+            mitm_dir = root / "mitm"
+            mitm_dir.mkdir(exist_ok=True)
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=relay_dir,
+            )
+            pipe2 = mitm_pipeline.MitmPipeline(mitm_dir=mitm_dir)
+            collab_blackboard.update_blackboard(
+                "sess-cd",
+                {
+                    "last_route": "tools",
+                    "goal_summary": "quick edit",
+                    "workspace_cwd": str(ws),
+                    "baseline_diff_hash": "",
+                    "last_review_diff_hash": "old-diff",
+                    "approved_diff_hash": "",
+                    "last_review_at": _time.time() - 5.0,
+                    "review_round": 1,
+                },
+                base_dir=collab_dir,
+            )
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="fresh-diff-2"),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/x b/x\n+y", ["x.py"])),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_stop_rev,
+            ):
+                pipe2._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "dead01",
+                        "collab_session_id": "sess-cd",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "reasoning",
+                        "finish_reason": "STOP",
+                        "has_function_call": False,
+                    }
+                )
+                m_stop_rev.assert_called_once()
+
+                collab_blackboard.update_blackboard("sess-cd", {"review_round": 2, "last_review_diff_hash": "other"}, base_dir=collab_dir)
+                m_stop_rev.reset_mock()
+                pipe2._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "dead01",
+                        "collab_session_id": "sess-cd",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "reasoning",
+                        "finish_reason": "STOP",
+                        "has_function_call": False,
+                    }
+                )
+                m_stop_rev.assert_not_called()
+
+            # web_relay -> NEEDS_LOCAL_TOOLS handoff promotes last_route='tools' & requires_post_review=True so Stage-2 runs;
+            # and starting a new goal resets review_round=0 across all routes
+            collab_blackboard.update_blackboard(
+                "sess-handoff",
+                {"last_route": "web_relay", "requires_post_review": False, "consensus": "none", "review_round": 2, "goal_summary": "old goal"},
+                base_dir=collab_dir,
+            )
+            t_ho = web_relay_store.create_task(prompt="qa", relay_id="sess-handoff", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_ho["task_id"],
+                {"status": "completed", "display_text": "NEEDS_LOCAL_TOOLS: edit hook.py", "text": "NEEDS_LOCAL_TOOLS: edit hook.py"},
+                base_dir=relay_dir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": "sess-handoff",
+                    "purpose": "qa",
+                    "prompt": "qa",
+                    "relay_id": "sess-handoff",
+                    "task_id": t_ho["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(collab_dir),
+                    "relay_dir": str(relay_dir),
+                }
+            )
+            b_ho = collab_blackboard.load_blackboard("sess-handoff", base_dir=collab_dir)
+            self.assertEqual(b_ho["last_route"], "tools")
+            self.assertTrue(b_ho["requires_post_review"])
+            self.assertEqual(b_ho["consensus"], "pending")
+
+            # pack_collab_brief includes explicit consensus= and round=
+            collab_blackboard.update_blackboard(
+                "sess-handoff",
+                {"last_exec_summary": {"files_changed": ["a.py"], "diff_hash": "d1", "review_triggered": True, "updated_at_iso": "2026-12-14T00:00:00Z"}},
+                base_dir=collab_dir,
+            )
+            brief_ho = smart_router.pack_collab_brief(session_key="sess-handoff", collab_dir=collab_dir, include_logs=True)
+            self.assertIn("consensus=pending", brief_ho)
+            self.assertIn("round=2", brief_ho)
+
+            # _record_session_edit_guard promotes web_relay -> tools & requires_post_review=True on file edit
+            collab_blackboard.update_blackboard(
+                "sess-edit-prom",
+                {"last_route": "web_relay", "requires_post_review": False, "consensus": "none"},
+                base_dir=collab_dir,
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                hook._record_session_edit_guard(cfg, "sess-edit-prom")
+            b_prom = collab_blackboard.load_blackboard("sess-edit-prom", base_dir=collab_dir)
+            self.assertEqual(b_prom["last_route"], "tools")
+            self.assertTrue(b_prom["requires_post_review"])
+            self.assertEqual(b_prom["consensus"], "pending")
+
+            # New goal via web_relay resets review_round=0 so subsequent task is never locked out of Stage-2 review
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                with patch.object(
+                    smart_router,
+                    "classify_prompt_hybrid",
+                    return_value={
+                        "route": "web_relay",
+                        "reason": "qa",
+                        "web_model": "fast",
+                        "effort": "low",
+                        "relay_topic": "",
+                        "needs_project_overview": False,
+                        "needs_local_context": False,
+                        "needs_runtime_brief": False,
+                        "needs_git_diff": False,
+                        "target_hints": [],
+                        "plan_prespin": False,
+                        "requires_post_review": False,
+                        "router_source": "helper_llm",
+                        "router_model": "gemini-3.5-flash-lite",
+                        "helper_error": "",
+                        "router_ms": 5,
+                    },
+                ):
+                    hook.handle_pre_invocation(
+                        {"conversationId": "sess-handoff", "invocationNum": 0, "lastUserInput": "tugas baru berbeda"},
+                        config=cfg,
+                    )
+            b_new = collab_blackboard.load_blackboard("sess-handoff", base_dir=collab_dir)
+            self.assertEqual(b_new["review_round"], 0)
+            self.assertEqual(b_new["last_review_diff_hash"], "")
+
+            # SYSTEM turn (e.g. post-compaction / background pytest result) with scrolled user_step must NOT re-dispatch web_relay
+            tr_file = ws / "transcript.jsonl"
+            tr_lines = [json.dumps({"step_index": 10, "source": "USER_EXPLICIT", "content": "<USER_REQUEST>audit sistem</USER_REQUEST>"})]
+            tr_lines.extend(json.dumps({"step_index": 11 + i, "source": "MODEL", "content": "tool step"}) for i in range(45))
+            tr_lines.append(json.dumps({"step_index": 99, "source": "SYSTEM", "content": "<SYSTEM_MESSAGE>[Message] task finished</SYSTEM_MESSAGE>"}))
+            tr_lines.append(json.dumps({"step_index": 100, "source": "MODEL", "content": ""}))
+            tr_file.write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+            collab_blackboard.update_blackboard("sess-sys-resume", {"last_user_step": "5", "goal_summary": "older goal", "last_route": "tools"}, base_dir=collab_dir)
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                with patch.object(smart_router, "classify_prompt_hybrid") as m_cls:
+                    out_sys = hook.handle_pre_invocation(
+                        {"conversationId": "sess-sys-resume", "invocationNum": 0, "lastUserInput": "audit sistem", "transcriptPath": str(tr_file)},
+                        config=cfg,
+                    )
+            m_cls.assert_not_called()
+            self.assertEqual(out_sys, {})
+
+            # Fresh USER_EXPLICIT turn followed only by empty MODEL placeholder MUST classify normally
+            tr_fresh = ws / "transcript_fresh.jsonl"
+            tr_fresh.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 100, "source": "MODEL", "content": "old answer"}),
+                    json.dumps({"step_index": 101, "source": "USER_EXPLICIT", "content": "<USER_REQUEST>pertanyaan baru</USER_REQUEST>"}),
+                    json.dumps({"step_index": 102, "source": "MODEL", "content": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}):
+                with patch.object(
+                    smart_router,
+                    "classify_prompt_hybrid",
+                    return_value={"route": "tools", "reason": "ok", "web_model": "fast", "effort": "low", "relay_topic": "", "needs_project_overview": False, "needs_local_context": False, "needs_runtime_brief": False, "needs_git_diff": False, "target_hints": [], "plan_prespin": False, "requires_post_review": False, "router_source": "helper_llm", "router_model": "gemini-3.5-flash-lite", "helper_error": "", "router_ms": 2},
+                ) as m_fresh:
+                    hook.handle_pre_invocation(
+                        {"conversationId": "sess-sys-resume", "invocationNum": 0, "lastUserInput": "pertanyaan baru", "transcriptPath": str(tr_fresh)},
+                        config=cfg,
+                    )
+            m_fresh.assert_called_once()
+
+            # Atomic try_claim_post_fix_review allows only 1 of concurrent callers for the same diff_hash
+            claim_results: list[bool] = []
+            claim_lock = threading.Lock()
+
+            def _try_claim() -> None:
+                res_c = collab_blackboard.try_claim_post_fix_review(
+                    "sess-atomic-claim",
+                    diff_hash="hash_same_1",
+                    cooldown_sec=90.0,
+                    files_changed=["src/frostbyte/hook.py"],
+                    base_dir=collab_dir,
+                )
+                with claim_lock:
+                    claim_results.append(res_c)
+
+            workers = [threading.Thread(target=_try_claim) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(timeout=5.0)
+            self.assertEqual(claim_results.count(True), 1)
+            self.assertEqual(claim_results.count(False), 3)
+
+    def test_workspace_relay_scoping_seen_files_helper_reader_and_consensus_wait(self) -> None:
+        import os
+        from frostbyte import dashboard, hook
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace_x"
+            src_dir = ws / "src"
+            src_dir.mkdir(parents=True)
+            mod_file = src_dir / "engine.py"
+            mod_file.write_text("def run_engine():\n    return 42\n", encoding="utf-8")
+            relay_dir = root / "web_relay"
+            collab_dir = root / "collab"
+            mitm_dir = root / "mitm"
+            mitm_dir.mkdir(parents=True)
+
+            # 1) Different IDE sessions in the SAME workspace share 1 workspace relay_id
+            rid1 = smart_router.build_collab_relay_id("ide-sess-1", workspace_cwd=ws)
+            rid2 = smart_router.build_collab_relay_id("ide-sess-2", workspace_cwd=ws)
+            self.assertTrue(rid1.startswith("ws_"))
+            self.assertEqual(rid1, rid2)
+
+            # 2) Unchanged files in active conversation are skipped by filter_unseen_or_changed_hints
+            fps = smart_router.collect_file_fingerprints(["src/engine.py"], cwd=ws)
+            web_relay_store.save_relay(rid1, {"conversation_id": "c_active_1"}, base_dir=relay_dir)
+            web_relay_store.mark_relay_seen_files(rid1, fps, workspace_path=str(ws), base_dir=relay_dir)
+            to_pack, already_seen = smart_router.filter_unseen_or_changed_hints(
+                ["src/engine.py", "src/engine.py:1-2"],
+                cwd=ws,
+                relay_id=rid1,
+                relay_dir=relay_dir,
+            )
+            self.assertEqual(already_seen, ["src/engine.py"])
+            self.assertEqual(to_pack, ["src/engine.py:1-2"])
+            # After modifying the file, it is marked for re-packing
+            mod_file.write_text("def run_engine():\n    return 99\n", encoding="utf-8")
+            to_pack_mod, already_mod = smart_router.filter_unseen_or_changed_hints(
+                ["src/engine.py"], cwd=ws, relay_id=rid1, relay_dir=relay_dir
+            )
+            self.assertEqual(to_pack_mod, ["src/engine.py"])
+            self.assertEqual(already_mod, [])
+
+            # 3) Helper LLM (gemini-3.5-flash*) resolves ambiguous NEEDS_CONTEXT requests for Web Gemini
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"targets": ["src/engine.py:1-2"], "reason": "matched engine"},
+            ) as helper_mock:
+                ctx_blk, added, _, used_helper = smart_router.resolve_needs_context_with_helper(
+                    "NEEDS_CONTEXT: file yang menjalankan engine utama",
+                    cwd=ws,
+                    mitm_dir=mitm_dir,
+                )
+                self.assertTrue(used_helper)
+                self.assertEqual(added, ["src/engine.py"])
+                self.assertIn("return 99", ctx_blk)
+                self.assertEqual(helper_mock.call_count, 1)
+
+            # 4) Consensus gate forces wait once when Stage-2 post_fix_review is still running
+            sess_wait = "sess-wait-rev"
+            web_relay_store.save_state({"logged_in": True, "auto_route": True}, base_dir=relay_dir)
+            t_run = web_relay_store.create_task(
+                prompt="review", model="fast", relay_id=rid1, base_dir=relay_dir
+            )
+            collab_blackboard.set_pending_web_task(
+                sess_wait,
+                task_id=t_run["task_id"],
+                purpose="post_fix_review",
+                model="fast",
+                relay_id=rid1,
+                status="running",
+                base_dir=collab_dir,
+            )
+            collab_blackboard.update_blackboard(
+                sess_wait,
+                {
+                    "last_route": "tools",
+                    "requires_post_review": True,
+                    "consensus": "pending",
+                },
+                base_dir=collab_dir,
+            )
+            cfg = Config(data_dir=root, anti_stall_hook=True, anti_stall_max_retries=1)
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}), \
+                 patch("frostbyte.web_relay_client.wait_for_task", return_value={"task_id": t_run["task_id"], "status": "running"}):
+                gate_wait = hook.handle_post_invocation(
+                    {"conversationId": sess_wait, "modelResponse": {"parts": [{"text": "Selesai edit."}]}},
+                    config=cfg,
+                )
+                self.assertEqual(gate_wait.get("terminationBehavior"), "force_continue")
+                self.assertIn("REVIEW_IN_PROGRESS", gate_wait["injectSteps"][0]["userMessage"]["items"][0]["text"])
+
+            # 5) Dashboard dispatch deduplication within 2.5s window
+            tid_a = dashboard._dedup_collab_dispatch(rid1, "plan", "cek arsitektur")
+            self.assertEqual(tid_a, "")
+            dashboard._remember_collab_dispatch(rid1, "plan", "cek arsitektur", "task_abc12345")
+            self.assertEqual(dashboard._dedup_collab_dispatch(rid1, "plan", "cek arsitektur"), "task_abc12345")
+
+            # 6) Bare-filename NEEDS_CONTEXT invokes Helper LLM + AST Symbol Index instead of Line-1 imports
+            router_mod = src_dir / "router_mod.py"
+            lines_mod = [f"import os as _unused_{i}\n" for i in range(45)]
+            lines_mod.extend([
+                "def target_relay_router(ws_cwd):\n",
+                "    return f'ws_{ws_cwd}'\n",
+            ])
+            router_mod.write_text("".join(lines_mod), encoding="utf-8")
+
+            seen_helper_prompts: list[str] = []
+
+            def _fake_helper_ctx(p_txt: str, **kwargs: Any) -> dict[str, Any]:
+                seen_helper_prompts.append(p_txt)
+                return {"targets": ["src/router_mod.py:target_relay_router"], "reason": "symbol match"}
+
+            with patch.object(smart_router, "call_helper_llm_json", side_effect=_fake_helper_ctx):
+                blk_sym, added_sym, _, used_h = smart_router.resolve_needs_context_with_helper(
+                    "NEEDS_CONTEXT: src/router_mod.py",
+                    cwd=ws,
+                    mitm_dir=mitm_dir,
+                    prompt_context="cek target_relay_router",
+                )
+            self.assertTrue(used_h)
+            self.assertEqual(added_sym, ["src/router_mod.py"])
+            self.assertIn("target_relay_router", blk_sym)
+            self.assertNotIn("_unused_0", blk_sym)
+            self.assertTrue(seen_helper_prompts)
+            self.assertIn("Symbol & Match Index", seen_helper_prompts[0])
+            self.assertIn("target_relay_router:L46-47", seen_helper_prompts[0])
+
+            # 7) Multi-line NEEDS_CONTEXT with partial path (`pkg/a.py:1-2` -> `src/pkg/a.py`) + missing guessed file triggers Helper
+            pkg_sub = src_dir / "frostbyte"
+            pkg_sub.mkdir(exist_ok=True)
+            (pkg_sub / "web_relay_store.py").write_text("def load_relay():\n    return {}\n", encoding="utf-8")
+            (pkg_sub / "web_relay_client.py").write_text("def stream_gemini_turn():\n    return {'ok': True}\n", encoding="utf-8")
+            multi_req = (
+                "NEEDS_CONTEXT: frostbyte/web_relay_store.py:1-2\n"
+                "NEEDS_CONTEXT: frostbyte/web_relay.py:1-20"
+            )
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"targets": ["src/frostbyte/web_relay_client.py:1-2"], "reason": "real relay client"},
+            ) as m_multi:
+                blk_m, added_m, _, used_hm = smart_router.resolve_needs_context_with_helper(
+                    multi_req,
+                    cwd=ws,
+                    mitm_dir=mitm_dir,
+                )
+            self.assertTrue(used_hm)
+            self.assertEqual(m_multi.call_count, 1)
+            self.assertIn("src/frostbyte/web_relay_store.py", added_m)
+            self.assertIn("src/frostbyte/web_relay_client.py", added_m)
+            self.assertIn("def load_relay", blk_m)
+            self.assertIn("def stream_gemini_turn", blk_m)
+
+            # 8) Helper prompt explicitly discloses already-packed & unresolved paths and skips redundant file re-packing
+            seen_prompts_8: list[str] = []
+
+            def _fake_helper_dedup(p_txt: str, **kwargs: Any) -> dict[str, Any]:
+                seen_prompts_8.append(p_txt)
+                return {
+                    "targets": [
+                        "src/frostbyte/web_relay_store.py:1-2",
+                        "src/frostbyte/web_relay_client.py:1-2",
+                    ],
+                    "reason": "skip duplicate store, add real client",
+                }
+
+            with patch.object(smart_router, "call_helper_llm_json", side_effect=_fake_helper_dedup):
+                blk_d, added_d, _, used_hd = smart_router.resolve_needs_context_with_helper(
+                    multi_req,
+                    cwd=ws,
+                    mitm_dir=mitm_dir,
+                )
+            self.assertTrue(used_hd)
+            self.assertIn("Already packed files", seen_prompts_8[0])
+            self.assertIn("src/frostbyte/web_relay_store.py", seen_prompts_8[0])
+            self.assertIn("Unresolved requested paths", seen_prompts_8[0])
+            self.assertIn("frostbyte/web_relay.py:1-20", seen_prompts_8[0])
+            self.assertEqual(blk_d.count("### File: src/frostbyte/web_relay_store.py"), 1)
+            self.assertIn("### File: src/frostbyte/web_relay_client.py", blk_d)
+            self.assertEqual(added_d, ["src/frostbyte/web_relay_store.py", "src/frostbyte/web_relay_client.py"])
+
+    def test_hard_tool_call_dedup_and_no_diff_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                data_dir=root / "data",
+                guard_tool_loops=True,
+                guard_max_no_diff_turns=3,
+            )
+            sid = "conv-dedup-circuit-1"
+
+            # 1) Back-to-back identical tool call is blocked immediately
+            p1 = {
+                "hookEventName": "PreToolUse",
+                "conversationId": sid,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }
+            self.assertEqual(process_hook_payload(p1, config=cfg)["decision"], "allow")
+            d2 = process_hook_payload(p1, config=cfg)
+            self.assertEqual(d2["decision"], "deny")
+            self.assertIn("consecutive identical tool call", d2["reason"].lower())
+
+            # Exempt polling tool (command_status) can be called back-to-back
+            poll = {
+                "hookEventName": "PreToolUse",
+                "conversationId": sid,
+                "toolCall": {"name": "command_status", "args": {"CommandId": "cmd-1"}},
+            }
+            self.assertEqual(process_hook_payload(poll, config=cfg)["decision"], "allow")
+            self.assertEqual(process_hook_payload(poll, config=cfg)["decision"], "allow")
+
+            # 2) Circuit breaker caps consecutive tool turns when working tree diff is unchanged
+            sid2 = "conv-circuit-diff-2"
+            with patch.object(smart_router, "compute_git_diff_hash", return_value="hash-unchanged"):
+                for idx in range(3):
+                    req = {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid2,
+                        "cwd": str(root),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo step-{idx}"}},
+                    }
+                    self.assertEqual(process_hook_payload(req, config=cfg)["decision"], "allow")
+                req_over = {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": sid2,
+                    "cwd": str(root),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "echo step-3"}},
+                }
+                d_over = process_hook_payload(req_over, config=cfg)
+                self.assertEqual(d_over["decision"], "deny")
+                self.assertIn("circuit breaker", d_over["reason"].lower())
+
+            # Diff hash mutation resets the counter
+            with patch.object(smart_router, "compute_git_diff_hash", return_value="hash-mutated"):
+                req_new = {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": sid2,
+                    "cwd": str(root),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "echo step-4"}},
+                }
+                self.assertEqual(process_hook_payload(req_new, config=cfg)["decision"], "allow")
+
+    def test_mid_task_peer_check_dedup_on_same_diff_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mitm_dir = root / "mitm"
+            collab_dir = root / "collab"
+            relay_dir = root / "web_relay"
+            ws = root / "ws"
+            ws.mkdir()
+            sid = "conv-peer-dedup-1"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "last_route": "tools",
+                    "workspace_cwd": str(ws),
+                    "goal_summary": "Fix loop",
+                    "tools_turn_count": 3,
+                    "last_peer_check_turn": 0,
+                    "last_peer_check_at": 0.0,
+                    "last_peer_check_diff_hash": "diff-abc",
+                },
+                base_dir=collab_dir,
+            )
+            web_relay_store.save_state({"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=relay_dir)
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            entry = {
+                "session_id": sid,
+                "collab_session_id": sid,
+                "turn_kind": "routine_tool",
+                "has_function_call": True,
+                "thoughts_tokens": 100,
+                "output_tokens": 200,
+            }
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="diff-abc"),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/x b/x", ["x.py"])),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_trig,
+            ):
+                pipe._maybe_trigger_collab_watchdog(entry)
+                self.assertEqual(m_trig.call_count, 0)
+
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="diff-xyz"),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/x b/x", ["x.py"])),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_trig2,
+            ):
+                pipe._maybe_trigger_collab_watchdog(entry)
+                self.assertEqual(m_trig2.call_count, 1)
+                board_after = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+                self.assertEqual(board_after["last_peer_check_diff_hash"], "diff-xyz")
+
+    def test_task_aware_auto_compaction_guard_and_state_preservation(self) -> None:
+        # 1) User turn boundary check
+        mid_tool_contents = [
+            {"role": "user", "parts": [{"text": "Do task"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"ok": True}}}]},
+        ]
+        user_turn_contents = [
+            {"role": "user", "parts": [{"text": "Do task"}]},
+            {"role": "model", "parts": [{"text": "Done."}]},
+            {"role": "user", "parts": [{"text": "Next step?"}]},
+        ]
+        self.assertFalse(MitmPipeline._is_user_turn_boundary(mid_tool_contents))
+        self.assertTrue(MitmPipeline._is_user_turn_boundary(user_turn_contents))
+
+        # 2) Active state injection preserves goal, modified files, and blackboard status
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mitm_dir = root / "mitm"
+            collab_dir = root / "collab"
+            sid = "conv-compact-state-1"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "Implement task-aware compaction guard",
+                    "modified_files": ["src/frostbyte/mitm_pipeline.py", "src/frostbyte/hook.py"],
+                    "consensus": "pending",
+                    "review_round": 1,
+                    "last_route": "tools",
+                    "requires_post_review": True,
+                },
+                base_dir=collab_dir,
+            )
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            compacted = [
+                {"role": "user", "parts": [{"text": "[COMPACTED SUMMARY]\nPrevious turns."}]},
+                {"role": "model", "parts": [{"text": "Understood."}]},
+            ]
+            with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                pipe._inject_active_state_into_compacted_contents(compacted, collab_sid=sid)
+            txt = compacted[0]["parts"][0]["text"]
+            self.assertIn("[FrostByte Active Task State]", txt)
+            self.assertIn("Goal: Implement task-aware compaction guard", txt)
+            self.assertIn("Modified Files: src/frostbyte/mitm_pipeline.py, src/frostbyte/hook.py", txt)
+            self.assertIn("consensus=pending", txt)
+            self.assertIn("review_round=1", txt)
+
+            # 3) Active pending_web_task defers auto-compaction even at a user turn boundary
+            collab_blackboard.set_pending_web_task(
+                sid,
+                task_id="wt-running-1",
+                purpose="post_fix_review",
+                status="running",
+                base_dir=collab_dir,
+            )
+            with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                self.assertTrue(pipe._has_active_pending_web_task(collab_sid=sid))
+            collab_blackboard.clear_pending_web_task(sid, base_dir=collab_dir)
+            with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                self.assertFalse(pipe._has_active_pending_web_task(collab_sid=sid))
+
+    def test_lgtm_terminal_gate_blocks_peer_check_and_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mitm_dir = root / "mitm"
+            collab_dir = root / "collab"
+            relay_dir = root / "web_relay"
+            ws = root / "ws"
+            ws.mkdir()
+            sid = "conv-lgtm-gate-1"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "last_route": "tools",
+                    "workspace_cwd": str(ws),
+                    "goal_summary": "Terminal gate test",
+                    "tools_turn_count": 6,
+                    "last_peer_check_turn": 0,
+                    "last_peer_check_at": 0.0,
+                    "consensus": "approved",
+                    "approved_diff_hash": "diff-approved-1",
+                    "task_active": True,
+                },
+                base_dir=collab_dir,
+            )
+            web_relay_store.save_state({"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=relay_dir)
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            entry = {
+                "session_id": sid,
+                "collab_session_id": sid,
+                "turn_kind": "routine_tool",
+                "has_function_call": True,
+                "thoughts_tokens": 100,
+                "output_tokens": 200,
+            }
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="diff-approved-1"),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/x b/x", ["x.py"])),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_trig,
+            ):
+                pipe._maybe_trigger_collab_watchdog(entry)
+                self.assertEqual(m_trig.call_count, 0)
+
+            cfg = Config(data_dir=root / "data", guard_tool_loops=True, guard_max_no_diff_turns=4)
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="diff-approved-1"),
+            ):
+                res = process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "cwd": str(ws),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+                    },
+                    config=cfg,
+                )
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("lgtm approved", res["reason"].lower())
+
+    def test_max_web_model_cap_hydrogen_thinking_high(self) -> None:
+        capped_state = {
+            "max_web_model": "fast",
+            "max_web_effort": "high",
+            "available_models": [
+                {"id": "1", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+                {"id": "2", "name": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+            ],
+        }
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Analisis root cause race condition deadlock", preferred_model="smart", state=capped_state),
+            ("fast", "high"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Bandingkan arsitektur MQTT vs CoAP", preferred_model="pro", state=capped_state),
+            ("fast", "high"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Jalankan smoke test pytest", preferred_model="smart", state=capped_state),
+            ("fast", "low"),
+        )
 
 
 if __name__ == "__main__":

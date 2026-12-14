@@ -142,6 +142,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also terminate launched Antigravity IDE when supervisor exits",
     )
+    p_serve.add_argument(
+        "--auto-cdp-login",
+        action="store_true",
+        help="Automatically check/trigger Gemini Web CDP login on startup & periodic expiry",
+    )
+    p_serve.add_argument(
+        "--cdp-refresh-minutes",
+        type=float,
+        default=5.0,
+        help="Periodic Web Relay session keepalive/refresh interval in minutes (0 to disable, default: 5.0)",
+    )
 
     p_checks = sub.add_parser("checks", help="Run independent commands concurrently with <=8.8 KB cap")
     p_checks.add_argument("commands", nargs="+", help="Commands to run concurrently")
@@ -201,6 +212,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp", help="Run FrostByte stdio JSON-RPC 2.0 MCP server")
 
     p_wlogin = sub.add_parser("web-login", help="Open Chromium CDP browser to sign into Gemini Web Relay")
+    p_wlogin.add_argument("--account", default="", help="Web Relay account ID (default: active account)")
     p_wlogin.add_argument("--authuser", default="0", help="Google authuser index (default: 0)")
     p_wlogin.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds (default: 180)")
 
@@ -545,6 +557,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.subcommand == "serve":
+        env_cdp = (os.environ.get("FROSTBYTE_AUTO_CDP_LOGIN") or "").strip().lower() in {"1", "true", "yes", "on"}
+        env_int = (os.environ.get("FROSTBYTE_CDP_REFRESH_MINUTES") or "").strip()
+        refresh_mins = float(args.cdp_refresh_minutes)
+        if env_int:
+            try:
+                refresh_mins = max(0.0, float(env_int))
+            except ValueError:
+                pass
         return run_supervisor(
             cfg,
             host=args.host,
@@ -553,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
             open_browser=not args.no_open,
             launch_ide=args.launch_ide,
             kill_ide_on_exit=args.kill_ide_on_exit,
+            auto_cdp_login=bool(args.auto_cdp_login or env_cdp),
+            cdp_refresh_minutes=refresh_mins,
         )
 
     if args.subcommand == "ctx-index":
@@ -735,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
             res = web_relay_cdp.login_via_browser_blocking(
                 authuser=str(args.authuser or "0"),
                 timeout_seconds=float(args.timeout),
+                account_id=(str(args.account).strip() or None),
                 base_dir=rdir,
             )
         except FileNotFoundError as exc:

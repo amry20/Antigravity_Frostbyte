@@ -81,8 +81,20 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "tools_turn_count": 0,
         "last_peer_check_at": 0.0,
         "last_peer_check_turn": 0,
+        "last_peer_check_diff_hash": "",
+        "no_diff_tool_turns": 0,
+        "last_observed_diff_hash": "",
+        "task_active": False,
+        "modified_files": [],
         "escalation_flag": False,
         "last_escalation_reason": "",
+        "consensus": "none",
+        "approved_diff_hash": "",
+        "review_round": 0,
+        "signoff_note": "",
+        "signoff_model": "",
+        "signoff_task_id": "",
+        "last_test_summary": {},
     }
 
 
@@ -132,6 +144,15 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
         return _empty_board(sk)
     merged = {**_empty_board(sk), **raw, "session_key": sk}
     merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=time.time())
+    merged["review_round"] = max(0, int(merged.get("review_round") or 0))
+    if str(merged.get("consensus") or "none").lower() not in ("none", "pending", "approved", "rejected", "error"):
+        merged["consensus"] = "none"
+    if not isinstance(merged.get("last_test_summary"), dict):
+        merged["last_test_summary"] = {}
+    if not isinstance(merged.get("modified_files"), list):
+        merged["modified_files"] = []
+    merged["no_diff_tool_turns"] = max(0, int(merged.get("no_diff_tool_turns") or 0))
+    merged["task_active"] = bool(merged.get("task_active", False))
     pt = merged.get("pending_web_task")
     if isinstance(pt, dict) and pt.get("status") == "running":
         created = float(pt.get("created_at") or 0.0)
@@ -157,6 +178,20 @@ def update_blackboard(
         merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=now)
         _write_json_unlocked(bpath, merged)
         return merged
+
+
+def is_diff_approved(board: dict[str, Any], diff_hash: str = "") -> bool:
+    """Return True if Stage-2 consensus is approved for the current/given diff_hash."""
+    if not isinstance(board, dict):
+        return False
+    if str(board.get("consensus") or "") != "approved":
+        return False
+    approved_hash = str(board.get("approved_diff_hash") or "").strip()
+    if not approved_hash:
+        return False
+    if diff_hash and diff_hash != approved_hash:
+        return False
+    return True
 
 
 def set_pending_web_task(
@@ -295,6 +330,140 @@ def add_advisory_note(
     return note
 
 
+def set_consensus_state(
+    session_key: str,
+    *,
+    consensus: str,
+    approved_diff_hash: str = "",
+    signoff_note: str = "",
+    review_round: int | None = None,
+    model: str = "",
+    task_id: str = "",
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Record explicit 3-engineer consensus verdict (`none|pending|approved|rejected|error`)."""
+    val = str(consensus or "none").strip().lower()
+    if val not in ("none", "pending", "approved", "rejected", "error"):
+        val = "none"
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    now = time.time()
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        merged["consensus"] = val
+        if val == "approved":
+            merged["approved_diff_hash"] = str(approved_diff_hash or "")[:64]
+        elif val in ("pending", "rejected", "none", "error"):
+            merged["approved_diff_hash"] = ""
+        if signoff_note:
+            merged["signoff_note"] = str(signoff_note).strip()[:600]
+        elif val == "pending":
+            merged["signoff_note"] = ""
+        if review_round is not None:
+            merged["review_round"] = max(0, int(review_round))
+        if model:
+            merged["signoff_model"] = str(model)[:48]
+        if task_id:
+            merged["signoff_task_id"] = str(task_id)[:32]
+        lex = merged.get("last_exec_summary")
+        if isinstance(lex, dict) and lex:
+            lex_copy = dict(lex)
+            lex_copy["verdict"] = val
+            if val in ("approved", "rejected"):
+                lex_copy["review_triggered"] = True
+            merged["last_exec_summary"] = lex_copy
+        merged["updated_at"] = now
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def try_claim_post_fix_review(
+    session_key: str,
+    *,
+    diff_hash: str,
+    cooldown_sec: float = 90.0,
+    ignore_cooldown: bool = False,
+    files_changed: list[str] | None = None,
+    base_dir: Path | str | None = None,
+) -> bool:
+    """Atomically claim Stage-2 Post-Fix Review for ``diff_hash`` under file_flock."""
+    sk = validate_session_key(session_key)
+    dhash = str(diff_hash or "").strip()[:64]
+    if not dhash:
+        return False
+    bpath, lpath = _board_paths(sk, base_dir)
+    now = time.time()
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        if int(merged.get("review_round") or 0) >= 2:
+            return False
+        if dhash == str(merged.get("baseline_diff_hash") or ""):
+            return False
+        if dhash == str(merged.get("last_review_diff_hash") or ""):
+            return False
+        if dhash == str(merged.get("approved_diff_hash") or ""):
+            return False
+        pending = merged.get("pending_web_task")
+        if (
+            isinstance(pending, dict)
+            and str(pending.get("status") or "") == "running"
+            and str(pending.get("purpose") or "") == "post_fix_review"
+        ):
+            return False
+        if (not ignore_cooldown) and (now - float(merged.get("last_review_at") or 0.0)) < float(cooldown_sec):
+            return False
+
+        merged["last_review_at"] = now
+        merged["last_review_diff_hash"] = dhash
+        merged["consensus"] = "pending"
+        merged["approved_diff_hash"] = ""
+        merged["consult_count"] = int(merged.get("consult_count") or 0) + 1
+        merged["last_exec_summary"] = {
+            "goal": str(merged.get("goal_summary") or "")[:160],
+            "files_changed": [str(f) for f in (files_changed or [])[:8]],
+            "diff_hash": dhash,
+            "review_triggered": True,
+            "verdict": "pending",
+            "updated_at_iso": _utc_now_iso(),
+        }
+        merged["updated_at"] = now
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return True
+
+
+def record_test_evidence(
+    session_key: str,
+    *,
+    command: str,
+    summary: str = "",
+    base_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Record latest verification/test command on an existing session blackboard."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    if not bpath.is_file():
+        return None
+    now = time.time()
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        if not cur:
+            return None
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        merged["last_test_summary"] = {
+            "command": str(command or "").strip()[:200],
+            "summary": str(summary or "").strip()[:300],
+            "updated_at_iso": _utc_now_iso(),
+        }
+        merged["updated_at"] = now
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
 def pop_next_advisory_note(
     session_key: str,
     *,
@@ -401,6 +570,7 @@ def record_telemetry_signal(
             "tools_turn_count": tools_turns,
             "last_peer_check_at": float(merged.get("last_peer_check_at") or 0.0),
             "last_peer_check_turn": int(merged.get("last_peer_check_turn") or 0),
+            "last_peer_check_diff_hash": str(merged.get("last_peer_check_diff_hash") or ""),
             "stuck_reason": stuck_reason,
             "can_consult": can_consult,
         }

@@ -1,11 +1,12 @@
 import json
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from frostbyte import mcp_server, web_relay_cards, web_relay_client, web_relay_store
+from frostbyte import mcp_server, web_relay_cards, web_relay_cdp, web_relay_client, web_relay_store
 from frostbyte.config import Config
 
 
@@ -367,6 +368,10 @@ def test_fetch_available_models_parses_nested_otaq7b_payload(monkeypatch: Any) -
     best_model, best_effort = web_relay_client.pick_best_account_model({"available_models": models})
     assert best_model == "4-neon"
     assert best_effort == "max"
+    # "smart" / "auto" default safely to Auto instead of silently upgrading to 4 Neon; "hydrogen-low" maps to 4 Hydrogen
+    assert web_relay_client.resolve_model_spec("smart", None, {"available_models": models})[0] == "MODE_CATEGORY_AUTO"
+    assert web_relay_client.resolve_model_spec("auto", None, {"available_models": models})[0] == "MODE_CATEGORY_AUTO"
+    assert web_relay_client.resolve_model_spec("hydrogen-low", None, {"available_models": models})[0] == "MODE_CATEGORY_FAST"
 
 
 def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: Any) -> None:
@@ -708,3 +713,713 @@ def test_background_turns_serialize_per_relay_id_and_chain_latest_coords(tmp_pat
     assert len(seen_bodies) == 2
     assert "c_shared" not in seen_bodies[0]
     assert "c_shared" in seen_bodies[1] and "r_1" in seen_bodies[1] and "rc_1" in seen_bodies[1]
+
+
+def test_ensure_web_relay_session_and_keepalive_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from frostbyte import cli, web_relay_cdp
+
+    monkeypatch.setattr(web_relay_cdp, "_LAST_INTERACTIVE_LOGIN_TS", 0.0)
+    monkeypatch.setattr(web_relay_cdp, "find_cdp_browser", lambda: ("chrome", Path("C:/fake/chrome.exe")))
+
+    # 1) Valid saved cookie -> fast HTTP sync_session succeeds without launching browser
+    web_relay_store.save_cookie("SID=valid", base_dir=tmp_path)
+    monkeypatch.setattr(
+        web_relay_client,
+        "sync_session",
+        lambda **kw: {"logged_in": True, "account_email": "u@example.com"},
+    )
+    called_cdp: list[bool] = []
+    monkeypatch.setattr(web_relay_cdp, "start_browser_login", lambda **kw: called_cdp.append(bool(kw.get("headless"))) or {"status": "waiting_login"})
+    res_sync = web_relay_cdp.ensure_web_relay_session(interactive_fallback=True, base_dir=tmp_path)
+    assert res_sync["logged_in"] is True
+    assert res_sync["method"] == "sync_session"
+    assert called_cdp == []
+
+    # 2) Expired cookie + persistent profile -> tries silent headless CDP first
+    (tmp_path / "browser_profile").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(web_relay_client, "sync_session", lambda **kw: (_ for _ in ()).throw(RuntimeError("expired")))
+    hl_calls: list[bool] = []
+
+    def _fake_blocking(**kw: Any) -> dict[str, Any]:
+        hl_calls.append(bool(kw.get("headless")))
+        return {"status": "logged_in", "account_email": "hl@example.com"}
+
+    monkeypatch.setattr(web_relay_cdp, "login_via_browser_blocking", _fake_blocking)
+    res_hl = web_relay_cdp.ensure_web_relay_session(interactive_fallback=True, base_dir=tmp_path)
+    assert res_hl["logged_in"] is True
+    assert res_hl["method"] == "cdp_headless"
+    assert hl_calls == [True]
+
+    # 3) Headless fails -> opens interactive CDP once, then respects cooldown on immediate repeat
+    monkeypatch.setattr(web_relay_cdp, "login_via_browser_blocking", lambda **kw: {"status": "error"})
+    res_int = web_relay_cdp.ensure_web_relay_session(interactive_fallback=True, base_dir=tmp_path, interactive_cooldown_sec=1800.0)
+    assert res_int["method"] == "cdp_interactive"
+    assert called_cdp == [False]
+    res_cd = web_relay_cdp.ensure_web_relay_session(interactive_fallback=True, base_dir=tmp_path, interactive_cooldown_sec=1800.0)
+    assert res_cd["method"] == "interactive_cooldown"
+    assert len(called_cdp) == 1
+
+    # 4) Keepalive thread runs initial check and exits cleanly on stop_event
+    logs: list[str] = []
+    ev = threading.Event()
+    monkeypatch.setattr(
+        web_relay_cdp,
+        "ensure_web_relay_session",
+        lambda **kw: (ev.set(), {"logged_in": True, "method": "sync_session", "account_email": "ok@x"})[1],
+    )
+    th = web_relay_cdp.start_web_relay_keepalive_thread(
+        stop_event=ev,
+        base_dir=tmp_path,
+        auto_cdp_login=True,
+        interval_minutes=5.0,
+        startup_delay_sec=0.0,
+        on_log=logs.append,
+    )
+    th.join(timeout=3.0)
+    assert not th.is_alive()
+    assert any("sync_session" in m for m in logs)
+
+    # 5) CLI serve parser supports --auto-cdp-login and --cdp-refresh-minutes
+    parsed = cli._build_parser().parse_args(["serve", "--auto-cdp-login", "--cdp-refresh-minutes", "7.5"])
+    assert parsed.auto_cdp_login is True
+    assert parsed.cdp_refresh_minutes == 7.5
+
+
+def test_multi_account_isolation_and_usage_quota_detection(tmp_path: Path) -> None:
+    # 1) Legacy root cookie/state migrates seamlessly to 'default' account
+    (tmp_path / "cookie.txt").write_text("SID=legacy_sid; __Secure-1PSID=legacy_1p\n", encoding="utf-8")
+    (tmp_path / "session_state.json").write_text(
+        json.dumps({"logged_in": True, "account_email": "main@example.com", "auto_route": True, "auto_route_model": "smart"}),
+        encoding="utf-8",
+    )
+    assert web_relay_store.get_active_account_id(base_dir=tmp_path) == "default"
+    assert "legacy_sid" in web_relay_store.load_cookie(base_dir=tmp_path)
+    assert web_relay_store.load_state(base_dir=tmp_path)["account_email"] == "main@example.com"
+
+    # Relay coords are isolated per account (no cross-account Error 13)
+    web_relay_store.save_relay("sess-1", {"conversation_id": "c_acct1", "parent_request_id": "r1"}, base_dir=tmp_path)
+
+    # 2) Add second account, switch to it, save separate cookie/state, preserve global auto_route*
+    web_relay_store.create_or_update_account("akun2", label="Backup", authuser="1", activate=True, base_dir=tmp_path)
+    assert web_relay_store.get_active_account_id(base_dir=tmp_path) == "akun2"
+    assert web_relay_store.load_cookie(base_dir=tmp_path) == ""
+    assert web_relay_store.load_state(base_dir=tmp_path)["auto_route_model"] == "smart"
+    assert web_relay_store.load_relay("sess-1", base_dir=tmp_path)["conversation_id"] == ""
+
+    web_relay_store.save_cookie("SID=acct2_sid; __Secure-1PSID=acct2_1p", base_dir=tmp_path)
+    web_relay_store.update_state({"logged_in": True, "account_email": "backup@example.com"}, base_dir=tmp_path)
+    web_relay_store.save_relay("sess-1", {"conversation_id": "c_acct2", "parent_request_id": "r2"}, base_dir=tmp_path)
+
+    # Isolated CDP profiles
+    assert web_relay_store.resolve_account_browser_profile("default", base_dir=tmp_path, ensure=False).name == "browser_profile"
+    p2 = web_relay_store.resolve_account_browser_profile("akun2", base_dir=tmp_path, ensure=False)
+    assert p2.parent.name == "akun2" and p2.name == "browser_profile"
+
+    # 3) Usage & rate-limit/quota detection per account
+    u1 = web_relay_store.record_web_relay_usage(
+        model="MODE_CATEGORY_FAST",
+        status="completed",
+        prompt_chars=400,
+        output_chars=800,
+        elapsed=1.5,
+        http_status="200",
+        account_id="akun2",
+        base_dir=tmp_path,
+    )
+    assert u1["total_requests"] == 1
+    assert u1["by_model"]["fast"]["requests"] == 1
+    assert u1["quota_status"] == "ok"
+
+    u2 = web_relay_store.record_web_relay_usage(
+        model="MODE_CATEGORY_PRO",
+        status="failed",
+        prompt_chars=200,
+        output_chars=0,
+        elapsed=0.4,
+        http_status="429",
+        errors=[{"code": 429, "message": "Too Many Requests / RESOURCE_EXHAUSTED"}],
+        account_id="akun2",
+        base_dir=tmp_path,
+    )
+    assert u2["rate_limited_count"] == 1
+    assert u2["quota_status"] == "rate_limited"
+    assert u2["rate_limit_active"] is True
+
+    # Switching back restores default account's cookie & relay coordinates cleanly
+    web_relay_store.set_active_account("default", base_dir=tmp_path)
+    assert "legacy_sid" in web_relay_store.load_cookie(base_dir=tmp_path)
+    assert web_relay_store.load_relay("sess-1", base_dir=tmp_path)["conversation_id"] == "c_acct1"
+    accts = web_relay_store.list_accounts(base_dir=tmp_path)
+    assert len(accts) == 2
+    by_id = {a["account_id"]: a for a in accts}
+    assert by_id["default"]["is_active"] is True
+    assert by_id["akun2"]["quota_status"] == "rate_limited"
+
+    # Deleting non-active account works cleanly
+    active_after_del = web_relay_store.delete_account("akun2", base_dir=tmp_path)
+    assert active_after_del == "default"
+    assert len(web_relay_store.list_accounts(base_dir=tmp_path)) == 1
+
+    # Legacy relay without account_id returns empty coords when active account is not 'default'
+    web_relay_store.create_or_update_account("acct_other", activate=True, base_dir=tmp_path)
+    legacy_rel_path = web_relay_store.relays_dir_path(tmp_path) / "legacy-r1.json"
+    legacy_rel_path.write_text(
+        json.dumps({"relay_id": "legacy-r1", "conversation_id": "c_old_default", "parent_request_id": "r_old"}),
+        encoding="utf-8",
+    )
+    loaded_other = web_relay_store.load_relay("legacy-r1", base_dir=tmp_path)
+    assert loaded_other["conversation_id"] == ""
+
+
+def test_stream_generate_err_13_refreshes_leaf_without_new_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=ok; SAPISID=xyz", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "sid_1",
+            "snlm0e": "at_1",
+            "rpc_prefix": "/_/BardChatUi",
+            "gql_sub_unavailable": True,
+            "available_models": [{"id": "m_fast", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"}],
+        },
+        base_dir=tmp_path,
+    )
+    web_relay_store.save_relay(
+        "sess-reuse",
+        {"conversation_id": "c_existing", "parent_request_id": "r_stale", "parent_response_id": "rc_stale"},
+        base_dir=tmp_path,
+    )
+
+    sg_bodies: list[str] = []
+
+    def _fake_sg(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        sg_bodies.append(kwargs["body"])
+        if len(sg_bodies) == 1:
+            return "200", "", [{"error": {"code": 13, "message": "StreamGenerate RPC error 13"}}], False, "", False
+        return (
+            "200",
+            "",
+            [
+                {
+                    "data": {
+                        "generate": {
+                            "conversationId": "c_existing",
+                            "requestId": "r_new",
+                            "responseId": "rc_new",
+                            "phase": "COMPLETED",
+                            "text": "Continued cleanly in existing chat",
+                        }
+                    }
+                }
+            ],
+            False,
+            "",
+            False,
+        )
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "sync_session", lambda **kw: {"snlm0e": "at_2", "f_sid": "sid_1", "bl": "boq_1"})
+    monkeypatch.setattr(
+        web_relay_client,
+        "fetch_conversation_turns",
+        lambda cid, st, ck, limit=3, timeout=15: [
+            {"conversationId": "c_existing", "requestId": "r_fresh_leaf", "responseId": "rc_fresh_leaf"}
+        ],
+    )
+    res = web_relay_client.stream_gemini_turn(
+        prompt="continue thread",
+        model="fast",
+        relay_id="sess-reuse",
+        base_dir=tmp_path,
+    )
+    assert res["ok"] is True
+    assert len(sg_bodies) == 2
+    assert "r_fresh_leaf" in sg_bodies[1]
+    assert res["summary"]["conversationId"] == "c_existing"
+    assert web_relay_store.load_relay("sess-reuse", base_dir=tmp_path)["conversation_id"] == "c_existing"
+
+
+def test_workspace_relay_id_and_rotation_with_mandatory_handover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_a = tmp_path / "proj_alpha"
+    ws_b = tmp_path / "proj_beta"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    rid_a1 = web_relay_store.build_workspace_relay_id(ws_a)
+    rid_a2 = web_relay_store.build_workspace_relay_id(str(ws_a) + "/")
+    rid_b = web_relay_store.build_workspace_relay_id(ws_b)
+    rid_proj = web_relay_store.build_workspace_relay_id(ws_a, project_tag="sub-app")
+    assert rid_a1.startswith("ws_")
+    assert rid_a1 == rid_a2
+    assert rid_a1 != rid_b
+    assert rid_proj.startswith(f"{rid_a1}__sub-app")
+    assert web_relay_store.build_workspace_relay_id("", fallback_id="conv-fb") == "conv-fb"
+
+    with pytest.raises(ValueError):
+        web_relay_store.rotate_relay_session(rid_a1, summary="   ", base_dir=tmp_path)
+
+    web_relay_store.save_cookie("__Secure-1PSID=ok; SAPISID=xyz", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "sid_1",
+            "snlm0e": "at_1",
+            "rpc_prefix": "/_/BardChatUi",
+            "gql_sub_unavailable": True,
+            "available_models": [{"id": "m_fast", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"}],
+        },
+        base_dir=tmp_path,
+    )
+
+    prompts_seen: list[str] = []
+    cids_sent: list[str] = []
+    turn_seq = 0
+
+    def _fake_sg(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        nonlocal turn_seq
+        turn_seq += 1
+        body_str = urllib.parse.unquote_plus(kwargs["body"])
+        prompts_seen.append(body_str)
+        if "c_ws_gen1" in body_str:
+            cids_sent.append("c_ws_gen1")
+        else:
+            cids_sent.append("new")
+        if "Ringkas sesi workspace ini" in body_str:
+            return (
+                "200",
+                "",
+                [
+                    {
+                        "data": {
+                            "generate": {
+                                "phase": "COMPLETED",
+                                "turn": {
+                                    "currentTurnIdentifiers": {
+                                        "conversationId": "c_ws_gen1",
+                                        "requestId": "r_sum",
+                                        "responseId": "rc_sum",
+                                    },
+                                    "response": {
+                                        "modelResponses": [
+                                            {
+                                                "responseId": "rc_sum",
+                                                "markdownResponse": "Summary: file hook.py already audited; next edit smart_router.py.",
+                                            }
+                                        ]
+                                    },
+                                },
+                            }
+                        }
+                    }
+                ],
+                False,
+                "",
+                False,
+            )
+        cid_out = "c_ws_gen1" if turn_seq <= 2 else "c_ws_gen2"
+        return (
+            "200",
+            "",
+            [
+                {
+                    "data": {
+                        "generate": {
+                            "phase": "COMPLETED",
+                            "turn": {
+                                "currentTurnIdentifiers": {
+                                    "conversationId": cid_out,
+                                    "requestId": f"r_{turn_seq}",
+                                    "responseId": f"rc_{turn_seq}",
+                                },
+                                "response": {
+                                    "modelResponses": [
+                                        {
+                                            "responseId": f"rc_{turn_seq}",
+                                            "markdownResponse": f"Answer turn {turn_seq}",
+                                        }
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                }
+            ],
+            False,
+            "",
+            False,
+        )
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+
+    r1 = web_relay_client.stream_gemini_turn(
+        prompt="Turn 1 initial",
+        model="fast",
+        relay_id=rid_a1,
+        workspace_path=str(ws_a),
+        max_turns=2,
+        base_dir=tmp_path,
+    )
+    assert r1["summary"]["conversationId"] == "c_ws_gen1"
+
+    r2 = web_relay_client.stream_gemini_turn(
+        prompt="Turn 2 reuse same workspace chat",
+        model="fast",
+        relay_id=rid_a1,
+        workspace_path=str(ws_a),
+        max_turns=2,
+        base_dir=tmp_path,
+    )
+    assert r2["summary"]["conversationId"] == "c_ws_gen1"
+    assert cids_sent[1] == "c_ws_gen1"
+
+    # Turn 3 hits max_turns=2 -> asks existing chat for summary, rotates to c_ws_gen2, injects handover summary
+    r3 = web_relay_client.stream_gemini_turn(
+        prompt="Turn 3 after context limit",
+        model="fast",
+        relay_id=rid_a1,
+        workspace_path=str(ws_a),
+        max_turns=2,
+        base_dir=tmp_path,
+    )
+    assert r3["summary"]["conversationId"] == "c_ws_gen2"
+    assert "Workspace Context Handover Summary (Chat Gen 2)" in prompts_seen[-1]
+    assert "Summary: file hook.py already audited" in prompts_seen[-1]
+    rel_after = web_relay_store.load_relay(rid_a1, base_dir=tmp_path)
+    assert rel_after["generation"] == 2
+    assert rel_after["turn_count"] == 1
+    assert "c_ws_gen1" in rel_after["rotated_from_cids"]
+    assert rel_after["pending_handover_inject"] is False
+
+
+def test_mcp_fb_web_chat_defaults_to_workspace_relay_when_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = Config(data_dir=tmp_path)
+    seen_relays: list[str] = []
+
+    def _fake_start(**kwargs: Any) -> dict[str, Any]:
+        seen_relays.append(str(kwargs.get("relay_id") or ""))
+        return {
+            "task_id": "task_ws12345678",
+            "status": "completed",
+            "relay_id": kwargs.get("relay_id") or "",
+            "conversation_id": "c_ws_auto",
+            "request_id": "r1",
+            "response_id": "rc1",
+            "display_text": "ok",
+            "text": "ok",
+        }
+
+    monkeypatch.setattr(web_relay_client, "start_background_turn", _fake_start)
+    monkeypatch.setattr(web_relay_client, "wait_for_task", lambda tid, wait_seconds=0.0: None)
+
+    ws_dir = tmp_path / "my_ws"
+    ws_dir.mkdir()
+    resp = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "fb_web_chat", "arguments": {"prompt": "cek status", "workspace": str(ws_dir)}},
+        },
+        cfg,
+    )
+    data = json.loads(resp["result"]["content"][0]["text"])
+    assert data["relay_id"] == web_relay_store.build_workspace_relay_id(ws_dir)
+    assert seen_relays[0] == data["relay_id"]
+
+    # Explicit new_chat=True leaves relay_id empty so a fresh chat can be created when requested
+    mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_web_chat",
+                "arguments": {"prompt": "new proj", "workspace": str(ws_dir), "new_chat": True},
+            },
+        },
+        cfg,
+    )
+    assert seen_relays[1] == ""
+
+
+def test_mandatory_cdp_refresh_on_first_and_every_2_web_relay_uses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_dir = web_relay_store.resolve_account_browser_profile("default", base_dir=tmp_path, ensure=True)
+    assert profile_dir.is_dir()
+
+    web_relay_store.save_cookie("__Secure-1PSID=old; SAPISID=xyz", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "sid_1",
+            "snlm0e": "at_1",
+            "rpc_prefix": "/_/BardChatUi",
+            "gql_sub_unavailable": True,
+            "available_models": [{"id": "m_fast", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"}],
+        },
+        base_dir=tmp_path,
+    )
+
+    cdp_calls: list[bool] = []
+    sync_calls: list[str] = []
+
+    monkeypatch.setattr(web_relay_cdp, "find_cdp_browser", lambda: ("chrome", Path("chrome.exe")))
+    monkeypatch.setattr(
+        web_relay_client,
+        "sync_session",
+        lambda *a, **kw: sync_calls.append("sync") or {"logged_in": True, "account_email": "u@example.com"},
+    )
+
+    def _fake_cdp_blocking(**kwargs: Any) -> dict[str, Any]:
+        cdp_calls.append(bool(kwargs.get("headless")))
+        web_relay_store.save_cookie(
+            f"__Secure-1PSID=cdp_{len(cdp_calls)}; SAPISID=xyz",
+            base_dir=kwargs.get("base_dir"),
+            account_id=kwargs.get("account_id"),
+        )
+        return {"status": "logged_in", "account_email": "u@example.com"}
+
+    monkeypatch.setattr(web_relay_cdp, "login_via_browser_blocking", _fake_cdp_blocking)
+
+    turn_num = 0
+
+    def _fake_sg(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        nonlocal turn_num
+        turn_num += 1
+        return (
+            "200",
+            "",
+            [
+                {
+                    "data": {
+                        "generate": {
+                            "phase": "COMPLETED",
+                            "turn": {
+                                "currentTurnIdentifiers": {
+                                    "conversationId": "c_cdp_ws",
+                                    "requestId": f"r_{turn_num}",
+                                    "responseId": f"rc_{turn_num}",
+                                },
+                                "response": {
+                                    "modelResponses": [
+                                        {"responseId": f"rc_{turn_num}", "markdownResponse": f"ok {turn_num}"}
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                }
+            ],
+            False,
+            "",
+            False,
+        )
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+
+    # Use 1: never_cdp_refreshed -> triggers headless CDP refresh before request, skips sync_session, then records use=1
+    web_relay_client.stream_gemini_turn(
+        prompt="turn 1", model="fast", relay_id="ws_cdp_1", cdp_max_uses=2, base_dir=tmp_path, _force_cdp_check=True
+    )
+    assert len(cdp_calls) == 1
+    assert cdp_calls[0] is True
+    assert sync_calls == []
+    assert web_relay_store.load_state(base_dir=tmp_path)["wr_uses_since_cdp_refresh"] == 1
+
+    # Use 2: uses=1 < 2 -> no CDP refresh, records use=2
+    web_relay_client.stream_gemini_turn(
+        prompt="turn 2", model="fast", relay_id="ws_cdp_1", cdp_max_uses=2, base_dir=tmp_path, _force_cdp_check=True
+    )
+    assert len(cdp_calls) == 1
+    assert web_relay_store.load_state(base_dir=tmp_path)["wr_uses_since_cdp_refresh"] == 2
+
+    # Use 3: uses=2 >= 2 -> triggers headless CDP refresh again before sending, resets to 0 then records use=1
+    web_relay_client.stream_gemini_turn(
+        prompt="turn 3", model="fast", relay_id="ws_cdp_1", cdp_max_uses=2, base_dir=tmp_path, _force_cdp_check=True
+    )
+    assert len(cdp_calls) == 2
+    assert web_relay_store.load_state(base_dir=tmp_path)["wr_uses_since_cdp_refresh"] == 1
+    assert "__Secure-1PSID=cdp_2" in web_relay_store.load_cookie(base_dir=tmp_path)
+
+
+def test_mcp_fb_web_reply_without_task_id_reuses_active_workspace_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = Config(data_dir=tmp_path)
+    relay_dir = tmp_path / "web_relay"
+    ws_rid = web_relay_store.build_workspace_relay_id(tmp_path / "repo_active")
+    monkeypatch.setenv("FROSTBYTE_WEB_RELAY_DIR", str(relay_dir))
+    web_relay_store.update_state({"active_workspace_relay_id": ws_rid}, base_dir=relay_dir)
+    web_relay_store.save_relay(
+        ws_rid,
+        {"conversation_id": "c_ws_persisted", "parent_request_id": "r_prev", "parent_response_id": "rc_prev"},
+        base_dir=relay_dir,
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_start(**kwargs: Any) -> dict[str, Any]:
+        seen_calls.append(dict(kwargs))
+        return {
+            "task_id": "task_rep12345678",
+            "status": "completed",
+            "relay_id": kwargs.get("relay_id") or "",
+            "conversation_id": "c_ws_persisted",
+            "request_id": "r_next",
+            "response_id": "rc_next",
+            "display_text": "replied cleanly",
+            "text": "replied cleanly",
+        }
+
+    monkeypatch.setattr(web_relay_client, "start_background_turn", _fake_start)
+    monkeypatch.setattr(web_relay_client, "wait_for_task", lambda tid, wait_seconds=0.0: None)
+
+    resp = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {"name": "fb_web_reply", "arguments": {"reply_text": "Lanjutkan", "model": "fast"}},
+        },
+        cfg,
+    )
+    data = json.loads(resp["result"]["content"][0]["text"])
+    assert data["relay_id"] == ws_rid
+    assert seen_calls[0]["relay_id"] == ws_rid
+
+
+def test_mcp_fb_web_chat_and_status_auto_resolve_needs_context_via_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "repo"
+    (ws / "src" / "frostbyte").mkdir(parents=True)
+    (ws / "src" / "frostbyte" / "web_relay_store.py").write_text(
+        "def load_relay():\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    (ws / "src" / "frostbyte" / "web_relay_client.py").write_text(
+        "def stream_gemini_turn():\n    return {'streamed': True}\n",
+        encoding="utf-8",
+    )
+    cfg = Config(data_dir=tmp_path)
+    relay_dir = tmp_path / "web_relay"
+    monkeypatch.setenv("FROSTBYTE_WEB_RELAY_DIR", str(relay_dir))
+    web_relay_store.save_cookie("__Secure-1PSID=abc; SAPISID=xyz", base_dir=relay_dir)
+    web_relay_store.save_state(
+        {"logged_in": True, "snlm0e": "tok", "f_sid": "1", "bl": "boq_1"},
+        base_dir=relay_dir,
+    )
+    ws_rid = web_relay_store.build_workspace_relay_id(ws)
+    web_relay_store.save_relay(
+        ws_rid,
+        {"workspace_path": str(ws), "conversation_id": "c_auto1"},
+        base_dir=relay_dir,
+    )
+
+    from frostbyte import smart_router
+
+    seen_prompts: list[str] = []
+
+    def _fake_stream(**kwargs: Any) -> dict[str, Any]:
+        seen_prompts.append(str(kwargs.get("prompt") or ""))
+        if len(seen_prompts) == 1:
+            txt = (
+                "NEEDS_CONTEXT: frostbyte/web_relay_store.py:1-5\n"
+                "NEEDS_CONTEXT: frostbyte/web_relay.py:1-5"
+            )
+            return {
+                "ok": True,
+                "status": "completed",
+                "http_status": "200",
+                "timed_out": False,
+                "cancelled": False,
+                "elapsed": 0.1,
+                "stderr": "",
+                "meta": {"mode_cat_enum": "MODE_CATEGORY_PRO"},
+                "summary": {
+                    "conversationId": "c_auto1",
+                    "requestId": "r_hop1",
+                    "responseId": "rc_hop1",
+                    "phases": ["COMPLETED"],
+                    "thoughts": [],
+                    "status_updates": [],
+                    "text": txt,
+                    "display_text": txt,
+                    "interactive_prompts": [],
+                    "errors": [],
+                    "modelAttributionName": "4 Neon",
+                },
+            }
+        ans = "Verified: web_relay_store and web_relay_client are present."
+        return {
+            "ok": True,
+            "status": "completed",
+            "http_status": "200",
+            "timed_out": False,
+            "cancelled": False,
+            "elapsed": 0.1,
+            "stderr": "",
+            "meta": {"mode_cat_enum": "MODE_CATEGORY_PRO"},
+            "summary": {
+                "conversationId": "c_auto1",
+                "requestId": "r_hop2",
+                "responseId": "rc_hop2",
+                "phases": ["COMPLETED"],
+                "thoughts": [],
+                "status_updates": [],
+                "text": ans,
+                "display_text": ans,
+                "interactive_prompts": [],
+                "errors": [],
+                "modelAttributionName": "4 Neon",
+            },
+        }
+
+    monkeypatch.setattr(web_relay_client, "stream_gemini_turn", _fake_stream)
+    monkeypatch.setattr(
+        smart_router,
+        "call_helper_llm_json",
+        lambda *a, **kw: {"targets": ["src/frostbyte/web_relay_client.py:1-5"]},
+    )
+
+    chat_resp = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "fb_web_chat",
+                "arguments": {"prompt": "Audit web relay", "relay_id": ws_rid, "workspace": str(ws)},
+            },
+        },
+        cfg,
+    )
+    chat_data = json.loads(chat_resp["result"]["content"][0]["text"])
+    assert chat_data["status"] == "completed", chat_data
+    assert chat_data["display_text"] == "Verified: web_relay_store and web_relay_client are present."
+    assert len(seen_prompts) == 2
+    assert "def load_relay" in seen_prompts[1]
+    assert "def stream_gemini_turn" in seen_prompts[1]
+
+    # Polling the original Hop-1 task_id via fb_web_status follows next_task_id to Hop-2
+    first_task = sorted(web_relay_store.list_tasks(base_dir=relay_dir), key=lambda t: t.get("created_at", ""))[0]
+    status_resp = mcp_server.handle_mcp_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {"name": "fb_web_status", "arguments": {"task_id": first_task["task_id"]}},
+        },
+        cfg,
+    )
+    status_data = json.loads(status_resp["result"]["content"][0]["text"])
+    assert status_data["task_id"] == chat_data["task_id"]
+    assert status_data["display_text"] == "Verified: web_relay_store and web_relay_client are present."

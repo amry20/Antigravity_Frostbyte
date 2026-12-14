@@ -13,7 +13,7 @@ from frostbyte.config import Config
 from frostbyte.composite_tools import apply_edits, batch_search, cap_utf8_bytes, read_slices
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.sandbox import execute_batch, execute_code
-from frostbyte import web_relay_cards, web_relay_client, web_relay_store
+from frostbyte import smart_router, web_relay_cards, web_relay_client, web_relay_store
 
 
 _TOOLS = [
@@ -201,7 +201,9 @@ _TOOLS = [
                 "prompt": {"type": "string", "description": "Prompt text to send"},
                 "model": {"type": "string", "description": "Model alias or ID (auto, best, pro, thinking, ultra, fast)"},
                 "effort": {"type": "string", "description": "Thinking effort (auto, low, medium, high, max)"},
-                "relay_id": {"type": "string", "description": "Optional named relay slot to bind/continue conversation coordinates"},
+                "relay_id": {"type": "string", "description": "Optional named relay slot (defaults to persistent workspace relay when omitted)"},
+                "workspace": {"type": "string", "description": "Optional workspace path to bind/reuse a single persistent Web Relay chat"},
+                "new_chat": {"type": "boolean", "description": "Force a brand-new chat (use only for a different project or explicit reset)"},
                 "conversation_id": {"type": "string"},
                 "parent_request_id": {"type": "string"},
                 "parent_response_id": {"type": "string"},
@@ -295,7 +297,63 @@ def _web_task_view(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _resolve_default_workspace_relay_id(args: dict[str, Any]) -> str:
+    """Resolve the single persistent workspace relay_id across explicit arg, active state, or CWD."""
+    ws_explicit = str(args.get("workspace") or "").strip()
+    if ws_explicit:
+        return web_relay_store.build_workspace_relay_id(ws_explicit)
+    try:
+        st = web_relay_store.load_state()
+        active_ws = str(st.get("active_workspace_relay_id") or "").strip()
+        if active_ws:
+            return web_relay_store.validate_relay_id(active_ws)
+    except Exception:
+        pass
+    return web_relay_store.build_workspace_relay_id(str(Path.cwd()))
+
+
+def _resolve_relay_workspace_cwd(args: dict[str, Any], task: dict[str, Any] | None = None) -> Path:
+    ws_arg = str(args.get("workspace") or "").strip()
+    if ws_arg:
+        p = Path(ws_arg).expanduser()
+        if p.is_dir():
+            return p.resolve()
+    relay_id = str((task or {}).get("relay_id") or "").strip()
+    if relay_id:
+        try:
+            rel_rec = web_relay_store.get_relay(relay_id)
+            ws_path = str((rel_rec or {}).get("workspace_path") or "").strip()
+            if ws_path:
+                p = Path(ws_path).expanduser()
+                if p.is_dir():
+                    return p.resolve()
+        except Exception:
+            pass
+    return Path.cwd().resolve()
+
+
+def _maybe_auto_resolve_web_task(
+    task: dict[str, Any] | None,
+    *,
+    args: dict[str, Any],
+    wait_s: float = 0.0,
+    cfg: Config | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(task, dict):
+        return task
+    ws_cwd = _resolve_relay_workspace_cwd(args, task)
+    env_mitm = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+    mitm_dir = Path(env_mitm) if env_mitm else (Path(cfg.data_dir).expanduser().resolve() / "mitm" if cfg is not None else None)
+    resolved = smart_router.auto_resolve_direct_needs_context_task(
+        task,
+        cwd=ws_cwd,
+        mitm_dir=mitm_dir,
+        wait_seconds=wait_s,
+    )
+    return resolved if isinstance(resolved, dict) else task
+
+
+def _handle_web_relay_tool(name: str, args: dict[str, Any], cfg: Config | None = None) -> dict[str, Any]:
     if name == "fb_web_login":
         raw_cookie = args.get("cookie")
         cookie_file = args.get("cookie_file")
@@ -366,9 +424,15 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             tasks = [_web_task_view(t) for t in web_relay_store.list_tasks(limit=10)]
             return _tool_text(json.dumps({"tasks": tasks}, ensure_ascii=False, indent=2))
         wait_s = _opt_float(args, "wait_seconds", 0.0, minimum=0.0, maximum=25.0)
+        cur_task = web_relay_store.load_task(task_id)
+        if isinstance(cur_task, dict) and not bool(cur_task.get("collab_managed")):
+            chained = smart_router.follow_web_task_chain(cur_task)
+            if isinstance(chained, dict) and str(chained.get("task_id") or ""):
+                task_id = str(chained["task_id"])
         task = web_relay_client.wait_for_task(task_id, wait_seconds=wait_s)
         if task is None:
             raise ValueError(f"Task not found: {task_id}")
+        task = _maybe_auto_resolve_web_task(task, args=args, wait_s=wait_s, cfg=cfg) or task
         return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
 
     if name == "fb_web_chat":
@@ -377,19 +441,26 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("prompt is required")
         background = bool(args.get("background", False))
         wait_s = 0.0 if background else _opt_float(args, "wait_seconds", 25.0, minimum=0.0, maximum=25.0)
+        eff_relay_id = str(args.get("relay_id") or "").strip()
+        eff_cid = str(args.get("conversation_id") or "").strip()
+        eff_req_id = str(args.get("parent_request_id") or "").strip()
+        eff_resp_id = str(args.get("parent_response_id") or "").strip()
+        if not eff_relay_id and not eff_cid and not eff_req_id and not eff_resp_id and not bool(args.get("new_chat", False)):
+            eff_relay_id = _resolve_default_workspace_relay_id(args)
         task = web_relay_client.start_background_turn(
             prompt=prompt,
             model=args.get("model"),
             effort=args.get("effort"),
-            relay_id=str(args.get("relay_id") or "").strip(),
-            conversation_id=str(args.get("conversation_id") or "").strip(),
-            parent_request_id=str(args.get("parent_request_id") or "").strip(),
-            parent_response_id=str(args.get("parent_response_id") or "").strip(),
+            relay_id=eff_relay_id,
+            conversation_id=eff_cid,
+            parent_request_id=eff_req_id,
+            parent_response_id=eff_resp_id,
             dm=bool(args.get("dm", False)),
             timeout=_opt_int(args, "timeout", 180, minimum=30, maximum=1800),
         )
         if wait_s > 0.0:
             task = web_relay_client.wait_for_task(task["task_id"], wait_seconds=wait_s) or task
+            task = _maybe_auto_resolve_web_task(task, args=args, wait_s=wait_s, cfg=cfg) or task
         return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
 
     if name == "fb_web_reply":
@@ -413,7 +484,10 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         answers = args.get("answers")
         choice = str(args.get("choice") or "").strip()
-        reply_text = str(args.get("text") or "").strip()
+        reply_text = str(args.get("text") or args.get("reply_text") or "").strip()
+
+        if not relay_id and not cid and not req_id and not resp_id and not bool(args.get("new_chat", False)):
+            relay_id = _resolve_default_workspace_relay_id(args)
 
         if isinstance(answers, list) and answers:
             primary = web_relay_cards.pick_primary_prompt(prompts)
@@ -453,6 +527,7 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         if wait_s > 0.0:
             task = web_relay_client.wait_for_task(task["task_id"], wait_seconds=wait_s) or task
+            task = _maybe_auto_resolve_web_task(task, args=args, wait_s=wait_s, cfg=cfg) or task
         return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
 
     raise ValueError(f"Unsupported web relay tool: {name}")
@@ -653,7 +728,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 )
                 result = _tool_text(text)
             elif name in ("fb_web_login", "fb_web_models", "fb_web_chat", "fb_web_status", "fb_web_reply"):
-                result = _handle_web_relay_tool(name, args)
+                result = _handle_web_relay_tool(name, args, cfg=cfg)
             else:
                 return {
                     "jsonrpc": "2.0",

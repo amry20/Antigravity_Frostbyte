@@ -263,6 +263,8 @@ def run_supervisor(
     open_browser: bool = True,
     launch_ide: bool = False,
     kill_ide_on_exit: bool = False,
+    auto_cdp_login: bool = False,
+    cdp_refresh_minutes: float = 5.0,
 ) -> int:
     """Run MITM proxy + Web UI in a single foreground console window."""
     stop_event = Event()
@@ -312,6 +314,13 @@ def run_supervisor(
             ctrl_handler_ref = None
 
     def _cleanup() -> None:
+        try:
+            from . import web_relay_cdp
+
+            if web_relay_cdp.get_browser_login_status().get("active"):
+                web_relay_cdp.cancel_browser_login()
+        except Exception:
+            pass
         _terminate_proc(mitm_proc)
         if kill_ide_on_exit:
             _terminate_proc(ide_proc)
@@ -389,6 +398,25 @@ def run_supervisor(
                 webbrowser.open(url)
             except Exception:
                 pass
+
+        if auto_cdp_login or cdp_refresh_minutes > 0:
+            try:
+                from . import web_relay_cdp
+
+                relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (config.data_dir / "web_relay")
+                web_relay_cdp.start_web_relay_keepalive_thread(
+                    stop_event=stop_event,
+                    base_dir=relay_dir,
+                    auto_cdp_login=bool(auto_cdp_login),
+                    interval_minutes=float(cdp_refresh_minutes),
+                    on_log=lambda msg: print(msg, flush=True),
+                )
+                print(
+                    f"[ok] Web Relay keepalive active (interval={float(cdp_refresh_minutes):.1f}m, auto_cdp_login={bool(auto_cdp_login)})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[warn] Web Relay keepalive failed to start: {exc}", flush=True)
 
         # 3. Optionally launch Antigravity IDE (detached unless kill_ide_on_exit is set)
         if launch_ide:

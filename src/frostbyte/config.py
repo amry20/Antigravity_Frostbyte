@@ -64,6 +64,7 @@ class Config:
     guard_tool_loops: bool = True
     guard_repeat_failures: int = 2
     guard_discovery_burst: int = 3
+    guard_max_no_diff_turns: int = 4
     guard_session_ttl_seconds: int = 300
     llm_enabled: bool = False
     llm_min_bytes: int = 8192
@@ -114,6 +115,7 @@ class Config:
             guard_tool_loops=_env_bool("FROSTBYTE_GUARD_TOOL_LOOPS", True),
             guard_repeat_failures=max(2, _env_int("FROSTBYTE_GUARD_REPEAT_FAILURES", 2)),
             guard_discovery_burst=max(2, _env_int("FROSTBYTE_GUARD_DISCOVERY_BURST", 3)),
+            guard_max_no_diff_turns=max(0, _env_int("FROSTBYTE_GUARD_MAX_NO_DIFF_TURNS", 4)),
             guard_session_ttl_seconds=max(0, _env_int("FROSTBYTE_GUARD_SESSION_TTL", 300)),
             llm_enabled=_env_bool("FROSTBYTE_LLM", False),
             llm_min_bytes=max(1024, _env_int("FROSTBYTE_LLM_MIN_BYTES", 8192)),

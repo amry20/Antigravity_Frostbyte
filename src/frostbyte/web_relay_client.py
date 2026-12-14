@@ -719,17 +719,25 @@ def sync_session(
     *,
     allow_unauth: bool = False,
     authuser: str = "0",
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
     timeout: int = 25,
 ) -> dict[str, Any]:
     """Fetch Gemini page WIZ_global_data, GraphQL XSRF, and available models, and persist state."""
-    eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir)).strip()
+    eff_acct = (
+        web_relay_store.validate_account_id(account_id)
+        if account_id
+        else web_relay_store.get_active_account_id(base_dir)
+    )
+    eff_cookie = (
+        cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir, account_id=eff_acct)
+    ).strip()
     if not eff_cookie and not allow_unauth:
         raise RuntimeError("No Gemini cookie configured. Call fb_web_login with cookie first.")
 
     cookies = cookie_to_dict(eff_cookie)
     health = check_cookie_health(cookies)
-    prev = web_relay_store.load_state(base_dir)
+    prev = web_relay_store.load_state(base_dir, account_id=eff_acct)
 
     html = ""
     eff_url = ""
@@ -763,6 +771,7 @@ def sync_session(
                 "last_error": err_msg,
             },
             base_dir=base_dir,
+            account_id=eff_acct,
         )
         raise RuntimeError(err_msg)
 
@@ -789,6 +798,8 @@ def sync_session(
         "origin": _get_origin(),
         "effective_url": eff_url,
         "logged_in": logged_in,
+        "account_id": eff_acct,
+        "authuser": str(authuser or prev.get("authuser") or "0").strip() or "0",
         "account_email": str(wiz.get("oPEP7c") or ""),
         "account_locale": acct_locale,
         "bl": bl,
@@ -802,7 +813,7 @@ def sync_session(
         "last_error": "",
         "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    web_relay_store.save_state(new_state, base_dir=base_dir)
+    web_relay_store.save_state(new_state, base_dir=base_dir, account_id=eff_acct)
     return new_state
 
 
@@ -858,12 +869,17 @@ def resolve_model_spec(
     override_id = (mode_id_override or "").strip()
 
     if norm in ("", "auto", "best", "smart"):
-        if norm in ("best", "smart"):
+        if norm == "best":
             best_alias, _ = pick_best_account_model(st)
             if best_alias and best_alias not in ("best", "smart"):
                 return resolve_model_spec(best_alias, override_id, st)
         cat_enum, cat_num = MODE_CATEGORY_SPECS["auto"]
         return cat_enum, cat_num, override_id
+
+    if norm in ("hydrogen", "hydrogen-low", "4-hydrogen-low"):
+        norm = "fast"
+    elif norm in ("neon",):
+        norm = "pro"
 
     if norm in MODE_CATEGORY_SPECS:
         cat_enum, cat_num = MODE_CATEGORY_SPECS[norm]
@@ -1677,6 +1693,18 @@ def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
 
 _RELAY_LOCKS_GUARD = threading.Lock()
 _RELAY_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_RAW_WORKER_POLL = threading.local()
+
+
+@contextlib.contextmanager
+def raw_worker_polling() -> Any:
+    """Bypass collab_managed gating inside wait_for_task for Loop A worker polling."""
+    prev = getattr(_RAW_WORKER_POLL, "active", False)
+    _RAW_WORKER_POLL.active = True
+    try:
+        yield
+    finally:
+        _RAW_WORKER_POLL.active = prev
 
 
 def _get_relay_lock(relay_id: str, base_dir: Path | str | None) -> Any:
@@ -1690,6 +1718,54 @@ def _get_relay_lock(relay_id: str, base_dir: Path | str | None) -> Any:
             lock = threading.RLock()
             _RELAY_LOCKS[key] = lock
         return lock
+
+
+_HANDOVER_SUMMARY_PROMPT = (
+    "Ringkas sesi workspace ini secara padat (maksimal 12 poin) sebelum rotasi ke chat baru:\n"
+    "1. Tujuan & keputusan arsitektur yang sudah disepakati.\n"
+    "2. File & simbol/baris kunci yang sudah dibaca atau diubah.\n"
+    "3. Temuan terverifikasi (fact vs inference) dan hasil tes.\n"
+    "4. Tugas tersisa atau langkah berikutnya.\n"
+    "Jawab ringkas dan faktual tanpa basa-basi."
+)
+
+_CONTEXT_LIMIT_ERR_RE = re.compile(
+    r"(?:context[\s_-]*(?:length|window|limit)|conversation[\s_-]*(?:too[\s_-]*long|limit)|prompt[\s_-]*too[\s_-]*long|max(?:imum)?[\s_-]*(?:tokens|context))",
+    re.IGNORECASE,
+)
+
+
+def _synthesize_local_relay_summary(
+    relay_id: str,
+    rel: dict[str, Any],
+    *,
+    rot_reason: str,
+    base_dir: Path | str | None = None,
+    account_id: str | None = None,
+) -> str:
+    """Build a deterministic handover summary from recent relay tasks when Web Gemini cannot summarize."""
+    lines: list[str] = [
+        f"Handover otomatis untuk relay `{relay_id}` (alasan rotasi: {rot_reason}, gen={rel.get('generation', 1)})."
+    ]
+    seen_files = rel.get("seen_files") if isinstance(rel.get("seen_files"), dict) else {}
+    if seen_files:
+        lines.append("File yang sudah dibahas: " + ", ".join(list(seen_files.keys())[:12]))
+    try:
+        tasks = web_relay_store.list_tasks(limit=25, base_dir=base_dir, account_id=account_id)
+    except Exception:
+        tasks = []
+    rel_tasks = [
+        t for t in tasks
+        if str(t.get("relay_id") or "") == relay_id
+        and str(t.get("status") or "") == "completed"
+        and str(t.get("display_text") or t.get("text") or "").strip()
+    ][:4]
+    for t in reversed(rel_tasks):
+        p_head = " ".join(str(t.get("prompt") or "").split())[:140]
+        a_head = " ".join(str(t.get("display_text") or t.get("text") or "").split())[:240]
+        if p_head or a_head:
+            lines.append(f"- Q: {p_head} -> A: {a_head}")
+    return "\n".join(lines)[:4000]
 
 
 def stream_gemini_turn(
@@ -1709,8 +1785,14 @@ def stream_gemini_turn(
     allow_unauth: bool = False,
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
+    workspace_path: str = "",
+    max_turns: int | None = None,
+    max_chars: int | None = None,
+    cdp_max_uses: int | None = None,
     _allow_canned_fallback: bool = True,
+    _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
     with _get_relay_lock(relay_id, base_dir):
@@ -1730,8 +1812,14 @@ def stream_gemini_turn(
             allow_unauth=allow_unauth,
             on_frame=on_frame,
             cancel_event=cancel_event,
+            account_id=account_id,
             base_dir=base_dir,
+            workspace_path=workspace_path,
+            max_turns=max_turns,
+            max_chars=max_chars,
+            cdp_max_uses=cdp_max_uses,
             _allow_canned_fallback=_allow_canned_fallback,
+            _force_cdp_check=_force_cdp_check,
         )
 
 
@@ -1752,19 +1840,100 @@ def _stream_gemini_turn_unlocked(
     allow_unauth: bool = False,
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
+    workspace_path: str = "",
+    max_turns: int | None = None,
+    max_chars: int | None = None,
+    cdp_max_uses: int | None = None,
     _allow_canned_fallback: bool = True,
+    _skip_rotation: bool = False,
+    _force_cdp_check: bool = False,
+    _cdp_retried: bool = False,
 ) -> dict[str, Any]:
-    local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir)
-    eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir)).strip()
+    eff_acct = (
+        web_relay_store.validate_account_id(account_id)
+        if account_id
+        else web_relay_store.get_active_account_id(base_dir)
+    )
+    should_check_cdp = (
+        cookie_str is None
+        and state is None
+        and not allow_unauth
+        and not _skip_rotation
+        and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
+    )
+    if should_check_cdp:
+        try:
+            from . import web_relay_cdp
+
+            web_relay_cdp.maybe_refresh_cdp_before_use(
+                account_id=eff_acct,
+                base_dir=base_dir,
+                max_uses=cdp_max_uses,
+            )
+        except Exception:
+            pass
+    local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir, account_id=eff_acct)
+    eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir, account_id=eff_acct)).strip()
     if not eff_cookie and not allow_unauth:
         raise RuntimeError("Not logged in to Gemini Web. Run fb_web_login first.")
 
     if relay_id and not conversation_id:
-        rel = web_relay_store.load_relay(relay_id, base_dir)
+        rel = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
+        if not _skip_rotation and rel.get("conversation_id"):
+            need_rot, rot_reason = web_relay_store.should_rotate_relay(
+                rel, max_turns=max_turns, max_chars=max_chars
+            )
+            if need_rot:
+                handover_txt = ""
+                try:
+                    sum_res = _stream_gemini_turn_unlocked(
+                        prompt=_HANDOVER_SUMMARY_PROMPT,
+                        state=local_state,
+                        cookie_str=eff_cookie,
+                        model="fast",
+                        effort="low",
+                        conversation_id=str(rel.get("conversation_id") or ""),
+                        parent_request_id=str(rel.get("parent_request_id") or ""),
+                        parent_response_id=str(rel.get("parent_response_id") or ""),
+                        relay_id=relay_id,
+                        timeout=min(25, max(15, int(timeout))),
+                        allow_unauth=allow_unauth,
+                        account_id=eff_acct,
+                        base_dir=base_dir,
+                        _allow_canned_fallback=False,
+                        _skip_rotation=True,
+                    )
+                    if sum_res.get("ok"):
+                        s_map = sum_res.get("summary") or {}
+                        handover_txt = str(s_map.get("display_text") or s_map.get("text") or "").strip()
+                except Exception:
+                    handover_txt = ""
+                if not handover_txt:
+                    handover_txt = _synthesize_local_relay_summary(
+                        relay_id,
+                        rel,
+                        rot_reason=rot_reason,
+                        base_dir=base_dir,
+                        account_id=eff_acct,
+                    )
+                rel = web_relay_store.rotate_relay_session(
+                    relay_id,
+                    summary=handover_txt,
+                    reason=rot_reason,
+                    base_dir=base_dir,
+                    account_id=eff_acct,
+                )
         conversation_id = str(rel.get("conversation_id") or "")
         parent_request_id = parent_request_id or str(rel.get("parent_request_id") or "")
         parent_response_id = parent_response_id or str(rel.get("parent_response_id") or "")
+        if not conversation_id and not _skip_rotation:
+            handover, gen = web_relay_store.consume_relay_handover(
+                relay_id, base_dir=base_dir, account_id=eff_acct
+            )
+            if handover:
+                prompt = f"[Workspace Context Handover Summary (Chat Gen {gen})]\n{handover}\n\n{prompt}"
 
     turn_id = str(uuid.uuid4())
     _, variables, meta = build_graphql_payloads(
@@ -1832,7 +2001,7 @@ def _stream_gemini_turn_unlocked(
                 hdrs.append(f"Cookie: {eff_cookie}")
             return hdrs
 
-        gql_cap = min(_rem_timeout(), max(20, min(55, int(timeout) // 2)))
+        gql_cap = min(_rem_timeout(), max(10, min(18, int(timeout) // 4)))
         http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
             url=gql_sub_url,
             headers=_build_headers(xsrf),
@@ -1858,14 +2027,14 @@ def _stream_gemini_turn_unlocked(
             used_stream_generate = True
             if http_status == "404" or (timed_out and not items):
                 local_state["gql_sub_unavailable"] = True
-                web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+                web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
 
     if used_stream_generate and not cancelled and time.monotonic() < deadline:
         if not str(local_state.get("snlm0e") or "") and eff_cookie and not allow_unauth:
-            refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
+            refreshed = sync_session(cookie_str=eff_cookie, account_id=eff_acct, base_dir=base_dir)
             local_state.update(refreshed)
             local_state["gql_sub_unavailable"] = True
-            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
 
         def _build_sg_request(st_cur: dict[str, Any]) -> tuple[str, list[str], str]:
             eff_origin = _get_origin()
@@ -1918,10 +2087,40 @@ def _stream_gemini_turn_unlocked(
             for it in items
         )
         if not cancelled and not timed_out and time.monotonic() < deadline and eff_cookie and (http_status in ("400", "401", "403") or has_sg_auth_err):
-            refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
+            refreshed = sync_session(cookie_str=eff_cookie, account_id=eff_acct, base_dir=base_dir)
             local_state.update(refreshed)
             local_state["gql_sub_unavailable"] = True
-            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
+            if conversation_id and any(
+                isinstance(it, dict) and isinstance(it.get("error"), dict) and it["error"].get("code") == 13
+                for it in items
+            ):
+                turns: list[dict[str, Any]] = []
+                for _attempt in range(2):
+                    try:
+                        turns = fetch_conversation_turns(
+                            conversation_id,
+                            local_state,
+                            eff_cookie,
+                            limit=5,
+                            timeout=min(15, _rem_timeout()),
+                        )
+                    except Exception:
+                        turns = []
+                    if turns:
+                        break
+                    time.sleep(0.4)
+                updated_leaf = False
+                for t_cand in turns:
+                    new_req = str(t_cand.get("requestId") or "").strip()
+                    new_resp = str(t_cand.get("responseId") or "").strip()
+                    if new_req and (new_req != parent_request_id or new_resp != parent_response_id):
+                        parent_request_id = new_req
+                        parent_response_id = new_resp
+                        updated_leaf = True
+                        break
+                if not updated_leaf and parent_response_id:
+                    parent_response_id = ""
             sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
             http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
                 url=sg_url,
@@ -1938,6 +2137,39 @@ def _stream_gemini_turn_unlocked(
             for it in items
         )
         if not cancelled and not timed_out and time.monotonic() < deadline and conversation_id and has_sg_err_13:
+            if relay_id and not _skip_rotation:
+                rel_cur = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
+                fb_sum = _synthesize_local_relay_summary(
+                    relay_id,
+                    rel_cur,
+                    rot_reason="rpc_err_13",
+                    base_dir=base_dir,
+                    account_id=eff_acct,
+                )
+                web_relay_store.rotate_relay_session(
+                    relay_id,
+                    summary=fb_sum,
+                    reason="rpc_err_13",
+                    base_dir=base_dir,
+                    account_id=eff_acct,
+                )
+                handover, gen = web_relay_store.consume_relay_handover(
+                    relay_id, base_dir=base_dir, account_id=eff_acct
+                )
+                if handover:
+                    prompt = f"[Workspace Context Handover Summary (Chat Gen {gen})]\n{handover}\n\n{prompt}"
+                    _, _, meta = build_graphql_payloads(
+                        prompt=prompt,
+                        turn_id=turn_id,
+                        state=local_state,
+                        model=model,
+                        mode_id=mode_id,
+                        effort=effort,
+                        conversation_id="",
+                        parent_request_id="",
+                        parent_response_id="",
+                        dm=dm,
+                    )
             conversation_id = ""
             parent_request_id = ""
             parent_response_id = ""
@@ -2010,6 +2242,97 @@ def _stream_gemini_turn_unlocked(
     has_curl_err = bool(stderr_text and not items)
     ok = (http_status == "200") and not timed_out and not cancelled and not summary.get("errors") and not has_curl_err
 
+    if not ok and not _cdp_retried and should_check_cdp and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
+        try:
+            from . import web_relay_cdp
+
+            cdp_res = web_relay_cdp.maybe_refresh_cdp_before_use(
+                account_id=eff_acct,
+                base_dir=base_dir,
+                force=True,
+            )
+            if cdp_res.get("logged_in"):
+                return _stream_gemini_turn_unlocked(
+                    prompt=prompt,
+                    state=None,
+                    cookie_str=None,
+                    model=model,
+                    mode_id=mode_id,
+                    effort=effort,
+                    conversation_id=conversation_id,
+                    parent_request_id=parent_request_id,
+                    parent_response_id=parent_response_id,
+                    relay_id=relay_id,
+                    dm=dm,
+                    timeout=timeout,
+                    allow_unauth=allow_unauth,
+                    on_frame=on_frame,
+                    cancel_event=cancel_event,
+                    account_id=eff_acct,
+                    base_dir=base_dir,
+                    workspace_path=workspace_path,
+                    max_turns=max_turns,
+                    max_chars=max_chars,
+                    cdp_max_uses=cdp_max_uses,
+                    _allow_canned_fallback=_allow_canned_fallback,
+                    _skip_rotation=_skip_rotation,
+                    _force_cdp_check=_force_cdp_check,
+                    _cdp_retried=True,
+                )
+        except Exception:
+            pass
+
+    if not _skip_rotation and not allow_unauth and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check):
+        try:
+            web_relay_store.record_cdp_relay_use(base_dir=base_dir, account_id=eff_acct)
+        except Exception:
+            pass
+
+    if not ok and not _skip_rotation and relay_id and conversation_id:
+        err_blob = " ".join(
+            str(e.get("message") or e) for e in (summary.get("errors") or [])
+        ) + " " + str(stderr_text or "")
+        if _CONTEXT_LIMIT_ERR_RE.search(err_blob):
+            rel_cur = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
+            fb_sum = _synthesize_local_relay_summary(
+                relay_id,
+                rel_cur,
+                rot_reason="upstream_context_limit",
+                base_dir=base_dir,
+                account_id=eff_acct,
+            )
+            web_relay_store.rotate_relay_session(
+                relay_id,
+                summary=fb_sum,
+                reason="upstream_context_limit",
+                base_dir=base_dir,
+                account_id=eff_acct,
+            )
+            return _stream_gemini_turn_unlocked(
+                prompt=prompt,
+                state=local_state,
+                cookie_str=eff_cookie,
+                model=model,
+                mode_id=mode_id,
+                effort=effort,
+                conversation_id="",
+                parent_request_id="",
+                parent_response_id="",
+                relay_id=relay_id,
+                dm=dm,
+                timeout=timeout,
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+                account_id=eff_acct,
+                base_dir=base_dir,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                _allow_canned_fallback=_allow_canned_fallback,
+                _skip_rotation=True,
+            )
+
     cid_out = str(summary.get("conversationId") or conversation_id)
     req_out = str(summary.get("requestId") or "")
     resp_out = str(summary.get("responseId") or "")
@@ -2019,9 +2342,19 @@ def _stream_gemini_turn_unlocked(
             "parent_request_id": req_out,
             "parent_response_id": resp_out,
         }
-        web_relay_store.update_state({"last_conversation": coords}, base_dir=base_dir)
+        web_relay_store.update_state({"last_conversation": coords}, base_dir=base_dir, account_id=eff_acct)
         if relay_id:
-            web_relay_store.save_relay(relay_id, coords, base_dir=base_dir)
+            web_relay_store.save_relay(relay_id, coords, base_dir=base_dir, account_id=eff_acct)
+            if ok and not _skip_rotation:
+                out_len = len(str(summary.get("display_text") or summary.get("text") or ""))
+                web_relay_store.record_relay_turn(
+                    relay_id,
+                    prompt_chars=len(prompt or ""),
+                    output_chars=out_len,
+                    workspace_path=workspace_path,
+                    base_dir=base_dir,
+                    account_id=eff_acct,
+                )
 
     prompts = summary.get("interactive_prompts") or []
     if cancelled:
@@ -2037,6 +2370,7 @@ def _stream_gemini_turn_unlocked(
 
     return {
         "ok": ok,
+        "account_id": eff_acct,
         "status": status_label,
         "http_status": http_status,
         "timed_out": timed_out,
@@ -2062,8 +2396,14 @@ def _execute_task_worker(
     relay_id: str,
     dm: bool,
     timeout: int,
+    account_id: str | None = None,
     base_dir: Path | str | None,
 ) -> None:
+    eff_acct = (
+        web_relay_store.validate_account_id(account_id)
+        if account_id
+        else web_relay_store.get_active_account_id(base_dir)
+    )
     acc_thoughts: list[str] = []
     acc_status: list[str] = []
     acc_phases: list[str] = []
@@ -2109,12 +2449,29 @@ def _execute_task_worker(
             dm=dm,
             timeout=timeout,
             on_frame=_on_frame,
+            account_id=eff_acct,
             base_dir=base_dir,
         )
         summary = res["summary"]
+        out_txt = str(summary.get("display_text") or summary.get("text") or "")
+        errs_list = summary.get("errors") or ([] if not res["stderr"] else [{"message": res["stderr"]}])
+        usage_snap = web_relay_store.record_web_relay_usage(
+            model=str(res["meta"].get("mode_cat_enum") or model or "auto"),
+            status=str(res["status"] or "completed"),
+            prompt_chars=len(prompt or ""),
+            output_chars=len(out_txt),
+            elapsed=float(res["elapsed"] or 0.0),
+            http_status=str(res["http_status"] or ""),
+            errors=errs_list,
+            stderr=str(res["stderr"] or ""),
+            text=out_txt,
+            account_id=eff_acct,
+            base_dir=base_dir,
+        )
         web_relay_store.update_task(
             task_id,
             {
+                "account_id": eff_acct,
                 "status": res["status"],
                 "http_status": res["http_status"],
                 "timed_out": res["timed_out"],
@@ -2128,9 +2485,10 @@ def _execute_task_worker(
                 "thoughts": summary.get("thoughts") or acc_thoughts,
                 "status_updates": summary.get("status_updates") or acc_status,
                 "text": summary.get("text") or "",
-                "display_text": summary.get("display_text") or summary.get("text") or "",
+                "display_text": out_txt,
                 "interactive_prompts": summary.get("interactive_prompts") or [],
-                "errors": summary.get("errors") or ([] if not res["stderr"] else [{"message": res["stderr"]}]),
+                "errors": errs_list,
+                "quota_status": usage_snap.get("quota_status", "ok"),
             },
             base_dir=base_dir,
         )
@@ -2146,12 +2504,27 @@ def _execute_task_worker(
                     "last_error": err_txt,
                 },
                 base_dir=base_dir,
+                account_id=eff_acct,
             )
+        usage_snap = web_relay_store.record_web_relay_usage(
+            model=str(model or "auto"),
+            status="failed",
+            prompt_chars=len(prompt or ""),
+            output_chars=0,
+            elapsed=0.0,
+            http_status="",
+            errors=[{"message": err_txt}],
+            stderr=err_txt,
+            account_id=eff_acct,
+            base_dir=base_dir,
+        )
         web_relay_store.update_task(
             task_id,
             {
+                "account_id": eff_acct,
                 "status": "failed",
                 "errors": [{"message": err_txt}],
+                "quota_status": usage_snap.get("quota_status", "ok"),
             },
             base_dir=base_dir,
         )
@@ -2169,14 +2542,44 @@ def start_background_turn(
     relay_id: str = "",
     dm: bool = False,
     timeout: int = 180,
+    collab_managed: bool = False,
+    account_id: str | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Create a persistent task record and spawn a background worker thread."""
+    eff_acct = (
+        web_relay_store.validate_account_id(account_id)
+        if account_id
+        else web_relay_store.get_active_account_id(base_dir)
+    )
+    raw_model_norm = re.sub(r"[\s_]+", "-", str(model or "").strip().lower())
+    if raw_model_norm in ("hydrogen-low", "4-hydrogen-low") and not (effort or "").strip():
+        effort = "low"
+        model = "fast"
+    elif raw_model_norm in ("hydrogen", "4-hydrogen"):
+        model = "fast"
+    elif raw_model_norm in ("hydrogen-thinking", "4-hydrogen-thinking"):
+        model = "fast"
+        if not (effort or "").strip() or str(effort).strip().lower() == "auto":
+            effort = "high"
+    try:
+        st_cap = web_relay_store.load_state(base_dir=base_dir, account_id=eff_acct)
+        max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
+        max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
+        if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
+            cur_m = re.sub(r"[\s_]+", "-", str(model or "auto").strip().lower())
+            if cur_m in ("pro", "4-neon", "neon", "thinking", "ultra", "auto", ""):
+                model = "fast"
+                cur_e = str(effort or "").strip().lower()
+                if cur_e in ("", "auto", "unspecified", "medium", "max"):
+                    effort = max_eff
+    except Exception:
+        pass
     init_cid = conversation_id
     init_req = parent_request_id
     init_resp = parent_response_id
     if relay_id and not init_cid:
-        rel = web_relay_store.load_relay(relay_id, base_dir)
+        rel = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
         init_cid = str(rel.get("conversation_id") or "")
         init_req = init_req or str(rel.get("parent_request_id") or "")
         init_resp = init_resp or str(rel.get("parent_response_id") or "")
@@ -2189,6 +2592,8 @@ def start_background_turn(
         conversation_id=init_cid,
         parent_request_id=init_req,
         parent_response_id=init_resp,
+        collab_managed=collab_managed,
+        account_id=eff_acct,
         base_dir=base_dir,
     )
     tid = task["task_id"]
@@ -2206,6 +2611,7 @@ def start_background_turn(
             "relay_id": relay_id,
             "dm": dm,
             "timeout": timeout,
+            "account_id": eff_acct,
             "base_dir": base_dir,
         },
         name=f"fb-web-{tid}",
@@ -2221,11 +2627,17 @@ def wait_for_task(
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Poll a task record up to ``wait_seconds`` until it leaves ``running``."""
+    raw_mode = bool(getattr(_RAW_WORKER_POLL, "active", False))
     deadline = time.monotonic() + max(0.0, min(float(wait_seconds), 60.0))
     while True:
         task = web_relay_store.load_task(task_id, base_dir=base_dir)
-        if task is None or task.get("status") != "running":
+        if task is None:
+            return None
+        still_collab = (not raw_mode) and bool(task.get("collab_managed")) and not bool(task.get("collab_done"))
+        if task.get("status") != "running" and not still_collab:
             return task
         if time.monotonic() >= deadline:
+            if still_collab and task.get("status") != "running":
+                return {**task, "status": "running", "display_text": "", "text": ""}
             return task
         time.sleep(0.15)

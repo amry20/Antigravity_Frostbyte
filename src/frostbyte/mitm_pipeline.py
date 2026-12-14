@@ -181,7 +181,7 @@ _WR_PRE_TASK_RE = re.compile(
 
 def _extract_fb_session_id(contents: list[Any]) -> str:
     """Return latest FrostByte hook session_key (`fb_sid=...`) embedded in conversation contents."""
-    for msg in reversed(contents[-12:]):
+    for msg in reversed(contents):
         if not isinstance(msg, dict):
             continue
         parts = msg.get("parts")
@@ -332,6 +332,7 @@ class MitmPipeline:
         self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = {}
         self._session_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
         self._session_codex_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
+        self._pin_to_fb_sid: OrderedDict[str, str] = OrderedDict()
         self._refresh_shaping_config(force=True)
         self._shaping_disabled_reason = ""
         self._compact_disabled_reason = ""
@@ -679,7 +680,10 @@ class MitmPipeline:
                         "prompt": consult_prompt,
                         "model": model_alias,
                         "effort": effort,
-                        "relay_id": smart_router.build_collab_relay_id(sid),
+                        "relay_id": smart_router.build_collab_relay_id(
+                            sid,
+                            workspace_cwd=board.get("workspace_cwd"),
+                        ),
                         "max_hops": 2,
                         "timeout": 75,
                         "collab_dir": str(collab_dir) if collab_dir else None,
@@ -702,90 +706,104 @@ class MitmPipeline:
                 and entry.get("has_function_call")
                 and (tools_turns - last_pc_turn) >= 3
                 and (now_ts - last_pc_at) >= 45.0
+                and (now_ts - float(board.get("last_review_at") or 0.0)) >= 45.0
                 and ws_path
                 and ws_path.is_dir()
             ):
                 diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=3072)
                 if diff_block or diff_files:
-                    mid_prompt = smart_router.build_mid_task_check_prompt(
-                        diff_block,
-                        last_user_text=str(board.get("goal_summary") or ""),
-                        changed_files=diff_files,
-                        tools_turn_count=tools_turns,
-                    )
-                    collab_blackboard.update_blackboard(
-                        sid,
-                        {
-                            "last_peer_check_at": now_ts,
-                            "last_peer_check_turn": tools_turns,
-                            "consult_count": int(board.get("consult_count") or 0) + 1,
-                        },
-                        base_dir=collab_dir,
-                    )
-                    smart_router.trigger_collab_job_thread(
-                        {
-                            "session_key": sid,
-                            "purpose": "mid_task_check",
-                            "prompt": mid_prompt,
-                            "model": "fast",
-                            "effort": "low",
-                            "relay_id": smart_router.build_collab_relay_id(sid),
-                            "max_hops": 1,
-                            "timeout": 45,
-                            "collab_dir": str(collab_dir) if collab_dir else None,
-                            "relay_dir": str(relay_dir) if relay_dir else None,
-                            "cwd": str(ws_path),
-                        }
-                    )
+                    pc_diff_hash = smart_router.compute_git_diff_hash(ws_path)
+                    if not pc_diff_hash:
+                        pc_diff_hash = hashlib.sha1(
+                            f"{diff_block}|{'|'.join(diff_files)}".encode("utf-8", errors="replace")
+                        ).hexdigest()[:16]
+                    prev_pc_hash = str(board.get("last_peer_check_diff_hash") or "")
+                    prev_rev_hash = str(board.get("last_review_diff_hash") or "")
+                    if (
+                        pc_diff_hash
+                        and not collab_blackboard.is_diff_approved(board, pc_diff_hash)
+                        and pc_diff_hash != prev_pc_hash
+                        and pc_diff_hash != prev_rev_hash
+                    ):
+                        mid_prompt = smart_router.build_mid_task_check_prompt(
+                            diff_block,
+                            last_user_text=str(board.get("goal_summary") or ""),
+                            changed_files=diff_files,
+                            tools_turn_count=tools_turns,
+                        )
+                        collab_blackboard.update_blackboard(
+                            sid,
+                            {
+                                "last_peer_check_at": now_ts,
+                                "last_peer_check_turn": tools_turns,
+                                "last_peer_check_diff_hash": pc_diff_hash,
+                                "consult_count": int(board.get("consult_count") or 0) + 1,
+                            },
+                            base_dir=collab_dir,
+                        )
+                        smart_router.trigger_collab_job_thread(
+                            {
+                                "session_key": sid,
+                                "purpose": "mid_task_check",
+                                "prompt": mid_prompt,
+                                "model": "fast",
+                                "effort": "low",
+                                "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
+                                "max_hops": 1,
+                                "timeout": 45,
+                                "collab_dir": str(collab_dir) if collab_dir else None,
+                                "relay_dir": str(relay_dir) if relay_dir else None,
+                                "cwd": str(ws_path),
+                            }
+                        )
 
             # Stage-2 Proactive Post-Fix Review: once a tools turn finishes cleanly with a new git diff
             fin = str(entry.get("finish_reason") or "").upper()
             if (
                 not entry.get("has_function_call")
                 and fin == "STOP"
-                and str(board.get("last_route") or "") == "tools"
+                and (str(board.get("last_route") or "") == "tools" or bool(board.get("requires_post_review")))
             ):
                 diff_hash = smart_router.compute_git_diff_hash(ws_path) if (ws_path and ws_path.is_dir()) else ""
                 base_hash = str(board.get("baseline_diff_hash") or "")
                 prev_rev_hash = str(board.get("last_review_diff_hash") or "")
+                approved_hash = str(board.get("approved_diff_hash") or "")
+                rev_rounds = int(board.get("review_round") or 0)
                 triggered_rev = False
                 if (
                     ws_path
                     and ws_path.is_dir()
-                    and (now_ts - float(board.get("last_review_at") or 0.0)) >= 45.0
+                    and rev_rounds < 2
                     and diff_hash
                     and diff_hash != base_hash
                     and diff_hash != prev_rev_hash
+                    and diff_hash != approved_hash
                 ):
-                    diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=4096)
-                    if diff_block:
+                    diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=5120)
+                    if diff_block and collab_blackboard.try_claim_post_fix_review(
+                        sid,
+                        diff_hash=diff_hash,
+                        cooldown_sec=0.0,
+                        ignore_cooldown=True,
+                        files_changed=diff_files,
+                        base_dir=collab_dir,
+                    ):
                         triggered_rev = True
+                        test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+                        test_cmd = str(test_info.get("command") or "")
+                        test_status = str(test_info.get("summary") or "").strip()
+                        test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else test_cmd
                         rev_prompt = smart_router.build_post_fix_review_prompt(
                             diff_block,
                             last_user_text=str(board.get("goal_summary") or ""),
                             changed_files=diff_files,
+                            test_summary=test_ev,
                         )
                         rev_model, rev_effort = smart_router.pick_smart_web_model(
                             rev_prompt,
                             preferred_model="smart",
                             state=w_state,
                             purpose="post_fix_review",
-                        )
-                        collab_blackboard.update_blackboard(
-                            sid,
-                            {
-                                "last_review_at": now_ts,
-                                "last_review_diff_hash": diff_hash,
-                                "consult_count": int(board.get("consult_count") or 0) + 1,
-                                "last_exec_summary": {
-                                    "goal": str(board.get("goal_summary") or "")[:160],
-                                    "files_changed": diff_files[:8],
-                                    "diff_hash": diff_hash,
-                                    "review_triggered": True,
-                                    "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                },
-                            },
-                            base_dir=collab_dir,
                         )
                         smart_router.trigger_collab_job_thread(
                             {
@@ -794,9 +812,10 @@ class MitmPipeline:
                                 "prompt": rev_prompt,
                                 "model": rev_model,
                                 "effort": rev_effort,
-                                "relay_id": smart_router.build_collab_relay_id(sid),
-                                "max_hops": 1,
-                                "timeout": 90,
+                                "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
+                                "diff_hash": diff_hash,
+                                "max_hops": 2,
+                                "timeout": 110,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
                                 "relay_dir": str(relay_dir) if relay_dir else None,
                                 "cwd": str(ws_path),
@@ -805,20 +824,54 @@ class MitmPipeline:
                 if not triggered_rev:
                     goal_now = str(board.get("goal_summary") or "")[:160]
                     lex = board.get("last_exec_summary") if isinstance(board.get("last_exec_summary"), dict) else {}
-                    if goal_now and lex.get("goal") != goal_now:
+                    prev_lex_hash = str(lex.get("diff_hash") or "")
+                    if (diff_hash and diff_hash != prev_lex_hash) or (goal_now and lex.get("goal") != goal_now):
+                        ws_telem = (
+                            smart_router.collect_workspace_telemetry(ws_path)
+                            if (ws_path and ws_path.is_dir())
+                            else {}
+                        )
+                        mod_files = [str(f) for f in (ws_telem.get("git_modified_files") or []) if str(f).strip()][:8]
                         collab_blackboard.update_blackboard(
                             sid,
                             {
                                 "last_exec_summary": {
-                                    "goal": goal_now,
-                                    "files_changed": [],
+                                    "goal": goal_now or str(lex.get("goal") or ""),
+                                    "files_changed": mod_files,
                                     "diff_hash": diff_hash,
-                                    "review_triggered": bool(prev_rev_hash and prev_rev_hash == diff_hash),
+                                    "review_triggered": bool(diff_hash and prev_rev_hash and prev_rev_hash == diff_hash),
                                     "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                 }
                             },
                             base_dir=collab_dir,
                         )
+            elif (
+                entry.get("has_function_call")
+                and str(board.get("last_route") or "") == "tools"
+                and ws_path
+                and ws_path.is_dir()
+            ):
+                mid_hash = smart_router.compute_git_diff_hash(ws_path)
+                lex = board.get("last_exec_summary") if isinstance(board.get("last_exec_summary"), dict) else {}
+                if mid_hash and mid_hash != str(lex.get("diff_hash") or ""):
+                    ws_telem = smart_router.collect_workspace_telemetry(ws_path)
+                    mod_files = [str(f) for f in (ws_telem.get("git_modified_files") or []) if str(f).strip()][:8]
+                    still_approved = bool(board.get("approved_diff_hash") == mid_hash and board.get("consensus") == "approved")
+                    upd_mid: dict[str, Any] = {
+                        "last_exec_summary": {
+                            "goal": str(board.get("goal_summary") or "")[:160],
+                            "files_changed": mod_files,
+                            "diff_hash": mid_hash,
+                            "review_triggered": False,
+                            "verdict": "approved" if still_approved else "pending",
+                            "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        }
+                    }
+                    if not still_approved and str(board.get("consensus") or "") == "approved":
+                        upd_mid["consensus"] = "pending"
+                        upd_mid["approved_diff_hash"] = ""
+                        upd_mid["review_round"] = 0
+                    collab_blackboard.update_blackboard(sid, upd_mid, base_dir=collab_dir)
         except Exception:
             pass
 
@@ -954,7 +1007,7 @@ class MitmPipeline:
         if not isinstance(task, dict) or task.get("status") != "completed":
             return None
         ans = str(task.get("display_text") or task.get("text") or "").strip()
-        if not ans or "NEEDS_LOCAL_TOOLS:" in ans:
+        if not ans or "NEEDS_LOCAL_TOOLS:" in ans or ans.lstrip().upper().startswith("FIX_PLAN:"):
             return None
         badge = str(task.get("model_display") or task.get("model") or target_model).strip() or target_model
         out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
@@ -1645,6 +1698,13 @@ class MitmPipeline:
             if session_pin_key
             else ""
         )
+        if fb_sid and session_pin_key:
+            self._pin_to_fb_sid.pop(session_pin_key, None)
+            self._pin_to_fb_sid[session_pin_key] = fb_sid
+            if len(self._pin_to_fb_sid) > 128:
+                self._pin_to_fb_sid.popitem(last=False)
+        elif not fb_sid and session_pin_key:
+            fb_sid = self._pin_to_fb_sid.get(session_pin_key, "")
         collab_session_id = fb_sid or session_id
         ctx_msg0_tag = ""
         if contents:
@@ -1852,11 +1912,17 @@ class MitmPipeline:
                 self._debug_req(method, host, path, f"skipped (ide helper, n={len(contents)}, bytes={req_bytes})")
         else:
             priority = self.compactor_priority
+            eff_collab_sid = fb_sid or session_id or ""
+            at_user_boundary = (
+                self._is_user_turn_boundary(contents)
+                and not self._has_active_pending_web_task(collab_sid=eff_collab_sid)
+            )
             auto_compact_active = (
                 bool(self.auto_compact)
                 and not self._compact_disabled_reason
                 and not codex_incremental
                 and priority not in {"native_only", "off"}
+                and at_user_boundary
             )
             eff_min_messages = (
                 max(self.compact_min_messages, 80) if priority == "native_first" else self.compact_min_messages
@@ -1907,6 +1973,7 @@ class MitmPipeline:
                 idle_seconds = max(0.0, time.time() - last_resp_wall) if last_resp_wall is not None else None
             restart_triggered = (
                 bool(self.restart_compact)
+                and at_user_boundary
                 and session_key is not None
                 and not is_prewarm_req
                 and last_resp_mono is None
@@ -2151,6 +2218,11 @@ class MitmPipeline:
                     self.stats["frozen_chars_saved"] += prefix_saved_chars
                 breakdown = measure_contents_breakdown(result["contents"])
                 if compact_fresh or compact_extended:
+                    eff_collab_sid = fb_sid or session_id or ""
+                    self._inject_active_state_into_compacted_contents(
+                        result["contents"],
+                        collab_sid=eff_collab_sid,
+                    )
                     raw_sig_chars = measure_contents_breakdown(contents)["thought_signature_chars"]
                     if td_pin_key:
                         self._session_tool_desc_snapshots.pop(td_pin_key, None)
@@ -2836,6 +2908,103 @@ class MitmPipeline:
             f"({cstats['raw_chars']}->{cstats['out_chars']} chars)"
         )
         return pair, cstats
+
+    def _has_active_pending_web_task(self, *, collab_sid: str) -> bool:
+        """Return True if a background Web Relay task is currently running for this session."""
+        if not collab_sid:
+            return False
+        try:
+            from . import collab_blackboard
+
+            collab_dir = (
+                None
+                if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip()
+                else (self._mitm_dir.parent / "collab")
+            )
+            bpath, _ = collab_blackboard._board_paths(collab_sid, collab_dir)
+            if not bpath.is_file():
+                return False
+            board = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
+            pt = board.get("pending_web_task")
+            return isinstance(pt, dict) and str(pt.get("status") or "") == "running"
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_user_turn_boundary(contents: list[Any]) -> bool:
+        """Return True when not in the middle of an active functionCall/functionResponse tool turn."""
+        if not contents or not isinstance(contents[-1], dict):
+            return False
+        last_msg = contents[-1]
+        parts = last_msg.get("parts")
+        if isinstance(parts, list):
+            for p in parts:
+                if isinstance(p, dict) and (
+                    "functionResponse" in p
+                    or "function_response" in p
+                    or "functionCall" in p
+                    or "function_call" in p
+                ):
+                    return False
+        return True
+
+    def _inject_active_state_into_compacted_contents(
+        self,
+        compacted_contents: list[Any],
+        *,
+        collab_sid: str,
+    ) -> None:
+        """Preserve active goal, modified files, and blackboard status in the compacted summary."""
+        if not collab_sid or not compacted_contents or not isinstance(compacted_contents[0], dict):
+            return
+        try:
+            from . import collab_blackboard
+
+            collab_dir = (
+                None
+                if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip()
+                else (self._mitm_dir.parent / "collab")
+            )
+            bpath, _ = collab_blackboard._board_paths(collab_sid, collab_dir)
+            if not bpath.is_file():
+                return
+            board = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
+        except Exception:
+            return
+
+        goal = str(board.get("goal_summary") or "").strip()
+        mod_files = [str(f).strip() for f in (board.get("modified_files") or []) if str(f).strip()]
+        if not mod_files and isinstance(board.get("last_exec_summary"), dict):
+            mod_files = [
+                str(f).strip()
+                for f in (board["last_exec_summary"].get("changed_files") or [])
+                if str(f).strip()
+            ]
+        consensus = str(board.get("consensus") or "none").strip()
+        rev_round = int(board.get("review_round") or 0)
+        last_route = str(board.get("last_route") or "").strip()
+        req_rev = bool(board.get("requires_post_review", False))
+
+        lines: list[str] = []
+        if goal:
+            lines.append(f"Goal: {goal[:400]}")
+        if mod_files:
+            lines.append(f"Modified Files: {', '.join(mod_files[:25])}")
+        lines.append(
+            f"Blackboard Status: consensus={consensus}, review_round={rev_round}, "
+            f"last_route={last_route or '-'}, requires_post_review={req_rev}"
+        )
+        if not lines:
+            return
+
+        parts = compacted_contents[0].get("parts")
+        if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
+            return
+        cur_txt = str(parts[0].get("text") or "")
+        if "[FrostByte Active Task State]" in cur_txt:
+            return
+        block = "\n\n[FrostByte Active Task State]\n" + "\n".join(lines)
+        parts[0]["text"] = cur_txt + block
 
     def _maybe_schedule_speculative_precompact(
         self,

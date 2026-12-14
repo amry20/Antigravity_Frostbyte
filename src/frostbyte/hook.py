@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -351,6 +352,14 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
         "ledger_offset": 0,
         "discovery_streak": 0,
         "discovery_calls": {},
+        "last_tool_sig": "",
+        "last_tool_sig_epoch": 0.0,
+        "prev_tool_sig": "",
+        "prev_tool_sig_epoch": 0.0,
+        "last_tool_step": None,
+        "prev_tool_step": None,
+        "no_diff_tool_turns": 0,
+        "last_diff_hash": "",
     }
     if not path.is_file():
         return default_state
@@ -366,6 +375,14 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
                     if isinstance(data.get("discovery_calls"), dict)
                     else {}
                 ),
+                "last_tool_sig": str(data.get("last_tool_sig") or ""),
+                "last_tool_sig_epoch": float(data.get("last_tool_sig_epoch", 0.0) or 0.0),
+                "prev_tool_sig": str(data.get("prev_tool_sig") or ""),
+                "prev_tool_sig_epoch": float(data.get("prev_tool_sig_epoch", 0.0) or 0.0),
+                "last_tool_step": data.get("last_tool_step") if isinstance(data.get("last_tool_step"), int) and not isinstance(data.get("last_tool_step"), bool) else None,
+                "prev_tool_step": data.get("prev_tool_step") if isinstance(data.get("prev_tool_step"), int) and not isinstance(data.get("prev_tool_step"), bool) else None,
+                "no_diff_tool_turns": max(0, int(data.get("no_diff_tool_turns", 0) or 0)),
+                "last_diff_hash": str(data.get("last_diff_hash") or ""),
             }
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         pass
@@ -465,7 +482,12 @@ def _count_consecutive_cmd_failures(
     return consecutive
 
 
-def _record_session_edit_guard(cfg: Config, sid: str) -> None:
+def _record_session_edit_guard(
+    cfg: Config,
+    sid: str,
+    *,
+    file_paths: list[str] | None = None,
+) -> None:
     if not sid or not cfg.guard_tool_loops:
         return
     path = _session_guard_cache_path(cfg, sid)
@@ -474,7 +496,210 @@ def _record_session_edit_guard(cfg: Config, sid: str) -> None:
     state["ledger_offset"] = _ledger_byte_size(cfg.ledger_path)
     state["discovery_streak"] = 0
     state["discovery_calls"] = {}
+    state["no_diff_tool_turns"] = 0
     _save_session_guard(path, state)
+    try:
+        from . import collab_blackboard
+
+        cdir = collab_blackboard.resolve_collab_dir()
+        bpath, _ = collab_blackboard._board_paths(sid, cdir)
+        if bpath.is_file():
+            cur = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            cur_cons = str(cur.get("consensus") or "none")
+            patch_b: dict[str, Any] = {}
+            if int(cur.get("no_diff_tool_turns") or 0) != 0:
+                patch_b["no_diff_tool_turns"] = 0
+            if file_paths:
+                existing = [str(p) for p in (cur.get("modified_files") or []) if str(p).strip()]
+                changed = False
+                for fp in file_paths:
+                    fps = str(fp).strip()
+                    if fps and fps not in existing:
+                        existing.append(fps)
+                        changed = True
+                if changed:
+                    patch_b["modified_files"] = existing[-50:]
+            if str(cur.get("last_route") or "") != "tools":
+                patch_b["last_route"] = "tools"
+            if not cur.get("requires_post_review"):
+                patch_b["requires_post_review"] = True
+            if cur_cons == "approved":
+                patch_b["consensus"] = "pending"
+                patch_b["approved_diff_hash"] = ""
+                patch_b["review_round"] = 0
+                patch_b["signoff_note"] = ""
+            elif cur_cons in ("none", "error"):
+                patch_b["consensus"] = "pending"
+            if patch_b:
+                collab_blackboard.update_blackboard(sid, patch_b, base_dir=cdir)
+    except Exception:
+        pass
+
+
+_CONSECUTIVE_DEDUP_EXEMPT_TOOLS = frozenset({"command_status", "fb_web_status"})
+
+
+def _resolve_tool_cwd(payload: dict[str, Any], args: dict[str, Any], sid: str) -> Path | None:
+    candidates: list[str] = []
+    for key in ("cwd", "Cwd"):
+        val = args.get(key) or payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"):
+        vals = payload.get(key)
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    for c in candidates:
+        try:
+            p = Path(c).expanduser()
+            if p.is_dir():
+                return p
+        except OSError:
+            continue
+    if sid:
+        try:
+            from . import collab_blackboard
+
+            cdir = collab_blackboard.resolve_collab_dir()
+            bpath, _ = collab_blackboard._board_paths(sid, cdir)
+            if bpath.is_file():
+                board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                ws = str(board.get("workspace_cwd") or "").strip()
+                if ws:
+                    p = Path(ws).expanduser()
+                    if p.is_dir():
+                        return p
+        except Exception:
+            pass
+    return None
+
+
+def _check_consecutive_tool_and_diff_circuit(
+    cfg: Config,
+    *,
+    sid: str,
+    tool_name: str,
+    args: dict[str, Any],
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Block back-to-back identical tool calls and cap consecutive tool turns without a diff change."""
+    if not cfg.guard_tool_loops or not sid:
+        return None
+    path = _session_guard_cache_path(cfg, sid)
+    state = _load_session_guard(path)
+    compact_ts = _get_compaction_epoch_ts(cfg)
+    raw_sig = f"{tool_name}::{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+    sig = hashlib.sha256(raw_sig.encode("utf-8", errors="replace")).hexdigest()
+
+    if tool_name not in _CONSECUTIVE_DEDUP_EXEMPT_TOOLS and not (
+        tool_name == "run_command"
+        or tool_name in _DISCOVERY_TOOL_NAMES
+        or tool_name in _READ_TOOL_NAMES
+        or tool_name in _MCP_DISCOVERY_DEDUP_ONLY
+    ):
+        prev_sig = str(state.get("last_tool_sig") or "")
+        prev_epoch = float(state.get("last_tool_sig_epoch", 0.0) or 0.0)
+        if prev_sig and prev_sig == sig and prev_epoch >= compact_ts:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked consecutive identical tool call (`{tool_name}` with identical arguments). "
+                    "Do not repeat the exact same call back-to-back; reuse prior output, change arguments, or pivot."
+                ),
+            }
+
+    is_write_tool = (tool_name in _WRITE_TOOL_NAMES) or (tool_name == "fb_apply_edits" and not args.get("dry_run"))
+    is_exempt_poll = tool_name in _CONSECUTIVE_DEDUP_EXEMPT_TOOLS
+    ws_path = _resolve_tool_cwd(payload, args, sid)
+    diff_hash = ""
+    if ws_path is not None:
+        try:
+            from . import smart_router
+
+            diff_hash = smart_router.compute_git_diff_hash(ws_path)
+        except Exception:
+            diff_hash = ""
+
+    raw_step = payload.get("stepIdx")
+    cur_step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+    prev_step = state.get("last_tool_step")
+    replayed_step = (
+        cur_step is not None
+        and isinstance(prev_step, int)
+        and cur_step <= prev_step
+    )
+
+    if not is_write_tool and not is_exempt_poll and not replayed_step:
+        try:
+            from . import collab_blackboard
+
+            cdir = collab_blackboard.resolve_collab_dir()
+            bpath, _ = collab_blackboard._board_paths(sid, cdir)
+            if bpath.is_file():
+                board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                if bool(board.get("task_active")) and collab_blackboard.is_diff_approved(board, diff_hash):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            "[FrostByte Terminal Gate | LGTM Approved] Stage-2 Review already approved this diff "
+                            "(consensus=approved). Stop calling tools and present your final answer to the user."
+                        ),
+                    }
+        except Exception:
+            pass
+
+    if is_write_tool or replayed_step or ws_path is None:
+        state["no_diff_tool_turns"] = 0
+        if diff_hash:
+            state["last_diff_hash"] = diff_hash
+    elif not is_exempt_poll:
+        prev_hash = str(state.get("last_diff_hash") or "")
+        if diff_hash and diff_hash != prev_hash:
+            state["no_diff_tool_turns"] = 0
+            state["last_diff_hash"] = diff_hash
+        else:
+            no_diff_turns = int(state.get("no_diff_tool_turns", 0) or 0) + 1
+            state["no_diff_tool_turns"] = no_diff_turns
+            max_turns = int(getattr(cfg, "guard_max_no_diff_turns", 16) or 0)
+            if max_turns > 0 and no_diff_turns >= max_turns:
+                _save_session_guard(path, state)
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Circuit breaker: {no_diff_turns} consecutive tool turns without any working tree diff change "
+                        f"(limit={max_turns}). Stop looping, summarize current findings, or report the blocker."
+                    ),
+                }
+
+    raw_step = payload.get("stepIdx")
+    cur_step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+    state["prev_tool_step"] = state.get("last_tool_step")
+    state["last_tool_step"] = cur_step
+    state["prev_tool_sig"] = str(state.get("last_tool_sig") or "")
+    state["prev_tool_sig_epoch"] = float(state.get("last_tool_sig_epoch", 0.0) or 0.0)
+    state["last_tool_sig"] = sig
+    state["last_tool_sig_epoch"] = compact_ts
+    _save_session_guard(path, state)
+    try:
+        from . import collab_blackboard
+
+        cdir = collab_blackboard.resolve_collab_dir()
+        bpath, _ = collab_blackboard._board_paths(sid, cdir)
+        if bpath.is_file():
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "task_active": True,
+                    "no_diff_tool_turns": int(state.get("no_diff_tool_turns", 0) or 0),
+                    **({"last_observed_diff_hash": diff_hash} if diff_hash else {}),
+                },
+                base_dir=cdir,
+            )
+    except Exception:
+        pass
+    return None
 
 
 def _reset_discovery_streak(cfg: Config, sid: str) -> None:
@@ -1117,6 +1342,16 @@ def process_hook_payload(
     raw_step = payload.get("stepIdx")
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
 
+    circuit_decision = _check_consecutive_tool_and_diff_circuit(
+        cfg,
+        sid=sid,
+        tool_name=tool_name,
+        args=args,
+        payload=payload,
+    )
+    if circuit_decision is not None:
+        return circuit_decision
+
     if is_mcp and tool_name in _MCP_SHELL_EXEC_NAMES:
         _reset_discovery_streak(cfg, sid)
         if tool_name in {"ctx_execute", "fb_execute"}:
@@ -1150,10 +1385,13 @@ def process_hook_payload(
 
     if is_mcp and tool_name == "fb_apply_edits":
         if not args.get("dry_run"):
-            _record_session_edit_guard(cfg, sid)
+            edited_paths: list[str] = []
             for ed in (args.get("edits") or []):
                 if isinstance(ed, dict) and ed.get("path"):
-                    _invalidate_session_reads(cfg, sid, str(ed["path"]))
+                    ep = str(ed["path"])
+                    edited_paths.append(ep)
+                    _invalidate_session_reads(cfg, sid, ep)
+            _record_session_edit_guard(cfg, sid, file_paths=edited_paths)
         return {"decision": "allow"}
 
     if is_mcp and tool_name in _MCP_DISCOVERY_DEDUP_ONLY:
@@ -1172,6 +1410,13 @@ def process_hook_payload(
     if not is_mcp and tool_name == "run_command":
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
+        if sid and cmd and re.search(r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b", cmd, re.IGNORECASE):
+            try:
+                from . import collab_blackboard
+
+                collab_blackboard.record_test_evidence(sid, command=cmd[:180], summary="invoked (exit status unverified)")
+            except Exception:
+                pass
         cwd_arg = str(args.get("Cwd") or args.get("cwd") or "").strip()
         destructive_decision = _check_destructive_command(cfg, cmd)
         if destructive_decision is not None:
@@ -1200,6 +1445,25 @@ def process_hook_payload(
                         f"Blocked repeat failing command (failed {fail_count}x consecutively in this session "
                         "with no file edits since). Stop retrying the identical command; inspect the error, "
                         "edit the target file, or report the blocker."
+                    ),
+                }
+            prev_step = guard_state.get("prev_tool_step")
+            replayed_step = (
+                step_idx is not None
+                and isinstance(prev_step, int)
+                and step_idx <= prev_step
+            )
+            if (
+                not replayed_step
+                and guard_state.get("prev_tool_sig")
+                and guard_state.get("prev_tool_sig") == guard_state.get("last_tool_sig")
+                and float(guard_state.get("prev_tool_sig_epoch", 0.0) or 0.0) >= compact_ts
+            ):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Blocked consecutive identical tool call (`run_command` with identical arguments). "
+                        "Do not repeat the exact same call back-to-back; reuse prior output, change arguments, or pivot."
                     ),
                 }
         prefix = resolve_runner_prefix(runner_prefix)
@@ -1350,7 +1614,7 @@ def process_hook_payload(
                             }
         if cfg.guard_read_dedup and sid and target_path:
             _invalidate_session_reads(cfg, sid, target_path)
-        _record_session_edit_guard(cfg, sid)
+        _record_session_edit_guard(cfg, sid, file_paths=[target_path] if target_path else None)
         return {"decision": "allow"}
 
     if tool_name in _URL_TOOL_NAMES and cfg.guard_urls:
@@ -1532,37 +1796,57 @@ def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
     return "auto", "ambiguous"
 
 
-def _extract_latest_user_turn_meta(transcript_path_raw: Any) -> tuple[str, str]:
-    """Return ``(step_index_str, prompt_text)`` for the latest USER_EXPLICIT <USER_REQUEST> entry."""
+def _extract_transcript_turn_info(transcript_path_raw: Any) -> tuple[str, str, str, bool]:
+    """Return ``(user_step_str, prompt_text, latest_source, has_post_user_activity)`` from transcript tail."""
     raw_path = str(transcript_path_raw or "").strip()
     if not raw_path:
-        return "", ""
+        return "", "", "", False
     try:
         p = Path(raw_path).expanduser()
         if not p.is_file():
-            return "", ""
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        for ln in reversed(lines[-30:]):
+            return "", "", "", False
+        fsize = p.stat().st_size
+        if fsize > 262144:
+            with p.open("rb") as fh:
+                fh.seek(-262144, os.SEEK_END)
+                raw_text = fh.read().decode("utf-8", errors="replace")
+            lines = raw_text.splitlines()[1:]
+        else:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        latest_source = ""
+        has_post_user_activity = False
+        for ln in reversed(lines[-300:]):
             try:
                 rec = json.loads(ln)
             except json.JSONDecodeError:
                 continue
-            if rec.get("source") == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
+            src = str(rec.get("source") or "").strip().upper()
+            if src and not latest_source:
+                latest_source = src
+            if src == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
                 content = rec["content"]
                 m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
                 if m:
                     extracted = m.group(1).strip()
                     if extracted:
                         step_val = str(rec.get("step_index") or "").strip()
-                        return step_val, extracted
+                        return step_val, extracted, latest_source, has_post_user_activity
                 elif "<SYSTEM_MESSAGE>" not in content:
                     extracted = content.strip()
                     if extracted:
                         step_val = str(rec.get("step_index") or "").strip()
-                        return step_val, extracted
+                        return step_val, extracted, latest_source, has_post_user_activity
+            if src in ("SYSTEM", "SYSTEM_SDK") or (src == "MODEL" and str(rec.get("content") or "").strip()):
+                has_post_user_activity = True
+        return "", "", latest_source, has_post_user_activity
     except OSError:
-        return "", ""
-    return "", ""
+        return "", "", "", False
+
+
+def _extract_latest_user_turn_meta(transcript_path_raw: Any) -> tuple[str, str]:
+    """Return ``(step_index_str, prompt_text)`` for the latest USER_EXPLICIT <USER_REQUEST> entry."""
+    step_val, extracted, _, _ = _extract_transcript_turn_info(transcript_path_raw)
+    return step_val, extracted
 
 
 def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
@@ -1682,8 +1966,15 @@ def handle_pre_invocation(
             if (relay_file is not None and relay_file.is_file())
             else {}
         )
+        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        allow_bg = (not is_pytest) and (relay_base_dir is None)
+
         t_path = data.get("transcriptPath") or data.get("transcript_path")
-        user_step, transcript_prompt = _extract_latest_user_turn_meta(t_path)
+        if not t_path and allow_bg and rid and rid != "default":
+            cand_tr = Path.home() / ".gemini" / "antigravity" / "brain" / rid / ".system_generated" / "logs" / "transcript.jsonl"
+            if cand_tr.is_file():
+                t_path = str(cand_tr)
+        user_step, transcript_prompt, latest_source, has_post_user_activity = _extract_transcript_turn_info(t_path)
         prompt = str(
             data.get("lastUserInput")
             or data.get("userInput")
@@ -1768,14 +2059,16 @@ def handle_pre_invocation(
                 inv_num = 0
 
         prev_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+        goal_norm = " ".join(prompt.split())[:280]
+        prev_goal_norm = str(prev_board.get("goal_summary") or "")
         is_resumed_step = bool(
             inv_num == 0
-            and user_step
-            and str(prev_board.get("last_user_step") or "") == user_step
+            and (
+                (user_step and str(prev_board.get("last_user_step") or "") == user_step)
+                or has_post_user_activity
+                or (latest_source in ("SYSTEM", "SYSTEM_SDK", "MODEL") and prev_goal_norm and goal_norm == prev_goal_norm)
+            )
         )
-
-        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        allow_bg = (not is_pytest) and (relay_base_dir is None)
 
         # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up or resumed subagent steps
         if inv_num != 0 or is_resumed_step:
@@ -1802,52 +2095,71 @@ def handle_pre_invocation(
                 allow_bg
                 and state.get("logged_in")
                 and policy in ("smart", "aggressive")
-                and str(board.get("last_route") or "") == "tools"
+                and (str(board.get("last_route") or "") == "tools" or bool(board.get("requires_post_review")))
                 and bool(board.get("requires_post_review"))
             ):
                 ws_raw = str(board.get("workspace_cwd") or "").strip()
                 ws_path = Path(ws_raw) if ws_raw else None
-                if ws_path and ws_path.is_dir() and (time.time() - float(board.get("last_review_at") or 0.0)) >= 30.0:
+                pending_rev = board.get("pending_web_task") if isinstance(board.get("pending_web_task"), dict) else {}
+                rev_already_running = (
+                    str(pending_rev.get("status") or "") == "running"
+                    and str(pending_rev.get("purpose") or "") == "post_fix_review"
+                )
+                if (
+                    ws_path
+                    and ws_path.is_dir()
+                    and not rev_already_running
+                    and int(board.get("review_round") or 0) < 2
+                    and (time.time() - float(board.get("last_review_at") or 0.0)) >= 90.0
+                ):
                     cur_diff_hash = smart_router.compute_git_diff_hash(ws_path)
                     if (
                         cur_diff_hash
                         and cur_diff_hash != str(board.get("baseline_diff_hash") or "")
                         and cur_diff_hash != str(board.get("last_review_diff_hash") or "")
+                        and cur_diff_hash != str(board.get("approved_diff_hash") or "")
                     ):
-                        diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=4096)
-                        if diff_block:
-                            collab_blackboard.update_blackboard(
-                                rid,
-                                {
-                                    "last_review_at": time.time(),
-                                    "last_review_diff_hash": cur_diff_hash,
-                                    "consult_count": int(board.get("consult_count") or 0) + 1,
-                                    "last_exec_summary": {
-                                        "files_changed": diff_files[:8],
-                                        "diff_hash": cur_diff_hash,
-                                        "review_triggered": True,
-                                        "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                    },
-                                },
-                                base_dir=cdir,
-                            )
+                        diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=5120)
+                        if diff_block and collab_blackboard.try_claim_post_fix_review(
+                            rid,
+                            diff_hash=cur_diff_hash,
+                            cooldown_sec=90.0,
+                            files_changed=diff_files,
+                            base_dir=cdir,
+                        ):
+                            test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+                            test_cmd = str(test_info.get("command") or "")
+                            test_status = str(test_info.get("summary") or "").strip()
+                            test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else test_cmd
                             rev_prompt = smart_router.build_post_fix_review_prompt(
                                 diff_block,
                                 last_user_text=str(board.get("goal_summary") or ""),
                                 changed_files=diff_files,
+                                test_summary=test_ev,
+                            )
+                            rev_model, rev_effort = smart_router.pick_smart_web_model(
+                                rev_prompt,
+                                preferred_model=("fast" if str(state.get("auto_route_model") or "").strip().lower() == "fast" else "smart"),
+                                state=state,
+                                purpose="post_fix_review",
                             )
                             rev_job = {
                                 "session_key": rid,
                                 "purpose": "post_fix_review",
                                 "prompt": rev_prompt,
-                                "model": "pro",
-                                "effort": "medium",
-                                "relay_id": smart_router.build_collab_relay_id(rid),
-                                "max_hops": 1,
-                                "timeout": 90,
+                                "model": rev_model,
+                                "effort": rev_effort,
+                                "relay_id": smart_router.build_collab_relay_id(
+                                    rid,
+                                    workspace_cwd=board.get("workspace_cwd") or _extract_workspace_cwd(data),
+                                ),
+                                "diff_hash": cur_diff_hash,
+                                "max_hops": 2,
+                                "timeout": 110,
                                 "wait_seconds": 0.0,
                                 "collab_dir": str(cdir) if cdir else None,
                                 "relay_dir": str(rdir) if rdir else None,
+                                "mitm_dir": str(mdir) if mdir else None,
                                 "cwd": str(ws_path),
                             }
                             if not _try_dashboard_collab_dispatch(rev_job, timeout_sec=0.35).get("task_id"):
@@ -1889,11 +2201,14 @@ def handle_pre_invocation(
         helper_err = str(decision.get("helper_error") or "")
         router_ms = decision["router_ms"]
         topic = decision.get("relay_topic") or ""
+        target_rid = smart_router.build_collab_relay_id(rid, workspace_cwd=ws_cwd)
         try:
+            goal_now = " ".join(prompt.split())[:280]
             board_patch: dict[str, Any] = {
-                "goal_summary": " ".join(prompt.split())[:280],
+                "goal_summary": goal_now,
                 "last_route": route,
                 "workspace_cwd": str(ws_cwd),
+                "workspace_relay_id": target_rid,
                 "requires_post_review": (bool(decision.get("requires_post_review")) if route == "tools" else False),
             }
             if user_step:
@@ -1902,14 +2217,24 @@ def handle_pre_invocation(
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
             elif route in ("web_relay", "hybrid_pack"):
                 board_patch["last_audit_plan"] = {}
+            if goal_now != prev_goal:
+                board_patch["consensus"] = "pending" if (route == "tools" and board_patch["requires_post_review"]) else "none"
+                board_patch["approved_diff_hash"] = ""
+                board_patch["review_round"] = 0
+                board_patch["last_review_diff_hash"] = ""
+                board_patch["signoff_note"] = ""
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
                 base_dir=cdir,
             )
+            if allow_bg and target_rid.startswith("ws_"):
+                web_relay_store.update_state(
+                    {"active_workspace_relay_id": target_rid, "active_workspace_cwd": str(ws_cwd)},
+                    base_dir=rdir,
+                )
         except Exception:
             pass
-        target_rid = rid
 
         if route == "skip":
             _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, helper_error=helper_err, web_model=target_model, router_ms=router_ms)
@@ -1917,7 +2242,7 @@ def handle_pre_invocation(
 
         if route == "tools":
             audit_plan = collab_blackboard.pop_last_audit_plan(rid, base_dir=cdir)
-            if audit_plan:
+            if audit_plan and not smart_router._is_truncation_complaint_without_bug(str(audit_plan.get("text") or "")):
                 try:
                     collab_blackboard.update_blackboard(rid, {"requires_post_review": True}, base_dir=cdir)
                 except Exception:
@@ -1938,7 +2263,8 @@ def handle_pre_invocation(
                 )
                 plan_msg = (
                     f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
-                    "Execute the concrete fixes/verification below directly using local tools (do NOT re-analyze from scratch):\n\n"
+                    "Execute the concrete file/symbol/idea directives below directly using local tools "
+                    "(do NOT re-scan the codebase for files already specified), then run verification so Stage-2 consolidation can sign off:\n\n"
                     f"{audit_plan.get('text') or ''}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
@@ -1961,6 +2287,7 @@ def handle_pre_invocation(
                     "wait_seconds": 0.0,
                     "collab_dir": str(cdir) if cdir else None,
                     "relay_dir": str(rdir) if rdir else None,
+                    "mitm_dir": str(mdir) if mdir else None,
                     "cwd": str(ws_cwd),
                 }
                 disp_prespin = _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35)
@@ -2025,7 +2352,24 @@ def handle_pre_invocation(
                     if df not in packed_hints:
                         packed_hints.append(df)
 
-        if ws_relevant and (route == "hybrid_pack" or decision.get("needs_local_context") or decision.get("needs_project_overview")):
+        is_fresh_ws_chat = False
+        if route in ("web_relay", "hybrid_pack") and ws_relevant:
+            try:
+                rel_meta = web_relay_store.load_relay(target_rid, base_dir=rdir)
+                is_fresh_ws_chat = not str(rel_meta.get("conversation_id") or "").strip() or int(rel_meta.get("turn_count") or 0) == 0
+            except Exception:
+                is_fresh_ws_chat = False
+        if ws_relevant and (
+            route == "hybrid_pack"
+            or decision.get("needs_local_context")
+            or decision.get("needs_project_overview")
+            or is_fresh_ws_chat
+        ):
+            has_content_ctx = False
+            if route == "hybrid_pack" or decision.get("needs_project_overview") or is_fresh_ws_chat:
+                tree_block, _ = smart_router.pack_workspace_tree(ws_cwd, max_entries=90)
+                if tree_block:
+                    ctx_sections.append(tree_block)
             if decision.get("needs_project_overview"):
                 ov_block, ov_files, _ = smart_router.pack_project_overview(
                     prompt,
@@ -2035,22 +2379,56 @@ def handle_pre_invocation(
                     allow_without_keyword=True,
                 )
                 if ov_block:
+                    has_content_ctx = True
                     lbl = ", ".join(ov_files) if ov_files else "workspace tree"
                     ctx_sections.append(
                         f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}"
                     )
-            ctx_block, packed_files, _ = smart_router.pack_local_context(
-                prompt,
+            pack_hints_filtered, already_seen_files = smart_router.filter_unseen_or_changed_hints(
                 packed_hints,
                 cwd=ws_cwd,
-                max_files=2,
-                max_total_bytes=8192,
+                relay_id=target_rid,
+                relay_dir=rdir,
             )
+            if already_seen_files:
+                ctx_sections.append(
+                    f"Already in current Web Relay chat history (unchanged since last sent): {', '.join(already_seen_files)}"
+                )
+            if mdir is not None and not is_pytest:
+                ctx_block, packed_files, _, _ = smart_router.resolve_needs_context_with_helper(
+                    prompt,
+                    pack_hints_filtered,
+                    cwd=ws_cwd,
+                    mitm_dir=mdir,
+                    max_files=4,
+                    max_total_bytes=10240,
+                )
+            else:
+                ctx_block, packed_files, _ = smart_router.pack_local_context(
+                    prompt,
+                    pack_hints_filtered,
+                    cwd=ws_cwd,
+                    max_files=4,
+                    max_total_bytes=10240,
+                )
             if ctx_block:
+                has_content_ctx = True
                 ctx_sections.append(
                     f"Relevant read-only local files ({', '.join(packed_files)}, secrets redacted):\n\n{ctx_block}"
                 )
-            elif route == "hybrid_pack" and not ctx_sections:
+                if packed_files and target_rid:
+                    try:
+                        fps = smart_router.collect_file_fingerprints(packed_files, cwd=ws_cwd)
+                        if fps:
+                            web_relay_store.mark_relay_seen_files(
+                                target_rid,
+                                fps,
+                                workspace_path=str(ws_cwd),
+                                base_dir=rdir,
+                            )
+                    except Exception:
+                        pass
+            elif route == "hybrid_pack" and not has_content_ctx:
                 ov_block, ov_files, _ = smart_router.pack_project_overview(
                     prompt,
                     cwd=ws_cwd,
@@ -2100,7 +2478,16 @@ def handle_pre_invocation(
                 ctx_sections.insert(0, brief)
 
         if ctx_sections:
-            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}"
+            proto_note = ""
+            if decision["route"] == "hybrid_pack" or decision.get("needs_project_overview"):
+                proto_note = (
+                    "\n\n[FrostByte 3-Engineer Protocol]\n"
+                    "- You already have the workspace folder, file list, and persistent workspace chat history above (do NOT re-ask unchanged files already discussed).\n"
+                    "- If you need an unread file, symbol/line slice, or folder before concluding, reply ONLY with: NEEDS_CONTEXT: path/file.py:symbol_or_start-end (Helper gemini-3.5-flash will read and send it).\n"
+                    "- Once you conclude edits or commands by Helper/Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) so Main Model executes directly without re-scanning files.\n"
+                    "- If no local edits/commands are needed, give your final answer directly to the user."
+                )
+            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}"
             if route == "hybrid_pack":
                 route = "web_relay"
         elif route == "hybrid_pack":
@@ -2117,12 +2504,14 @@ def handle_pre_invocation(
                     "effort": target_effort,
                     "relay_id": target_rid,
                     "hints": packed_hints,
-                    "max_hops": 2,
+                    "max_hops": 4 if (decision["route"] == "hybrid_pack" or target_model == "pro") else 3,
                     "timeout": 110 if decision["route"] == "hybrid_pack" else 90,
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,
+                    "collab_managed": True,
                     "collab_dir": str(cdir) if cdir else None,
                     "relay_dir": str(rdir) if rdir else None,
+                    "mitm_dir": str(mdir) if mdir else None,
                     "cwd": str(ws_cwd),
                 },
                 timeout_sec=(grace_s + 0.8 if grace_s > 0.0 else 0.65),
@@ -2151,13 +2540,22 @@ def handle_pre_invocation(
         if route == "web_relay":
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
-                msg = (
-                    f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                    "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
-                    "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
-                    f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
-                    f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
-                )
+                needs_exec = ("NEEDS_LOCAL_TOOLS:" in pre_answer_text) or ("FIX_PLAN:" in pre_answer_text.upper())
+                if needs_exec:
+                    msg = (
+                        f"[FrostByte Web Relay PLAN READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
+                        "Web Relay concluded with concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` directives. "
+                        "Execute the exact file/symbol/idea instructions below directly using local tools (do NOT re-scan the repo for files already specified) and verify before Stage-2 consolidation:\n\n"
+                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
+                    )
+                else:
+                    msg = (
+                        f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
+                        "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
+                        "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
+                        f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
+                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
+                    )
             else:
                 if pre_task_id:
                     task_instr = (
@@ -2321,6 +2719,82 @@ def handle_post_invocation(
             if conv_id in state:
                 state.pop(conv_id, None)
                 _save_post_invocation_state(state_path, state)
+            try:
+                from . import collab_blackboard, web_relay_client, web_relay_store
+
+                cdir = collab_blackboard.resolve_collab_dir()
+                bpath, _ = collab_blackboard._board_paths(conv_id, cdir)
+                if conv_id and bpath.is_file():
+                    board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
+                    if str(board.get("last_route") or "") == "tools" and bool(board.get("requires_post_review")):
+                        pt = board.get("pending_web_task")
+                        rev_still_running = False
+                        if str(board.get("consensus") or "") == "pending":
+                            if isinstance(pt, dict) and pt.get("purpose") == "post_fix_review" and pt.get("task_id"):
+                                done_rev = web_relay_client.wait_for_task(str(pt["task_id"]), wait_seconds=6.0)
+                                if isinstance(done_rev, dict) and str(done_rev.get("status") or "") == "running":
+                                    rev_still_running = True
+                                else:
+                                    t_chk = web_relay_store.load_task(str(pt["task_id"]))
+                                    rev_still_running = isinstance(t_chk, dict) and str(t_chk.get("status") or "") == "running"
+                                board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
+                        gate_key = f"consensus:{conv_id}"
+                        if str(board.get("consensus") or "") == "rejected":
+                            gate_retries = int(state.get(gate_key, 0) or 0)
+                            if gate_retries < 2:
+                                state[gate_key] = gate_retries + 1
+                                _save_post_invocation_state(state_path, state)
+                                note_txt = str(board.get("signoff_note") or "").strip()
+                                return {
+                                    "terminationBehavior": "force_continue",
+                                    "injectSteps": [
+                                        {
+                                            "userMessage": {
+                                                "items": [
+                                                    {
+                                                        "text": (
+                                                            f"[FrostByte 3-Engineer Consensus Gate | FIX_NEEDED round={board.get('review_round')}] "
+                                                            "Web Relay reviewer rejected this patch. Address the issues below, re-run verification, "
+                                                            f"and re-verify before finalizing:\n{note_txt}"
+                                                        )
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ],
+                                }
+                        elif str(board.get("consensus") or "") == "pending" and rev_still_running:
+                            pend_key = f"consensus_wait:{conv_id}"
+                            pend_retries = int(state.get(pend_key, 0) or 0)
+                            if pend_retries < 1:
+                                state[pend_key] = pend_retries + 1
+                                _save_post_invocation_state(state_path, state)
+                                return {
+                                    "terminationBehavior": "force_continue",
+                                    "injectSteps": [
+                                        {
+                                            "userMessage": {
+                                                "items": [
+                                                    {
+                                                        "text": (
+                                                            "[FrostByte 3-Engineer Consensus Gate | REVIEW_IN_PROGRESS] "
+                                                            f"Stage-2 Web Relay post-fix review (`task_id={pt.get('task_id')}`) is still completing. "
+                                                            "Check/await team consensus (`fb_web_status` or final verification) before reporting final results to the user."
+                                                        )
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ],
+                                }
+                        elif gate_key in state or f"consensus_wait:{conv_id}" in state:
+                            state.pop(gate_key, None)
+                            state.pop(f"consensus_wait:{conv_id}", None)
+                            _save_post_invocation_state(state_path, state)
+                    if bool(board.get("task_active")):
+                        collab_blackboard.update_blackboard(conv_id, {"task_active": False}, base_dir=cdir)
+            except Exception:
+                pass
             return {}
 
         retries = state.get(conv_id, 0)

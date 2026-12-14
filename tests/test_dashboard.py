@@ -1282,6 +1282,56 @@ class TestDashboard(unittest.TestCase):
                     clr_body = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(clr_body["auto_route_logs"], [])
 
+                # 4d. Multi-account CRUD + usage/quota status round-trip via /api/web-relay/accounts/*
+                add_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/web-relay/accounts/add",
+                    data=json.dumps({"account_id": "akun2", "label": "Work", "authuser": "1", "activate": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(add_req, timeout=3) as resp:
+                    add_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(add_body["active_account_id"], "akun2")
+                    self.assertEqual(len(add_body["accounts"]), 2)
+                web_relay_store.record_web_relay_usage(
+                    model="fast",
+                    status="completed",
+                    prompt_chars=120,
+                    output_chars=240,
+                    http_status="200",
+                    account_id="akun2",
+                    base_dir=relay_dir,
+                )
+                sel_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/web-relay/accounts/select",
+                    data=json.dumps({"account_id": "default"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(sel_req, timeout=3) as resp:
+                    sel_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(sel_body["active_account_id"], "default")
+                    self.assertEqual(sel_body["usage_totals"]["total_requests"], 1)
+                    self.assertEqual(sel_body["usage_totals"]["fast_requests"], 1)
+                del_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/web-relay/accounts/delete",
+                    data=json.dumps({"account_id": "akun2"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(del_req, timeout=3) as resp:
+                    del_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(del_body["active_account_id"], "default")
+                    self.assertEqual(len(del_body["accounts"]), 1)
+
+                # Dashboard HTML includes multi-account dropdown and usage/quota tiles
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    html_txt = resp.read().decode("utf-8")
+                    self.assertIn("wr-account-select", html_txt)
+                    self.assertIn("wr-usage-summary", html_txt)
+                    self.assertIn("wr-quota-status", html_txt)
+                    self.assertIn("tbl-wr-accounts", html_txt)
+
                 # 5. POST /api/web-relay/logout clears cookie & state cleanly (round-trip)
                 lreq = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/web-relay/logout",
