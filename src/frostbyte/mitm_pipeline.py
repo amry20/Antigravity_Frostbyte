@@ -1045,8 +1045,15 @@ class MitmPipeline:
         task = await asyncio.to_thread(web_relay_client.wait_for_task, task_id, wait_seconds=wait_s, base_dir=relay_dir)
         if not isinstance(task, dict) or task.get("status") != "completed":
             return None
+        if bool(task.get("collab_managed")) and not bool(task.get("collab_done")):
+            return None
         ans = str(task.get("display_text") or task.get("text") or "").strip()
-        if not ans or "NEEDS_LOCAL_TOOLS:" in ans or ans.lstrip().upper().startswith("FIX_PLAN:"):
+        if (
+            not ans
+            or "NEEDS_LOCAL_TOOLS:" in ans
+            or "NEEDS_CONTEXT:" in ans
+            or ans.lstrip().upper().startswith("FIX_PLAN:")
+        ):
             return None
         badge = str(task.get("model_display") or task.get("model") or target_model).strip() or target_model
         out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"

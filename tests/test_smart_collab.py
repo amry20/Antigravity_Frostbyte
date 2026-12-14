@@ -4237,6 +4237,177 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(out_aud_post.get("terminationBehavior"), "force_continue")
                 self.assertIn("[Consensus:", out_aud_post["injectSteps"][0]["userMessage"]["items"][0]["text"])
 
+    def test_audit_fixes_escalation_reset_edit_invalidates_test_short_circuit_and_audit_exempt(self) -> None:
+        import asyncio
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "wr"
+            mdir = tp / "mitm"
+            repo = tp / "repo"
+            cdir.mkdir()
+            rdir.mkdir()
+            mdir.mkdir()
+            repo.mkdir()
+            cfg = Config(data_dir=tp / "data", guard_tool_loops=True, guard_max_no_diff_turns=2)
+            sid = "sess-audit-fix-1"
+
+            # 1) New user turn (inv_num=0) clears stale escalation_flag from an earlier turn
+            web_relay_store.save_state({"auto_route": True, "auto_route_policy": "smart", "logged_in": True}, base_dir=rdir)
+            collab_blackboard.update_blackboard(
+                sid,
+                {"escalation_flag": True, "last_escalation_reason": "web_relay_timed_out"},
+                base_dir=cdir,
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                    },
+                ),
+                patch.object(
+                    smart_router,
+                    "classify_prompt_hybrid",
+                    return_value={
+                        "route": "tools",
+                        "reason": "local_edit",
+                        "web_model": "fast",
+                        "effort": "auto",
+                        "router_source": "test",
+                        "router_ms": 1,
+                        "requires_post_review": False,
+                    },
+                ),
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "invocationNum": 0,
+                        "workspacePaths": [str(repo)],
+                        "prompt": "fix hook.py",
+                    },
+                    config=cfg,
+                )
+            b_clr = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertFalse(b_clr["escalation_flag"])
+            self.assertEqual(b_clr["last_escalation_reason"], "")
+
+            # 2) Passing test followed by edit invalidates last_test_summary and blocks STOP even if requires_post_review=False
+            collab_blackboard.record_test_evidence(sid, command="pytest -q", exit_code=0, summary="10 passed", base_dir=cdir)
+            with patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(mdir),
+                },
+            ):
+                hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "a.py"), "Target": "x", "Replacement": "y"}},
+                    },
+                    config=cfg,
+                )
+                b_ed = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertFalse(b_ed["executor_verified"])
+                self.assertEqual(b_ed["last_test_summary"], {})
+
+                collab_blackboard.update_blackboard(
+                    sid,
+                    {"requires_post_review": False, "helper_signoff": "approved"},
+                    base_dir=cdir,
+                )
+                out_stop = hook.handle_post_invocation(
+                    {"conversationId": sid, "modelResponse": {"parts": [{"text": "Done."}]}},
+                    config=cfg,
+                )
+                self.assertEqual(out_stop.get("terminationBehavior"), "force_continue")
+
+            # 3) Circuit breaker does not block verification or read-only git commands after 2 turns
+            sid_verify = "sess-audit-verify-1"
+            with patch.object(smart_router, "compute_git_diff_hash", return_value="same-hash"):
+                for cmd in (
+                    "python -m pytest -q",
+                    "python -m frostbyte.cli doctor",
+                    "git status -sb",
+                    f'git -C "{repo}" status -sb',
+                    "git branch --show-current",
+                    "git log -n 5 --oneline",
+                ):
+                    res = hook.process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid_verify,
+                            "cwd": str(repo),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow", msg=f"Blocked audit cmd {cmd}: {res}")
+
+                # Mutating git branch -D is NOT exempt and still counts toward no-diff circuit breaker
+                for idx in range(3):
+                    res_mut = hook.process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid_verify,
+                            "cwd": str(repo),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"git branch -D tmp-{idx}"}},
+                        },
+                        config=cfg,
+                    )
+                self.assertEqual(res_mut["decision"], "deny")
+                self.assertIn("circuit breaker", res_mut["reason"].lower())
+
+            # 4) MITM short-circuit ignores Hop-1 collab_managed=True (collab_done=False) and NEEDS_CONTEXT replies
+            pipe = MitmPipeline(mitm_dir=mdir)
+            pipe.mitm_web_relay_short_circuit = True
+            contents_sc = [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "[FrostByte Auto Web-Relay | mode=web_relay | model=fast | fb_sid=s1] pre_dispatched_task_id=t_hop1"
+                        }
+                    ],
+                }
+            ]
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": str(rdir), "FROSTBYTE_COLLAB_DIR": str(cdir)}),
+                patch(
+                    "frostbyte.web_relay_client.wait_for_task",
+                    return_value={
+                        "task_id": "t_hop1",
+                        "status": "completed",
+                        "collab_managed": True,
+                        "collab_done": False,
+                        "text": "NEEDS_CONTEXT: src/frostbyte/hook.py:1-50",
+                    },
+                ) as m_wait,
+            ):
+                sc_res = asyncio.run(
+                    pipe._maybe_short_circuit_web_relay(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent",
+                        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+                        contents=contents_sc,
+                        model_name="gemini-4-hydrogen",
+                        collab_sid="s1",
+                    )
+                )
+                self.assertEqual(m_wait.call_count, 1)
+                self.assertIsNone(sc_res)
+
 
 if __name__ == "__main__":
     unittest.main()

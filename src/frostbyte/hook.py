@@ -594,6 +594,8 @@ def _record_session_edit_guard(
             if not cur.get("requires_post_review"):
                 patch_b["requires_post_review"] = True
             patch_b["executor_verified"] = False
+            if cur.get("last_test_summary"):
+                patch_b["last_test_summary"] = {}
             patch_b["reviewer_signoff"] = "pending"
             patch_b["helper_signoff"] = "pending"
             if cur_cons == "approved":
@@ -734,11 +736,21 @@ def _check_consecutive_tool_and_diff_circuit(
     is_verify_cmd = bool(
         cmd_str
         and re.search(
-            r"(?i)\b(?:pytest|frostbyte(?:\.cli)?\s+(?:doctor|checks)|node\s+--check)\b",
+            r"(?i)\b(?:pytest|unittest|frostbyte(?:\.cli)?\s+(?:doctor|checks)|node\s+--check)\b",
             cmd_str,
         )
     )
+    is_readonly_git_cmd = bool(
+        cmd_str
+        and re.match(
+            r"^\s*git(?:\s+-C\s+(?:\"[^\"]+\"|'[^']+'|\S+))?\s+(?:(?:status|diff|log|show)\b|branch(?:\s+(?:--list|-a|-r|-v|-vv|--all|--show-current|--merged|--no-merged))*\s*$)",
+            cmd_str,
+            re.IGNORECASE,
+        )
+        and not re.search(r"[|&;<>`$\n]|&&|\|\|", cmd_str)
+    )
     is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload) or is_publish_cmd
+    is_circuit_exempt = is_no_diff_exempt or is_verify_cmd or is_readonly_git_cmd
     ws_path = _resolve_tool_cwd(payload, args, sid)
     diff_hash = ""
     if ws_path is not None:
@@ -796,7 +808,7 @@ def _check_consecutive_tool_and_diff_circuit(
         state["no_diff_tool_turns"] = 0
         if diff_hash:
             state["last_diff_hash"] = diff_hash
-    elif not is_no_diff_exempt:
+    elif not is_circuit_exempt:
         prev_hash = str(state.get("last_diff_hash") or "")
         if diff_hash and diff_hash != prev_hash:
             state["no_diff_tool_turns"] = 0
@@ -2309,7 +2321,10 @@ def handle_pre_invocation(
                             test_ec = test_info.get("exit_code")
                             if test_ec is not None:
                                 test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else f"exit_code={test_ec} ({test_cmd})"
-                                test_ver = True
+                                try:
+                                    test_ver = int(test_ec) == 0
+                                except (TypeError, ValueError):
+                                    test_ver = False
                             else:
                                 test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else test_cmd
                                 test_ver = bool(test_info.get("verified"))
@@ -2419,6 +2434,8 @@ def handle_pre_invocation(
                 "workspace_cwd": str(ws_cwd),
                 "workspace_relay_id": target_rid,
                 "requires_post_review": (bool(decision.get("requires_post_review")) if route == "tools" else False),
+                "escalation_flag": False,
+                "last_escalation_reason": "",
             }
             if user_step:
                 board_patch["last_user_step"] = user_step
@@ -3058,7 +3075,11 @@ def handle_post_invocation(
                 bpath, _ = collab_blackboard._board_paths(conv_id, cdir)
                 if conv_id and bpath.is_file():
                     board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
-                    if (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and bool(board.get("requires_post_review")):
+                    cons_entry = collab_blackboard.compute_tri_consensus(board)
+                    if (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and (
+                        bool(board.get("requires_post_review"))
+                        or (bool(board.get("modified_files")) and cons_entry != "approved")
+                    ):
                         pt = board.get("pending_web_task")
                         rev_still_running = False
                         if str(board.get("consensus") or "") == "pending":
@@ -3125,7 +3146,10 @@ def handle_post_invocation(
                                         }
                                     ],
                                 }
-                        elif cons_now in ("pending", "error") and not rev_still_running and str(board.get("helper_signoff") or "pending") != "approved":
+                        elif cons_now in ("pending", "error") and not rev_still_running and (
+                            str(board.get("helper_signoff") or "pending") != "approved"
+                            or not bool(board.get("executor_verified"))
+                        ):
                             from . import smart_router
                             from .state_store import resolve_mitm_dir
 
@@ -3177,7 +3201,7 @@ def handle_post_invocation(
                                 )
                             except Exception:
                                 pass
-                            if hlp_so == "objected":
+                            if hlp_so == "objected" or next_cons in ("rejected", "disputed") or not exec_ok:
                                 gate_retries = int(state.get(gate_key, 0) or 0)
                                 if gate_retries < 2:
                                     state[gate_key] = gate_retries + 1
