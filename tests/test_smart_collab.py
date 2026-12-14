@@ -3170,6 +3170,187 @@ class TestSmartCollab(unittest.TestCase):
             )
             self.assertEqual(changed[0], "notes.md")
 
+    def test_collab_diff_staged_surplus_budget_verified_status_and_stale_claim(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "dashboard.html").write_text("<div>v1</div>\n", encoding="utf-8")
+            (repo / "MEMORY.md").write_text("# Mem\nv1\n", encoding="utf-8")
+            (repo / "big.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            # Stage dashboard.html and leave big.py + MEMORY.md unstaged; big.py has a larger diff while MEMORY.md is tiny
+            (repo / "dashboard.html").write_text("<div>v2-staged</div>\n", encoding="utf-8")
+            subprocess.run(["git", "add", "dashboard.html"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "MEMORY.md").write_text("# Mem\nv2\n", encoding="utf-8")
+            (repo / "big.py").write_text("".join(f"line_{i} = {i}\n" for i in range(60)), encoding="utf-8")
+
+            h = smart_router.compute_git_diff_hash(cwd=repo)
+            self.assertTrue(bool(h))
+            diff_blk, files = smart_router.pack_git_diff_context(cwd=repo, max_bytes=4500)
+            self.assertIn("v2-staged", diff_blk)
+            self.assertIn("big.py", files)
+            self.assertIn("dashboard.html", files)
+            # UI code files (.html) and .py rank before MEMORY.md
+            self.assertLess(files.index("dashboard.html"), files.index("MEMORY.md"))
+            self.assertLess(files.index("big.py"), files.index("MEMORY.md"))
+            # Surplus allocation keeps full big.py lines instead of clipping to 4500//3
+            self.assertIn("line_55 = 55", diff_blk)
+
+            # Verified Test Status header does not hijack smart routing for security/concurrency review
+            rev_prompt = smart_router.build_post_fix_review_prompt(
+                "diff --git a/auth.py b/auth.py\n+verify_jwt(token)\n",
+                last_user_text="fix race condition and auth bypass",
+                changed_files=["auth.py"],
+                test_summary="python -m pytest tests/test_auth.py (12 passed)",
+                test_verified=True,
+            )
+            self.assertIn("Verified Test Status:", rev_prompt)
+            m_alias, _ = smart_router.pick_smart_web_model(
+                rev_prompt,
+                preferred_model="smart",
+                purpose="post_fix_review",
+            )
+            self.assertIn(m_alias, ("pro", "thinking"))
+
+            # Stale pending post_fix_review (>300s) no longer deadlocks try_claim_post_fix_review
+            collab_dir = tp / "collab"
+            sid = "sess-stale-claim"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "pending_web_task": {
+                        "task_id": "t_old",
+                        "purpose": "post_fix_review",
+                        "status": "running",
+                        "created_at": time.time() - 400.0,
+                    }
+                },
+                base_dir=collab_dir,
+            )
+            claimed = collab_blackboard.try_claim_post_fix_review(
+                sid,
+                diff_hash="h-fresh",
+                cooldown_sec=0.0,
+                ignore_cooldown=True,
+                base_dir=collab_dir,
+            )
+            self.assertTrue(claimed)
+
+    def test_recent_turns_direct_main_ide_meta_preserve_and_finalize_exempt(self) -> None:
+        from frostbyte.hook import classify_web_relay_intent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            collab_dir = tp / "collab"
+            repo = tp / "Super RTK"
+            repo.mkdir()
+            sid = "sess-recent-ctx"
+
+            # 1) append_recent_turn sliding window capped at 6
+            for i in range(8):
+                collab_blackboard.append_recent_turn(
+                    sid,
+                    role="user",
+                    text=f"turn {i} about web relay routing",
+                    route="web_relay",
+                    source="helper_llm",
+                    base_dir=collab_dir,
+                )
+            b = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+            self.assertEqual(len(b["recent_turns"]), 6)
+            self.assertIn("turn 7", b["recent_turns"][-1]["text"])
+            collab_blackboard.update_blackboard(sid, {"primary_goal": "stabilize 3-tier helper routing"}, base_dir=collab_dir)
+            b2 = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+
+            # 2) Direct Main IDE question bypasses web_relay in both classify_web_relay_intent & classify_prompt_hybrid
+            r_mode, r_reason = classify_web_relay_intent("saya ingin tanya model main IDE, apa kendalamu?")
+            self.assertEqual(r_mode, "skip")
+            self.assertEqual(r_reason, "direct_main_ide")
+
+            dec_direct = smart_router.classify_prompt_hybrid(
+                "saya ingin tanya model main IDE, apa kendalamu?",
+                policy="smart",
+                workspace_cwd=repo,
+                board=b2,
+            )
+            self.assertEqual(dec_direct["route"], "skip")
+            self.assertEqual(dec_direct["reason"], "direct_main_ide")
+
+            # 3) classify_prompt_hybrid feeds primary_goal + recent_turns into gate_prompt and keeps FrostByte repo context under meta_audit
+            seen_prompts: list[str] = []
+
+            def _fake_helper(prompt_text, **kwargs):
+                seen_prompts.append(prompt_text)
+                return {
+                    "route": "hybrid_pack",
+                    "reason": "frostbyte_meta_with_context",
+                    "web_model": "fast",
+                    "relay_topic": "helper_routing",
+                    "mutates_or_executes": False,
+                    "needs_project_overview": True,
+                    "needs_local_context": True,
+                    "needs_runtime_brief": True,
+                    "needs_git_diff": False,
+                    "meta_orchestrator_audit": True,
+                    "target_hints": [],
+                    "plan_prespin": False,
+                    "requires_post_review": False,
+                }
+
+            with patch.object(smart_router, "call_helper_llm_json", side_effect=_fake_helper):
+                dec_meta = smart_router.classify_prompt_hybrid(
+                    "ada ide?",
+                    policy="smart",
+                    workspace_cwd=repo,
+                    prev_goal="kenapa helper tidak tau arah?",
+                    prev_route="web_relay",
+                    board=b2,
+                )
+            self.assertTrue(seen_prompts)
+            self.assertIn("primary_goal: stabilize 3-tier helper routing", seen_prompts[0])
+            self.assertIn("recent_turns (oldest->newest):", seen_prompts[0])
+            self.assertEqual(dec_meta["route"], "hybrid_pack")
+            self.assertTrue(dec_meta["needs_project_overview"])
+            self.assertTrue(dec_meta["needs_local_context"])
+
+            # 4) Terminal Gate & Circuit Breaker do not block git commit/push/pytest/doctor
+            cfg = Config(data_dir=tp, guard_tool_loops=True, guard_max_no_diff_turns=2)
+            sid_tg = "conv-finalize-exempt"
+            collab_blackboard.update_blackboard(
+                sid_tg,
+                {
+                    "task_active": True,
+                    "consensus": "approved",
+                    "approved_diff_hash": "hash-approved",
+                    "goal_summary": "audit dan verifikasi ulang setelah restart",
+                    "workspace_cwd": str(repo),
+                },
+                base_dir=collab_dir,
+            )
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="hash-approved"),
+            ):
+                for cmd in ("python -m pytest -q", "python -m frostbyte.cli doctor", "git commit -m 'fix'", "git push origin HEAD:main"):
+                    res = process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid_tg,
+                            "cwd": str(repo),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow", msg=f"Unexpected deny for {cmd}: {res}")
+
 
 if __name__ == "__main__":
     unittest.main()

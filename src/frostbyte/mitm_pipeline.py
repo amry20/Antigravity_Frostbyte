@@ -785,7 +785,12 @@ class MitmPipeline:
                     and diff_hash != prev_rev_hash
                     and diff_hash != approved_hash
                 ):
-                    diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=5120)
+                    prio_rev = [str(p) for p in (board.get("modified_files") or []) if str(p).strip()]
+                    diff_block, diff_files = smart_router.pack_git_diff_context(
+                        cwd=ws_path,
+                        max_bytes=10240,
+                        priority_files=prio_rev,
+                    )
                     if diff_block and collab_blackboard.try_claim_post_fix_review(
                         sid,
                         diff_hash=diff_hash,
@@ -804,12 +809,16 @@ class MitmPipeline:
                             last_user_text=str(board.get("goal_summary") or ""),
                             changed_files=diff_files,
                             test_summary=test_ev,
+                            test_verified=bool(test_info.get("verified")),
                         )
                         rev_model, rev_effort = smart_router.pick_smart_web_model(
                             rev_prompt,
                             preferred_model="smart",
                             state=w_state,
                             purpose="post_fix_review",
+                        )
+                        rev_model, rev_effort = web_relay_store.clamp_web_model_and_effort(
+                            rev_model, rev_effort, w_state
                         )
                         smart_router.trigger_collab_job_thread(
                             {
@@ -820,7 +829,7 @@ class MitmPipeline:
                                 "effort": rev_effort,
                                 "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
                                 "diff_hash": diff_hash,
-                                "max_hops": 2,
+                                "max_hops": 3,
                                 "timeout": 110,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
                                 "relay_dir": str(relay_dir) if relay_dir else None,

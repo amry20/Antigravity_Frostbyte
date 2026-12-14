@@ -650,7 +650,22 @@ def _check_consecutive_tool_and_diff_circuit(
 
     is_write_tool = (tool_name in _WRITE_TOOL_NAMES) or (tool_name == "fb_apply_edits" and not args.get("dry_run"))
     is_exempt_poll = tool_name in _CONSECUTIVE_DEDUP_EXEMPT_TOOLS
-    is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload)
+    cmd_str = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "").strip() if tool_name == "run_command" else ""
+    is_publish_cmd = bool(
+        cmd_str
+        and re.search(
+            r"(?i)\b(?:git\s+(?:add|commit|push)|frostbyte(?:\.cli)?\s+install-plugin)\b",
+            cmd_str,
+        )
+    )
+    is_verify_cmd = bool(
+        cmd_str
+        and re.search(
+            r"(?i)\b(?:pytest|frostbyte(?:\.cli)?\s+(?:doctor|checks)|node\s+--check)\b",
+            cmd_str,
+        )
+    )
+    is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload) or is_publish_cmd
     ws_path = _resolve_tool_cwd(payload, args, sid)
     diff_hash = ""
     if ws_path is not None:
@@ -678,7 +693,11 @@ def _check_consecutive_tool_and_diff_circuit(
             bpath, _ = collab_blackboard._board_paths(sid, cdir)
             if bpath.is_file():
                 board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
-                if bool(board.get("task_active")) and collab_blackboard.is_diff_approved(board, diff_hash):
+                goal_txt = str(board.get("goal_summary") or "")
+                allow_verify_audit = is_verify_cmd and bool(
+                    re.search(r"(?i)\b(?:audit|verify|verifikasi|test|pytest|doctor|restart)\b", goal_txt)
+                )
+                if not allow_verify_audit and bool(board.get("task_active")) and collab_blackboard.is_diff_approved(board, diff_hash):
                     return {
                         "decision": "deny",
                         "reason": (
@@ -1811,6 +1830,11 @@ _WEB_RELAY_QA_STARTER_RE = re.compile(
     r"^(?:apa|siapa|kapan|dimana|di\s+mana|mengapa|kenapa|bagaimana|jelaskan|explain|what|why|how|who|when|where)\b",
     re.IGNORECASE,
 )
+_DIRECT_MAIN_IDE_RE = re.compile(
+    r"\b(?:tanya|bertanya\s+(?:ke|pada)|untuk|ke)\s+(?:model\s+)?(?:main\s+ide|ide\s+model|executor)\b"
+    r"|\bmodel\s+main\s+ide\b|\bask\s+(?:the\s+)?main\s+ide(?:\s+model)?\b",
+    re.IGNORECASE,
+)
 
 
 def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
@@ -1821,6 +1845,8 @@ def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
     low = text.lower()
     if any(tok in low for tok in ("[fb-web-relay]", "fb_web_chat", "fb_web_status", "fb_web_reply", "fb-web-relay")):
         return "skip", "internal_relay"
+    if _DIRECT_MAIN_IDE_RE.search(text) and not _WEB_RELAY_TOOL_ACTION_RE.search(text):
+        return "skip", "direct_main_ide"
     if _WEB_RELAY_TOOL_PATH_RE.search(text):
         return "tools", "path_or_code"
     if _WEB_RELAY_TOOL_ACTION_RE.search(text):
@@ -2255,8 +2281,21 @@ def handle_pre_invocation(
         target_rid = smart_router.build_collab_relay_id(rid, workspace_cwd=ws_cwd)
         try:
             goal_now = " ".join(prompt.split())[:280]
+            prev_primary = str(prev_board.get("primary_goal") or "").strip()
+            is_followup_msg = (
+                len(goal_now.split()) <= 7
+                or bool(
+                    re.match(
+                        r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua|oke|ok|ya)\b",
+                        goal_now,
+                        re.IGNORECASE,
+                    )
+                )
+            )
+            primary_goal_now = prev_primary if (prev_primary and is_followup_msg) else goal_now
             board_patch: dict[str, Any] = {
                 "goal_summary": goal_now,
+                "primary_goal": primary_goal_now,
                 "last_route": route,
                 "workspace_cwd": str(ws_cwd),
                 "workspace_relay_id": target_rid,
@@ -2277,6 +2316,14 @@ def handle_pre_invocation(
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
+                base_dir=cdir,
+            )
+            collab_blackboard.append_recent_turn(
+                rid,
+                role="user",
+                text=goal_now,
+                route=route,
+                source=router_src,
                 base_dir=cdir,
             )
             if allow_bg and target_rid.startswith("ws_"):

@@ -20,6 +20,7 @@ DEFAULT_ADVISORY_TTL_SECONDS = 180.0
 DEFAULT_PENDING_TASK_TTL_SECONDS = 600.0
 MAX_ADVISORY_NOTES = 8
 MAX_ADVISORY_CHARS = 1600
+MAX_RECENT_TURNS = 6
 
 
 def _utc_now_iso() -> str:
@@ -64,6 +65,8 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "updated_at": now,
         "updated_at_iso": _utc_now_iso(),
         "goal_summary": "",
+        "primary_goal": "",
+        "recent_turns": [],
         "last_user_step": "",
         "workspace_cwd": "",
         "baseline_diff_hash": "",
@@ -176,6 +179,44 @@ def update_blackboard(
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
         merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=now)
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def append_recent_turn(
+    session_key: str,
+    *,
+    role: str,
+    text: str,
+    route: str = "",
+    source: str = "",
+    max_turns: int = MAX_RECENT_TURNS,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a concise turn summary into the blackboard sliding window under file lock."""
+    cleaned = " ".join(str(text or "").split())[:220]
+    if not cleaned:
+        return load_blackboard(session_key, base_dir=base_dir)
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    now = time.time()
+    cap = max(1, min(12, int(max_turns)))
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        turns = list(merged.get("recent_turns") or []) if isinstance(merged.get("recent_turns"), list) else []
+        turns.append(
+            {
+                "role": str(role or "user").strip()[:24],
+                "route": str(route or "").strip()[:24],
+                "source": str(source or "").strip()[:32],
+                "text": cleaned,
+                "ts": now,
+            }
+        )
+        merged["recent_turns"] = turns[-cap:]
+        merged["updated_at"] = now
+        merged["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, merged)
         return merged
 
@@ -411,6 +452,7 @@ def try_claim_post_fix_review(
             isinstance(pending, dict)
             and str(pending.get("status") or "") == "running"
             and str(pending.get("purpose") or "") == "post_fix_review"
+            and (now - float(pending.get("created_at") or now)) < 300.0
         ):
             return False
         if (not ignore_cooldown) and (now - float(merged.get("last_review_at") or 0.0)) < float(cooldown_sec):
