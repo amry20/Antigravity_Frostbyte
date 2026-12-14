@@ -1684,7 +1684,7 @@ class TestSmartCollab(unittest.TestCase):
                 mock_pipe.should_stream_response.assert_not_called()
                 mock_pipe.process_response.assert_not_called()
 
-            # 6) qa answer mentioning "audit" does NOT pollute last_audit_plan; mid_task_check ON_TRACK stays quiet, WATCH_OUT publishes advisory
+            # 6) qa answer mentioning "audit" does NOT pollute last_audit_plan; mid_task_check ON_TRACK AND WATCH_OUT both publish visible advisories
             with (
                 patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_qa_audit", "status": "running"}),
                 patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_qa_audit", "status": "completed", "display_text": "Ini ringkasan audit singkat."}),
@@ -1697,7 +1697,10 @@ class TestSmartCollab(unittest.TestCase):
                 patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_mid_ok", "status": "completed", "display_text": "ON_TRACK: diff looks solid."}),
             ):
                 smart_router.run_collab_job({"session_key": "sess-mid-ok", "purpose": "mid_task_check", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
-            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-mid-ok", base_dir=collab_dir))
+            ok_note = collab_blackboard.pop_next_advisory_note("sess-mid-ok", base_dir=collab_dir)
+            self.assertIsNotNone(ok_note)
+            self.assertIn("Mid-Check", ok_note["text"])
+            self.assertIn("ON_TRACK", ok_note["text"])
 
             with (
                 patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_mid_warn", "status": "running"}),
@@ -1707,6 +1710,27 @@ class TestSmartCollab(unittest.TestCase):
             warn_note = collab_blackboard.pop_next_advisory_note("sess-mid-warn", base_dir=collab_dir)
             self.assertIsNotNone(warn_note)
             self.assertIn("WATCH_OUT", warn_note["text"])
+
+            # 6b) run_mid_task_helper_check records visible Helper mid-task advisory + auto_route_log
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"status": "ON_TRACK", "note": "hook.py + pytest pass | aligned"},
+            ):
+                hlp_mid = smart_router.run_mid_task_helper_check(
+                    session_key="sess-mid-hlp",
+                    primary_goal="fix collab",
+                    changed_files=["src/frostbyte/hook.py"],
+                    test_summary="44 passed",
+                    tools_turn_count=6,
+                    collab_dir=collab_dir,
+                    relay_dir=relay_dir,
+                )
+            self.assertEqual(hlp_mid["status"], "ON_TRACK")
+            hlp_note = collab_blackboard.pop_next_advisory_note("sess-mid-hlp", base_dir=collab_dir)
+            self.assertIsNotNone(hlp_note)
+            self.assertIn("Mid-Check · Helper", hlp_note["text"])
+            self.assertEqual(hlp_note["source"], "helper")
 
             # 7) MITM watchdog triggers mid_task_check after 3 routine_tool turns on unified fb_sid
             collab_blackboard.record_telemetry_signal("conv-unified-1", turn_kind="routine_tool", base_dir=collab_dir)
@@ -2149,7 +2173,7 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(gate_out.get("terminationBehavior"), "force_continue")
                 self.assertIn("FIX_NEEDED", gate_out["injectSteps"][0]["userMessage"]["items"][0]["text"])
 
-                # Record test evidence via PreToolUse run_command
+                # Record test evidence via PreToolUse + PostToolUse run_command
                 hook.process_hook_payload(
                     {
                         "hookEventName": "PreToolUse",
@@ -2157,6 +2181,13 @@ class TestSmartCollab(unittest.TestCase):
                         "toolCall": {"name": "run_command", "args": {"CommandLine": "python -m pytest -q"}},
                     },
                     config=cfg,
+                )
+                collab_blackboard.record_test_evidence(
+                    sess,
+                    command="python -m pytest -q",
+                    exit_code=0,
+                    summary="10 passed",
+                    base_dir=collab_dir,
                 )
 
             b_test = collab_blackboard.load_blackboard(sess, base_dir=collab_dir)
@@ -3536,6 +3567,12 @@ class TestSmartCollab(unittest.TestCase):
             }
             stdin_buf = io.StringIO(json.dumps(fake_payload))
             stdout_buf = io.StringIO()
+            seen_dispatch: list[dict] = []
+
+            def _fake_dispatch(payload, **_kw):
+                seen_dispatch.append(dict(payload))
+                return {"task_id": "task_tri123", "status": "completed", "text": "Pendapat Web Relay", "model_display": "fast"}
+
             with (
                 patch.dict(
                     "os.environ",
@@ -3550,7 +3587,7 @@ class TestSmartCollab(unittest.TestCase):
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_llm),
                 patch(
                     "frostbyte.hook._try_dashboard_collab_dispatch",
-                    return_value={"task_id": "task_tri123", "status": "completed", "text": "Pendapat Web Relay", "model_display": "fast"},
+                    side_effect=_fake_dispatch,
                 ),
                 patch("sys.stdin", stdin_buf),
                 patch("sys.stdout", stdout_buf),
@@ -3560,8 +3597,13 @@ class TestSmartCollab(unittest.TestCase):
             out_json = json.loads(stdout_buf.getvalue())
             inj = out_json["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Tri-Role Roundtable", inj)
-            self.assertIn("Helper (`gemini-3.5-flash-lite`) Perspective:", inj)
+            self.assertIn("[1. Helper — gemini-3.5-flash-lite]", inj)
+            self.assertIn("[2. Senior Reviewer — Web Relay", inj)
+            self.assertIn("[3. Main IDE Executor]", inj)
             self.assertNotIn("Do NOT answer this prompt directly", inj)
+            self.assertTrue(seen_dispatch)
+            self.assertIn("Tri-Role Roundtable — Independent Voice Separation", seen_dispatch[0]["prompt"])
+            self.assertIn("Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`", seen_dispatch[0]["prompt"])
 
             # 4) reap_orphaned_running_tasks marks zombie running tasks as error while keeping completed ones
             t_run = web_relay_store.create_task(prompt="p1", base_dir=rdir)
@@ -3711,6 +3753,489 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIn("mode=helper_direct", inj_hd)
             self.assertIn("[Helper · gemini-3.5-flash-lite]", inj_hd)
             self.assertIn("routing tim secara dinamis", inj_hd)
+
+    def test_tri_engineer_consensus_requires_all_three_signoffs(self) -> None:
+        from frostbyte import collab_blackboard, smart_router, web_relay_store
+
+        self.assertEqual(
+            collab_blackboard.compute_tri_consensus(
+                {"executor_verified": True, "reviewer_signoff": "approved", "helper_signoff": "approved"}
+            ),
+            "approved",
+        )
+        self.assertEqual(
+            collab_blackboard.compute_tri_consensus(
+                {"executor_verified": True, "reviewer_signoff": "approved", "helper_signoff": "objected"}
+            ),
+            "disputed",
+        )
+        self.assertEqual(
+            collab_blackboard.compute_tri_consensus(
+                {"executor_verified": False, "reviewer_signoff": "approved", "helper_signoff": "pending"}
+            ),
+            "pending",
+        )
+        self.assertEqual(
+            collab_blackboard.compute_tri_consensus(
+                {"executor_verified": True, "reviewer_signoff": "rejected", "helper_signoff": "pending"}
+            ),
+            "rejected",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            rdir = tp / "wr"
+            cdir = tp / "collab"
+            rdir.mkdir()
+            cdir.mkdir()
+
+            # 1) Edited session without passing test blocks LGTM approval
+            sess_notest = "sess-tri-notest"
+            collab_blackboard.update_blackboard(
+                sess_notest,
+                {"primary_goal": "fix bug A", "requires_post_review": True, "executor_verified": False},
+                base_dir=cdir,
+            )
+            t1 = web_relay_store.create_task(prompt="rev1", relay_id=f"{sess_notest}__collab", base_dir=rdir)
+            web_relay_store.update_task(
+                t1["task_id"],
+                {"status": "completed", "display_text": "LGTM: looks fine.", "text": "LGTM: looks fine."},
+                base_dir=rdir,
+            )
+            smart_router.run_collab_job(
+                {
+                    "session_key": sess_notest,
+                    "purpose": "post_fix_review",
+                    "prompt": "diff1",
+                    "diff_hash": "h_notest",
+                    "relay_id": f"{sess_notest}__collab",
+                    "task_id": t1["task_id"],
+                    "max_hops": 1,
+                    "collab_dir": str(cdir),
+                    "relay_dir": str(rdir),
+                }
+            )
+            b1 = collab_blackboard.load_blackboard(sess_notest, base_dir=cdir)
+            self.assertNotEqual(b1["consensus"], "approved")
+            self.assertEqual(b1["approved_diff_hash"], "")
+            self.assertIn("Executor ❌", b1["advisory_notes"][-1]["text"])
+
+            # 2) Test passes, Reviewer LGTM, but Helper objects -> disputed
+            sess_obj = "sess-tri-obj"
+            collab_blackboard.update_blackboard(
+                sess_obj,
+                {"primary_goal": "fix bug A and B", "requires_post_review": True},
+                base_dir=cdir,
+            )
+            collab_blackboard.record_test_evidence(
+                sess_obj, command="pytest -q", exit_code=0, summary="10 passed", base_dir=cdir
+            )
+            t2 = web_relay_store.create_task(prompt="rev2", relay_id=f"{sess_obj}__collab", base_dir=rdir)
+            web_relay_store.update_task(
+                t2["task_id"],
+                {"status": "completed", "display_text": "LGTM: bug A fixed.", "text": "LGTM: bug A fixed."},
+                base_dir=rdir,
+            )
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"signoff": "objected", "note": "Bug B from primary_goal is not covered."},
+            ):
+                smart_router.run_collab_job(
+                    {
+                        "session_key": sess_obj,
+                        "purpose": "post_fix_review",
+                        "prompt": "diff2",
+                        "diff_hash": "h_obj",
+                        "relay_id": f"{sess_obj}__collab",
+                        "task_id": t2["task_id"],
+                        "max_hops": 1,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            b2 = collab_blackboard.load_blackboard(sess_obj, base_dir=cdir)
+            self.assertEqual(b2["consensus"], "disputed")
+            self.assertEqual(b2["helper_signoff"], "objected")
+            self.assertEqual(b2["approved_diff_hash"], "")
+            self.assertIn("Helper ❌", b2["advisory_notes"][-1]["text"])
+
+            # 3) All 3 agree -> approved
+            t3 = web_relay_store.create_task(prompt="rev3", relay_id=f"{sess_obj}__collab", base_dir=rdir)
+            web_relay_store.update_task(
+                t3["task_id"],
+                {"status": "completed", "display_text": "LGTM: both A and B verified.", "text": "LGTM: both A and B verified."},
+                base_dir=rdir,
+            )
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"signoff": "approved", "note": "Both A and B match primary_goal and pytest."},
+            ):
+                smart_router.run_collab_job(
+                    {
+                        "session_key": sess_obj,
+                        "purpose": "post_fix_review",
+                        "prompt": "diff3",
+                        "diff_hash": "h_ok",
+                        "relay_id": f"{sess_obj}__collab",
+                        "task_id": t3["task_id"],
+                        "max_hops": 1,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            b3 = collab_blackboard.load_blackboard(sess_obj, base_dir=cdir)
+            self.assertEqual(b3["consensus"], "approved")
+            self.assertEqual(b3["reviewer_signoff"], "approved")
+            self.assertEqual(b3["helper_signoff"], "approved")
+            self.assertTrue(b3["executor_verified"])
+            self.assertEqual(b3["approved_diff_hash"], "h_ok")
+            self.assertIn("[Konsensus Tim: Executor ✅ | Reviewer ✅ | Helper ✅]", b3["advisory_notes"][-1]["text"])
+
+            # 4) handle_post_invocation blocks stop on disputed and allows clean stop on approved
+            import os
+            from frostbyte import hook
+            from frostbyte.config import Config
+
+            cfg = Config(data_dir=tp / "data")
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir)},
+            ):
+                collab_blackboard.update_blackboard(
+                    sess_obj, {"last_route": "tools", "requires_post_review": True, "consensus": "disputed"}, base_dir=cdir
+                )
+                out_disp = hook.handle_post_invocation(
+                    {"conversationId": sess_obj, "modelResponse": {"parts": [{"text": "Sudah selesai memperbaiki semua."}]}},
+                    config=cfg,
+                )
+                self.assertEqual(out_disp.get("terminationBehavior"), "force_continue")
+                self.assertIn("DISPUTED", out_disp["injectSteps"][0]["userMessage"]["items"][0]["text"])
+
+                collab_blackboard.update_blackboard(
+                    sess_obj, {"last_route": "tools", "requires_post_review": True, "consensus": "approved"}, base_dir=cdir
+                )
+                out_done = hook.handle_post_invocation(
+                    {
+                        "conversationId": sess_obj,
+                        "modelResponse": {"parts": [{"text": "Semua tes lulus. [Konsensus Tim: Executor ✅ | Reviewer ✅ | Helper ✅]"}]},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(out_done, {})
+
+    def test_format_consensus_badge(self) -> None:
+        from frostbyte import collab_blackboard
+
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge(None),
+            "[Consensus: none | Executor=unverified | Reviewer=pending | Helper=pending]",
+        )
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge({}),
+            "[Consensus: none | Executor=unverified | Reviewer=pending | Helper=pending]",
+        )
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge(
+                {"executor_verified": True, "reviewer_signoff": "PENDING", "helper_signoff": "pending"}
+            ),
+            "[Consensus: pending | Executor=verified | Reviewer=pending | Helper=pending]",
+        )
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge(
+                {"executor_verified": True, "reviewer_signoff": "APPROVED", "helper_signoff": "objected"}
+            ),
+            "[Consensus: disputed | Executor=verified | Reviewer=approved | Helper=objected]",
+        )
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge(
+                {"executor_verified": True, "reviewer_signoff": "rejected", "helper_signoff": "pending"}
+            ),
+            "[Consensus: rejected | Executor=verified | Reviewer=rejected | Helper=pending]",
+        )
+        self.assertEqual(
+            collab_blackboard.format_consensus_badge(
+                {"executor_verified": True, "reviewer_signoff": "approved", "helper_signoff": "approved"}
+            ),
+            "[Consensus: approved | Executor=verified | Reviewer=approved | Helper=approved]",
+        )
+
+    def test_helper_finish_gate_blocks_or_approves_stop(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "wr"
+            mdir = tp / "mitm"
+            cdir.mkdir()
+            rdir.mkdir()
+            mdir.mkdir()
+            cfg = Config(data_dir=tp / "data")
+            sid = "sess-fg-1"
+
+            # 1) No test verification yet -> Helper Finish Gate blocks STOP with force_continue
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "primary_goal": "fix bug and verify",
+                    "last_route": "tools",
+                    "requires_post_review": True,
+                    "consensus": "pending",
+                    "executor_verified": False,
+                    "helper_signoff": "pending",
+                },
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(mdir),
+                },
+            ):
+                out_blk = hook.handle_post_invocation(
+                    {"conversationId": sid, "modelResponse": {"parts": [{"text": "Sudah selesai."}]}},
+                    config=cfg,
+                )
+            self.assertEqual(out_blk.get("terminationBehavior"), "force_continue")
+            self.assertIn("Helper Finish Gate | BLOCKED", out_blk["injectSteps"][0]["userMessage"]["items"][0]["text"])
+            b_blk = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b_blk["helper_signoff"], "objected")
+
+            # 2) Even after tests pass, if Helper LLM objects -> still blocks STOP and sets disputed
+            collab_blackboard.record_test_evidence(sid, command="pytest -q", exit_code=0, summary="5 passed", base_dir=cdir)
+            collab_blackboard.update_blackboard(
+                sid,
+                {"reviewer_signoff": "approved", "helper_signoff": "pending", "consensus": "pending"},
+                base_dir=cdir,
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                    },
+                ),
+                patch.object(
+                    smart_router,
+                    "call_helper_llm_json",
+                    return_value={"signoff": "objected", "note": "Missing edge-case verification."},
+                ),
+            ):
+                out_obj = hook.handle_post_invocation(
+                    {"conversationId": sid, "modelResponse": {"parts": [{"text": "Selesai."}]}},
+                    config=cfg,
+                )
+            self.assertEqual(out_obj.get("terminationBehavior"), "force_continue")
+            b_obj = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b_obj["consensus"], "disputed")
+
+            # 3) Helper LLM approves -> allows STOP and sets consensus=approved
+            collab_blackboard.update_blackboard(
+                sid,
+                {"reviewer_signoff": "approved", "helper_signoff": "pending", "consensus": "pending"},
+                base_dir=cdir,
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                    },
+                ),
+                patch.object(
+                    smart_router,
+                    "call_helper_llm_json",
+                    return_value={"signoff": "approved", "note": "Tests and reviewer LGTM verified."},
+                ),
+            ):
+                out_ok = hook.handle_post_invocation(
+                    {"conversationId": sid, "modelResponse": {"parts": [{"text": "Selesai dan terverifikasi."}]}},
+                    config=cfg,
+                )
+            self.assertEqual(out_ok, {})
+            b_ok = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b_ok["helper_signoff"], "approved")
+            self.assertEqual(b_ok["consensus"], "approved")
+
+    def test_collab_write_lock_and_git_commit_consensus_gate(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "wr"
+            cdir.mkdir()
+            rdir.mkdir()
+            cfg = Config(data_dir=tp / "data")
+            sid = "sess-lock-1"
+
+            # 1) Block file mutations while Web Relay task (plan/hybrid_pack) is still running / awaiting NEEDS_CONTEXT
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "last_route": "hybrid_pack",
+                    "escalation_flag": False,
+                    "pending_web_task": {
+                        "task_id": "task_wait_ctx",
+                        "purpose": "hybrid_pack",
+                        "status": "running",
+                        "created_at": time.time(),
+                    },
+                },
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir)},
+            ):
+                d_edit = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(tp / "a.py"), "Target": "x", "Replacement": "y"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_edit["decision"], "deny")
+                self.assertIn("NEEDS_CONTEXT", d_edit["reason"])
+
+                d_mcp = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "frostbyte", "ToolName": "fb_apply_edits", "Arguments": {"edits": [{"path": "a.py", "target": "x", "replacement": "y"}]}},
+                        },
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_mcp["decision"], "deny")
+
+                # 2) Once completed / handed over to tools, edit is allowed; git commit stays blocked until 3-way consensus=approved
+                collab_blackboard.update_blackboard(
+                    sid,
+                    {
+                        "last_route": "tools",
+                        "requires_post_review": True,
+                        "executor_verified": True,
+                        "reviewer_signoff": "pending",
+                        "helper_signoff": "pending",
+                        "consensus": "pending",
+                        "pending_web_task": {"task_id": "task_wait_ctx", "purpose": "hybrid_pack", "status": "completed"},
+                    },
+                    base_dir=cdir,
+                )
+                d_edit_ok = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(tp / "a.py"), "Target": "x", "Replacement": "y"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_edit_ok["decision"], "allow")
+
+                d_commit_blk = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m test"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_commit_blk["decision"], "deny")
+                self.assertIn("Blocked git commit", d_commit_blk["reason"])
+
+                # 3) When all 3 agree (consensus=approved), git commit is allowed
+                collab_blackboard.set_consensus_state(
+                    sid,
+                    consensus="approved",
+                    executor_verified=True,
+                    reviewer_signoff="approved",
+                    helper_signoff="approved",
+                    base_dir=cdir,
+                )
+                d_commit_ok = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m test2"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_commit_ok["decision"], "allow")
+
+                # 4) Audit gap fixes: purpose='needs_context' write lock, modified_files git commit lock without requires_post_review, and non-tools modified_files post-invocation gate
+                sid_aud = "sess-aud-lock"
+                collab_blackboard.update_blackboard(
+                    sid_aud,
+                    {
+                        "last_route": "web_relay",
+                        "escalation_flag": False,
+                        "pending_web_task": {
+                            "task_id": "task_ctx_aud",
+                            "purpose": "needs_context",
+                            "status": "running",
+                            "created_at": time.time(),
+                        },
+                    },
+                    base_dir=cdir,
+                )
+                d_nc_edit = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid_aud,
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(tp / "b.py"), "Target": "x", "Replacement": "y"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_nc_edit["decision"], "deny")
+
+                collab_blackboard.update_blackboard(
+                    sid_aud,
+                    {
+                        "last_route": "web_relay",
+                        "requires_post_review": False,
+                        "modified_files": ["src/frostbyte/hook.py"],
+                        "consensus": "pending",
+                        "pending_web_task": {},
+                    },
+                    base_dir=cdir,
+                )
+                d_mf_commit = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid_aud,
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m audit"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_mf_commit["decision"], "deny")
+
+                collab_blackboard.update_blackboard(
+                    sid_aud,
+                    {"requires_post_review": True, "executor_verified": False},
+                    base_dir=cdir,
+                )
+                out_aud_post = hook.handle_post_invocation(
+                    {"conversationId": sid_aud, "modelResponse": {"parts": [{"text": "Selesai."}]}},
+                    config=cfg,
+                )
+                self.assertEqual(out_aud_post.get("terminationBehavior"), "force_continue")
+                self.assertIn("[Consensus:", out_aud_post["injectSteps"][0]["userMessage"]["items"][0]["text"])
 
 
 if __name__ == "__main__":

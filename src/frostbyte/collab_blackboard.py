@@ -92,6 +92,9 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "escalation_flag": False,
         "last_escalation_reason": "",
         "consensus": "none",
+        "executor_verified": False,
+        "reviewer_signoff": "pending",
+        "helper_signoff": "pending",
         "approved_diff_hash": "",
         "review_round": 0,
         "signoff_note": "",
@@ -151,7 +154,7 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
     merged = {**_empty_board(sk), **raw, "session_key": sk}
     merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=time.time())
     merged["review_round"] = max(0, int(merged.get("review_round") or 0))
-    if str(merged.get("consensus") or "none").lower() not in ("none", "pending", "approved", "rejected", "error"):
+    if str(merged.get("consensus") or "none").lower() not in ("none", "pending", "approved", "rejected", "disputed", "error"):
         merged["consensus"] = "none"
     if not isinstance(merged.get("last_test_summary"), dict):
         merged["last_test_summary"] = {}
@@ -374,6 +377,39 @@ def add_advisory_note(
     return note
 
 
+def compute_tri_consensus(board: dict[str, Any]) -> str:
+    """Compute 3-engineer consensus across Executor, Reviewer, and Helper.
+
+    Returns 'approved' ONLY when executor_verified is True and both
+    reviewer_signoff and helper_signoff are 'approved'; returns 'disputed'
+    on objection, 'rejected' on Reviewer rejection, or 'pending'/'none'.
+    """
+    if not isinstance(board, dict):
+        return "none"
+    rev = str(board.get("reviewer_signoff") or "pending").strip().lower()
+    hlp = str(board.get("helper_signoff") or "pending").strip().lower()
+    exe = bool(board.get("executor_verified"))
+    if rev == "rejected":
+        return "rejected"
+    if rev == "objected" or hlp == "objected":
+        return "disputed"
+    if exe and rev == "approved" and hlp == "approved":
+        return "approved"
+    if rev == "approved" or hlp == "approved" or exe or str(board.get("consensus") or "") == "pending":
+        return "pending"
+    return str(board.get("consensus") or "none")
+
+
+def format_consensus_badge(board: dict[str, Any] | None) -> str:
+    """Format a single-line read-only summary badge of the 3-role consensus state."""
+    b = board if isinstance(board, dict) else {}
+    cons = compute_tri_consensus(b) if isinstance(board, dict) else "none"
+    exe_lbl = "verified" if bool(b.get("executor_verified")) else "unverified"
+    rev = str(b.get("reviewer_signoff") or "pending").strip().lower() or "pending"
+    hlp = str(b.get("helper_signoff") or "pending").strip().lower() or "pending"
+    return f"[Consensus: {cons} | Executor={exe_lbl} | Reviewer={rev} | Helper={hlp}]"
+
+
 def set_consensus_state(
     session_key: str,
     *,
@@ -383,11 +419,15 @@ def set_consensus_state(
     review_round: int | None = None,
     model: str = "",
     task_id: str = "",
+    executor_verified: bool | None = None,
+    reviewer_signoff: str | None = None,
+    helper_signoff: str | None = None,
+    helper_summary: str | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Record explicit 3-engineer consensus verdict (`none|pending|approved|rejected|error`)."""
+    """Record explicit 3-engineer consensus verdict (`none|pending|approved|rejected|disputed|error`)."""
     val = str(consensus or "none").strip().lower()
-    if val not in ("none", "pending", "approved", "rejected", "error"):
+    if val not in ("none", "pending", "approved", "rejected", "disputed", "error"):
         val = "none"
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
@@ -395,10 +435,22 @@ def set_consensus_state(
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
         merged = {**_empty_board(sk), **cur, "session_key": sk}
+        if executor_verified is not None:
+            merged["executor_verified"] = bool(executor_verified)
+        if reviewer_signoff is not None:
+            rs = str(reviewer_signoff or "pending").strip().lower()
+            if rs in ("pending", "approved", "objected", "rejected"):
+                merged["reviewer_signoff"] = rs
+        if helper_signoff is not None:
+            hs = str(helper_signoff or "pending").strip().lower()
+            if hs in ("pending", "approved", "objected"):
+                merged["helper_signoff"] = hs
+        if helper_summary is not None:
+            merged["helper_summary"] = str(helper_summary or "").strip()[:420]
         merged["consensus"] = val
         if val == "approved":
             merged["approved_diff_hash"] = str(approved_diff_hash or "")[:64]
-        elif val in ("pending", "rejected", "none", "error"):
+        elif val in ("pending", "rejected", "disputed", "none", "error"):
             merged["approved_diff_hash"] = ""
         if signoff_note:
             merged["signoff_note"] = str(signoff_note).strip()[:600]
@@ -509,6 +561,7 @@ def record_test_evidence(
         if exit_code is not None:
             entry["exit_code"] = int(exit_code)
             entry["verified"] = (int(exit_code) == 0)
+            merged["executor_verified"] = (int(exit_code) == 0)
             if int(exit_code) == 0:
                 merged["last_error_excerpt"] = ""
             elif cleaned_err:
@@ -516,6 +569,7 @@ def record_test_evidence(
                 merged["last_error_excerpt"] = cleaned_err
         else:
             entry["verified"] = False
+            merged["executor_verified"] = False
             if cleaned_err:
                 entry["error_excerpt"] = cleaned_err
                 merged["last_error_excerpt"] = cleaned_err

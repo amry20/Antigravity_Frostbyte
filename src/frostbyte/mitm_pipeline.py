@@ -706,8 +706,8 @@ class MitmPipeline:
                 and turn_kind_now == "routine_tool"
                 and entry.get("has_function_call")
                 and (tools_turns - last_pc_turn) >= 3
-                and (now_ts - last_pc_at) >= 45.0
-                and (now_ts - float(board.get("last_review_at") or 0.0)) >= 45.0
+                and (now_ts - last_pc_at) >= 25.0
+                and (now_ts - float(board.get("last_review_at") or 0.0)) >= 25.0
                 and ws_path
                 and ws_path.is_dir()
             ):
@@ -717,35 +717,57 @@ class MitmPipeline:
                     max_bytes=3072,
                     priority_files=prio_files,
                 )
-                if diff_block or diff_files:
-                    pc_diff_hash = smart_router.compute_git_diff_hash(ws_path)
-                    if not pc_diff_hash:
-                        pc_diff_hash = hashlib.sha1(
-                            f"{diff_block}|{'|'.join(diff_files)}".encode("utf-8", errors="replace")
-                        ).hexdigest()[:16]
-                    prev_pc_hash = str(board.get("last_peer_check_diff_hash") or "")
-                    prev_rev_hash = str(board.get("last_review_diff_hash") or "")
-                    if (
-                        pc_diff_hash
-                        and not collab_blackboard.is_diff_approved(board, pc_diff_hash)
-                        and pc_diff_hash != prev_pc_hash
-                        and pc_diff_hash != prev_rev_hash
-                    ):
+                pc_diff_hash = smart_router.compute_git_diff_hash(ws_path) if (diff_block or diff_files) else ""
+                if (diff_block or diff_files) and not pc_diff_hash:
+                    pc_diff_hash = hashlib.sha1(
+                        f"{diff_block}|{'|'.join(diff_files)}".encode("utf-8", errors="replace")
+                    ).hexdigest()[:16]
+                prev_pc_hash = str(board.get("last_peer_check_diff_hash") or "")
+                prev_rev_hash = str(board.get("last_review_diff_hash") or "")
+                diff_changed = bool(
+                    pc_diff_hash
+                    and not collab_blackboard.is_diff_approved(board, pc_diff_hash)
+                    and pc_diff_hash != prev_pc_hash
+                    and pc_diff_hash != prev_rev_hash
+                )
+                need_periodic_helper = (tools_turns - last_pc_turn) >= 5
+                if diff_changed or need_periodic_helper:
+                    test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+                    test_ev = f"{test_info.get('command') or ''} ({test_info.get('summary') or ''})".strip()
+                    collab_blackboard.update_blackboard(
+                        sid,
+                        {
+                            "last_peer_check_at": now_ts,
+                            "last_peer_check_turn": tools_turns,
+                            "last_peer_check_diff_hash": pc_diff_hash or prev_pc_hash,
+                            "consult_count": int(board.get("consult_count") or 0) + 1,
+                        },
+                        base_dir=collab_dir,
+                    )
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        t_hlp = threading.Thread(
+                            target=smart_router.run_mid_task_helper_check,
+                            kwargs={
+                                "session_key": sid,
+                                "primary_goal": str(board.get("primary_goal") or board.get("goal_summary") or ""),
+                                "diff_text": diff_block,
+                                "changed_files": diff_files or prio_files,
+                                "test_summary": test_ev,
+                                "error_excerpt": str(board.get("last_error_excerpt") or ""),
+                                "tools_turn_count": tools_turns,
+                                "mitm_dir": self._mitm_dir,
+                                "collab_dir": collab_dir,
+                                "relay_dir": relay_dir,
+                            },
+                            daemon=True,
+                        )
+                        t_hlp.start()
+                    if diff_changed and (diff_block or diff_files):
                         mid_prompt = smart_router.build_mid_task_check_prompt(
                             diff_block,
                             last_user_text=str(board.get("goal_summary") or ""),
                             changed_files=diff_files,
                             tools_turn_count=tools_turns,
-                        )
-                        collab_blackboard.update_blackboard(
-                            sid,
-                            {
-                                "last_peer_check_at": now_ts,
-                                "last_peer_check_turn": tools_turns,
-                                "last_peer_check_diff_hash": pc_diff_hash,
-                                "consult_count": int(board.get("consult_count") or 0) + 1,
-                            },
-                            base_dir=collab_dir,
                         )
                         mid_model, mid_effort = web_relay_store.clamp_web_model_and_effort("fast", "low", w_state)
                         smart_router.trigger_collab_job_thread(

@@ -360,6 +360,7 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
         "prev_tool_step": None,
         "no_diff_tool_turns": 0,
         "last_diff_hash": "",
+        "last_user_marker": "",
     }
     if not path.is_file():
         return default_state
@@ -383,6 +384,7 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
                 "prev_tool_step": data.get("prev_tool_step") if isinstance(data.get("prev_tool_step"), int) and not isinstance(data.get("prev_tool_step"), bool) else None,
                 "no_diff_tool_turns": max(0, int(data.get("no_diff_tool_turns", 0) or 0)),
                 "last_diff_hash": str(data.get("last_diff_hash") or ""),
+                "last_user_marker": str(data.get("last_user_marker") or ""),
             }
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         pass
@@ -482,6 +484,74 @@ def _count_consecutive_cmd_failures(
     return consecutive
 
 
+def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
+    """Block file mutations while Senior Reviewer (Web Relay) task is actively running / awaiting NEEDS_CONTEXT."""
+    if not sid or sid == "default":
+        return None
+    try:
+        from . import collab_blackboard, web_relay_store
+
+        cdir = collab_blackboard.resolve_collab_dir()
+        bpath, _ = collab_blackboard._board_paths(sid, cdir)
+        if not bpath.is_file():
+            return None
+        board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        if bool(board.get("escalation_flag")):
+            return None
+        if str(board.get("last_route") or "") not in ("web_relay", "hybrid_pack"):
+            return None
+        pt = board.get("pending_web_task")
+        if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
+            return None
+        if str(pt.get("purpose") or "") not in ("plan", "qa", "hybrid_pack", "needs_context"):
+            return None
+        created = float(pt.get("created_at") or 0.0)
+        if created > 0.0 and (time.time() - created) >= 120.0:
+            return None
+        tid = str(pt.get("task_id") or "").strip()
+        if tid:
+            try:
+                t_rec = web_relay_store.load_task(tid)
+            except Exception:
+                t_rec = None
+            if isinstance(t_rec, dict) and str(t_rec.get("status") or "") in ("failed", "error", "cancelled", "timed_out"):
+                return None
+            if isinstance(t_rec, dict) and str(t_rec.get("status") or "") == "completed" and bool(t_rec.get("collab_done", True)):
+                return None
+        return {
+            "decision": "deny",
+            "reason": (
+                "Blocked file mutation while Senior Reviewer (Web Relay) task is still in progress / awaiting NEEDS_CONTEXT. "
+                "Wait for FIX_PLAN or Helper context handoff first."
+            ),
+        }
+    except Exception:
+        return None
+
+
+def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | None:
+    """Block `git commit` when requires_post_review is active and 3-engineer consensus != approved."""
+    if not sid or sid == "default" or not cmd or not re.search(r"\bgit\s+commit\b", cmd, re.IGNORECASE):
+        return None
+    try:
+        from . import collab_blackboard
+
+        cdir = collab_blackboard.resolve_collab_dir()
+        bpath, _ = collab_blackboard._board_paths(sid, cdir)
+        if not bpath.is_file():
+            return None
+        board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        if (bool(board.get("requires_post_review")) or bool(board.get("modified_files"))) and collab_blackboard.compute_tri_consensus(board) != "approved":
+            badge = collab_blackboard.format_consensus_badge(board)
+            return {
+                "decision": "deny",
+                "reason": f"Blocked git commit: 3-engineer consensus is not approved yet ({badge}).",
+            }
+    except Exception:
+        return None
+    return None
+
+
 def _record_session_edit_guard(
     cfg: Config,
     sid: str,
@@ -523,12 +593,15 @@ def _record_session_edit_guard(
                 patch_b["last_route"] = "tools"
             if not cur.get("requires_post_review"):
                 patch_b["requires_post_review"] = True
+            patch_b["executor_verified"] = False
+            patch_b["reviewer_signoff"] = "pending"
+            patch_b["helper_signoff"] = "pending"
             if cur_cons == "approved":
                 patch_b["consensus"] = "pending"
                 patch_b["approved_diff_hash"] = ""
                 patch_b["review_round"] = 0
                 patch_b["signoff_note"] = ""
-            elif cur_cons in ("none", "error"):
+            elif cur_cons in ("none", "error", "disputed"):
                 patch_b["consensus"] = "pending"
             if patch_b:
                 collab_blackboard.update_blackboard(sid, patch_b, base_dir=cdir)
@@ -685,26 +758,37 @@ def _check_consecutive_tool_and_diff_circuit(
         and cur_step <= prev_step
     )
 
-    if not is_write_tool and not is_no_diff_exempt and not replayed_step:
+    board_for_guard: dict[str, Any] | None = None
+    try:
+        from . import collab_blackboard
+
+        cdir = collab_blackboard.resolve_collab_dir()
+        bpath, _ = collab_blackboard._board_paths(sid, cdir)
+        if bpath.is_file():
+            board_for_guard = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            cur_marker = f"{board_for_guard.get('last_user_step') or ''}::{board_for_guard.get('goal_summary') or ''}"
+            if cur_marker != "::" and cur_marker != str(state.get("last_user_marker") or ""):
+                state["no_diff_tool_turns"] = 0
+                state["last_user_marker"] = cur_marker
+    except Exception:
+        board_for_guard = None
+
+    if not is_write_tool and not is_no_diff_exempt and not replayed_step and board_for_guard is not None:
         try:
             from . import collab_blackboard
 
-            cdir = collab_blackboard.resolve_collab_dir()
-            bpath, _ = collab_blackboard._board_paths(sid, cdir)
-            if bpath.is_file():
-                board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
-                goal_txt = str(board.get("goal_summary") or "")
-                allow_verify_audit = is_verify_cmd and bool(
-                    re.search(r"(?i)\b(?:audit|verify|verifikasi|test|pytest|doctor|restart)\b", goal_txt)
-                )
-                if not allow_verify_audit and bool(board.get("task_active")) and collab_blackboard.is_diff_approved(board, diff_hash):
-                    return {
-                        "decision": "deny",
-                        "reason": (
-                            "[FrostByte Terminal Gate | LGTM Approved] Stage-2 Review already approved this diff "
-                            "(consensus=approved). Stop calling tools and present your final answer to the user."
-                        ),
-                    }
+            goal_txt = str(board_for_guard.get("goal_summary") or "")
+            allow_verify_audit = is_verify_cmd and bool(
+                re.search(r"(?i)\b(?:audit|verify|verifikasi|test|pytest|doctor|restart)\b", goal_txt)
+            )
+            if not allow_verify_audit and bool(board_for_guard.get("task_active")) and collab_blackboard.is_diff_approved(board_for_guard, diff_hash):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "[FrostByte Terminal Gate | LGTM Approved] Stage-2 Review already approved this diff "
+                        "(consensus=approved). Stop calling tools and present your final answer to the user."
+                    ),
+                }
         except Exception:
             pass
 
@@ -1443,6 +1527,9 @@ def process_hook_payload(
 
     if is_mcp and tool_name == "fb_apply_edits":
         if not args.get("dry_run"):
+            lock_decision = _check_collab_write_lock(sid)
+            if lock_decision is not None:
+                return lock_decision
             edited_paths: list[str] = []
             for ed in (args.get("edits") or []):
                 if isinstance(ed, dict) and ed.get("path"):
@@ -1479,6 +1566,9 @@ def process_hook_payload(
         destructive_decision = _check_destructive_command(cfg, cmd)
         if destructive_decision is not None:
             return destructive_decision
+        commit_lock = _check_git_commit_consensus_lock(sid, cmd)
+        if commit_lock is not None:
+            return commit_lock
         if cmd.strip() and not args.get("RunPersistent") and not _INTERACTIVE_FLAG_RE.search(cmd):
             shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
             if shell_read_decision is not None:
@@ -1652,6 +1742,9 @@ def process_hook_payload(
         return {"decision": "allow"}
 
     if tool_name in _WRITE_TOOL_NAMES:
+        lock_decision = _check_collab_write_lock(sid)
+        if lock_decision is not None:
+            return lock_decision
         target_path = str(
             args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("path") or ""
         ).strip()
@@ -2259,6 +2352,19 @@ def handle_pre_invocation(
         if not state.get("auto_route") or policy == "off":
             return {}
 
+        # Reset per-turn diff circuit breaker on brand-new user prompts (never inherit stale counts across turns)
+        if rid and rid != "default":
+            try:
+                cfg_guard = config if config is not None else Config.from_env()
+                if cfg_guard.guard_tool_loops:
+                    gpath = _session_guard_cache_path(cfg_guard, rid)
+                    gstate = _load_session_guard(gpath)
+                    if int(gstate.get("no_diff_tool_turns") or 0) != 0:
+                        gstate["no_diff_tool_turns"] = 0
+                        _save_session_guard(gpath, gstate)
+            except Exception:
+                pass
+
         model_pref = str(state.get("auto_route_model") or "auto").strip() or "auto"
         if not prompt:
             return {}
@@ -2317,7 +2423,10 @@ def handle_pre_invocation(
             if user_step:
                 board_patch["last_user_step"] = user_step
             helper_note_board = str(decision.get("helper_note") or "").strip()
-            if helper_note_board:
+            if helper_note_board and (
+                str(prev_board.get("consensus") or "none") in ("none", "error")
+                or str(prev_board.get("helper_signoff") or "pending") == "pending"
+            ):
                 board_patch["helper_summary"] = helper_note_board[:420]
             if route == "tools":
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
@@ -2643,6 +2752,15 @@ def handle_pre_invocation(
             if brief:
                 ctx_sections.insert(0, brief)
 
+        tri_role_note = ""
+        if bool(decision.get("addressed_to_all_three")):
+            tri_role_note = (
+                "\n\n[Tri-Role Roundtable — Independent Voice Separation]\n"
+                "- The user is addressing ALL THREE roles separately (Helper, Senior Reviewer/Web Relay, Main IDE Executor).\n"
+                "- Answer ONLY as `[2. Senior Reviewer — Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
+                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections—Helper and Main IDE will provide their own independent responses separately."
+            )
+
         if ctx_sections:
             proto_note = ""
             if decision["route"] == "hybrid_pack" or decision.get("needs_project_overview"):
@@ -2653,11 +2771,13 @@ def handle_pre_invocation(
                     "- Once you conclude edits or commands by Helper/Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) so Main Model executes directly without re-scanning files.\n"
                     "- If no local edits/commands are needed, give your final answer directly to the user."
                 )
-            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}"
+            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}{tri_role_note}"
             if route == "hybrid_pack":
                 route = "web_relay"
         elif route == "hybrid_pack":
             route = "tools"
+        elif tri_role_note:
+            dispatch_prompt = f"{clean_q}{tri_role_note}"
 
         if route == "web_relay" and allow_bg and policy in ("smart", "aggressive"):
             grace_s = 3.8 if target_model in ("fast", "flash-lite", "auto") else 0.0
@@ -2714,10 +2834,10 @@ def handle_pre_invocation(
         if route == "web_relay":
             is_all_three = bool(decision.get("addressed_to_all_three"))
             helper_note = str(decision.get("helper_note") or "").strip()
-            helper_line = (
-                f"Helper (`gemini-3.5-flash-lite`) Perspective: {helper_note}"
+            helper_block = (
+                f"[1. Helper — gemini-3.5-flash-lite]\n{helper_note}"
                 if helper_note
-                else "Helper (`gemini-3.5-flash-lite`) routed this prompt to Tri-Role Roundtable (`addressed_to_all_three=true`)."
+                else "[1. Helper — gemini-3.5-flash-lite]\n(Helper routed this prompt to Tri-Role Roundtable.)"
             )
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
@@ -2725,12 +2845,12 @@ def handle_pre_invocation(
                 if is_all_three and not needs_exec:
                     msg = (
                         f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE roles (Helper, Web Relay, Main IDE Model). "
-                        "Present a combined answer covering all three perspectives cleanly:\n"
-                        f"1) {helper_line}\n"
-                        f"2) Web Relay (`{m_badge}`) perspective below.\n"
-                        "3) Your own Main IDE Model (Executor & Verifier) perspective.\n\n"
-                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
+                        "This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections in your final reply:\n"
+                        "1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim from below (do NOT rewrite or summarize Helper's own words):\n"
+                        f"{helper_block}\n\n"
+                        f"2) Present `[2. Senior Reviewer — Web Relay ({m_badge})]` verbatim/cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
+                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
+                        "3) Add `[3. Main IDE Executor]` independently in your own voice (Executor & Verifier) before sending the final reply."
                     )
                 elif needs_exec:
                     msg = (
@@ -2768,10 +2888,10 @@ def handle_pre_invocation(
                 if is_all_three:
                     msg = (
                         f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE roles (Helper, Web Relay, Main IDE Model). "
-                        f"1) {helper_line} "
-                        f"2) Gather Web Relay's perspective via {task_instr}. "
-                        "3) Combine Helper's perspective, Web Relay's response, and your own Main IDE Model (Executor & Verifier) perspective in the final reply."
+                        "This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections in your final reply:\n"
+                        f"1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
+                        f"2) Gather `[2. Senior Reviewer — Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer — Web Relay]` and NOT write Helper's or Main IDE's part).\n"
+                        "3) Add `[3. Main IDE Executor]` independently in your own voice (Executor & Verifier) before sending the final reply."
                     )
                 else:
                     msg = (
@@ -2938,7 +3058,7 @@ def handle_post_invocation(
                 bpath, _ = collab_blackboard._board_paths(conv_id, cdir)
                 if conv_id and bpath.is_file():
                     board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
-                    if str(board.get("last_route") or "") == "tools" and bool(board.get("requires_post_review")):
+                    if (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and bool(board.get("requires_post_review")):
                         pt = board.get("pending_web_task")
                         rev_still_running = False
                         if str(board.get("consensus") or "") == "pending":
@@ -2951,12 +3071,18 @@ def handle_post_invocation(
                                     rev_still_running = isinstance(t_chk, dict) and str(t_chk.get("status") or "") == "running"
                                 board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
                         gate_key = f"consensus:{conv_id}"
-                        if str(board.get("consensus") or "") == "rejected":
+                        cons_now = str(board.get("consensus") or "")
+                        if cons_now in ("rejected", "disputed"):
                             gate_retries = int(state.get(gate_key, 0) or 0)
                             if gate_retries < 2:
                                 state[gate_key] = gate_retries + 1
                                 _save_post_invocation_state(state_path, state)
-                                note_txt = str(board.get("signoff_note") or "").strip()
+                                note_txt = str(board.get("helper_summary") or board.get("signoff_note") or "").strip()
+                                gate_lbl = "FIX_NEEDED" if cons_now == "rejected" else "DISPUTED"
+                                gate_who = "Web Relay reviewer rejected this patch" if cons_now == "rejected" else (
+                                    f"3-Engineer consensus is DISPUTED (Executor={bool(board.get('executor_verified'))}, "
+                                    f"Reviewer={board.get('reviewer_signoff')}, Helper={board.get('helper_signoff')})"
+                                )
                                 return {
                                     "terminationBehavior": "force_continue",
                                     "injectSteps": [
@@ -2965,8 +3091,8 @@ def handle_post_invocation(
                                                 "items": [
                                                     {
                                                         "text": (
-                                                            f"[FrostByte 3-Engineer Consensus Gate | FIX_NEEDED round={board.get('review_round')}] "
-                                                            "Web Relay reviewer rejected this patch. Address the issues below, re-run verification, "
+                                                            f"[FrostByte 3-Engineer Consensus Gate | {gate_lbl} round={board.get('review_round')}] "
+                                                            f"{gate_who}. Address the issues below, re-run verification, "
                                                             f"and re-verify before finalizing:\n{note_txt}"
                                                         )
                                                     }
@@ -2975,7 +3101,7 @@ def handle_post_invocation(
                                         }
                                     ],
                                 }
-                        elif str(board.get("consensus") or "") == "pending" and rev_still_running:
+                        elif cons_now == "pending" and rev_still_running:
                             pend_key = f"consensus_wait:{conv_id}"
                             pend_retries = int(state.get(pend_key, 0) or 0)
                             if pend_retries < 1:
@@ -2999,6 +3125,85 @@ def handle_post_invocation(
                                         }
                                     ],
                                 }
+                        elif cons_now in ("pending", "error") and not rev_still_running and str(board.get("helper_signoff") or "pending") != "approved":
+                            from . import smart_router
+                            from .state_store import resolve_mitm_dir
+
+                            mdir_env = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+                            mdir_fg: Path | None = Path(mdir_env) if mdir_env else (None if os.environ.get("PYTEST_CURRENT_TEST") else resolve_mitm_dir())
+                            t_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+                            exec_ok = bool(board.get("executor_verified")) or (t_info.get("exit_code") == 0) or bool(t_info.get("verified"))
+                            t_desc = f"{t_info.get('command') or ''} ({t_info.get('summary') or ''})".strip() or "none"
+                            mod_f = ", ".join(str(x) for x in (board.get("modified_files") or [])[-6:]) or "(none)"
+                            hlp_fg = smart_router.verify_consensus_with_helper(
+                                primary_goal=str(board.get("primary_goal") or board.get("goal_summary") or ""),
+                                diff_summary=f"Modified: {mod_f} | Response: {text[:240]}",
+                                test_summary=t_desc,
+                                test_verified=exec_ok,
+                                reviewer_note=str(board.get("signoff_note") or board.get("reviewer_summary") or ""),
+                                mitm_dir=mdir_fg,
+                            )
+                            hlp_so = str(hlp_fg.get("signoff") or "approved")
+                            hlp_nt = str(hlp_fg.get("note") or "")
+                            next_cons = collab_blackboard.compute_tri_consensus(
+                                {
+                                    "executor_verified": exec_ok,
+                                    "reviewer_signoff": board.get("reviewer_signoff") or "pending",
+                                    "helper_signoff": hlp_so,
+                                    "consensus": cons_now,
+                                }
+                            )
+                            collab_blackboard.set_consensus_state(
+                                conv_id,
+                                consensus=next_cons,
+                                approved_diff_hash=(str(board.get("last_observed_diff_hash") or "") if next_cons == "approved" else ""),
+                                executor_verified=exec_ok,
+                                helper_signoff=hlp_so,
+                                helper_summary=hlp_nt,
+                                base_dir=cdir,
+                            )
+                            try:
+                                web_relay_store.append_auto_route_log(
+                                    {
+                                        "conversation_id": conv_id,
+                                        "route": "finish_gate_helper",
+                                        "reason": f"exec={exec_ok}:hlp={hlp_so}",
+                                        "model": smart_router.DEFAULT_HELPER_ROUTER_MODEL,
+                                        "injected": hlp_so == "objected",
+                                        "prompt_preview": hlp_nt[:180],
+                                        "router_source": hlp_fg.get("source") or "helper_llm",
+                                        "outcome": ("blocked" if hlp_so == "objected" else "approved"),
+                                    }
+                                )
+                            except Exception:
+                                pass
+                            if hlp_so == "objected":
+                                gate_retries = int(state.get(gate_key, 0) or 0)
+                                if gate_retries < 2:
+                                    state[gate_key] = gate_retries + 1
+                                    _save_post_invocation_state(state_path, state)
+                                    badge_fg = collab_blackboard.format_consensus_badge(
+                                        collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
+                                    )
+                                    return {
+                                        "terminationBehavior": "force_continue",
+                                        "injectSteps": [
+                                            {
+                                                "userMessage": {
+                                                    "items": [
+                                                        {
+                                                            "text": (
+                                                                f"[FrostByte Helper Finish Gate | BLOCKED] {badge_fg} "
+                                                                f"Helper (gemini-3.5-flash-lite) refused finish approval "
+                                                                f"(executor_verified={exec_ok}): {hlp_nt}. "
+                                                                "Complete/verify the work and re-run tests before stopping."
+                                                            )
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        ],
+                                    }
                         elif gate_key in state or f"consensus_wait:{conv_id}" in state:
                             state.pop(gate_key, None)
                             state.pop(f"consensus_wait:{conv_id}", None)

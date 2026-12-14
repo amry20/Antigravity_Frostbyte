@@ -1488,7 +1488,7 @@ def classify_prompt_hybrid(
             "plan_prespin": bool(plan_prespin),
             "requires_post_review": bool(requires_post_review),
             "addressed_to_all_three": bool(addressed_to_all_three),
-            "helper_note": str(helper_note or "").strip()[: (1200 if route == "helper_direct" else 420)],
+            "helper_note": str(helper_note or "").strip()[: (1200 if (route == "helper_direct" or addressed_to_all_three) else 420)],
             "quota_low": bool(quota_low),
         }
 
@@ -1552,10 +1552,20 @@ def classify_prompt_hybrid(
             ctx_lines.append(f"- previous_turn_goal: {prev_goal[:240]}")
         if isinstance(board, dict):
             cons_val = str(board.get("consensus") or "none")
+            exe_v = bool(board.get("executor_verified"))
+            rev_so = str(board.get("reviewer_signoff") or "pending")
+            hlp_so = str(board.get("helper_signoff") or "pending")
             h_sum = str(board.get("helper_summary") or "").strip()
             r_sum = str(board.get("reviewer_summary") or "").strip()
-            if cons_val != "none":
-                ctx_lines.append(f"- consensus: {cons_val}")
+            t_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+            if cons_val != "none" or exe_v or rev_so != "pending" or hlp_so != "pending":
+                ctx_lines.append(
+                    f"- consensus_state: consensus={cons_val}, executor_verified={exe_v}, reviewer_signoff={rev_so}, helper_signoff={hlp_so}"
+                )
+            if t_info:
+                ctx_lines.append(
+                    f"- last_test_summary: cmd={t_info.get('command') or '-'}, exit_code={t_info.get('exit_code')}, summary={str(t_info.get('summary') or '')[:120]}"
+                )
             if h_sum:
                 ctx_lines.append(f"- last_helper_stance: {h_sum[:200]}")
             if r_sum:
@@ -1585,9 +1595,9 @@ def classify_prompt_hybrid(
             "- `web_model`: 'fast' (short Q&A/status, ANY smoke tests, unit tests, Python test scripts, or web relay tests — NEVER 'pro' for tests), 'pro' (non-test production audit/review/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
-            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga'). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed).\n"
+            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga', or asking each role to answer individually). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed).\n"
             "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) when the user is addressing YOU (Role 1 / Helper / penengah / router) directly—e.g. asking how you coordinate, why a route was chosen, or asking Helper directly—without needing Web Relay or local tool execution. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
-            "- Active Mediator (`helper_note`): ALWAYS fill `helper_note` (1-2 concise sentences) when `addressed_to_all_three=true`, when user complains/challenges the team or asks why a role is missing, or when `previous_turn_route` is bouncing/stalled — synthesize the 3 roles' state (`Helper`, `Web Relay`, `Main IDE`) and state the concrete next step to break the loop.\n"
+            "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine first-person answer/validation using concrete facts (`consensus_state`, `last_test_summary`, `file:line`) — NO normative speech/pidato ('saya memastikan...', 'kami berkomitmen...'). Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
             "<<<USER_PROMPT>>>\n"
@@ -1835,6 +1845,64 @@ def build_prespin_prompt(user_prompt: str, *, hints: list[str] | None = None, cw
     return "\n\n".join(parts)
 
 
+_CONSENSUS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "signoff": {"type": "STRING", "enum": ["approved", "objected"]},
+        "note": {"type": "STRING"},
+    },
+    "required": ["signoff", "note"],
+}
+
+
+def verify_consensus_with_helper(
+    *,
+    primary_goal: str = "",
+    diff_summary: str = "",
+    test_summary: str = "",
+    test_verified: bool = False,
+    reviewer_note: str = "",
+    mitm_dir: Path | str | None = None,
+    timeout_sec: float = 4.0,
+    helper_model: str | None = None,
+) -> dict[str, str]:
+    """Cross-check Executor test evidence + Reviewer LGTM against primary_goal via Helper LLM."""
+    if not test_verified:
+        return {
+            "signoff": "objected",
+            "note": "Executor test verification missing or failing; cannot approve consensus.",
+            "source": "deterministic_guard",
+        }
+    prompt = (
+        "You are Role 1 (Helper / Cross-Verifier, gemini-3.5-flash-lite) in a 3-Engineer team.\n"
+        "Verify whether the Executor's test evidence and Senior Reviewer's LGTM actually satisfy the user's primary goal.\n"
+        "Return JSON with `signoff` ('approved' or 'objected') and concise `note` (1 sentence).\n"
+        "Pick 'objected' ONLY if there is a clear mismatch, missing requirement vs primary_goal, or unverified claim.\n\n"
+        f"Primary Goal: {str(primary_goal or '')[:320]}\n"
+        f"Executor Test Summary: {str(test_summary or '')[:240]} (verified={bool(test_verified)})\n"
+        f"Diff/Prompt Summary: {str(diff_summary or '')[:400]}\n"
+        f"Reviewer LGTM Note: {str(reviewer_note or '')[:400]}"
+    )
+    call_kw: dict[str, Any] = {
+        "mitm_dir": mitm_dir,
+        "timeout_sec": timeout_sec,
+        "response_schema": _CONSENSUS_SCHEMA,
+    }
+    if helper_model:
+        call_kw["helper_model"] = helper_model
+    res = call_helper_llm_json(prompt, **call_kw)
+    if isinstance(res, dict):
+        so = str(res.get("signoff") or "").strip().lower()
+        note = str(res.get("note") or "").strip()[:320]
+        if so in ("approved", "objected"):
+            return {"signoff": so, "note": note or f"Helper {so} consensus.", "source": "helper_llm"}
+    return {
+        "signoff": "approved",
+        "note": "Helper cross-check skipped (offline/timeout); Reviewer LGTM + verified tests accepted.",
+        "source": "fallback",
+    }
+
+
 def parse_review_verdict(text: str) -> str:
     """Return 'approved' for LGTM:, 'rejected' for FIX_NEEDED:, else ''."""
     raw = str(text or "").strip()
@@ -1884,12 +1952,127 @@ def build_post_fix_review_prompt(
         f"Files: {files_str}\n"
         f"{test_line}"
         f"{err_line}"
-        "Check delta for bugs, regressions, edge cases, or missing tests.\n"
+        "Check delta for bugs, regressions, edge cases, or missing tests. Be factual and terse (no normative intro/speech).\n"
         "- Unread slice needed: reply ONLY `NEEDS_CONTEXT: path/file.py:start-end`\n"
-        "- Sound: start with `LGTM:` + max 2 short checks.\n"
+        "- Sound: start with `LGTM:` + max 2 short evidence bullets (`file:line` / `cmd exit_code`).\n"
         "- Issue found: start with `FIX_NEEDED:` + `FIX_PLAN:` (`File | Issue | Fix | Verify`).\n\n"
         f"{scrubbed_diff}"
     )
+
+
+_MID_HELPER_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "status": {"type": "STRING", "enum": ["ON_TRACK", "WATCH_OUT"]},
+        "note": {"type": "STRING"},
+    },
+    "required": ["status", "note"],
+}
+
+
+def verify_mid_task_with_helper(
+    *,
+    primary_goal: str = "",
+    diff_text: str = "",
+    changed_files: list[str] | None = None,
+    test_summary: str = "",
+    error_excerpt: str = "",
+    tools_turn_count: int = 0,
+    mitm_dir: Path | str | None = None,
+    timeout_sec: float = 3.5,
+    helper_model: str | None = None,
+) -> dict[str, str]:
+    """Run a concise mid-task Helper check so Executor's intermediate steps are actively cross-checked."""
+    files_str = ", ".join(str(f) for f in (changed_files or [])[:6]) or "(none)"
+    scrubbed_diff, _ = scrub_secrets((diff_text or "")[:1800])
+    prompt = (
+        f"You are Role 1 (Helper, gemini-3.5-flash-lite) checking Executor mid-task at turn={int(tools_turn_count)}.\n"
+        "Output JSON `{status: 'ON_TRACK'|'WATCH_OUT', note: '...'}`.\n"
+        "Format `note` strictly as terse evidence (<= 180 chars, NO speech/filler): "
+        "`<files/cmd> | <verified or risk vs primary_goal>`.\n"
+        "Pick 'WATCH_OUT' if tests are failing, errors repeat, or diff drifts from primary_goal.\n\n"
+        f"Primary Goal: {str(primary_goal or '')[:280]}\n"
+        f"Changed Files: {files_str}\n"
+        f"Test Summary: {str(test_summary or 'none')[:200]}\n"
+        f"Error Excerpt: {str(error_excerpt or 'none')[:220]}\n"
+        f"Diff Excerpt:\n{scrubbed_diff or '(no diff)'}"
+    )
+    call_kw: dict[str, Any] = {
+        "mitm_dir": mitm_dir,
+        "timeout_sec": timeout_sec,
+        "response_schema": _MID_HELPER_SCHEMA,
+    }
+    if helper_model:
+        call_kw["helper_model"] = helper_model
+    res = call_helper_llm_json(prompt, **call_kw)
+    if isinstance(res, dict):
+        st = str(res.get("status") or "").strip().upper()
+        nt = str(res.get("note") or "").strip()[:220]
+        if st in ("ON_TRACK", "WATCH_OUT") and nt:
+            return {"status": st, "note": nt, "source": "helper_llm"}
+    has_err = bool(str(error_excerpt or "").strip())
+    fallback_st = "WATCH_OUT" if has_err else "ON_TRACK"
+    fallback_nt = f"{files_str} | {'err: ' + str(error_excerpt)[:100] if has_err else 'aligned with goal'}"[:220]
+    return {"status": fallback_st, "note": fallback_nt, "source": "deterministic_fallback"}
+
+
+def run_mid_task_helper_check(
+    *,
+    session_key: str,
+    primary_goal: str = "",
+    diff_text: str = "",
+    changed_files: list[str] | None = None,
+    test_summary: str = "",
+    error_excerpt: str = "",
+    tools_turn_count: int = 0,
+    mitm_dir: Path | str | None = None,
+    collab_dir: Path | str | None = None,
+    relay_dir: Path | str | None = None,
+) -> dict[str, str]:
+    """Execute mid-task Helper check and persist visible advisory + route log."""
+    res = verify_mid_task_with_helper(
+        primary_goal=primary_goal,
+        diff_text=diff_text,
+        changed_files=changed_files,
+        test_summary=test_summary,
+        error_excerpt=error_excerpt,
+        tools_turn_count=tools_turn_count,
+        mitm_dir=mitm_dir,
+    )
+    st = res["status"]
+    nt = res["note"]
+    adv_txt = f"[Mid-Check · Helper ({DEFAULT_HELPER_ROUTER_MODEL}) | turn={int(tools_turn_count)} | {st}] {nt}"
+    collab_blackboard.add_advisory_note(
+        session_key,
+        source="helper",
+        purpose="mid_task_check",
+        model=DEFAULT_HELPER_ROUTER_MODEL,
+        text=adv_txt,
+        ttl_sec=180.0,
+        base_dir=collab_dir,
+    )
+    collab_blackboard.update_blackboard(
+        session_key,
+        {"helper_summary": adv_txt[:420]},
+        base_dir=collab_dir,
+    )
+    try:
+        web_relay_store.append_auto_route_log(
+            {
+                "conversation_id": session_key,
+                "route": "mid_task_helper",
+                "reason": f"turn={int(tools_turn_count)}:{st.lower()}",
+                "model": DEFAULT_HELPER_ROUTER_MODEL,
+                "injected": True,
+                "prompt_preview": nt[:180],
+                "router_source": res.get("source") or "helper_llm",
+                "outcome": st.lower(),
+            },
+            base_dir=relay_dir,
+        )
+    except Exception:
+        pass
+    return res
 
 
 def build_mid_task_check_prompt(
@@ -1907,7 +2090,7 @@ def build_mid_task_check_prompt(
         f"[Mid-Task Check | turn={int(tools_turn_count)}]\n"
         f"Goal: {scrubbed_q or '(active tools task)'}\n"
         f"Delta Files: {files_str}\n"
-        "Reply `ON_TRACK:` (1 short sentence) or `WATCH_OUT:` (1-2 crisp bullets).\n\n"
+        "Reply `ON_TRACK: <file/check>` (<= 20 words, no speech) or `WATCH_OUT:` (1-2 concrete risks).\n\n"
         f"{scrubbed_diff}"
     )
 
@@ -2430,24 +2613,66 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 rev_round = 1
 
             if purpose == "post_fix_review":
+                cur_b_rev = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
                 if verdict == "approved":
+                    test_info = cur_b_rev.get("last_test_summary") if isinstance(cur_b_rev.get("last_test_summary"), dict) else {}
+                    has_test_record = bool(test_info)
+                    has_edits = bool(cur_b_rev.get("requires_post_review") or cur_b_rev.get("modified_files"))
+                    if bool(cur_b_rev.get("executor_verified")) or (test_info.get("exit_code") == 0) or bool(test_info.get("verified")):
+                        exec_ok = True
+                    elif not has_edits and not has_test_record:
+                        exec_ok = True
+                    else:
+                        exec_ok = False
+                    test_cmd = str(test_info.get("command") or "")
+                    test_sum = str(test_info.get("summary") or "")
+                    test_desc = f"{test_cmd} ({test_sum})".strip() if (test_cmd or test_sum) else "none"
+                    hlp_res = verify_consensus_with_helper(
+                        primary_goal=str(cur_b_rev.get("primary_goal") or cur_b_rev.get("goal_summary") or ""),
+                        diff_summary=str(job.get("prompt") or "")[:400],
+                        test_summary=test_desc,
+                        test_verified=exec_ok,
+                        reviewer_note=text[:400],
+                        mitm_dir=eff_mitm_dir,
+                    )
+                    hlp_sign = str(hlp_res.get("signoff") or "approved")
+                    hlp_note = str(hlp_res.get("note") or "")
+                    tri_board = {
+                        "executor_verified": exec_ok,
+                        "reviewer_signoff": "approved",
+                        "helper_signoff": hlp_sign,
+                        "consensus": "pending",
+                    }
+                    final_cons = collab_blackboard.compute_tri_consensus(tri_board)
                     collab_blackboard.set_consensus_state(
                         session_key,
-                        consensus="approved",
-                        approved_diff_hash=rev_diff_hash,
+                        consensus=final_cons,
+                        approved_diff_hash=(rev_diff_hash if final_cons == "approved" else ""),
                         signoff_note=text[:500],
                         review_round=rev_round,
                         model=model_label,
                         task_id=task_id,
+                        executor_verified=exec_ok,
+                        reviewer_signoff="approved",
+                        helper_signoff=hlp_sign,
+                        helper_summary=hlp_note,
                         base_dir=collab_dir,
                     )
+                    exe_icon = "✅" if exec_ok else "❌"
+                    rev_icon = "✅"
+                    hlp_icon = "✅" if hlp_sign == "approved" else "❌"
+                    status_bar = f"[Konsensus Tim: Executor {exe_icon} | Reviewer {rev_icon} | Helper {hlp_icon}]"
+                    if final_cons == "approved":
+                        adv_txt = f"[3-Engineer Consensus: LGTM | round={rev_round}] {status_bar} {text[:260]}"
+                    else:
+                        adv_txt = f"[3-Engineer Consensus: {final_cons.upper()} | round={rev_round}] {status_bar} Helper: {hlp_note} | Reviewer: {text[:200]}"
                     collab_blackboard.add_advisory_note(
                         session_key,
                         source="web_relay",
                         purpose="post_fix_review",
                         model=model_label,
                         task_id=task_id,
-                        text=f"[3-Engineer Consensus: LGTM | round={rev_round}] {text[:300]}",
+                        text=adv_txt,
                         ttl_sec=180.0,
                         base_dir=collab_dir,
                     )
@@ -2460,6 +2685,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                         review_round=rev_round,
                         model=model_label,
                         task_id=task_id,
+                        reviewer_signoff="rejected",
                         base_dir=collab_dir,
                     )
                 elif is_trunc_only:
@@ -2502,7 +2728,41 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     ttl_sec=600.0,
                     base_dir=collab_dir,
                 )
-            if not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
+            if purpose == "mid_task_check":
+                mid_status = "on_track" if is_ok_mid_check else "watch_out"
+                mid_badge = f"[Mid-Check · Web Relay ({model_label}) | {mid_status.upper()}] {text[:240]}"
+                collab_blackboard.add_advisory_note(
+                    session_key,
+                    source="web_relay",
+                    purpose="mid_task_check",
+                    model=model_label,
+                    task_id=task_id,
+                    text=mid_badge,
+                    ttl_sec=180.0,
+                    base_dir=collab_dir,
+                )
+                collab_blackboard.update_blackboard(
+                    session_key,
+                    {"reviewer_summary": mid_badge[:420]},
+                    base_dir=collab_dir,
+                )
+                try:
+                    web_relay_store.append_auto_route_log(
+                        {
+                            "conversation_id": session_key,
+                            "route": "mid_task_check",
+                            "reason": mid_status,
+                            "model": model_label,
+                            "injected": True,
+                            "prompt_preview": text[:180],
+                            "task_id": task_id,
+                            "outcome": mid_status,
+                        },
+                        base_dir=relay_dir,
+                    )
+                except Exception:
+                    pass
+            elif not is_lgtm_review and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
                 adv_text = (
                     f"[3-Engineer Consensus: FIX_NEEDED | round={rev_round}] {text}"
                     if (purpose == "post_fix_review" and verdict == "rejected")
