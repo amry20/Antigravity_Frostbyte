@@ -1577,7 +1577,7 @@ def classify_prompt_hybrid(
             "- If NO (read-only: understand/study repo, audit, review, explain, diagnose, plan, Q&A) -> NEVER pick `tools`! Pick `hybrid_pack` (needs workspace facts, e.g. 'apa ada yang salah di project ini' / 'cek bug di repo') or `web_relay` (conceptual / session-log Q&A).\n"
             "- If YES (including explicit directives like 'kerjakan', 'terapkan', 'lakukan', 'fix', 'implement') -> pick `tools`.\n"
             "Step 2 — Scope & Evidence Precondition (check Workspace & Session State):\n"
-            "- `meta_orchestrator_audit`: true if user asks to audit/diagnose FrostByte's own orchestrator, router, hooks, Blackboard, Web Relay, or 3-engineer runtime behavior (NOT the app code in `workspace_repo`). When true: pick `route='web_relay'`, `needs_runtime_brief=true`, `needs_project_overview=false`, `needs_local_context=false`, `needs_git_diff=false` (unless `workspace_repo` is FrostByte/Super RTK and specific `.py` files are requested).\n"
+            "- `meta_orchestrator_audit`: true ONLY if user asks to audit/diagnose FrostByte's codebase/runtime bugs or inspect logs (NOT when user simply talks to Helper/penengah or asks about Helper's role/capabilities/policy, which belongs to `helper_direct`). When true: pick `route='web_relay'`, `needs_runtime_brief=true`, `needs_project_overview=false`, `needs_local_context=false`, `needs_git_diff=false` (unless `workspace_repo` is FrostByte/Super RTK and specific `.py` files are requested).\n"
             "- `needs_project_overview`: true ONLY if user wants to understand/audit the `workspace_repo` project itself (false when `meta_orchestrator_audit=true`).\n"
             "- `needs_local_context`: true if specific files from `workspace_entries` / `git_modified_files` / prompt are needed; put ONLY real relevant paths in `target_hints`.\n"
             "- `needs_git_diff`: true ONLY if `git_modified_files` is non-empty AND relevant to the user's question (false if clean or prompt asks about an unrelated repo/topic).\n"
@@ -1620,7 +1620,7 @@ def classify_prompt_hybrid(
                 if h_route == "helper_direct" and not h_helper_note:
                     h_route = "web_relay"
                 mutates = helper_res.get("mutates_or_executes")
-                if h_meta:
+                if h_meta and h_route != "helper_direct":
                     h_runtime = True
                     ws_repo_low = str(ws_telem.get("workspace_repo") or "").lower()
                     is_frostbyte_repo = any(tok in ws_repo_low for tok in ("super rtk", "frostbyte"))
