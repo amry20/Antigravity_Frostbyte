@@ -2434,24 +2434,13 @@
 
         <hr class="cfg-divider" />
 
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label">Synced Gemini Web Models (<span id="wr-models-count">0</span>)</label>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Model ID</th><th>Label</th><th>Default</th></tr></thead>
-                <tbody id="tbl-wr-models"><tr><td colspan="3" class="empty-cell">No models synced yet.</td></tr></tbody>
-              </table>
-            </div>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label">Active &amp; Recent Relays (<span id="wr-relays-count">0</span>)</label>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Relay / Conversation</th><th>Enabled</th><th>Model</th><th>Subagent</th></tr></thead>
-                <tbody id="tbl-wr-relays"><tr><td colspan="4" class="empty-cell">No relay sessions yet.</td></tr></tbody>
-              </table>
-            </div>
+        <div class="cfg-field">
+          <label class="cfg-label">Synced Gemini Web Models (<span id="wr-models-count">0</span>)</label>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Model ID</th><th>Label</th><th>Default</th></tr></thead>
+              <tbody id="tbl-wr-models"><tr><td colspan="3" class="empty-cell">No models synced yet.</td></tr></tbody>
+            </table>
           </div>
         </div>
 
@@ -4905,19 +4894,6 @@ function renderWebRelay(d) {
       <td>${esc(m.label || m.name || '-')}</td>
       <td>${(m.is_default || String(m.name || '').toLowerCase() === 'auto') ? '<span class="pill green">default</span>' : '-'}</td>
     </tr>`).join('') || '<tr><td colspan="3" class="empty-cell">No models synced yet.</td></tr>';
-  }
-
-  const relays = Array.isArray(d.relays) ? d.relays : [];
-  const rcEl = document.getElementById('wr-relays-count');
-  if (rcEl) rcEl.textContent = String(relays.length);
-  const tblRelays = document.getElementById('tbl-wr-relays');
-  if (tblRelays) {
-    tblRelays.innerHTML = relays.map(r => `<tr>
-      <td class="mono">${esc(r.relay_id || '-')}</td>
-      <td>${r.relay_enabled ? '<span class="pill green">ACTIVE</span>' : '<span class="pill">idle</span>'}</td>
-      <td class="mono">${esc(r.model || 'auto')}</td>
-      <td class="mono">${esc(r.subagent_id || '-')}</td>
-    </tr>`).join('') || '<tr><td colspan="4" class="empty-cell">No relay sessions yet.</td></tr>';
   }
 
   const routeLogs = Array.isArray(d.auto_route_logs) ? d.auto_route_logs : [];

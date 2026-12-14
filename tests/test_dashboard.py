@@ -1592,6 +1592,15 @@ class TestDashboard(unittest.TestCase):
             self.assertIn('data-uprov="web_relay"', html)
             self.assertIn("web_relay_routed", html)
 
+    def test_web_relay_tab_hides_active_recent_relays_panel(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        html = render_dashboard_html()
+        self.assertIn("Synced Gemini Web Models", html)
+        self.assertIn("Engineer Group Chat &amp; Web Relay Response Print", html)
+        self.assertNotIn("Active &amp; Recent Relays", html)
+        self.assertNotIn("tbl-wr-relays", html)
+
 
 if __name__ == "__main__":
     unittest.main()
