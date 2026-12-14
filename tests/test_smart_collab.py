@@ -434,7 +434,7 @@ class TestSmartCollab(unittest.TestCase):
                 prev_goal="check Authorization: Bearer secret-abc-999",
                 prev_route="tools",
             )
-            self.assertIn("FrostByte 3-Tier Collaboration Mode", brief)
+            self.assertIn("FrostByte 3-Engineer Mini Team", brief)
             self.assertIn("Recent auto-route logs", brief)
             self.assertNotIn("secret-tok-123", brief)
             self.assertNotIn("secret-abc-999", brief)
@@ -467,6 +467,882 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIn("FrostByte Web Relay ANSWER READY", msg)
             self.assertIn("4 Hydrogen", msg)
             self.assertIn("Dieksekusi oleh Web Relay.", msg)
+
+    def test_quota_auth_ua_protection_and_helper_error_tracking(self) -> None:
+        import io
+        from frostbyte.mitm_pipeline import MitmPipeline
+        from frostbyte.quota_tracker import load_quota_auth
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp) / "mitm"
+            mitm_dir.mkdir()
+            pipe = MitmPipeline(mitm_dir)
+
+            # 1. Valid generateContent hub UA is saved
+            pipe._capture_quota_auth(
+                host="daily-cloudcode-pa.googleapis.com",
+                headers={"authorization": "Bearer tok1", "user-agent": "antigravity/hub/2.40.0 (aidev_client)"},
+                path="/v1internal:streamGenerateContent",
+                raw_text='{"project":"aicode-consumers"}',
+            )
+            # 2. cascadeNuxes / telemetry Electron UA is ignored and does not poison hub UA
+            pipe._capture_quota_auth(
+                host="daily-cloudcode-pa.googleapis.com",
+                headers={"authorization": "Bearer tok2", "user-agent": "Mozilla/5.0 Electron/32.0"},
+                path="/v1internal/cascadeNuxes",
+                raw_text="{}",
+            )
+            # 3. fetchAvailableModels with non-hub UA updates token/endpoint but preserves hub UA
+            pipe._capture_quota_auth(
+                host="daily-cloudcode-pa.googleapis.com",
+                headers={"authorization": "Bearer tok3", "user-agent": "node-fetch/1.0"},
+                path="/v1internal:fetchAvailableModels",
+                raw_text="{}",
+            )
+            qa = load_quota_auth(mitm_dir)
+            self.assertEqual(qa["authorization"], "Bearer tok3")
+            self.assertIn("antigravity/hub", qa["user_agent"])
+
+            # 4. call_helper_llm_json records HTTP error code cleanly and classify_prompt_hybrid propagates it
+            http_err = urllib.error.HTTPError(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+                401,
+                "Unauthorized",
+                {},
+                io.BytesIO(b'{"error":{"code":401}}'),
+            )
+            with patch("urllib.request.OpenerDirector.open", side_effect=http_err):
+                dec = smart_router.classify_prompt_hybrid(
+                    "Butuh saran arsitektur distribusi data",
+                    policy="smart",
+                    preferred_model="smart",
+                    mitm_dir=mitm_dir,
+                )
+            self.assertEqual(dec["route"], "auto")
+            self.assertEqual(dec["helper_error"], "http_401")
+            self.assertIn("http_401", dec["reason"])
+
+    def test_mini_team_git_diff_audit_handoff_and_long_wait(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "app.py").write_text("def calc(x):\n    return x\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "app.py").write_text("TOKEN=sk-proj-secret1234567890abcdef\ndef calc(x):\n    return 10 / x\n", encoding="utf-8")
+
+            diff_block, changed = smart_router.pack_git_diff_context(cwd=repo)
+            self.assertIn("return 10 / x", diff_block)
+            self.assertNotIn("sk-proj-secret1234567890abcdef", diff_block)
+            self.assertEqual(changed, ["app.py"])
+
+            cfg = Config(data_dir=tp)
+            relay_dir = tp / "web_relay"
+            collab_dir = tp / "collab"
+            web_relay_store.update_state({"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=relay_dir)
+
+            # Long-running task: wait_for_task returns running once then completed; NEEDS_CONTEXT triggers Loop A
+            calls = {"wait": 0, "start": 0}
+
+            def _fake_start(**kwargs):
+                calls["start"] += 1
+                return {"task_id": f"task_{calls['start']:012d}", "status": "running"}
+
+            def _fake_wait(task_id, wait_seconds=25.0, base_dir=None):
+                calls["wait"] += 1
+                if task_id.endswith("1") and calls["wait"] == 1:
+                    return {"task_id": task_id, "status": "running", "display_text": ""}
+                if task_id.endswith("1"):
+                    return {
+                        "task_id": task_id,
+                        "status": "completed",
+                        "conversation_id": "c_audit_1",
+                        "request_id": "r1",
+                        "response_id": "p1",
+                        "model_display": "4 Neon",
+                        "display_text": "NEEDS_CONTEXT: app.py",
+                    }
+                return {
+                    "task_id": task_id,
+                    "status": "completed",
+                    "conversation_id": "c_audit_1",
+                    "request_id": "r2",
+                    "response_id": "p2",
+                    "model_display": "4 Neon",
+                    "display_text": "Fix Plan:\n- File: app.py | Risk: ZeroDivisionError | Change: guard x == 0",
+                }
+
+            with (
+                patch.object(web_relay_client, "start_background_turn", side_effect=_fake_start),
+                patch.object(web_relay_client, "wait_for_task", side_effect=_fake_wait),
+            ):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "sess-audit-1",
+                        "purpose": "hybrid_pack",
+                        "prompt": "Audit perubahan kode terakhir",
+                        "model": "pro",
+                        "max_hops": 2,
+                        "timeout": 120,
+                        "suppress_advisory": True,
+                        "relay_dir": str(relay_dir),
+                        "collab_dir": str(collab_dir),
+                        "cwd": str(repo),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hops_used"], 2)
+            board = collab_blackboard.load_blackboard("sess-audit-1", base_dir=collab_dir)
+            self.assertFalse(board["escalation_flag"])
+            self.assertIn("ZeroDivisionError", board["last_audit_plan"]["text"])
+
+            # Main IDE Model receives the Fix Plan automatically on the next tools turn (consumed once)
+            out_exec = handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "sess-audit-1",
+                    "invocationNum": 0,
+                    "lastUserInput": "oke perbaiki bug critical tadi",
+                },
+                config=cfg,
+            )
+            msg_exec = out_exec["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Mini-Team Handoff", msg_exec)
+            self.assertIn("ZeroDivisionError", msg_exec)
+            self.assertEqual(
+                handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-audit-1",
+                        "invocationNum": 0,
+                        "lastUserInput": "lanjutkan",
+                    },
+                    config=cfg,
+                ),
+                {},
+            )
+
+    def test_suppress_advisory_clears_pending_task_on_failure_and_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            collab_dir = tp / "collab"
+            relay_dir = tp / "web_relay"
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_fail0001", "status": "running"}),
+                patch.object(
+                    web_relay_client,
+                    "wait_for_task",
+                    return_value={"task_id": "task_fail0001", "status": "failed", "errors": [{"message": "auth expired"}]},
+                ),
+            ):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "sess-sup-fail",
+                        "purpose": "hybrid_pack",
+                        "prompt": "Audit diff",
+                        "model": "pro",
+                        "suppress_advisory": True,
+                        "collab_dir": str(collab_dir),
+                        "relay_dir": str(relay_dir),
+                    }
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "failed")
+            board = collab_blackboard.load_blackboard("sess-sup-fail", base_dir=collab_dir)
+            self.assertEqual(board["pending_web_task"], {})
+            self.assertFalse(board["escalation_flag"])
+
+            # Expired pending_web_task (>600s) is ignored by load_blackboard & summarize_collab_stats
+            collab_blackboard.update_blackboard(
+                "sess-stale",
+                {"pending_web_task": {"task_id": "task_old1", "status": "running", "created_at": time.time() - 700.0}},
+                base_dir=collab_dir,
+            )
+            stats = collab_blackboard.summarize_collab_stats(base_dir=collab_dir)
+            self.assertEqual(stats["pending_tasks"], 0)
+            self.assertEqual(collab_blackboard.load_blackboard("sess-stale", base_dir=collab_dir)["pending_web_task"], {})
+
+    def test_sync_session_auth_failure_persists_logged_out_and_last_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            relay_dir = Path(tmp) / "web_relay"
+            web_relay_store.update_state({"logged_in": True, "snlm0e": "old_token"}, base_dir=relay_dir)
+            with patch.object(
+                web_relay_client,
+                "run_curl_request",
+                return_value=("200", "https://gemini.google.com/app", '<script>window.WIZ_global_data={"cfb2h":"bl1"};</script>'),
+            ):
+                with self.assertRaises(RuntimeError):
+                    web_relay_client.sync_session(cookie_str="__Secure-1PSID=abc", base_dir=relay_dir)
+            st = web_relay_store.load_state(base_dir=relay_dir)
+            self.assertFalse(st["logged_in"])
+            self.assertEqual(st["snlm0e"], "")
+            self.assertIn("SNlM0e", st["last_error"])
+
+            # Relogin / successful sync clears last_error and restores logged_in=True
+            with (
+                patch.object(
+                    web_relay_client,
+                    "run_curl_request",
+                    return_value=("200", "https://gemini.google.com/app", '<script>window.WIZ_global_data={"SNlM0e":"new_snl","oPEP7c":"u@example.com"};</script>'),
+                ),
+                patch.object(web_relay_client, "fetch_graphql_xsrf", return_value=("200", "xsrf_ok")),
+                patch.object(web_relay_client, "fetch_available_models", return_value=[]),
+            ):
+                st_ok = web_relay_client.sync_session(cookie_str="__Secure-1PSID=abc", base_dir=relay_dir)
+            self.assertTrue(st_ok["logged_in"])
+            self.assertEqual(st_ok["last_error"], "")
+
+    def test_cross_repo_hybrid_pack_skips_unrelated_diff_and_falls_back_to_tools(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            esp_repo = tp / "NSI-AD24_NEO1_Lite_Firmware_ESP32"
+            esp_repo.mkdir()
+            subprocess.run(["git", "-C", str(esp_repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp_repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+            (esp_repo / "README.md").write_text("# ESP32 Firmware\n", encoding="utf-8")
+            (esp_repo / "nsi_tcp_stream.c").write_text("int ok = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(esp_repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            (esp_repo / "nsi_tcp_stream.c").write_text("int ok = 2;\n", encoding="utf-8")
+
+            self.assertFalse(
+                smart_router.is_workspace_diff_relevant(
+                    "Audit hasil implementasi smart_router.py dan hook.py",
+                    ["nsi_tcp_stream.c"],
+                    cwd=esp_repo,
+                )
+            )
+            self.assertTrue(
+                smart_router.is_workspace_diff_relevant(
+                    "Audit perubahan terbaru di repo ini",
+                    ["nsi_tcp_stream.c"],
+                    cwd=esp_repo,
+                )
+            )
+
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            fake_decision = {
+                "route": "hybrid_pack",
+                "reason": "audit_external_files",
+                "web_model": "pro",
+                "effort": "medium",
+                "relay_topic": "audit",
+                "needs_local_context": True,
+                "needs_runtime_brief": False,
+                "needs_git_diff": True,
+                "target_hints": ["README.md", "smart_router.py"],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 12,
+                "plan_prespin": False,
+                "quota_low": False,
+            }
+            with patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_decision):
+                out = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-cross-repo",
+                        "invocationNum": 0,
+                        "workspacePath": str(esp_repo),
+                        "lastUserInput": "Audit hasil implementasi smart_router.py dan hook.py",
+                    },
+                    config=cfg,
+                )
+            self.assertEqual(out, {})
+            logs = web_relay_store.list_auto_route_logs(limit=5, base_dir=tp / "web_relay")
+            self.assertEqual(logs[-1]["outcome"], "hybrid_no_evidence_tools")
+
+    def test_subagent_callback_dedup_by_transcript_step_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            tr = tp / "transcript.jsonl"
+            tr.write_text(
+                json.dumps(
+                    {
+                        "step_index": 701,
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\njelaskan alur 3 engineer\n</USER_REQUEST>",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            fake_dec = {
+                "route": "web_relay",
+                "reason": "qa",
+                "web_model": "fast",
+                "effort": "low",
+                "relay_topic": "",
+                "needs_local_context": False,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "target_hints": [],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 5,
+                "plan_prespin": False,
+                "quota_low": False,
+            }
+            with patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec) as m_cls:
+                out1 = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-dedup",
+                        "invocationNum": 0,
+                        "transcriptPath": str(tr),
+                        "lastUserInput": "jelaskan alur 3 engineer",
+                    },
+                    config=cfg,
+                )
+                self.assertIn("Auto Web-Relay", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+                self.assertEqual(m_cls.call_count, 1)
+
+                # Subagent completion callback fires PreInvocation again with inv=0 and same step_index -> deduped!
+                out2 = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-dedup",
+                        "invocationNum": 0,
+                        "transcriptPath": str(tr),
+                        "lastUserInput": "jelaskan alur 3 engineer",
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(out2, {})
+                self.assertEqual(m_cls.call_count, 1)
+
+    def test_substantive_bug_fix_enables_plan_prespin_and_post_fix_review(self) -> None:
+        import subprocess
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            mitm_dir = tp / "mitm"
+            collab_dir = tp / "collab"
+            relay_dir = tp / "web_relay"
+            mitm_dir.mkdir()
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=relay_dir,
+            )
+            with patch.object(
+                smart_router,
+                "call_helper_llm_json",
+                return_value={"route": "tools", "reason": "bug_fix", "plan_prespin": False, "web_model": "pro"},
+            ):
+                dec = smart_router.classify_prompt_hybrid(
+                    "perbaiki bug race condition di pipeline tadi",
+                    policy="smart",
+                    preferred_model="smart",
+                    mitm_dir=mitm_dir,
+                    quota_low=False,
+                )
+            self.assertEqual(dec["route"], "tools")
+            self.assertTrue(dec["plan_prespin"])
+
+            # Single-consume linkage: popping a 'plan' advisory note clears matching last_audit_plan
+            collab_blackboard.set_last_audit_plan("sess-p", text="Plan A", task_id="task_p1", purpose="plan", base_dir=collab_dir)
+            collab_blackboard.add_advisory_note("sess-p", source="web_relay", text="Plan A", task_id="task_p1", purpose="plan", base_dir=collab_dir)
+            note = collab_blackboard.pop_next_advisory_note("sess-p", base_dir=collab_dir)
+            self.assertIsNotNone(note)
+            self.assertIsNone(collab_blackboard.pop_last_audit_plan("sess-p", base_dir=collab_dir))
+
+            # Post-fix review: LGTM stays silent; FIX_NEEDED publishes plan & advisory
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_rev0001", "status": "running"}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_rev0001", "status": "completed", "display_text": "LGTM: patch is clean."}),
+            ):
+                smart_router.run_collab_job({"session_key": "sess-rev-lgtm", "purpose": "post_fix_review", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
+            b_lgtm = collab_blackboard.load_blackboard("sess-rev-lgtm", base_dir=collab_dir)
+            self.assertEqual(b_lgtm["advisory_notes"], [])
+            self.assertEqual(b_lgtm["last_audit_plan"], {})
+
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_rev0002", "status": "running"}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_rev0002", "status": "completed", "display_text": "FIX_NEEDED: missing null check"}),
+            ):
+                smart_router.run_collab_job({"session_key": "sess-rev-fix", "purpose": "post_fix_review", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
+            b_fix = collab_blackboard.load_blackboard("sess-rev-fix", base_dir=collab_dir)
+            self.assertEqual(len(b_fix["advisory_notes"]), 1)
+            self.assertIn("FIX_NEEDED", b_fix["last_audit_plan"]["text"])
+
+            # MITM pipeline triggers Stage-2 post-fix review when tools turn stops with new git diff
+            repo = tp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+            (repo / "m.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            (repo / "m.py").write_text("x = 2\n", encoding="utf-8")
+            collab_blackboard.update_blackboard(
+                "sess-post-rev",
+                {"last_route": "tools", "goal_summary": "fix x", "workspace_cwd": str(repo), "baseline_diff_hash": ""},
+                base_dir=collab_dir,
+            )
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            with patch.object(smart_router, "trigger_collab_job_thread") as m_thr:
+                pipe._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "sess-post-rev",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "reasoning",
+                        "finish_reason": "STOP",
+                        "has_function_call": False,
+                        "thoughts_tokens": 100,
+                        "output_tokens": 400,
+                    }
+                )
+            m_thr.assert_called_once()
+            self.assertEqual(m_thr.call_args.args[0]["purpose"], "post_fix_review")
+
+    def test_hybrid_pack_project_overview_avoids_tools_fallback(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            proj = tp / "my_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "README.md").write_text("# My Project\nArchitecture overview.\n", encoding="utf-8")
+            (proj / "pyproject.toml").write_text("[project]\nname = 'my-proj'\n", encoding="utf-8")
+            (proj / "src" / "app.py").write_text("def main():\n    return 42\n", encoding="utf-8")
+
+            ov, files, _ = smart_router.pack_project_overview("pelajari project di workspace ini", cwd=proj)
+            self.assertIn("Workspace Tree", ov)
+            self.assertIn("README.md", files)
+            self.assertIn("pyproject.toml", files)
+
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            fake_decision = {
+                "route": "hybrid_pack",
+                "reason": "study_workspace_project",
+                "web_model": "pro",
+                "effort": "medium",
+                "relay_topic": "project_overview",
+                "needs_local_context": True,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "target_hints": [],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 10,
+                "plan_prespin": False,
+                "quota_low": False,
+            }
+            captured_job: dict = {}
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_decision),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    side_effect=lambda job, **kw: captured_job.update(job) or {"task_id": "task_ov001", "status": "running"},
+                ),
+            ):
+                out = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-proj-ov",
+                        "invocationNum": 0,
+                        "workspacePath": str(proj),
+                        "lastUserInput": "pelajari project di workspace ini",
+                    },
+                    config=cfg,
+                )
+            self.assertIn("injectSteps", out)
+            sys_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("pre_dispatched_task_id=task_ov001", sys_msg)
+            self.assertIn("Workspace project overview", captured_job.get("prompt", ""))
+            self.assertIn("README.md", captured_job.get("prompt", ""))
+            logs = web_relay_store.list_auto_route_logs(limit=5, base_dir=tp / "web_relay")
+            self.assertEqual(logs[-1]["route"], "web_relay")
+            self.assertEqual(logs[-1]["outcome"], "dispatched")
+
+    def test_state_aware_telemetry_and_mutates_false_self_correction(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            proj = tp / "app_repo"
+            (proj / "src").mkdir(parents=True)
+            (proj / "README.md").write_text("# App Repo\n", encoding="utf-8")
+            (proj / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+            seen_prompts: list[str] = []
+
+            def fake_helper(prompt_txt, **kwargs):
+                seen_prompts.append(prompt_txt)
+                return {
+                    "route": "tools",
+                    "mutates_or_executes": False,
+                    "needs_project_overview": True,
+                    "web_model": "pro",
+                    "reason": "study_flow",
+                }
+
+            with patch.object(smart_router, "call_helper_llm_json", side_effect=fake_helper):
+                dec = smart_router.classify_prompt_hybrid(
+                    "gimana sih cara kerja sistem ini?",
+                    policy="smart",
+                    workspace_cwd=proj,
+                    board={"last_audit_plan": {}},
+                )
+            self.assertTrue(seen_prompts)
+            self.assertIn("workspace_entries: src/, README.md", seen_prompts[0])
+            self.assertIn("has_pending_fix_plan: false", seen_prompts[0])
+            self.assertEqual(dec["route"], "hybrid_pack")
+            self.assertTrue(dec["needs_project_overview"])
+
+            # Verify hook packs overview even without regex keywords when needs_project_overview=True
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            captured_job: dict = {}
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    side_effect=lambda job, **kw: captured_job.update(job) or {"task_id": "task_st001", "status": "running"},
+                ),
+            ):
+                out = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-state-1",
+                        "invocationNum": 0,
+                        "workspacePath": str(proj),
+                        "lastUserInput": "gimana sih cara kerja sistem ini?",
+                    },
+                    config=cfg,
+                )
+            self.assertIn("injectSteps", out)
+            self.assertIn("Workspace project overview", captured_job.get("prompt", ""))
+            self.assertIn("README.md", captured_job.get("prompt", ""))
+
+    def test_tools_gather_execute_verify_and_midloop_diff_review(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "svc_repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+            (repo / "server.py").write_text("PORT = 8787\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            fake_decision = {
+                "route": "tools",
+                "reason": "fix_and_verify_server",
+                "web_model": "pro",
+                "effort": "medium",
+                "relay_topic": "server_fix",
+                "needs_project_overview": False,
+                "needs_local_context": True,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "target_hints": ["server.py"],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 15,
+                "plan_prespin": True,
+                "requires_post_review": True,
+                "quota_low": False,
+            }
+            dispatched: list[dict] = []
+
+            def fake_disp(job, **kw):
+                dispatched.append(dict(job))
+                return {"task_id": f"task_loop_{len(dispatched)}", "status": "running"}
+
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_decision),
+                patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
+            ):
+                out0 = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-loop-1",
+                        "invocationNum": 0,
+                        "workspacePath": str(repo),
+                        "lastUserInput": "perbaiki server.py lalu cek live",
+                    },
+                    config=cfg,
+                )
+            self.assertIn("injectSteps", out0)
+            msg0 = out0["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Gather -> Execute -> Verify", msg0)
+            self.assertIn("server.py", msg0)
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0]["purpose"], "plan")
+
+            # Simulate Main IDE Model editing server.py mid-loop, then invocationNum=1 fires
+            (repo / "server.py").write_text("PORT = 8788\n", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}),
+                patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
+            ):
+                out1 = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-loop-1",
+                        "invocationNum": 1,
+                        "workspacePath": str(repo),
+                        "lastUserInput": "perbaiki server.py lalu cek live",
+                    },
+                    config=cfg,
+                )
+            self.assertEqual(out1, {})
+            self.assertEqual(len(dispatched), 2)
+            self.assertEqual(dispatched[1]["purpose"], "post_fix_review")
+            board = collab_blackboard.load_blackboard("sess-loop-1", base_dir=tp / "collab")
+            self.assertEqual(board["consult_count"], 1)
+            self.assertTrue(board["last_review_diff_hash"])
+            self.assertIn("server.py", board["last_exec_summary"]["files_changed"])
+
+    def test_meta_orchestrator_audit_and_per_file_diff_budgeting(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            esp = tp / "ESP32_FW"
+            esp.mkdir()
+            subprocess.run(["git", "-C", str(esp), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp), "config", "user.name", "Tester"], check=True, capture_output=True)
+            (esp / "README.md").write_text("# ESP32 Firmware\n", encoding="utf-8")
+            (esp / "a_big.c").write_text("\n".join(f"int a{i} = {i};" for i in range(120)) + "\n", encoding="utf-8")
+            (esp / "b_small.c").write_text("int b = 1;\n", encoding="utf-8")
+            (esp / "c_small.c").write_text("int c = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(esp), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(esp), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # Modify all 3 files with a_big.c much larger than b_small.c and c_small.c
+            (esp / "a_big.c").write_text("\n".join(f"int a{i} = {i + 10};" for i in range(120)) + "\n", encoding="utf-8")
+            (esp / "b_small.c").write_text("int b = 2;\n", encoding="utf-8")
+            (esp / "c_small.c").write_text("int c = 3;\n", encoding="utf-8")
+
+            diff_blk, changed = smart_router.pack_git_diff_context(cwd=esp, max_bytes=3200)
+            self.assertIn("### Diff Stat", diff_blk)
+            self.assertIn("a_big.c", diff_blk)
+            self.assertIn("b_small.c", diff_blk)
+            self.assertIn("c_small.c", diff_blk)
+            self.assertIn("NEEDS_CONTEXT: a_big.c", diff_blk)
+            self.assertEqual(set(changed), {"a_big.c", "b_small.c", "c_small.c"})
+
+            # Meta-orchestrator audit inside ESP32 must NOT pack ESP32 README/tree; must include runtime brief + exec summary
+            cfg = Config(data_dir=tp)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=tp / "web_relay",
+            )
+            collab_blackboard.update_blackboard(
+                "sess-meta-1",
+                {
+                    "last_route": "tools",
+                    "last_exec_summary": {
+                        "files_changed": ["smart_router.py"],
+                        "diff_hash": "abcd1234",
+                        "review_triggered": True,
+                        "updated_at_iso": "2026-12-14T14:00:00Z",
+                    },
+                },
+                base_dir=tp / "collab",
+            )
+            fake_meta = {
+                "route": "hybrid_pack",
+                "mutates_or_executes": False,
+                "meta_orchestrator_audit": True,
+                "needs_project_overview": True,
+                "needs_local_context": True,
+                "needs_git_diff": False,
+                "needs_runtime_brief": False,
+                "target_hints": ["README.md"],
+                "web_model": "pro",
+                "reason": "audit_orchestrator",
+            }
+            captured_job: dict = {}
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}),
+                patch.object(smart_router, "call_helper_llm_json", return_value=fake_meta),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    side_effect=lambda job, **kw: captured_job.update(job) or {"task_id": "task_meta01", "status": "running"},
+                ),
+            ):
+                out = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-meta-1",
+                        "invocationNum": 0,
+                        "workspacePath": str(esp),
+                        "lastUserInput": "sudah saya restart, audit bagaimana orchestrator bekerja",
+                    },
+                    config=cfg,
+                )
+            self.assertIn("injectSteps", out)
+            prompt_sent = captured_job.get("prompt", "")
+            self.assertIn("Orchestrator State:", prompt_sent)
+            self.assertIn("Last Exec Summary:", prompt_sent)
+            self.assertIn("smart_router.py", prompt_sent)
+            self.assertNotIn("ESP32 Firmware", prompt_sent)
+
+    def test_requires_post_review_reset_exec_summary_and_gql_stall_fallback(self) -> None:
+        import os
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cfg = Config(data_dir=tp)
+            relay_dir = tp / "web_relay"
+            collab_dir = tp / "collab"
+            mitm_dir = tp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state(
+                {
+                    "logged_in": True,
+                    "auto_route": True,
+                    "auto_route_policy": "smart",
+                    "auto_route_model": "smart",
+                    "snlm0e": "snl_1",
+                    "graphql_xsrf": "xsrf_1",
+                    "gql_sub_unavailable": False,
+                },
+                base_dir=relay_dir,
+            )
+
+            # 1) Transition tools -> web_relay resets requires_post_review to False
+            collab_blackboard.update_blackboard(
+                "sess-rst",
+                {"last_route": "tools", "requires_post_review": True},
+                base_dir=collab_dir,
+            )
+            fake_wr = {
+                "route": "web_relay",
+                "reason": "qa",
+                "web_model": "fast",
+                "effort": "low",
+                "relay_topic": "",
+                "needs_project_overview": False,
+                "needs_local_context": False,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "meta_orchestrator_audit": False,
+                "target_hints": [],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 5,
+                "plan_prespin": False,
+                "requires_post_review": False,
+                "quota_low": False,
+            }
+            with patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_wr):
+                handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-rst",
+                        "invocationNum": 0,
+                        "lastUserInput": "apa itu crc32?",
+                    },
+                    config=cfg,
+                )
+            b_rst = collab_blackboard.load_blackboard("sess-rst", base_dir=collab_dir)
+            self.assertFalse(b_rst["requires_post_review"])
+
+            # 2) MitmPipeline records last_exec_summary on STOP even when ws_cwd has no diff change
+            collab_blackboard.update_blackboard(
+                "sess-exec-meta",
+                {"last_route": "tools", "goal_summary": "fix cross-repo", "workspace_cwd": str(tp)},
+                base_dir=collab_dir,
+            )
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            pipe._maybe_trigger_collab_watchdog(
+                {
+                    "session_id": "sess-exec-meta",
+                    "is_helper": False,
+                    "is_checkpoint": False,
+                    "turn_kind": "reasoning",
+                    "finish_reason": "STOP",
+                    "has_function_call": False,
+                    "thoughts_tokens": 50,
+                    "output_tokens": 200,
+                }
+            )
+            b_ex = collab_blackboard.load_blackboard("sess-exec-meta", base_dir=collab_dir)
+            self.assertEqual(b_ex["last_exec_summary"]["goal"], "fix cross-repo")
+
+            # 3) stream_gemini_turn falls back to StreamGenerate on gql_sub stall (timed_out=True, items=[]) within shared deadline
+            seen_timeouts: list[int] = []
+
+            def fake_gql(**kw):
+                seen_timeouts.append(int(kw["timeout"]))
+                return ("", "", [], True, "stalled", False)
+
+            def fake_sg(**kw):
+                seen_timeouts.append(int(kw["timeout"]))
+                return ("200", "ok", [{"text": "fallback_ok"}], False, "", False)
+
+            with (
+                patch.object(web_relay_client, "_stream_http_raw_callback", side_effect=fake_gql),
+                patch.object(web_relay_client, "_stream_generate_http_callback", side_effect=fake_sg),
+                patch.object(
+                    web_relay_client,
+                    "summarize_graphql_items",
+                    return_value={"conversationId": "c1", "requestId": "r1", "responseId": "rc1", "phases": ["COMPLETED"], "text": "fallback_ok", "display_text": "fallback_ok", "errors": []},
+                ),
+            ):
+                res = web_relay_client.stream_gemini_turn(
+                    prompt="hi",
+                    cookie_str="__Secure-1PSID=test",
+                    timeout=90,
+                    base_dir=relay_dir,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(seen_timeouts), 2)
+            self.assertLessEqual(seen_timeouts[0], 55)
+            self.assertLessEqual(seen_timeouts[1], 90)
+            self.assertTrue(web_relay_store.load_state(relay_dir)["gql_sub_unavailable"])
 
 
 if __name__ == "__main__":

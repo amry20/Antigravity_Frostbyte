@@ -4580,10 +4580,11 @@ function renderWebRelay(d) {
       const pillCls = (route === 'web_relay' || route === 'forced_relay') ? 'green' : ((route === 'auto' || route === 'decide') ? 'amber' : '');
       const srcLabel = ev.router_model ? `${ev.router_source} (${ev.router_model})` : (ev.router_source || '');
       const srcTag = ev.router_source ? ` <span class="pill" style="padding:1px 5px;font-size:10px" title="${esc(srcLabel)}">${esc(ev.router_model || ev.router_source)}</span>` : '';
+      const errTag = ev.helper_error ? ` <span class="pill red" style="padding:1px 5px;font-size:10px" title="Helper router fallback cause">${esc(ev.helper_error)}</span>` : '';
       const mdlTxt = ev.web_model && ev.web_model !== ev.model ? `${ev.web_model} (${ev.model || 'auto'})` : (ev.web_model || ev.model || 'auto');
       return `<tr>
         <td class="mono">${esc(ev.ts || '-')}</td>
-        <td><span class="pill ${pillCls}">${esc(route)}</span>${srcTag}</td>
+        <td><span class="pill ${pillCls}">${esc(route)}</span>${srcTag}${errTag}</td>
         <td class="mono">${esc(ev.reason || '-')}</td>
         <td class="mono">${esc(mdlTxt)}</td>
         <td class="mono">${esc(ev.conversation_id || '-')}</td>

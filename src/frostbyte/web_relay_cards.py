@@ -439,12 +439,13 @@ def hydrate_interactive_summary(
     if xml_prompts and not any(p.get("kind") == "elicitations" for p in prompts):
         prompts.extend(xml_prompts)
 
-    if fetch_turns_fn is not None and needs_card_hydration(
+    cid = str(summary.get("conversationId") or "")
+    want_req = str(summary.get("requestId") or "")
+    want_resp = str(summary.get("responseId") or "")
+    has_turn_output = bool(raw_text.strip() or want_req or want_resp or prompts)
+    if fetch_turns_fn is not None and has_turn_output and needs_card_hydration(
         {**summary, "interactive_prompts": prompts}
     ):
-        cid = str(summary.get("conversationId") or "")
-        want_req = str(summary.get("requestId") or "")
-        want_resp = str(summary.get("responseId") or "")
         try:
             turns = fetch_turns_fn(cid, max(3, int(history_limit)))
         except Exception:  # noqa: BLE001
@@ -456,7 +457,7 @@ def hydrate_interactive_summary(
             ):
                 target_turn = t
                 break
-        if target_turn is None and turns:
+        if target_turn is None and turns and (raw_text.strip() or prompts):
             target_turn = turns[0]
 
         if target_turn is not None:

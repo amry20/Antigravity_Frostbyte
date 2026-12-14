@@ -452,6 +452,7 @@ def append_auto_route_log(
     for opt_str, max_len in (
         ("router_source", 32),
         ("router_model", 48),
+        ("helper_error", 32),
         ("web_model", 48),
         ("task_id", 32),
         ("outcome", 32),

@@ -485,3 +485,109 @@ def test_auto_route_audit_log_roundtrip_and_trim(tmp_path: Path) -> None:
     assert logs[-1]["conversation_id"] == "conv-5"
     web_relay_store.clear_auto_route_logs(base_dir=tmp_path)
     assert web_relay_store.list_auto_route_logs(limit=20, base_dir=tmp_path) == []
+
+
+def test_hydrate_does_not_leak_previous_turn_on_empty_failure() -> None:
+    called = False
+
+    def _fetch(_cid: str, _lim: int) -> list[dict[str, Any]]:
+        nonlocal called
+        called = True
+        return [
+            {
+                "conversationId": "c_prev",
+                "requestId": "r_prev",
+                "responseId": "resp_prev",
+                "assistant_text": "NEEDS_CONTEXT: old_turn.md",
+                "interactive_prompts": [],
+            }
+        ]
+
+    hydrated = web_relay_cards.hydrate_interactive_summary(
+        {"conversationId": "c_prev", "requestId": "", "responseId": "", "text": ""},
+        fetch_turns_fn=_fetch,
+    )
+    assert called is False
+    assert hydrated["text"] == ""
+    assert hydrated["display_text"] == ""
+
+
+def test_stream_gemini_turn_marks_curl_error_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+        },
+        base_dir=tmp_path,
+    )
+
+    def _fake_sg_curl_err(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        return (
+            "200",
+            ")]}'\n",
+            [],
+            False,
+            "curl: (28) Operation timed out after 90001 milliseconds with 44 bytes received",
+            False,
+        )
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg_curl_err)
+    res = web_relay_client.stream_gemini_turn(prompt="hello", model="pro", base_dir=tmp_path)
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+
+
+def test_stream_gemini_turn_falls_back_to_auto_on_canned_pro_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+            "available_models": [
+                {"id": "8c46e95b1a07cecc", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO", "mode_category_num": 4, "is_default": True},
+                {"id": "e6fa609c3fa255c0", "name": "Neon", "mode_category": "MODE_CATEGORY_PRO", "mode_category_num": 3},
+            ],
+        },
+        base_dir=tmp_path,
+    )
+
+    seen_headers: list[list[str]] = []
+
+    def _fake_sg(*, headers: list[str], **kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        seen_headers.append(headers)
+        if len(seen_headers) == 1:
+            return ("200", "ok", [{"text": "I'm having a hard time fulfilling your request. Can I help you with something else instead?"}], False, "", False)
+        return ("200", "ok", [{"text": "LGTM"}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        txt = str(items[0]["text"])
+        return {
+            "conversationId": "c1",
+            "requestId": "r1",
+            "responseId": "rc1",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": txt,
+            "display_text": txt,
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(prompt="review diff", model="pro", base_dir=tmp_path)
+    assert len(seen_headers) == 2
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["summary"]["display_text"] == "LGTM"
+    assert res["meta"]["mode_cat_enum"] == "MODE_CATEGORY_AUTO"

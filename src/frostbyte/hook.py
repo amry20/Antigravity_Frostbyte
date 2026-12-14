@@ -1532,16 +1532,17 @@ def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
     return "auto", "ambiguous"
 
 
-def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
+def _extract_latest_user_turn_meta(transcript_path_raw: Any) -> tuple[str, str]:
+    """Return ``(step_index_str, prompt_text)`` for the latest USER_EXPLICIT <USER_REQUEST> entry."""
     raw_path = str(transcript_path_raw or "").strip()
     if not raw_path:
-        return ""
+        return "", ""
     try:
         p = Path(raw_path).expanduser()
         if not p.is_file():
-            return ""
+            return "", ""
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        for ln in reversed(lines[-20:]):
+        for ln in reversed(lines[-30:]):
             try:
                 rec = json.loads(ln)
             except json.JSONDecodeError:
@@ -1549,12 +1550,48 @@ def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
             if rec.get("source") == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
                 content = rec["content"]
                 m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
-                extracted = (m.group(1) if m else content).strip()
-                if extracted:
-                    return extracted
+                if m:
+                    extracted = m.group(1).strip()
+                    if extracted:
+                        step_val = str(rec.get("step_index") or "").strip()
+                        return step_val, extracted
+                elif "<SYSTEM_MESSAGE>" not in content:
+                    extracted = content.strip()
+                    if extracted:
+                        step_val = str(rec.get("step_index") or "").strip()
+                        return step_val, extracted
     except OSError:
-        return ""
-    return ""
+        return "", ""
+    return "", ""
+
+
+def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
+    _, extracted = _extract_latest_user_turn_meta(transcript_path_raw)
+    return extracted
+
+
+def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
+    import urllib.parse
+
+    for key in ("cwd", "workspacePath", "workspace_path"):
+        val = str(data.get(key) or "").strip()
+        if val:
+            p = Path(val).expanduser()
+            if p.is_dir():
+                return p.resolve()
+    uris = data.get("workspaceUris") or data.get("workspace_uris")
+    if isinstance(uris, list):
+        for raw in uris:
+            s = str(raw or "").strip()
+            if s.startswith("file://"):
+                parsed = urllib.parse.urlparse(s)
+                fs_path = urllib.parse.unquote(parsed.path)
+                if os.name == "nt" and fs_path.startswith("/") and len(fs_path) > 2 and fs_path[2] == ":":
+                    fs_path = fs_path[1:]
+                p = Path(fs_path)
+                if p.is_dir():
+                    return p.resolve()
+    return Path.cwd()
 
 
 def _try_dashboard_collab_dispatch(
@@ -1645,6 +1682,8 @@ def handle_pre_invocation(
             if (relay_file is not None and relay_file.is_file())
             else {}
         )
+        t_path = data.get("transcriptPath") or data.get("transcript_path")
+        user_step, transcript_prompt = _extract_latest_user_turn_meta(t_path)
         prompt = str(
             data.get("lastUserInput")
             or data.get("userInput")
@@ -1652,7 +1691,7 @@ def handle_pre_invocation(
             or ""
         ).strip()
         if not prompt:
-            prompt = _extract_prompt_from_transcript(data.get("transcriptPath") or data.get("transcript_path"))
+            prompt = transcript_prompt
 
         def _log_route(
             route_val: str,
@@ -1663,6 +1702,7 @@ def handle_pre_invocation(
             *,
             router_source: str = "",
             router_model: str = "",
+            helper_error: str = "",
             web_model: str = "",
             task_id: str = "",
             outcome: str = "",
@@ -1681,6 +1721,7 @@ def handle_pre_invocation(
                         "prompt_preview": prompt,
                         "router_source": router_source,
                         "router_model": router_model,
+                        "helper_error": helper_error,
                         "web_model": web_model,
                         "task_id": task_id,
                         "outcome": outcome,
@@ -1726,9 +1767,19 @@ def handle_pre_invocation(
             except (TypeError, ValueError):
                 inv_num = 0
 
-        # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up steps
-        if inv_num != 0:
-            board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+        prev_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+        is_resumed_step = bool(
+            inv_num == 0
+            and user_step
+            and str(prev_board.get("last_user_step") or "") == user_step
+        )
+
+        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        allow_bg = (not is_pytest) and (relay_base_dir is None)
+
+        # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up or resumed subagent steps
+        if inv_num != 0 or is_resumed_step:
+            board = prev_board
             if board.get("escalation_flag"):
                 reason = str(board.get("last_escalation_reason") or "web_relay_incomplete")
                 collab_blackboard.update_blackboard(rid, {"escalation_flag": False, "last_escalation_reason": ""}, base_dir=cdir)
@@ -1745,6 +1796,62 @@ def handle_pre_invocation(
                     f"{note.get('text') or ''}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
+            # Mid-loop Stage-2 trigger: if Main IDE Model edited code mid-turn, start post_fix_review
+            # in background while verification/tests continue so review arrives before final summary.
+            if (
+                allow_bg
+                and state.get("logged_in")
+                and policy in ("smart", "aggressive")
+                and str(board.get("last_route") or "") == "tools"
+                and bool(board.get("requires_post_review"))
+            ):
+                ws_raw = str(board.get("workspace_cwd") or "").strip()
+                ws_path = Path(ws_raw) if ws_raw else None
+                if ws_path and ws_path.is_dir() and (time.time() - float(board.get("last_review_at") or 0.0)) >= 30.0:
+                    cur_diff_hash = smart_router.compute_git_diff_hash(ws_path)
+                    if (
+                        cur_diff_hash
+                        and cur_diff_hash != str(board.get("baseline_diff_hash") or "")
+                        and cur_diff_hash != str(board.get("last_review_diff_hash") or "")
+                    ):
+                        diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=4096)
+                        if diff_block:
+                            collab_blackboard.update_blackboard(
+                                rid,
+                                {
+                                    "last_review_at": time.time(),
+                                    "last_review_diff_hash": cur_diff_hash,
+                                    "consult_count": int(board.get("consult_count") or 0) + 1,
+                                    "last_exec_summary": {
+                                        "files_changed": diff_files[:8],
+                                        "diff_hash": cur_diff_hash,
+                                        "review_triggered": True,
+                                        "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    },
+                                },
+                                base_dir=cdir,
+                            )
+                            rev_prompt = smart_router.build_post_fix_review_prompt(
+                                diff_block,
+                                last_user_text=str(board.get("goal_summary") or ""),
+                                changed_files=diff_files,
+                            )
+                            rev_job = {
+                                "session_key": rid,
+                                "purpose": "post_fix_review",
+                                "prompt": rev_prompt,
+                                "model": "pro",
+                                "effort": "medium",
+                                "relay_id": smart_router.build_topical_relay_id(rid, "review"),
+                                "max_hops": 1,
+                                "timeout": 90,
+                                "wait_seconds": 0.0,
+                                "collab_dir": str(cdir) if cdir else None,
+                                "relay_dir": str(rdir) if rdir else None,
+                                "cwd": str(ws_path),
+                            }
+                            if not _try_dashboard_collab_dispatch(rev_job, timeout_sec=0.35).get("task_id"):
+                                smart_router.trigger_collab_job_async(rev_job, allow_subprocess=True)
             return {}
 
         if not state.get("auto_route") or policy == "off":
@@ -1757,10 +1864,10 @@ def handle_pre_invocation(
             _log_route("skip", "not_logged_in", model_pref, False, inv_num)
             return {}
 
-        prev_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         prev_goal = str(prev_board.get("goal_summary") or "")
         prev_route = str(prev_board.get("last_route") or "")
 
+        ws_cwd = _extract_workspace_cwd(data)
         decision = smart_router.classify_prompt_hybrid(
             prompt,
             policy=policy,
@@ -1769,6 +1876,9 @@ def handle_pre_invocation(
             web_state=state,
             prev_goal=prev_goal,
             prev_route=prev_route,
+            workspace_name=ws_cwd.name,
+            workspace_cwd=ws_cwd,
+            board=prev_board,
         )
         route = decision["route"]
         reason = decision["reason"]
@@ -1776,15 +1886,23 @@ def handle_pre_invocation(
         target_effort = decision["effort"]
         router_src = decision["router_source"]
         router_mdl = str(decision.get("router_model") or "")
+        helper_err = str(decision.get("helper_error") or "")
         router_ms = decision["router_ms"]
         topic = decision.get("relay_topic") or ""
         try:
+            board_patch: dict[str, Any] = {
+                "goal_summary": " ".join(prompt.split())[:280],
+                "last_route": route,
+                "workspace_cwd": str(ws_cwd),
+                "requires_post_review": (bool(decision.get("requires_post_review")) if route == "tools" else False),
+            }
+            if user_step:
+                board_patch["last_user_step"] = user_step
+            if route == "tools":
+                board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
             collab_blackboard.update_blackboard(
                 rid,
-                {
-                    "goal_summary": " ".join(prompt.split())[:280],
-                    "last_route": route,
-                },
+                board_patch,
                 base_dir=cdir,
             )
         except Exception:
@@ -1794,48 +1912,98 @@ def handle_pre_invocation(
             if (topic and policy in ("smart", "aggressive"))
             else rid
         )
-        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        allow_bg = (not is_pytest) and (relay_base_dir is None)
 
         if route == "skip":
-            _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, web_model=target_model, router_ms=router_ms)
+            _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, helper_error=helper_err, web_model=target_model, router_ms=router_ms)
             return {}
 
         if route == "tools":
+            audit_plan = collab_blackboard.pop_last_audit_plan(rid, base_dir=cdir)
+            if audit_plan:
+                try:
+                    collab_blackboard.update_blackboard(rid, {"requires_post_review": True}, base_dir=cdir)
+                except Exception:
+                    pass
+                _log_route(
+                    route,
+                    reason,
+                    target_model,
+                    True,
+                    inv_num,
+                    router_source=router_src,
+                    router_model=router_mdl,
+                    helper_error=helper_err,
+                    web_model=target_model,
+                    task_id=str(audit_plan.get("task_id") or ""),
+                    outcome="tools_with_audit_plan",
+                    router_ms=router_ms,
+                )
+                plan_msg = (
+                    f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'})]\n"
+                    "Execute the concrete fixes/verification below directly using local tools (do NOT re-analyze from scratch):\n\n"
+                    f"{audit_plan.get('text') or ''}"
+                )
+                return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
+            prespin_task_id = ""
+            if decision.get("plan_prespin") and allow_bg:
+                plan_prompt = smart_router.build_prespin_prompt(prompt, hints=decision.get("target_hints"), cwd=ws_cwd)
+                plan_model, plan_effort = smart_router.pick_smart_web_model(
+                    prompt, preferred_model="smart", state=state, purpose="plan"
+                )
+                prespin_job = {
+                    "session_key": rid,
+                    "purpose": "plan",
+                    "prompt": plan_prompt,
+                    "model": plan_model,
+                    "effort": plan_effort,
+                    "relay_id": target_rid,
+                    "hints": decision.get("target_hints") or [],
+                    "max_hops": 2,
+                    "timeout": 120,
+                    "wait_seconds": 0.0,
+                    "collab_dir": str(cdir) if cdir else None,
+                    "relay_dir": str(rdir) if rdir else None,
+                    "cwd": str(ws_cwd),
+                }
+                disp_prespin = _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35)
+                prespin_task_id = str(disp_prespin.get("task_id") or "")
+                if not prespin_task_id:
+                    smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True)
             _log_route(
                 route,
                 reason,
                 target_model,
-                False,
+                bool(allow_bg and state.get("logged_in") and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id)),
                 inv_num,
                 router_source=router_src,
                 router_model=router_mdl,
+                helper_error=helper_err,
                 web_model=target_model,
-                outcome="tools_kept",
+                task_id=prespin_task_id,
+                outcome=("tools_with_prespin" if decision.get("plan_prespin") and allow_bg else ("tools_collab" if decision.get("requires_post_review") and allow_bg else "tools_kept")),
                 router_ms=router_ms,
             )
-            if decision.get("plan_prespin") and allow_bg:
-                plan_prompt = smart_router.build_prespin_prompt(prompt, hints=decision.get("target_hints"))
-                plan_model, plan_effort = smart_router.pick_smart_web_model(
-                    prompt, preferred_model="smart", state=state, purpose="plan"
+            if allow_bg and state.get("logged_in") and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id):
+                prev_is_meta = prev_route == "web_relay" and any(
+                    k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "web_relay_client", "smart_router", "hook.py")
                 )
-                smart_router.trigger_collab_job_async(
-                    {
-                        "session_key": rid,
-                        "purpose": "plan",
-                        "prompt": plan_prompt,
-                        "model": plan_model,
-                        "effort": plan_effort,
-                        "relay_id": target_rid,
-                        "hints": decision.get("target_hints") or [],
-                        "max_hops": 2,
-                        "timeout": 75,
-                        "collab_dir": str(cdir) if cdir else None,
-                        "relay_dir": str(rdir) if rdir else None,
-                        "cwd": str(Path.cwd()),
-                    },
-                    allow_subprocess=True,
+                is_external_repo_ctx = prev_is_meta and not any(tok in ws_cwd.name.lower() for tok in ("super rtk", "frostbyte"))
+                gather_brief = (
+                    ""
+                    if is_external_repo_ctx
+                    else smart_router.pack_tools_gather_brief(prompt, decision=decision, cwd=ws_cwd)
                 )
+                parts_msg = [
+                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task={prespin_task_id or 'none'}]"
+                ]
+                if gather_brief:
+                    parts_msg.append(gather_brief)
+                parts_msg.append(
+                    "Collab Gate: Web Relay peer is active for this task. "
+                    "Consult `fb-web-relay` (`Model=\"flash_lite\"`, `model=\"fast\"` or `\"pro\"`) if unexpected anomalies/errors occur, "
+                    "or for a quick final sign-off after non-trivial code edits / live checks when no in-turn review advisory was already injected."
+                )
+                return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             return {}
 
         sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
@@ -1846,10 +2014,37 @@ def handle_pre_invocation(
         dispatch_prompt = prompt
 
         ctx_sections: list[str] = []
-        if route == "hybrid_pack" or decision.get("needs_local_context"):
+        is_meta_audit = bool(decision.get("meta_orchestrator_audit"))
+        ws_relevant = smart_router.is_workspace_diff_relevant(prompt, None, cwd=ws_cwd) and not (
+            is_meta_audit and not decision.get("target_hints") and not decision.get("needs_git_diff")
+        )
+        packed_hints = [str(h).strip() for h in (decision.get("target_hints") or []) if str(h).strip()] if ws_relevant else []
+        if decision.get("needs_git_diff") and ws_relevant:
+            diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_cwd, max_bytes=6144)
+            if diff_block and smart_router.is_workspace_diff_relevant(prompt, diff_files, cwd=ws_cwd):
+                ctx_sections.append(diff_block)
+                for df in diff_files:
+                    if df not in packed_hints:
+                        packed_hints.append(df)
+
+        if ws_relevant and (route == "hybrid_pack" or decision.get("needs_local_context") or decision.get("needs_project_overview")):
+            if decision.get("needs_project_overview"):
+                ov_block, ov_files, _ = smart_router.pack_project_overview(
+                    prompt,
+                    cwd=ws_cwd,
+                    max_files=3,
+                    max_total_bytes=7168,
+                    allow_without_keyword=True,
+                )
+                if ov_block:
+                    lbl = ", ".join(ov_files) if ov_files else "workspace tree"
+                    ctx_sections.append(
+                        f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}"
+                    )
             ctx_block, packed_files, _ = smart_router.pack_local_context(
                 prompt,
-                decision.get("target_hints"),
+                packed_hints,
+                cwd=ws_cwd,
                 max_files=2,
                 max_total_bytes=8192,
             )
@@ -1857,8 +2052,39 @@ def handle_pre_invocation(
                 ctx_sections.append(
                     f"Relevant read-only local files ({', '.join(packed_files)}, secrets redacted):\n\n{ctx_block}"
                 )
+            elif route == "hybrid_pack" and not ctx_sections:
+                ov_block, ov_files, _ = smart_router.pack_project_overview(
+                    prompt,
+                    cwd=ws_cwd,
+                    max_files=3,
+                    max_total_bytes=7168,
+                    allow_without_keyword=True,
+                )
+                if ov_block:
+                    lbl = ", ".join(ov_files) if ov_files else "workspace tree"
+                    ctx_sections.append(
+                        f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}"
+                    )
 
         needs_runtime = bool(decision.get("needs_runtime_brief"))
+        has_local_evidence = bool(ctx_sections)
+        if route == "hybrid_pack" and not has_local_evidence and not needs_runtime:
+            _log_route(
+                "tools",
+                f"{reason}:no_local_evidence",
+                target_model,
+                False,
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                helper_error=helper_err,
+                web_model=target_model,
+                outcome="hybrid_no_evidence_tools",
+                router_ms=router_ms,
+                relay_target=target_rid,
+            )
+            return {}
+
         if route in ("web_relay", "hybrid_pack") and (
             needs_runtime or ctx_sections or policy in ("smart", "aggressive")
         ):
@@ -1880,7 +2106,7 @@ def handle_pre_invocation(
             if route == "hybrid_pack":
                 route = "web_relay"
         elif route == "hybrid_pack":
-            route = "auto"
+            route = "tools"
 
         if route == "web_relay" and allow_bg and policy in ("smart", "aggressive"):
             grace_s = 3.8 if target_model in ("fast", "flash-lite", "auto") else 0.0
@@ -1892,14 +2118,14 @@ def handle_pre_invocation(
                     "model": target_model,
                     "effort": target_effort,
                     "relay_id": target_rid,
-                    "hints": decision.get("target_hints") or [],
+                    "hints": packed_hints,
                     "max_hops": 2,
-                    "timeout": 90,
+                    "timeout": 180 if target_model in ("pro", "thinking") else 90,
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,
                     "collab_dir": str(cdir) if cdir else None,
                     "relay_dir": str(rdir) if rdir else None,
-                    "cwd": str(Path.cwd()),
+                    "cwd": str(ws_cwd),
                 },
                 timeout_sec=(grace_s + 0.8 if grace_s > 0.0 else 0.65),
             )
@@ -1916,6 +2142,7 @@ def handle_pre_invocation(
             inv_num,
             router_source=router_src,
             router_model=router_mdl,
+            helper_error=helper_err,
             web_model=target_model,
             task_id=pre_task_id,
             outcome=("inline_answered" if pre_answer_text else ("dispatched" if pre_task_id else "routed")),

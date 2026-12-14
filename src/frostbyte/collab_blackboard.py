@@ -17,6 +17,7 @@ from .web_relay_store import file_flock
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 DEFAULT_BOARD_TTL_SECONDS = 7200.0
 DEFAULT_ADVISORY_TTL_SECONDS = 180.0
+DEFAULT_PENDING_TASK_TTL_SECONDS = 600.0
 MAX_ADVISORY_NOTES = 8
 MAX_ADVISORY_CHARS = 1600
 
@@ -63,8 +64,15 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "updated_at": now,
         "updated_at_iso": _utc_now_iso(),
         "goal_summary": "",
+        "last_user_step": "",
+        "workspace_cwd": "",
+        "baseline_diff_hash": "",
+        "last_review_diff_hash": "",
+        "requires_post_review": False,
+        "last_exec_summary": {},
         "pending_web_task": {},
         "advisory_notes": [],
+        "last_audit_plan": {},
         "tool_error_streak": 0,
         "high_thoughts_streak": 0,
         "last_consult_at": 0.0,
@@ -121,6 +129,11 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
         return _empty_board(sk)
     merged = {**_empty_board(sk), **raw, "session_key": sk}
     merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=time.time())
+    pt = merged.get("pending_web_task")
+    if isinstance(pt, dict) and pt.get("status") == "running":
+        created = float(pt.get("created_at") or 0.0)
+        if created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS:
+            merged["pending_web_task"] = {}
     return merged
 
 
@@ -172,6 +185,67 @@ def set_pending_web_task(
 
 def clear_pending_web_task(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
     return update_blackboard(session_key, {"pending_web_task": {}}, base_dir=base_dir)
+
+
+def set_last_audit_plan(
+    session_key: str,
+    *,
+    text: str,
+    model: str = "",
+    task_id: str = "",
+    purpose: str = "hybrid_pack",
+    ttl_sec: float = 600.0,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return {}
+    if len(cleaned) > 1800:
+        cleaned = cleaned[:1786].rstrip() + "\n...[truncated]"
+    plan = {
+        "task_id": str(task_id or "")[:32],
+        "purpose": str(purpose or "hybrid_pack")[:32],
+        "model": str(model or "")[:48],
+        "text": cleaned,
+        "ttl_sec": max(60.0, float(ttl_sec)),
+        "created_at": time.time(),
+        "consumed_by_main": False,
+    }
+    update_blackboard(session_key, {"last_audit_plan": plan}, base_dir=base_dir)
+    return plan
+
+
+def pop_last_audit_plan(
+    session_key: str,
+    *,
+    now: float | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return and mark consumed an unexpired audit/fix plan handed off from Web Relay."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    if not bpath.is_file():
+        return None
+    ts_now = time.time() if now is None else float(now)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        plan = cur.get("last_audit_plan") if isinstance(cur, dict) else None
+        if not isinstance(plan, dict) or not plan.get("text") or plan.get("consumed_by_main"):
+            return None
+        created = float(plan.get("created_at") or 0.0)
+        ttl = float(plan.get("ttl_sec") or 600.0)
+        if created <= 0.0 or (ts_now - created) > ttl:
+            cur["last_audit_plan"] = {}
+            _write_json_unlocked(bpath, cur)
+            return None
+        out = dict(plan)
+        plan["consumed_by_main"] = True
+        plan["consumed_at"] = ts_now
+        cur["last_audit_plan"] = plan
+        cur["updated_at"] = ts_now
+        cur["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, cur)
+        return out
 
 
 def add_advisory_note(
@@ -252,6 +326,10 @@ def pop_next_advisory_note(
                 _write_json_unlocked(bpath, cur)
             return None
         cur["advisory_notes"] = notes
+        if chosen.get("purpose") == "plan" and chosen.get("task_id"):
+            cur_plan = cur.get("last_audit_plan")
+            if isinstance(cur_plan, dict) and cur_plan.get("task_id") == chosen.get("task_id"):
+                cur["last_audit_plan"] = {}
         cur["updated_at"] = ts_now
         cur["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, cur)
@@ -343,10 +421,13 @@ def summarize_collab_stats(*, base_dir: Path | str | None = None) -> dict[str, A
     unconsumed = 0
     consults = 0
     escalations = 0
+    now = time.time()
     for b in boards:
         pt = b.get("pending_web_task")
         if isinstance(pt, dict) and pt.get("task_id") and pt.get("status") == "running":
-            pending += 1
+            created = float(pt.get("created_at") or 0.0)
+            if created > 0.0 and (now - created) <= DEFAULT_PENDING_TASK_TTL_SECONDS:
+                pending += 1
         for n in b.get("advisory_notes") or []:
             if isinstance(n, dict) and not n.get("consumed"):
                 unconsumed += 1

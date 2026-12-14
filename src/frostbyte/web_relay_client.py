@@ -753,7 +753,17 @@ def sync_session(
     wiz = parse_wiz_global_data(html)
     logged_in = bool(wiz.get("oPEP7c")) or bool(wiz.get("SNlM0e"))
     if not allow_unauth and not logged_in:
-        raise RuntimeError("Gemini session is not logged in (missing SNlM0e / oPEP7c). Refresh your cookie.")
+        err_msg = "Gemini session is not logged in (missing SNlM0e / oPEP7c). Refresh your cookie."
+        web_relay_store.update_state(
+            {
+                "logged_in": False,
+                "snlm0e": "",
+                "graphql_xsrf": "",
+                "last_error": err_msg,
+            },
+            base_dir=base_dir,
+        )
+        raise RuntimeError(err_msg)
 
     bl = str(wiz.get("cfb2h") or prev.get("bl") or DEFAULT_BL)
     f_sid = str(wiz.get("FdrFJe") or "")
@@ -788,6 +798,7 @@ def sync_session(
         "gql_sub_unavailable": False,
         "available_models": models,
         "cookie_health": health,
+        "last_error": "",
         "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     web_relay_store.save_state(new_state, base_dir=base_dir)
@@ -1503,7 +1514,7 @@ def _stream_http_raw_impl(
             method="POST",
             headers=headers,
             body_path=body_path,
-            timeout=max(idle_timeout, 1200),
+            timeout=max(15, int(idle_timeout) + 15),
             connect_timeout=conn_to,
             write_out=f"{marker}%{{http_code}}",
             proxy=_get_proxy(),
@@ -1574,6 +1585,8 @@ def _stream_http_raw_impl(
                 proc.wait(timeout=2)
 
         stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if not cancelled and (proc.returncode == 28 or "operation timed out" in stderr_text.lower()):
+            timed_out = True
 
     full_raw = "".join(raw_chunks)
     http_status = ""
@@ -1647,6 +1660,20 @@ def _refresh_xsrf_threadsafe(
         return new_xsrf
 
 
+def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
+    if summary.get("thoughts") or summary.get("modelAttributionName"):
+        return ""
+    txt = str(summary.get("text") or "").strip()
+    low = txt.lower()
+    if low in (
+        "i encountered an error doing what you asked. could you try again?",
+        "i seem to be encountering an error. can i try something else for you?",
+        "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+    ):
+        return txt
+    return ""
+
+
 def stream_gemini_turn(
     *,
     prompt: str,
@@ -1665,6 +1692,7 @@ def stream_gemini_turn(
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     base_dir: Path | str | None = None,
+    _allow_canned_fallback: bool = True,
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
     local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir)
@@ -1712,6 +1740,11 @@ def stream_gemini_turn(
     )
 
     started = time.monotonic()
+    deadline = started + max(15.0, float(timeout))
+
+    def _rem_timeout(min_s: int = 5) -> int:
+        return max(min_s, int(deadline - time.monotonic()))
+
     used_stream_generate = bool(local_state.get("gql_sub_unavailable"))
     http_status = ""
     body_text = ""
@@ -1739,33 +1772,35 @@ def stream_gemini_turn(
                 hdrs.append(f"Cookie: {eff_cookie}")
             return hdrs
 
+        gql_cap = min(_rem_timeout(), max(20, min(55, int(timeout) // 2)))
         http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
             url=gql_sub_url,
             headers=_build_headers(xsrf),
             body=body,
-            timeout=timeout,
+            timeout=gql_cap,
             on_frame=on_frame,
             cancel_event=cancel_event,
         )
 
-        if not cancelled and _is_xsrf_400_error(http_status, body_text) and eff_cookie:
+        if not cancelled and time.monotonic() < deadline and _is_xsrf_400_error(http_status, body_text) and eff_cookie:
             new_xsrf = _refresh_xsrf_threadsafe(eff_cookie, rpc_prefix, xsrf, local_state, base_dir=base_dir)
-            if new_xsrf:
+            if new_xsrf and time.monotonic() < deadline:
                 http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
                     url=gql_sub_url,
                     headers=_build_headers(new_xsrf),
                     body=body,
-                    timeout=timeout,
+                    timeout=_rem_timeout(),
                     on_frame=on_frame,
                     cancel_event=cancel_event,
                 )
 
-        if not cancelled and not timed_out and http_status == "404":
+        if not cancelled and ((not timed_out and http_status == "404") or (timed_out and not items and _rem_timeout(0) >= 15)):
             used_stream_generate = True
-            local_state["gql_sub_unavailable"] = True
-            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+            if http_status == "404" or (timed_out and not items):
+                local_state["gql_sub_unavailable"] = True
+                web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
 
-    if used_stream_generate and not cancelled:
+    if used_stream_generate and not cancelled and time.monotonic() < deadline:
         if not str(local_state.get("snlm0e") or "") and eff_cookie and not allow_unauth:
             refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
             local_state.update(refreshed)
@@ -1812,7 +1847,7 @@ def stream_gemini_turn(
             url=sg_url,
             headers=sg_hdrs,
             body=sg_body,
-            timeout=timeout,
+            timeout=_rem_timeout(),
             on_frame=on_frame,
             cancel_event=cancel_event,
         )
@@ -1822,7 +1857,7 @@ def stream_gemini_turn(
             and it["error"].get("code") in (13, 1037, 1052, 1067)
             for it in items
         )
-        if not cancelled and not timed_out and eff_cookie and (http_status in ("400", "401", "403") or has_sg_auth_err):
+        if not cancelled and not timed_out and time.monotonic() < deadline and eff_cookie and (http_status in ("400", "401", "403") or has_sg_auth_err):
             refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
             local_state.update(refreshed)
             local_state["gql_sub_unavailable"] = True
@@ -1832,7 +1867,7 @@ def stream_gemini_turn(
                 url=sg_url,
                 headers=sg_hdrs,
                 body=sg_body,
-                timeout=timeout,
+                timeout=_rem_timeout(),
                 on_frame=on_frame,
                 cancel_event=cancel_event,
             )
@@ -1860,8 +1895,41 @@ def stream_gemini_turn(
             fetch_turns_fn=lambda cid, lim: fetch_conversation_turns(cid, local_state, eff_cookie, limit=lim),
         )
 
+    canned_err = _is_canned_gemini_error(summary)
+    if (
+        canned_err
+        and _allow_canned_fallback
+        and not cancelled
+        and meta.get("mode_cat_enum") not in ("MODE_CATEGORY_AUTO", "MODE_CATEGORY_FAST")
+        and _rem_timeout(0) >= 15
+    ):
+        return stream_gemini_turn(
+            prompt=prompt,
+            state=local_state,
+            cookie_str=eff_cookie,
+            model="auto",
+            mode_id="",
+            effort=effort,
+            conversation_id=conversation_id,
+            parent_request_id=parent_request_id,
+            parent_response_id=parent_response_id,
+            relay_id=relay_id,
+            dm=dm,
+            timeout=_rem_timeout(15),
+            allow_unauth=allow_unauth,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+            base_dir=base_dir,
+            _allow_canned_fallback=False,
+        )
+    if canned_err:
+        errs = list(summary.get("errors") or [])
+        errs.append({"message": canned_err})
+        summary["errors"] = errs
+
     elapsed = round(time.monotonic() - started, 3)
-    ok = (http_status == "200") and not timed_out and not cancelled and not summary.get("errors")
+    has_curl_err = bool(stderr_text and not items)
+    ok = (http_status == "200") and not timed_out and not cancelled and not summary.get("errors") and not has_curl_err
 
     cid_out = str(summary.get("conversationId") or conversation_id)
     req_out = str(summary.get("requestId") or "")
@@ -1988,11 +2056,23 @@ def _execute_task_worker(
             base_dir=base_dir,
         )
     except Exception as exc:  # noqa: BLE001
+        err_txt = str(exc)
+        low_err = err_txt.lower()
+        if "not logged in" in low_err or "missing snlm0e" in low_err:
+            web_relay_store.update_state(
+                {
+                    "logged_in": False,
+                    "snlm0e": "",
+                    "graphql_xsrf": "",
+                    "last_error": err_txt,
+                },
+                base_dir=base_dir,
+            )
         web_relay_store.update_task(
             task_id,
             {
                 "status": "failed",
-                "errors": [{"message": str(exc)}],
+                "errors": [{"message": err_txt}],
             },
             base_dir=base_dir,
         )

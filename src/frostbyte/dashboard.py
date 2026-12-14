@@ -730,6 +730,7 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
         "account_locale": str(state.get("account_locale") or ""),
         "authuser": str(state.get("authuser") or "0"),
         "synced_at": str(state.get("synced_at") or ""),
+        "last_error": str(state.get("last_error") or ""),
         "cookie_health": state.get("cookie_health") if (state.get("logged_in") and isinstance(state.get("cookie_health"), dict)) else health,
         "recommended": {"model": best_model, "effort": best_effort},
         "auto_route": bool(state.get("auto_route")),

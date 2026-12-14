@@ -542,9 +542,6 @@ class MitmPipeline:
                 is_helper=False,
                 base_dir=collab_dir,
             )
-            if not sig.get("can_consult"):
-                return
-
             w_state = web_relay_store.load_state(base_dir=relay_dir)
             policy = smart_router.normalize_route_policy(
                 w_state.get("auto_route_policy"),
@@ -554,39 +551,126 @@ class MitmPipeline:
                 return
 
             board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
-            consult_prompt = smart_router.build_stuck_consult_prompt(
-                stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
-                recent_usage=[entry],
-                last_user_text=str(board.get("goal_summary") or ""),
-            )
-            model_alias, effort = smart_router.pick_smart_web_model(
-                consult_prompt,
-                preferred_model="smart",
-                state=w_state,
-                purpose="consult",
-            )
-            collab_blackboard.update_blackboard(
-                sid,
-                {
-                    "last_consult_at": time.time(),
-                    "consult_count": int(board.get("consult_count") or 0) + 1,
-                },
-                base_dir=collab_dir,
-            )
-            smart_router.trigger_collab_job_thread(
-                {
-                    "session_key": sid,
-                    "purpose": "consult",
-                    "prompt": consult_prompt,
-                    "model": model_alias,
-                    "effort": effort,
-                    "relay_id": smart_router.build_topical_relay_id(sid, "consult"),
-                    "max_hops": 2,
-                    "timeout": 75,
-                    "collab_dir": str(collab_dir) if collab_dir else None,
-                    "relay_dir": str(relay_dir) if relay_dir else None,
-                }
-            )
+            if sig.get("can_consult"):
+                consult_prompt = smart_router.build_stuck_consult_prompt(
+                    stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
+                    recent_usage=[entry],
+                    last_user_text=str(board.get("goal_summary") or ""),
+                )
+                model_alias, effort = smart_router.pick_smart_web_model(
+                    consult_prompt,
+                    preferred_model="smart",
+                    state=w_state,
+                    purpose="consult",
+                )
+                collab_blackboard.update_blackboard(
+                    sid,
+                    {
+                        "last_consult_at": time.time(),
+                        "consult_count": int(board.get("consult_count") or 0) + 1,
+                    },
+                    base_dir=collab_dir,
+                )
+                smart_router.trigger_collab_job_thread(
+                    {
+                        "session_key": sid,
+                        "purpose": "consult",
+                        "prompt": consult_prompt,
+                        "model": model_alias,
+                        "effort": effort,
+                        "relay_id": smart_router.build_topical_relay_id(sid, "consult"),
+                        "max_hops": 2,
+                        "timeout": 75,
+                        "collab_dir": str(collab_dir) if collab_dir else None,
+                        "relay_dir": str(relay_dir) if relay_dir else None,
+                    }
+                )
+                return
+
+            # Stage-2 Proactive Post-Fix Review: once a tools turn finishes cleanly with a new git diff
+            fin = str(entry.get("finish_reason") or "").upper()
+            ws_raw = str(board.get("workspace_cwd") or "").strip()
+            now_ts = time.time()
+            if (
+                not entry.get("has_function_call")
+                and fin == "STOP"
+                and str(board.get("last_route") or "") == "tools"
+            ):
+                ws_path = Path(ws_raw) if ws_raw else None
+                diff_hash = smart_router.compute_git_diff_hash(ws_path) if (ws_path and ws_path.is_dir()) else ""
+                base_hash = str(board.get("baseline_diff_hash") or "")
+                prev_rev_hash = str(board.get("last_review_diff_hash") or "")
+                triggered_rev = False
+                if (
+                    ws_path
+                    and ws_path.is_dir()
+                    and (now_ts - float(board.get("last_review_at") or 0.0)) >= 45.0
+                    and diff_hash
+                    and diff_hash != base_hash
+                    and diff_hash != prev_rev_hash
+                ):
+                    diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=4096)
+                    if diff_block:
+                        triggered_rev = True
+                        rev_prompt = smart_router.build_post_fix_review_prompt(
+                            diff_block,
+                            last_user_text=str(board.get("goal_summary") or ""),
+                            changed_files=diff_files,
+                        )
+                        rev_model, rev_effort = smart_router.pick_smart_web_model(
+                            rev_prompt,
+                            preferred_model="smart",
+                            state=w_state,
+                            purpose="post_fix_review",
+                        )
+                        collab_blackboard.update_blackboard(
+                            sid,
+                            {
+                                "last_review_at": now_ts,
+                                "last_review_diff_hash": diff_hash,
+                                "consult_count": int(board.get("consult_count") or 0) + 1,
+                                "last_exec_summary": {
+                                    "goal": str(board.get("goal_summary") or "")[:160],
+                                    "files_changed": diff_files[:8],
+                                    "diff_hash": diff_hash,
+                                    "review_triggered": True,
+                                    "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                },
+                            },
+                            base_dir=collab_dir,
+                        )
+                        smart_router.trigger_collab_job_thread(
+                            {
+                                "session_key": sid,
+                                "purpose": "post_fix_review",
+                                "prompt": rev_prompt,
+                                "model": rev_model,
+                                "effort": rev_effort,
+                                "relay_id": smart_router.build_topical_relay_id(sid, "review"),
+                                "max_hops": 1,
+                                "timeout": 90,
+                                "collab_dir": str(collab_dir) if collab_dir else None,
+                                "relay_dir": str(relay_dir) if relay_dir else None,
+                                "cwd": str(ws_path),
+                            }
+                        )
+                if not triggered_rev:
+                    goal_now = str(board.get("goal_summary") or "")[:160]
+                    lex = board.get("last_exec_summary") if isinstance(board.get("last_exec_summary"), dict) else {}
+                    if goal_now and lex.get("goal") != goal_now:
+                        collab_blackboard.update_blackboard(
+                            sid,
+                            {
+                                "last_exec_summary": {
+                                    "goal": goal_now,
+                                    "files_changed": [],
+                                    "diff_hash": diff_hash,
+                                    "review_triggered": bool(prev_rev_hash and prev_rev_hash == diff_hash),
+                                    "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                }
+                            },
+                            base_dir=collab_dir,
+                        )
         except Exception:
             pass
 
@@ -788,6 +872,9 @@ class MitmPipeline:
         elif ":generatecontent" in path_lower or ":streamgeneratecontent" in path_lower:
             ep_key = "generateContent"
             clean_path = clean_path.replace(":streamGenerateContent", ":generateContent")
+        else:
+            # Do not let UI/telemetry/NUX endpoints (e.g. cascadeNuxes) overwrite LLM User-Agent/auth
+            return
         project = ""
         if raw_text and raw_text.lstrip().startswith("{"):
             try:
@@ -796,23 +883,27 @@ class MitmPipeline:
                     project = parsed["project"].strip()
             except ValueError:
                 pass
-        cache_key = (host, auth_hdr, project, f"{ep_key}:{clean_path}" if ep_key else "")
+        ua = _header_get(headers, "user-agent")
+        xgac = _header_get(headers, "x-goog-api-client")
+        is_hub_ua = "aidev_client" in ua.lower() or "antigravity/hub" in ua.lower()
+        if ep_key != "generateContent" and ua and not is_hub_ua:
+            # Preserve existing hub User-Agent from poisoning by non-hub quota/telemetry clients
+            ua = ""
+            xgac = ""
+        cache_key = (host, auth_hdr, project, f"{ep_key}:{clean_path}", ua)
         if cache_key == self._quota_auth_cache_key:
             return
         patch: dict[str, Any] = {
             "host": host,
             "authorization": auth_hdr,
+            "endpoints": {ep_key: clean_path},
         }
         if project:
             patch["project"] = project
-        ua = _header_get(headers, "user-agent")
         if ua:
             patch["user_agent"] = ua
-        xgac = _header_get(headers, "x-goog-api-client")
         if xgac:
             patch["x_goog_api_client"] = xgac
-        if ep_key:
-            patch["endpoints"] = {ep_key: clean_path}
         save_quota_auth(self._mitm_dir, patch)
         self._quota_auth_cache_key = cache_key
 
