@@ -78,6 +78,9 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "last_consult_at": 0.0,
         "last_review_at": 0.0,
         "consult_count": 0,
+        "tools_turn_count": 0,
+        "last_peer_check_at": 0.0,
+        "last_peer_check_turn": 0,
         "escalation_flag": False,
         "last_escalation_reason": "",
     }
@@ -366,6 +369,10 @@ def record_telemetry_signal(
             th_streak = 0
         merged["tool_error_streak"] = err_streak
         merged["high_thoughts_streak"] = th_streak
+        tools_turns = int(merged.get("tools_turn_count") or 0)
+        if turn_kind in ("routine_tool", "tool_error") and str(merged.get("last_route") or "") == "tools":
+            tools_turns += 1
+        merged["tools_turn_count"] = tools_turns
         merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=now)
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
@@ -391,6 +398,9 @@ def record_telemetry_signal(
         return {
             "tool_error_streak": err_streak,
             "high_thoughts_streak": th_streak,
+            "tools_turn_count": tools_turns,
+            "last_peer_check_at": float(merged.get("last_peer_check_at") or 0.0),
+            "last_peer_check_turn": int(merged.get("last_peer_check_turn") or 0),
             "stuck_reason": stuck_reason,
             "can_consult": can_consult,
         }

@@ -1784,7 +1784,7 @@ def handle_pre_invocation(
                 reason = str(board.get("last_escalation_reason") or "web_relay_incomplete")
                 collab_blackboard.update_blackboard(rid, {"escalation_flag": False, "last_escalation_reason": ""}, base_dir=cdir)
                 esc_msg = (
-                    f"[FrostByte Auto-Escalation | reason={reason}] "
+                    f"[FrostByte Auto-Escalation | reason={reason} | fb_sid={rid}] "
                     "Web Relay could not complete with local context. Proceed directly with local workspace tools."
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": esc_msg}}]}
@@ -1792,7 +1792,7 @@ def handle_pre_invocation(
             if note:
                 adv_msg = (
                     f"[FrostByte Smart Collab Advisory | purpose={note.get('purpose') or 'consult'} "
-                    f"| source={note.get('source') or 'web_relay'} | model={note.get('model') or 'auto'}]\n"
+                    f"| source={note.get('source') or 'web_relay'} | model={note.get('model') or 'auto'} | fb_sid={rid}]\n"
                     f"{note.get('text') or ''}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
@@ -1842,7 +1842,7 @@ def handle_pre_invocation(
                                 "prompt": rev_prompt,
                                 "model": "pro",
                                 "effort": "medium",
-                                "relay_id": smart_router.build_topical_relay_id(rid, "review"),
+                                "relay_id": smart_router.build_collab_relay_id(rid),
                                 "max_hops": 1,
                                 "timeout": 90,
                                 "wait_seconds": 0.0,
@@ -1900,6 +1900,8 @@ def handle_pre_invocation(
                 board_patch["last_user_step"] = user_step
             if route == "tools":
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
+            elif route in ("web_relay", "hybrid_pack"):
+                board_patch["last_audit_plan"] = {}
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
@@ -1907,11 +1909,7 @@ def handle_pre_invocation(
             )
         except Exception:
             pass
-        target_rid = (
-            smart_router.build_topical_relay_id(rid, topic)
-            if (topic and policy in ("smart", "aggressive"))
-            else rid
-        )
+        target_rid = rid
 
         if route == "skip":
             _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, helper_error=helper_err, web_model=target_model, router_ms=router_ms)
@@ -1939,7 +1937,7 @@ def handle_pre_invocation(
                     router_ms=router_ms,
                 )
                 plan_msg = (
-                    f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'})]\n"
+                    f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
                     "Execute the concrete fixes/verification below directly using local tools (do NOT re-analyze from scratch):\n\n"
                     f"{audit_plan.get('text') or ''}"
                 )
@@ -1994,7 +1992,7 @@ def handle_pre_invocation(
                     else smart_router.pack_tools_gather_brief(prompt, decision=decision, cwd=ws_cwd)
                 )
                 parts_msg = [
-                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task={prespin_task_id or 'none'}]"
+                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task={prespin_task_id or 'none'} | fb_sid={rid}]"
                 ]
                 if gather_brief:
                     parts_msg.append(gather_brief)
@@ -2120,7 +2118,7 @@ def handle_pre_invocation(
                     "relay_id": target_rid,
                     "hints": packed_hints,
                     "max_hops": 2,
-                    "timeout": 180 if target_model in ("pro", "thinking") else 90,
+                    "timeout": 110 if decision["route"] == "hybrid_pack" else 90,
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,
                     "collab_dir": str(cdir) if cdir else None,
@@ -2154,7 +2152,7 @@ def handle_pre_invocation(
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
                 msg = (
-                    f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src}] "
+                    f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
                     "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
                     "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
                     f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
@@ -2173,14 +2171,14 @@ def handle_pre_invocation(
                         f"so it calls `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`)"
                     )
                 msg = (
-                    f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src}] "
+                    f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                     f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
                     f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
                     "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
                 )
         else:
             msg = (
-                f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src}] "
+                f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                 "ROUTING POLICY: Check whether this prompt strictly requires local workspace files, terminal, hardware, or repo tools. "
                 "If YES, handle it directly with local tools. "
                 "If NO (general Q&A, architecture advice, or reasoning without local tools), do NOT answer from your own memory — "

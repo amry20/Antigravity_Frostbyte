@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
 import hashlib
 import json
 import os
@@ -795,7 +796,7 @@ def sync_session(
         "snlm0e": snlm0e,
         "rpc_prefix": rpc_prefix,
         "graphql_xsrf": graphql_xsrf,
-        "gql_sub_unavailable": False,
+        "gql_sub_unavailable": bool(prev.get("gql_sub_unavailable", False)),
         "available_models": models,
         "cookie_health": health,
         "last_error": "",
@@ -1674,6 +1675,23 @@ def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
     return ""
 
 
+_RELAY_LOCKS_GUARD = threading.Lock()
+_RELAY_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+
+
+def _get_relay_lock(relay_id: str, base_dir: Path | str | None) -> Any:
+    rid = str(relay_id or "").strip()
+    if not rid:
+        return contextlib.nullcontext()
+    key = (str(web_relay_store.resolve_web_relay_dir(base_dir)), rid)
+    with _RELAY_LOCKS_GUARD:
+        lock = _RELAY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _RELAY_LOCKS[key] = lock
+        return lock
+
+
 def stream_gemini_turn(
     *,
     prompt: str,
@@ -1695,6 +1713,48 @@ def stream_gemini_turn(
     _allow_canned_fallback: bool = True,
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
+    with _get_relay_lock(relay_id, base_dir):
+        return _stream_gemini_turn_unlocked(
+            prompt=prompt,
+            state=state,
+            cookie_str=cookie_str,
+            model=model,
+            mode_id=mode_id,
+            effort=effort,
+            conversation_id=conversation_id,
+            parent_request_id=parent_request_id,
+            parent_response_id=parent_response_id,
+            relay_id=relay_id,
+            dm=dm,
+            timeout=timeout,
+            allow_unauth=allow_unauth,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+            base_dir=base_dir,
+            _allow_canned_fallback=_allow_canned_fallback,
+        )
+
+
+def _stream_gemini_turn_unlocked(
+    *,
+    prompt: str,
+    state: dict[str, Any] | None = None,
+    cookie_str: str | None = None,
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    relay_id: str = "",
+    dm: bool = False,
+    timeout: int = 180,
+    allow_unauth: bool = False,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    base_dir: Path | str | None = None,
+    _allow_canned_fallback: bool = True,
+) -> dict[str, Any]:
     local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir)
     eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir)).strip()
     if not eff_cookie and not allow_unauth:
@@ -1862,6 +1922,25 @@ def stream_gemini_turn(
             local_state.update(refreshed)
             local_state["gql_sub_unavailable"] = True
             web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+            sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
+            http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+                url=sg_url,
+                headers=sg_hdrs,
+                body=sg_body,
+                timeout=_rem_timeout(),
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+            )
+        has_sg_err_13 = any(
+            isinstance(it, dict)
+            and isinstance(it.get("error"), dict)
+            and it["error"].get("code") == 13
+            for it in items
+        )
+        if not cancelled and not timed_out and time.monotonic() < deadline and conversation_id and has_sg_err_13:
+            conversation_id = ""
+            parent_request_id = ""
+            parent_response_id = ""
             sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
             http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
                 url=sg_url,
@@ -2093,20 +2172,23 @@ def start_background_turn(
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Create a persistent task record and spawn a background worker thread."""
-    if relay_id and not conversation_id:
+    init_cid = conversation_id
+    init_req = parent_request_id
+    init_resp = parent_response_id
+    if relay_id and not init_cid:
         rel = web_relay_store.load_relay(relay_id, base_dir)
-        conversation_id = str(rel.get("conversation_id") or "")
-        parent_request_id = parent_request_id or str(rel.get("parent_request_id") or "")
-        parent_response_id = parent_response_id or str(rel.get("parent_response_id") or "")
+        init_cid = str(rel.get("conversation_id") or "")
+        init_req = init_req or str(rel.get("parent_request_id") or "")
+        init_resp = init_resp or str(rel.get("parent_response_id") or "")
 
     task = web_relay_store.create_task(
         prompt=prompt,
         model=model,
         effort=effort,
         relay_id=relay_id,
-        conversation_id=conversation_id,
-        parent_request_id=parent_request_id,
-        parent_response_id=parent_response_id,
+        conversation_id=init_cid,
+        parent_request_id=init_req,
+        parent_response_id=init_resp,
         base_dir=base_dir,
     )
     tid = task["task_id"]

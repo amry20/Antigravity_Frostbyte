@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -154,6 +155,7 @@ def _header_get(headers: Mapping[str, str], name: str, default: str = "") -> str
 class RequestOutcome:
     rewritten_text: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    short_circuit_response: dict[str, Any] | None = None
 
 
 @dataclass
@@ -164,6 +166,101 @@ class ResponseOutcome:
 
 _DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024
 _SEEN_PATHS_LOG_MAX_BYTES = 1 * 1024 * 1024
+
+
+_FB_SID_RE = re.compile(r"\bfb_sid=([A-Za-z0-9_.-]+)")
+_WR_READY_RE = re.compile(
+    r"\[FrostByte Web Relay ANSWER READY\b[^\]]*\bmodel=([^\s|\]]+)[^\]]*\](?:.*?<<<WEB_RELAY_ANSWER>>>\n(.*?)\n<<<END_WEB_RELAY_ANSWER>>>)",
+    re.DOTALL,
+)
+_WR_PRE_TASK_RE = re.compile(
+    r"\[FrostByte Auto Web-Relay\b[^\]]*\bmode=web_relay\b[^\]]*\bmodel=([^\s|\]]+)[^\]]*\].*?pre_dispatched_task_id=([A-Za-z0-9_.-]+)",
+    re.DOTALL,
+)
+
+
+def _extract_fb_session_id(contents: list[Any]) -> str:
+    """Return latest FrostByte hook session_key (`fb_sid=...`) embedded in conversation contents."""
+    for msg in reversed(contents[-12:]):
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for p in reversed(parts):
+            if not isinstance(p, dict):
+                continue
+            txt = p.get("text")
+            if isinstance(txt, str) and "fb_sid=" in txt and "[FrostByte" in txt:
+                m = _FB_SID_RE.search(txt)
+                if m:
+                    return m.group(1)
+    return ""
+
+
+def _extract_trailing_user_text(contents: list[Any]) -> str | None:
+    """Return joined text of trailing contiguous user messages, or None if a tool loop is active."""
+    chunks: list[str] = []
+    for msg in reversed(contents):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        if role != "user":
+            break
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for p in parts:
+            if isinstance(p, dict) and "functionResponse" in p:
+                return None
+            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                chunks.append(p["text"])
+    if not chunks:
+        return None
+    chunks.reverse()
+    return "\n".join(chunks)
+
+
+def _build_cloudcode_short_circuit_response(
+    text: str,
+    *,
+    path: str,
+    pretty_url: str = "",
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Synthesize a CloudCode GenerateContent/StreamGenerateContent response from Web Relay output."""
+    payload = {
+        "response": {
+            "responseId": f"fb_wr_{task_id or uuid.uuid4().hex[:10]}",
+            "modelVersion": "frostbyte-web-relay",
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "index": 0,
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": text}],
+                    },
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 0,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 0,
+                "totalTokenCount": 0,
+            },
+        }
+    }
+    target_lower = f"{path} {pretty_url}".lower()
+    is_sse = "streamgeneratecontent" in target_lower or "alt=sse" in target_lower
+    if is_sse:
+        body_bytes = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        headers = {"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache"}
+    else:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+    return {"status": 200, "headers": headers, "body": body_bytes}
 
 
 def _rotate_log_if_oversized(path: Path, max_bytes: int) -> None:
@@ -246,6 +343,10 @@ class MitmPipeline:
         self.helper_thinking_shape = (
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
         )
+        self.mitm_web_relay_short_circuit = (
+            os.environ.get("FROSTBYTE_MITM_WEB_RELAY_SHORT_CIRCUIT", "1").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._short_circuit_checked_tasks: OrderedDict[str, None] = OrderedDict()
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_done: set[str] = set()
         self._precompact_lock = threading.Lock()
@@ -520,11 +621,11 @@ class MitmPipeline:
         self._append_jsonl(self.usage_path, entry)
 
     def _maybe_trigger_collab_watchdog(self, entry: dict[str, Any]) -> None:
-        """Update Shared Blackboard streaks and trigger async Web Relay consult on stuck loops."""
+        """Update Shared Blackboard streaks and trigger async Web Relay consult/peer-check/review."""
         try:
             if not isinstance(entry, dict) or entry.get("is_helper") or entry.get("is_checkpoint"):
                 return
-            sid = str(entry.get("session_id") or "").strip()
+            sid = str(entry.get("collab_session_id") or entry.get("session_id") or "").strip()
             if not sid:
                 return
             from . import collab_blackboard, smart_router, web_relay_store
@@ -578,7 +679,7 @@ class MitmPipeline:
                         "prompt": consult_prompt,
                         "model": model_alias,
                         "effort": effort,
-                        "relay_id": smart_router.build_topical_relay_id(sid, "consult"),
+                        "relay_id": smart_router.build_collab_relay_id(sid),
                         "max_hops": 2,
                         "timeout": 75,
                         "collab_dir": str(collab_dir) if collab_dir else None,
@@ -587,16 +688,63 @@ class MitmPipeline:
                 )
                 return
 
+            # Live 3-Engineer Tek-Tokan: periodic mid-task peer check every 3 routine_tool turns
+            now_ts = time.time()
+            ws_raw = str(board.get("workspace_cwd") or "").strip()
+            ws_path = Path(ws_raw) if ws_raw else None
+            turn_kind_now = str(entry.get("turn_kind") or "")
+            tools_turns = int(sig.get("tools_turn_count") or 0)
+            last_pc_turn = int(sig.get("last_peer_check_turn") or 0)
+            last_pc_at = float(sig.get("last_peer_check_at") or 0.0)
+            if (
+                str(board.get("last_route") or "") == "tools"
+                and turn_kind_now == "routine_tool"
+                and entry.get("has_function_call")
+                and (tools_turns - last_pc_turn) >= 3
+                and (now_ts - last_pc_at) >= 45.0
+                and ws_path
+                and ws_path.is_dir()
+            ):
+                diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=3072)
+                if diff_block or diff_files:
+                    mid_prompt = smart_router.build_mid_task_check_prompt(
+                        diff_block,
+                        last_user_text=str(board.get("goal_summary") or ""),
+                        changed_files=diff_files,
+                        tools_turn_count=tools_turns,
+                    )
+                    collab_blackboard.update_blackboard(
+                        sid,
+                        {
+                            "last_peer_check_at": now_ts,
+                            "last_peer_check_turn": tools_turns,
+                            "consult_count": int(board.get("consult_count") or 0) + 1,
+                        },
+                        base_dir=collab_dir,
+                    )
+                    smart_router.trigger_collab_job_thread(
+                        {
+                            "session_key": sid,
+                            "purpose": "mid_task_check",
+                            "prompt": mid_prompt,
+                            "model": "fast",
+                            "effort": "low",
+                            "relay_id": smart_router.build_collab_relay_id(sid),
+                            "max_hops": 1,
+                            "timeout": 45,
+                            "collab_dir": str(collab_dir) if collab_dir else None,
+                            "relay_dir": str(relay_dir) if relay_dir else None,
+                            "cwd": str(ws_path),
+                        }
+                    )
+
             # Stage-2 Proactive Post-Fix Review: once a tools turn finishes cleanly with a new git diff
             fin = str(entry.get("finish_reason") or "").upper()
-            ws_raw = str(board.get("workspace_cwd") or "").strip()
-            now_ts = time.time()
             if (
                 not entry.get("has_function_call")
                 and fin == "STOP"
                 and str(board.get("last_route") or "") == "tools"
             ):
-                ws_path = Path(ws_raw) if ws_raw else None
                 diff_hash = smart_router.compute_git_diff_hash(ws_path) if (ws_path and ws_path.is_dir()) else ""
                 base_hash = str(board.get("baseline_diff_hash") or "")
                 prev_rev_hash = str(board.get("last_review_diff_hash") or "")
@@ -646,7 +794,7 @@ class MitmPipeline:
                                 "prompt": rev_prompt,
                                 "model": rev_model,
                                 "effort": rev_effort,
-                                "relay_id": smart_router.build_topical_relay_id(sid, "review"),
+                                "relay_id": smart_router.build_collab_relay_id(sid),
                                 "max_hops": 1,
                                 "timeout": 90,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
@@ -727,6 +875,129 @@ class MitmPipeline:
         while len(self._codex_resp_to_session) > 1024:
             self._codex_resp_to_session.popitem(last=False)
         self._save_codex_resp_map()
+
+    async def _maybe_short_circuit_web_relay(
+        self,
+        *,
+        host: str,
+        path: str,
+        pretty_url: str,
+        contents: list[Any],
+        model_name: str,
+        collab_sid: str,
+    ) -> dict[str, Any] | None:
+        if not self.mitm_web_relay_short_circuit:
+            return None
+        path_lower = path.lower()
+        if ":generatecontent" not in path_lower and ":streamgeneratecontent" not in path_lower:
+            return None
+        trailing = _extract_trailing_user_text(contents)
+        if not trailing:
+            return None
+
+        ready_m = _WR_READY_RE.search(trailing)
+        if ready_m:
+            badge = ready_m.group(1).strip() or "auto"
+            ans = ready_m.group(2).strip()
+            if ans and "NEEDS_LOCAL_TOOLS:" not in ans:
+                out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
+                self._record_usage(
+                    {
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "host": host,
+                        "path": path.split("?")[0],
+                        "model": "frostbyte-web-relay",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "status_code": 200,
+                        "elapsed_ms": 0.0,
+                        "session_id": collab_sid,
+                        "collab_session_id": collab_sid,
+                        "messages": len(contents),
+                        "turn_kind": "web_relay_short_circuit",
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "candidates_tokens": 0,
+                        "thoughts_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                    }
+                )
+                self._debug_req("POST", host, path, f"WEB-RELAY-SHORT-CIRCUIT ready model={badge} (0 upstream tokens)")
+                return _build_cloudcode_short_circuit_response(out_text, path=path, pretty_url=pretty_url)
+            return None
+
+        pre_m = _WR_PRE_TASK_RE.search(trailing)
+        if not pre_m:
+            return None
+        target_model = pre_m.group(1).strip() or "auto"
+        task_id = pre_m.group(2).strip()
+        if not task_id:
+            return None
+
+        from . import smart_router, web_relay_client, web_relay_store
+
+        relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (self._mitm_dir.parent / "web_relay")
+        w_state = web_relay_store.load_state(base_dir=relay_dir)
+        policy = smart_router.normalize_route_policy(w_state.get("auto_route_policy"))
+        if not w_state.get("auto_route") or policy not in ("smart", "aggressive"):
+            return None
+
+        t0 = time.monotonic()
+        already_checked = task_id in self._short_circuit_checked_tasks
+        wait_s = 0.0 if already_checked else 3.5
+        if not already_checked:
+            self._short_circuit_checked_tasks[task_id] = None
+            while len(self._short_circuit_checked_tasks) > 256:
+                self._short_circuit_checked_tasks.popitem(last=False)
+        task = await asyncio.to_thread(web_relay_client.wait_for_task, task_id, wait_seconds=wait_s, base_dir=relay_dir)
+        if not isinstance(task, dict) or task.get("status") != "completed":
+            return None
+        ans = str(task.get("display_text") or task.get("text") or "").strip()
+        if not ans or "NEEDS_LOCAL_TOOLS:" in ans:
+            return None
+        badge = str(task.get("model_display") or task.get("model") or target_model).strip() or target_model
+        out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
+        if collab_sid:
+            try:
+                from . import collab_blackboard
+
+                collab_dir = None if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip() else (self._mitm_dir.parent / "collab")
+                b_cur = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
+                pt_cur = b_cur.get("pending_web_task") if isinstance(b_cur, dict) else None
+                if isinstance(pt_cur, dict) and pt_cur.get("task_id") == task_id and pt_cur.get("status") == "running":
+                    collab_blackboard.update_blackboard(
+                        collab_sid,
+                        {"pending_web_task": {**pt_cur, "status": "completed", "model": badge}},
+                        base_dir=collab_dir,
+                    )
+            except Exception:
+                pass
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        self._record_usage(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": host,
+                "path": path.split("?")[0],
+                "model": "frostbyte-web-relay",
+                "is_helper": False,
+                "is_checkpoint": False,
+                "status_code": 200,
+                "elapsed_ms": elapsed_ms,
+                "session_id": collab_sid,
+                "collab_session_id": collab_sid,
+                "messages": len(contents),
+                "turn_kind": "web_relay_short_circuit",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "candidates_tokens": 0,
+                "thoughts_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+            }
+        )
+        self._debug_req("POST", host, path, f"WEB-RELAY-SHORT-CIRCUIT task={task_id} model={badge} ms={elapsed_ms} (0 upstream tokens)")
+        return _build_cloudcode_short_circuit_response(out_text, path=path, pretty_url=pretty_url, task_id=task_id)
 
     def _resolve_session_key(
         self,
@@ -1186,6 +1457,20 @@ class MitmPipeline:
                 if shaping["shaped"]:
                     self._debug_req(method, host, path, f"budget shaped ({shaping['turn_kind']}): {shaping['reason']}")
 
+        fb_sid = _extract_fb_session_id(contents)
+        if not is_helper and not is_checkpoint and codex_meta is None:
+            sc_resp = await self._maybe_short_circuit_web_relay(
+                host=host,
+                path=path,
+                pretty_url=pretty_url,
+                contents=contents,
+                model_name=model_name,
+                collab_sid=fb_sid,
+            )
+            if sc_resp is not None:
+                outcome.short_circuit_response = sc_resp
+                return outcome
+
         strip_res: dict[str, Any] = {
             "stripped": False,
             "stripped_ids": [],
@@ -1360,6 +1645,7 @@ class MitmPipeline:
             if session_pin_key
             else ""
         )
+        collab_session_id = fb_sid or session_id
         ctx_msg0_tag = ""
         if contents:
             try:
@@ -2034,6 +2320,7 @@ class MitmPipeline:
             "session_key": session_key,
             "session_pin_key": session_pin_key,
             "session_id": session_id,
+            "collab_session_id": collab_session_id,
             "rewrite_ms": rewrite_ms,
             "is_codex": codex_meta is not None,
             "is_prewarm": is_prewarm_req,
@@ -2358,6 +2645,7 @@ class MitmPipeline:
             "elapsed_ms": elapsed_ms,
             "rewrite_ms": req_meta.get("rewrite_ms"),
             "session_id": req_meta.get("session_id") or "",
+            "collab_session_id": req_meta.get("collab_session_id") or "",
             "messages": req_meta["messages"],
             "turn_kind": req_meta["turn_kind"],
             "budget_shaped": req_meta["budget_shaped"],

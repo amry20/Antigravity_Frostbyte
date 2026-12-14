@@ -969,6 +969,15 @@ def build_topical_relay_id(base_conv_id: str, relay_topic: str = "") -> str:
     return web_relay_store.validate_relay_id(combined)
 
 
+def build_collab_relay_id(base_conv_id: str) -> str:
+    """Return single persistent background collab relay_id (`<sid>__collab`) per IDE session."""
+    base = web_relay_store.validate_relay_id(base_conv_id) if base_conv_id else "default"
+    if base.endswith("__collab"):
+        return base
+    combined = f"{base[:40]}__collab"
+    return web_relay_store.validate_relay_id(combined)
+
+
 def compute_git_diff_hash(cwd: Path | None = None) -> str:
     """Return short SHA-256 of working-tree git diff, or '' when clean / non-git."""
     import hashlib
@@ -1059,6 +1068,28 @@ def build_post_fix_review_prompt(
         "Inspect the patch below for bugs, regressions, edge cases, or missing tests.\n"
         "- If the patch is sound and clean, start your reply with `LGTM:` followed by max 2 short verification checks.\n"
         "- If you spot a real bug, regression, or risky gap, start with `FIX_NEEDED:` followed by a concise `Fix Plan` (File | Risk | Change | Verify).\n\n"
+        f"{scrubbed_diff}"
+    )
+
+
+def build_mid_task_check_prompt(
+    diff_text: str,
+    *,
+    last_user_text: str = "",
+    changed_files: list[str] | None = None,
+    tools_turn_count: int = 0,
+) -> str:
+    """Build Helper -> Web Relay live mid-task peer check prompt during active tools execution."""
+    scrubbed_q, _ = scrub_secrets((last_user_text or "")[:600])
+    scrubbed_diff, _ = scrub_secrets((diff_text or "")[:3072])
+    files_str = ", ".join(str(f) for f in (changed_files or [])[:6]) or "(no working-tree diff yet)"
+    return (
+        "[FrostByte 3-Engineer Mini Team | Mid-Task Peer Check | Your Role: Senior Reviewer (Read-Only)]\n"
+        f"Executor progress: turn={int(tools_turn_count)}, changed_files={files_str}.\n"
+        f"Goal: {scrubbed_q or '(active tools task)'}\n"
+        "Inspect the in-progress diff below and give a rapid peer check:\n"
+        "- If execution looks on track with no glaring bug/drift, reply starting with `ON_TRACK:` in 1 short sentence.\n"
+        "- If you spot a concrete bug, wrong direction, or edge-case risk, reply starting with `WATCH_OUT:` followed by 1-2 crisp corrective bullets.\n\n"
         f"{scrubbed_diff}"
     )
 
@@ -1416,10 +1447,10 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     if status == "completed" and text:
         low_txt = text.lower()
         is_lgtm_review = purpose == "post_fix_review" and text.lstrip().upper().startswith("LGTM")
-        if not is_lgtm_review and (
-            purpose in ("hybrid_pack", "plan", "consult", "post_fix_review")
-            or "fix plan" in low_txt
-            or "audit" in low_txt
+        is_ok_mid_check = purpose == "mid_task_check" and text.lstrip().upper().startswith(("ON_TRACK", "OK", "LGTM"))
+        if not is_lgtm_review and not is_ok_mid_check and (
+            purpose in ("plan", "consult", "post_fix_review")
+            or (purpose == "hybrid_pack" and "fix plan" in low_txt)
         ):
             collab_blackboard.set_last_audit_plan(
                 session_key,
@@ -1430,7 +1461,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 ttl_sec=600.0,
                 base_dir=collab_dir,
             )
-        if not is_lgtm_review and not (job.get("suppress_advisory") and hops_used == 1):
+        if not is_lgtm_review and not is_ok_mid_check and not (job.get("suppress_advisory") and hops_used == 1):
             collab_blackboard.add_advisory_note(
                 session_key,
                 source="web_relay",

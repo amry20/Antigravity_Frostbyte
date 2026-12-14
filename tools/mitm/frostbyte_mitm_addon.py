@@ -50,11 +50,22 @@ class FrostByteMitmAddon:
         )
         if outcome.metadata:
             flow.metadata.update(outcome.metadata)
+        sc = getattr(outcome, "short_circuit_response", None)
+        if isinstance(sc, dict):
+            flow.metadata["frostbyte_short_circuited"] = True
+            raw_hdrs = sc.get("headers") or {}
+            norm_hdrs = {str(k): str(v) for k, v in raw_hdrs.items() if v is not None}
+            flow.response = http.Response.make(
+                int(sc.get("status") or 200),
+                sc.get("body") or b"",
+                norm_hdrs,
+            )
+            return
         if outcome.rewritten_text is not None:
             flow.request.set_text(outcome.rewritten_text)
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
-        if flow.response is None:
+        if flow.response is None or flow.metadata.get("frostbyte_short_circuited"):
             return
         collector = self.pipeline.should_stream_response(
             flow.metadata.get("frostbyte_req"),
@@ -65,7 +76,7 @@ class FrostByteMitmAddon:
             flow.response.stream = collector.feed
 
     def response(self, flow: http.HTTPFlow) -> None:
-        if flow.response is None:
+        if flow.response is None or flow.metadata.get("frostbyte_short_circuited"):
             return
         get_resp_text = getattr(flow.response, "get_text", None)
         outcome = self.pipeline.process_response(

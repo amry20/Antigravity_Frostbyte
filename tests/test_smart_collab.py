@@ -1344,6 +1344,389 @@ class TestSmartCollab(unittest.TestCase):
             self.assertLessEqual(seen_timeouts[1], 90)
             self.assertTrue(web_relay_store.load_state(relay_dir)["gql_sub_unavailable"])
 
+    def test_mitm_short_circuit_unified_fb_sid_and_mid_task_tektokan(self) -> None:
+        import asyncio
+        import os
+        import sys
+        from types import SimpleNamespace
+        from frostbyte import mitm_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mitm_dir = root / "mitm"
+            collab_dir = root / "collab"
+            relay_dir = root / "web_relay"
+            ws_dir = root / "ws"
+            mitm_dir.mkdir(parents=True)
+            collab_dir.mkdir(parents=True)
+            relay_dir.mkdir(parents=True)
+            ws_dir.mkdir(parents=True)
+
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=relay_dir,
+            )
+
+            # 1) Unified fb_sid extraction + legacy board without tools_turn_count/last_peer_check_*
+            legacy_path = collab_dir / "conv-unified-1.json"
+            legacy_path.write_text(
+                json.dumps({"session_key": "conv-unified-1", "last_route": "tools", "workspace_cwd": str(ws_dir), "goal_summary": "fix bug"}),
+                encoding="utf-8",
+            )
+            sig = collab_blackboard.record_telemetry_signal("conv-unified-1", turn_kind="routine_tool", base_dir=collab_dir)
+            self.assertEqual(sig["tools_turn_count"], 1)
+            self.assertEqual(sig["last_peer_check_turn"], 0)
+
+            contents_with_sid = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task=none | fb_sid=conv-unified-1]\nhi"}],
+                }
+            ]
+            self.assertEqual(mitm_pipeline._extract_fb_session_id(contents_with_sid), "conv-unified-1")
+
+            pipe = mitm_pipeline.MitmPipeline(mitm_dir=mitm_dir)
+
+            # 2) MITM short-circuit on ANSWER READY (SSE)
+            body_ready = json.dumps(
+                {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        "[FrostByte Web Relay ANSWER READY | mode=web_relay | model=fast | task_id=task_sc1 | src=helper_llm | fb_sid=conv-unified-1]\n"
+                                        "<<<WEB_RELAY_ANSWER>>>\nDirect zero-quota answer.\n<<<END_WEB_RELAY_ANSWER>>>"
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            out_ready = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    method="POST",
+                    pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=body_ready,
+                    raw_bytes_len=len(body_ready),
+                )
+            )
+            self.assertIsNotNone(out_ready.short_circuit_response)
+            sc = out_ready.short_circuit_response
+            assert sc is not None
+            self.assertEqual(sc["status"], 200)
+            self.assertIn("text/event-stream", sc["headers"]["Content-Type"])
+            self.assertIn(b"[Gemini Web Relay \\u00b7 fast]" if False else b"Direct zero-quota answer.", sc["body"])
+
+            # 3) MITM short-circuit passes through when NEEDS_LOCAL_TOOLS or functionResponse is present
+            body_tools = json.dumps(
+                {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        "[FrostByte Web Relay ANSWER READY | mode=web_relay | model=pro | task_id=task_sc2 | src=helper_llm | fb_sid=conv-unified-1]\n"
+                                        "<<<WEB_RELAY_ANSWER>>>\nNEEDS_LOCAL_TOOLS: run pytest\n<<<END_WEB_RELAY_ANSWER>>>"
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            out_pass = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    method="POST",
+                    pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=body_tools,
+                    raw_bytes_len=len(body_tools),
+                )
+            )
+            self.assertIsNone(out_pass.short_circuit_response)
+
+            body_fc = json.dumps(
+                {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"text": "[FrostByte Auto Web-Relay | mode=web_relay | model=pro | relay_id=r1 | subagent_id=none | src=helper_llm | fb_sid=conv-unified-1] pre_dispatched_task_id=task_sc3"},
+                                {"functionResponse": {"name": "read_file", "response": {"ok": True}}},
+                            ],
+                        }
+                    ],
+                }
+            )
+            out_fc = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    method="POST",
+                    pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=body_fc,
+                    raw_bytes_len=len(body_fc),
+                )
+            )
+            self.assertIsNone(out_fc.short_circuit_response)
+
+            # 4) MITM short-circuit polls pre_dispatched_task_id when running -> completed
+            web_relay_store.create_task(prompt="q", model="pro", task_id="task_abcdef123456", base_dir=relay_dir)
+            web_relay_store.update_task(
+                "task_abcdef123456",
+                {"status": "completed", "model": "pro", "model_display": "MODE_CATEGORY_AUTO", "display_text": "Polled answer"},
+                base_dir=relay_dir,
+            )
+            body_pre = json.dumps(
+                {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        "[FrostByte Auto Web-Relay | mode=web_relay | model=pro | relay_id=r1 | subagent_id=none | src=helper_llm | fb_sid=conv-unified-1]\n"
+                                        "Task already pre-dispatched (`pre_dispatched_task_id=task_abcdef123456`)."
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": str(relay_dir), "FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                out_poll = asyncio.run(
+                    pipe.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:generateContent",
+                        method="POST",
+                        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+                        headers={"content-type": "application/json"},
+                        raw_text=body_pre,
+                        raw_bytes_len=len(body_pre),
+                    )
+                )
+            self.assertIsNotNone(out_poll.short_circuit_response)
+            self.assertIn(b"Polled answer", out_poll.short_circuit_response["body"])
+
+            # 4b) Running pre_dispatched_task_id waits <= 4s once, fails open, and never blocks retries
+            web_relay_store.create_task(prompt="q", model="pro", task_id="task_fedcba654321", base_dir=relay_dir)
+            body_run = json.dumps(
+                {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        "[FrostByte Auto Web-Relay | mode=web_relay | model=pro | relay_id=r1 | subagent_id=none | src=helper_llm | fb_sid=conv-unified-1]\n"
+                                        "Task already pre-dispatched (`pre_dispatched_task_id=task_fedcba654321`)."
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            seen_waits: list[float] = []
+
+            def _fake_wait_running(tid: str, *, wait_seconds: float = 0.0, base_dir=None):
+                seen_waits.append(float(wait_seconds))
+                return {"task_id": tid, "status": "running"}
+
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": str(relay_dir), "FROSTBYTE_COLLAB_DIR": str(collab_dir)}),
+                patch.object(web_relay_client, "wait_for_task", side_effect=_fake_wait_running),
+            ):
+                out_run1 = asyncio.run(
+                    pipe.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        method="POST",
+                        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                        headers={"content-type": "application/json"},
+                        raw_text=body_run,
+                        raw_bytes_len=len(body_run),
+                    )
+                )
+                out_run2 = asyncio.run(
+                    pipe.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        method="POST",
+                        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                        headers={"content-type": "application/json"},
+                        raw_text=body_run,
+                        raw_bytes_len=len(body_run),
+                    )
+                )
+            self.assertIsNone(out_run1.short_circuit_response)
+            self.assertIsNone(out_run2.short_circuit_response)
+            self.assertEqual(len(seen_waits), 2)
+            self.assertLessEqual(seen_waits[0], 4.0)
+            self.assertEqual(seen_waits[1], 0.0)
+
+            # 5) Addon skips responseheaders/response when short_circuited and normalizes headers
+            from unittest.mock import AsyncMock, MagicMock
+            tools_mitm_dir = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+            if tools_mitm_dir not in sys.path:
+                sys.path.insert(0, tools_mitm_dir)
+            fake_http = SimpleNamespace(
+                Response=SimpleNamespace(make=lambda s, b, h: SimpleNamespace(status_code=s, raw_content=b, headers=h, text=b.decode("utf-8")))
+            )
+            with patch.dict(sys.modules, {"mitmproxy": SimpleNamespace(http=fake_http), "mitmproxy.http": fake_http}):
+                import importlib
+                addon_mod = importlib.import_module("frostbyte_mitm_addon")
+                addon = addon_mod.FrostByteMitmAddon.__new__(addon_mod.FrostByteMitmAddon)
+                mock_pipe = MagicMock()
+                mock_pipe.process_request = AsyncMock(
+                    return_value=mitm_pipeline.RequestOutcome(
+                        metadata={"frostbyte_req": {"path": "/v1internal:streamGenerateContent"}},
+                        short_circuit_response={"status": 200, "body": b"data: {}\n\n", "headers": {"Content-Type": "text/event-stream", "X-Num": 1}},
+                    )
+                )
+                addon.pipeline = mock_pipe
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(pretty_host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent", method="POST", pretty_url="", headers={}, get_text=lambda: "{}", raw_content=b"{}", set_text=MagicMock()),
+                    metadata={},
+                    response=None,
+                )
+                asyncio.run(addon.request(flow))
+                self.assertTrue(flow.metadata.get("frostbyte_short_circuited"))
+                self.assertEqual(flow.response.headers["X-Num"], "1")
+                addon.responseheaders(flow)
+                addon.response(flow)
+                mock_pipe.should_stream_response.assert_not_called()
+                mock_pipe.process_response.assert_not_called()
+
+            # 6) qa answer mentioning "audit" does NOT pollute last_audit_plan; mid_task_check ON_TRACK stays quiet, WATCH_OUT publishes advisory
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_qa_audit", "status": "running"}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_qa_audit", "status": "completed", "display_text": "Ini ringkasan audit singkat."}),
+            ):
+                smart_router.run_collab_job({"session_key": "sess-qa-clean", "purpose": "qa", "prompt": "jelaskan", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
+            self.assertIsNone(collab_blackboard.pop_last_audit_plan("sess-qa-clean", base_dir=collab_dir))
+
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_mid_ok", "status": "running"}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_mid_ok", "status": "completed", "display_text": "ON_TRACK: diff looks solid."}),
+            ):
+                smart_router.run_collab_job({"session_key": "sess-mid-ok", "purpose": "mid_task_check", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
+            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-mid-ok", base_dir=collab_dir))
+
+            with (
+                patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_mid_warn", "status": "running"}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_mid_warn", "status": "completed", "display_text": "WATCH_OUT: missing lock guard."}),
+            ):
+                smart_router.run_collab_job({"session_key": "sess-mid-warn", "purpose": "mid_task_check", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
+            warn_note = collab_blackboard.pop_next_advisory_note("sess-mid-warn", base_dir=collab_dir)
+            self.assertIsNotNone(warn_note)
+            self.assertIn("WATCH_OUT", warn_note["text"])
+
+            # 7) MITM watchdog triggers mid_task_check after 3 routine_tool turns on unified fb_sid
+            collab_blackboard.record_telemetry_signal("conv-unified-1", turn_kind="routine_tool", base_dir=collab_dir)
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(collab_dir), "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/x b/x\n+y", ["x.py"])),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_thr,
+            ):
+                pipe._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "deadbeef1234",
+                        "collab_session_id": "conv-unified-1",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "routine_tool",
+                        "has_function_call": True,
+                        "thoughts_tokens": 50,
+                        "output_tokens": 100,
+                    }
+                )
+            m_thr.assert_called_once()
+            self.assertEqual(m_thr.call_args.args[0]["purpose"], "mid_task_check")
+            self.assertEqual(m_thr.call_args.args[0]["session_key"], "conv-unified-1")
+            self.assertEqual(m_thr.call_args.args[0]["relay_id"], "conv-unified-1__collab")
+
+    def test_two_thread_per_session_routing_keeps_main_and_collab_unified(self) -> None:
+        import os
+        from frostbyte import hook
+
+        self.assertEqual(smart_router.build_collab_relay_id("conv-123"), "conv-123__collab")
+        self.assertEqual(smart_router.build_collab_relay_id("conv-123__collab"), "conv-123__collab")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            relay_dir = root / "web_relay"
+            collab_dir = root / "collab"
+            mitm_dir = root / "mitm"
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=relay_dir,
+            )
+
+            seen_rids: list[str] = []
+
+            def _fake_decide(prompt: str, **kwargs: Any) -> dict[str, Any]:
+                topic = "alpha-topic" if "pertama" in prompt else "beta-topic"
+                return {
+                    "route": "web_relay",
+                    "reason": "qa",
+                    "web_model": "fast",
+                    "effort": "low",
+                    "relay_topic": topic,
+                    "needs_runtime_brief": False,
+                    "requires_post_review": False,
+                    "plan_prespin": False,
+                    "target_hints": [],
+                    "router_source": "helper_llm",
+                    "router_model": "gemini-2.5-flash-lite",
+                    "helper_error": "",
+                    "router_ms": 5,
+                }
+
+            def _fake_dispatch(job: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                seen_rids.append(str(job.get("relay_id") or ""))
+                return {"task_id": f"task_{len(seen_rids):012x}", "status": "running"}
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FROSTBYTE_WEB_RELAY_DIR": str(relay_dir),
+                        "FROSTBYTE_COLLAB_DIR": str(collab_dir),
+                        "FROSTBYTE_MITM_DIR": str(mitm_dir),
+                        "PYTEST_CURRENT_TEST": "",
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", side_effect=_fake_decide),
+                patch.object(hook, "_try_dashboard_collab_dispatch", side_effect=_fake_dispatch),
+            ):
+                out1 = hook.handle_pre_invocation(
+                    {"conversationId": "sess-2thread", "invocationNum": 0, "lastUserInput": "pertanyaan pertama"}
+                )
+                out2 = hook.handle_pre_invocation(
+                    {"conversationId": "sess-2thread", "invocationNum": 0, "lastUserInput": "pertanyaan kedua"}
+                )
+
+            self.assertEqual(seen_rids, ["sess-2thread", "sess-2thread"])
+            self.assertIn("relay_id=sess-2thread", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertIn("relay_id=sess-2thread", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()

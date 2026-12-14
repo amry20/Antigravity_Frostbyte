@@ -455,6 +455,17 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     assert "c_sg1" in sg_calls[1][2] and "r_sg1" in sg_calls[1][2] and "rc_sg1" in sg_calls[1][2]
     assert any("X-Goog-Ext-525001261-Jspb: [1,null,null,null,\"56fdd199312815e2\"]" == h for h in sg_calls[1][1])
 
+    # Verify sync_session preserves gql_sub_unavailable=True across restarts/refreshes
+    monkeypatch.setattr(
+        web_relay_client,
+        "run_curl_request",
+        lambda *a, **kw: ("200", "https://gemini.google.com/app", '<script>window.WIZ_global_data = {"SNlM0e":"at2","cfb2h":"boq_2","FdrFJe":"456","oPEP7c":"u@x.com"};</script>'),
+    )
+    monkeypatch.setattr(web_relay_client, "fetch_graphql_xsrf", lambda *a, **kw: ("200", "xsrf2"))
+    monkeypatch.setattr(web_relay_client, "fetch_available_models", lambda *a, **kw: [])
+    synced = web_relay_client.sync_session(cookie_str="__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    assert synced["gql_sub_unavailable"] is True
+
 
 def test_stream_generate_parser_captures_wrb_error() -> None:
     raw = ")]}'\n\n39\n" + json.dumps([["wrb.fr", None, None, None, None, [13]]]) + "\n"
@@ -462,6 +473,53 @@ def test_stream_generate_parser_captures_wrb_error() -> None:
     snap = web_relay_client.summarize_graphql_items(items)
     assert snap["errors"]
     assert snap["errors"][0]["code"] == 13
+
+
+def test_stream_generate_resets_stale_conversation_on_persistent_rpc_13(tmp_path: Path, monkeypatch: Any) -> None:
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "snlm0e": "at1",
+            "f_sid": "123",
+            "bl": "boq_1",
+            "gql_sub_unavailable": True,
+        },
+        base_dir=tmp_path,
+    )
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_relay(
+        "r_dead",
+        {
+            "conversation_id": "c_dead",
+            "parent_request_id": "r_old",
+            "parent_response_id": "rc_old",
+        },
+        base_dir=tmp_path,
+    )
+
+    err13_raw = ")]}'\n\n39\n" + json.dumps([["wrb.fr", None, None, None, None, [13]]]) + "\n"
+    ok_payload = [None, ["c_new", "r_new"], None, None, [["rc_new", ["Recovered answer"], None, None, None, None, None, None, [2]]], None, None, None, "r_new"]
+    ok_raw = ")]}'\n\n120\n" + json.dumps([["wrb.fr", None, json.dumps(ok_payload)]]) + "\n"
+    calls: list[str] = []
+
+    monkeypatch.setattr(web_relay_client, "sync_session", lambda **kw: {"snlm0e": "at2", "f_sid": "123", "bl": "boq_1"})
+
+    def _fake_sg(*, url: str, headers: list[str], body: str, **kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls.append(body)
+        if "c_dead" in body:
+            return "200", err13_raw, web_relay_client.decode_stream_generate_items(err13_raw), False, "", False
+        return "200", ok_raw, web_relay_client.decode_stream_generate_items(ok_raw), False, "", False
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+
+    res = web_relay_client.stream_gemini_turn(prompt="hello", model="fast", relay_id="r_dead", base_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Recovered answer"
+    assert len(calls) == 3
+    assert "c_dead" in calls[0] and "c_dead" in calls[1]
+    assert "c_dead" not in calls[2]
+    saved = web_relay_store.load_relay("r_dead", base_dir=tmp_path)
+    assert saved["conversation_id"] == "c_new"
 
 
 def test_auto_route_audit_log_roundtrip_and_trim(tmp_path: Path) -> None:
@@ -591,3 +649,62 @@ def test_stream_gemini_turn_falls_back_to_auto_on_canned_pro_error(tmp_path: Pat
     assert res["status"] == "completed"
     assert res["summary"]["display_text"] == "LGTM"
     assert res["meta"]["mode_cat_enum"] == "MODE_CATEGORY_AUTO"
+
+
+def test_background_turns_serialize_per_relay_id_and_chain_latest_coords(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {"logged_in": True, "bl": "boq_1", "f_sid": "123", "snlm0e": "at_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+
+    entered_1 = threading.Event()
+    release_1 = threading.Event()
+    seen_bodies: list[str] = []
+
+    def _fake_sg(*, body: str, **kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        idx = len(seen_bodies) + 1
+        seen_bodies.append(body)
+        if idx == 1:
+            entered_1.set()
+            assert release_1.wait(timeout=3.0)
+            return ("200", "ok1", [{"idx": 1}], False, "", False)
+        return ("200", "ok2", [{"idx": 2}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        idx = int(items[0]["idx"])
+        return {
+            "conversationId": "c_shared",
+            "requestId": f"r_{idx}",
+            "responseId": f"rc_{idx}",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": f"ans {idx}",
+            "display_text": f"ans {idx}",
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+
+    t1 = web_relay_client.start_background_turn(prompt="first", model="fast", relay_id="sess__collab", base_dir=tmp_path)
+    assert entered_1.wait(timeout=3.0)
+    t2 = web_relay_client.start_background_turn(prompt="second", model="fast", relay_id="sess__collab", base_dir=tmp_path)
+    time.sleep(0.05)
+    assert len(seen_bodies) == 1  # second turn waits on per-relay lock
+    release_1.set()
+
+    d1 = web_relay_client.wait_for_task(t1["task_id"], wait_seconds=5.0, base_dir=tmp_path)
+    d2 = web_relay_client.wait_for_task(t2["task_id"], wait_seconds=5.0, base_dir=tmp_path)
+    assert d1 is not None and d1["status"] == "completed"
+    assert d2 is not None and d2["status"] == "completed"
+    assert len(seen_bodies) == 2
+    assert "c_shared" not in seen_bodies[0]
+    assert "c_shared" in seen_bodies[1] and "r_1" in seen_bodies[1] and "rc_1" in seen_bodies[1]
