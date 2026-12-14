@@ -3544,6 +3544,7 @@ class TestSmartCollab(unittest.TestCase):
                         "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                         "FROSTBYTE_MITM_DIR": str(mdir),
                         "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "PYTEST_CURRENT_TEST": "",
                     },
                 ),
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_llm),
@@ -3570,6 +3571,146 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(reaped, 1)
             self.assertEqual(web_relay_store.load_task(t_run["task_id"], base_dir=rdir)["status"], "error")
             self.assertEqual(web_relay_store.load_task(t_done["task_id"], base_dir=rdir)["status"], "completed")
+
+    def test_mediator_persists_helper_and_reviewer_summaries_and_injects_on_tools(self) -> None:
+        import io
+        from frostbyte import collab_blackboard, smart_router, web_relay_store
+        from frostbyte.hook import pre_invocation_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            rdir = tp / "wr"
+            mdir = tp / "mitm"
+            cdir = tp / "collab"
+            rdir.mkdir()
+            mdir.mkdir()
+            cdir.mkdir()
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "fast"},
+                base_dir=rdir,
+            )
+
+            dec_tools = {
+                "route": "tools",
+                "reason": "fix_requested",
+                "web_model": "fast",
+                "effort": "low",
+                "relay_topic": "mediator",
+                "needs_project_overview": False,
+                "needs_local_context": False,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "meta_orchestrator_audit": False,
+                "target_hints": [],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 12,
+                "plan_prespin": False,
+                "requires_post_review": False,
+                "addressed_to_all_three": False,
+                "helper_note": "Helper siap menengahi konflik dan merangkum posisi tim.",
+                "quota_low": False,
+            }
+            stdin_buf = io.StringIO(json.dumps({"conversationId": "conv-med-tools", "cwd": str(repo), "prompt": "kerjakan fix ini"}))
+            stdout_buf = io.StringIO()
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "PYTEST_CURRENT_TEST": "",
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_tools),
+                patch("sys.stdin", stdin_buf),
+                patch("sys.stdout", stdout_buf),
+            ):
+                rc = pre_invocation_main()
+            self.assertEqual(rc, 0)
+            inj = json.loads(stdout_buf.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Helper (`gemini-3.5-flash-lite`)", inj)
+            self.assertIn("Helper siap menengahi konflik", inj)
+            board = collab_blackboard.load_blackboard("conv-med-tools", base_dir=cdir)
+            self.assertEqual(board["helper_summary"], "Helper siap menengahi konflik dan merangkum posisi tim.")
+
+            dec_wr = dict(dec_tools, route="web_relay")
+            stdin_buf2 = io.StringIO(json.dumps({"conversationId": "conv-med-wr", "cwd": str(repo), "prompt": "jelaskan status"}))
+            stdout_buf2 = io.StringIO()
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "PYTEST_CURRENT_TEST": "",
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_wr),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    return_value={"task_id": "t_rev1", "status": "completed", "text": "Ringkasan Web Relay.", "model_display": "fast"},
+                ),
+                patch("sys.stdin", stdin_buf2),
+                patch("sys.stdout", stdout_buf2),
+            ):
+                rc2 = pre_invocation_main()
+            self.assertEqual(rc2, 0)
+            board2 = collab_blackboard.load_blackboard("conv-med-wr", base_dir=cdir)
+            self.assertEqual(board2["helper_summary"], "Helper siap menengahi konflik dan merangkum posisi tim.")
+            self.assertEqual(board2["reviewer_summary"], "Ringkasan Web Relay.")
+            inj2 = json.loads(stdout_buf2.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Penengah (gemini-3.5-flash-lite):", inj2)
+
+            # helper_direct semantic route delivers Helper's direct reply without Web Relay dispatch
+            dec_hd_raw = {
+                "route": "helper_direct",
+                "mutates_or_executes": False,
+                "web_model": "fast",
+                "reason": "addressed_to_helper",
+                "helper_note": "Saya mengatur routing tim secara dinamis berdasarkan konteks dan state blackboard.",
+            }
+            with patch.object(smart_router, "call_helper_llm_json", return_value=dec_hd_raw):
+                dec_hd = smart_router.classify_prompt_hybrid(
+                    "bagaimana kamu mengatur tim?",
+                    policy="smart",
+                    workspace_cwd=repo,
+                    board={},
+                )
+            self.assertEqual(dec_hd["route"], "helper_direct")
+            self.assertIn("routing tim secara dinamis", dec_hd["helper_note"])
+            stdin_hd = io.StringIO(json.dumps({"conversationId": "conv-hd", "cwd": str(repo), "prompt": "bagaimana kamu mengatur tim?"}))
+            stdout_hd = io.StringIO()
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_hd),
+                patch("frostbyte.hook._try_dashboard_collab_dispatch") as mock_disp,
+                patch("sys.stdin", stdin_hd),
+                patch("sys.stdout", stdout_hd),
+            ):
+                rc_hd = pre_invocation_main()
+            self.assertEqual(rc_hd, 0)
+            mock_disp.assert_not_called()
+            inj_hd = json.loads(stdout_hd.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mode=helper_direct", inj_hd)
+            self.assertIn("[Helper · gemini-3.5-flash-lite]", inj_hd)
+            self.assertIn("routing tim secara dinamis", inj_hd)
 
 
 if __name__ == "__main__":

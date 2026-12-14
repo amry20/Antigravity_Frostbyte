@@ -2049,6 +2049,19 @@ def handle_pre_invocation(
         if not prompt:
             prompt = transcript_prompt
 
+        if rid and rid != "default" and not has_post_user_activity:
+            try:
+                cfg_guard = config if config is not None else Config.from_env()
+                if cfg_guard.guard_tool_loops:
+                    gpath = _session_guard_cache_path(cfg_guard, rid)
+                    if gpath.is_file():
+                        gstate = _load_session_guard(gpath)
+                        if int(gstate.get("no_diff_tool_turns", 0) or 0) != 0:
+                            gstate["no_diff_tool_turns"] = 0
+                            _save_session_guard(gpath, gstate)
+            except Exception:
+                pass
+
         def _log_route(
             route_val: str,
             reason_val: str,
@@ -2303,6 +2316,9 @@ def handle_pre_invocation(
             }
             if user_step:
                 board_patch["last_user_step"] = user_step
+            helper_note_board = str(decision.get("helper_note") or "").strip()
+            if helper_note_board:
+                board_patch["helper_summary"] = helper_note_board[:420]
             if route == "tools":
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
             elif route in ("web_relay", "hybrid_pack"):
@@ -2336,6 +2352,38 @@ def handle_pre_invocation(
 
         if route == "skip":
             _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, helper_error=helper_err, web_model=target_model, router_ms=router_ms)
+            return {}
+
+        if route == "helper_direct":
+            direct_ans = str(decision.get("helper_note") or "").strip()
+            _log_route(
+                route,
+                reason,
+                router_mdl or "gemini-3.5-flash-lite",
+                bool(direct_ans),
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                helper_error=helper_err,
+                web_model=target_model,
+                outcome="helper_direct",
+                router_ms=router_ms,
+            )
+            if direct_ans:
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": (
+                                    f"[FrostByte Helper Direct | mode=helper_direct | model={router_mdl or 'gemini-3.5-flash-lite'} | src={router_src} | fb_sid={rid}] "
+                                    "Helper (`gemini-3.5-flash-lite`) answered this prompt directly based on semantic intent. "
+                                    "Do NOT invoke `fb-web-relay` or local tools; present Helper's reply below clearly to the user starting with `[Helper · gemini-3.5-flash-lite]`:\n\n"
+                                    f"<<<HELPER_DIRECT_ANSWER>>>\n{direct_ans}\n<<<END_HELPER_DIRECT_ANSWER>>>"
+                                )
+                            }
+                        }
+                    ]
+                }
             return {}
 
         if route == "tools":
@@ -2419,6 +2467,12 @@ def handle_pre_invocation(
                 parts_msg = [
                     f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task={prespin_task_id or 'none'} | fb_sid={rid}]"
                 ]
+                helper_note_tools = str(decision.get("helper_note") or "").strip()
+                if helper_note_tools:
+                    parts_msg.append(
+                        f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note_tools}\n"
+                        "(Sertakan ringkasan singkat berlabel `**Penengah (gemini-3.5-flash-lite):**` pada balasan Anda ke user bila relevan dengan keluhan/koordinasi tim.)"
+                    )
                 if gather_brief:
                     parts_msg.append(gather_brief)
                 parts_msg.append(
@@ -2427,6 +2481,20 @@ def handle_pre_invocation(
                     "or for a quick final sign-off after non-trivial code edits / live checks when no in-turn review advisory was already injected."
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
+            helper_note_tools = str(decision.get("helper_note") or "").strip()
+            if helper_note_tools:
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": (
+                                    f"[FrostByte Helper Mediator | fb_sid={rid}] "
+                                    f"Helper (`gemini-3.5-flash-lite`): {helper_note_tools}"
+                                )
+                            }
+                        }
+                    ]
+                }
             return {}
 
         sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
@@ -2618,6 +2686,14 @@ def handle_pre_invocation(
             if disp_res.get("status") == "completed" and disp_res.get("text"):
                 pre_answer_text = str(disp_res.get("text") or "").strip()
                 pre_model_disp = str(disp_res.get("model_display") or "").strip()
+                try:
+                    collab_blackboard.update_blackboard(
+                        rid,
+                        {"reviewer_summary": pre_answer_text[:420]},
+                        base_dir=cdir,
+                    )
+                except Exception:
+                    pass
 
         _log_route(
             route,
@@ -2666,7 +2742,13 @@ def handle_pre_invocation(
                 else:
                     msg = (
                         f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
+                        + (
+                            f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note}\n"
+                            "Tampilkan juga posisi penengah ini secara singkat dengan label `**Penengah (gemini-3.5-flash-lite):**` di balasan ke user.\n"
+                            if helper_note
+                            else ""
+                        )
+                        + "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
                         "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
                         f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
@@ -2694,7 +2776,13 @@ def handle_pre_invocation(
                 else:
                     msg = (
                         f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                        f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
+                        + (
+                            f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note}\n"
+                            "Tampilkan juga posisi penengah ini secara singkat dengan label `**Penengah (gemini-3.5-flash-lite):**` di balasan ke user.\n"
+                            if helper_note
+                            else ""
+                        )
+                        + f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
                         f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
                         "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
                     )

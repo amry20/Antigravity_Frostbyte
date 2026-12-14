@@ -4586,6 +4586,33 @@ class TestSmartTailCondensation(unittest.TestCase):
             )
             self.assertTrue(r_ok["compacted"])
 
+    def test_prefix_rewrite_blocks_cache_bust_below_1_25x_resend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                tail_keep=6,
+                min_messages=10,
+                min_chars=10_000,
+                min_rewrite_savings_chars=4_000,
+            )
+            hist: list[dict] = []
+            for i in range(7):
+                hist.append({"role": "user", "parts": [{"text": f"Turn {i}"}]})
+                hist.append({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": f"f{i}.py"}}}]})
+                hist.append({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "\n".join(f"line {k}: ok" for k in range(180))}}}]})
+                hist.append({"role": "model", "parts": [{"text": f"Done {i}"}]})
+
+            # With large base_prefix_chars (system+tools), moderate savings (< 1.25x bust_out_chars)
+            # must NOT bust the warm Gemini prefix cache.
+            r_blocked = rw.apply(
+                hist,
+                auto_compact=False,
+                model="gemini-4-hydrogen",
+                base_prefix_chars=25_000,
+            )
+            self.assertFalse(r_blocked["fresh"])
+            self.assertTrue(r_blocked.get("skipped"))
+
 
 if __name__ == "__main__":
     unittest.main()

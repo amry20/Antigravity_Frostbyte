@@ -324,7 +324,7 @@ _HELPER_CONTEXT_SCHEMA: dict[str, Any] = {
 _ROUTER_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
-        "route": {"type": "STRING", "enum": ["web_relay", "tools", "hybrid_pack"]},
+        "route": {"type": "STRING", "enum": ["web_relay", "tools", "hybrid_pack", "helper_direct"]},
         "mutates_or_executes": {"type": "BOOLEAN"},
         "meta_orchestrator_audit": {"type": "BOOLEAN"},
         "addressed_to_all_three": {"type": "BOOLEAN"},
@@ -1488,7 +1488,7 @@ def classify_prompt_hybrid(
             "plan_prespin": bool(plan_prespin),
             "requires_post_review": bool(requires_post_review),
             "addressed_to_all_three": bool(addressed_to_all_three),
-            "helper_note": str(helper_note or "").strip()[:420],
+            "helper_note": str(helper_note or "").strip()[: (1200 if route == "helper_direct" else 420)],
             "quota_low": bool(quota_low),
         }
 
@@ -1550,6 +1550,16 @@ def classify_prompt_hybrid(
             ctx_lines.append(f"- previous_turn_route: {prev_route}")
         if prev_goal:
             ctx_lines.append(f"- previous_turn_goal: {prev_goal[:240]}")
+        if isinstance(board, dict):
+            cons_val = str(board.get("consensus") or "none")
+            h_sum = str(board.get("helper_summary") or "").strip()
+            r_sum = str(board.get("reviewer_summary") or "").strip()
+            if cons_val != "none":
+                ctx_lines.append(f"- consensus: {cons_val}")
+            if h_sum:
+                ctx_lines.append(f"- last_helper_stance: {h_sum[:200]}")
+            if r_sum:
+                ctx_lines.append(f"- last_reviewer_stance: {r_sum[:200]}")
         if quota_low:
             ctx_lines.append("- quota_status: LOW (<=20%); offload read-only tasks to web_relay/hybrid_pack.")
         ctx_block = ("\nWorkspace & Session State:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
@@ -1575,7 +1585,9 @@ def classify_prompt_hybrid(
             "- `web_model`: 'fast' (short Q&A/status, ANY smoke tests, unit tests, Python test scripts, or web relay tests — NEVER 'pro' for tests), 'pro' (non-test production audit/review/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
-            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga'). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed) AND fill `helper_note` with 1-2 concise sentences giving Helper's own perspective/observations.\n"
+            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga'). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed).\n"
+            "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) when the user is addressing YOU (Role 1 / Helper / penengah / router) directly—e.g. asking how you coordinate, why a route was chosen, or asking Helper directly—without needing Web Relay or local tool execution. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
+            "- Active Mediator (`helper_note`): ALWAYS fill `helper_note` (1-2 concise sentences) when `addressed_to_all_three=true`, when user complains/challenges the team or asks why a role is missing, or when `previous_turn_route` is bouncing/stalled — synthesize the 3 roles' state (`Helper`, `Web Relay`, `Main IDE`) and state the concrete next step to break the loop.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
             "<<<USER_PROMPT>>>\n"
@@ -1594,7 +1606,7 @@ def classify_prompt_hybrid(
         helper_err_str = str(helper_err_info.get("error") or "")
         if isinstance(helper_res, dict):
             h_route = str(helper_res.get("route") or "").strip().lower()
-            if h_route in ("web_relay", "tools", "hybrid_pack"):
+            if h_route in ("web_relay", "tools", "hybrid_pack", "helper_direct"):
                 h_hints = [str(x).strip() for x in (helper_res.get("target_hints") or []) if str(x).strip()][:4]
                 if not h_hints and h_route in ("hybrid_pack", "tools"):
                     h_hints = _extract_file_hints(text)
@@ -1604,7 +1616,9 @@ def classify_prompt_hybrid(
                 h_runtime = bool(helper_res.get("needs_runtime_brief"))
                 h_meta = bool(helper_res.get("meta_orchestrator_audit"))
                 h_all_three = bool(helper_res.get("addressed_to_all_three")) or bool(_ALL_THREE_TEAM_RE.search(text))
-                h_helper_note = str(helper_res.get("helper_note") or "").strip()[:420]
+                h_helper_note = str(helper_res.get("helper_note") or "").strip()[: (1200 if h_route == "helper_direct" else 420)]
+                if h_route == "helper_direct" and not h_helper_note:
+                    h_route = "web_relay"
                 mutates = helper_res.get("mutates_or_executes")
                 if h_meta:
                     h_runtime = True

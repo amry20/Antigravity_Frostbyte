@@ -97,6 +97,8 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "signoff_note": "",
         "signoff_model": "",
         "signoff_task_id": "",
+        "helper_summary": "",
+        "reviewer_summary": "",
         "last_test_summary": {},
         "last_error_excerpt": "",
     }

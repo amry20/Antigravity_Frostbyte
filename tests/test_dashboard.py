@@ -1601,6 +1601,57 @@ class TestDashboard(unittest.TestCase):
         self.assertNotIn("Active &amp; Recent Relays", html)
         self.assertNotIn("tbl-wr-relays", html)
 
+    def test_non_200_zero_token_turn_not_counted_as_cache_drop(self) -> None:
+        import os
+        from unittest.mock import patch
+        from frostbyte.config import Config
+        from frostbyte.dashboard import collect_metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cfg = Config(data_dir=tp / "data")
+            mitm_dir = tp / "mitm"
+            mitm_dir.mkdir(parents=True)
+            usage_path = mitm_dir / "usage.jsonl"
+            events = [
+                {
+                    "ts": "2026-12-14T21:57:29Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-hydrogen",
+                    "status_code": 200,
+                    "session_key": "s1",
+                    "prompt_tokens": 135214,
+                    "cached_tokens": 132877,
+                    "candidates_tokens": 1484,
+                    "thoughts_tokens": 89,
+                    "output_tokens": 1573,
+                    "total_tokens": 136787,
+                },
+                {
+                    "ts": "2026-12-14T21:57:35Z",
+                    "host": "daily-cloudcode-pa.googleapis.com",
+                    "path": "/v1internal:streamGenerateContent",
+                    "model": "gemini-4-hydrogen-medium",
+                    "status_code": 503,
+                    "session_key": "s1",
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "candidates_tokens": 0,
+                    "thoughts_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                },
+            ]
+            usage_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
+                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
+
+            ou = metrics["mitm"]["output_usage"]
+            self.assertEqual(ou["cache_drops"], 0)
+            self.assertFalse(any(r.get("cache_drop") for r in ou["recent"]))
+
 
 if __name__ == "__main__":
     unittest.main()

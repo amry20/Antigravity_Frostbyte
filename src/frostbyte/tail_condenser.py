@@ -1859,7 +1859,11 @@ def archive_frozen_tool_args(
                 if short_fr in _SKIP_FROZEN_RESP_TOOLS or inner_fr in _SKIP_FROZEN_RESP_TOOLS:
                     new_parts.append(p)
                     continue
-                eff_resp_min = max(eff_min, 4096) if short_fr in _READ_SLICE_TOOLS else eff_min
+                eff_resp_min = (
+                    max(eff_min, 4096)
+                    if (short_fr in _READ_SLICE_TOOLS or inner_fr in _READ_SLICE_TOOLS)
+                    else eff_min
+                )
                 if len(raw_str) >= eff_resp_min and "[frostbyte: archived in ContextStore" not in raw_str[:220]:
                     stub = _archive_text_value(
                         context_store,

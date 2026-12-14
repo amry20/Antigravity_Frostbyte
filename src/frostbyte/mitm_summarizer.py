@@ -2453,7 +2453,7 @@ class PrefixRewriter:
             if base_prefix_chars > 0 and self.min_rewrite_savings_chars > 0:
                 tail_chars = sum(len(_dumps(m)) for m in contents[target:])
                 bust_out_chars = base_prefix_chars + out + tail_chars
-                required_fresh = max(required_fresh, int(bust_out_chars * 0.75))
+                required_fresh = max(required_fresh, int(bust_out_chars * 1.25))
             if saved <= 0 or (required_fresh > 0 and saved < required_fresh):
                 stats["skipped"] = True
                 return {"contents": contents, **stats}
@@ -2507,7 +2507,7 @@ class PrefixRewriter:
             max(
                 self.min_rewrite_savings_chars,
                 base_prefix_chars + prev_out,
-                int((base_prefix_chars + prev_out + out + tail_chars_ext) * 0.75),
+                int((base_prefix_chars + prev_out + out + tail_chars_ext) * 1.25),
             )
             if self.min_rewrite_savings_chars > 0
             else 0
