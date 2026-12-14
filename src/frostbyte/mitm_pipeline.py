@@ -229,6 +229,8 @@ class MitmPipeline:
         self._tool_desc_lock = threading.Lock()
         self._tool_desc_inflight: set[str] = set()
         self._session_tool_desc_snapshots: dict[str, dict[str, str]] = {}
+        self._strip_pins_path = d / "strip_pins.json"
+        self._session_strip_snapshots: dict[str, dict[str, Any]] = self._load_strip_snapshots()
         self._session_cache_snap: dict[str, dict[str, Any]] = {}
         self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = {}
         self._session_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
@@ -295,6 +297,41 @@ class MitmPipeline:
             on_debug=lambda msg: self._debug_req("CHAIN", "codex", "/responses", msg),
             on_llm_usage=self._record_codex_chain_helper_usage,
         )
+
+    def _load_strip_snapshots(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self._strip_pins_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in list(raw.items())[-64:]:
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            disabled = v.get("disabled_prompt_components")
+            if not isinstance(disabled, list):
+                continue
+            out[k] = {
+                "disabled_prompt_components": [str(x) for x in disabled if isinstance(x, str)],
+                "minify_tool_schemas": bool(v.get("minify_tool_schemas", False)),
+                "compact_manifests": bool(v.get("compact_manifests", False)),
+                "tool_desc_max_chars": int(v.get("tool_desc_max_chars", 120)),
+                "relocate_dynamic_sys_tags": bool(v.get("relocate_dynamic_sys_tags", True)),
+            }
+        return out
+
+    def _save_strip_snapshots(self) -> None:
+        try:
+            if len(self._session_strip_snapshots) > 64:
+                keys = list(self._session_strip_snapshots.keys())[-64:]
+                self._session_strip_snapshots = {k: self._session_strip_snapshots[k] for k in keys}
+            self._strip_pins_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._strip_pins_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._session_strip_snapshots, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._strip_pins_path)
+        except Exception:
+            pass
 
     def _refresh_shaping_config(self, *, force: bool = False) -> None:
         try:
@@ -369,6 +406,7 @@ class MitmPipeline:
         self.rewriter.model_condense_min_chars = self.model_condense_min_chars if self.model_condense_enabled else 0
         self.rewriter.model_condense_budget = self.model_condense_budget
         self.pin_system_instruction = bool(cfg.get("pin_system_instruction", True))
+        self.defer_component_changes = bool(cfg.get("defer_component_changes", True))
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
@@ -480,6 +518,77 @@ class MitmPipeline:
 
     def _record_usage(self, entry: dict) -> None:
         self._append_jsonl(self.usage_path, entry)
+
+    def _maybe_trigger_collab_watchdog(self, entry: dict[str, Any]) -> None:
+        """Update Shared Blackboard streaks and trigger async Web Relay consult on stuck loops."""
+        try:
+            if not isinstance(entry, dict) or entry.get("is_helper") or entry.get("is_checkpoint"):
+                return
+            sid = str(entry.get("session_id") or "").strip()
+            if not sid:
+                return
+            from . import collab_blackboard, smart_router, web_relay_store
+
+            collab_dir = None if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip() else (self._mitm_dir.parent / "collab")
+            relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (self._mitm_dir.parent / "web_relay")
+
+            th_tok = int(entry.get("thoughts_tokens") or 0)
+            out_tok = int(entry.get("output_tokens") or 0)
+            high_th = th_tok >= 1500 or (out_tok > 0 and th_tok >= 600 and (th_tok / out_tok) >= 0.65)
+            sig = collab_blackboard.record_telemetry_signal(
+                sid,
+                turn_kind=str(entry.get("turn_kind") or ""),
+                high_thoughts=high_th,
+                is_helper=False,
+                base_dir=collab_dir,
+            )
+            if not sig.get("can_consult"):
+                return
+
+            w_state = web_relay_store.load_state(base_dir=relay_dir)
+            policy = smart_router.normalize_route_policy(
+                w_state.get("auto_route_policy"),
+                auto_route_enabled=w_state.get("auto_route"),
+            )
+            if not w_state.get("logged_in") or policy not in ("smart", "aggressive"):
+                return
+
+            board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+            consult_prompt = smart_router.build_stuck_consult_prompt(
+                stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
+                recent_usage=[entry],
+                last_user_text=str(board.get("goal_summary") or ""),
+            )
+            model_alias, effort = smart_router.pick_smart_web_model(
+                consult_prompt,
+                preferred_model="smart",
+                state=w_state,
+                purpose="consult",
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "last_consult_at": time.time(),
+                    "consult_count": int(board.get("consult_count") or 0) + 1,
+                },
+                base_dir=collab_dir,
+            )
+            smart_router.trigger_collab_job_thread(
+                {
+                    "session_key": sid,
+                    "purpose": "consult",
+                    "prompt": consult_prompt,
+                    "model": model_alias,
+                    "effort": effort,
+                    "relay_id": smart_router.build_topical_relay_id(sid, "consult"),
+                    "max_hops": 2,
+                    "timeout": 75,
+                    "collab_dir": str(collab_dir) if collab_dir else None,
+                    "relay_dir": str(relay_dir) if relay_dir else None,
+                }
+            )
+        except Exception:
+            pass
 
     def _load_session_activity(self) -> dict[tuple[str, ...], float]:
         out: dict[tuple[str, ...], float] = {}
@@ -676,6 +785,9 @@ class MitmPipeline:
             ep_key = "retrieveUserQuotaSummary"
         elif "fetchavailablemodels" in path_lower:
             ep_key = "fetchAvailableModels"
+        elif ":generatecontent" in path_lower or ":streamgeneratecontent" in path_lower:
+            ep_key = "generateContent"
+            clean_path = clean_path.replace(":streamGenerateContent", ":generateContent")
         project = ""
         if raw_text and raw_text.lstrip().startswith("{"):
             try:
@@ -1008,19 +1120,61 @@ class MitmPipeline:
         codex_chain_reset = False
         codex_cache_key_rotated = False
         out_body_override: dict[str, Any] | None = None
+        eff_disabled = list(self.disabled_prompt_components)
+        eff_minify = bool(self.minify_tool_schemas)
+        eff_compact_manifests = bool(self.compact_manifests)
+        eff_td_max = int(self.tool_desc_max_chars)
+        eff_reloc = bool(self.relocate_dynamic_sys_tags)
         if not is_helper and not is_checkpoint:
             raw_parts = hash_context_parts(wrapper)
             raw_catalog = inspect_prompt_components(wrapper, contents)
+            td_pin_key = extract_session_pin_key(wrapper, contents) or "default"
+            live_strip = {
+                "disabled_prompt_components": list(self.disabled_prompt_components),
+                "minify_tool_schemas": bool(self.minify_tool_schemas),
+                "compact_manifests": bool(self.compact_manifests),
+                "tool_desc_max_chars": int(self.tool_desc_max_chars),
+                "relocate_dynamic_sys_tags": bool(self.relocate_dynamic_sys_tags),
+            }
+            if self.defer_component_changes:
+                pinned_strip = self._session_strip_snapshots.get(td_pin_key)
+                if pinned_strip is None:
+                    if len(self._session_strip_snapshots) >= 64:
+                        oldest_key = next(iter(self._session_strip_snapshots))
+                        self._session_strip_snapshots.pop(oldest_key, None)
+                    pinned_strip = {
+                        **live_strip,
+                        "disabled_prompt_components": list(live_strip["disabled_prompt_components"]),
+                    }
+                    self._session_strip_snapshots[td_pin_key] = pinned_strip
+                    self._save_strip_snapshots()
+                elif pinned_strip != live_strip:
+                    self._debug_req(
+                        method, host, path,
+                        f"STRIP-DEFERRED session={td_pin_key[:24]} kept pinned prefix config to protect cache",
+                    )
+                eff_disabled = list(pinned_strip["disabled_prompt_components"])
+                eff_minify = bool(pinned_strip["minify_tool_schemas"])
+                eff_compact_manifests = bool(pinned_strip["compact_manifests"])
+                eff_td_max = int(pinned_strip["tool_desc_max_chars"])
+                eff_reloc = bool(pinned_strip["relocate_dynamic_sys_tags"])
+            else:
+                next_snap = {
+                    **live_strip,
+                    "disabled_prompt_components": list(live_strip["disabled_prompt_components"]),
+                }
+                if self._session_strip_snapshots.get(td_pin_key) != next_snap:
+                    self._session_strip_snapshots[td_pin_key] = next_snap
+                    self._save_strip_snapshots()
             if (
                 not codex_incremental
                 and (
-                    self.disabled_prompt_components
-                    or self.minify_tool_schemas
-                    or self.compact_manifests
+                    eff_disabled
+                    or eff_minify
+                    or eff_compact_manifests
                 )
                 and not self._strip_disabled_reason
             ):
-                td_pin_key = extract_session_pin_key(wrapper, contents) or "default"
                 td_snap = self._session_tool_desc_snapshots.get(td_pin_key)
                 if td_snap is None:
                     if len(self._session_tool_desc_snapshots) >= 64:
@@ -1031,10 +1185,10 @@ class MitmPipeline:
                 strip_res = strip_prompt_components(
                     wrapper,
                     contents,
-                    disabled_ids=self.disabled_prompt_components,
-                    minify_tool_schemas=self.minify_tool_schemas,
-                    tool_desc_max_chars=self.tool_desc_max_chars,
-                    compact_manifests=self.compact_manifests,
+                    disabled_ids=eff_disabled,
+                    minify_tool_schemas=eff_minify,
+                    tool_desc_max_chars=eff_td_max,
+                    compact_manifests=eff_compact_manifests,
                     tool_desc_cache=td_snap,
                     missing_tool_descs=missing_tool_descs,
                 )
@@ -1057,7 +1211,7 @@ class MitmPipeline:
                     )
 
             reloc_res = {"relocated": False, "removed_chars": 0, "tags": []}
-            if not codex_incremental and self.relocate_dynamic_sys_tags and not self._strip_disabled_reason:
+            if not codex_incremental and eff_reloc and not self._strip_disabled_reason:
                 reloc_res = relocate_dynamic_system_blocks(wrapper, contents, relocate_to_tail=False)
                 if reloc_res["relocated"]:
                     self._debug_req(
@@ -1069,11 +1223,11 @@ class MitmPipeline:
         system_pinned_restored = False
         if not codex_incremental and not is_helper and not is_checkpoint and self.pin_system_instruction:
             strip_sig = [
-                sorted(self.disabled_prompt_components),
-                bool(self.minify_tool_schemas),
-                bool(self.compact_manifests),
-                int(self.tool_desc_max_chars),
-                bool(self.relocate_dynamic_sys_tags),
+                sorted(eff_disabled),
+                bool(eff_minify),
+                bool(eff_compact_manifests),
+                int(eff_td_max),
+                bool(eff_reloc),
             ]
             pin_store = self.codex_pinned_system_store if codex_meta is not None else self.pinned_system_store
             pin_res = pin_store.reconcile(wrapper, contents, strip_sig=strip_sig)
@@ -2153,6 +2307,7 @@ class MitmPipeline:
             cache_drop_reason=cache_drop_reason or None,
         )
         self._record_usage(entry)
+        self._maybe_trigger_collab_watchdog(entry)
         outcome.usage_entry = entry
         self._debug_req(
             method, host, path,

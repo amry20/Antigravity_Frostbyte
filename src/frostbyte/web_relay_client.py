@@ -1,0 +1,2069 @@
+"""Gemini Web direct HTTP/GraphQL relay client for FrostByte.
+
+Zero third-party dependencies (uses stdlib + system ``curl`` via ``-K -`` so
+cookies and XSRF tokens never appear on process command lines). Completely
+isolated from FrostByte's MITM proxy and summarizer pipeline.
+"""
+
+from __future__ import annotations
+
+import base64
+import codecs
+import hashlib
+import json
+import os
+import re
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from . import web_relay_cards, web_relay_store
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+ORIGIN = "https://gemini.google.com"
+DEFAULT_RPC_PREFIX = "/_/BardChatUi"
+DEFAULT_BL = "boq_gemini-web-uiserver_20261120.16_p0"
+DEFAULT_TIMEZONE = "UTC"
+GQL_SUB_SIGNATURE = "2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M="
+CLIENT_CAPABILITIES_IDS = [4, 33, 22, 6, 16, 19, 20, 38]
+
+CORE_LOGIN_COOKIES = (
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-1PSIDCC",
+)
+GOOGLE_SESSION_COOKIE_KEYS = (
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "SAPISID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "OSID",
+    "__Secure-OSID",
+)
+
+TERMINAL_PHASES = frozenset({
+    "COMPLETED",
+    "FAILED",
+    "STOPPED",
+    "HANDED_OFF",
+    "REQUIRES_CLIENT_ACTION",
+})
+XSRF_ERROR_TYPE_URL = "type.googleapis.com/fava.request.XsrfData"
+
+MODE_CATEGORY_SPECS: dict[str, tuple[str, int]] = {
+    "auto": ("MODE_CATEGORY_AUTO", 4),
+    "fast": ("MODE_CATEGORY_FAST", 1),
+    "fast-dynamic": ("MODE_CATEGORY_FAST_DYNAMIC_THINKING", 5),
+    "thinking": ("MODE_CATEGORY_THINKING", 2),
+    "pro": ("MODE_CATEGORY_PRO", 3),
+    "flash-lite": ("MODE_CATEGORY_FLASH_LITE", 6),
+    "flash-plus": ("MODE_CATEGORY_FLASH_PLUS", 7),
+    "ultra": ("MODE_CATEGORY_ULTRA", 8),
+}
+MODE_CATEGORY_ENUM_TO_INT: dict[str, int] = {
+    "MODE_CATEGORY_UNSPECIFIED": 0,
+    **{enum_name: proto_num for enum_name, proto_num in MODE_CATEGORY_SPECS.values()},
+}
+MODE_CATEGORY_INT_TO_ENUM: dict[int, str] = {
+    proto_num: enum_name for enum_name, proto_num in MODE_CATEGORY_ENUM_TO_INT.items()
+}
+
+EFFORT_SPECS: dict[str, tuple[str, int]] = {
+    "unspecified": ("THINKING_LEVEL_UNSPECIFIED", 0),
+    "auto": ("THINKING_LEVEL_UNSPECIFIED", 0),
+    "minimal": ("THINKING_LEVEL_MINIMAL", 1),
+    "min": ("THINKING_LEVEL_MINIMAL", 1),
+    "low": ("THINKING_LEVEL_LOW", 2),
+    "standard": ("THINKING_LEVEL_LOW", 2),
+    "medium": ("THINKING_LEVEL_MEDIUM", 3),
+    "med": ("THINKING_LEVEL_MEDIUM", 3),
+    "high": ("THINKING_LEVEL_HIGH", 4),
+    "extended": ("THINKING_LEVEL_HIGH", 4),
+    "max": ("THINKING_LEVEL_MAX", 5),
+    "xhigh": ("THINKING_LEVEL_MAX", 5),
+    "deep-think": ("THINKING_LEVEL_MAX", 5),
+}
+EFFORT_ENUM_TO_INT: dict[str, int] = {
+    enum_name: proto_num for enum_name, proto_num in EFFORT_SPECS.values()
+}
+
+_XSRF_LOCK = threading.Lock()
+_CURL_BIN = shutil.which("curl.exe") or shutil.which("curl") or "curl"
+_PS_COOKIE_ADD_RE = re.compile(
+    r'System\.Net\.Cookie\(\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']*)["\']',
+    re.I,
+)
+_CURL_COOKIE_RE = re.compile(
+    r"""(?:^|\s)(?:-H|--header)\s+(['"])[Cc]ookie\s*:\s*(.*?)\1|(?:-b|--cookie)\s+(['"])(.*?)\3""",
+    re.DOTALL,
+)
+
+
+def _get_origin() -> str:
+    override = (os.environ.get("FROSTBYTE_GEMINI_ORIGIN") or os.environ.get("AGX_ORIGIN") or "").strip().rstrip("/")
+    return override or ORIGIN
+
+
+def _get_proxy() -> str:
+    return (os.environ.get("FROSTBYTE_GEMINI_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+
+
+def normalize_rpc_prefix(raw_prefix: str) -> str:
+    cleaned = (raw_prefix or "").strip().rstrip("/")
+    if not cleaned or not cleaned.startswith("/") or "/_/BardChatUi" not in cleaned:
+        return DEFAULT_RPC_PREFIX
+    idx = cleaned.index("/_/BardChatUi")
+    return f"{cleaned[:idx]}/_/BardChatUi"
+
+
+def build_agent_page_url(authuser: str = "0", page_path: str = "/agent") -> str:
+    base = _get_origin()
+    clean_path = "/" + str(page_path or "/agent").strip().lstrip("/")
+    if clean_path not in ("/agent", "/app"):
+        clean_path = "/agent"
+    au = str(authuser or "0").strip()
+    if au and au != "0" and au.isdigit():
+        return f"{base}/u/{au}{clean_path}"
+    return f"{base}{clean_path}"
+
+
+def build_rpc_endpoints(rpc_prefix: str = DEFAULT_RPC_PREFIX) -> dict[str, str]:
+    base = _get_origin()
+    pref = normalize_rpc_prefix(rpc_prefix)
+    return {
+        "xsrf_url": f"{base}{pref}/graphql/xsrfToken",
+        "gql_sub_url": f"{base}{pref}/graphql/executeSubscription",
+        "stream_generate_url": f"{base}{pref}/data/assistant.lamda.BardFrontendService/StreamGenerate",
+        "batchexecute_url": f"{base}{pref}/data/batchexecute",
+    }
+
+
+def _sanitize_cookie_str(raw: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", raw or "").strip()
+    cleaned = re.sub(r"^[Cc]ookie\s*:\s*", "", cleaned).strip()
+    pairs: list[str] = []
+    seen: dict[str, int] = {}
+    for chunk in cleaned.split(";"):
+        part = chunk.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if not key or not val or any(ch.isspace() for ch in key):
+            continue
+        entry = f"{key}={val}"
+        if key in seen:
+            pairs[seen[key]] = entry
+        else:
+            seen[key] = len(pairs)
+            pairs.append(entry)
+    return "; ".join(pairs)
+
+
+def parse_cookie_input(raw: str) -> str:
+    """Parse cookie header, Copy-as-cURL, PowerShell WebRequestSession, or DevTools TSV."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Empty cookie input.")
+
+    # 1. Copy as cURL (-H 'cookie: ...' / -b '...')
+    if text.lstrip().lower().startswith("curl "):
+        merged: list[str] = []
+        for m in _CURL_COOKIE_RE.finditer(text):
+            val = m.group(2) if m.group(2) is not None else (m.group(4) or "")
+            if val:
+                merged.append(val)
+        if merged:
+            res = _sanitize_cookie_str("; ".join(merged))
+            if res:
+                return res
+
+    # 2. PowerShell Invoke-WebRequest cookies
+    ps_matches = _PS_COOKIE_ADD_RE.findall(text)
+    if ps_matches:
+        res = _sanitize_cookie_str("; ".join(f"{k}={v}" for k, v in ps_matches))
+        if res:
+            return res
+
+    # 3. DevTools Application -> Cookies TSV (Name\tValue\tDomain...)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if lines and all("\t" in ln for ln in lines):
+        tsv_pairs: list[str] = []
+        for ln in lines:
+            cols = ln.split("\t")
+            if len(cols) >= 2:
+                k, v = cols[0].strip(), cols[1].strip()
+                if k.rstrip(":").lower() == "cookie" and "=" in v:
+                    return _sanitize_cookie_str(v)
+                if k and v and "=" not in k:
+                    tsv_pairs.append(f"{k}={v}")
+        if tsv_pairs:
+            res = _sanitize_cookie_str("; ".join(tsv_pairs))
+            if res:
+                return res
+
+    # 4. Request Headers block (cookie: ... or cookie\n...)
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if re.match(r"^cookie\s*:\s*.+", stripped, re.I):
+            res = _sanitize_cookie_str(stripped)
+            if res:
+                return res
+        if stripped.rstrip(":").lower() == "cookie" and idx + 1 < len(lines):
+            res = _sanitize_cookie_str(lines[idx + 1])
+            if res:
+                return res
+
+    if re.match(r"^(?:https?://|agx\b|export\s+|source\s+|cd\s+|ls\b|python3?\b)", text, re.I):
+        raise ValueError("Input looks like a URL or shell command rather than a Cookie string.")
+
+    joined = " ".join(ln.strip() for ln in lines)
+    res = _sanitize_cookie_str(joined)
+    if not res:
+        raise ValueError("No valid key=value cookie pairs found.")
+    return res
+
+
+def cookie_to_dict(cookie_str: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for chunk in (cookie_str or "").split(";"):
+        part = chunk.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip()
+        if key:
+            out[key] = v.strip()
+    return out
+
+
+def has_google_session_cookie(cookies: dict[str, str]) -> bool:
+    return any(bool(cookies.get(k)) for k in GOOGLE_SESSION_COOKIE_KEYS)
+
+
+def check_cookie_health(cookies: dict[str, str]) -> dict[str, Any]:
+    missing_core = [k for k in CORE_LOGIN_COOKIES if not cookies.get(k)]
+    has_1p = bool(cookies.get("__Secure-1PSID"))
+    has_3p = bool(cookies.get("__Secure-3PSID"))
+    has_ts = bool(cookies.get("__Secure-1PSIDTS") or cookies.get("__Secure-3PSIDTS"))
+    has_cc = bool(cookies.get("__Secure-1PSIDCC") or cookies.get("__Secure-3PSIDCC"))
+    sapisid_src = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID") or cookies.get("__Secure-1PAPISID") or ""
+    return {
+        "cookie_count": len(cookies),
+        "has_session_cookie": has_google_session_cookie(cookies),
+        "has_1psid": has_1p,
+        "has_3psid": has_3p,
+        "has_psidts": has_ts,
+        "has_psidcc": has_cc,
+        "has_sapisid": bool(sapisid_src),
+        "signing_ok": bool(sapisid_src) and (has_1p or has_3p),
+        "missing_core": missing_core,
+        "core_ok": has_1p and has_3p and has_ts and has_cc,
+    }
+
+
+def compute_sapisidhash(cookies: dict[str, str], origin: str = "") -> str:
+    eff_origin = (origin or _get_origin()).rstrip("/")
+    ts = int(time.time())
+    parts: list[str] = []
+    for key, prefix in (
+        ("SAPISID", "SAPISIDHASH"),
+        ("__Secure-1PAPISID", "SAPISID1PHASH"),
+        ("__Secure-3PAPISID", "SAPISID3PHASH"),
+    ):
+        val = cookies.get(key)
+        if not val and key == "SAPISID":
+            val = cookies.get("__Secure-3PAPISID") or cookies.get("__Secure-1PAPISID") or ""
+        if val:
+            digest = hashlib.sha1(f"{ts} {val} {eff_origin}".encode("utf-8")).hexdigest()
+            parts.append(f"{prefix} {ts}_{digest}")
+    return " ".join(parts)
+
+
+def encode_varint(n: int) -> bytes:
+    if n < 0:
+        n &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | 0x80 if n else byte)
+        if not n:
+            break
+    return bytes(out)
+
+
+def pv(field_num: int, val: int) -> bytes:
+    return encode_varint((field_num << 3) | 0) + encode_varint(val)
+
+
+def pb(field_num: int, data: bytes) -> bytes:
+    return encode_varint((field_num << 3) | 2) + encode_varint(len(data)) + data
+
+
+def ps(field_num: int, text: str) -> bytes:
+    return pb(field_num, text.encode("utf-8"))
+
+
+def pp(field_num: int, values: list[int]) -> bytes:
+    return pb(field_num, b"".join(encode_varint(v) for v in values))
+
+
+def build_ext_525001261(
+    bl: str,
+    locale: str = "en-US",
+    timezone: str = DEFAULT_TIMEZONE,
+    mode_category_num: int = 1,
+    thinking_level_num: int = 0,
+    mode_id: str = "",
+    routing_variant_id: str = "",
+) -> str:
+    raw = bytearray()
+    if mode_id:
+        raw += ps(3, mode_id)
+    if routing_variant_id:
+        raw += ps(6, routing_variant_id)
+    raw += ps(8, locale or "en-US")
+    raw += pp(9, list(CLIENT_CAPABILITIES_IDS))
+    if mode_category_num > 0:
+        raw += pv(15, mode_category_num)
+    if thinking_level_num > 0:
+        raw += pv(16, thinking_level_num)
+    raw += ps(17, str(uuid.uuid4()))
+    raw += pb(18, ps(1, bl))
+    if timezone:
+        raw += ps(19, timezone)
+    return base64.b64encode(bytes(raw)).decode("ascii")
+
+
+def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path:
+    fpath = dir_path / filename
+    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return fpath
+
+
+def _format_curl_config(
+    *,
+    url: str,
+    method: str = "GET",
+    headers: list[str] | None = None,
+    body_path: str = "",
+    timeout: int = 30,
+    connect_timeout: int = 15,
+    follow_redirects: bool = False,
+    max_redirs: int = 5,
+    write_out: str = "",
+    proxy: str = "",
+) -> str:
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    lines = [
+        "silent",
+        "show-error",
+        f'url = "{_esc(url)}"',
+        f'request = "{_esc(method.upper())}"',
+        f'user-agent = "{_esc(USER_AGENT)}"',
+        f"connect-timeout = {max(1, int(connect_timeout))}",
+        f"max-time = {max(1, int(timeout))}",
+    ]
+    if proxy:
+        lines.append(f'proxy = "{_esc(proxy)}"')
+    if follow_redirects:
+        lines.append("location")
+        lines.append(f"max-redirs = {max(1, int(max_redirs))}")
+    for hdr in headers or []:
+        if hdr and "\n" not in hdr and "\r" not in hdr:
+            lines.append(f'header = "{_esc(hdr)}"')
+    if body_path:
+        lines.append(f'data-binary = "@{_esc(body_path)}"')
+    if write_out:
+        lines.append(f'write-out = "{_esc(write_out)}"')
+    return "\n".join(lines) + "\n"
+
+
+def run_curl_request(
+    *,
+    url: str,
+    method: str = "GET",
+    headers: list[str] | None = None,
+    body: str | bytes | None = None,
+    timeout: int = 30,
+    follow_redirects: bool = False,
+    max_redirs: int = 5,
+    with_meta: bool = True,
+) -> tuple[str, str, str]:
+    """Execute an HTTP request via ``curl -K -``, returning ``(status, effective_url, body)``."""
+    status_marker = "__FB_STATUS__:"
+    url_marker = "__FB_URL__:"
+    write_out = f"{status_marker}%{{http_code}}{url_marker}%{{url_effective}}" if with_meta else ""
+    conn_to = min(15, max(1, int(timeout)))
+
+    with tempfile.TemporaryDirectory(prefix="fb_web_") as tmpdir:
+        body_path = ""
+        if body is not None:
+            raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
+            body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
+        cfg_text = _format_curl_config(
+            url=url,
+            method=method,
+            headers=headers,
+            body_path=body_path,
+            timeout=timeout,
+            connect_timeout=conn_to,
+            follow_redirects=follow_redirects,
+            max_redirs=max_redirs,
+            write_out=write_out,
+            proxy=_get_proxy(),
+        )
+        proc = subprocess.run(
+            [_CURL_BIN, "-K", "-"],
+            input=cfg_text.encode("utf-8"),
+            capture_output=True,
+            timeout=max(5, int(timeout) + 5),
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"curl request failed ({url}): {err}")
+
+        raw_out = proc.stdout.decode("utf-8", errors="replace")
+        if not with_meta:
+            return "", url, raw_out
+        if status_marker not in raw_out:
+            return "", url, raw_out
+        body_part, _, meta_part = raw_out.rpartition(status_marker)
+        status_code, _, eff_url = meta_part.partition(url_marker)
+        return status_code.strip(), eff_url.strip() or url, body_part
+
+
+def strip_xssi_prefix(text: str) -> str:
+    cleaned = (text or "").lstrip()
+    if cleaned.startswith(")]}'"):
+        nl = cleaned.find("\n")
+        return cleaned[nl + 1 :] if nl != -1 else ""
+    return text or ""
+
+
+def parse_wiz_global_data(html: str) -> dict[str, Any]:
+    match = re.search(r"window\.WIZ_global_data\s*=\s*", html)
+    if not match:
+        raise ValueError("window.WIZ_global_data not found in Gemini page HTML.")
+    decoder = json.JSONDecoder()
+    obj, _ = decoder.raw_decode(html, match.end())
+    if not isinstance(obj, dict):
+        raise ValueError("window.WIZ_global_data is not a JSON object.")
+    return obj
+
+
+def fetch_graphql_xsrf(
+    cookie_str: str,
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    timeout: int = 20,
+) -> tuple[str, str]:
+    xsrf_url = build_rpc_endpoints(rpc_prefix)["xsrf_url"]
+    headers = ["Accept: text/plain"]
+    if cookie_str:
+        headers.append(f"Cookie: {cookie_str}")
+    status, _, body = run_curl_request(
+        url=xsrf_url,
+        method="GET",
+        headers=headers,
+        timeout=timeout,
+    )
+    token = body.strip()
+    if status != "200" or not token or token.startswith("<") or "\n" in token or "\r" in token or len(token) > 512:
+        raise RuntimeError(f"Invalid GraphQL XSRF response (HTTP {status}).")
+    return status, token
+
+
+def call_batchexecute(
+    *,
+    rpc_id: str,
+    inner_payload: str,
+    cookie_str: str,
+    bl: str = DEFAULT_BL,
+    f_sid: str = "",
+    snlm0e: str = "",
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    source_path: str = "/app",
+    timeout: int = 25,
+) -> tuple[str, list[Any]]:
+    ep = build_rpc_endpoints(rpc_prefix)["batchexecute_url"]
+    params: dict[str, str] = {
+        "rpcids": rpc_id,
+        "source-path": source_path,
+        "bl": bl or DEFAULT_BL,
+        "_reqid": str(int(time.time() * 1000) % 1000000),
+        "rt": "c",
+    }
+    if f_sid:
+        params["f.sid"] = f_sid
+    url = f"{ep}?{urllib.parse.urlencode(params)}"
+    f_req = json.dumps([[[rpc_id, inner_payload, None, "generic"]]], separators=(",", ":"))
+    form_fields: dict[str, str] = {"f.req": f_req}
+    if snlm0e:
+        form_fields["at"] = snlm0e
+    body = urllib.parse.urlencode(form_fields)
+
+    eff_origin = _get_origin()
+    headers = [
+        f"Origin: {eff_origin}",
+        f"Referer: {eff_origin}/",
+        "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
+        "X-Same-Domain: 1",
+    ]
+    if cookie_str:
+        headers.append(f"Cookie: {cookie_str}")
+    status, _, raw_resp = run_curl_request(
+        url=url,
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout=timeout,
+    )
+    cleaned = strip_xssi_prefix(raw_resp)
+    entries: list[Any] = []
+    decoder = json.JSONDecoder()
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s or s.isdigit():
+            continue
+        idx = 0
+        while idx < len(s):
+            while idx < len(s) and s[idx] in " \t":
+                idx += 1
+            if idx >= len(s):
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(s, idx)
+            except json.JSONDecodeError:
+                break
+            if isinstance(obj, list):
+                for elem in obj:
+                    if isinstance(elem, list):
+                        entries.append(elem)
+            idx = end_idx
+    return status, entries
+
+
+def _looks_like_model_entry(item: Any) -> bool:
+    return (
+        isinstance(item, list)
+        and len(item) >= 2
+        and isinstance(item[0], str)
+        and bool(item[0].strip())
+        and isinstance(item[1], str)
+        and bool(item[1].strip())
+    )
+
+
+def _find_model_lists(parsed: Any) -> list[list[Any]]:
+    candidates: list[list[Any]] = []
+    if not isinstance(parsed, list):
+        return candidates
+    # Legacy shape: parsed itself or parsed[0] is a flat list of model entries
+    if parsed and all(_looks_like_model_entry(x) for x in parsed if isinstance(x, list)):
+        if any(_looks_like_model_entry(x) for x in parsed):
+            candidates.append(parsed)
+    for elem in parsed:
+        if isinstance(elem, list) and elem and any(_looks_like_model_entry(x) for x in elem):
+            candidates.append(elem)
+    return candidates
+
+
+def _parse_models_payload(raw_list: Any) -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    if not isinstance(raw_list, list):
+        return models
+    for item in raw_list:
+        if not _looks_like_model_entry(item):
+            continue
+        mid = item[0].strip()
+        name = item[1].strip()
+        disp = ""
+        if len(item) > 19 and isinstance(item[19], str) and item[19].strip():
+            disp = item[19].strip()
+        elif len(item) > 2 and isinstance(item[2], str) and item[2].strip():
+            disp = item[2].strip()
+        if len(item) > 11 and isinstance(item[11], str) and item[11].strip():
+            desc = item[11].strip()
+        elif len(item) > 2 and isinstance(item[2], str):
+            desc = item[2].strip()
+        else:
+            desc = ""
+
+        if len(item) > 17 and isinstance(item[17], int):
+            cat_num = item[17]
+        elif len(item) > 3 and isinstance(item[3], int):
+            cat_num = item[3]
+        else:
+            cat_num = 0
+
+        if name.lower() == "auto":
+            cat_enum = "MODE_CATEGORY_AUTO"
+            cat_num = MODE_CATEGORY_ENUM_TO_INT.get(cat_enum, 4)
+        else:
+            cat_enum = MODE_CATEGORY_INT_TO_ENUM.get(cat_num, "")
+        label = disp or name or mid
+        models.append(
+            {
+                "id": mid,
+                "name": name or label,
+                "label": label,
+                "description": desc,
+                "mode_category_num": cat_num,
+                "mode_category": cat_enum,
+                "is_default": name.lower() == "auto",
+            }
+        )
+    return models
+
+
+def fetch_available_models(
+    *,
+    cookie_str: str,
+    bl: str = DEFAULT_BL,
+    f_sid: str = "",
+    snlm0e: str = "",
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    source_path: str = "/app",
+    timeout: int = 20,
+) -> list[dict[str, Any]]:
+    status, entries = call_batchexecute(
+        rpc_id="otAQ7b",
+        inner_payload="[]",
+        cookie_str=cookie_str,
+        bl=bl,
+        f_sid=f_sid,
+        snlm0e=snlm0e,
+        rpc_prefix=rpc_prefix,
+        source_path=source_path,
+        timeout=timeout,
+    )
+    if status != "200":
+        return []
+    for entry in entries:
+        if len(entry) >= 3 and entry[0] == "wrb.fr" and entry[1] == "otAQ7b" and isinstance(entry[2], str):
+            try:
+                parsed = json.loads(entry[2])
+            except json.JSONDecodeError:
+                continue
+            for candidate in _find_model_lists(parsed):
+                models = _parse_models_payload(candidate)
+                if models:
+                    return models
+    return []
+
+
+def fetch_conversation_turns(
+    cid: str,
+    state: dict[str, Any],
+    cookie_str: str,
+    limit: int = 5,
+    timeout: int = 20,
+) -> list[dict[str, Any]]:
+    if not cid or not cookie_str:
+        return []
+    payload = json.dumps([cid, max(1, int(limit)), None, 1, [0], [4], None, 1], separators=(",", ":"))
+    status, entries = call_batchexecute(
+        rpc_id="hNvQHb",
+        inner_payload=payload,
+        cookie_str=cookie_str,
+        bl=str(state.get("bl") or DEFAULT_BL),
+        f_sid=str(state.get("f_sid") or ""),
+        snlm0e=str(state.get("snlm0e") or ""),
+        rpc_prefix=normalize_rpc_prefix(str(state.get("rpc_prefix") or DEFAULT_RPC_PREFIX)),
+        source_path=f"/app/{cid}",
+        timeout=timeout,
+    )
+    if status != "200":
+        return []
+    for entry in entries:
+        if len(entry) >= 3 and entry[0] == "wrb.fr" and entry[1] == "hNvQHb" and isinstance(entry[2], str):
+            try:
+                parsed = json.loads(entry[2])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                return web_relay_cards.parse_hnvqhb_turns(parsed[0], cid=cid)
+    return []
+
+
+def sync_session(
+    cookie_str: str | None = None,
+    *,
+    allow_unauth: bool = False,
+    authuser: str = "0",
+    base_dir: Path | str | None = None,
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Fetch Gemini page WIZ_global_data, GraphQL XSRF, and available models, and persist state."""
+    eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir)).strip()
+    if not eff_cookie and not allow_unauth:
+        raise RuntimeError("No Gemini cookie configured. Call fb_web_login with cookie first.")
+
+    cookies = cookie_to_dict(eff_cookie)
+    health = check_cookie_health(cookies)
+    prev = web_relay_store.load_state(base_dir)
+
+    html = ""
+    eff_url = ""
+    status = ""
+    req_headers = [f"Cookie: {eff_cookie}"] if eff_cookie else []
+    for path in ("/agent", "/app"):
+        url = build_agent_page_url(authuser=authuser, page_path=path)
+        st, eu, body = run_curl_request(
+            url=url,
+            method="GET",
+            headers=req_headers,
+            follow_redirects=True,
+            max_redirs=5,
+            timeout=timeout,
+        )
+        if st == "200" and "window.WIZ_global_data" in body:
+            status, eff_url, html = st, eu, body
+            break
+    if not html:
+        raise RuntimeError(f"Failed to load Gemini web page (HTTP {status or 'unknown'}). Check cookie or proxy.")
+
+    wiz = parse_wiz_global_data(html)
+    logged_in = bool(wiz.get("oPEP7c")) or bool(wiz.get("SNlM0e"))
+    if not allow_unauth and not logged_in:
+        raise RuntimeError("Gemini session is not logged in (missing SNlM0e / oPEP7c). Refresh your cookie.")
+
+    bl = str(wiz.get("cfb2h") or prev.get("bl") or DEFAULT_BL)
+    f_sid = str(wiz.get("FdrFJe") or "")
+    snlm0e = str(wiz.get("SNlM0e") or "")
+    rpc_prefix = normalize_rpc_prefix(str(wiz.get("eptZe") or wiz.get("Im6cmf") or DEFAULT_RPC_PREFIX))
+
+    _, graphql_xsrf = fetch_graphql_xsrf(cookie_str=eff_cookie, rpc_prefix=rpc_prefix, timeout=20)
+    models = fetch_available_models(
+        cookie_str=eff_cookie,
+        bl=bl,
+        f_sid=f_sid,
+        snlm0e=snlm0e,
+        rpc_prefix=rpc_prefix,
+        timeout=20,
+    )
+
+    locale_m = re.search(r'<html[^>]*\blang=["\']([A-Za-z0-9_-]{2,16})["\']', html, re.I)
+    acct_locale = locale_m.group(1) if locale_m else str(prev.get("account_locale") or "en-US")
+
+    new_state: dict[str, Any] = {
+        **prev,
+        "origin": _get_origin(),
+        "effective_url": eff_url,
+        "logged_in": logged_in,
+        "account_email": str(wiz.get("oPEP7c") or ""),
+        "account_locale": acct_locale,
+        "bl": bl,
+        "f_sid": f_sid,
+        "snlm0e": snlm0e,
+        "rpc_prefix": rpc_prefix,
+        "graphql_xsrf": graphql_xsrf,
+        "gql_sub_unavailable": False,
+        "available_models": models,
+        "cookie_health": health,
+        "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    web_relay_store.save_state(new_state, base_dir=base_dir)
+    return new_state
+
+
+def model_short_aliases(rec: dict[str, Any]) -> list[str]:
+    aliases: list[str] = []
+    name = str(rec.get("name") or "").strip()
+    label = str(rec.get("label") or "").strip()
+    cat = str(rec.get("mode_category") or "").strip()
+    for candidate in (label, name):
+        if candidate:
+            hyphen = re.sub(r"[\s_]+", "-", candidate.lower())
+            if hyphen and hyphen not in aliases:
+                aliases.append(hyphen)
+    for alias, (enum_name, _) in MODE_CATEGORY_SPECS.items():
+        if enum_name == cat and alias not in aliases:
+            aliases.append(alias)
+            break
+    return aliases
+
+
+def pick_best_account_model(state: dict[str, Any] | None = None) -> tuple[str, str]:
+    st = state if isinstance(state, dict) else {}
+    avail = st.get("available_models")
+    if not isinstance(avail, list) or not avail:
+        return "auto", "auto"
+    tier_order = (
+        ("MODE_CATEGORY_ULTRA", "ultra", "max"),
+        ("MODE_CATEGORY_PRO", "pro", "max"),
+        ("MODE_CATEGORY_THINKING", "thinking", "high"),
+        ("MODE_CATEGORY_FAST_DYNAMIC_THINKING", "fast-dynamic", "high"),
+        ("MODE_CATEGORY_FLASH_PLUS", "flash-plus", "auto"),
+        ("MODE_CATEGORY_FAST", "fast", "auto"),
+        ("MODE_CATEGORY_FLASH_LITE", "flash-lite", "auto"),
+        ("MODE_CATEGORY_AUTO", "auto", "auto"),
+    )
+    for cat_enum, fallback_alias, rec_effort in tier_order:
+        for rec in avail:
+            if isinstance(rec, dict) and str(rec.get("mode_category") or "").strip() == cat_enum:
+                aliases = model_short_aliases(rec)
+                return (aliases[0] if aliases else fallback_alias), rec_effort
+    return "auto", "auto"
+
+
+def resolve_model_spec(
+    model_input: str | None,
+    mode_id_override: str | None,
+    state: dict[str, Any] | None = None,
+) -> tuple[str, int, str]:
+    st = state if isinstance(state, dict) else {}
+    avail = [m for m in (st.get("available_models") or []) if isinstance(m, dict)]
+    raw = (model_input or "").strip()
+    norm = re.sub(r"[\s_]+", "-", raw.lower())
+    override_id = (mode_id_override or "").strip()
+
+    if norm in ("", "auto", "best", "smart"):
+        if norm in ("best", "smart"):
+            best_alias, _ = pick_best_account_model(st)
+            if best_alias and best_alias not in ("best", "smart"):
+                return resolve_model_spec(best_alias, override_id, st)
+        cat_enum, cat_num = MODE_CATEGORY_SPECS["auto"]
+        return cat_enum, cat_num, override_id
+
+    if norm in MODE_CATEGORY_SPECS:
+        cat_enum, cat_num = MODE_CATEGORY_SPECS[norm]
+        matched_id = override_id
+        if not matched_id:
+            for rec in avail:
+                if rec.get("mode_category") == cat_enum and rec.get("id"):
+                    matched_id = str(rec["id"])
+                    break
+        return cat_enum, cat_num, matched_id
+
+    for rec in avail:
+        rid = str(rec.get("id") or "").strip()
+        rname = str(rec.get("name") or "").strip().lower()
+        aliases = model_short_aliases(rec)
+        if raw == rid or norm == rname or norm in aliases:
+            cat_enum = str(rec.get("mode_category") or "MODE_CATEGORY_UNSPECIFIED")
+            cat_num = MODE_CATEGORY_ENUM_TO_INT.get(cat_enum, 0)
+            return cat_enum, cat_num, override_id or rid
+
+    if re.fullmatch(r"[0-9a-f]{8,32}", raw, re.I):
+        return "MODE_CATEGORY_UNSPECIFIED", 0, override_id or raw
+    return "MODE_CATEGORY_AUTO", 4, override_id
+
+
+def resolve_effort_spec(effort_input: str | None) -> tuple[str, int]:
+    raw = (effort_input or "").strip()
+    if not raw:
+        return "THINKING_LEVEL_UNSPECIFIED", 0
+    lower_key = re.sub(r"[\s_]+", "-", raw.lower())
+    if lower_key in EFFORT_SPECS:
+        return EFFORT_SPECS[lower_key]
+    upper_key = raw.upper()
+    if upper_key in EFFORT_ENUM_TO_INT:
+        return upper_key, EFFORT_ENUM_TO_INT[upper_key]
+    raise ValueError(f"Unsupported effort level {raw!r}. Use auto/low/medium/high/max.")
+
+
+def build_graphql_payloads(
+    *,
+    prompt: str,
+    turn_id: str,
+    state: dict[str, Any],
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    dm: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    mode_cat_enum, mode_cat_num, resolved_mode_id = resolve_model_spec(model, mode_id, state)
+    eff_effort = (effort or "auto").strip()
+    if eff_effort.lower() in ("auto-best", "best"):
+        _, eff_effort = pick_best_account_model(state)
+    thinking_enum, thinking_num = resolve_effort_spec(eff_effort)
+
+    identifiers: dict[str, Any] = {}
+    if conversation_id:
+        identifiers["conversationId"] = conversation_id
+    if parent_request_id:
+        identifiers["parentRequestId"] = parent_request_id
+    if parent_response_id:
+        identifiers["parentResponseId"] = parent_response_id
+
+    req_obj: dict[str, Any] = {
+        "query": {"text": prompt, "isZeroStatePrompt": False},
+        "enableTokenStreaming": True,
+        "disableQuiz": False,
+        "clientCapabilities": ["AST", "MULTI_MODE_PICKER"],
+        "isAgentChat": True,
+        "clientTurnId": turn_id,
+        "identifiers": identifiers,
+        "userSelectedFeatureMode": "FEATURE_MODE_AGENT",
+    }
+    if resolved_mode_id:
+        req_obj["requestedModeId"] = resolved_mode_id
+    if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
+        req_obj["requestedModeCategory"] = mode_cat_enum
+    if thinking_enum and thinking_enum != "THINKING_LEVEL_UNSPECIFIED":
+        req_obj["requestedThinkingLevel"] = thinking_enum
+    if dm:
+        req_obj["isAgentDirectMessage"] = True
+
+    variables = {
+        "input": {"request": req_obj, "clientTurnId": turn_id},
+        "turnConnections": [],
+        "sidebarConnections": [],
+        "isAgentDirectMessage": bool(dm),
+    }
+    meta = {
+        "mode_cat_enum": mode_cat_enum,
+        "mode_cat_num": mode_cat_num,
+        "mode_id": resolved_mode_id,
+        "effort_input": eff_effort,
+        "thinking_enum": thinking_enum,
+        "thinking_num": thinking_num,
+    }
+    return req_obj, variables, meta
+
+
+class GraphQLArrayStreamParser:
+    """Incremental parser for chunked JSON arrays or objects."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._started = False
+        self._decoder = json.JSONDecoder()
+
+    def push(self, chunk: str) -> list[dict[str, Any]]:
+        if chunk:
+            self._buf += chunk
+        items: list[dict[str, Any]] = []
+        while True:
+            self._buf = self._buf.lstrip(" \t\r\n")
+            if not self._started:
+                if self._buf.startswith(")]}'"):
+                    nl = self._buf.find("\n")
+                    if nl == -1:
+                        break
+                    self._buf = self._buf[nl + 1 :].lstrip(" \t\r\n")
+                if self._buf.startswith("["):
+                    self._buf = self._buf[1:]
+                    self._started = True
+                elif self._buf.startswith("{"):
+                    self._started = True
+                else:
+                    break
+
+            self._buf = self._buf.lstrip(" \t\r\n,")
+            if not self._buf or self._buf.startswith("]"):
+                if self._buf.startswith("]"):
+                    self._buf = self._buf[1:]
+                    self._started = False
+                break
+            try:
+                obj, end_idx = self._decoder.raw_decode(self._buf)
+            except json.JSONDecodeError:
+                break
+            self._buf = self._buf[end_idx:]
+            if isinstance(obj, dict):
+                items.append(obj)
+            elif isinstance(obj, list):
+                items.extend(x for x in obj if isinstance(x, dict))
+        return items
+
+
+def _extract_ast_text(node: Any, parts: list[str]) -> None:
+    skip_keys = {
+        "__typename",
+        "id",
+        "responseId",
+        "requestId",
+        "conversationId",
+        "thinkingState",
+        "thoughtSteps",
+        "thoughtBlocks",
+        "thoughts",
+        "structuredThought",
+        "structuredThoughtSteps",
+        "remyModelThoughtSummary",
+        "modelThoughtSummary",
+    }
+    if isinstance(node, str):
+        if node.strip():
+            parts.append(node)
+        return
+    if isinstance(node, list):
+        for elem in node:
+            _extract_ast_text(elem, parts)
+        return
+    if isinstance(node, dict):
+        for direct_key in ("markdownResponse", "markdown", "displayText", "code", "text"):
+            val = node.get(direct_key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+                return
+        for k, v in node.items():
+            if k in skip_keys:
+                continue
+            if isinstance(v, (dict, list)):
+                _extract_ast_text(v, parts)
+
+
+def _extract_thought_texts(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        s = node.strip()
+        if s and s not in out:
+            out.append(s)
+        return
+    if isinstance(node, list):
+        for item in node:
+            _extract_thought_texts(item, out)
+        return
+    if isinstance(node, dict):
+        for key in ("thoughtHeader", "thoughtToolHeader", "toolThoughtHeader", "header", "title", "text", "summary"):
+            val = node.get(key)
+            if isinstance(val, str) and val.strip() and val.strip() not in out:
+                out.append(val.strip())
+            elif isinstance(val, (dict, list)):
+                _extract_thought_texts(val, out)
+        for k, v in node.items():
+            if k in ("__typename", "id"):
+                continue
+            if isinstance(v, (dict, list)):
+                _extract_thought_texts(v, out)
+
+
+def _extract_status_texts(node: Any, out: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _extract_status_texts(item, out)
+        return
+    if isinstance(node, dict):
+        for key in ("displayMessage", "statusMessage", "toolName", "message", "text", "title", "label"):
+            val = node.get(key)
+            if isinstance(val, str) and val.strip() and val.strip() not in out:
+                out.append(val.strip())
+        for k, v in node.items():
+            if k not in ("__typename", "id", "emoji", "remyModelThoughtSummary", "modelThoughtSummary"):
+                if isinstance(v, (dict, list)):
+                    _extract_status_texts(v, out)
+
+
+def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
+    snap: dict[str, Any] = {
+        "conversationId": "",
+        "requestId": "",
+        "responseId": "",
+        "phase": "",
+        "thoughts": [],
+        "status_updates": [],
+        "text": "",
+        "errors": [],
+        "modelAttributionName": "",
+        "resolvedModeCategory": "",
+    }
+    if isinstance(item.get("errors"), list):
+        snap["errors"].extend(e for e in item["errors"] if isinstance(e, dict))
+    if isinstance(item.get("error"), dict):
+        snap["errors"].append(item["error"])
+
+    data = item.get("data")
+    if not isinstance(data, dict):
+        return snap
+    gen = data.get("generate")
+    if not isinstance(gen, dict):
+        return snap
+
+    if isinstance(gen.get("phase"), str):
+        snap["phase"] = gen["phase"]
+    if isinstance(gen.get("error"), dict):
+        snap["errors"].append(gen["error"])
+    if isinstance(gen.get("conversationId"), str):
+        snap["conversationId"] = gen["conversationId"]
+    if isinstance(gen.get("requestId"), str):
+        snap["requestId"] = gen["requestId"]
+
+    conv = gen.get("conversation")
+    if isinstance(conv, dict):
+        cid = conv.get("conversationId") or conv.get("id")
+        if isinstance(cid, str) and cid and not snap["conversationId"]:
+            snap["conversationId"] = cid
+
+    turn = gen.get("turn")
+    if not isinstance(turn, dict):
+        return snap
+
+    cti = turn.get("currentTurnIdentifiers")
+    if isinstance(cti, dict):
+        snap["conversationId"] = str(cti.get("conversationId") or snap["conversationId"])
+        snap["requestId"] = str(cti.get("requestId") or snap["requestId"])
+        snap["responseId"] = str(cti.get("responseId") or snap["responseId"])
+
+    for key, snap_key in (("conversationId", "conversationId"), ("requestId", "requestId"), ("responseId", "responseId")):
+        if isinstance(turn.get(key), str) and turn[key] and not snap[snap_key]:
+            snap[snap_key] = turn[key]
+
+    resp = turn.get("response") if isinstance(turn.get("response"), dict) else turn
+    if not isinstance(resp, dict):
+        return snap
+
+    selected_id = resp.get("selectedResponseId")
+    if isinstance(selected_id, str) and selected_id:
+        snap["responseId"] = selected_id
+    elif isinstance(resp.get("responseId"), str) and resp["responseId"] and not snap["responseId"]:
+        snap["responseId"] = resp["responseId"]
+
+    if isinstance(resp.get("modelAttributionName"), str):
+        snap["modelAttributionName"] = resp["modelAttributionName"].strip()
+    if isinstance(resp.get("resolvedModeCategory"), str):
+        snap["resolvedModeCategory"] = resp["resolvedModeCategory"].strip()
+
+    mr_list = resp.get("modelResponses")
+    chosen: dict[str, Any] | None = None
+    if isinstance(mr_list, list) and mr_list:
+        for mr in mr_list:
+            if isinstance(mr, dict) and selected_id and mr.get("responseId") == selected_id:
+                chosen = mr
+                break
+        if chosen is None:
+            chosen = next((mr for mr in mr_list if isinstance(mr, dict)), None)
+
+    if chosen is not None:
+        if isinstance(chosen.get("responseId"), str) and chosen["responseId"] and not snap["responseId"]:
+            snap["responseId"] = chosen["responseId"]
+        if isinstance(chosen.get("modelAttributionName"), str) and chosen["modelAttributionName"].strip():
+            snap["modelAttributionName"] = chosen["modelAttributionName"].strip()
+
+        md_resp = chosen.get("markdownResponse")
+        if isinstance(md_resp, str) and md_resp:
+            snap["text"] = md_resp
+        else:
+            spr = chosen.get("structuredPrettyResponse")
+            if isinstance(spr, dict) and spr.get("constrainedChildren"):
+                parts: list[str] = []
+                _extract_ast_text(spr["constrainedChildren"], parts)
+                snap["text"] = "".join(parts)
+
+        for tkey in ("thinkingState", "thoughtSteps", "thoughtBlocks", "thoughts", "structuredThought", "structuredThoughtSteps"):
+            if chosen.get(tkey) is not None:
+                _extract_thought_texts(chosen[tkey], snap["thoughts"])
+
+    for skey in ("statusUpdates", "remyStatusUpdates", "toolStatusUpdates"):
+        if turn.get(skey) is not None:
+            _extract_status_texts(turn[skey], snap["status_updates"])
+    return snap
+
+
+def format_error_code(err: dict[str, Any]) -> str:
+    code = err.get("code")
+    if code is None and isinstance(err.get("details"), list):
+        for d in err["details"]:
+            if isinstance(d, dict) and isinstance(d.get("metadata"), dict) and d["metadata"].get("error_code"):
+                code = d["metadata"]["error_code"]
+                break
+    if isinstance(code, float) and code.is_integer():
+        return str(int(code))
+    return str(code or "")
+
+
+def error_hint_for_code(code_str: str) -> str:
+    if code_str in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
+        return "Authentication error or expired cookie. Re-run fb_web_login with a fresh cookie."
+    return ""
+
+
+def summarize_graphql_items(items: list[dict[str, Any]]) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "conversationId": "",
+        "requestId": "",
+        "responseId": "",
+        "phases": [],
+        "thoughts": [],
+        "status_updates": [],
+        "text": "",
+        "display_text": "",
+        "interactive_prompts": [],
+        "errors": [],
+        "modelAttributionName": "",
+        "resolvedModeCategory": "",
+    }
+    for item in items:
+        snap = extract_frame_snapshot(item)
+        for k in ("conversationId", "requestId", "responseId", "modelAttributionName", "resolvedModeCategory"):
+            if snap[k]:
+                summary[k] = snap[k]
+        if snap["phase"] and (not summary["phases"] or summary["phases"][-1] != snap["phase"]):
+            summary["phases"].append(snap["phase"])
+        for t in snap["thoughts"]:
+            if t not in summary["thoughts"]:
+                summary["thoughts"].append(t)
+        for s in snap["status_updates"]:
+            if s not in summary["status_updates"]:
+                summary["status_updates"].append(s)
+        if snap["text"]:
+            summary["text"] = snap["text"]
+        for err in snap["errors"]:
+            if err not in summary["errors"]:
+                summary["errors"].append(err)
+    return summary
+
+
+def _is_xsrf_400_frame(item: dict[str, Any]) -> bool:
+    err = item.get("error")
+    if not isinstance(err, dict):
+        return False
+    details = err.get("details")
+    if isinstance(details, list):
+        for detail in details:
+            if isinstance(detail, dict) and detail.get("@type") == XSRF_ERROR_TYPE_URL:
+                return True
+    msg = str(err.get("message") or "")
+    return bool(re.search(r"XsrfException|XSRF token", msg, re.I))
+
+
+def _is_xsrf_400_error(http_status: str, body_text: str) -> bool:
+    if http_status == "400" and re.search(r"XsrfException|XSRF token", body_text or "", re.I):
+        return True
+    for item in decode_json_stream_items(body_text):
+        if _is_xsrf_400_frame(item):
+            return True
+    return False
+
+
+def decode_json_stream_items(raw_text: str) -> list[dict[str, Any]]:
+    parser = GraphQLArrayStreamParser()
+    items = parser.push(raw_text)
+    if items:
+        return items
+    text = strip_xssi_prefix(raw_text).strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    out: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(text):
+        while idx < len(text) and text[idx] in " \t\r\n,[":
+            idx += 1
+        if idx >= len(text) or text[idx] == "]":
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            break
+        idx = end_idx
+        if isinstance(obj, dict):
+            out.append(obj)
+        elif isinstance(obj, list):
+            out.extend(x for x in obj if isinstance(x, dict))
+    return out
+
+
+class _Win32PipeSelector:
+    """Windows pipe readiness polling via PeekNamedPipe (avoids WSAENOTSOCK on pipes)."""
+
+    def __init__(self, fd: int) -> None:
+        import ctypes
+        import msvcrt
+
+        self._ctypes = ctypes
+        self._handle = msvcrt.get_osfhandle(fd)
+        self._peek = ctypes.windll.kernel32.PeekNamedPipe
+
+    def select(self, timeout: float | None = None) -> list[bool]:
+        budget = 0.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + budget
+        avail = self._ctypes.c_uint32(0)
+        while True:
+            ok = self._peek(self._handle, None, 0, None, self._ctypes.byref(avail), None)
+            if not ok or avail.value > 0:
+                return [True]
+            if timeout is not None and time.monotonic() >= deadline:
+                return []
+            time.sleep(0.02)
+
+    def close(self) -> None:
+        pass
+
+
+def _pipe_selector(fd: int) -> Any:
+    if sys.platform == "win32":
+        return _Win32PipeSelector(fd)
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    return sel
+
+
+def _extract_sg_thoughts(node: Any, out: list[str] | None = None) -> list[str]:
+    if out is None:
+        out = []
+    if isinstance(node, str):
+        s = node.strip()
+        if s and s not in out:
+            out.append(s)
+    elif isinstance(node, list):
+        # Each thought entry in cand[37] typically holds [full_markdown, [header, body], ...];
+        # prefer the leading combined string when present to avoid duplicate splits.
+        if node and isinstance(node[0], str) and node[0].strip():
+            s = node[0].strip()
+            if s not in out:
+                out.append(s)
+        else:
+            for child in node:
+                _extract_sg_thoughts(child, out)
+    return out
+
+
+class StreamGenerateStreamParser:
+    """Incremental parser for BardFrontendService/StreamGenerate (rt=c) responses."""
+
+    def __init__(self, marker: str = "__FB_HTTP_STATUS__:") -> None:
+        self._buf = ""
+        self._stripped_xssi = False
+        self._marker = marker
+        self._last_cid = ""
+        self._last_rid = ""
+        self._seen_content = False
+
+    def _parse_line(self, raw_line: str) -> list[dict[str, Any]]:
+        s = raw_line.strip()
+        if self._marker in s:
+            s = s.split(self._marker, 1)[0].strip()
+        if not s or s.isdigit():
+            return []
+        try:
+            arr = json.loads(s)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(arr, list):
+            return []
+
+        items: list[dict[str, Any]] = []
+        for entry in arr:
+            if not isinstance(entry, list) or not entry:
+                continue
+            tag = entry[0]
+            if tag == "wrb.fr":
+                if len(entry) >= 6 and entry[5]:
+                    err_raw = entry[5]
+                    err_code = err_raw[0] if isinstance(err_raw, list) and err_raw else err_raw
+                    err_msg = (
+                        f"StreamGenerate RPC error {format_error_code({'code': err_code})}"
+                        if isinstance(err_code, int)
+                        else f"StreamGenerate RPC error: {err_raw}"
+                    )
+                    items.append({"error": {"code": err_code, "message": err_msg}})
+                if len(entry) >= 3 and isinstance(entry[2], str) and entry[2].strip():
+                    try:
+                        payload = json.loads(entry[2])
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(payload, list):
+                        continue
+                    ids = payload[1] if len(payload) > 1 and isinstance(payload[1], list) else []
+                    cid = str(ids[0]) if len(ids) > 0 and isinstance(ids[0], str) else ""
+                    rid = str(ids[1]) if len(ids) > 1 and isinstance(ids[1], str) else ""
+                    if cid:
+                        self._last_cid = cid
+                    if rid:
+                        self._last_rid = rid
+
+                    cands = payload[4] if len(payload) > 4 and isinstance(payload[4], list) else []
+                    cand = cands[0] if cands and isinstance(cands[0], list) else []
+                    rcid = str(cand[0]) if cand and isinstance(cand[0], str) else ""
+                    text = ""
+                    if len(cand) > 1 and isinstance(cand[1], list) and cand[1]:
+                        parts = [p for p in cand[1] if isinstance(p, str)]
+                        text = "\n".join(parts)
+                    thoughts: list[str] = []
+                    if len(cand) > 37 and isinstance(cand[37], list):
+                        thoughts = _extract_sg_thoughts(cand[37])
+
+                    model_responses: list[dict[str, Any]] = []
+                    if rcid or text or thoughts:
+                        self._seen_content = True
+                        model_responses.append(
+                            {
+                                "responseId": rcid,
+                                "markdownResponse": text,
+                                "thinkingState": [{"thoughtHeader": t} for t in thoughts],
+                            }
+                        )
+                    if cid or rid or model_responses:
+                        items.append(
+                            {
+                                "data": {
+                                    "generate": {
+                                        "phase": "STREAMING",
+                                        "conversationId": cid or self._last_cid,
+                                        "requestId": rid or self._last_rid,
+                                        "turn": {
+                                            "response": {
+                                                "selectedResponseId": rcid,
+                                                "modelResponses": model_responses,
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        )
+            elif tag == "e" and self._seen_content:
+                items.append(
+                    {
+                        "data": {
+                            "generate": {
+                                "phase": "COMPLETED",
+                                "conversationId": self._last_cid,
+                                "requestId": self._last_rid,
+                            }
+                        }
+                    }
+                )
+        return items
+
+    def push(self, chunk: str) -> list[dict[str, Any]]:
+        if chunk:
+            self._buf += chunk
+        if not self._stripped_xssi:
+            stripped = self._buf.lstrip(" \t\r\n")
+            if stripped.startswith(")]}'"):
+                nl = stripped.find("\n")
+                if nl == -1:
+                    return []
+                self._buf = stripped[nl + 1 :]
+                self._stripped_xssi = True
+            elif len(stripped) > 4 or "\n" in self._buf:
+                self._stripped_xssi = True
+        items: list[dict[str, Any]] = []
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            items.extend(self._parse_line(line))
+        return items
+
+    def finish(self) -> list[dict[str, Any]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        return self._parse_line(rem)
+
+
+def decode_stream_generate_items(raw_text: str) -> list[dict[str, Any]]:
+    parser = StreamGenerateStreamParser()
+    items = parser.push(raw_text)
+    items.extend(parser.finish())
+    return items
+
+
+def _stream_http_raw_impl(
+    *,
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    parser: Any | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    marker = "__FB_HTTP_STATUS__:"
+    idle_timeout = max(1, int(timeout or 180))
+    conn_to = min(15, idle_timeout)
+    stream_parser = parser if parser is not None else GraphQLArrayStreamParser()
+
+    with tempfile.TemporaryDirectory(prefix="fb_stream_") as tmpdir:
+        body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.json", body.encode("utf-8")))
+        cfg_text = _format_curl_config(
+            url=url,
+            method="POST",
+            headers=headers,
+            body_path=body_path,
+            timeout=max(idle_timeout, 1200),
+            connect_timeout=conn_to,
+            write_out=f"{marker}%{{http_code}}",
+            proxy=_get_proxy(),
+        )
+        proc = subprocess.Popen(
+            [_CURL_BIN, "-N", "-K", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(cfg_text.encode("utf-8"))
+        proc.stdin.close()
+
+        stdout_fd = proc.stdout.fileno()
+        sel = _pipe_selector(stdout_fd)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        raw_chunks: list[str] = []
+        items: list[dict[str, Any]] = []
+        last_activity = time.monotonic()
+        timed_out = False
+        cancelled = False
+
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                remaining = idle_timeout - (time.monotonic() - last_activity)
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = sel.select(timeout=min(0.25, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk_bytes = os.read(stdout_fd, 4096)
+                if not chunk_bytes:
+                    break
+                last_activity = time.monotonic()
+                text_chunk = decoder.decode(chunk_bytes, final=False)
+                raw_chunks.append(text_chunk)
+                for it in stream_parser.push(text_chunk):
+                    items.append(it)
+                    if on_frame is not None and not _is_xsrf_400_frame(it):
+                        on_frame(extract_frame_snapshot(it), it)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                raw_chunks.append(tail)
+                for it in stream_parser.push(tail):
+                    items.append(it)
+                    if on_frame is not None and not _is_xsrf_400_frame(it):
+                        on_frame(extract_frame_snapshot(it), it)
+            if hasattr(stream_parser, "finish"):
+                for it in stream_parser.finish():
+                    items.append(it)
+                    if on_frame is not None and not _is_xsrf_400_frame(it):
+                        on_frame(extract_frame_snapshot(it), it)
+        finally:
+            sel.close()
+            if timed_out or cancelled:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+
+    full_raw = "".join(raw_chunks)
+    http_status = ""
+    body_text = full_raw
+    if marker in full_raw:
+        body_text, _, http_status = full_raw.rpartition(marker)
+        http_status = http_status.strip()
+    return http_status, body_text, items, timed_out, stderr_text, cancelled
+
+
+def _stream_http_raw_callback(
+    *,
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    return _stream_http_raw_impl(
+        url=url,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        on_frame=on_frame,
+        cancel_event=cancel_event,
+        parser=GraphQLArrayStreamParser(),
+    )
+
+
+def _stream_generate_http_callback(
+    *,
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    return _stream_http_raw_impl(
+        url=url,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        on_frame=on_frame,
+        cancel_event=cancel_event,
+        parser=StreamGenerateStreamParser(),
+    )
+
+
+def _refresh_xsrf_threadsafe(
+    cookie_str: str,
+    rpc_prefix: str,
+    failed_xsrf: str,
+    state: dict[str, Any],
+    base_dir: Path | str | None = None,
+) -> str:
+    with _XSRF_LOCK:
+        disk = web_relay_store.load_state(base_dir)
+        cur = str(disk.get("graphql_xsrf") or "")
+        if cur and cur != failed_xsrf:
+            state["graphql_xsrf"] = cur
+            return cur
+        try:
+            _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
+        except Exception:  # noqa: BLE001
+            return ""
+        if new_xsrf:
+            state["graphql_xsrf"] = new_xsrf
+            web_relay_store.update_state({"graphql_xsrf": new_xsrf}, base_dir=base_dir)
+        return new_xsrf
+
+
+def stream_gemini_turn(
+    *,
+    prompt: str,
+    state: dict[str, Any] | None = None,
+    cookie_str: str | None = None,
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    relay_id: str = "",
+    dm: bool = False,
+    timeout: int = 180,
+    allow_unauth: bool = False,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
+    local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir)
+    eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir)).strip()
+    if not eff_cookie and not allow_unauth:
+        raise RuntimeError("Not logged in to Gemini Web. Run fb_web_login first.")
+
+    if relay_id and not conversation_id:
+        rel = web_relay_store.load_relay(relay_id, base_dir)
+        conversation_id = str(rel.get("conversation_id") or "")
+        parent_request_id = parent_request_id or str(rel.get("parent_request_id") or "")
+        parent_response_id = parent_response_id or str(rel.get("parent_response_id") or "")
+
+    turn_id = str(uuid.uuid4())
+    _, variables, meta = build_graphql_payloads(
+        prompt=prompt,
+        turn_id=turn_id,
+        state=local_state,
+        model=model,
+        mode_id=mode_id,
+        effort=effort,
+        conversation_id=conversation_id,
+        parent_request_id=parent_request_id,
+        parent_response_id=parent_response_id,
+        dm=dm,
+    )
+
+    bl = str(local_state.get("bl") or DEFAULT_BL)
+    rpc_prefix = normalize_rpc_prefix(str(local_state.get("rpc_prefix") or DEFAULT_RPC_PREFIX))
+    eff_locale = str(local_state.get("account_locale") or "en-US")
+    body = json.dumps(
+        {"querySignature": GQL_SUB_SIGNATURE, "variables": variables},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    endpoints = build_rpc_endpoints(rpc_prefix)
+    gql_sub_url = endpoints["gql_sub_url"]
+    stream_generate_url = endpoints["stream_generate_url"]
+    ext_525001261 = build_ext_525001261(
+        bl=bl,
+        locale=eff_locale,
+        mode_category_num=meta["mode_cat_num"],
+        thinking_level_num=meta["thinking_num"],
+        mode_id=meta["mode_id"],
+    )
+
+    started = time.monotonic()
+    used_stream_generate = bool(local_state.get("gql_sub_unavailable"))
+    http_status = ""
+    body_text = ""
+    items: list[dict[str, Any]] = []
+    timed_out = False
+    stderr_text = ""
+    cancelled = False
+
+    if not used_stream_generate:
+        xsrf = str(local_state.get("graphql_xsrf") or "")
+        if not xsrf and eff_cookie and not allow_unauth:
+            xsrf = _refresh_xsrf_threadsafe(eff_cookie, rpc_prefix, "", local_state, base_dir=base_dir)
+
+        def _build_headers(token: str) -> list[str]:
+            eff_origin = _get_origin()
+            hdrs = [
+                f"Origin: {eff_origin}",
+                f"Referer: {eff_origin}/",
+                "Content-Type: application/json",
+                "Accept: application/json",
+                f"X-Framework-XSRF-Token: {token}",
+                f"x-goog-ext-525001261-bin: {ext_525001261}",
+            ]
+            if eff_cookie:
+                hdrs.append(f"Cookie: {eff_cookie}")
+            return hdrs
+
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+            url=gql_sub_url,
+            headers=_build_headers(xsrf),
+            body=body,
+            timeout=timeout,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+        )
+
+        if not cancelled and _is_xsrf_400_error(http_status, body_text) and eff_cookie:
+            new_xsrf = _refresh_xsrf_threadsafe(eff_cookie, rpc_prefix, xsrf, local_state, base_dir=base_dir)
+            if new_xsrf:
+                http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+                    url=gql_sub_url,
+                    headers=_build_headers(new_xsrf),
+                    body=body,
+                    timeout=timeout,
+                    on_frame=on_frame,
+                    cancel_event=cancel_event,
+                )
+
+        if not cancelled and not timed_out and http_status == "404":
+            used_stream_generate = True
+            local_state["gql_sub_unavailable"] = True
+            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+
+    if used_stream_generate and not cancelled:
+        if not str(local_state.get("snlm0e") or "") and eff_cookie and not allow_unauth:
+            refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
+            local_state.update(refreshed)
+            local_state["gql_sub_unavailable"] = True
+            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+
+        def _build_sg_request(st_cur: dict[str, Any]) -> tuple[str, list[str], str]:
+            eff_origin = _get_origin()
+            cur_bl = str(st_cur.get("bl") or bl or DEFAULT_BL)
+            cur_sid = str(st_cur.get("f_sid") or "")
+            cur_at = str(st_cur.get("snlm0e") or "")
+            cur_pref = normalize_rpc_prefix(str(st_cur.get("rpc_prefix") or rpc_prefix))
+            hl = (str(st_cur.get("account_locale") or "en").split("-")[0] or "en").strip()
+            reqid = str(int(time.time() * 1000) % 900000 + 100000)
+            sg_base = build_rpc_endpoints(cur_pref)["stream_generate_url"]
+            sg_url = (
+                f"{sg_base}?bl={urllib.parse.quote(cur_bl, safe='')}"
+                f"&f.sid={urllib.parse.quote(cur_sid, safe='')}"
+                f"&hl={urllib.parse.quote(hl, safe='')}&_reqid={reqid}&rt=c"
+            )
+            ctx: list[Any] | None = None
+            if conversation_id and parent_request_id and parent_response_id:
+                ctx = [conversation_id, parent_request_id, parent_response_id]
+            elif conversation_id and parent_request_id:
+                ctx = [conversation_id, parent_request_id]
+            inner_payload = json.dumps([[prompt], None, ctx], ensure_ascii=False, separators=(",", ":"))
+            f_req = json.dumps([None, inner_payload], ensure_ascii=False, separators=(",", ":"))
+            sg_body = urllib.parse.urlencode({"f.req": f_req, "at": cur_at})
+            sg_hdrs = [
+                "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
+                f"Origin: {eff_origin}",
+                f"Referer: {eff_origin}/app",
+            ]
+            if eff_cookie:
+                sg_hdrs.append(f"Cookie: {eff_cookie}")
+            if meta.get("mode_id"):
+                sg_hdrs.append(
+                    f"X-Goog-Ext-525001261-Jspb: {json.dumps([1, None, None, None, meta['mode_id']], separators=(',', ':'))}"
+                )
+            return sg_url, sg_hdrs, sg_body
+
+        sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+            url=sg_url,
+            headers=sg_hdrs,
+            body=sg_body,
+            timeout=timeout,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+        )
+        has_sg_auth_err = any(
+            isinstance(it, dict)
+            and isinstance(it.get("error"), dict)
+            and it["error"].get("code") in (13, 1037, 1052, 1067)
+            for it in items
+        )
+        if not cancelled and not timed_out and eff_cookie and (http_status in ("400", "401", "403") or has_sg_auth_err):
+            refreshed = sync_session(cookie_str=eff_cookie, base_dir=base_dir)
+            local_state.update(refreshed)
+            local_state["gql_sub_unavailable"] = True
+            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir)
+            sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
+            http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+                url=sg_url,
+                headers=sg_hdrs,
+                body=sg_body,
+                timeout=timeout,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+            )
+
+    if not items and body_text:
+        items = decode_stream_generate_items(body_text) if used_stream_generate else decode_json_stream_items(body_text)
+
+    summary = summarize_graphql_items(items) if items else {
+        "conversationId": conversation_id,
+        "requestId": "",
+        "responseId": "",
+        "phases": [],
+        "thoughts": [],
+        "status_updates": [],
+        "text": "",
+        "display_text": "",
+        "interactive_prompts": [],
+        "errors": [],
+        "modelAttributionName": "",
+        "resolvedModeCategory": "",
+    }
+    if not cancelled:
+        summary = web_relay_cards.hydrate_interactive_summary(
+            summary,
+            fetch_turns_fn=lambda cid, lim: fetch_conversation_turns(cid, local_state, eff_cookie, limit=lim),
+        )
+
+    elapsed = round(time.monotonic() - started, 3)
+    ok = (http_status == "200") and not timed_out and not cancelled and not summary.get("errors")
+
+    cid_out = str(summary.get("conversationId") or conversation_id)
+    req_out = str(summary.get("requestId") or "")
+    resp_out = str(summary.get("responseId") or "")
+    if cid_out and req_out and resp_out:
+        coords = {
+            "conversation_id": cid_out,
+            "parent_request_id": req_out,
+            "parent_response_id": resp_out,
+        }
+        web_relay_store.update_state({"last_conversation": coords}, base_dir=base_dir)
+        if relay_id:
+            web_relay_store.save_relay(relay_id, coords, base_dir=base_dir)
+
+    prompts = summary.get("interactive_prompts") or []
+    if cancelled:
+        status_label = "cancelled"
+    elif timed_out:
+        status_label = "timed_out"
+    elif web_relay_cards.has_blocking_prompt(prompts):
+        status_label = "requires_input"
+    elif ok:
+        status_label = "completed"
+    else:
+        status_label = "failed"
+
+    return {
+        "ok": ok,
+        "status": status_label,
+        "http_status": http_status,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "elapsed": elapsed,
+        "stderr": stderr_text,
+        "turn_id": turn_id,
+        "meta": meta,
+        "summary": summary,
+    }
+
+
+def _execute_task_worker(
+    task_id: str,
+    *,
+    prompt: str,
+    model: str | None,
+    mode_id: str | None,
+    effort: str | None,
+    conversation_id: str,
+    parent_request_id: str,
+    parent_response_id: str,
+    relay_id: str,
+    dm: bool,
+    timeout: int,
+    base_dir: Path | str | None,
+) -> None:
+    acc_thoughts: list[str] = []
+    acc_status: list[str] = []
+    acc_phases: list[str] = []
+    last_flush = 0.0
+
+    def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+        nonlocal last_flush
+        for t in snap.get("thoughts") or []:
+            if t not in acc_thoughts:
+                acc_thoughts.append(t)
+        for s in snap.get("status_updates") or []:
+            if s not in acc_status:
+                acc_status.append(s)
+        p = snap.get("phase") or ""
+        if p and (not acc_phases or acc_phases[-1] != p):
+            acc_phases.append(p)
+        now = time.monotonic()
+        if (now - last_flush) >= 0.4 or p in TERMINAL_PHASES:
+            last_flush = now
+            patch: dict[str, Any] = {
+                "phases": list(acc_phases),
+                "thoughts": list(acc_thoughts),
+                "status_updates": list(acc_status),
+            }
+            if snap.get("text"):
+                patch["text"] = snap["text"]
+                patch["display_text"] = web_relay_cards.extract_prompts_from_text(snap["text"])[0]
+            for k_src, k_dst in (("conversationId", "conversation_id"), ("requestId", "request_id"), ("responseId", "response_id")):
+                if snap.get(k_src):
+                    patch[k_dst] = snap[k_src]
+            web_relay_store.update_task(task_id, patch, base_dir=base_dir)
+
+    try:
+        res = stream_gemini_turn(
+            prompt=prompt,
+            model=model,
+            mode_id=mode_id,
+            effort=effort,
+            conversation_id=conversation_id,
+            parent_request_id=parent_request_id,
+            parent_response_id=parent_response_id,
+            relay_id=relay_id,
+            dm=dm,
+            timeout=timeout,
+            on_frame=_on_frame,
+            base_dir=base_dir,
+        )
+        summary = res["summary"]
+        web_relay_store.update_task(
+            task_id,
+            {
+                "status": res["status"],
+                "http_status": res["http_status"],
+                "timed_out": res["timed_out"],
+                "cancelled": res["cancelled"],
+                "elapsed": res["elapsed"],
+                "conversation_id": summary.get("conversationId") or conversation_id,
+                "request_id": summary.get("requestId") or "",
+                "response_id": summary.get("responseId") or "",
+                "model_display": summary.get("modelAttributionName") or res["meta"].get("mode_cat_enum") or "",
+                "phases": summary.get("phases") or acc_phases,
+                "thoughts": summary.get("thoughts") or acc_thoughts,
+                "status_updates": summary.get("status_updates") or acc_status,
+                "text": summary.get("text") or "",
+                "display_text": summary.get("display_text") or summary.get("text") or "",
+                "interactive_prompts": summary.get("interactive_prompts") or [],
+                "errors": summary.get("errors") or ([] if not res["stderr"] else [{"message": res["stderr"]}]),
+            },
+            base_dir=base_dir,
+        )
+    except Exception as exc:  # noqa: BLE001
+        web_relay_store.update_task(
+            task_id,
+            {
+                "status": "failed",
+                "errors": [{"message": str(exc)}],
+            },
+            base_dir=base_dir,
+        )
+
+
+def start_background_turn(
+    *,
+    prompt: str,
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    relay_id: str = "",
+    dm: bool = False,
+    timeout: int = 180,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create a persistent task record and spawn a background worker thread."""
+    if relay_id and not conversation_id:
+        rel = web_relay_store.load_relay(relay_id, base_dir)
+        conversation_id = str(rel.get("conversation_id") or "")
+        parent_request_id = parent_request_id or str(rel.get("parent_request_id") or "")
+        parent_response_id = parent_response_id or str(rel.get("parent_response_id") or "")
+
+    task = web_relay_store.create_task(
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        relay_id=relay_id,
+        conversation_id=conversation_id,
+        parent_request_id=parent_request_id,
+        parent_response_id=parent_response_id,
+        base_dir=base_dir,
+    )
+    tid = task["task_id"]
+    thread = threading.Thread(
+        target=_execute_task_worker,
+        kwargs={
+            "task_id": tid,
+            "prompt": prompt,
+            "model": model,
+            "mode_id": mode_id,
+            "effort": effort,
+            "conversation_id": conversation_id,
+            "parent_request_id": parent_request_id,
+            "parent_response_id": parent_response_id,
+            "relay_id": relay_id,
+            "dm": dm,
+            "timeout": timeout,
+            "base_dir": base_dir,
+        },
+        name=f"fb-web-{tid}",
+        daemon=True,
+    )
+    thread.start()
+    return task
+
+
+def wait_for_task(
+    task_id: str,
+    wait_seconds: float = 0.0,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Poll a task record up to ``wait_seconds`` until it leaves ``running``."""
+    deadline = time.monotonic() + max(0.0, min(float(wait_seconds), 60.0))
+    while True:
+        task = web_relay_store.load_task(task_id, base_dir=base_dir)
+        if task is None or task.get("status") != "running":
+            return task
+        if time.monotonic() >= deadline:
+            return task
+        time.sleep(0.15)

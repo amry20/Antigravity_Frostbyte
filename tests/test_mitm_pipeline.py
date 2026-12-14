@@ -220,3 +220,88 @@ def test_mitm_pipeline_records_rewrite_ms_session_id_and_rotates_logs(tmp_path: 
     assert res["causes"]["first_turn_of_model"] == 2
     assert res["causes"]["ttl_gap"] == 1
     assert res["causes"]["tail_rewrite"] == 0
+
+
+def test_defer_component_changes_preserves_running_session_prefix(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "shaping_config.json"
+    cfg_path.write_text(
+        json.dumps({"disabled_prompt_components": [], "defer_component_changes": True}),
+        encoding="utf-8",
+    )
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    def _make_payload(session_seed: str, messages: list[dict[str, object]]) -> str:
+        return json.dumps({
+            "model": "gemini-4-hydrogen",
+            "request": {
+                "systemInstruction": {
+                    "parts": [{"text": f"Core instructions.\nSession {session_seed}"}]
+                },
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {"name": "keep_tool", "description": "Keep me", "parameters": {"type": "OBJECT"}},
+                            {"name": "optional_tool", "description": "Optional tool desc", "parameters": {"type": "OBJECT"}},
+                        ]
+                    }
+                ],
+                "contents": messages,
+            },
+        })
+
+    # Turn 1 of Session A: optional_tool is active (may pass through unrewritten)
+    msg_a1 = [{"role": "user", "parts": [{"text": "Session seed A_UNIQUE_SEED_1: turn 1"}]}]
+    raw_a1 = _make_payload("A_UNIQUE_SEED_1", msg_a1)
+    out_a1 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=raw_a1,
+        )
+    )
+    assert "frostbyte_req" in out_a1.metadata
+    assert "optional_tool" in (out_a1.rewritten_text or raw_a1)
+
+    # Mutate shaping_config.json mid-session to disable optional_tool (bump mtime so _refresh_shaping_config reloads)
+    import os
+    import time
+    cfg_path.write_text(
+        json.dumps({"disabled_prompt_components": ["tool:optional_tool"], "defer_component_changes": True}),
+        encoding="utf-8",
+    )
+    future = time.time() + 5.0
+    os.utime(cfg_path, (future, future))
+
+    # Simulate proxy restart (new MitmPipeline instance) + Turn 2 of Session A:
+    # optional_tool must remain intact via persisted strip_pins.json
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    msg_a2 = msg_a1 + [
+        {"role": "model", "parts": [{"text": "ok"}]},
+        {"role": "user", "parts": [{"text": "turn 2"}]},
+    ]
+    raw_a2 = _make_payload("A_UNIQUE_SEED_1", msg_a2)
+    out_a2 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=raw_a2,
+        )
+    )
+    assert "frostbyte_req" in out_a2.metadata
+    assert "optional_tool" in (out_a2.rewritten_text or raw_a2)
+
+    # Turn 1 of new Session B: picks up disabled_prompt_components immediately
+    raw_b1 = _make_payload("B_UNIQUE_SEED_2", [{"role": "user", "parts": [{"text": "Session seed B_UNIQUE_SEED_2: turn 1"}]}])
+    out_b1 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=raw_b1,
+        )
+    )
+    assert "frostbyte_req" in out_b1.metadata
+    assert out_b1.rewritten_text is not None
+    assert "optional_tool" not in out_b1.rewritten_text

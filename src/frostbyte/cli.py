@@ -200,6 +200,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run FrostByte stdio JSON-RPC 2.0 MCP server")
 
+    p_wlogin = sub.add_parser("web-login", help="Open Chromium CDP browser to sign into Gemini Web Relay")
+    p_wlogin.add_argument("--authuser", default="0", help="Google authuser index (default: 0)")
+    p_wlogin.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds (default: 180)")
+
     return parser
 
 
@@ -456,10 +460,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             sys.stdout.write(f"Installed frostbyte plugin to {dest}\n")
             if not getattr(args, "no_mcp", False):
-                from .plugin_installer import install_mcp_config
+                from .plugin_installer import install_antigravity_pre_invocation_hook, install_mcp_config
 
                 mcp_path = install_mcp_config()
                 sys.stdout.write(f"Registered frostbyte MCP server in {mcp_path}\n")
+                hooks_cfg = install_antigravity_pre_invocation_hook(plugin_dir=dest)
+                sys.stdout.write(f"Registered frostbyte PreInvocation hook in {hooks_cfg}\n")
         if do_codex:
             res = install_codex_integration(enable_mcp=not getattr(args, "no_mcp", False))
             c_issues = validate_codex_integration(require_mcp=not getattr(args, "no_mcp", False))
@@ -720,6 +726,22 @@ def main(argv: list[str] | None = None) -> int:
         from .mcp_server import serve_stdio
 
         return serve_stdio(cfg)
+
+    if args.subcommand == "web-login":
+        from . import web_relay_cdp
+
+        rdir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (cfg.data_dir / "web_relay")
+        try:
+            res = web_relay_cdp.login_via_browser_blocking(
+                authuser=str(args.authuser or "0"),
+                timeout_seconds=float(args.timeout),
+                base_dir=rdir,
+            )
+        except FileNotFoundError as exc:
+            sys.stderr.write(f"frostbyte web-login: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("status") == "logged_in" else 1
 
     return 1
 

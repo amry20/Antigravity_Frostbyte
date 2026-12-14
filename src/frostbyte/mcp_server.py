@@ -13,6 +13,7 @@ from frostbyte.config import Config
 from frostbyte.composite_tools import apply_edits, batch_search, cap_utf8_bytes, read_slices
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.sandbox import execute_batch, execute_code
+from frostbyte import web_relay_cards, web_relay_client, web_relay_store
 
 
 _TOOLS = [
@@ -168,6 +169,83 @@ _TOOLS = [
             "required": ["queries"],
         },
     },
+    {
+        "name": "fb_web_login",
+        "description": "Import and verify a Gemini Web session cookie (raw header, Copy-as-cURL, PowerShell, or DevTools TSV) and sync XSRF/models.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cookie": {"type": "string", "description": "Cookie header, Copy-as-cURL, PowerShell, or TSV string"},
+                "cookie_file": {"type": "string", "description": "Optional path to a file containing cookie text"},
+                "authuser": {"type": "string", "description": "Optional Google account index (default '0')"},
+                "verify": {"type": "boolean", "description": "Sync with Gemini Web to verify session and fetch models (default true)"},
+            },
+        },
+    },
+    {
+        "name": "fb_web_models",
+        "description": "List available Gemini Web models from session cache or refresh live via otAQ7b.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {"type": "boolean", "description": "Fetch fresh model list from Gemini Web (default false)"},
+            },
+        },
+    },
+    {
+        "name": "fb_web_chat",
+        "description": "Send a chat turn to Gemini Web Relay (supports relay_id continuation, background tasks, and interactive cards).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Prompt text to send"},
+                "model": {"type": "string", "description": "Model alias or ID (auto, best, pro, thinking, ultra, fast)"},
+                "effort": {"type": "string", "description": "Thinking effort (auto, low, medium, high, max)"},
+                "relay_id": {"type": "string", "description": "Optional named relay slot to bind/continue conversation coordinates"},
+                "conversation_id": {"type": "string"},
+                "parent_request_id": {"type": "string"},
+                "parent_response_id": {"type": "string"},
+                "dm": {"type": "boolean"},
+                "background": {"type": "boolean", "description": "Return task_id immediately without waiting (default false)"},
+                "wait_seconds": {"type": "number", "description": "Seconds to wait before returning running task_id (default 25)"},
+                "timeout": {"type": "integer", "description": "Stream idle timeout in seconds (default 180)"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "fb_web_status",
+        "description": "Poll a Gemini Web Relay background task by task_id (or list recent tasks if omitted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task ID returned by fb_web_chat or fb_web_reply"},
+                "wait_seconds": {"type": "number", "description": "Optional seconds to wait for completion (max 25)"},
+            },
+        },
+    },
+    {
+        "name": "fb_web_reply",
+        "description": "Reply to a Gemini Web interactive questionnaire (151), action card (154), or conversation turn.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Optional task_id containing the interactive prompt & coordinates"},
+                "relay_id": {"type": "string"},
+                "conversation_id": {"type": "string"},
+                "parent_request_id": {"type": "string"},
+                "parent_response_id": {"type": "string"},
+                "answers": {"type": "array", "items": {"type": "string"}, "description": "Ordered answers for a questionnaire prompt"},
+                "choice": {"type": "string", "description": "Button label or value for an action_card prompt"},
+                "text": {"type": "string", "description": "Direct reply text"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "background": {"type": "boolean"},
+                "wait_seconds": {"type": "number"},
+                "timeout": {"type": "integer"},
+            },
+        },
+    },
 ]
 
 
@@ -184,6 +262,200 @@ def _opt_int(args: dict[str, Any], key: str, default: int, *, minimum: int, maxi
     else:
         num = int(val)
     return max(minimum, min(maximum, num))
+
+
+def _opt_float(args: dict[str, Any], key: str, default: float, *, minimum: float, maximum: float) -> float:
+    val = args.get(key)
+    if val is None or val == "":
+        num = default
+    elif isinstance(val, bool):
+        raise ValueError(f"{key} must be a number")
+    else:
+        num = float(val)
+    return max(minimum, min(maximum, num))
+
+
+def _web_task_view(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "task_id": task.get("task_id", ""),
+        "status": task.get("status", ""),
+        "relay_id": task.get("relay_id", ""),
+        "conversation_id": task.get("conversation_id", ""),
+        "request_id": task.get("request_id", ""),
+        "response_id": task.get("response_id", ""),
+        "model_display": task.get("model_display", ""),
+        "phases": task.get("phases") or [],
+        "thoughts": task.get("thoughts") or [],
+        "status_updates": task.get("status_updates") or [],
+        "display_text": task.get("display_text") or task.get("text") or "",
+        "interactive_prompts": task.get("interactive_prompts") or [],
+        "errors": task.get("errors") or [],
+        "timed_out": bool(task.get("timed_out")),
+        "elapsed": task.get("elapsed", 0.0),
+    }
+
+
+def _handle_web_relay_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "fb_web_login":
+        raw_cookie = args.get("cookie")
+        cookie_file = args.get("cookie_file")
+        if cookie_file:
+            raw_cookie = Path(str(cookie_file)).expanduser().read_text(encoding="utf-8", errors="replace")
+        if raw_cookie is not None and str(raw_cookie).strip():
+            parsed = web_relay_client.parse_cookie_input(str(raw_cookie))
+            web_relay_store.save_cookie(parsed)
+        else:
+            parsed = web_relay_store.load_cookie()
+        if not parsed:
+            raise ValueError("No cookie provided and no saved cookie found.")
+
+        health = web_relay_client.check_cookie_health(web_relay_client.cookie_to_dict(parsed))
+        verify = bool(args.get("verify", True))
+        if verify:
+            state = web_relay_client.sync_session(
+                parsed,
+                authuser=str(args.get("authuser") or "0"),
+            )
+            payload = {
+                "logged_in": bool(state.get("logged_in")),
+                "account_email": state.get("account_email", ""),
+                "account_locale": state.get("account_locale", ""),
+                "cookie_health": state.get("cookie_health") or health,
+                "models_count": len(state.get("available_models") or []),
+                "synced_at": state.get("synced_at", ""),
+            }
+        else:
+            payload = {
+                "logged_in": None,
+                "cookie_saved": True,
+                "cookie_health": health,
+            }
+        return _tool_text(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    if name == "fb_web_models":
+        refresh = bool(args.get("refresh", False))
+        state = web_relay_store.load_state()
+        models = state.get("available_models") or []
+        if refresh:
+            cookie_str = web_relay_store.load_cookie()
+            if not cookie_str:
+                raise ValueError("Not logged in. Run fb_web_login first.")
+            models = web_relay_client.fetch_available_models(
+                cookie_str=cookie_str,
+                bl=str(state.get("bl") or web_relay_client.DEFAULT_BL),
+                f_sid=str(state.get("f_sid") or ""),
+                snlm0e=str(state.get("snlm0e") or ""),
+                rpc_prefix=web_relay_client.normalize_rpc_prefix(
+                    str(state.get("rpc_prefix") or web_relay_client.DEFAULT_RPC_PREFIX)
+                ),
+            )
+            if models:
+                state = web_relay_store.update_state({"available_models": models})
+        best_model, best_effort = web_relay_client.pick_best_account_model(state)
+        payload = {
+            "logged_in": bool(state.get("logged_in")),
+            "recommended": {"model": best_model, "effort": best_effort},
+            "models": models,
+            "synced_at": state.get("synced_at", ""),
+        }
+        return _tool_text(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    if name == "fb_web_status":
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            tasks = [_web_task_view(t) for t in web_relay_store.list_tasks(limit=10)]
+            return _tool_text(json.dumps({"tasks": tasks}, ensure_ascii=False, indent=2))
+        wait_s = _opt_float(args, "wait_seconds", 0.0, minimum=0.0, maximum=25.0)
+        task = web_relay_client.wait_for_task(task_id, wait_seconds=wait_s)
+        if task is None:
+            raise ValueError(f"Task not found: {task_id}")
+        return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
+
+    if name == "fb_web_chat":
+        prompt = str(args.get("prompt") or "")
+        if not prompt.strip():
+            raise ValueError("prompt is required")
+        background = bool(args.get("background", False))
+        wait_s = 0.0 if background else _opt_float(args, "wait_seconds", 25.0, minimum=0.0, maximum=25.0)
+        task = web_relay_client.start_background_turn(
+            prompt=prompt,
+            model=args.get("model"),
+            effort=args.get("effort"),
+            relay_id=str(args.get("relay_id") or "").strip(),
+            conversation_id=str(args.get("conversation_id") or "").strip(),
+            parent_request_id=str(args.get("parent_request_id") or "").strip(),
+            parent_response_id=str(args.get("parent_response_id") or "").strip(),
+            dm=bool(args.get("dm", False)),
+            timeout=_opt_int(args, "timeout", 180, minimum=30, maximum=1800),
+        )
+        if wait_s > 0.0:
+            task = web_relay_client.wait_for_task(task["task_id"], wait_seconds=wait_s) or task
+        return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
+
+    if name == "fb_web_reply":
+        task_id = str(args.get("task_id") or "").strip()
+        relay_id = str(args.get("relay_id") or "").strip()
+        cid = str(args.get("conversation_id") or "").strip()
+        req_id = str(args.get("parent_request_id") or "").strip()
+        resp_id = str(args.get("parent_response_id") or "").strip()
+        prompts: list[dict[str, Any]] = []
+        locale = str(web_relay_store.load_state().get("account_locale") or "")
+
+        if task_id:
+            prev_task = web_relay_store.load_task(task_id)
+            if prev_task is None:
+                raise ValueError(f"Task not found: {task_id}")
+            cid = cid or str(prev_task.get("conversation_id") or "")
+            req_id = req_id or str(prev_task.get("request_id") or prev_task.get("parent_request_id") or "")
+            resp_id = resp_id or str(prev_task.get("response_id") or prev_task.get("parent_response_id") or "")
+            relay_id = relay_id or str(prev_task.get("relay_id") or "")
+            prompts = list(prev_task.get("interactive_prompts") or [])
+
+        answers = args.get("answers")
+        choice = str(args.get("choice") or "").strip()
+        reply_text = str(args.get("text") or "").strip()
+
+        if isinstance(answers, list) and answers:
+            primary = web_relay_cards.pick_primary_prompt(prompts)
+            questions = (primary or {}).get("questions") or []
+            if questions:
+                reply_text = web_relay_cards.format_questionnaire_answer(
+                    questions, [str(a) for a in answers], locale=locale
+                )
+            elif not reply_text:
+                reply_text = "\n".join(str(a) for a in answers)
+        elif choice and not reply_text:
+            primary = web_relay_cards.pick_primary_prompt(prompts)
+            matched = choice
+            for opt in (primary or {}).get("options") or []:
+                if choice.lower() in (
+                    str(opt.get("label") or "").lower(),
+                    str(opt.get("value") or "").lower(),
+                ):
+                    matched = str(opt.get("value") or opt.get("label") or choice)
+                    break
+            reply_text = matched
+
+        if not reply_text:
+            raise ValueError("Provide text, choice, or answers to reply.")
+
+        background = bool(args.get("background", False))
+        wait_s = 0.0 if background else _opt_float(args, "wait_seconds", 25.0, minimum=0.0, maximum=25.0)
+        task = web_relay_client.start_background_turn(
+            prompt=reply_text,
+            model=args.get("model"),
+            effort=args.get("effort"),
+            relay_id=relay_id,
+            conversation_id=cid,
+            parent_request_id=req_id,
+            parent_response_id=resp_id,
+            timeout=_opt_int(args, "timeout", 180, minimum=30, maximum=1800),
+        )
+        if wait_s > 0.0:
+            task = web_relay_client.wait_for_task(task["task_id"], wait_seconds=wait_s) or task
+        return _tool_text(json.dumps(_web_task_view(task), ensure_ascii=False, indent=2))
+
+    raise ValueError(f"Unsupported web relay tool: {name}")
 
 
 def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
@@ -380,6 +652,8 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)
+            elif name in ("fb_web_login", "fb_web_models", "fb_web_chat", "fb_web_status", "fb_web_reply"):
+                result = _handle_web_relay_tool(name, args)
             else:
                 return {
                     "jsonrpc": "2.0",

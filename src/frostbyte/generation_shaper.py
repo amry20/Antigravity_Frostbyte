@@ -552,6 +552,8 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "pin_system_instruction": os.environ.get("FROSTBYTE_MITM_PIN_SYSTEM_INSTRUCTION", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        "defer_component_changes": os.environ.get("FROSTBYTE_MITM_DEFER_COMPONENT_CHANGES", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         "relocate_dynamic_sys_tags": os.environ.get("FROSTBYTE_MITM_RELOCATE_DYNAMIC_SYS_TAGS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "1").strip().lower()
@@ -705,6 +707,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["model_condense_thinking_budget"] = mc_tb
     if isinstance(raw.get("pin_system_instruction"), bool):
         cfg["pin_system_instruction"] = raw["pin_system_instruction"]
+    if isinstance(raw.get("defer_component_changes"), bool):
+        cfg["defer_component_changes"] = raw["defer_component_changes"]
     if isinstance(raw.get("relocate_dynamic_sys_tags"), bool):
         cfg["relocate_dynamic_sys_tags"] = raw["relocate_dynamic_sys_tags"]
     if isinstance(raw.get("externalize_large_responses"), bool):

@@ -1460,6 +1460,510 @@ def handle_session_start(
         return {}
 
 
+def _extract_conversation_id(payload: dict[str, Any] | None) -> str:
+    data = payload if isinstance(payload, dict) else {}
+    return (
+        str(
+            data.get("conversationId")
+            or data.get("trajectoryId")
+            or data.get("cascadeId")
+            or data.get("sessionId")
+            or data.get("session_id")
+            or "default"
+        ).strip()
+        or "default"
+    )
+
+
+_WEB_RELAY_TOOL_PATH_RE = re.compile(
+    r"(?:https?://|[A-Za-z]:\\|/(?:src|tests|app|home|users|var|etc|tmp)/|\./[\w.-]+"
+    r"|\b[\w.-]+\.(?:py|pyw|c|cc|cpp|cxx|h|hpp|ino|js|jsx|ts|tsx|mjs|cjs|html|css|scss|json|jsonl|yaml|yml|toml|md|txt|log|bin|elf|hex|csv|sql|sh|ps1|bat|cmd)\b"
+    r"|`[^`]*(?:[/\\._():]|--)[^`]*`)",
+    re.IGNORECASE,
+)
+_WEB_RELAY_TOOL_ACTION_RE = re.compile(
+    r"\b(?:edit|ubah|ganti|modifikasi|perbaiki|fix|patch|hapus|delete|remove|rename|pindahkan|"
+    r"buatkan?\s+file|tulis\s+file|baca|read|cek\s+file|lihat\s+file|inspect|cari\s+di|grep|search|"
+    r"audit|refactor|implement|implementasi|kerjakan|tambahkan\s+ke|pasang|tutup\s+temuan|"
+    r"run|jalankan|execute|test|pytest|unittest|build|compile|flash|upload|monitor|serial|com\d+|"
+    r"esp32|stm32|mcu|board|firmware|hardware|git|commit|push|pull|diff|merge|rebase|branch|stash|"
+    r"restart|server|proxy|mitm|dashboard|doctor|install|uninstall|pip|npm|npx|pnpm|yarn|cmake|"
+    r"idf\.py|cargo|localhost|127\.0\.0\.1|"
+    r"frostbyte|web[\s_-]?relay|subagent|hook|hooks\.json|memory\.md|agents\.md|shaping_config|mcp|cdp|cookie|login)\b",
+    re.IGNORECASE,
+)
+_WEB_RELAY_SHORT_CONT_RE = re.compile(
+    r"^(?:lanjut|lanjutkan|continue|coba|cek|cek\s+lagi|ulangi|retry|sudah|oke|ok|ya|iya|sip|gas|"
+    r"tidak|bukan|itu|tadi|barusan|kenapa\s+error|masih\s+error|gagal|belum\s+jalan)[!.?]*$",
+    re.IGNORECASE,
+)
+_WEB_RELAY_QA_RE = re.compile(
+    r"\b(?:apa\s+itu|apa\s+beda(?:nya)?|perbedaan|jelaskan|ceritakan|rangkum|ringkas|terjemahkan|translate|"
+    r"artinya|bagaimana\s+(?:cara|prinsip|kerja)|mengapa|kenapa\s+(?:secara|bisa)|kapan\s+sebaiknya|"
+    r"mana\s+yang\s+lebih|bandingkan|compare|explain|what\s+(?:is|are)|why\s+(?:does|do|is|are)|"
+    r"how\s+(?:does|do|to)|difference\s+between|summarize|summarise|brainstorm|ide|konsep|teori|rumus|hitung|konversi)\b",
+    re.IGNORECASE,
+)
+_WEB_RELAY_QA_STARTER_RE = re.compile(
+    r"^(?:apa|siapa|kapan|dimana|di\s+mana|mengapa|kenapa|bagaimana|jelaskan|explain|what|why|how|who|when|where)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
+    """Classify user prompt into ('tools' | 'web_relay' | 'auto' | 'skip', reason)."""
+    text = (prompt or "").strip()
+    if not text:
+        return "skip", "empty"
+    low = text.lower()
+    if any(tok in low for tok in ("[fb-web-relay]", "fb_web_chat", "fb_web_status", "fb_web_reply", "fb-web-relay")):
+        return "skip", "internal_relay"
+    if _WEB_RELAY_TOOL_PATH_RE.search(text):
+        return "tools", "path_or_code"
+    if _WEB_RELAY_TOOL_ACTION_RE.search(text):
+        return "tools", "tool_keyword"
+    if _WEB_RELAY_SHORT_CONT_RE.match(text):
+        return "tools", "short_continuation"
+    words = text.split()
+    if len(words) <= 3 and "?" not in text and not _WEB_RELAY_QA_STARTER_RE.match(text):
+        return "tools", "terse_followup"
+    if _WEB_RELAY_QA_RE.search(text):
+        return "web_relay", "standalone_qa"
+    return "auto", "ambiguous"
+
+
+def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
+    raw_path = str(transcript_path_raw or "").strip()
+    if not raw_path:
+        return ""
+    try:
+        p = Path(raw_path).expanduser()
+        if not p.is_file():
+            return ""
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in reversed(lines[-20:]):
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("source") == "USER_EXPLICIT" and isinstance(rec.get("content"), str):
+                content = rec["content"]
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                extracted = (m.group(1) if m else content).strip()
+                if extracted:
+                    return extracted
+    except OSError:
+        return ""
+    return ""
+
+
+def _try_dashboard_collab_dispatch(
+    job: dict[str, Any],
+    *,
+    port: int = 8787,
+    timeout_sec: float = 0.65,
+) -> dict[str, Any]:
+    """Ask local Dashboard server to start & track a collab job; returns response dict or {}."""
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/api/collab/dispatch",
+            data=json.dumps(job, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=max(0.2, float(timeout_sec))) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("ok"):
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any] | None = None,
+    *,
+    config: Config | None = None,
+    relay_base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build Antigravity PreInvocation injectSteps JSON for smart 3-tier routing & Blackboard advisories (fail-open -> {})."""
+    try:
+        from . import collab_blackboard, smart_router, web_relay_store
+
+        data = payload if isinstance(payload, dict) else {}
+        raw_key = str(
+            data.get("relayId")
+            or data.get("relay_id")
+            or data.get("sessionKey")
+            or data.get("session_key")
+            or data.get("conversationId")
+            or data.get("trajectoryId")
+            or data.get("cascadeId")
+            or data.get("sessionId")
+            or data.get("session_id")
+            or ""
+        ).strip()
+
+        env_relay_dir = (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
+        if relay_base_dir is not None:
+            rdir = Path(relay_base_dir).expanduser().resolve()
+        elif env_relay_dir:
+            rdir = Path(env_relay_dir).expanduser().resolve()
+        elif config is not None:
+            rdir = (Path(config.data_dir).expanduser().resolve() / "web_relay").resolve()
+        else:
+            rdir = web_relay_store.resolve_web_relay_dir()
+
+        env_collab_dir = (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip()
+        if env_collab_dir:
+            cdir: Path | None = Path(env_collab_dir).expanduser().resolve()
+        elif config is not None:
+            cdir = (Path(config.data_dir).expanduser().resolve() / "collab").resolve()
+        elif relay_base_dir is not None:
+            cdir = (Path(relay_base_dir).expanduser().resolve().parent / "collab").resolve()
+        else:
+            cdir = None
+
+        env_mitm_dir = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+        if env_mitm_dir:
+            mdir: Path | None = Path(env_mitm_dir).expanduser().resolve()
+        elif config is not None:
+            mdir = (Path(config.data_dir).expanduser().resolve() / "mitm").resolve()
+        elif relay_base_dir is not None:
+            mdir = (Path(relay_base_dir).expanduser().resolve().parent / "mitm").resolve()
+        else:
+            mdir = Config.from_env().data_dir / "mitm"
+
+        rid = web_relay_store.validate_relay_id(raw_key) if raw_key else "default"
+        relay_file = (rdir / "relays" / f"{rid}.json") if raw_key else None
+        relay_state = (
+            web_relay_store.load_relay(rid, base_dir=rdir)
+            if (relay_file is not None and relay_file.is_file())
+            else {}
+        )
+        prompt = str(
+            data.get("lastUserInput")
+            or data.get("userInput")
+            or data.get("prompt")
+            or ""
+        ).strip()
+        if not prompt:
+            prompt = _extract_prompt_from_transcript(data.get("transcriptPath") or data.get("transcript_path"))
+
+        def _log_route(
+            route_val: str,
+            reason_val: str,
+            model_val: str,
+            injected_val: bool,
+            inv_idx: int = 0,
+            *,
+            router_source: str = "",
+            router_model: str = "",
+            web_model: str = "",
+            task_id: str = "",
+            outcome: str = "",
+            router_ms: int | None = None,
+            relay_target: str = "",
+        ) -> None:
+            try:
+                web_relay_store.append_auto_route_log(
+                    {
+                        "conversation_id": rid,
+                        "invocation_num": inv_idx,
+                        "route": route_val,
+                        "reason": reason_val,
+                        "model": model_val,
+                        "injected": injected_val,
+                        "prompt_preview": prompt,
+                        "router_source": router_source,
+                        "router_model": router_model,
+                        "web_model": web_model,
+                        "task_id": task_id,
+                        "outcome": outcome,
+                        "router_ms": router_ms,
+                        "relay_id": relay_target,
+                    },
+                    base_dir=rdir,
+                )
+            except Exception:
+                pass
+
+        if relay_state.get("relay_enabled") is True:
+            sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
+            model_val = str(relay_state.get("model") or "auto").strip() or "auto"
+            msg = (
+                f"[FrostByte Web Relay ACTIVE | session_key={rid} | subagent_id={sub_id}] "
+                "Delegate to flash_lite subagent `fb-web-relay`; "
+                "never poll fb_web_status from main context."
+            )
+            if prompt:
+                _log_route("forced_relay", "relay_enabled", model_val, True, 0)
+            return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+
+        if relay_state.get("relay_enabled") is False:
+            return {}
+
+        agent_name = str(data.get("agentName") or data.get("agent_name") or "").strip().lower()
+        parent_cid = str(data.get("parentConversationId") or data.get("parent_conversation_id") or "").strip()
+        if agent_name == "fb-web-relay" or parent_cid:
+            return {}
+
+        state = web_relay_store.load_state(base_dir=rdir)
+        policy = smart_router.normalize_route_policy(
+            state.get("auto_route_policy"),
+            auto_route_enabled=state.get("auto_route"),
+        )
+
+        inv_raw = data.get("invocationNum")
+        inv_num = 0
+        if inv_raw is not None:
+            try:
+                inv_num = int(inv_raw)
+            except (TypeError, ValueError):
+                inv_num = 0
+
+        # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up steps
+        if inv_num != 0:
+            board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+            if board.get("escalation_flag"):
+                reason = str(board.get("last_escalation_reason") or "web_relay_incomplete")
+                collab_blackboard.update_blackboard(rid, {"escalation_flag": False, "last_escalation_reason": ""}, base_dir=cdir)
+                esc_msg = (
+                    f"[FrostByte Auto-Escalation | reason={reason}] "
+                    "Web Relay could not complete with local context. Proceed directly with local workspace tools."
+                )
+                return {"injectSteps": [{"systemMessage": {"systemMessage": esc_msg}}]}
+            note = collab_blackboard.pop_next_advisory_note(rid, base_dir=cdir)
+            if note:
+                adv_msg = (
+                    f"[FrostByte Smart Collab Advisory | purpose={note.get('purpose') or 'consult'} "
+                    f"| source={note.get('source') or 'web_relay'} | model={note.get('model') or 'auto'}]\n"
+                    f"{note.get('text') or ''}"
+                )
+                return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
+            return {}
+
+        if not state.get("auto_route") or policy == "off":
+            return {}
+
+        model_pref = str(state.get("auto_route_model") or "auto").strip() or "auto"
+        if not prompt:
+            return {}
+        if not state.get("logged_in"):
+            _log_route("skip", "not_logged_in", model_pref, False, inv_num)
+            return {}
+
+        prev_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+        prev_goal = str(prev_board.get("goal_summary") or "")
+        prev_route = str(prev_board.get("last_route") or "")
+
+        decision = smart_router.classify_prompt_hybrid(
+            prompt,
+            policy=policy,
+            preferred_model=model_pref,
+            mitm_dir=mdir,
+            web_state=state,
+            prev_goal=prev_goal,
+            prev_route=prev_route,
+        )
+        route = decision["route"]
+        reason = decision["reason"]
+        target_model = decision["web_model"]
+        target_effort = decision["effort"]
+        router_src = decision["router_source"]
+        router_mdl = str(decision.get("router_model") or "")
+        router_ms = decision["router_ms"]
+        topic = decision.get("relay_topic") or ""
+        try:
+            collab_blackboard.update_blackboard(
+                rid,
+                {
+                    "goal_summary": " ".join(prompt.split())[:280],
+                    "last_route": route,
+                },
+                base_dir=cdir,
+            )
+        except Exception:
+            pass
+        target_rid = (
+            smart_router.build_topical_relay_id(rid, topic)
+            if (topic and policy in ("smart", "aggressive"))
+            else rid
+        )
+        is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        allow_bg = (not is_pytest) and (relay_base_dir is None)
+
+        if route == "skip":
+            _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, web_model=target_model, router_ms=router_ms)
+            return {}
+
+        if route == "tools":
+            _log_route(
+                route,
+                reason,
+                target_model,
+                False,
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                web_model=target_model,
+                outcome="tools_kept",
+                router_ms=router_ms,
+            )
+            if decision.get("plan_prespin") and allow_bg:
+                plan_prompt = smart_router.build_prespin_prompt(prompt, hints=decision.get("target_hints"))
+                plan_model, plan_effort = smart_router.pick_smart_web_model(
+                    prompt, preferred_model="smart", state=state, purpose="plan"
+                )
+                smart_router.trigger_collab_job_async(
+                    {
+                        "session_key": rid,
+                        "purpose": "plan",
+                        "prompt": plan_prompt,
+                        "model": plan_model,
+                        "effort": plan_effort,
+                        "relay_id": target_rid,
+                        "hints": decision.get("target_hints") or [],
+                        "max_hops": 2,
+                        "timeout": 75,
+                        "collab_dir": str(cdir) if cdir else None,
+                        "relay_dir": str(rdir) if rdir else None,
+                        "cwd": str(Path.cwd()),
+                    },
+                    allow_subprocess=True,
+                )
+            return {}
+
+        sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
+        pre_task_id = ""
+        pre_answer_text = ""
+        pre_model_disp = ""
+        clean_q, _ = smart_router.scrub_secrets(prompt)
+        dispatch_prompt = prompt
+
+        ctx_sections: list[str] = []
+        if route == "hybrid_pack" or decision.get("needs_local_context"):
+            ctx_block, packed_files, _ = smart_router.pack_local_context(
+                prompt,
+                decision.get("target_hints"),
+                max_files=2,
+                max_total_bytes=8192,
+            )
+            if ctx_block:
+                ctx_sections.append(
+                    f"Relevant read-only local files ({', '.join(packed_files)}, secrets redacted):\n\n{ctx_block}"
+                )
+
+        needs_runtime = bool(decision.get("needs_runtime_brief"))
+        if route in ("web_relay", "hybrid_pack") and (
+            needs_runtime or ctx_sections or policy in ("smart", "aggressive")
+        ):
+            brief = smart_router.pack_collab_brief(
+                session_key=rid,
+                decision=decision,
+                include_logs=needs_runtime,
+                relay_dir=rdir,
+                mitm_dir=mdir,
+                collab_dir=cdir,
+                prev_goal=prev_goal,
+                prev_route=prev_route,
+            )
+            if brief:
+                ctx_sections.insert(0, brief)
+
+        if ctx_sections:
+            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}"
+            if route == "hybrid_pack":
+                route = "web_relay"
+        elif route == "hybrid_pack":
+            route = "auto"
+
+        if route == "web_relay" and allow_bg and policy in ("smart", "aggressive"):
+            grace_s = 3.8 if target_model in ("fast", "flash-lite", "auto") else 0.0
+            disp_res = _try_dashboard_collab_dispatch(
+                {
+                    "session_key": rid,
+                    "purpose": "hybrid_pack" if decision["route"] == "hybrid_pack" else "qa",
+                    "prompt": dispatch_prompt,
+                    "model": target_model,
+                    "effort": target_effort,
+                    "relay_id": target_rid,
+                    "hints": decision.get("target_hints") or [],
+                    "max_hops": 2,
+                    "timeout": 90,
+                    "wait_seconds": grace_s,
+                    "suppress_advisory": True,
+                    "collab_dir": str(cdir) if cdir else None,
+                    "relay_dir": str(rdir) if rdir else None,
+                    "cwd": str(Path.cwd()),
+                },
+                timeout_sec=(grace_s + 0.8 if grace_s > 0.0 else 0.65),
+            )
+            pre_task_id = str(disp_res.get("task_id") or "")
+            if disp_res.get("status") == "completed" and disp_res.get("text"):
+                pre_answer_text = str(disp_res.get("text") or "").strip()
+                pre_model_disp = str(disp_res.get("model_display") or "").strip()
+
+        _log_route(
+            route,
+            reason,
+            target_model,
+            True,
+            inv_num,
+            router_source=router_src,
+            router_model=router_mdl,
+            web_model=target_model,
+            task_id=pre_task_id,
+            outcome=("inline_answered" if pre_answer_text else ("dispatched" if pre_task_id else "routed")),
+            router_ms=router_ms,
+            relay_target=target_rid,
+        )
+
+        if route == "web_relay":
+            if pre_answer_text:
+                m_badge = pre_model_disp or target_model
+                msg = (
+                    f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src}] "
+                    "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
+                    "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
+                    f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
+                    f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
+                )
+            else:
+                if pre_task_id:
+                    task_instr = (
+                        f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
+                        f"Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) "
+                        f"so it calls `fb_web_status(task_id=\"{pre_task_id}\")` directly instead of `fb_web_chat`"
+                    )
+                else:
+                    task_instr = (
+                        "Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix prompt with `[fb-web-relay]`) "
+                        f"so it calls `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`)"
+                    )
+                msg = (
+                    f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src}] "
+                    f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
+                    f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
+                    "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
+                )
+        else:
+            msg = (
+                f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src}] "
+                "ROUTING POLICY: Check whether this prompt strictly requires local workspace files, terminal, hardware, or repo tools. "
+                "If YES, handle it directly with local tools. "
+                "If NO (general Q&A, architecture advice, or reasoning without local tools), do NOT answer from your own memory — "
+                f"delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) via `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`) and begin your final reply with `[Gemini Web Relay · {target_model}]`."
+            )
+        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+    except Exception:
+        return {}
+
+
 _STALL_ABORT_REASONS = frozenset(
     {"USER_CANCEL", "CANCELLED", "CANCELED", "ABORT", "ABORTED", "SAFETY", "RECITATION", "BLOCKLIST"}
 )
@@ -1568,14 +2072,7 @@ def handle_post_invocation(
         if cfg.bypass or not cfg.anti_stall_hook or cfg.anti_stall_max_retries <= 0:
             return {}
         data = payload if isinstance(payload, dict) else {}
-        conv_id = str(
-            data.get("conversationId")
-            or data.get("trajectoryId")
-            or data.get("cascadeId")
-            or data.get("sessionId")
-            or data.get("session_id")
-            or "default"
-        ).strip() or "default"
+        conv_id = _extract_conversation_id(data)
         state_path = _post_invocation_state_path(cfg)
         state = _load_post_invocation_state(state_path)
 
@@ -1642,6 +2139,8 @@ def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
     if event_name == "SessionStart":
         return json.dumps(handle_session_start(payload, config=config), ensure_ascii=False)
+    if event_name == "PreInvocation":
+        return json.dumps(handle_pre_invocation(payload, config=config), ensure_ascii=False)
     if event_name == "PostInvocation":
         return json.dumps(handle_post_invocation(payload, config=config), ensure_ascii=False)
 
@@ -1652,8 +2151,7 @@ def handle_hook_stdin(raw_input: str, *, config: Config | None = None) -> str:
     return json.dumps(response, ensure_ascii=False)
 
 
-def post_invocation_main() -> int:
-    """PostInvocation hook CLI entrypoint: reads stdin, writes anti-stall JSON, always exits 0."""
+def _read_hook_stdin_dict() -> dict[str, Any] | None:
     reconf = getattr(sys.stdout, "reconfigure", None)
     if reconf:
         try:
@@ -1662,14 +2160,26 @@ def post_invocation_main() -> int:
             pass
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
     cleaned = raw.lstrip("\ufeff").strip()
-    payload: dict[str, Any] | None = None
-    if cleaned:
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except json.JSONDecodeError:
-            payload = None
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def pre_invocation_main() -> int:
+    """PreInvocation hook CLI entrypoint: reads stdin, writes injectSteps JSON, always exits 0."""
+    payload = _read_hook_stdin_dict()
+    sys.stdout.write(json.dumps(handle_pre_invocation(payload), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def post_invocation_main() -> int:
+    """PostInvocation hook CLI entrypoint: reads stdin, writes anti-stall JSON, always exits 0."""
+    payload = _read_hook_stdin_dict()
     sys.stdout.write(json.dumps(handle_post_invocation(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0
@@ -1677,22 +2187,7 @@ def post_invocation_main() -> int:
 
 def session_start_main() -> int:
     """SessionStart hook CLI entrypoint: reads stdin, writes injectSteps JSON, always exits 0."""
-    reconf = getattr(sys.stdout, "reconfigure", None)
-    if reconf:
-        try:
-            reconf(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            pass
-    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-    cleaned = raw.lstrip("\ufeff").strip()
-    payload: dict[str, Any] | None = None
-    if cleaned:
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except json.JSONDecodeError:
-            payload = None
+    payload = _read_hook_stdin_dict()
     sys.stdout.write(json.dumps(handle_session_start(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0

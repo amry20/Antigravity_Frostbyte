@@ -1,0 +1,634 @@
+"""Browser CDP login & cookie extraction helper for FrostByte Gemini Web Relay.
+
+Pure Python 3.11 stdlib (no Playwright/Selenium dependency). Launches a local
+Chromium-based browser (Chrome/Edge/Brave) with an isolated FrostByte profile
+and loopback CDP port, waits for the user to finish signing into
+https://gemini.google.com, extracts the ``.google.com`` / ``gemini.google.com``
+session cookies via RFC 6455 WebSocket (``Network.getAllCookies`` /
+``Storage.getCookies``), verifies them via ``web_relay_client.sync_session``,
+and saves them into ``web_relay_store``.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from . import web_relay_client, web_relay_store
+
+GEMINI_LOGIN_URL = "https://gemini.google.com/app"
+DEFAULT_LOGIN_TIMEOUT_S = 180.0
+_CDP_HTTP_TIMEOUT_S = 3.0
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_GOOGLE_COOKIE_DOMAINS = (
+    "gemini.google.com",
+    ".google.com",
+    "google.com",
+    "accounts.google.com",
+    "ogs.google.com",
+)
+
+
+def _domain_priority(domain: str) -> int:
+    d = (domain or "").strip().lower()
+    if d == "gemini.google.com":
+        return 4
+    if d in {".google.com", "google.com"}:
+        return 3
+    if d == "accounts.google.com":
+        return 2
+    if d.endswith(".google.com"):
+        return 1
+    return 0
+
+
+def find_cdp_browser() -> tuple[str, Path] | None:
+    """Locate an installed Chromium-based browser executable for CDP login."""
+    env_override = (os.environ.get("FROSTBYTE_CDP_BROWSER") or "").strip()
+    if env_override:
+        p = Path(env_override).expanduser()
+        if p.is_file():
+            return (p.stem or "Custom Browser", p)
+
+    candidates: list[tuple[str, Path]] = []
+    if sys.platform == "win32":
+        roots = [
+            os.environ.get("PROGRAMFILES", ""),
+            os.environ.get("PROGRAMFILES(X86)", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        rel_specs = [
+            ("Google Chrome", Path("Google/Chrome/Application/chrome.exe")),
+            ("Microsoft Edge", Path("Microsoft/Edge/Application/msedge.exe")),
+            ("Brave", Path("BraveSoftware/Brave-Browser/Application/brave.exe")),
+            ("Chromium", Path("Chromium/Application/chrome.exe")),
+        ]
+        for root in roots:
+            if not root:
+                continue
+            rpath = Path(root)
+            for label, rel in rel_specs:
+                candidates.append((label, rpath / rel))
+        which_specs = [
+            ("Google Chrome", "chrome"),
+            ("Microsoft Edge", "msedge"),
+            ("Brave", "brave"),
+            ("Chromium", "chromium"),
+        ]
+    elif sys.platform == "darwin":
+        candidates.extend([
+            ("Google Chrome", Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            ("Microsoft Edge", Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")),
+            ("Brave", Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")),
+            ("Chromium", Path("/Applications/Chromium.app/Contents/MacOS/Chromium")),
+        ])
+        which_specs = [
+            ("Google Chrome", "google-chrome"),
+            ("Microsoft Edge", "microsoft-edge"),
+            ("Chromium", "chromium"),
+        ]
+    else:
+        which_specs = [
+            ("Google Chrome", "google-chrome"),
+            ("Google Chrome", "google-chrome-stable"),
+            ("Microsoft Edge", "microsoft-edge"),
+            ("Chromium", "chromium"),
+            ("Chromium", "chromium-browser"),
+            ("Brave", "brave-browser"),
+        ]
+
+    for label, path in candidates:
+        if path.is_file():
+            return (label, path)
+    for label, bin_name in which_specs:
+        found = shutil.which(bin_name)
+        if found:
+            p = Path(found)
+            if p.is_file():
+                return (label, p)
+    return None
+
+
+def _allocate_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http_get_json(url: str, timeout: float = _CDP_HTTP_TIMEOUT_S) -> Any:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
+
+
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    length = len(payload)
+    mask_key = os.urandom(4)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask_key)
+    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+
+def _recv_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+    while len(buf) < n:
+        chunk = sock.recv(max(4096, n - len(buf)))
+        if not chunk:
+            raise ConnectionError("CDP WebSocket closed unexpectedly")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _ws_recv_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, bytes]:
+    b0, b1 = _recv_exact(sock, buf, 2)
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _recv_exact(sock, buf, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _recv_exact(sock, buf, 8))
+    mask_key = _recv_exact(sock, buf, 4) if masked else b""
+    payload = _recv_exact(sock, buf, length) if length else b""
+    if masked and payload:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+
+def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Execute one CDP JSON-RPC command over a loopback ws:// endpoint."""
+    parsed = urllib.parse.urlparse(ws_url)
+    if parsed.scheme != "ws" or parsed.hostname not in {"127.0.0.1", "localhost"} or not parsed.port:
+        raise ValueError(f"Refusing non-loopback CDP WebSocket URL: {ws_url}")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            f"Origin: http://{parsed.hostname}:{parsed.port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP handshake closed before headers completed")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                raise ValueError("CDP handshake headers too large")
+
+        sep = buf.index(b"\r\n\r\n")
+        raw_hdr = bytes(buf[:sep]).decode("latin-1", errors="replace")
+        del buf[: sep + 4]
+        status_line = raw_hdr.split("\r\n", 1)[0]
+        if " 101 " not in status_line:
+            raise ConnectionError(f"CDP WebSocket handshake rejected: {status_line}")
+
+        accept_ok = False
+        for line in raw_hdr.split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "sec-websocket-accept" and v.strip() == expected_accept:
+                    accept_ok = True
+                    break
+        if not accept_ok:
+            raise ConnectionError("CDP WebSocket Sec-WebSocket-Accept mismatch")
+
+        req_id = 1
+        cmd = json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8")
+        _ws_send_frame(sock, 0x1, cmd)
+
+        frag_chunks: list[bytes] = []
+        while True:
+            fin, opcode, payload = _ws_recv_frame(sock, buf)
+            if opcode == 0x9:  # Ping
+                _ws_send_frame(sock, 0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise ConnectionError("CDP WebSocket closed before response")
+            if opcode in {0x1, 0x2}:
+                frag_chunks = [payload]
+            elif opcode == 0x0:
+                frag_chunks.append(payload)
+            else:
+                continue
+            if not fin:
+                continue
+
+            msg_text = b"".join(frag_chunks).decode("utf-8", errors="replace")
+            frag_chunks.clear()
+            msg = json.loads(msg_text)
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg and msg["error"]:
+                raise RuntimeError(f"CDP {method} failed: {msg['error']}")
+            result = msg.get("result")
+            return result if isinstance(result, dict) else {}
+
+
+def build_cookie_header_from_cdp(cookies: list[dict[str, Any]], *, now: float | None = None) -> str:
+    """Filter CDP cookie objects to Google/Gemini domains and format a Cookie header."""
+    cur_ts = time.time() if now is None else now
+    selected: dict[str, tuple[int, str]] = {}
+    for item in cookies:
+        if not isinstance(item, dict):
+            continue
+        domain = str(item.get("domain") or "").strip().lower()
+        prio = _domain_priority(domain)
+        if prio <= 0:
+            continue
+        expires = item.get("expires")
+        if isinstance(expires, (int, float)) and expires > 0 and expires < cur_ts:
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "")
+        if not name or "\r" in name or "\n" in name or ";" in name or "=" in name:
+            continue
+        if "\r" in value or "\n" in value or ";" in value:
+            continue
+        prev = selected.get(name)
+        if prev is None or prio > prev[0]:
+            selected[name] = (prio, value)
+    return "; ".join(f"{k}={v}" for k, (_, v) in selected.items())
+
+
+def inspect_cdp_port(port: int, *, timeout: float = _CDP_HTTP_TIMEOUT_S) -> tuple[list[str], str]:
+    """Return (page_urls, google_cookie_header) from a running CDP loopback port."""
+    targets_raw = _http_get_json(f"http://127.0.0.1:{port}/json/list", timeout=timeout)
+    targets = targets_raw if isinstance(targets_raw, list) else []
+    page_targets = [
+        t for t in targets
+        if isinstance(t, dict) and t.get("type") == "page" and str(t.get("webSocketDebuggerUrl") or "").startswith("ws://")
+    ]
+    page_urls = [str(t.get("url") or "") for t in page_targets]
+
+    chosen_ws = ""
+    for t in page_targets:
+        u = str(t.get("url") or "").lower()
+        if "gemini.google.com" in u:
+            chosen_ws = str(t["webSocketDebuggerUrl"])
+            break
+    if not chosen_ws:
+        for t in page_targets:
+            u = str(t.get("url") or "").lower()
+            if "google.com" in u:
+                chosen_ws = str(t["webSocketDebuggerUrl"])
+                break
+    if not chosen_ws and page_targets:
+        chosen_ws = str(page_targets[0]["webSocketDebuggerUrl"])
+
+    cookies: list[dict[str, Any]] = []
+    if chosen_ws:
+        try:
+            res = cdp_call(chosen_ws, "Network.getAllCookies", timeout=timeout)
+            raw_c = res.get("cookies")
+            if isinstance(raw_c, list):
+                cookies = raw_c
+        except Exception:
+            cookies = []
+
+    if not cookies:
+        ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=timeout)
+        bws = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+        if bws.startswith("ws://"):
+            res = cdp_call(bws, "Storage.getCookies", timeout=timeout)
+            raw_c = res.get("cookies")
+            if isinstance(raw_c, list):
+                cookies = raw_c
+
+    return page_urls, build_cookie_header_from_cdp(cookies)
+
+
+def _close_cdp_browser(port: int, proc: subprocess.Popen[Any] | None) -> None:
+    if port > 0:
+        try:
+            ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=1.5)
+            bws = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+            if bws.startswith("ws://"):
+                cdp_call(bws, "Browser.close", timeout=1.5)
+        except Exception:
+            pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+class BrowserLoginManager:
+    """Manages an interactive Chromium CDP login flow for Gemini Web Relay."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[Any] | None = None
+        self._port: int = 0
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "active": False,
+            "message": "",
+            "error": "",
+            "browser_name": "",
+            "browser_path": "",
+            "account_email": "",
+            "models_count": 0,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+        }
+
+    def status(self) -> dict[str, Any]:
+        browser = find_cdp_browser()
+        with self._lock:
+            snap = dict(self._state)
+        snap["browser_detected"] = browser[0] if browser else ""
+        snap["browser_available"] = browser is not None
+        if browser and not snap.get("browser_path"):
+            snap["browser_path"] = str(browser[1])
+        return snap
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            self._cancel_event.set()
+            proc = self._proc
+            port = self._port
+            if self._state.get("active"):
+                self._state.update({
+                    "status": "cancelled",
+                    "active": False,
+                    "message": "Browser login cancelled.",
+                    "finished_at": time.time(),
+                })
+        _close_cdp_browser(port, proc)
+        return self.status()
+
+    def start(
+        self,
+        *,
+        authuser: str = "0",
+        timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+        base_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        browser = find_cdp_browser()
+        if browser is None:
+            raise FileNotFoundError(
+                "No Chromium browser (Chrome/Edge/Brave) found. "
+                "Install Chrome/Edge or set FROSTBYTE_CDP_BROWSER."
+            )
+        browser_name, browser_path = browser
+
+        with self._lock:
+            prev_proc = self._proc
+            prev_port = self._port
+            if self._state.get("active"):
+                self._cancel_event.set()
+        if prev_proc is not None or prev_port:
+            _close_cdp_browser(prev_port, prev_proc)
+
+        relay_dir = web_relay_store.resolve_web_relay_dir(base_dir)
+        profile_dir = (relay_dir / "browser_profile").resolve()
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        port = _allocate_loopback_port()
+
+        target_url = GEMINI_LOGIN_URL
+        if authuser and authuser != "0":
+            target_url = f"https://gemini.google.com/u/{urllib.parse.quote(authuser)}/app"
+
+        cmd = [
+            str(browser_path),
+            f"--remote-debugging-port={port}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-allow-origins=http://127.0.0.1:{port}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            target_url,
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._cancel_event = cancel_ev
+            self._proc = proc
+            self._port = port
+            self._state = {
+                "status": "waiting_login",
+                "active": True,
+                "message": f"Opened {browser_name}. Sign in to Google & wait for Gemini to load...",
+                "error": "",
+                "browser_name": browser_name,
+                "browser_path": str(browser_path),
+                "account_email": "",
+                "models_count": 0,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+            }
+
+        worker = threading.Thread(
+            target=self._poll_loop,
+            args=(proc, port, authuser, float(timeout_seconds), base_dir, cancel_ev),
+            daemon=True,
+        )
+        with self._lock:
+            self._thread = worker
+        worker.start()
+        return self.status()
+
+    def _poll_loop(
+        self,
+        proc: subprocess.Popen[Any],
+        port: int,
+        authuser: str,
+        timeout_seconds: float,
+        base_dir: Path | str | None,
+        cancel_ev: threading.Event,
+    ) -> None:
+        deadline = time.monotonic() + max(10.0, timeout_seconds)
+        last_cookie_sig = ""
+        last_verify_ts = 0.0
+        try:
+            while not cancel_ev.is_set() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    with self._lock:
+                        if self._cancel_event is cancel_ev and self._state.get("active"):
+                            self._state.update({
+                                "status": "error",
+                                "active": False,
+                                "error": "Browser window closed before Gemini login completed.",
+                                "message": "Browser closed before login finished.",
+                                "finished_at": time.time(),
+                            })
+                    return
+
+                try:
+                    page_urls, cookie_str = inspect_cdp_port(port)
+                except (OSError, urllib.error.URLError, json.JSONDecodeError, ConnectionError, ValueError, RuntimeError):
+                    cancel_ev.wait(1.2)
+                    continue
+
+                if cookie_str:
+                    cdict = web_relay_client.cookie_to_dict(cookie_str)
+                    health = web_relay_client.check_cookie_health(cdict)
+                    parsed_hosts = {
+                        (urllib.parse.urlparse(u).hostname or "").lower()
+                        for u in page_urls
+                        if u
+                    }
+                    on_gemini = "gemini.google.com" in parsed_hosts
+                    if health.get("has_1psid") and on_gemini:
+                        sig = hashlib.sha256(cookie_str.encode("utf-8")).hexdigest()[:16]
+                        now_m = time.monotonic()
+                        if sig != last_cookie_sig or (now_m - last_verify_ts) >= 6.0:
+                            last_cookie_sig = sig
+                            last_verify_ts = now_m
+                            with self._lock:
+                                if self._cancel_event is cancel_ev and self._state.get("active"):
+                                    self._state.update({
+                                        "status": "extracting",
+                                        "message": "Captured cookies; verifying Gemini Web session...",
+                                    })
+                            try:
+                                synced = web_relay_client.sync_session(
+                                    cookie_str,
+                                    authuser=authuser,
+                                    base_dir=base_dir,
+                                )
+                            except Exception:
+                                synced = {"logged_in": False}
+                            if synced.get("logged_in"):
+                                web_relay_store.save_cookie(cookie_str, base_dir=base_dir)
+                                email = str(synced.get("account_email") or "")
+                                mcount = len(synced.get("available_models") or [])
+                                with self._lock:
+                                    if self._cancel_event is cancel_ev:
+                                        self._state.update({
+                                            "status": "logged_in",
+                                            "active": False,
+                                            "account_email": email,
+                                            "models_count": mcount,
+                                            "error": "",
+                                            "message": (
+                                                f"Logged in as {email} ({mcount} models synced)."
+                                                if email
+                                                else f"Logged in ({mcount} models synced)."
+                                            ),
+                                            "finished_at": time.time(),
+                                        })
+                                        self._proc = None
+                                        self._port = 0
+                                _close_cdp_browser(port, proc)
+                                return
+
+                cancel_ev.wait(1.5)
+
+            if not cancel_ev.is_set():
+                with self._lock:
+                    if self._cancel_event is cancel_ev and self._state.get("active"):
+                        self._state.update({
+                            "status": "error",
+                            "active": False,
+                            "error": "Timed out waiting for Gemini login in browser.",
+                            "message": "Login timed out.",
+                            "finished_at": time.time(),
+                        })
+                        self._proc = None
+                        self._port = 0
+                _close_cdp_browser(port, proc)
+        except Exception as exc:
+            with self._lock:
+                if self._cancel_event is cancel_ev and self._state.get("active"):
+                    self._state.update({
+                        "status": "error",
+                        "active": False,
+                        "error": str(exc),
+                        "message": f"Browser login failed: {exc}",
+                        "finished_at": time.time(),
+                    })
+
+
+_DEFAULT_MANAGER = BrowserLoginManager()
+
+
+def start_browser_login(
+    *,
+    authuser: str = "0",
+    timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    return _DEFAULT_MANAGER.start(authuser=authuser, timeout_seconds=timeout_seconds, base_dir=base_dir)
+
+
+def get_browser_login_status() -> dict[str, Any]:
+    return _DEFAULT_MANAGER.status()
+
+
+def cancel_browser_login() -> dict[str, Any]:
+    return _DEFAULT_MANAGER.cancel()
+
+
+def login_via_browser_blocking(
+    *,
+    authuser: str = "0",
+    timeout_seconds: float = DEFAULT_LOGIN_TIMEOUT_S,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """CLI helper: launch browser CDP login and block until completion or timeout."""
+    start_browser_login(authuser=authuser, timeout_seconds=timeout_seconds, base_dir=base_dir)
+    deadline = time.monotonic() + max(10.0, timeout_seconds) + 5.0
+    while time.monotonic() < deadline:
+        st = get_browser_login_status()
+        if not st.get("active"):
+            return st
+        time.sleep(0.5)
+    return cancel_browser_login()

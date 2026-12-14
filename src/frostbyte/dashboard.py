@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 import time
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, collab_blackboard, smart_router, web_relay_cdp, web_relay_client, web_relay_store
 from .codex_chain_compactor import CHAIN_STATE_FILENAME as CODEX_CHAIN_STATE_FILENAME
 from .config import Config
 from .context_store import ContextStore
@@ -75,6 +76,71 @@ def _detect_provider(host: str = "", path: str = "", model: str = "") -> str:
     ):
         return "codex"
     return "gemini"
+
+
+_PREFIX_SENSITIVE_KEYS = (
+    "disabled_prompt_components",
+    "minify_tool_schemas",
+    "compact_manifests",
+    "tool_desc_max_chars",
+    "pin_system_instruction",
+    "relocate_dynamic_sys_tags",
+)
+
+
+def _detect_active_fat_sessions(
+    m_dir: Path,
+    *,
+    min_tokens: int = 50_000,
+    max_age_sec: float = 600.0,
+) -> list[dict[str, Any]]:
+    """Return recent non-helper sessions whose latest prompt_tokens >= min_tokens."""
+    usage_path = m_dir / "usage.jsonl"
+    if not usage_path.exists():
+        return []
+    now = time.time()
+    latest_by_session: dict[str, dict[str, Any]] = {}
+    for line in _read_tail_lines(usage_path, 120):
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(row, dict):
+            continue
+        helper = bool(
+            row.get("is_helper")
+            if "is_helper" in row
+            else is_ide_helper_turn(
+                int(row.get("messages", 0)),
+                str(row.get("model", "")),
+                row.get("thinking_level_req"),
+            )
+        )
+        if helper or row.get("is_checkpoint") or row.get("turn_kind") == "checkpoint":
+            continue
+        ts = _parse_iso_ts(row.get("ts"))
+        if ts is None or (now - ts) > max_age_sec:
+            continue
+        sid = str(row.get("session_id") or row.get("session_pin_key") or "").strip()
+        if not sid:
+            continue
+        pt = int(row.get("prompt_tokens") or 0)
+        prev = latest_by_session.get(sid)
+        if prev is None or ts >= prev["ts"]:
+            latest_by_session[sid] = {
+                "session_id": sid,
+                "prompt_tokens": pt,
+                "cached_tokens": int(row.get("cached_tokens") or 0),
+                "model": str(row.get("model") or ""),
+                "ts": ts,
+            }
+    fat = [
+        {k: v for k, v in info.items() if k != "ts"}
+        for info in latest_by_session.values()
+        if info["prompt_tokens"] >= min_tokens
+    ]
+    fat.sort(key=lambda item: -item["prompt_tokens"])
+    return fat
 
 
 def _empty_provider_bucket() -> dict[str, Any]:
@@ -505,7 +571,7 @@ def collect_metrics(
                     "cache_hit_pct": round((m_cached / m_prompt) * 100.0, 1) if m_prompt > 0 else 0.0,
                 },
                 "shaping_config": shaping_cfg,
-                "recent": list(reversed(annotated_usage[-40:])),
+                "recent": _annotate_and_merge_web_relay_turns(annotated_usage, config),
             },
         },
         "context_store": ContextStore(config.context_db_path).stats(),
@@ -515,6 +581,167 @@ def collect_metrics(
 def render_dashboard_html() -> str:
     """Return the dashboard HTML page from ``static/dashboard.html``."""
     return _DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
+
+
+def _web_relay_base_dir(config: Config) -> Path | None:
+    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
+        return None
+    return (Path(config.data_dir).expanduser().resolve() / "web_relay").resolve()
+
+
+def _collab_base_dir(config: Config) -> Path | None:
+    if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip():
+        return None
+    return (Path(config.data_dir).expanduser().resolve() / "collab").resolve()
+
+
+def _annotate_and_merge_web_relay_turns(
+    annotated_usage: list[dict[str, Any]],
+    config: Config,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    recent_usage = [dict(row) for row in reversed(annotated_usage[-40:])]
+    rdir = _web_relay_base_dir(config)
+    auto_logs = web_relay_store.list_auto_route_logs(limit=60, base_dir=rdir)
+    tasks = web_relay_store.list_tasks(limit=40, base_dir=rdir)
+
+    routed_logs: list[tuple[float, dict[str, Any]]] = []
+    for lg in auto_logs:
+        if not isinstance(lg, dict):
+            continue
+        route_val = str(lg.get("route") or "")
+        if route_val not in ("web_relay", "web_relay_active") or not lg.get("injected"):
+            continue
+        lts = _parse_iso_ts(lg.get("ts"))
+        if lts is not None:
+            routed_logs.append((lts, lg))
+
+    if routed_logs and recent_usage:
+        usage_chron = [
+            (_parse_iso_ts(row.get("ts")) or 0.0, row)
+            for row in reversed(recent_usage)
+            if not row.get("is_helper") and not row.get("is_web_relay")
+        ]
+        used_indices: set[int] = set()
+        for lts, lg in reversed(routed_logs):
+            for idx, (uts, row) in enumerate(usage_chron):
+                if idx in used_indices:
+                    continue
+                win_max = max(30.0, (float(row.get("elapsed_ms") or 0) / 1000.0) + 15.0)
+                if 0.0 <= (uts - lts) <= win_max:
+                    used_indices.add(idx)
+                    row["web_relay_routed"] = True
+                    row["web_relay_model"] = str(lg.get("model") or "auto")
+                    row["auto_route_reason"] = str(lg.get("reason") or "")
+                    break
+
+    if not tasks:
+        return recent_usage
+
+    wr_rows: list[dict[str, Any]] = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        ts = str(t.get("updated_at") or t.get("created_at") or "")
+        created_ts = _parse_iso_ts(t.get("created_at") or ts) or 0.0
+        matched_log: dict[str, Any] | None = None
+        for lts, lg in routed_logs:
+            if -5.0 <= (created_ts - lts) <= 90.0:
+                matched_log = lg
+                break
+        req_model = str(t.get("model") or "auto").strip() or "auto"
+        disp_model = str(t.get("model_display") or "").strip()
+        effort = str(t.get("effort") or "").strip()
+        prompt_txt = str(t.get("prompt") or "")
+        out_txt = str(t.get("display_text") or t.get("text") or "")
+        wr_rows.append(
+            {
+                "ts": ts,
+                "provider": "web_relay",
+                "is_web_relay": True,
+                "is_helper": False,
+                "turn_kind": "web_relay",
+                "web_relay_status": str(t.get("status") or ""),
+                "web_relay_task_id": str(t.get("task_id") or ""),
+                "web_relay_relay_id": str(t.get("relay_id") or ""),
+                "web_relay_requested_model": req_model,
+                "web_relay_effort": effort,
+                "auto_routed": matched_log is not None,
+                "auto_route_reason": str((matched_log or {}).get("reason") or ""),
+                "model": disp_model or req_model,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "uncached_tokens": 0,
+                "candidates_tokens": 0,
+                "thoughts_tokens": 0,
+                "output_tokens": 0,
+                "prompt_chars": len(prompt_txt),
+                "output_chars": len(out_txt),
+                "elapsed_ms": int(round(float(t.get("elapsed") or 0.0) * 1000.0)),
+                "prompt_preview": " ".join(prompt_txt.split())[:120],
+            }
+        )
+
+    combined = recent_usage + wr_rows
+    combined.sort(key=lambda r: _parse_iso_ts(r.get("ts")) or 0.0, reverse=True)
+    return combined[:limit]
+
+
+def _collect_web_relay_status(config: Config) -> dict[str, Any]:
+    rdir = _web_relay_base_dir(config)
+    state = web_relay_store.load_state(base_dir=rdir)
+    cookie_str = web_relay_store.load_cookie(base_dir=rdir)
+    health = (
+        web_relay_client.check_cookie_health(web_relay_client.cookie_to_dict(cookie_str))
+        if cookie_str
+        else {
+            "has_1psid": False,
+            "has_1psidts": False,
+            "has_sid": False,
+            "cookie_count": 0,
+            "healthy": False,
+        }
+    )
+    best_model, best_effort = web_relay_client.pick_best_account_model(state)
+    models = state.get("available_models") or []
+    relays_raw = web_relay_store.list_relays(base_dir=rdir)
+    relays = [
+        {
+            "relay_id": str(r.get("relay_id") or ""),
+            "relay_enabled": bool(r.get("relay_enabled")),
+            "subagent_id": str(r.get("subagent_id") or ""),
+            "model": str(r.get("model") or ""),
+            "effort": str(r.get("effort") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+        for r in relays_raw[:20]
+    ]
+    cdir = _collab_base_dir(config)
+    policy = smart_router.normalize_route_policy(
+        state.get("auto_route_policy"),
+        auto_route_enabled=state.get("auto_route"),
+    )
+    return {
+        "ok": True,
+        "logged_in": bool(state.get("logged_in")),
+        "has_cookie": bool(cookie_str),
+        "account_email": str(state.get("account_email") or ""),
+        "account_locale": str(state.get("account_locale") or ""),
+        "authuser": str(state.get("authuser") or "0"),
+        "synced_at": str(state.get("synced_at") or ""),
+        "cookie_health": state.get("cookie_health") if (state.get("logged_in") and isinstance(state.get("cookie_health"), dict)) else health,
+        "recommended": {"model": best_model, "effort": best_effort},
+        "auto_route": bool(state.get("auto_route")),
+        "auto_route_policy": policy,
+        "auto_route_model": str(state.get("auto_route_model") or "auto"),
+        "auto_route_log_path": str(web_relay_store.auto_route_log_path(rdir)),
+        "auto_route_logs": web_relay_store.list_auto_route_logs(limit=30, base_dir=rdir),
+        "collab": collab_blackboard.summarize_collab_stats(base_dir=cdir),
+        "models": models,
+        "relays": relays,
+        "browser_login": web_relay_cdp.get_browser_login_status(),
+    }
 
 
 def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int = 8082):
@@ -583,7 +810,41 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 _maybe_schedule_quota_refresh(payload)
                 self._send_json(HTTPStatus.OK, payload)
                 return
+            if path == "/api/web-relay":
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/collab/status":
+                cdir = _collab_base_dir(config)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "stats": collab_blackboard.summarize_collab_stats(base_dir=cdir),
+                        "boards": collab_blackboard.list_blackboards(limit=20, base_dir=cdir),
+                    },
+                )
+                return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
+
+        def _read_json_body(self, *, max_bytes: int = 65536) -> dict[str, Any] | None:
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+                return None
+            if content_length < 0 or content_length > max_bytes:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload out of bounds"})
+                return None
+            raw = self.rfile.read(content_length) if content_length else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
+                return None
+            if not isinstance(body, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
+                return None
+            return body
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
@@ -627,25 +888,185 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 else:
                     self._send_json(HTTPStatus.BAD_GATEWAY, res)
                 return
+            if path == "/api/web-relay/browser-login":
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                authuser = str(body.get("authuser") or "0").strip() or "0"
+                try:
+                    web_relay_cdp.start_browser_login(
+                        authuser=authuser,
+                        base_dir=_web_relay_base_dir(config),
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/browser-cancel":
+                web_relay_cdp.cancel_browser_login()
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/login":
+                body = self._read_json_body(max_bytes=262144)
+                if body is None:
+                    return
+                rdir = _web_relay_base_dir(config)
+                raw_cookie = str(body.get("cookie") or "").strip()
+                authuser = str(body.get("authuser") or "0").strip() or "0"
+                verify = bool(body.get("verify", True))
+                try:
+                    if raw_cookie:
+                        parsed = web_relay_client.parse_cookie_input(raw_cookie)
+                        web_relay_store.save_cookie(parsed, base_dir=rdir)
+                    else:
+                        parsed = web_relay_store.load_cookie(base_dir=rdir)
+                    if not parsed:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "No cookie provided and no saved cookie found."},
+                        )
+                        return
+                    if verify:
+                        web_relay_client.sync_session(parsed, authuser=authuser, base_dir=rdir)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/models/refresh":
+                rdir = _web_relay_base_dir(config)
+                state = web_relay_store.load_state(base_dir=rdir)
+                cookie_str = web_relay_store.load_cookie(base_dir=rdir)
+                if not cookie_str:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"ok": False, "error": "Not logged in. Sign in via browser or paste a cookie first."},
+                    )
+                    return
+                try:
+                    models = web_relay_client.fetch_available_models(
+                        cookie_str=cookie_str,
+                        bl=str(state.get("bl") or web_relay_client.DEFAULT_BL),
+                        f_sid=str(state.get("f_sid") or ""),
+                        snlm0e=str(state.get("snlm0e") or ""),
+                        rpc_prefix=web_relay_client.normalize_rpc_prefix(
+                            str(state.get("rpc_prefix") or web_relay_client.DEFAULT_RPC_PREFIX)
+                        ),
+                    )
+                    if models:
+                        web_relay_store.update_state({"available_models": models}, base_dir=rdir)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/auto-route":
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                rdir = _web_relay_base_dir(config)
+                patch: dict[str, Any] = {}
+                if "auto_route_policy" in body:
+                    raw_pol = str(body.get("auto_route_policy") or "smart").strip().lower()
+                    if raw_pol not in smart_router.VALID_ROUTE_POLICIES:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid policy: {raw_pol}"})
+                        return
+                    patch["auto_route_policy"] = raw_pol
+                    if "auto_route" not in body:
+                        patch["auto_route"] = raw_pol != "off"
+                if "auto_route" in body:
+                    en = bool(body.get("auto_route"))
+                    patch["auto_route"] = en
+                    if not en:
+                        patch["auto_route_policy"] = "off"
+                    elif patch.get("auto_route_policy") in (None, "off"):
+                        cur_st = web_relay_store.load_state(base_dir=rdir)
+                        prev_pol = str(cur_st.get("auto_route_policy") or "").strip().lower()
+                        patch["auto_route_policy"] = prev_pol if prev_pol in ("smart", "conservative", "aggressive") else "smart"
+                if "auto_route_model" in body:
+                    patch["auto_route_model"] = str(body.get("auto_route_model") or "auto").strip() or "auto"
+                if patch:
+                    web_relay_store.update_state(patch, base_dir=rdir)
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/collab/dispatch":
+                body = self._read_json_body(max_bytes=65536)
+                if body is None:
+                    return
+                prompt_val = str(body.get("prompt") or "").strip()
+                if not prompt_val:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "prompt is required"})
+                    return
+                rdir = _web_relay_base_dir(config)
+                cdir = _collab_base_dir(config)
+                job = dict(body)
+                if not job.get("relay_dir") and rdir is not None:
+                    job["relay_dir"] = str(rdir)
+                if not job.get("collab_dir") and cdir is not None:
+                    job["collab_dir"] = str(cdir)
+                eff_rdir = Path(job["relay_dir"]) if job.get("relay_dir") else rdir
+                task_id = str(job.get("task_id") or "").strip()
+                if not task_id:
+                    task = web_relay_client.start_background_turn(
+                        prompt=prompt_val,
+                        model=str(job.get("model") or "auto"),
+                        effort=str(job.get("effort") or "auto"),
+                        relay_id=str(job.get("relay_id") or job.get("session_key") or "default"),
+                        timeout=max(20, min(300, int(job.get("timeout") or 90))),
+                        base_dir=eff_rdir,
+                    )
+                    task_id = str(task.get("task_id") or "")
+                    job["task_id"] = task_id
+                smart_router.trigger_collab_job_thread(job)
+                resp_payload: dict[str, Any] = {"ok": True, "task_id": task_id, "status": "running"}
+                try:
+                    wait_s = min(4.5, max(0.0, float(body.get("wait_seconds") or 0.0)))
+                except (TypeError, ValueError):
+                    wait_s = 0.0
+                if wait_s > 0.0 and task_id:
+                    done = web_relay_client.wait_for_task(task_id, wait_seconds=wait_s, base_dir=eff_rdir)
+                    if isinstance(done, dict):
+                        st_val = str(done.get("status") or "running")
+                        ans = str(done.get("display_text") or done.get("text") or "").strip()
+                        resp_payload["status"] = st_val
+                        if st_val == "completed" and ans and not smart_router._NEEDS_CONTEXT_REPLY_RE.search(ans):
+                            resp_payload["text"] = ans[:16000]
+                            resp_payload["model_display"] = str(done.get("model_display") or done.get("model") or "")
+                self._send_json(HTTPStatus.OK, resp_payload)
+                return
+            if path == "/api/web-relay/auto-route/clear":
+                rdir = _web_relay_base_dir(config)
+                web_relay_store.clear_auto_route_logs(base_dir=rdir)
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/web-relay/logout":
+                rdir = _web_relay_base_dir(config)
+                web_relay_store.clear_cookie(base_dir=rdir)
+                web_relay_store.update_state(
+                    {
+                        "logged_in": False,
+                        "snlm0e": "",
+                        "f_sid": "",
+                        "account_email": "",
+                        "available_models": [],
+                        "synced_at": "",
+                    },
+                    base_dir=rdir,
+                )
+                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
             if path != "/api/shaping":
                 self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
                 return
-            try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
-                return
-            if content_length < 0 or content_length > 65536:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload out of bounds"})
-                return
-            raw = self.rfile.read(content_length) if content_length else b"{}"
-            try:
-                body = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
-                return
-            if not isinstance(body, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON object"})
+            body = self._read_json_body(max_bytes=65536)
+            if body is None:
                 return
             for bool_key in (
                 "adaptive_thinking",
@@ -656,6 +1077,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 "model_condense_enabled",
                 "tail_read_dedup",
                 "pin_system_instruction",
+                "defer_component_changes",
                 "relocate_dynamic_sys_tags",
                 "codex_chain_reset_enabled",
                 "codex_chain_reset_llm_enabled",
@@ -808,8 +1230,33 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         {"ok": False, "error": "disabled_prompt_components must be a list of <=500 non-empty strings"},
                     )
                     return
+            prev_cfg = load_shaping_config(m_dir)
             saved = save_shaping_config(m_dir, body)
-            self._send_json(HTTPStatus.OK, {"ok": True, "shaping_config": saved})
+            changed_prefix_keys = [
+                k for k in _PREFIX_SENSITIVE_KEYS
+                if k in body and saved.get(k) != prev_cfg.get(k)
+            ]
+            resp_payload: dict[str, Any] = {"ok": True, "shaping_config": saved}
+            if changed_prefix_keys:
+                fat_sessions = _detect_active_fat_sessions(m_dir)
+                if fat_sessions:
+                    max_pt = max(s["prompt_tokens"] for s in fat_sessions)
+                    deferred = bool(saved.get("defer_component_changes", True))
+                    resp_payload["cache_warning"] = {
+                        "active_sessions": fat_sessions,
+                        "max_prompt_tokens": max_pt,
+                        "changed_keys": changed_prefix_keys,
+                        "deferred": deferred,
+                        "message": (
+                            f"Active session has ~{max_pt:,} prompt tokens; prefix change ({', '.join(changed_prefix_keys)}) "
+                            + (
+                                "is deferred until a new session starts to protect KV cache."
+                                if deferred
+                                else "may trigger a cold cache miss on the next turn!"
+                            )
+                        ),
+                    }
+            self._send_json(HTTPStatus.OK, resp_payload)
 
     return _Handler
 

@@ -22,6 +22,47 @@ def default_mcp_config_path() -> Path:
     return Path.home() / ".gemini" / "config" / "mcp_config.json"
 
 
+def default_antigravity_hooks_path() -> Path:
+    """Return global Antigravity / Gemini CLI hooks.json path."""
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def install_antigravity_pre_invocation_hook(
+    *,
+    hooks_path: Path | None = None,
+    plugin_dir: Path | None = None,
+    python_executable: str | None = None,
+) -> Path:
+    """Register FrostByte PreInvocation hook in global ~/.gemini/config/hooks.json (agy.exe skips plugin PreInvocation)."""
+    target = hooks_path or default_antigravity_hooks_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    pdir = plugin_dir or default_plugin_target_dir()
+    entry = pdir / "scripts" / "hook_entry.py"
+    py_exe = python_executable or sys.executable
+    py_q = f'"{py_exe}"' if (" " in py_exe and not py_exe.startswith('"')) else py_exe
+    entry_s = str(entry)
+    entry_q = f'"{entry_s}"' if (" " in entry_s and not entry_s.startswith('"')) else entry_s
+    data["frostbyte-pre-invocation"] = {
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": f"{py_q} {entry_q} --pre-invocation",
+                "timeout": 12,
+            }
+        ]
+    }
+    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
 def install_mcp_config(
     *,
     config_path: Path | None = None,
@@ -107,6 +148,10 @@ def install_plugin(
     rules_dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(plugin_src / "rules" / "AGENTS.md", rules_dest / "AGENTS.md")
 
+    agents_src = plugin_src / "agents"
+    if agents_src.is_dir():
+        _sync_pkg_tree(agents_src, dest / "agents")
+
     scripts_dest = dest / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(plugin_src / "scripts" / "hook_entry.py", scripts_dest / "hook_entry.py")
@@ -139,6 +184,17 @@ def check_plugin_sync(plugin_dir: Path, source_root: Path | None = None) -> list
             continue
         if not dst_file.is_file() or _file_sha256(src_file) != _file_sha256(dst_file):
             drifted.append(f"plugin/{rel}")
+
+    agents_src = plugin_src / "agents"
+    if agents_src.is_dir():
+        agents_dst = plugin_dir / "agents"
+        for src_file in sorted(agents_src.rglob("*")):
+            if not src_file.is_file():
+                continue
+            rel_agent = src_file.relative_to(agents_src)
+            dst_file = agents_dst / rel_agent
+            if not dst_file.is_file() or _file_sha256(src_file) != _file_sha256(dst_file):
+                drifted.append(f"plugin/agents/{rel_agent.as_posix()}")
 
     pkg_src = repo_root / "src" / "frostbyte"
     bundled_pkg = plugin_dir / "scripts" / "_pkg" / "frostbyte"
@@ -474,6 +530,10 @@ def _install_codex_local_plugin(
     rules_dest = dest / "rules"
     rules_dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(plugin_src / "rules" / "AGENTS.md", rules_dest / "AGENTS.md")
+
+    agents_src = plugin_src / "agents"
+    if agents_src.is_dir():
+        _sync_pkg_tree(agents_src, dest / "agents")
 
     scripts_dest = dest / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)

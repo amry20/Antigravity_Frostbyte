@@ -22,10 +22,17 @@ def main() -> int:
     _bootstrap_path()
     os.environ.setdefault("FROSTBYTE_CLI_SCRIPT", str(Path(__file__).resolve()))
     from frostbyte.cli import main as cli_main
-    from frostbyte.hook import main as hook_main, post_invocation_main, session_start_main
+    from frostbyte.hook import (
+        main as hook_main,
+        post_invocation_main,
+        pre_invocation_main,
+        session_start_main,
+    )
 
     if sys.argv[1:] == ["--session-start"]:
         return session_start_main()
+    if sys.argv[1:] == ["--pre-invocation"]:
+        return pre_invocation_main()
     if sys.argv[1:] == ["--post-invocation"]:
         return post_invocation_main()
     if len(sys.argv) > 1:

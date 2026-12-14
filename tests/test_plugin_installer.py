@@ -17,10 +17,12 @@ from frostbyte.plugin_installer import (
 def _make_fake_repo(root: Path) -> Path:
     plugin = root / "plugin"
     (plugin / "rules").mkdir(parents=True)
+    (plugin / "agents").mkdir(parents=True)
     (plugin / "scripts").mkdir(parents=True)
     (plugin / "plugin.json").write_text('{"name": "frostbyte"}', encoding="utf-8")
     (plugin / "hooks.json").write_text(json.dumps({"PreToolUse": []}), encoding="utf-8")
     (plugin / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    (plugin / "agents" / "fb-web-relay.md").write_text("---\nname: fb-web-relay\n---\n", encoding="utf-8")
     (plugin / "scripts" / "hook_entry.py").write_text("# entry\n", encoding="utf-8")
 
     pkg = root / "src" / "frostbyte"
@@ -44,14 +46,16 @@ def test_detects_plugin_and_pkg_drift(tmp_path: Path) -> None:
     target = tmp_path / "installed"
     install_plugin(source_root=repo, target_dir=target)
 
-    # Modify repo plugin file & pkg file
+    # Modify repo plugin file, agent file, & pkg file
     (repo / "plugin" / "rules" / "AGENTS.md").write_text("# Updated Rules\n", encoding="utf-8")
+    (repo / "plugin" / "agents" / "fb-web-relay.md").write_text("---\nname: fb-web-relay\n---\nupdated\n", encoding="utf-8")
     (repo / "src" / "frostbyte" / "hook.py").write_text("def run(): return 2\n", encoding="utf-8")
 
     issues = validate_plugin_dir(target, check_sync=True, source_root=repo)
     assert len(issues) == 1
     assert "out of sync" in issues[0]
     assert "plugin/rules/AGENTS.md" in issues[0]
+    assert "plugin/agents/fb-web-relay.md" in issues[0]
     assert "frostbyte/hook.py" in issues[0]
 
 
@@ -89,3 +93,23 @@ def test_audit_gemini_hygiene_detects_shadow_dups_and_oversized_rules(tmp_path: 
     assert len(rep["oversized_rules"]) == 1
     assert rep["total_rule_bytes"] == 9100
     assert len(rep["warnings"]) == 3
+
+
+def test_install_antigravity_pre_invocation_hook_merges_existing(tmp_path: Path) -> None:
+    from frostbyte.plugin_installer import install_antigravity_pre_invocation_hook
+
+    hooks_file = tmp_path / "hooks.json"
+    hooks_file.write_text('{"custom-hook": {"PreToolUse": []}}\n', encoding="utf-8")
+    pdir = tmp_path / "plugins" / "frostbyte"
+    out = install_antigravity_pre_invocation_hook(
+        hooks_path=hooks_file,
+        plugin_dir=pdir,
+        python_executable="python",
+    )
+    assert out == hooks_file
+    parsed = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert "custom-hook" in parsed
+    assert "frostbyte-pre-invocation" in parsed
+    cmd = parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["command"]
+    assert "--pre-invocation" in cmd
+    assert "hook_entry.py" in cmd
