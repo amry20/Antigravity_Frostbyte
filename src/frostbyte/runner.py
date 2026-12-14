@@ -58,6 +58,41 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
     return [sh_exe, "-c", cmd]
 
 
+_TEST_RUNNER_CMD_RE = re.compile(
+    r"\b(?:pytest|py\.test|unittest|npm\s+test|pnpm\s+test|yarn\s+test|vitest|jest|cargo\s+test|go\s+test|ctest)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_verified_test_summary(exit_code: int, raw_output: str) -> str:
+    txt = str(raw_output or "")
+    m = re.search(
+        r"(\d+\s+(?:passed|failed|error|errors|skipped)(?:\s*,\s*\d+\s+(?:passed|failed|error|errors|skipped|xfailed|xpassed|warnings?))*)",
+        txt,
+        re.IGNORECASE,
+    )
+    if m:
+        return f"exit_code={exit_code}, {m.group(1).strip()}"
+    return f"exit_code={exit_code}"
+
+
+def _record_verified_test_evidence(session_id: str | None, cmd: str, exit_code: int, raw_output: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid or not _TEST_RUNNER_CMD_RE.search(cmd or ""):
+        return
+    try:
+        from . import collab_blackboard
+
+        collab_blackboard.record_test_evidence(
+            sid,
+            command=cmd[:180],
+            summary=_extract_verified_test_summary(exit_code, raw_output),
+            exit_code=exit_code,
+        )
+    except Exception:
+        pass
+
+
 def execute_raw_command(
     cmd: str,
     *,
@@ -100,6 +135,7 @@ def run_wrapped_command(
         exit_code, raw_output = execute_raw_command(
             cmd, cwd=effective_cwd, shell_mode=shell_mode
         )
+        _record_verified_test_evidence(session_id, cmd, exit_code, raw_output)
         raw_bytes = len(raw_output.encode("utf-8"))
         SavingsLedger(config.ledger_path).record(
             cmd=cmd,
@@ -134,6 +170,7 @@ def run_wrapped_command(
     exit_code, raw_output = execute_raw_command(
         cmd, cwd=effective_cwd, shell_mode=shell_mode
     )
+    _record_verified_test_evidence(session_id, cmd, exit_code, raw_output)
     effective_max_bytes = (
         max(config.max_bytes, 6144) if _LISTING_CMD_RE.match(cmd) else config.max_bytes
     )

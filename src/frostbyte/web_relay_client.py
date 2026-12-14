@@ -2564,15 +2564,7 @@ def start_background_turn(
             effort = "high"
     try:
         st_cap = web_relay_store.load_state(base_dir=base_dir, account_id=eff_acct)
-        max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
-        max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
-        if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
-            cur_m = re.sub(r"[\s_]+", "-", str(model or "auto").strip().lower())
-            if cur_m in ("pro", "4-neon", "neon", "thinking", "ultra", "auto", ""):
-                model = "fast"
-                cur_e = str(effort or "").strip().lower()
-                if cur_e in ("", "auto", "unspecified", "medium", "max"):
-                    effort = max_eff
+        model, effort = web_relay_store.clamp_web_model_and_effort(model, effort, st_cap)
     except Exception:
         pass
     init_cid = conversation_id

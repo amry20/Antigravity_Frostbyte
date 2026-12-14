@@ -1324,13 +1324,66 @@ class TestDashboard(unittest.TestCase):
                     self.assertEqual(del_body["active_account_id"], "default")
                     self.assertEqual(len(del_body["accounts"]), 1)
 
-                # Dashboard HTML includes multi-account dropdown and usage/quota tiles
+                # Dashboard HTML includes multi-account dropdown, usage/quota tiles, and group chat feed
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     html_txt = resp.read().decode("utf-8")
                     self.assertIn("wr-account-select", html_txt)
                     self.assertIn("wr-usage-summary", html_txt)
                     self.assertIn("wr-quota-status", html_txt)
                     self.assertIn("tbl-wr-accounts", html_txt)
+                    self.assertIn("wr-group-chat-feed", html_txt)
+                    self.assertIn("renderWrGroupChat", html_txt)
+
+                # Group chat feed includes Web Relay responses + other engineer roles distinctly
+                from frostbyte import collab_blackboard
+                t_rec = web_relay_store.create_task(
+                    prompt="Review auth flow",
+                    model="fast",
+                    effort="medium",
+                    relay_id="post_fix_review",
+                    collab_managed=True,
+                    base_dir=relay_dir,
+                )
+                web_relay_store.update_task(
+                    t_rec["task_id"],
+                    {"status": "completed", "display_text": "LGTM: Auth flow verified."},
+                    base_dir=relay_dir,
+                )
+                web_relay_store.append_auto_route_log(
+                    {
+                        "ts": "2026-12-14T19:00:00Z",
+                        "route": "web_relay",
+                        "reason": "complex_review",
+                        "router_model": "gemini-3.5-flash-lite",
+                        "model": "fast",
+                        "prompt_preview": "Review auth flow",
+                    },
+                    base_dir=relay_dir,
+                )
+                collab_dir = Path(tmp_str) / "collab"
+                collab_blackboard.update_blackboard(
+                    "sess-chat-1",
+                    {
+                        "goal_summary": "Audit auth middleware",
+                        "consensus": "approved",
+                        "last_review_verdict": "LGTM: clean",
+                    },
+                    base_dir=collab_dir,
+                )
+                with patch("frostbyte.dashboard._collab_base_dir", return_value=collab_dir):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
+                        gc_body = json.loads(resp.read().decode("utf-8"))
+                gc = gc_body.get("group_chat") or []
+                self.assertLessEqual(len(gc), 15)
+                self.assertGreaterEqual(len(gc), 4)
+                self.assertGreaterEqual(float(gc[0]["ts"]), float(gc[-1]["ts"]))
+                roles = {m.get("sender_role") for m in gc}
+                self.assertIn("web_relay", roles)
+                self.assertIn("helper_llm", roles)
+                self.assertIn("main_engineer", roles)
+                self.assertIn("orchestrator", roles)
+                relay_msgs = [m for m in gc if m.get("sender_role") == "web_relay"]
+                self.assertTrue(any("LGTM: Auth flow verified." in str(m.get("body") or "") for m in relay_msgs))
 
                 # 5. POST /api/web-relay/logout clears cookie & state cleanly (round-trip)
                 lreq = urllib.request.Request(

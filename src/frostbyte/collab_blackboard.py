@@ -440,6 +440,7 @@ def record_test_evidence(
     *,
     command: str,
     summary: str = "",
+    exit_code: int | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Record latest verification/test command on an existing session blackboard."""
@@ -453,11 +454,17 @@ def record_test_evidence(
         if not cur:
             return None
         merged = {**_empty_board(sk), **cur, "session_key": sk}
-        merged["last_test_summary"] = {
+        entry: dict[str, Any] = {
             "command": str(command or "").strip()[:200],
             "summary": str(summary or "").strip()[:300],
             "updated_at_iso": _utc_now_iso(),
         }
+        if exit_code is not None:
+            entry["exit_code"] = int(exit_code)
+            entry["verified"] = (int(exit_code) == 0)
+        else:
+            entry["verified"] = False
+        merged["last_test_summary"] = entry
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, merged)

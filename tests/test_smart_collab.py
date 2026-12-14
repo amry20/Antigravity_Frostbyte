@@ -2947,6 +2947,229 @@ class TestSmartCollab(unittest.TestCase):
             ("fast", "low"),
         )
 
+    def test_min_web_model_floor_forbids_low_and_enforces_hydrogen_thinking_medium(self) -> None:
+        floored_state = {
+            "min_web_model": "fast",
+            "min_web_effort": "medium",
+            "max_web_model": "fast",
+            "max_web_effort": "high",
+            "available_models": [
+                {"id": "1", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+                {"id": "2", "name": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+            ],
+        }
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Jalankan smoke test pytest", preferred_model="smart", state=floored_state),
+            ("fast", "medium"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Cek status singkat", preferred_model="fast", state=floored_state),
+            ("fast", "medium"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Cek status singkat", preferred_model="flash-lite", state=floored_state),
+            ("fast", "medium"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Analisis root cause race condition deadlock", preferred_model="smart", state=floored_state),
+            ("fast", "high"),
+        )
+        self.assertEqual(
+            web_relay_store.clamp_web_model_and_effort("fast", "low", floored_state),
+            ("fast", "medium"),
+        )
+        self.assertEqual(
+            web_relay_store.clamp_web_model_and_effort("flash-lite", "minimal", floored_state),
+            ("fast", "medium"),
+        )
+
+    def test_delta_diff_priority_and_full_needs_context_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Prioritized diff puts core/modified files before MEMORY.md / Start-FrostByte.bat
+            fake_diff = (
+                "diff --git a/MEMORY.md b/MEMORY.md\n"
+                "--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/Start-FrostByte.bat b/Start-FrostByte.bat\n"
+                "--- a/Start-FrostByte.bat\n+++ b/Start-FrostByte.bat\n@@ -1 +1 @@\n-x\n+y\n"
+                "diff --git a/src/frostbyte/hook.py b/src/frostbyte/hook.py\n"
+                "--- a/src/frostbyte/hook.py\n+++ b/src/frostbyte/hook.py\n@@ -1 +1 @@\n-old\n+new\n"
+            )
+
+            class _Proc:
+                def __init__(self, stdout: str) -> None:
+                    self.returncode = 0
+                    self.stdout = stdout
+
+            def _fake_run(cmd, **kwargs):
+                if "rev-parse" in cmd:
+                    return _Proc(str(root))
+                if "status" in cmd:
+                    return _Proc(" M MEMORY.md\n M Start-FrostByte.bat\n M src/frostbyte/hook.py")
+                if "--stat" in cmd:
+                    return _Proc(" 3 files changed")
+                return _Proc(fake_diff)
+
+            with patch.object(smart_router.subprocess, "run", side_effect=_fake_run):
+                blk, files = smart_router.pack_git_diff_context(
+                    cwd=root,
+                    max_bytes=1200,
+                    priority_files=["src/frostbyte/hook.py"],
+                )
+            self.assertEqual(files[0], "src/frostbyte/hook.py")
+            self.assertIn("src/frostbyte/hook.py", blk)
+
+            # 2) Explicit NEEDS_CONTEXT: file:start-end returns full range even > 3072 bytes
+            big_py = root / "src" / "big.py"
+            big_py.parent.mkdir(parents=True, exist_ok=True)
+            lines = [f"def fn_{i}(): return '{'x' * 50}_{i}'\n" for i in range(1, 140)]
+            big_py.write_text("".join(lines), encoding="utf-8")
+            ctx_blk, added, _, used_h = smart_router.resolve_needs_context_with_helper(
+                "NEEDS_CONTEXT: src/big.py:1-120",
+                cwd=root,
+                max_file_bytes=3072,
+                max_total_bytes=8192,
+            )
+            self.assertFalse(used_h)
+            self.assertEqual(added, ["src/big.py"])
+            self.assertIn("def fn_115():", ctx_blk)
+
+    def test_verified_test_status_and_anti_boilerplate_dedup(self) -> None:
+        from frostbyte import dashboard, runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            collab_dir = Path(tmp) / "collab"
+            sid = "conv-ver-test-1"
+            collab_blackboard.update_blackboard(sid, {"goal_summary": "Verify pytest"}, base_dir=collab_dir)
+            with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
+                runner._record_verified_test_evidence(
+                    sid,
+                    "python -m pytest -q",
+                    0,
+                    "409 passed, 1 warning in 30.0s\n",
+                )
+                board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+            ts = board["last_test_summary"]
+            self.assertEqual(ts["exit_code"], 0)
+            self.assertTrue(ts["verified"])
+            self.assertIn("409 passed", ts["summary"])
+
+            rev_prompt = smart_router.build_post_fix_review_prompt(
+                "diff --git a/a.py b/a.py",
+                last_user_text="Fix bug",
+                changed_files=["a.py"],
+                test_summary="python -m pytest -q (exit_code=0, 409 passed)",
+                test_verified=True,
+            )
+            self.assertIn("Verified Test Status:", rev_prompt)
+            self.assertNotIn("exit status unverified", rev_prompt)
+
+            # Mid-task prompt is concise
+            mid_p = smart_router.build_mid_task_check_prompt("diff --git a/a.py b/a.py", changed_files=["a.py"], tools_turn_count=3)
+            self.assertIn("[Mid-Task Check | turn=3]", mid_p)
+            self.assertLess(len(mid_p), 300)
+
+            # Identical prompt + diff_hash dedups within TTL
+            dashboard._remember_collab_dispatch("ws_1", "post_fix_review", rev_prompt, "task-dup-1", diff_hash="dh-123")
+            self.assertEqual(
+                dashboard._dedup_collab_dispatch("ws_1", "post_fix_review", rev_prompt, diff_hash="dh-123"),
+                "task-dup-1",
+            )
+            self.assertEqual(
+                dashboard._dedup_collab_dispatch("ws_1", "post_fix_review", rev_prompt, diff_hash="dh-456"),
+                "",
+            )
+
+    def test_subagent_and_coordination_tools_exempt_from_no_diff_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(data_dir=root / "data", guard_tool_loops=True, guard_max_no_diff_turns=4)
+            sid = "conv-subagent-free-1"
+            with patch.object(smart_router, "compute_git_diff_hash", return_value="hash-same"):
+                # Subagent payload (even with run_command) is not capped by no_diff_tool_turns
+                for i in range(6):
+                    res = process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid,
+                            "parentConversationId": "parent-1",
+                            "cwd": str(root),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo sub-{i}"}},
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow")
+
+                # Coordination & targeted read-slice tools do not trip the no-diff circuit breaker
+                sid2 = "conv-coord-free-2"
+                for i in range(6):
+                    res = process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid2,
+                            "cwd": str(root),
+                            "toolCall": {"name": "send_message", "args": {"Recipient": "a1", "Message": f"msg-{i}"}},
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow")
+
+    def test_record_test_evidence_verified_flag_and_priority_diff_ordering(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            collab_dir = tp / "collab"
+            sid = "sess-evidence-prio-1"
+            collab_blackboard.update_blackboard(sid, {"last_user_prompt": "verify fix"}, base_dir=collab_dir)
+
+            failed = collab_blackboard.record_test_evidence(
+                sid,
+                command="python -m pytest -q",
+                summary="1 failed",
+                exit_code=1,
+                base_dir=collab_dir,
+            )
+            self.assertIsNotNone(failed)
+            self.assertEqual(failed["last_test_summary"]["exit_code"], 1)
+            self.assertFalse(failed["last_test_summary"]["verified"])
+
+            passed = collab_blackboard.record_test_evidence(
+                sid,
+                command="python -m pytest -q",
+                summary="410 passed",
+                exit_code=0,
+                base_dir=collab_dir,
+            )
+            self.assertIsNotNone(passed)
+            self.assertEqual(passed["last_test_summary"]["exit_code"], 0)
+            self.assertTrue(passed["last_test_summary"]["verified"])
+
+            repo = tp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "MEMORY.md").write_text("# Memory\ninitial\n", encoding="utf-8")
+            (repo / "notes.md").write_text("# Notes\ninitial\n", encoding="utf-8")
+            subprocess.run(["git", "add", "MEMORY.md", "notes.md"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            (repo / "MEMORY.md").write_text("# Memory\nupdated memory line\n", encoding="utf-8")
+            (repo / "notes.md").write_text("# Notes\nupdated priority line\n", encoding="utf-8")
+
+            diff_block, changed = smart_router.pack_git_diff_context(
+                cwd=repo,
+                priority_files=["notes.md"],
+            )
+            self.assertIn("diff --git a/notes.md b/notes.md", diff_block)
+            self.assertIn("diff --git a/MEMORY.md b/MEMORY.md", diff_block)
+            self.assertLess(
+                diff_block.index("diff --git a/notes.md b/notes.md"),
+                diff_block.index("diff --git a/MEMORY.md b/MEMORY.md"),
+            )
+            self.assertEqual(changed[0], "notes.md")
+
 
 if __name__ == "__main__":
     unittest.main()

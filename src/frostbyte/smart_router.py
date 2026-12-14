@@ -226,24 +226,18 @@ def pick_smart_web_model(
 
     def _apply_max_cap(m_alias: str, eff: str) -> tuple[str, str]:
         st_cap = state if isinstance(state, dict) else {}
-        max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
-        max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
-        if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
-            m_norm = str(m_alias or "").strip().lower()
-            if m_norm in ("pro", "4-neon", "neon", "thinking", "ultra", "auto", ""):
-                return "fast", ("low" if eff == "low" else max_eff)
-        return m_alias, eff
+        return web_relay_store.clamp_web_model_and_effort(m_alias, eff, st_cap)
 
     pref = str(preferred_model or "auto").strip().lower()
     if pref and pref not in ("auto", "smart"):
         if is_test_prompt and pref in ("pro", "4-neon", "neon", "thinking", "ultra"):
-            return "fast", "low"
+            return _apply_max_cap("fast", "low")
         if pref == "thinking":
             return _apply_max_cap(pref, "high")
         if pref in ("pro", "4-neon", "neon"):
             return _apply_max_cap("pro", "medium")
         if pref in ("fast", "flash-lite", "flash-plus", "hydrogen", "4-hydrogen"):
-            return "fast" if "hydrogen" in pref else pref, "low"
+            return _apply_max_cap("fast" if "hydrogen" in pref else pref, "low")
         return _apply_max_cap(pref, "auto")
 
     hint = str(router_hint or "").strip().lower()
@@ -255,9 +249,9 @@ def pick_smart_web_model(
                 p.startswith("tests/") or "/tests/" in p or Path(p).name.startswith("test_")
                 for p in mod_items
             ):
-                return "fast", "low"
+                return _apply_max_cap("fast", "low")
     if is_test_prompt:
-        return "fast", "low"
+        return _apply_max_cap("fast", "low")
     rank = {"fast": 1, "pro": 2, "thinking": 3}
     if purpose == "hybrid_pack" or _THINKING_HINT_RE.search(test_probe_text):
         floor = "thinking"
@@ -1194,13 +1188,15 @@ def resolve_needs_context_with_helper(
     root = (cwd or Path.cwd()).resolve()
 
     if all_exact_slices:
+        eff_file_bytes = max(max_file_bytes, 12288)
+        eff_total_bytes = max(max_total_bytes, 24576)
         ctx_block, files_added, _ = pack_local_context(
             "",
             eff_hints,
             cwd=cwd,
             max_files=max_files,
-            max_file_bytes=max_file_bytes,
-            max_total_bytes=max_total_bytes,
+            max_file_bytes=eff_file_bytes,
+            max_total_bytes=eff_total_bytes,
             allow_bare_dirs=has_explicit_group,
         )
 
@@ -1751,21 +1747,27 @@ def build_post_fix_review_prompt(
     last_user_text: str = "",
     changed_files: list[str] | None = None,
     test_summary: str = "",
+    test_verified: bool | None = None,
 ) -> str:
     """Build concise Stage-2 Post-Fix Patch Review prompt after Main IDE Model edits."""
     scrubbed_q, _ = scrub_secrets(last_user_text[:400])
     scrubbed_diff, _ = scrub_secrets(diff_block[:8000])
     files_str = ", ".join(changed_files[:6]) if changed_files else "(working tree)"
-    test_line = f"Recent Verification Invoked (exit status unverified): {scrub_secrets(test_summary[:240])[0]}\n" if test_summary else ""
+    is_ver = bool(test_verified) or ("exit_code=" in str(test_summary or ""))
+    if test_summary:
+        label = "Verified Test Status" if is_ver else "Recent Verification Invoked (exit status unverified)"
+        test_line = f"{label}: {scrub_secrets(test_summary[:240])[0]}\n"
+    else:
+        test_line = ""
     return (
-        "[FrostByte 3-Engineer Mini Team | Stage-2 Post-Fix Review | Your Role: Senior Reviewer (Read-Only)]\n"
-        f"Task Goal: {scrubbed_q or '(coding/bug fix)'}\n"
-        f"Modified Files: {files_str}\n"
+        "[Stage-2 Review | Read-Only Senior Reviewer]\n"
+        f"Goal: {scrubbed_q or '(coding/bug fix)'}\n"
+        f"Files: {files_str}\n"
         f"{test_line}"
-        "Inspect the patch below for bugs, regressions, edge cases, or missing tests.\n"
-        "- If you need an exact unread file/line slice before deciding (do not re-ask unchanged files already in chat history), reply ONLY with: NEEDS_CONTEXT: path/file.py:start-end, other.py:symbol\n"
-        "- If the patch is sound and clean, start your reply with `LGTM:` followed by max 2 short verification checks.\n"
-        "- If you spot a real bug, regression, or risky gap, start with `FIX_NEEDED:` followed by a concrete `FIX_PLAN:` (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) for Executor/Helper.\n\n"
+        "Check delta for bugs, regressions, edge cases, or missing tests.\n"
+        "- Unread slice needed: reply ONLY `NEEDS_CONTEXT: path/file.py:start-end`\n"
+        "- Sound: start with `LGTM:` + max 2 short checks.\n"
+        "- Issue found: start with `FIX_NEEDED:` + `FIX_PLAN:` (`File | Issue | Fix | Verify`).\n\n"
         f"{scrubbed_diff}"
     )
 
@@ -1777,17 +1779,15 @@ def build_mid_task_check_prompt(
     changed_files: list[str] | None = None,
     tools_turn_count: int = 0,
 ) -> str:
-    """Build Helper -> Web Relay live mid-task peer check prompt during active tools execution."""
-    scrubbed_q, _ = scrub_secrets((last_user_text or "")[:600])
+    """Build ultra-short mid-task peer check prompt during active tool loop."""
+    scrubbed_q, _ = scrub_secrets((last_user_text or "")[:320])
     scrubbed_diff, _ = scrub_secrets((diff_text or "")[:3072])
     files_str = ", ".join(str(f) for f in (changed_files or [])[:6]) or "(no working-tree diff yet)"
     return (
-        "[FrostByte 3-Engineer Mini Team | Mid-Task Peer Check | Your Role: Senior Reviewer (Read-Only)]\n"
-        f"Executor progress: turn={int(tools_turn_count)}, changed_files={files_str}.\n"
+        f"[Mid-Task Check | turn={int(tools_turn_count)}]\n"
         f"Goal: {scrubbed_q or '(active tools task)'}\n"
-        "Inspect the in-progress diff below and give a rapid peer check:\n"
-        "- If execution looks on track with no glaring bug/drift, reply starting with `ON_TRACK:` in 1 short sentence.\n"
-        "- If you spot a concrete bug, wrong direction, or edge-case risk, reply starting with `WATCH_OUT:` followed by 1-2 crisp corrective bullets.\n\n"
+        f"Delta Files: {files_str}\n"
+        "Reply `ON_TRACK:` (1 short sentence) or `WATCH_OUT:` (1-2 crisp bullets).\n\n"
         f"{scrubbed_diff}"
     )
 
@@ -1797,6 +1797,7 @@ def pack_git_diff_context(
     *,
     max_bytes: int = 6144,
     target_paths: list[str] | None = None,
+    priority_files: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Collect read-only git status + diff --stat + per-file budgeted diff, secret-scrubbed."""
     root = (cwd or Path.cwd()).resolve()
@@ -1877,6 +1878,28 @@ def pack_git_diff_context(
             cur_lines.append(ln)
     if cur_lines and cur_file and not has_sensitive_file_hint(cur_file):
         file_chunks.append((cur_file, "\n".join(cur_lines)))
+
+    if file_chunks:
+        prio_set = {
+            str(p).strip().replace("\\", "/").lstrip("./")
+            for p in (priority_files or [])
+            if str(p).strip()
+        }
+        _CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".jsx", ".c", ".h", ".cpp", ".hpp", ".go", ".rs", ".java", ".kt")
+        _STATIC_NAMES = ("memory.md", "agents.md", "readme.md", "glossary.md", "architecture.md")
+
+        def _chunk_priority(item: tuple[str, str]) -> tuple[int, str]:
+            fp_norm = item[0].replace("\\", "/").lstrip("./")
+            fp_low = fp_norm.lower()
+            if fp_norm in prio_set or fp_norm.rsplit("/", 1)[-1] in prio_set:
+                return (0, fp_norm)
+            if fp_low.endswith(_CODE_EXTS) and not fp_low.endswith(".bat"):
+                return (1, fp_norm)
+            if fp_low.rsplit("/", 1)[-1] in _STATIC_NAMES or fp_low.endswith((".bat", ".md", ".txt")):
+                return (3, fp_norm)
+            return (2, fp_norm)
+
+        file_chunks.sort(key=_chunk_priority)
 
     changed_files = [fp for fp, _ in file_chunks]
     if not file_chunks:
@@ -2146,8 +2169,8 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 purpose=purpose,
                 prompt_context=prompt,
                 max_files=4,
-                max_file_bytes=3072,
-                max_total_bytes=8192,
+                max_file_bytes=10240 if purpose in ("post_fix_review", "mid_task_check") else 3072,
+                max_total_bytes=20480 if purpose in ("post_fix_review", "mid_task_check") else 8192,
             )
             if not eff_hints and seen_ctx:
                 break

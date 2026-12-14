@@ -35,7 +35,89 @@ DEFAULT_TASK_TTL_SECONDS = 86_400
 DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "60") or 60))
 DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "600000") or 600000))
 DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "2") or 2))
-_GLOBAL_STATE_KEYS = ("auto_route", "auto_route_policy", "auto_route_model", "max_web_model", "max_web_effort")
+_GLOBAL_STATE_KEYS = (
+    "auto_route",
+    "auto_route_policy",
+    "auto_route_model",
+    "max_web_model",
+    "max_web_effort",
+    "min_web_model",
+    "min_web_effort",
+)
+
+_MODEL_RANK: dict[str, int] = {
+    "flash-lite": 0,
+    "fast": 1,
+    "auto": 1,
+    "fast-dynamic": 1,
+    "flash-plus": 1,
+    "pro": 2,
+    "thinking": 3,
+    "ultra": 4,
+}
+_EFFORT_RANK: dict[str, int] = {
+    "": 0,
+    "auto": 0,
+    "unspecified": 0,
+    "minimal": 1,
+    "min": 1,
+    "low": 2,
+    "standard": 2,
+    "medium": 3,
+    "med": 3,
+    "high": 4,
+    "extended": 4,
+    "max": 5,
+    "xhigh": 5,
+    "deep-think": 5,
+}
+
+
+def _normalize_model_alias(raw_model: str) -> tuple[str, str]:
+    norm = re.sub(r"[\s_]+", "-", str(raw_model or "").strip().lower())
+    if norm in ("hydrogen-low", "4-hydrogen-low"):
+        return "fast", "low"
+    if norm in ("hydrogen-thinking-medium", "4-hydrogen-thinking-medium"):
+        return "fast", "medium"
+    if norm in ("hydrogen-thinking", "4-hydrogen-thinking"):
+        return "fast", "high"
+    if norm in ("hydrogen", "4-hydrogen"):
+        return "fast", ""
+    if norm in ("4-neon", "neon"):
+        return "pro", ""
+    return (norm or "auto"), ""
+
+
+def clamp_web_model_and_effort(
+    model: str,
+    effort: str,
+    state: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Enforce min_web_model/min_web_effort floor and max_web_model/max_web_effort cap."""
+    st_cap = state if isinstance(state, dict) else {}
+    m_alias, implied_eff = _normalize_model_alias(model)
+    eff = str(effort or "").strip().lower() or implied_eff or "auto"
+
+    min_m_raw = str(st_cap.get("min_web_model") or os.environ.get("FROSTBYTE_MIN_WEB_MODEL") or "").strip()
+    min_eff_raw = str(st_cap.get("min_web_effort") or os.environ.get("FROSTBYTE_MIN_WEB_EFFORT") or "").strip().lower()
+    if min_m_raw:
+        min_m, min_m_eff = _normalize_model_alias(min_m_raw)
+        if not min_eff_raw and min_m_eff:
+            min_eff_raw = min_m_eff
+        if _MODEL_RANK.get(m_alias, 1) < _MODEL_RANK.get(min_m, 1):
+            m_alias = min_m
+    if min_eff_raw and min_eff_raw in _EFFORT_RANK:
+        if _EFFORT_RANK.get(eff, 0) < _EFFORT_RANK[min_eff_raw]:
+            eff = min_eff_raw
+
+    max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
+    max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
+    if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
+        if m_alias in ("pro", "thinking", "ultra", "auto", ""):
+            m_alias = "fast"
+            if eff != "low":
+                eff = max_eff
+    return m_alias, eff
 _RATE_LIMIT_RE = re.compile(
     r"(?:rate[\s_-]*limit|too\s+many\s+requests|resource[\s_-]*exhausted|quota\s*(?:exceeded|limit|exhausted)|usage\s*limit|limit\s*reached|try\s+again\s+later|terlalu\s+banyak\s+permintaan|batas\s+penggunaan|\b429\b)",
     re.IGNORECASE,

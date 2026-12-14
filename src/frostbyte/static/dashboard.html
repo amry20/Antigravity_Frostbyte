@@ -1058,6 +1058,84 @@
   .logs {
     height: 360px;
     overflow: auto;
+  }
+
+  /* Web Relay Engineer Group Chat */
+  .wr-chat-feed {
+    max-height: 460px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .wr-chat-msg {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--surface);
+  }
+  .wr-chat-msg.role-web_relay {
+    border-left-color: var(--purple);
+    background: rgba(167, 139, 250, 0.08);
+  }
+  .wr-chat-msg.role-main_engineer {
+    border-left-color: var(--accent);
+    background: rgba(56, 189, 248, 0.07);
+  }
+  .wr-chat-msg.role-helper_llm {
+    border-left-color: var(--amber);
+    background: rgba(245, 158, 11, 0.07);
+  }
+  .wr-chat-msg.role-orchestrator {
+    border-left-color: var(--green);
+    background: rgba(34, 197, 94, 0.07);
+  }
+  .wr-chat-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .wr-chat-sender {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .wr-chat-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .wr-chat-prompt {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.18);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .wr-chat-body {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
     background: var(--surface-inset);
     padding: 10px 14px;
     font-family: var(--mono);
@@ -2294,6 +2372,23 @@
                 <tbody id="tbl-wr-relays"><tr><td colspan="4" class="empty-cell">No relay sessions yet.</td></tr></tbody>
               </table>
             </div>
+          </div>
+        </div>
+
+        <hr class="cfg-divider" />
+
+        <div class="cfg-field">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <label class="cfg-label" style="margin:0">Engineer Group Chat &amp; Web Relay Response Print (<span id="wr-chat-count">0</span>)</label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button id="btn-wr-chat-all" type="button" class="btn" onclick="setWrChatFilter('all')">All</button>
+              <button id="btn-wr-chat-relay" type="button" class="btn" onclick="setWrChatFilter('web_relay')">Web Relay Only</button>
+              <button id="btn-wr-chat-eng" type="button" class="btn" onclick="setWrChatFilter('engineers')">Other Engineers</button>
+              <button type="button" class="btn" onclick="refreshWebRelay()">Refresh</button>
+            </div>
+          </div>
+          <div id="wr-group-chat-feed" class="wr-chat-feed">
+            <div class="empty-cell">No group chat messages or Web Relay responses yet.</div>
           </div>
         </div>
 
@@ -4699,6 +4794,9 @@ function renderWebRelay(d) {
     }).join('') || '<tr><td colspan="6" class="empty-cell">No auto-route events logged yet.</td></tr>';
   }
 
+  window._wrGroupChatItems = Array.isArray(d.group_chat) ? d.group_chat : [];
+  renderWrGroupChat();
+
   if (bl.active) {
     if (!wrPollTimer) {
       wrPollTimer = setInterval(() => { refreshWebRelay(); }, 1500);
@@ -4715,6 +4813,70 @@ async function refreshWebRelay() {
     const data = await res.json();
     if (res.ok && data.ok) renderWebRelay(data);
   } catch (_) {}
+}
+
+window._wrChatFilter = 'all';
+window._wrGroupChatItems = [];
+
+function setWrChatFilter(filter) {
+  window._wrChatFilter = filter || 'all';
+  renderWrGroupChat();
+}
+
+function renderWrGroupChat() {
+  const feed = document.getElementById('wr-group-chat-feed');
+  const cntEl = document.getElementById('wr-chat-count');
+  if (!feed) return;
+  const all = Array.isArray(window._wrGroupChatItems) ? window._wrGroupChatItems : [];
+  const flt = window._wrChatFilter || 'all';
+  const items = all.filter((m) => {
+    if (flt === 'web_relay') return m.sender_role === 'web_relay';
+    if (flt === 'engineers') return m.sender_role !== 'web_relay';
+    return true;
+  }).slice(0, 15);
+  if (cntEl) cntEl.textContent = String(items.length);
+
+  const btnMap = {
+    all: document.getElementById('btn-wr-chat-all'),
+    web_relay: document.getElementById('btn-wr-chat-relay'),
+    engineers: document.getElementById('btn-wr-chat-eng'),
+  };
+  Object.entries(btnMap).forEach(([k, btn]) => {
+    if (!btn) return;
+    btn.style.borderColor = (k === flt) ? 'var(--accent)' : '';
+    btn.style.color = (k === flt) ? 'var(--accent)' : '';
+  });
+
+  if (!items.length) {
+    feed.innerHTML = '<div class="empty-cell">No group chat messages or Web Relay responses yet.</div>';
+    return;
+  }
+
+  const roleBadge = (role, label) => {
+    if (role === 'web_relay') return `<span class="pill purple">WEB RELAY</span><span>${esc(label || 'Web Relay · Gemini')}</span>`;
+    if (role === 'main_engineer') return `<span class="pill blue">ENGINEER</span><span>${esc(label || 'Main IDE Engineer')}</span>`;
+    if (role === 'helper_llm') return `<span class="pill amber">HELPER LLM</span><span>${esc(label || 'Helper LLM')}</span>`;
+    if (role === 'orchestrator') return `<span class="pill green">STAGE-2 GATE</span><span>${esc(label || 'Stage-2 Consensus Gate')}</span>`;
+    return `<span class="pill muted">${esc(role || 'PEER')}</span><span>${esc(label || '')}</span>`;
+  };
+
+  feed.innerHTML = items.map((m) => {
+    const role = String(m.sender_role || 'main_engineer');
+    const modelTag = m.model_tag ? `<span class="pill muted">${esc(m.model_tag)}</span>` : '';
+    const purposeTag = m.purpose ? `<span class="pill muted">${esc(m.purpose)}</span>` : '';
+    const statusCls = (m.status === 'failed' || m.status === 'fix_needed') ? 'red' : ((m.status === 'completed' || m.status === 'verified' || m.status === 'approved' || m.status === 'routed') ? 'green' : 'muted');
+    const statusTag = m.status ? `<span class="pill ${statusCls}">${esc(m.status)}</span>` : '';
+    const promptHtml = m.prompt_preview ? `<div class="wr-chat-prompt">Prompt: ${esc(m.prompt_preview)}</div>` : '';
+    const tsShort = String(m.ts_iso || '').replace('T', ' ').replace('Z', '');
+    return `<div class="wr-chat-msg role-${esc(role)}">
+      <div class="wr-chat-hdr">
+        <div class="wr-chat-sender">${roleBadge(role, m.sender_label)} ${modelTag} ${purposeTag} ${statusTag}</div>
+        <div class="wr-chat-meta">${esc(tsShort)}${m.session_id ? ' &middot; ' + esc(String(m.session_id).slice(0, 18)) : ''}</div>
+      </div>
+      ${promptHtml}
+      <pre class="wr-chat-body">${esc(m.body || '')}</pre>
+    </div>`;
+  }).join('');
 }
 
 async function _postWebRelay(endpoint, payload, statusMsg) {

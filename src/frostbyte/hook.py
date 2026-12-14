@@ -537,6 +537,44 @@ def _record_session_edit_guard(
 
 
 _CONSECUTIVE_DEDUP_EXEMPT_TOOLS = frozenset({"command_status", "fb_web_status"})
+_NO_DIFF_EXEMPT_TOOLS = frozenset(
+    {
+        "command_status",
+        "fb_web_status",
+        "send_message",
+        "manage_subagents",
+        "manage_task",
+        "invoke_subagent",
+        "define_subagent",
+        "ask_question",
+        "update_steps",
+        "update_focus",
+        "fb_read_slices",
+        "fb_batch_search",
+        "fb_search",
+        "fb_stats",
+        "read_file",
+        "view_file",
+        "search_graph",
+        "get_code_snippet",
+        "get_file_outline",
+        "query_graph",
+        "trace_path",
+        "check_index_coverage",
+        "get_architecture",
+        "list_projects",
+        "index_status",
+    }
+)
+
+
+def _is_subagent_payload(payload: dict[str, Any]) -> bool:
+    for key in ("subagentId", "subagent_id", "parentConversationId", "parentTrajectoryId", "isSubagent", "is_subagent"):
+        val = payload.get(key)
+        if val:
+            return True
+    role = str(payload.get("agentType") or payload.get("agentRole") or payload.get("subagent") or "").strip().lower()
+    return bool(role and role not in ("main", "executor", "primary"))
 
 
 def _resolve_tool_cwd(payload: dict[str, Any], args: dict[str, Any], sid: str) -> Path | None:
@@ -612,6 +650,7 @@ def _check_consecutive_tool_and_diff_circuit(
 
     is_write_tool = (tool_name in _WRITE_TOOL_NAMES) or (tool_name == "fb_apply_edits" and not args.get("dry_run"))
     is_exempt_poll = tool_name in _CONSECUTIVE_DEDUP_EXEMPT_TOOLS
+    is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload)
     ws_path = _resolve_tool_cwd(payload, args, sid)
     diff_hash = ""
     if ws_path is not None:
@@ -631,7 +670,7 @@ def _check_consecutive_tool_and_diff_circuit(
         and cur_step <= prev_step
     )
 
-    if not is_write_tool and not is_exempt_poll and not replayed_step:
+    if not is_write_tool and not is_no_diff_exempt and not replayed_step:
         try:
             from . import collab_blackboard
 
@@ -654,7 +693,7 @@ def _check_consecutive_tool_and_diff_circuit(
         state["no_diff_tool_turns"] = 0
         if diff_hash:
             state["last_diff_hash"] = diff_hash
-    elif not is_exempt_poll:
+    elif not is_no_diff_exempt:
         prev_hash = str(state.get("last_diff_hash") or "")
         if diff_hash and diff_hash != prev_hash:
             state["no_diff_tool_turns"] = 0
@@ -2119,7 +2158,12 @@ def handle_pre_invocation(
                         and cur_diff_hash != str(board.get("last_review_diff_hash") or "")
                         and cur_diff_hash != str(board.get("approved_diff_hash") or "")
                     ):
-                        diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=5120)
+                        prio_files = [str(p) for p in (board.get("modified_files") or []) if str(p).strip()]
+                        diff_block, diff_files = smart_router.pack_git_diff_context(
+                            cwd=ws_path,
+                            max_bytes=5120,
+                            priority_files=prio_files,
+                        )
                         if diff_block and collab_blackboard.try_claim_post_fix_review(
                             rid,
                             diff_hash=cur_diff_hash,
@@ -2130,12 +2174,19 @@ def handle_pre_invocation(
                             test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
                             test_cmd = str(test_info.get("command") or "")
                             test_status = str(test_info.get("summary") or "").strip()
-                            test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else test_cmd
+                            test_ec = test_info.get("exit_code")
+                            if test_ec is not None:
+                                test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else f"exit_code={test_ec} ({test_cmd})"
+                                test_ver = True
+                            else:
+                                test_ev = f"{test_cmd} ({test_status})" if (test_cmd and test_status) else test_cmd
+                                test_ver = bool(test_info.get("verified"))
                             rev_prompt = smart_router.build_post_fix_review_prompt(
                                 diff_block,
                                 last_user_text=str(board.get("goal_summary") or ""),
                                 changed_files=diff_files,
                                 test_summary=test_ev,
+                                test_verified=test_ver,
                             )
                             rev_model, rev_effort = smart_router.pick_smart_web_model(
                                 rev_prompt,

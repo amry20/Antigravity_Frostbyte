@@ -710,7 +710,12 @@ class MitmPipeline:
                 and ws_path
                 and ws_path.is_dir()
             ):
-                diff_block, diff_files = smart_router.pack_git_diff_context(cwd=ws_path, max_bytes=3072)
+                prio_files = [str(p) for p in (board.get("modified_files") or []) if str(p).strip()]
+                diff_block, diff_files = smart_router.pack_git_diff_context(
+                    cwd=ws_path,
+                    max_bytes=3072,
+                    priority_files=prio_files,
+                )
                 if diff_block or diff_files:
                     pc_diff_hash = smart_router.compute_git_diff_hash(ws_path)
                     if not pc_diff_hash:
@@ -741,13 +746,14 @@ class MitmPipeline:
                             },
                             base_dir=collab_dir,
                         )
+                        mid_model, mid_effort = web_relay_store.clamp_web_model_and_effort("fast", "low", w_state)
                         smart_router.trigger_collab_job_thread(
                             {
                                 "session_key": sid,
                                 "purpose": "mid_task_check",
                                 "prompt": mid_prompt,
-                                "model": "fast",
-                                "effort": "low",
+                                "model": mid_model,
+                                "effort": mid_effort,
                                 "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
                                 "max_hops": 1,
                                 "timeout": 45,

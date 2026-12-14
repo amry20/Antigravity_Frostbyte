@@ -588,24 +588,38 @@ _RECENT_COLLAB_LOCK = threading.Lock()
 _RECENT_COLLAB_DISPATCHES: dict[str, tuple[float, str]] = {}
 
 
-def _dedup_collab_dispatch(relay_id: str, purpose: str, prompt_val: str) -> str:
-    """Return existing task_id if an identical collab dispatch arrived within 2.5s."""
-    key = f"{relay_id}|{purpose}|{hashlib.sha256(prompt_val[:320].encode('utf-8', errors='replace')).hexdigest()[:16]}"
+def _dedup_collab_dispatch(relay_id: str, purpose: str, prompt_val: str, *, diff_hash: str = "") -> str:
+    """Return existing task_id if an identical collab dispatch arrived recently or was already answered."""
+    key = (
+        f"{relay_id}|{purpose}|{diff_hash}|"
+        f"{hashlib.sha256(prompt_val.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    )
     now = time.monotonic()
+    ttl = 600.0 if diff_hash else 2.5
     with _RECENT_COLLAB_LOCK:
-        stale = [k for k, (ts, _) in _RECENT_COLLAB_DISPATCHES.items() if (now - ts) > 6.0]
+        stale = [k for k, (ts, _) in _RECENT_COLLAB_DISPATCHES.items() if (now - ts) > 600.0]
         for k in stale:
             _RECENT_COLLAB_DISPATCHES.pop(k, None)
         prev = _RECENT_COLLAB_DISPATCHES.get(key)
-        if prev and (now - prev[0]) <= 2.5:
+        if prev and (now - prev[0]) <= ttl:
             return prev[1]
     return ""
 
 
-def _remember_collab_dispatch(relay_id: str, purpose: str, prompt_val: str, task_id: str) -> None:
+def _remember_collab_dispatch(
+    relay_id: str,
+    purpose: str,
+    prompt_val: str,
+    task_id: str,
+    *,
+    diff_hash: str = "",
+) -> None:
     if not task_id:
         return
-    key = f"{relay_id}|{purpose}|{hashlib.sha256(prompt_val[:320].encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    key = (
+        f"{relay_id}|{purpose}|{diff_hash}|"
+        f"{hashlib.sha256(prompt_val.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+    )
     with _RECENT_COLLAB_LOCK:
         _RECENT_COLLAB_DISPATCHES[key] = (time.monotonic(), task_id)
 
@@ -715,6 +729,168 @@ def _annotate_and_merge_web_relay_turns(
     return combined[:limit]
 
 
+def _ts_epoch(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        parsed = _parse_iso_ts(val)
+        if parsed is not None:
+            return parsed
+        try:
+            return float(val)
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+
+    # 1. Web Relay responses (and their triggering prompts) from task store
+    try:
+        tasks = web_relay_store.list_tasks(limit=40, base_dir=rdir)
+    except Exception:
+        tasks = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("task_id") or "")
+        status = str(t.get("status") or "unknown")
+        model = str(t.get("model") or "auto")
+        effort = str(t.get("effort") or "")
+        model_disp = str(t.get("model_display") or "")
+        relay_id = str(t.get("relay_id") or "")
+        purpose = "collab_relay" if t.get("collab_managed") else (relay_id or "web_relay")
+        raw_prompt = str(t.get("prompt") or "").strip()
+        prompt_prev = raw_prompt[:240] + ("..." if len(raw_prompt) > 240 else "")
+        body = str(t.get("display_text") or t.get("text") or "").strip()
+        if not body:
+            err = str(t.get("error") or "").strip()
+            if err:
+                body = f"[Error] {err}"
+            elif status == "running":
+                body = "Waiting for Gemini Web Relay response..."
+            else:
+                body = f"(status: {status})"
+        if len(body) > 4000:
+            body = body[:4000] + "\n... [truncated]"
+        ts_str = str(t.get("updated_at") or t.get("created_at") or "")
+        badge_model = model_disp or (f"{model} · {effort}" if effort else model)
+        messages.append({
+            "id": f"task:{tid}",
+            "ts": _ts_epoch(ts_str),
+            "ts_iso": ts_str,
+            "sender_role": "web_relay",
+            "sender_label": "Web Relay · Gemini",
+            "model_tag": badge_model,
+            "purpose": purpose,
+            "status": status,
+            "session_id": str(t.get("conversation_id") or tid),
+            "prompt_preview": prompt_prev,
+            "body": body,
+        })
+
+    # 2. Helper LLM routing decisions (auto_route.jsonl)
+    try:
+        route_logs = web_relay_store.list_auto_route_logs(limit=30, base_dir=rdir)
+    except Exception:
+        route_logs = []
+    for idx, ev in enumerate(route_logs):
+        if not isinstance(ev, dict):
+            continue
+        ts_str = str(ev.get("ts") or "")
+        route = str(ev.get("route") or "local")
+        reason = str(ev.get("reason") or "").strip()
+        src = str(ev.get("router_model") or ev.get("source") or "helper_llm")
+        helper_err = str(ev.get("helper_error") or "").strip()
+        body_parts = [f"Route -> {route}"]
+        if reason:
+            body_parts.append(f"Reason: {reason}")
+        if helper_err:
+            body_parts.append(f"Helper error: {helper_err}")
+        messages.append({
+            "id": f"route:{ts_str}:{idx}",
+            "ts": _ts_epoch(ts_str),
+            "ts_iso": ts_str,
+            "sender_role": "helper_llm",
+            "sender_label": f"Helper LLM ({src})",
+            "model_tag": str(ev.get("model") or ""),
+            "purpose": "auto_route",
+            "status": "routed" if route in ("web_relay", "forced_relay") else "local",
+            "session_id": str(ev.get("fb_sid") or ev.get("session_id") or ""),
+            "prompt_preview": str(ev.get("prompt_preview") or "")[:200],
+            "body": " | ".join(body_parts),
+        })
+
+    # 3. Other engineers & Stage-2 gate from Shared Blackboard
+    try:
+        boards = collab_blackboard.list_blackboards(limit=20, base_dir=cdir)
+    except Exception:
+        boards = []
+    for b in boards:
+        if not isinstance(b, dict):
+            continue
+        sid = str(b.get("session_key") or "")
+        ts_str = str(b.get("updated_at") or "")
+        base_ts = _ts_epoch(ts_str)
+        goal = str(b.get("goal_summary") or "").strip()
+        if goal:
+            mod_files = [str(f) for f in (b.get("modified_files") or []) if f]
+            suffix = f"\nModified: {', '.join(mod_files[:8])}" if mod_files else ""
+            messages.append({
+                "id": f"bb_goal:{sid}",
+                "ts": max(0.0, base_ts - 0.02),
+                "ts_iso": ts_str,
+                "sender_role": "main_engineer",
+                "sender_label": "Main IDE Engineer",
+                "model_tag": "Executor",
+                "purpose": "task_goal",
+                "status": "info",
+                "session_id": sid,
+                "prompt_preview": "",
+                "body": goal[:1200] + suffix,
+            })
+        test_ev = b.get("last_test_summary")
+        if isinstance(test_ev, dict) and test_ev.get("command"):
+            verified = bool(test_ev.get("verified"))
+            exit_code = test_ev.get("exit_code")
+            cmd = str(test_ev.get("command") or "")
+            summary = str(test_ev.get("summary") or "").strip()
+            ev_ts = str(test_ev.get("ts") or ts_str)
+            messages.append({
+                "id": f"bb_test:{sid}",
+                "ts": _ts_epoch(ev_ts) if ev_ts != ts_str else max(0.0, base_ts - 0.01),
+                "ts_iso": ev_ts,
+                "sender_role": "main_engineer",
+                "sender_label": "Main IDE Engineer",
+                "model_tag": "Test Runner",
+                "purpose": "test_evidence",
+                "status": "verified" if verified else "failed",
+                "session_id": sid,
+                "prompt_preview": "",
+                "body": f"$ {cmd} -> exit={exit_code} ({'VERIFIED' if verified else 'FAILED'})\n{summary}".strip(),
+            })
+        consensus = str(b.get("consensus") or "").strip()
+        verdict = str(b.get("last_review_verdict") or "").strip()
+        if consensus in ("approved", "fix_needed") or verdict:
+            messages.append({
+                "id": f"bb_gate:{sid}",
+                "ts": base_ts,
+                "ts_iso": ts_str,
+                "sender_role": "orchestrator",
+                "sender_label": "Stage-2 Consensus Gate",
+                "model_tag": consensus or "pending",
+                "purpose": "consensus",
+                "status": consensus or "info",
+                "session_id": sid,
+                "prompt_preview": "",
+                "body": verdict or f"Consensus: {consensus}",
+            })
+
+    messages.sort(key=lambda m: (float(m.get("ts") or 0.0), str(m.get("id") or "")), reverse=True)
+    return messages[:max(1, int(limit))]
+
+
 def _collect_web_relay_status(config: Config) -> dict[str, Any]:
     rdir = _web_relay_base_dir(config)
     active_acct_id = web_relay_store.get_active_account_id(base_dir=rdir)
@@ -785,6 +961,7 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
         "collab": collab_blackboard.summarize_collab_stats(base_dir=cdir),
         "models": models,
         "relays": relays,
+        "group_chat": _collect_web_relay_group_chat(rdir, cdir),
         "browser_login": web_relay_cdp.get_browser_login_status(),
     }
 
@@ -1154,13 +1331,18 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                                 return
                     except Exception:
                         pass
+                eff_diff_hash = str(job.get("diff_hash") or "").strip()
                 task_id = str(job.get("task_id") or "").strip()
                 if not task_id:
-                    dup_tid = _dedup_collab_dispatch(eff_relay_id, eff_purpose, prompt_val)
+                    dup_tid = _dedup_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, diff_hash=eff_diff_hash)
                     if dup_tid:
                         existing_t = web_relay_store.load_task(dup_tid, base_dir=eff_rdir)
-                        if isinstance(existing_t, dict) and str(existing_t.get("status") or "") == "running":
-                            self._send_json(HTTPStatus.OK, {"ok": True, "task_id": dup_tid, "status": "running", "deduplicated": True})
+                        existing_st = str(existing_t.get("status") or "") if isinstance(existing_t, dict) else ""
+                        if existing_st in ("running", "completed", "done"):
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {"ok": True, "task_id": dup_tid, "status": existing_st, "deduplicated": True},
+                            )
                             return
                     task = web_relay_client.start_background_turn(
                         prompt=prompt_val,
@@ -1173,7 +1355,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     )
                     task_id = str(task.get("task_id") or "")
                     job["task_id"] = task_id
-                    _remember_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, task_id)
+                    _remember_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, task_id, diff_hash=eff_diff_hash)
                 smart_router.trigger_collab_job_thread(job)
                 resp_payload: dict[str, Any] = {"ok": True, "task_id": task_id, "status": "running"}
                 try:
