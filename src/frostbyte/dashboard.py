@@ -39,6 +39,7 @@ from .quota_tracker import (
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 CACHE_TTL_IDLE_SECONDS = 240.0
+_SERVER_STARTED_AT = time.time()
 
 
 def _parse_iso_ts(raw_ts: Any) -> float | None:
@@ -831,16 +832,18 @@ def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) ->
         if not isinstance(b, dict):
             continue
         sid = str(b.get("session_key") or "")
-        ts_str = str(b.get("updated_at") or "")
-        base_ts = _ts_epoch(ts_str)
+        ts_iso = str(b.get("updated_at_iso") or b.get("updated_at") or "")
+        base_ts = _ts_epoch(ts_iso)
         goal = str(b.get("goal_summary") or "").strip()
         if goal:
+            goal_ts_iso = str(b.get("created_at_iso") or ts_iso)
+            goal_ts = _ts_epoch(goal_ts_iso)
             mod_files = [str(f) for f in (b.get("modified_files") or []) if f]
             suffix = f"\nModified: {', '.join(mod_files[:8])}" if mod_files else ""
             messages.append({
                 "id": f"bb_goal:{sid}",
-                "ts": max(0.0, base_ts - 0.02),
-                "ts_iso": ts_str,
+                "ts": max(0.0, goal_ts - 0.02),
+                "ts_iso": goal_ts_iso,
                 "sender_role": "main_engineer",
                 "sender_label": "Main IDE Engineer",
                 "model_tag": "Executor",
@@ -856,10 +859,11 @@ def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) ->
             exit_code = test_ev.get("exit_code")
             cmd = str(test_ev.get("command") or "")
             summary = str(test_ev.get("summary") or "").strip()
-            ev_ts = str(test_ev.get("ts") or ts_str)
+            ev_ts = str(test_ev.get("updated_at_iso") or test_ev.get("ts") or ts_iso)
+            ev_epoch = _ts_epoch(ev_ts) if ev_ts else max(0.0, base_ts - 0.01)
             messages.append({
-                "id": f"bb_test:{sid}",
-                "ts": _ts_epoch(ev_ts) if ev_ts != ts_str else max(0.0, base_ts - 0.01),
+                "id": f"bb_test:{sid}:{ev_ts}",
+                "ts": ev_epoch,
                 "ts_iso": ev_ts,
                 "sender_role": "main_engineer",
                 "sender_label": "Main IDE Engineer",
@@ -873,10 +877,11 @@ def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) ->
         consensus = str(b.get("consensus") or "").strip()
         verdict = str(b.get("last_review_verdict") or "").strip()
         if consensus in ("approved", "fix_needed") or verdict:
+            gate_ts_iso = str(b.get("review_updated_at_iso") or ts_iso)
             messages.append({
                 "id": f"bb_gate:{sid}",
-                "ts": base_ts,
-                "ts_iso": ts_str,
+                "ts": _ts_epoch(gate_ts_iso),
+                "ts_iso": gate_ts_iso,
                 "sender_role": "orchestrator",
                 "sender_label": "Stage-2 Consensus Gate",
                 "model_tag": consensus or "pending",
@@ -966,6 +971,382 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
     }
 
 
+def _collect_office_state(
+    config: Config,
+    *,
+    mitm_dir: Path | None = None,
+    mitm_port: int = 8082,
+) -> dict[str, Any]:
+    rdir = _web_relay_base_dir(config)
+    cdir = _collab_base_dir(config)
+    m_dir = mitm_dir or (config.data_dir / "mitm")
+    active_acct_id = web_relay_store.get_active_account_id(base_dir=rdir)
+    state = web_relay_store.load_state(base_dir=rdir, account_id=active_acct_id)
+    tasks = web_relay_store.list_tasks(limit=20, base_dir=rdir)
+    route_logs = web_relay_store.list_auto_route_logs(limit=20, base_dir=rdir)
+    boards = collab_blackboard.list_blackboards(limit=10, base_dir=cdir)
+
+    # Read recent MITM usage turns (fast tail read — zero static fallback values)
+    usage_tail: list[dict[str, Any]] = []
+    for raw_line in _read_tail_lines(m_dir / "usage.jsonl", limit=25):
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            item = json.loads(raw_line)
+            if isinstance(item, dict):
+                usage_tail.append(item)
+        except Exception:
+            continue
+    latest_main_turn: dict[str, Any] = {}
+    latest_helper_turn: dict[str, Any] = {}
+    for ev in reversed(usage_tail):
+        t_kind = str(ev.get("turn_kind") or "")
+        is_hlp = bool(ev.get("is_helper")) or (
+            is_ide_helper_turn(
+                int(ev.get("messages") or 0),
+                str(ev.get("model") or ""),
+                ev.get("thinking_level_req"),
+            )
+            if "is_helper" not in ev
+            else False
+        )
+        if not latest_helper_turn and is_hlp:
+            latest_helper_turn = ev
+        if not latest_main_turn and not is_hlp and t_kind != "checkpoint":
+            latest_main_turn = ev
+        if latest_main_turn and latest_helper_turn:
+            break
+
+    now = time.time()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    boot_ts = _SERVER_STARTED_AT
+    latest_board = boards[0] if boards else {}
+    session_id = str(latest_board.get("session_key") or "")
+    board_ts_iso = str(latest_board.get("updated_at_iso") or latest_board.get("updated_at") or "")
+    board_epoch = _ts_epoch(board_ts_iso) if board_ts_iso else 0.0
+    board_age = max(0.0, now - board_epoch) if board_epoch else 9999.0
+    board_fresh = bool(board_epoch >= boot_ts and board_age <= 15.0)
+
+    # 1. Main IDE Engineer (real MITM turn + blackboard telemetry)
+    main_model = str(latest_main_turn.get("model") or "")
+    if not main_model:
+        try:
+            fat = _detect_active_fat_sessions(m_dir)
+            if fat:
+                main_model = str(next(iter(fat.values())).get("model") or "")
+        except Exception:
+            main_model = ""
+    main_provider = _detect_provider(model=main_model) if main_model else ""
+    main_prompt_tok = int(latest_main_turn.get("prompt_tokens") or 0)
+    main_cached_tok = int(latest_main_turn.get("cached_tokens") or 0)
+    main_out_tok = int(latest_main_turn.get("output_tokens") or latest_main_turn.get("candidates_tokens") or 0)
+    main_tokens = main_prompt_tok + main_out_tok
+    main_cache_ratio = round(main_cached_tok / main_prompt_tok, 3) if main_prompt_tok > 0 else 0.0
+    main_elapsed_ms = int(latest_main_turn.get("elapsed_ms") or 0)
+    main_turn_ts = _ts_epoch(str(latest_main_turn.get("ts") or "")) if latest_main_turn.get("ts") else 0.0
+    main_turn_age = max(0.0, now - main_turn_ts) if main_turn_ts else 9999.0
+    main_turn_fresh = bool(main_turn_ts >= boot_ts and main_turn_age <= 15.0)
+
+    last_test = latest_board.get("last_test_summary") if isinstance(latest_board.get("last_test_summary"), dict) else {}
+    mod_files = [str(f) for f in (latest_board.get("modified_files") or []) if f]
+    test_ts_iso = str(last_test.get("updated_at_iso") or last_test.get("ts") or "")
+    test_epoch = _ts_epoch(test_ts_iso) if test_ts_iso else 0.0
+    test_age = max(0.0, now - test_epoch) if test_epoch else 9999.0
+    test_fresh = bool(test_epoch >= boot_ts and test_age <= 16.0)
+    main_reporting = bool(
+        (test_fresh and test_age > 5.0 and last_test.get("verified"))
+        or (main_turn_fresh and main_turn_age > 6.0 and not (board_fresh and mod_files and board_age <= 8.0) and not test_fresh)
+    )
+    if main_reporting:
+        main_state = "reporting"
+    elif test_fresh:
+        main_state = "verified_ok" if last_test.get("verified") else "error_check"
+    elif (board_fresh and mod_files) or main_turn_fresh:
+        main_state = "coding"
+    else:
+        main_state = "idle"
+
+    if main_state == "reporting":
+        if test_fresh and last_test.get("command"):
+            main_bubble = f"Presenting: {last_test.get('summary') or last_test.get('command')} (exit={last_test.get('exit_code')})"
+        elif mod_files:
+            main_bubble = f"Presenting {mod_files[-1]} -> Boss"
+        else:
+            main_bubble = f"Reporting to Boss ({main_model or 'IDE'})"
+    elif main_state in ("verified_ok", "error_check") and last_test.get("command"):
+        main_bubble = f"{last_test.get('summary') or last_test.get('command')} (exit={last_test.get('exit_code')})"
+    elif main_state == "coding" and mod_files:
+        main_bubble = f"Editing {mod_files[-1]}"
+    elif main_state == "coding" and main_model:
+        main_bubble = f"Generating ({main_model})"
+    else:
+        main_bubble = "Standby · Relaxing"
+
+    # 2. Helper LLM (real auto-route + helper turn telemetry)
+    latest_route = route_logs[0] if route_logs else {}
+    route_ts_iso = str(latest_route.get("ts") or "")
+    route_epoch = _ts_epoch(route_ts_iso) if route_ts_iso else 0.0
+    route_age = max(0.0, now - route_epoch) if route_epoch else 9999.0
+    route_fresh = bool(route_epoch >= boot_ts and route_age <= 10.0)
+    route_val = str(latest_route.get("route") or "local")
+    route_target = "web_relay" if route_val in ("web_relay", "forced_relay") else "main_ide"
+    needs_ctx = str(latest_board.get("needs_context") or "").strip()
+    helper_model = str(
+        latest_route.get("model")
+        or latest_helper_turn.get("model")
+        or state.get("auto_route_model")
+        or ""
+    )
+    helper_policy = smart_router.normalize_route_policy(
+        state.get("auto_route_policy"),
+        auto_route_enabled=state.get("auto_route"),
+    )
+    helper_elapsed_ms = int(latest_helper_turn.get("elapsed_ms") or 0)
+    if route_fresh:
+        helper_state = "routing"
+    elif needs_ctx and board_fresh:
+        helper_state = "fetching_file"
+    else:
+        helper_state = "idle"
+
+    if helper_state == "routing" and latest_route:
+        helper_bubble = f"Route -> {route_val} ({latest_route.get('reason') or 'auto'})"
+    elif helper_state == "fetching_file":
+        helper_bubble = f"Reading {needs_ctx[:60]}"
+    else:
+        helper_bubble = "Standby · Ready"
+
+    # 3. Web Relay (real login, account, quota, task telemetry)
+    logged_in = bool(state.get("logged_in"))
+    running_tasks = [t for t in tasks if isinstance(t, dict) and t.get("status") == "running"]
+    latest_task = running_tasks[0] if running_tasks else (tasks[0] if tasks else {})
+    task_ts_iso = str(latest_task.get("updated_at") or latest_task.get("created_at") or "")
+    task_epoch = _ts_epoch(task_ts_iso) if task_ts_iso else 0.0
+    task_age = max(0.0, now - task_epoch) if task_epoch else 9999.0
+    task_fresh = bool(task_epoch >= boot_ts and task_age <= 16.0)
+    consensus = str(latest_board.get("consensus") or "")
+    if not logged_in and not running_tasks:
+        wr_state = "disconnected"
+    elif running_tasks:
+        wr_state = "reviewing"
+    elif task_fresh and latest_task.get("status") == "completed":
+        wr_state = "verdict_sent"
+    else:
+        wr_state = "standby"
+
+    wr_usage = web_relay_store.summarize_account_usage(state)
+    wr_model = str(latest_task.get("model") or state.get("min_web_model") or "")
+    wr_effort = str(latest_task.get("effort") or state.get("min_web_effort") or "")
+    wr_purpose = str(latest_task.get("relay_id") or ("collab" if latest_task.get("collab_managed") else "web_relay"))
+    if wr_state == "reviewing":
+        wr_bubble = f"Reviewing ({wr_model or 'auto'} · {wr_effort or 'default'})..."
+    elif wr_state == "verdict_sent" and latest_task.get("display_text"):
+        wr_bubble = str(latest_task.get("display_text") or "").strip().splitlines()[0][:90]
+    elif wr_state == "standby":
+        wr_bubble = f"Standby · {wr_usage.get('total_requests', 0)} reqs" if wr_usage.get("total_requests") else "Standby · Logged in"
+    else:
+        wr_bubble = "Disconnected"
+
+    # 4. Spatial Zones & Active Handover Choreography
+    if main_state == "reporting":
+        main_loc = "boss_room"
+    elif main_state in ("coding", "testing", "verified_ok", "error_check"):
+        main_loc = "workshop"
+    elif wr_state == "verdict_sent" or (helper_state == "routing" and route_target == "main_ide"):
+        main_loc = "handover_counter"
+    else:
+        main_loc = "rest_room"
+
+    if helper_state == "fetching_file":
+        helper_loc = "file_cabinet"
+    elif helper_state == "routing":
+        helper_loc = "review_room" if route_target == "web_relay" else "handover_counter"
+    else:
+        helper_loc = "rest_room"
+
+    if wr_state == "disconnected":
+        wr_loc = "review_room"
+    elif wr_state == "verdict_sent":
+        wr_loc = "boss_room" if (task_age > 6.0 and consensus == "approved") else "handover_counter"
+    elif wr_state == "reviewing":
+        wr_loc = "review_room"
+    else:
+        wr_loc = "rest_room"
+
+    boss_receiving = (main_loc == "boss_room" or wr_loc == "boss_room")
+    boss_active = bool(board_fresh or route_fresh or (main_turn_fresh and main_turn_age <= 6.0))
+    boss_prompt = str(latest_board.get("last_user_prompt") or "").strip()
+    if boss_receiving:
+        boss_state = "reviewing_report"
+        boss_bubble = "Reviewing presentation..."
+    elif boss_active:
+        boss_state = "dispatching"
+        boss_bubble = boss_prompt[:80] if boss_prompt else "Sending prompt..."
+    else:
+        boss_state = "idle"
+        boss_bubble = "Standby · Boss Office"
+
+    if helper_state == "routing":
+        active_handover = {
+            "active": True,
+            "from": "helper",
+            "to": route_target,
+            "kind": "prompt_dispatch",
+            "label": f"Handover -> {route_target}",
+        }
+    elif helper_state == "fetching_file":
+        active_handover = {
+            "active": True,
+            "from": "helper",
+            "to": "web_relay",
+            "kind": "context_slice",
+            "label": f"Searching Cabinet: {needs_ctx[:36]}",
+        }
+    elif boss_receiving:
+        presenter = "main_ide" if main_loc == "boss_room" else "web_relay"
+        active_handover = {
+            "active": True,
+            "from": presenter,
+            "to": "boss",
+            "kind": "report_presentation",
+            "label": "Presenting Result -> Boss",
+        }
+    elif wr_state == "verdict_sent":
+        active_handover = {
+            "active": True,
+            "from": "web_relay",
+            "to": "main_ide",
+            "kind": "lgtm_signoff" if consensus == "approved" else "fix_plan",
+            "label": "LGTM Sign-off" if consensus == "approved" else "FIX_PLAN Handover",
+        }
+    else:
+        active_handover = {"active": False, "from": "", "to": "", "kind": "", "label": ""}
+
+    proxy_online = _is_port_open("127.0.0.1", mitm_port, timeout=0.05)
+
+    def _idle_meta(last_ep: float, phase_offset: float) -> tuple[float, str]:
+        ref_ep = max(boot_ts, last_ep if last_ep >= boot_ts else 0.0)
+        idle_s = round(max(0.0, now - ref_ep), 1)
+        if idle_s < 18.0:
+            return idle_s, "lounge"
+        slot = (idle_s + phase_offset) % 60.0
+        if slot < 22.0:
+            return idle_s, "lounge"
+        if slot < 38.0:
+            return idle_s, "desk_check"
+        if slot < 49.0:
+            return idle_s, "pantry_coffee"
+        return idle_s, ("whiteboard_glance" if phase_offset < 30.0 else "lounge")
+
+    main_last_ep = max(
+        board_epoch if board_epoch >= boot_ts else 0.0,
+        test_epoch if test_epoch >= boot_ts else 0.0,
+        main_turn_ts if main_turn_ts >= boot_ts else 0.0,
+    )
+    helper_last_ep = max(
+        route_epoch if route_epoch >= boot_ts else 0.0,
+        board_epoch if (board_epoch >= boot_ts and needs_ctx) else 0.0,
+    )
+    wr_last_ep = task_epoch if task_epoch >= boot_ts else 0.0
+
+    main_idle_s, main_rest_act = _idle_meta(main_last_ep, 0.0) if main_loc == "rest_room" else (0.0, "active")
+    helper_idle_s, helper_rest_act = _idle_meta(helper_last_ep, 20.0) if helper_loc == "rest_room" else (0.0, "active")
+    wr_idle_s, wr_rest_act = _idle_meta(wr_last_ep, 38.0) if (wr_loc == "rest_room" and wr_state == "standby") else (0.0, "active")
+
+    _rest_labels = {
+        "desk_check": "Standby · Desk Check",
+        "pantry_coffee": "Standby · Getting Coffee",
+        "whiteboard_glance": "Standby · Checking Notes",
+    }
+    if main_loc == "rest_room" and main_rest_act in _rest_labels:
+        main_bubble = _rest_labels[main_rest_act]
+    if helper_loc == "rest_room" and helper_rest_act in _rest_labels:
+        helper_bubble = _rest_labels[helper_rest_act]
+    if wr_loc == "rest_room" and wr_rest_act in _rest_labels:
+        wr_bubble = _rest_labels[wr_rest_act]
+
+    return {
+        "ok": True,
+        "ts": now_iso,
+        "session_id": session_id,
+        "agents": {
+            "boss": {
+                "state": boss_state,
+                "location": "boss_room",
+                "bubble": boss_bubble,
+                "session_count": len(boards),
+                "prompt_age_s": round(board_age, 1) if board_epoch > 0 else None,
+                "updated_at": board_ts_iso or route_ts_iso,
+            },
+            "main_ide": {
+                "state": main_state,
+                "location": main_loc,
+                "rest_activity": main_rest_act,
+                "idle_seconds": main_idle_s,
+                "bubble": main_bubble,
+                "model": main_model,
+                "provider": main_provider,
+                "tokens_total": main_tokens,
+                "cache_ratio": main_cache_ratio,
+                "elapsed_ms": main_elapsed_ms,
+                "active_files": mod_files[:8],
+                "last_test": {
+                    "command": str(last_test.get("command") or ""),
+                    "exit_code": last_test.get("exit_code"),
+                    "verified": bool(last_test.get("verified")),
+                } if last_test else {},
+                "updated_at": board_ts_iso or str(latest_main_turn.get("ts") or ""),
+            },
+            "helper": {
+                "state": helper_state,
+                "location": helper_loc,
+                "rest_activity": helper_rest_act,
+                "idle_seconds": helper_idle_s,
+                "bubble": helper_bubble,
+                "model": helper_model,
+                "route_policy": helper_policy,
+                "routes_count": len(route_logs),
+                "elapsed_ms": helper_elapsed_ms,
+                "target": route_target,
+                "context_file": needs_ctx[:120],
+                "updated_at": route_ts_iso,
+            },
+            "web_relay": {
+                "state": wr_state,
+                "location": wr_loc,
+                "rest_activity": wr_rest_act,
+                "idle_seconds": wr_idle_s,
+                "logged_in": logged_in,
+                "account_id": active_acct_id,
+                "model": wr_model,
+                "effort": wr_effort,
+                "purpose": wr_purpose,
+                "consensus": consensus,
+                "usage": wr_usage,
+                "bubble": wr_bubble,
+                "updated_at": task_ts_iso,
+            },
+        },
+        "telemetry": {
+            "proxy_port": int(mitm_port),
+            "proxy_online": proxy_online,
+            "requests_recent": len(usage_tail),
+            "running_tasks": len(running_tasks),
+            "total_tasks": len(tasks),
+            "boards_count": len(boards),
+            "routes_count": len(route_logs),
+            "tokens_last": main_tokens,
+            "cache_ratio": main_cache_ratio,
+        },
+        "active_handover": active_handover,
+        "active_links": [
+            {"from": "helper", "to": route_target, "kind": "route", "active": route_fresh},
+            {"from": "web_relay", "to": "main_ide", "kind": "verdict", "active": wr_state in ("reviewing", "verdict_sent")},
+        ],
+    }
+
+
 def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int = 8082):
     """Create a request handler bound to the given Config."""
     m_dir = mitm_dir or (config.data_dir / "mitm")
@@ -1034,6 +1415,9 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 return
             if path == "/api/web-relay":
                 self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
+                return
+            if path == "/api/office-state":
+                self._send_json(HTTPStatus.OK, _collect_office_state(config, mitm_dir=m_dir, mitm_port=mitm_port))
                 return
             if path == "/api/collab/status":
                 cdir = _collab_base_dir(config)

@@ -1333,6 +1333,90 @@ class TestDashboard(unittest.TestCase):
                     self.assertIn("tbl-wr-accounts", html_txt)
                     self.assertIn("wr-group-chat-feed", html_txt)
                     self.assertIn("renderWrGroupChat", html_txt)
+                    self.assertIn('data-tab="office3d"', html_txt)
+                    self.assertIn("sec-office3d", html_txt)
+                    self.assertIn("initOffice3d", html_txt)
+
+                # /api/office-state returns telemetry-driven states, locations, and active_handover
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
+                    off_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(off_body["ok"])
+                self.assertIn("agents", off_body)
+                self.assertIn("telemetry", off_body)
+                self.assertIn("proxy_port", off_body["telemetry"])
+                self.assertIn("active_handover", off_body)
+                self.assertEqual(set(off_body["agents"].keys()), {"boss", "main_ide", "helper", "web_relay"})
+                for ag in off_body["agents"].values():
+                    self.assertIn("location", ag)
+                self.assertIn(off_body["agents"]["web_relay"]["state"], ("disconnected", "standby", "reviewing", "verdict_sent"))
+                self.assertIn("Workshop", html_txt)
+                self.assertIn("active_handover", html_txt)
+                self.assertIn("rest_room", html_txt)
+                self.assertIn("file_cabinet", html_txt)
+                self.assertIn("office3d-telemetry-bar", html_txt)
+                self.assertIn("office3d-sound-btn", html_txt)
+                self.assertIn("toggleOffice3dSound", html_txt)
+                self.assertIn("_addDoorway", html_txt)
+                self.assertIn("_createLiveCanvasScreen", html_txt)
+                self.assertNotIn("Helper LLM (flash-lite)", html_txt)
+
+                # Pre-restart / stale historical events must start clean at standby/idle in rest_room (no stale handover or bubbles)
+                import time as _time
+                from frostbyte import dashboard as _dash_mod
+                with patch.object(_dash_mod, "_SERVER_STARTED_AT", _time.time() + 60.0):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
+                        boot_off = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(boot_off["agents"]["boss"]["location"], "boss_room")
+                self.assertEqual(boot_off["agents"]["main_ide"]["state"], "idle")
+                self.assertEqual(boot_off["agents"]["main_ide"]["location"], "rest_room")
+                self.assertEqual(boot_off["agents"]["main_ide"]["bubble"], "Standby · Relaxing")
+                self.assertEqual(boot_off["agents"]["main_ide"]["model"], "gemini-4-hydrogen")
+                self.assertEqual(boot_off["agents"]["main_ide"]["tokens_total"], 20360)
+                self.assertEqual(boot_off["agents"]["main_ide"]["cache_ratio"], 0.2)
+                self.assertEqual(boot_off["agents"]["helper"]["model"], "gemini-3.5-flash-lite")
+                self.assertEqual(boot_off["telemetry"]["proxy_port"], 59999)
+                self.assertEqual(boot_off["agents"]["helper"]["state"], "idle")
+                self.assertEqual(boot_off["agents"]["helper"]["location"], "rest_room")
+                self.assertEqual(boot_off["agents"]["helper"]["bubble"], "Standby · Ready")
+                self.assertEqual(boot_off["agents"]["main_ide"]["rest_activity"], "lounge")
+                self.assertEqual(boot_off["agents"]["main_ide"]["idle_seconds"], 0.0)
+                self.assertFalse(boot_off["active_handover"]["active"])
+
+                # Prolonged idle (>18s) triggers realistic bored rest_activity (desk_check/coffee/notes) while keeping state='idle'
+                with patch.object(_dash_mod, "_SERVER_STARTED_AT", _time.time() - 25.0):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
+                        bored_off = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(bored_off["agents"]["main_ide"]["state"], "idle")
+                self.assertEqual(bored_off["agents"]["main_ide"]["rest_activity"], "desk_check")
+                self.assertGreaterEqual(bored_off["agents"]["main_ide"]["idle_seconds"], 24.0)
+
+                # Fresh verified test completion triggers Boss presentation/report in boss_room
+                from datetime import datetime, timezone
+                from frostbyte import collab_blackboard
+                rep_dir = Path(tmp_str) / "collab_report"
+                rep_iso = datetime.fromtimestamp(_time.time() - 8.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                collab_blackboard.update_blackboard(
+                    "report_sess",
+                    {
+                        "last_test_summary": {
+                            "command": "pytest -q",
+                            "exit_code": 0,
+                            "verified": True,
+                            "summary": "56 passed",
+                            "updated_at_iso": rep_iso,
+                        },
+                    },
+                    base_dir=rep_dir,
+                )
+                with patch("frostbyte.dashboard._collab_base_dir", return_value=rep_dir), patch.object(_dash_mod, "_SERVER_STARTED_AT", _time.time() - 30.0):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
+                        rep_off = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(rep_off["agents"]["main_ide"]["state"], "reporting")
+                self.assertEqual(rep_off["agents"]["main_ide"]["location"], "boss_room")
+                self.assertEqual(rep_off["agents"]["boss"]["state"], "reviewing_report")
+                self.assertTrue(rep_off["active_handover"]["active"])
+                self.assertEqual(rep_off["active_handover"]["to"], "boss")
+                self.assertEqual(rep_off["active_handover"]["kind"], "report_presentation")
 
                 # Group chat feed includes Web Relay responses + other engineer roles distinctly
                 from frostbyte import collab_blackboard
@@ -1384,6 +1468,29 @@ class TestDashboard(unittest.TestCase):
                 self.assertIn("orchestrator", roles)
                 relay_msgs = [m for m in gc if m.get("sender_role") == "web_relay"]
                 self.assertTrue(any("LGTM: Auth flow verified." in str(m.get("body") or "") for m in relay_msgs))
+
+                # Older last_test_summary must keep its own updated_at_iso and NOT jump above newer relay messages
+                collab_blackboard.update_blackboard(
+                    "sess-chat-1",
+                    {
+                        "last_test_summary": {
+                            "command": "python -m pytest -q",
+                            "summary": "56 passed",
+                            "exit_code": 0,
+                            "verified": True,
+                            "updated_at_iso": "2020-01-01T00:00:00Z",
+                        },
+                    },
+                    base_dir=collab_dir,
+                )
+                with patch("frostbyte.dashboard._collab_base_dir", return_value=collab_dir):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
+                        gc_body2 = json.loads(resp.read().decode("utf-8"))
+                gc2 = gc_body2.get("group_chat") or []
+                test_msgs = [m for m in gc2 if m.get("purpose") == "test_evidence"]
+                self.assertEqual(len(test_msgs), 1)
+                self.assertEqual(test_msgs[0]["ts_iso"], "2020-01-01T00:00:00Z")
+                self.assertNotEqual(gc2[0]["purpose"], "test_evidence")
 
                 # 5. POST /api/web-relay/logout clears cookie & state cleanly (round-trip)
                 lreq = urllib.request.Request(

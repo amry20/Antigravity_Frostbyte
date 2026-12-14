@@ -1,6 +1,7 @@
 # AntigravityFrostByte (`frostbyte`) — Project Memory
 
-Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`: `403 passed`).
+Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`: `414 passed`).
+- **3D Engineer Office (`/api/office-state` & `tab office3d`)**: solid drywall rooms + doorways (`_addDoorway`), live telemetry displays (`CanvasTexture` wall/TV/handover), non-static `usage.jsonl`/`collab`/`web_relay` state, `idle_seconds`/`rest_activity` rotation, `boss_room` reporting phase, dan Web Audio API (`_unlockOffice3dAudio` + `whiteBuf`/`noiseBuf`).
 
 ## Apa ini
 Penerus plugin `rtk` (v1.0.0, rtk-ai via WinGet) sebagai **hook PreToolUse** untuk agent Antigravity/Gemini CLI. Tujuan: menahan pertumbuhan token context dengan mengondensasi output tool **sebelum** masuk context, bukan memangkas rules.
