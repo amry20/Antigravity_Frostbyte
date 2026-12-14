@@ -98,6 +98,7 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "signoff_model": "",
         "signoff_task_id": "",
         "last_test_summary": {},
+        "last_error_excerpt": "",
     }
 
 
@@ -483,6 +484,7 @@ def record_test_evidence(
     command: str,
     summary: str = "",
     exit_code: int | None = None,
+    error_excerpt: str = "",
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Record latest verification/test command on an existing session blackboard."""
@@ -496,6 +498,7 @@ def record_test_evidence(
         if not cur:
             return None
         merged = {**_empty_board(sk), **cur, "session_key": sk}
+        cleaned_err = str(error_excerpt or "").strip()[:600]
         entry: dict[str, Any] = {
             "command": str(command or "").strip()[:200],
             "summary": str(summary or "").strip()[:300],
@@ -504,8 +507,16 @@ def record_test_evidence(
         if exit_code is not None:
             entry["exit_code"] = int(exit_code)
             entry["verified"] = (int(exit_code) == 0)
+            if int(exit_code) == 0:
+                merged["last_error_excerpt"] = ""
+            elif cleaned_err:
+                entry["error_excerpt"] = cleaned_err
+                merged["last_error_excerpt"] = cleaned_err
         else:
             entry["verified"] = False
+            if cleaned_err:
+                entry["error_excerpt"] = cleaned_err
+                merged["last_error_excerpt"] = cleaned_err
         merged["last_test_summary"] = entry
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()

@@ -3351,6 +3351,226 @@ class TestSmartCollab(unittest.TestCase):
                     )
                     self.assertEqual(res["decision"], "allow", msg=f"Unexpected deny for {cmd}: {res}")
 
+    def test_no_nested_slice_rearchiving_error_excerpt_bridge_and_status_wait_default(self) -> None:
+        from frostbyte import mcp_server, runner
+        from frostbyte.context_store import ContextStore, externalize_large_function_responses
+        from frostbyte.tail_condenser import archive_frozen_tool_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            store = ContextStore(tp / "ctx.db")
+
+            # 1) call_mcp_tool(fb_read_slices) is never re-archived by ContextStore or archive_frozen_tool_args;
+            #    targeted read_file <= 4096 chars stays inline in archive_frozen_tool_args
+            slice_payload = "x" * 20000
+            read_payload = "y" * 2500
+            msgs = [
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "fc_slice_1",
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "frostbyte", "ToolName": "fb_read_slices", "Arguments": {}},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"functionResponse": {"id": "fc_slice_1", "name": "call_mcp_tool", "response": {"output": slice_payload}}}],
+                },
+                {"role": "model", "parts": [{"functionCall": {"id": "fc_read_1", "name": "read_file", "args": {"Path": "a.py"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "fc_read_1", "name": "read_file", "response": {"output": read_payload}}}]},
+                {"role": "user", "parts": [{"text": "latest"}]},
+            ]
+            ext = externalize_large_function_responses(msgs, store, min_bytes=4096, preserve_latest=True)
+            self.assertEqual(ext["externalized"], 0)
+            out_msgs, v_cnt, _ = archive_frozen_tool_args(msgs, context_store=store, min_chars=1500, keep_tail_msgs=1, total_messages=len(msgs))
+            self.assertEqual(v_cnt, 0)
+            self.assertEqual(out_msgs[1]["parts"][0]["functionResponse"]["response"]["output"], slice_payload)
+            self.assertEqual(out_msgs[3]["parts"][0]["functionResponse"]["response"]["output"], read_payload)
+
+            # 2) Error excerpt bridge: failing test captures excerpt -> scrubbed in consult/review prompts -> cleared on pass
+            collab_dir = tp / "collab"
+            sid = "sess-err-bridge"
+            collab_blackboard.update_blackboard(sid, {"goal_summary": "fix failing auth"}, base_dir=collab_dir)
+            raw_fail = "test_auth.py:42\nFAILED test_auth - AssertionError: 401 != 200\ntoken=sk-proj-secret1234567890abcdef"
+            excerpt = runner._extract_error_excerpt(1, raw_fail)
+            self.assertIn("AssertionError", excerpt)
+            b_fail = collab_blackboard.record_test_evidence(
+                sid,
+                command="python -m pytest -q",
+                summary="exit_code=1, 1 failed",
+                exit_code=1,
+                error_excerpt=excerpt,
+                base_dir=collab_dir,
+            )
+            self.assertIn("AssertionError", b_fail["last_error_excerpt"])
+
+            consult_p = smart_router.build_stuck_consult_prompt(
+                stuck_reason="tool_error_streak",
+                recent_usage=[],
+                last_user_text="fix auth",
+                error_excerpt=b_fail["last_error_excerpt"],
+            )
+            self.assertIn("AssertionError", consult_p)
+            self.assertNotIn("sk-proj-secret1234567890abcdef", consult_p)
+
+            rev_p = smart_router.build_post_fix_review_prompt(
+                "diff --git a/a.py b/a.py\n+x=1\n",
+                test_summary="python -m pytest -q (exit_code=1, 1 failed)",
+                test_verified=False,
+                error_excerpt=b_fail["last_error_excerpt"],
+            )
+            self.assertIn("Latest Error Excerpt:", rev_p)
+            self.assertNotIn("sk-proj-secret1234567890abcdef", rev_p)
+
+            b_pass = collab_blackboard.record_test_evidence(
+                sid,
+                command="python -m pytest -q",
+                summary="exit_code=0, 12 passed",
+                exit_code=0,
+                base_dir=collab_dir,
+            )
+            self.assertEqual(b_pass["last_error_excerpt"], "")
+
+            # 3) fb_web_status defaults wait_seconds=25.0 when task_id is specified
+            cfg = Config(data_dir=tp)
+            with (
+                patch.object(web_relay_store, "load_task", return_value={"task_id": "t_wait", "status": "completed", "collab_managed": True}),
+                patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "t_wait", "status": "completed", "display_text": "ok"}) as m_wait,
+            ):
+                resp = mcp_server.handle_mcp_request(
+                    {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "fb_web_status", "arguments": {"task_id": "t_wait"}}},
+                    cfg,
+                )
+            self.assertEqual(json.loads(resp["result"]["content"][0]["text"])["status"], "completed")
+            m_wait.assert_called_once_with("t_wait", wait_seconds=25.0)
+
+    def test_tri_role_roundtable_bare_symbol_outline_and_orphan_reap(self) -> None:
+        from frostbyte.hook import pre_invocation_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            sample_py = repo / "sample_mod.py"
+            sample_py.write_text(
+                "# header\n" + "\n".join(f"IMPORT_{i} = {i}" for i in range(40)) + "\n\ndef target_worker():\n    return 42\n",
+                encoding="utf-8",
+            )
+
+            # 1) Bare file slice truncated at max_bytes prepends compact AST Symbols outline
+            ctx_txt, included, _ = smart_router.pack_local_context(
+                "cek sample_mod.py",
+                ["sample_mod.py"],
+                cwd=repo,
+                max_files=1,
+                max_file_bytes=260,
+                max_total_bytes=600,
+            )
+            self.assertEqual(included, ["sample_mod.py"])
+            self.assertIn("Symbols: target_worker@L", ctx_txt)
+
+            # 2) Helper LLM receives last_error_excerpt and handles addressed_to_all_three + helper_note;
+            #    deterministic fallback also catches "kalian bertiga" when helper times out
+            board = {
+                "primary_goal": "audit kolaborasi 3 engineer",
+                "recent_turns": [{"role": "user", "route": "web_relay", "text": "cek kendala"}],
+                "last_error_excerpt": "AssertionError: status 500 != 200",
+            }
+            seen_gate: list[str] = []
+
+            def _fake_all_three(prompt_text, **kwargs):
+                seen_gate.append(prompt_text)
+                return {
+                    "route": "web_relay",
+                    "mutates_or_executes": False,
+                    "addressed_to_all_three": True,
+                    "helper_note": "Helper siap menyertakan recent_turns dan error excerpt ke konteks tim.",
+                    "web_model": "fast",
+                    "reason": "all_three_roundtable",
+                }
+
+            with patch.object(smart_router, "call_helper_llm_json", side_effect=_fake_all_three):
+                dec_llm = smart_router.classify_prompt_hybrid(
+                    "bagaimana pendapat kalian semua?",
+                    policy="smart",
+                    workspace_cwd=repo,
+                    board=board,
+                )
+            self.assertTrue(seen_gate)
+            self.assertIn("last_error_excerpt: AssertionError: status 500 != 200", seen_gate[0])
+            self.assertTrue(dec_llm["addressed_to_all_three"])
+            self.assertIn("recent_turns", dec_llm["helper_note"])
+
+            with patch.object(smart_router, "call_helper_llm_json", return_value=None):
+                dec_fb = smart_router.classify_prompt_hybrid(
+                    "apa pendapat kalian bertiga soal arsitektur ini?",
+                    policy="smart",
+                    workspace_cwd=repo,
+                    board=board,
+                )
+            self.assertEqual(dec_fb["route"], "web_relay")
+            self.assertTrue(dec_fb["addressed_to_all_three"])
+
+            # 3) pre_invocation_main emits Tri-Role Roundtable banner (does not silence Main IDE Model)
+            import io
+
+            rdir = tp / "wr"
+            mdir = tp / "mitm"
+            cdir = tp / "collab"
+            rdir.mkdir()
+            mdir.mkdir()
+            cdir.mkdir()
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "fast"},
+                base_dir=rdir,
+            )
+            fake_payload = {
+                "conversationId": "conv-tri-role",
+                "cwd": str(repo),
+                "prompt": "apa pendapat kalian bertiga tentang ini?",
+            }
+            stdin_buf = io.StringIO(json.dumps(fake_payload))
+            stdout_buf = io.StringIO()
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec_llm),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    return_value={"task_id": "task_tri123", "status": "completed", "text": "Pendapat Web Relay", "model_display": "fast"},
+                ),
+                patch("sys.stdin", stdin_buf),
+                patch("sys.stdout", stdout_buf),
+            ):
+                rc = pre_invocation_main()
+            self.assertEqual(rc, 0)
+            out_json = json.loads(stdout_buf.getvalue())
+            inj = out_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Tri-Role Roundtable", inj)
+            self.assertIn("Helper (`gemini-3.5-flash-lite`) Perspective:", inj)
+            self.assertNotIn("Do NOT answer this prompt directly", inj)
+
+            # 4) reap_orphaned_running_tasks marks zombie running tasks as error while keeping completed ones
+            t_run = web_relay_store.create_task(prompt="p1", base_dir=rdir)
+            t_done = web_relay_store.create_task(prompt="p2", base_dir=rdir)
+            web_relay_store.update_task(t_done["task_id"], {"status": "completed"}, base_dir=rdir)
+            reaped = web_relay_store.reap_orphaned_running_tasks(max_age_seconds=0.0, base_dir=rdir)
+            self.assertEqual(reaped, 1)
+            self.assertEqual(web_relay_store.load_task(t_run["task_id"], base_dir=rdir)["status"], "error")
+            self.assertEqual(web_relay_store.load_task(t_done["task_id"], base_dir=rdir)["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

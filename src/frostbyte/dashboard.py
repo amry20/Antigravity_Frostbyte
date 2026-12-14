@@ -1997,6 +1997,10 @@ def serve_dashboard(
     open_browser: bool = True,
 ) -> int:
     """Start the blocking HTTP dashboard server until interrupted."""
+    try:
+        web_relay_store.reap_orphaned_running_tasks(max_age_seconds=0.0)
+    except Exception:
+        pass
     server = ThreadingHTTPServer((host, port), make_handler(config, mitm_port=mitm_port))
     url = f"http://{host}:{server.server_port}/"
     print(f"AntigravityFrostByte Monitor running at {url} (Press Ctrl+C to stop)", flush=True)

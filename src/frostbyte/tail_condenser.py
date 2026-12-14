@@ -1574,6 +1574,23 @@ _VAULT_ARG_KEYS = frozenset(
         "command",
     }
 )
+_SKIP_FROZEN_RESP_TOOLS = frozenset(
+    {
+        "fb_read_slices",
+        "fb_search",
+        "fb_batch_search",
+        "fb_stats",
+        "ctx_search",
+        "ctx_execute",
+        "ctx_batch",
+        "get_code_snippet",
+        "search_graph",
+        "query_graph",
+        "trace_path",
+        "get_file_outline",
+    }
+)
+_READ_SLICE_TOOLS = frozenset({"read_file", "view_file"})
 
 
 def _archive_text_value(
@@ -1749,6 +1766,8 @@ def archive_frozen_tool_args(
     pending_by_id: dict[str, tuple[int, int]] = {}
     pending_by_name: dict[str, list[tuple[int, int]]] = {}
     fc_has_ok_response: dict[tuple[int, int], bool] = {}
+    fc_tool_by_key: dict[tuple[int, int], tuple[str, str]] = {}
+    fr_tool_by_key: dict[tuple[int, int], tuple[str, str]] = {}
     for m_idx, msg in enumerate(messages):
         if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
             continue
@@ -1759,6 +1778,9 @@ def archive_frozen_tool_args(
             if isinstance(fc, dict):
                 fc_id = fc.get("id")
                 fc_name = str(fc.get("name") or "")
+                fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                inner_tool = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
+                fc_tool_by_key[(m_idx, p_idx)] = (fc_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower(), inner_tool)
                 if isinstance(fc_id, str) and fc_id:
                     pending_by_id[fc_id] = (m_idx, p_idx)
                 elif fc_name:
@@ -1775,6 +1797,8 @@ def archive_frozen_tool_args(
                     matched_key = pending_by_name[fr_name].pop(0)
                 if matched_key is not None:
                     fc_has_ok_response[matched_key] = not _fr_has_error(fr.get("response"))
+                    if matched_key in fc_tool_by_key:
+                        fr_tool_by_key[(m_idx, p_idx)] = fc_tool_by_key[matched_key]
 
     for m_idx, msg in enumerate(messages):
         global_idx = msg_offset + m_idx
@@ -1829,8 +1853,14 @@ def archive_frozen_tool_args(
                     new_parts.append(p)
                     continue
                 raw_str = resp if isinstance(resp, str) else _dumps(resp)
-                if len(raw_str) >= eff_min and "[frostbyte: archived in ContextStore" not in raw_str[:220]:
-                    fr_name = str(fr.get("name") or "tool")
+                fr_name = str(fr.get("name") or "tool")
+                short_fr = fr_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+                _, inner_fr = fr_tool_by_key.get((m_idx, p_idx), (short_fr, ""))
+                if short_fr in _SKIP_FROZEN_RESP_TOOLS or inner_fr in _SKIP_FROZEN_RESP_TOOLS:
+                    new_parts.append(p)
+                    continue
+                eff_resp_min = max(eff_min, 4096) if short_fr in _READ_SLICE_TOOLS else eff_min
+                if len(raw_str) >= eff_resp_min and "[frostbyte: archived in ContextStore" not in raw_str[:220]:
                     stub = _archive_text_value(
                         context_store,
                         label=f"resp:{fr_name}",

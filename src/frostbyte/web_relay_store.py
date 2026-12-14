@@ -1361,6 +1361,40 @@ def list_tasks(limit: int = 20, base_dir: Path | str | None = None) -> list[dict
     return out
 
 
+def reap_orphaned_running_tasks(
+    max_age_seconds: float = 1800.0,
+    *,
+    reason: str = "Task interrupted (server restarted or task stalled)",
+    base_dir: Path | str | None = None,
+) -> int:
+    """Mark stale or pre-restart orphaned `running` tasks as `error` so UI/blackboard do not hang."""
+    tdir = tasks_dir_path(base_dir)
+    now = time.time()
+    reaped = 0
+    for p in list(tdir.glob("task_*.json")):
+        tid = p.stem
+        if not TASK_ID_RE.fullmatch(tid):
+            continue
+        try:
+            st = p.stat()
+            if max_age_seconds > 0 and (now - st.st_mtime) < max_age_seconds:
+                continue
+            tpath, lpath = _task_paths(tid, base_dir)
+            with file_flock(lpath):
+                data = _read_json_unlocked(tpath)
+                if not data or data.get("status") != "running":
+                    continue
+                data["status"] = "error"
+                data["error"] = reason
+                data["updated_at"] = now
+                data["updated_at_iso"] = _utc_now_iso()
+                _write_json_unlocked(tpath, data)
+                reaped += 1
+        except OSError:
+            continue
+    return reaped
+
+
 def cleanup_stale_tasks(
     ttl_seconds: int = DEFAULT_TASK_TTL_SECONDS,
     base_dir: Path | str | None = None,
@@ -1379,7 +1413,7 @@ def cleanup_stale_tasks(
             tpath, lpath = _task_paths(tid, base_dir)
             with file_flock(lpath):
                 data = _read_json_unlocked(tpath)
-                if data and data.get("status") == "running":
+                if data and data.get("status") == "running" and (now - st.st_mtime) < max(float(ttl_seconds), 1800.0):
                     continue
                 tpath.unlink(missing_ok=True)
                 removed += 1

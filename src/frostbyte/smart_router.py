@@ -327,6 +327,8 @@ _ROUTER_RESPONSE_SCHEMA: dict[str, Any] = {
         "route": {"type": "STRING", "enum": ["web_relay", "tools", "hybrid_pack"]},
         "mutates_or_executes": {"type": "BOOLEAN"},
         "meta_orchestrator_audit": {"type": "BOOLEAN"},
+        "addressed_to_all_three": {"type": "BOOLEAN"},
+        "helper_note": {"type": "STRING"},
         "web_model": {"type": "STRING", "enum": ["fast", "pro", "thinking"]},
         "relay_topic": {"type": "STRING"},
         "needs_project_overview": {"type": "BOOLEAN"},
@@ -618,6 +620,30 @@ def _resolve_workspace_target(
     return None
 
 
+def _compact_symbol_outline(target: Path, full_text: str, max_chars: int = 420) -> str:
+    """Return compact `Symbols: name@L10, ...` header for truncated bare file slices."""
+    syms: list[str] = []
+    if target.suffix.lower() == ".py":
+        try:
+            tree = ast.parse(full_text)
+            for node in tree.body:
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    syms.append(f"{node.name}@L{int(node.lineno)}")
+        except SyntaxError:
+            pass
+    if not syms:
+        for ln_no, ln_txt in enumerate(full_text.splitlines(), start=1):
+            m_sym = re.match(r"^(?:async\s+def|def|class|function|export\s+(?:async\s+)?function)\s+([A-Za-z_][A-Za-z0-9_]*)", ln_txt)
+            if m_sym:
+                syms.append(f"{m_sym.group(1)}@L{ln_no}")
+    if not syms:
+        return ""
+    out = "Symbols: " + ", ".join(syms)
+    if len(out) > max_chars:
+        out = out[: max(64, max_chars - 4)].rstrip(", ") + ", ..."
+    return out
+
+
 def _slice_file_by_spec(target: Path, rel_posix: str, spec: str, max_bytes: int) -> tuple[str, str]:
     """Extract whole-prefix, line-range (`10-50`), or AST/regex symbol slice bounded to `max_bytes`."""
     raw_bytes = target.read_bytes()
@@ -625,7 +651,12 @@ def _slice_file_by_spec(target: Path, rel_posix: str, spec: str, max_bytes: int)
     if not spec:
         raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
         if len(raw_bytes) > cap:
-            raw_text = raw_text.rstrip() + f"\n... [truncated; use NEEDS_CONTEXT: {rel_posix}:start-end or {rel_posix}:symbol]"
+            full_text = raw_bytes[: min(len(raw_bytes), 256_000)].decode("utf-8", errors="replace")
+            sym_hdr = _compact_symbol_outline(target, full_text)
+            prefix_cap = max(180, cap - (len(sym_hdr) + 2 if sym_hdr else 0))
+            trimmed = raw_bytes[:prefix_cap].decode("utf-8", errors="replace").rstrip()
+            header = f"{sym_hdr}\n\n" if sym_hdr else ""
+            return rel_posix, header + trimmed + f"\n... [truncated; use NEEDS_CONTEXT: {rel_posix}:start-end or {rel_posix}:symbol]"
         return rel_posix, raw_text
 
     full_text = raw_bytes[: min(len(raw_bytes), 512_000)].decode("utf-8", errors="replace")
@@ -1380,6 +1411,12 @@ _DIRECT_MAIN_IDE_RE = re.compile(
     r"|\bmodel\s+main\s+ide\b|\bask\s+(?:the\s+)?main\s+ide(?:\s+model)?\b",
     re.IGNORECASE,
 )
+_ALL_THREE_TEAM_RE = re.compile(
+    r"\b(?:kalian\s+(?:semua|bertiga|ber-?3|ketiganya)|tanya\s+(?:kalian\s+(?:semua|bertiga)|ketiganya)"
+    r"|pendapat\s+kalian\s+(?:semua|bertiga)|semua\s+(?:peran|role|engineer)"
+    r"|all\s+(?:three|3)\s+(?:of\s+you|roles|engineers)|tim\s+3[\s-]*engineer)\b",
+    re.IGNORECASE,
+)
 
 
 def classify_prompt_hybrid(
@@ -1420,6 +1457,8 @@ def classify_prompt_hybrid(
         hints: list[str] | None = None,
         plan_prespin: bool = False,
         requires_post_review: bool = False,
+        addressed_to_all_three: bool = False,
+        helper_note: str = "",
         helper_error: str = "",
     ) -> dict[str, Any]:
         purpose = "hybrid_pack" if route == "hybrid_pack" else ("plan" if plan_prespin else "qa")
@@ -1448,6 +1487,8 @@ def classify_prompt_hybrid(
             "router_ms": max(0, int((time.monotonic() - t0) * 1000)),
             "plan_prespin": bool(plan_prespin),
             "requires_post_review": bool(requires_post_review),
+            "addressed_to_all_three": bool(addressed_to_all_three),
+            "helper_note": str(helper_note or "").strip()[:420],
             "quota_low": bool(quota_low),
         }
 
@@ -1491,20 +1532,24 @@ def classify_prompt_hybrid(
         ctx_lines.append(f"- has_pending_fix_plan: {'true' if ws_telem.get('has_pending_fix_plan') else 'false'}")
         primary_goal = str(board.get("primary_goal") or "").strip() if isinstance(board, dict) else ""
         if primary_goal and primary_goal != prev_goal:
-            ctx_lines.append(f"- primary_goal: {primary_goal[:180]}")
+            ctx_lines.append(f"- primary_goal: {primary_goal[:320]}")
         recent_turns = board.get("recent_turns") if isinstance(board, dict) and isinstance(board.get("recent_turns"), list) else []
         if recent_turns:
             turn_strs = [
-                f"[{t.get('role') or 'user'}({t.get('route') or '-'})] {str(t.get('text') or '')[:110]}"
-                for t in recent_turns[-4:]
+                f"[{t.get('role') or 'user'}({t.get('route') or '-'})] {str(t.get('text') or '')[:180]}"
+                for t in recent_turns[-5:]
                 if isinstance(t, dict) and str(t.get("text") or "").strip()
             ]
             if turn_strs:
                 ctx_lines.append("- recent_turns (oldest->newest): " + " | ".join(turn_strs))
+        last_err_ex = str(board.get("last_error_excerpt") or "").strip() if isinstance(board, dict) else ""
+        if last_err_ex:
+            clean_err_ex, _ = scrub_secrets(last_err_ex[:320])
+            ctx_lines.append(f"- last_error_excerpt: {' '.join(clean_err_ex.split())}")
         if prev_route:
             ctx_lines.append(f"- previous_turn_route: {prev_route}")
         if prev_goal:
-            ctx_lines.append(f"- previous_turn_goal: {prev_goal[:180]}")
+            ctx_lines.append(f"- previous_turn_goal: {prev_goal[:240]}")
         if quota_low:
             ctx_lines.append("- quota_status: LOW (<=20%); offload read-only tasks to web_relay/hybrid_pack.")
         ctx_block = ("\nWorkspace & Session State:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
@@ -1530,6 +1575,7 @@ def classify_prompt_hybrid(
             "- `web_model`: 'fast' (short Q&A/status, ANY smoke tests, unit tests, Python test scripts, or web relay tests — NEVER 'pro' for tests), 'pro' (non-test production audit/review/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
+            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga'). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed) AND fill `helper_note` with 1-2 concise sentences giving Helper's own perspective/observations.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
             "<<<USER_PROMPT>>>\n"
@@ -1557,6 +1603,8 @@ def classify_prompt_hybrid(
                 h_diff = bool(helper_res.get("needs_git_diff"))
                 h_runtime = bool(helper_res.get("needs_runtime_brief"))
                 h_meta = bool(helper_res.get("meta_orchestrator_audit"))
+                h_all_three = bool(helper_res.get("addressed_to_all_three")) or bool(_ALL_THREE_TEAM_RE.search(text))
+                h_helper_note = str(helper_res.get("helper_note") or "").strip()[:420]
                 mutates = helper_res.get("mutates_or_executes")
                 if h_meta:
                     h_runtime = True
@@ -1569,6 +1617,8 @@ def classify_prompt_hybrid(
                         h_hints = []
                         if mutates is not True:
                             h_route = "web_relay"
+                if h_all_three and mutates is not True and h_route == "tools":
+                    h_route = "hybrid_pack" if (h_overview or h_ctx or h_diff or bool(h_hints)) else "web_relay"
                 if mutates is False and h_route == "tools":
                     if not (ws_telem.get("has_pending_fix_plan") and len(text.split()) <= 4):
                         h_route = "hybrid_pack" if (h_overview or h_ctx or h_diff or bool(h_hints)) else "web_relay"
@@ -1604,6 +1654,8 @@ def classify_prompt_hybrid(
                     hints=h_hints,
                     plan_prespin=(h_route == "tools" and h_prespin),
                     requires_post_review=(h_route == "tools" and h_review),
+                    addressed_to_all_three=h_all_three,
+                    helper_note=h_helper_note,
                 )
             if not helper_err_str:
                 helper_err_str = "invalid_route"
@@ -1615,6 +1667,14 @@ def classify_prompt_hybrid(
     is_standalone_qa = bool(_STANDALONE_QA_RE.search(text))
     is_hybrid_q = bool(_HYBRID_ANALYTICAL_RE.search(text)) and has_path and not has_action
 
+    if _ALL_THREE_TEAM_RE.search(text) and not has_action:
+        return _finish(
+            "web_relay",
+            "all_three_team_qa",
+            addressed_to_all_three=True,
+            router_source="fast_regex",
+            helper_error=helper_err_str,
+        )
     if is_short_cont:
         return _finish("tools", "short_continuation", helper_error=helper_err_str)
     if _CONTEXT_REF_RE.search(text):
@@ -1781,22 +1841,35 @@ def build_post_fix_review_prompt(
     changed_files: list[str] | None = None,
     test_summary: str = "",
     test_verified: bool | None = None,
+    error_excerpt: str = "",
 ) -> str:
     """Build concise Stage-2 Post-Fix Patch Review prompt after Main IDE Model edits."""
     scrubbed_q, _ = scrub_secrets(last_user_text[:400])
     scrubbed_diff, _ = scrub_secrets(diff_block[:10240])
     files_str = ", ".join(changed_files[:6]) if changed_files else "(working tree)"
-    is_ver = bool(test_verified) or ("exit_code=" in str(test_summary or ""))
+    ts_str = str(test_summary or "")
+    has_nonzero_exit = bool(re.search(r"\bexit_code=[1-9]\d*", ts_str))
+    is_ver = (bool(test_verified) or ("exit_code=0" in ts_str)) and not has_nonzero_exit
     if test_summary:
-        label = "Verified Test Status" if is_ver else "Recent Verification Invoked (exit status unverified)"
+        if has_nonzero_exit or (error_excerpt and not is_ver):
+            label = "Failing Test Status"
+        elif is_ver:
+            label = "Verified Test Status"
+        else:
+            label = "Recent Verification Invoked (exit status unverified)"
         test_line = f"{label}: {scrub_secrets(test_summary[:240])[0]}\n"
     else:
         test_line = ""
+    err_line = ""
+    if error_excerpt and not is_ver:
+        clean_err, _ = scrub_secrets(str(error_excerpt)[:500])
+        err_line = f"Latest Error Excerpt:\n{clean_err}\n"
     return (
         "[Stage-2 Review | Read-Only Senior Reviewer]\n"
         f"Goal: {scrubbed_q or '(coding/bug fix)'}\n"
         f"Files: {files_str}\n"
         f"{test_line}"
+        f"{err_line}"
         "Check delta for bugs, regressions, edge cases, or missing tests.\n"
         "- Unread slice needed: reply ONLY `NEEDS_CONTEXT: path/file.py:start-end`\n"
         "- Sound: start with `LGTM:` + max 2 short checks.\n"
@@ -2719,6 +2792,7 @@ def build_stuck_consult_prompt(
     stuck_reason: str,
     recent_usage: list[dict[str, Any]],
     last_user_text: str = "",
+    error_excerpt: str = "",
 ) -> str:
     """Distill stuck loop context safely (<=3KB) for Web Relay thinking second opinion."""
     lines = [
@@ -2728,6 +2802,9 @@ def build_stuck_consult_prompt(
     if last_user_text:
         clean_u, _ = scrub_secrets(last_user_text[:600])
         lines.append(f"Goal excerpt: {clean_u}")
+    if error_excerpt:
+        clean_err, _ = scrub_secrets(str(error_excerpt)[:600])
+        lines.append(f"Latest error excerpt:\n{clean_err}")
     if recent_usage:
         lines.append("Recent turns summary:")
         for ev in recent_usage[-4:]:

@@ -792,6 +792,21 @@ def externalize_large_function_responses(
     saved_chars = 0
     ext_raw_chars = 0
     ext_out_chars = 0
+    call_inner_by_id: dict[str, str] = {}
+    for msg in contents:
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+            continue
+        for p in msg["parts"]:
+            if not isinstance(p, dict):
+                continue
+            fc = p.get("functionCall")
+            if not isinstance(fc, dict):
+                continue
+            fc_id = str(fc.get("id") or "").strip()
+            fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+            inner_tool = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
+            if fc_id and inner_tool:
+                call_inner_by_id[fc_id] = inner_tool
     target_msgs = contents[:-1] if preserve_latest else contents
     for msg in target_msgs:
         if not isinstance(msg, dict):
@@ -807,7 +822,9 @@ def externalize_large_function_responses(
                 continue
             tool_name = str(fr.get("name") or "tool").strip()
             short_name = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
-            if short_name in _SKIP_EXTERNALIZE_TOOLS:
+            fr_id = str(fr.get("id") or "").strip()
+            inner_name = call_inner_by_id.get(fr_id, "")
+            if short_name in _SKIP_EXTERNALIZE_TOOLS or inner_name in _SKIP_EXTERNALIZE_TOOLS:
                 continue
             resp = fr.get("response")
             resp_meta = resp if isinstance(resp, dict) else None

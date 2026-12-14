@@ -76,6 +76,22 @@ def _extract_verified_test_summary(exit_code: int, raw_output: str) -> str:
     return f"exit_code={exit_code}"
 
 
+def _extract_error_excerpt(exit_code: int, raw_output: str) -> str:
+    if int(exit_code) == 0:
+        return ""
+    lines = [ln.rstrip() for ln in str(raw_output or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    picked: list[str] = []
+    for idx, ln in enumerate(lines):
+        if re.search(r"(?:FAILED|AssertionError|Error:|Exception:|Traceback)", ln):
+            picked = lines[max(0, idx - 1) : idx + 6]
+            break
+    if not picked:
+        picked = lines[-8:]
+    return "\n".join(picked)[-550:]
+
+
 def _record_verified_test_evidence(session_id: str | None, cmd: str, exit_code: int, raw_output: str) -> None:
     sid = str(session_id or "").strip()
     if not sid or not _TEST_RUNNER_CMD_RE.search(cmd or ""):
@@ -88,6 +104,7 @@ def _record_verified_test_evidence(session_id: str | None, cmd: str, exit_code: 
             command=cmd[:180],
             summary=_extract_verified_test_summary(exit_code, raw_output),
             exit_code=exit_code,
+            error_excerpt=_extract_error_excerpt(exit_code, raw_output),
         )
     except Exception:
         pass

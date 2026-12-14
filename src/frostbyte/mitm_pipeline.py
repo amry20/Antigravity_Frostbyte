@@ -658,6 +658,7 @@ class MitmPipeline:
                     stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
                     recent_usage=[entry],
                     last_user_text=str(board.get("goal_summary") or ""),
+                    error_excerpt=str(board.get("last_error_excerpt") or ""),
                 )
                 model_alias, effort = smart_router.pick_smart_web_model(
                     consult_prompt,
@@ -810,6 +811,7 @@ class MitmPipeline:
                             changed_files=diff_files,
                             test_summary=test_ev,
                             test_verified=bool(test_info.get("verified")),
+                            error_excerpt=str(board.get("last_error_excerpt") or ""),
                         )
                         rev_model, rev_effort = smart_router.pick_smart_web_model(
                             rev_prompt,

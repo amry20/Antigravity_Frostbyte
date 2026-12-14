@@ -423,7 +423,7 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any], cfg: Config | None =
         if not task_id:
             tasks = [_web_task_view(t) for t in web_relay_store.list_tasks(limit=10)]
             return _tool_text(json.dumps({"tasks": tasks}, ensure_ascii=False, indent=2))
-        wait_s = _opt_float(args, "wait_seconds", 0.0, minimum=0.0, maximum=25.0)
+        wait_s = _opt_float(args, "wait_seconds", 25.0, minimum=0.0, maximum=25.0)
         cur_task = web_relay_store.load_task(task_id)
         if isinstance(cur_task, dict) and not bool(cur_task.get("collab_managed")):
             chained = smart_router.follow_web_task_chain(cur_task)

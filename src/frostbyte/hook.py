@@ -2636,10 +2636,27 @@ def handle_pre_invocation(
         )
 
         if route == "web_relay":
+            is_all_three = bool(decision.get("addressed_to_all_three"))
+            helper_note = str(decision.get("helper_note") or "").strip()
+            helper_line = (
+                f"Helper (`gemini-3.5-flash-lite`) Perspective: {helper_note}"
+                if helper_note
+                else "Helper (`gemini-3.5-flash-lite`) routed this prompt to Tri-Role Roundtable (`addressed_to_all_three=true`)."
+            )
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
                 needs_exec = ("NEEDS_LOCAL_TOOLS:" in pre_answer_text) or ("FIX_PLAN:" in pre_answer_text.upper())
-                if needs_exec:
+                if is_all_three and not needs_exec:
+                    msg = (
+                        f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
+                        "This question is addressed to ALL THREE roles (Helper, Web Relay, Main IDE Model). "
+                        "Present a combined answer covering all three perspectives cleanly:\n"
+                        f"1) {helper_line}\n"
+                        f"2) Web Relay (`{m_badge}`) perspective below.\n"
+                        "3) Your own Main IDE Model (Executor & Verifier) perspective.\n\n"
+                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
+                    )
+                elif needs_exec:
                     msg = (
                         f"[FrostByte Web Relay PLAN READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
                         "Web Relay concluded with concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` directives. "
@@ -2659,19 +2676,28 @@ def handle_pre_invocation(
                     task_instr = (
                         f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
                         f"Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) "
-                        f"so it calls `fb_web_status(task_id=\"{pre_task_id}\")` directly instead of `fb_web_chat`"
+                        f"so it calls `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=25)` directly instead of `fb_web_chat`"
                     )
                 else:
                     task_instr = (
                         "Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix prompt with `[fb-web-relay]`) "
                         f"so it calls `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`)"
                     )
-                msg = (
-                    f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                    f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
-                    f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
-                    "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
-                )
+                if is_all_three:
+                    msg = (
+                        f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
+                        "This question is addressed to ALL THREE roles (Helper, Web Relay, Main IDE Model). "
+                        f"1) {helper_line} "
+                        f"2) Gather Web Relay's perspective via {task_instr}. "
+                        "3) Combine Helper's perspective, Web Relay's response, and your own Main IDE Model (Executor & Verifier) perspective in the final reply."
+                    )
+                else:
+                    msg = (
+                        f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
+                        f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
+                        f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
+                        "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
+                    )
         else:
             msg = (
                 f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
