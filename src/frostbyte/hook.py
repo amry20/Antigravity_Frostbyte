@@ -148,6 +148,30 @@ def _valid_session_id(payload: dict[str, Any]) -> str:
     return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
 
 
+_QUOTED_CMD_SEGMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_TEST_EVIDENCE_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_test_evidence_command(cmd: str) -> bool:
+    """Return True only for real test/verification commands (ignores keywords inside quoted args/reasons)."""
+    raw = str(cmd or "").strip()
+    if not raw:
+        return False
+    unquoted = _QUOTED_CMD_SEGMENT_RE.sub(" ", raw)
+    for segment in re.split(r"&&|\|\||;", unquoted):
+        seg = segment.strip()
+        if not seg:
+            continue
+        if re.search(r"\bplan-vote\b", seg, re.IGNORECASE):
+            continue
+        if _TEST_EVIDENCE_CMD_RE.search(seg):
+            return True
+    return False
+
+
 _CODEX_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "exec_command", "shell_command"})
 
 
@@ -1651,7 +1675,7 @@ def process_hook_payload(
     if not is_mcp and tool_name == "run_command":
         _reset_discovery_streak(cfg, sid)
         cmd = str(args.get("CommandLine", ""))
-        if sid and cmd and re.search(r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b", cmd, re.IGNORECASE):
+        if sid and cmd and _looks_like_test_evidence_command(cmd):
             try:
                 from . import collab_blackboard
 

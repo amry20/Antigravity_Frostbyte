@@ -2402,6 +2402,53 @@
           </div>
         </div>
 
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-min-web-model">Min Web Model (floor)</label>
+            <select id="wr-min-web-model" class="cfg-select">
+              <option value="">(none)</option>
+              <option value="fast">Fast (4 Hydrogen)</option>
+              <option value="pro">Pro (4 Neon)</option>
+              <option value="thinking">Thinking (Deep Reason)</option>
+            </select>
+            <span class="cfg-hint">Model minimum yang boleh dipakai Web Relay.</span>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-max-web-model">Max Web Model (cap)</label>
+            <select id="wr-max-web-model" class="cfg-select">
+              <option value="">No cap (follow Auto-Route Model)</option>
+              <option value="fast">Fast (4 Hydrogen)</option>
+              <option value="pro">Pro (4 Neon)</option>
+              <option value="thinking">Thinking (Deep Reason)</option>
+            </select>
+            <span class="cfg-hint">Batas atas model Web Relay. Kosong = tidak membatasi.</span>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-min-web-effort">Min Thinking Effort</label>
+            <select id="wr-min-web-effort" class="cfg-select">
+              <option value="">(none)</option>
+              <option value="auto">Auto</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+            <span class="cfg-hint">Level thinking minimum untuk semua task Web Relay.</span>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="wr-max-web-effort">Max Thinking Effort</label>
+            <select id="wr-max-web-effort" class="cfg-select">
+              <option value="">(default high)</option>
+              <option value="auto">Auto</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+            <span class="cfg-hint">Batas atas level thinking Web Relay.</span>
+          </div>
+        </div>
+
         <div class="cfg-actions">
           <span id="wr-collab-summary" class="status-text">Blackboard: 0 active · 0 pending · 0 consults.</span>
           <button id="btn-wr-save-auto-route" type="button" class="btn" onclick="saveWebRelayAutoRoute()">Save Auto-Route</button>
@@ -4871,6 +4918,22 @@ function renderWebRelay(d) {
     }
     armEl.value = val;
   }
+  const _setSelectVal = (id, rawVal) => {
+    const el = document.getElementById(id);
+    if (!el || document.activeElement === el) return;
+    const val = String(rawVal || '');
+    if (!Array.from(el.options).some(o => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val || '(none)';
+      el.appendChild(opt);
+    }
+    el.value = val;
+  };
+  if (d.min_web_model !== undefined) _setSelectVal('wr-min-web-model', d.min_web_model);
+  if (d.max_web_model !== undefined) _setSelectVal('wr-max-web-model', d.max_web_model);
+  if (d.min_web_effort !== undefined) _setSelectVal('wr-min-web-effort', d.min_web_effort);
+  if (d.max_web_effort !== undefined) _setSelectVal('wr-max-web-effort', d.max_web_effort);
   const cbSumEl = document.getElementById('wr-collab-summary');
   if (cbSumEl && d.collab && typeof d.collab === 'object') {
     const cb = d.collab;
@@ -5114,7 +5177,19 @@ async function saveWebRelayAutoRoute() {
   if (!auto_route) auto_route_policy = 'off';
   else if (auto_route && auto_route_policy === 'off') auto_route_policy = 'smart';
   const auto_route_model = armEl ? (armEl.value || 'auto') : 'auto';
-  await _postWebRelay('/api/web-relay/auto-route', { auto_route, auto_route_policy, auto_route_model }, 'Saving auto-route settings...');
+  const min_web_model = (document.getElementById('wr-min-web-model') || {}).value || '';
+  const max_web_model = (document.getElementById('wr-max-web-model') || {}).value || '';
+  const min_web_effort = (document.getElementById('wr-min-web-effort') || {}).value || '';
+  const max_web_effort = (document.getElementById('wr-max-web-effort') || {}).value || '';
+  await _postWebRelay('/api/web-relay/auto-route', {
+    auto_route,
+    auto_route_policy,
+    auto_route_model,
+    min_web_model,
+    max_web_model,
+    min_web_effort,
+    max_web_effort,
+  }, 'Saving auto-route settings...');
 }
 
 async function clearWebRelayRouteLogs() {

@@ -3018,6 +3018,30 @@ class TestSmartCollab(unittest.TestCase):
             ("fast", "medium"),
         )
 
+    def test_web_model_cap_supports_pro_and_uncapped_min_high_effort(self) -> None:
+        models = [
+            {"id": "1", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+            {"id": "2", "name": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+        ]
+        pro_cap = {"max_web_model": "pro", "max_web_effort": "high", "available_models": models}
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Analisis mendalam race condition", preferred_model="thinking", state=pro_cap),
+            ("pro", "high"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Bandingkan arsitektur MQTT vs CoAP", preferred_model="pro", state=pro_cap),
+            ("pro", "medium"),
+        )
+        uncapped_high = {"max_web_model": "", "min_web_effort": "high", "max_web_effort": "high", "available_models": models}
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Bandingkan arsitektur MQTT vs CoAP", preferred_model="pro", state=uncapped_high),
+            ("pro", "high"),
+        )
+        self.assertEqual(
+            web_relay_store.clamp_web_model_and_effort("pro", "medium", uncapped_high),
+            ("pro", "high"),
+        )
+
     def test_delta_diff_priority_and_full_needs_context_slice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -986,6 +986,10 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
         "auto_route": bool(state.get("auto_route")),
         "auto_route_policy": policy,
         "auto_route_model": str(state.get("auto_route_model") or "auto"),
+        "min_web_model": str(state.get("min_web_model") or ""),
+        "max_web_model": str(state.get("max_web_model") or ""),
+        "min_web_effort": str(state.get("min_web_effort") or ""),
+        "max_web_effort": str(state.get("max_web_effort") or ""),
         "auto_route_log_path": str(web_relay_store.auto_route_log_path(rdir)),
         "auto_route_logs": web_relay_store.list_auto_route_logs(limit=30, base_dir=rdir),
         "collab": collab_blackboard.summarize_collab_stats(base_dir=cdir),
@@ -1691,6 +1695,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         patch["auto_route_policy"] = prev_pol if prev_pol in ("smart", "conservative", "aggressive") else "smart"
                 if "auto_route_model" in body:
                     patch["auto_route_model"] = str(body.get("auto_route_model") or "auto").strip() or "auto"
+                allowed_models = {"", "auto", "fast", "flash-lite", "fast-dynamic", "flash-plus", "pro", "thinking", "ultra"}
+                for fld in ("min_web_model", "max_web_model"):
+                    if fld in body:
+                        val = str(body.get(fld) or "").strip().lower()
+                        if val not in allowed_models:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid {fld}: {val}"})
+                            return
+                        patch[fld] = val
+                allowed_efforts = {"", "auto", "low", "medium", "high", "max"}
+                for fld in ("min_web_effort", "max_web_effort"):
+                    if fld in body:
+                        val = str(body.get(fld) or "").strip().lower()
+                        if val not in allowed_efforts:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid {fld}: {val}"})
+                            return
+                        patch[fld] = val
                 if patch:
                     web_relay_store.update_state(patch, base_dir=rdir)
                 self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))

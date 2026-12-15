@@ -112,10 +112,16 @@ def clamp_web_model_and_effort(
 
     max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
     max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
-    if max_m in ("fast", "hydrogen", "4-hydrogen", "hydrogen-thinking", "4-hydrogen-thinking"):
-        if m_alias in ("pro", "thinking", "ultra", "auto", ""):
-            m_alias = "fast"
-            if eff != "low":
+    if max_m and max_m not in ("auto", "smart"):
+        max_m_alias, max_m_eff = _normalize_model_alias(max_m)
+        if not max_eff and max_m_eff:
+            max_eff = max_m_eff
+        if (
+            max_m_alias in _MODEL_RANK
+            and _MODEL_RANK.get(m_alias, 1) > _MODEL_RANK.get(max_m_alias, 1)
+        ):
+            m_alias = max_m_alias
+            if eff != "low" and max_eff in _EFFORT_RANK:
                 eff = max_eff
     return m_alias, eff
 _RATE_LIMIT_RE = re.compile(

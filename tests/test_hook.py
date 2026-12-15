@@ -12,6 +12,7 @@ from unittest import mock
 import tests._path  # noqa: F401
 from frostbyte.config import Config
 from frostbyte.hook import (
+    _looks_like_test_evidence_command,
     handle_hook_stdin,
     handle_post_invocation,
     process_hook_payload,
@@ -22,6 +23,22 @@ from frostbyte.runner import decode_command_b64
 
 
 class TestHookContract(unittest.TestCase):
+    def test_test_evidence_command_ignores_quoted_reason_and_plan_vote(self) -> None:
+        self.assertFalse(
+            _looks_like_test_evidence_command(
+                'python -m frostbyte.cli plan-vote --sid abc --vote object --reason "pytest failed; install-plugin"'
+            )
+        )
+        self.assertFalse(_looks_like_test_evidence_command('git commit -m "fix pytest regression"'))
+        self.assertTrue(_looks_like_test_evidence_command("python -m pytest -q"))
+        self.assertTrue(_looks_like_test_evidence_command("python -m frostbyte.cli install-plugin --no-mcp"))
+        self.assertTrue(
+            _looks_like_test_evidence_command(
+                'python -m frostbyte.cli plan-vote --sid abc --vote agree && python -m pytest tests/test_hook.py -q'
+            )
+        )
+        self.assertFalse(_looks_like_test_evidence_command("python -c \"print('pytest')\""))
+
     def test_rewrites_run_command_with_overwrite(self) -> None:
         payload = {
             "conversationId": "conv-1234",

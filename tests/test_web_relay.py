@@ -443,13 +443,35 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     monkeypatch.setattr(web_relay_client, "_stream_http_raw_callback", _fake_gql_404)
     monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
 
+    def _sg_model_header(headers: list[str]) -> list[Any]:
+        prefix = "X-Goog-Ext-525001261-Jspb: "
+        hit = next((h[len(prefix):] for h in headers if h.startswith(prefix)), "")
+        assert hit, headers
+        return json.loads(hit)
+
+    def _sg_inner_req(body: str) -> list[Any]:
+        from urllib.parse import parse_qs
+
+        form = parse_qs(body)
+        outer = json.loads(form["f.req"][0])
+        assert outer[0] is None
+        return json.loads(outer[1])
+
     # Turn 1: hits 404 on gql_sub_url, falls back to StreamGenerate, persists gql_sub_unavailable=True
-    res1 = web_relay_client.stream_gemini_turn(prompt="hello", model="pro", relay_id="r_sg", base_dir=tmp_path)
+    res1 = web_relay_client.stream_gemini_turn(
+        prompt="hello", model="pro", effort="high", relay_id="r_sg", base_dir=tmp_path
+    )
     assert res1["ok"] is True
     assert res1["summary"]["display_text"] == "Final answer"
     assert len(gql_calls) == 1
     assert len(sg_calls) == 1
-    assert any("X-Goog-Ext-525001261-Jspb: [1,null,null,null,\"e6fa609c3fa255c0\"]" == h for h in sg_calls[0][1])
+    hdr1 = _sg_model_header(sg_calls[0][1])
+    assert hdr1[4] == "e6fa609c3fa255c0"
+    assert hdr1[14] == 3
+    assert hdr1[15] == 2  # high effort -> extended thinking flag
+    inner1 = _sg_inner_req(sg_calls[0][2])
+    assert inner1[79] == 3
+    assert inner1[80] == 2
     assert web_relay_store.load_state(tmp_path)["gql_sub_unavailable"] is True
 
     # Turn 2: skips gql_sub_url completely and passes [cid, rid, rcid] continuation context
@@ -458,7 +480,10 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     assert len(gql_calls) == 1
     assert len(sg_calls) == 2
     assert "c_sg1" in sg_calls[1][2] and "r_sg1" in sg_calls[1][2] and "rc_sg1" in sg_calls[1][2]
-    assert any("X-Goog-Ext-525001261-Jspb: [1,null,null,null,\"56fdd199312815e2\"]" == h for h in sg_calls[1][1])
+    hdr2 = _sg_model_header(sg_calls[1][1])
+    assert hdr2[4] == "56fdd199312815e2"
+    assert hdr2[14] == 1
+    assert hdr2[15] == 1
 
     # Verify sync_session preserves gql_sub_unavailable=True across restarts/refreshes
     monkeypatch.setattr(

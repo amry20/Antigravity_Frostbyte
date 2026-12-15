@@ -912,10 +912,61 @@ def resolve_effort_spec(effort_input: str | None) -> tuple[str, int]:
     lower_key = re.sub(r"[\s_]+", "-", raw.lower())
     if lower_key in EFFORT_SPECS:
         return EFFORT_SPECS[lower_key]
-    upper_key = raw.upper()
-    if upper_key in EFFORT_ENUM_TO_INT:
-        return upper_key, EFFORT_ENUM_TO_INT[upper_key]
     raise ValueError(f"Unsupported effort level {raw!r}. Use auto/low/medium/high/max.")
+
+
+_STREAM_MODEL_NUMBERS: dict[str, int] = {
+    "56fdd199312815e2": 1,  # 4 Hydrogen / Flash Plus
+    "e6fa609c3fa255c0": 3,  # 4 Neon / Pro Plus
+    "8c46e95b1a07cecc": 6,  # Auto / Lite Plus
+}
+
+
+def _resolve_stream_model_number(mode_id: str, mode_category_num: int) -> int:
+    mid = str(mode_id or "").strip().lower()
+    if mid in _STREAM_MODEL_NUMBERS:
+        return _STREAM_MODEL_NUMBERS[mid]
+    return max(1, int(mode_category_num or 1))
+
+
+def build_stream_model_header(
+    *,
+    model_id: str,
+    mode_category_num: int = 1,
+    thinking_level_num: int = 0,
+    session_id: str = "",
+    capacity_tail: int = 4,
+) -> str:
+    """Build the JSPB model selector used by StreamGenerate (modern Gemini Web shape).
+
+    Layout mirrors the browser/Gemini-API selector:
+    ``[1,null,null,null,<model_id>,null,null,0,[4,5,6,8],null,null,<capacity>,
+    null,null,<model_number>,<thinking_flag>,"<session_id>"]``.
+    ``thinking_flag`` is 2 (extended thinking) for medium/high/max effort, else 1.
+    """
+    model_number = _resolve_stream_model_number(model_id, mode_category_num)
+    thinking_flag = 2 if int(thinking_level_num or 0) >= 4 else 1
+    session_uuid = str(session_id or uuid.uuid4()).upper()
+    header = [
+        1,
+        None,
+        None,
+        None,
+        str(model_id or ""),
+        None,
+        None,
+        0,
+        [4, 5, 6, 8],
+        None,
+        None,
+        max(1, int(capacity_tail or 4)),
+        None,
+        None,
+        model_number,
+        thinking_flag,
+        session_uuid,
+    ]
+    return json.dumps(header, separators=(",", ":"))
 
 
 def build_graphql_payloads(
@@ -2083,24 +2134,71 @@ def _stream_gemini_turn_unlocked(
                 f"&f.sid={urllib.parse.quote(cur_sid, safe='')}"
                 f"&hl={urllib.parse.quote(hl, safe='')}&_reqid={reqid}&rt=c"
             )
-            ctx: list[Any] | None = None
-            if conversation_id and parent_request_id and parent_response_id:
-                ctx = [conversation_id, parent_request_id, parent_response_id]
-            elif conversation_id and parent_request_id:
-                ctx = [conversation_id, parent_request_id]
-            inner_payload = json.dumps([[prompt], None, ctx], ensure_ascii=False, separators=(",", ":"))
+            req_uuid = str(uuid.uuid4()).upper()
+            if conversation_id or parent_request_id or parent_response_id:
+                ctx_meta: list[Any] = [
+                    conversation_id or "",
+                    parent_request_id or "",
+                    parent_response_id or "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "",
+                ]
+            else:
+                ctx_meta = ["", "", "", None, None, None, None, None, None, ""]
+            mode_id_val = str(meta.get("mode_id") or "")
+            mode_cat_num = int(meta.get("mode_cat_num") or 1)
+            thinking_num = int(meta.get("thinking_num") or 0)
+            model_number = _resolve_stream_model_number(mode_id_val, mode_cat_num)
+            thinking_flag = 2 if thinking_num >= 4 else 1
+            inner_req: list[Any] = [None] * 81
+            inner_req[0] = [prompt, 0, None, None, None, None, 0]
+            inner_req[1] = [hl]
+            inner_req[2] = ctx_meta
+            inner_req[6] = [1]
+            inner_req[7] = 1
+            inner_req[10] = 1
+            inner_req[11] = 0
+            inner_req[17] = [[0]]
+            inner_req[18] = 0
+            inner_req[27] = 1
+            inner_req[30] = [4]
+            inner_req[41] = [1]
+            inner_req[53] = 0
+            inner_req[59] = req_uuid
+            inner_req[61] = []
+            inner_req[68] = 1
+            inner_req[79] = model_number
+            inner_req[80] = thinking_flag
+            inner_payload = json.dumps(inner_req, ensure_ascii=False, separators=(",", ":"))
             f_req = json.dumps([None, inner_payload], ensure_ascii=False, separators=(",", ":"))
             sg_body = urllib.parse.urlencode({"f.req": f_req, "at": cur_at})
             sg_hdrs = [
                 "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
                 f"Origin: {eff_origin}",
                 f"Referer: {eff_origin}/app",
+                "X-Same-Domain: 1",
+                f'x-goog-ext-525005358-jspb: ["{req_uuid}",1]',
             ]
             if eff_cookie:
                 sg_hdrs.append(f"Cookie: {eff_cookie}")
-            if meta.get("mode_id"):
-                sg_hdrs.append(
-                    f"X-Goog-Ext-525001261-Jspb: {json.dumps([1, None, None, None, meta['mode_id']], separators=(',', ':'))}"
+            if mode_id_val:
+                hdr_val = build_stream_model_header(
+                    model_id=mode_id_val,
+                    mode_category_num=mode_cat_num,
+                    thinking_level_num=thinking_num,
+                    session_id=req_uuid,
+                )
+                sg_hdrs.extend(
+                    [
+                        f"X-Goog-Ext-525001261-Jspb: {hdr_val}",
+                        "x-goog-ext-73010989-jspb: [0]",
+                        "x-goog-ext-73010990-jspb: [0,0,0]",
+                    ]
                 )
             return sg_url, sg_hdrs, sg_body
 
