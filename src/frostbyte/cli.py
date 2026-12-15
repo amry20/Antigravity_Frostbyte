@@ -135,6 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote.add_argument("--evidence", action="append", default=[], help="Evidence ref (repeatable)")
     p_plan_vote.add_argument("--reasoning", action="append", default=[], help="Reasoning bullet (repeatable)")
     p_plan_vote.add_argument("--response-to", action="append", default=[], help="Objection ID being responded to (repeatable)")
+    p_plan_vote.add_argument("--confidence", type=float, default=None, help="Calibrated certainty 0.0-1.0 (>=0.85 required to converge while a debate is active)")
     p_plan_vote.add_argument("--json", dest="json_payload", default="", help="Raw DebateTurn JSON payload")
 
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
@@ -612,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
                 for oid in response_to
             ]
         kw["actor_role"] = args.role
+        if getattr(args, "confidence", None) is not None:
+            kw["confidence"] = args.confidence
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
         reneg_relay_id = ""

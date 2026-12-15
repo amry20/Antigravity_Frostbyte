@@ -37,7 +37,7 @@ def _turn(**kw):
         "responses": [],
         "proposed_changes": [{"file": "a.py", "symbol": "f", "change": "do x", "verify": "pytest"}],
         "verification": {"commands": ["pytest -q"], "expected": ["pass"], "evidence": []},
-        "confidence": 0.8,
+        "confidence": 0.9,
     }
     base.update(kw)
     return base

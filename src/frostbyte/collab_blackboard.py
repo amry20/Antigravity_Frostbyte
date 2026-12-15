@@ -451,6 +451,7 @@ def record_plan_vote(
     evidence: list[dict[str, Any]] | None = None,
     responses: list[dict[str, Any]] | None = None,
     response_to: list[str] | None = None,
+    confidence: float | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically record pre-execution plan votes, append debate log, and recompute `plan_consensus`."""
@@ -490,6 +491,9 @@ def record_plan_vote(
             "running",
             "waiting_main",
             "waiting_provider",
+            "low_confidence",
+            "ungrounded_evidence",
+            "unverified_claims",
         )
         if eff_role_pre == "executor" and executor_vote == "agree":
             open_blockers = [
@@ -522,6 +526,15 @@ def record_plan_vote(
             b["reviewer_plan_vote"] = str(reviewer_vote).strip().lower() or "pending"
         if executor_vote is not None:
             b["executor_plan_vote"] = str(executor_vote).strip().lower() or "pending"
+        if confidence is not None and eff_role_pre == "executor":
+            try:
+                conf_val = max(0.0, min(1.0, float(confidence)))
+            except (TypeError, ValueError):
+                conf_val = None
+            if conf_val is not None:
+                confs = dict(b.get("debate_actor_confidence") or {})
+                confs["main"] = conf_val
+                b["debate_actor_confidence"] = confs
         if negotiation_round is not None:
             b["plan_negotiation_round"] = max(0, int(negotiation_round))
         if objection_note is not None:
@@ -605,8 +618,15 @@ def record_plan_vote(
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
         if debate_active and b["plan_consensus"] == "approved":
-            b["debate_status"] = "converged"
-            b["debate_waiting_for"] = ""
+            conv = compute_debate_convergence(b)
+            if conv == "converged":
+                b["debate_status"] = "converged"
+                b["debate_waiting_for"] = ""
+            else:
+                # Quality gate unmet: hold the write-lock and keep debating.
+                b["plan_consensus"] = "negotiating"
+                b["approved_plan_hash"] = ""
+                b["debate_status"] = conv if conv in DEBATE_QUALITY_GATE_REASONS else "running"
         if eff_role in _ROLE_TO_ACTOR and eff_stance_pre:
             stances = dict(b.get("debate_actor_stance") or {})
             stances[_ROLE_TO_ACTOR[eff_role]] = eff_stance_pre
@@ -806,6 +826,7 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "proposed_changes": proposed_changes,
         "verification": verification,
         "confidence": max(0.0, min(1.0, confidence)),
+        "unverified_claims": _debate_str_list(src.get("unverified_claims"))[:12],
     }
 
 
@@ -948,6 +969,129 @@ def _debate_signature(board: dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+DEBATE_MIN_CONFIDENCE = 0.85
+DEBATE_MIN_GROUNDED_RATIO = 0.8
+DEBATE_QUALITY_GATE_REASONS = frozenset({"low_confidence", "ungrounded_evidence", "unverified_claims"})
+
+
+def _debate_thresholds() -> tuple[float, float]:
+    def _f(name: str, default: float) -> float:
+        try:
+            v = float(os.environ.get(name) or default)
+        except (TypeError, ValueError):
+            return default
+        return max(0.0, min(1.0, v))
+
+    return (
+        _f("FROSTBYTE_DEBATE_MIN_CONFIDENCE", DEBATE_MIN_CONFIDENCE),
+        _f("FROSTBYTE_DEBATE_MIN_GROUNDED_RATIO", DEBATE_MIN_GROUNDED_RATIO),
+    )
+
+
+def _ground_evidence_ref(ref: str, workspace: Path) -> bool:
+    """Deterministically check a file evidence ref (`path[:start[-end]]`) against the workspace."""
+    raw = str(ref or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    m = re.match(r"^(.*?):(\d+)(?:-(\d+))?$", raw)
+    path_part, start, end = raw, 0, 0
+    if m:
+        path_part = m.group(1)
+        start = int(m.group(2))
+        end = int(m.group(3)) if m.group(3) else start
+    if start > 0 and end < start:
+        return False
+    p = Path(path_part)
+    if not p.is_absolute():
+        p = workspace / p
+    try:
+        if not p.is_file():
+            return False
+        if start <= 0:
+            return True
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, _line in enumerate(fh, start=1):
+                if idx >= end:
+                    return True
+        return False
+    except OSError:
+        return False
+
+
+def compute_debate_quality(board: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic per-turn quality signals: evidence grounding, what-if completeness, reasoning substance.
+
+    Grounding is assessed against the session workspace when available; without a
+    resolvable workspace it is marked not assessable and does not block convergence.
+    """
+    ws_raw = str(board.get("workspace_cwd") or "").strip()
+    workspace = Path(ws_raw) if ws_raw else None
+    assessable = workspace is not None and workspace.is_dir()
+    file_refs: list[str] = []
+    grounded = 0
+    ungrounded: list[str] = []
+    for ev in turn.get("evidence") or []:
+        if not isinstance(ev, dict) or str(ev.get("kind") or "") != "file":
+            continue
+        ref = str(ev.get("ref") or "").strip()
+        if not ref:
+            continue
+        file_refs.append(ref)
+        if not assessable or _ground_evidence_ref(ref, workspace):
+            grounded += 1
+        else:
+            ungrounded.append(ref)
+    if file_refs:
+        grounded_ratio = grounded / len(file_refs)
+    else:
+        grounded_ratio = 1.0 if not assessable else 0.0
+    wis = [w for w in (turn.get("what_if_risks") or []) if isinstance(w, dict)]
+    complete = sum(
+        1
+        for w in wis
+        if all(str(w.get(k) or "").strip() for k in ("scenario", "trigger", "impact", "mitigation"))
+    )
+    wi_completeness = (complete / len(wis)) if wis else 0.0
+    reasoning_chars = sum(len(str(r)) for r in (turn.get("reasoning") or []))
+    reasoning_substance = min(1.0, reasoning_chars / 600.0)
+    score = round(0.5 * grounded_ratio + 0.3 * wi_completeness + 0.2 * reasoning_substance, 3)
+    return {
+        "grounded_ratio": round(grounded_ratio, 3),
+        "grounding_assessable": assessable,
+        "ungrounded_refs": ungrounded[:12],
+        "what_if_completeness": round(wi_completeness, 3),
+        "reasoning_substance": round(reasoning_substance, 3),
+        "score": score,
+    }
+
+
+def compute_debate_quality_gate(board: dict[str, Any]) -> str:
+    """Return 'ok' or the reason token blocking confidence/grounding convergence."""
+    min_conf, min_ground = _debate_thresholds()
+    confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+    for actor in ("helper", "web_relay", "main"):
+        try:
+            c = float(confs.get(actor))
+        except (TypeError, ValueError):
+            c = 0.0
+        if c < min_conf:
+            return "low_confidence"
+    unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+    for actor in ("helper", "web_relay", "main"):
+        claims = unv.get(actor)
+        if isinstance(claims, list) and any(str(c).strip() for c in claims):
+            return "unverified_claims"
+    quality = board.get("debate_quality") if isinstance(board.get("debate_quality"), dict) else {}
+    gr = quality.get("grounded_ratio")
+    if gr is not None:
+        try:
+            if float(gr) < min_ground:
+                return "ungrounded_evidence"
+        except (TypeError, ValueError):
+            return "ungrounded_evidence"
+    return "ok"
+
+
 def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
@@ -962,13 +1106,20 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     if open_blockers:
         return "open_objections"
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
-    if str(stances.get("main") or "").strip().lower() != "accept" and not is_plan_approved(board):
+    votes_agree = all(
+        str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree"
+        for r in ("helper", "reviewer", "executor")
+    )
+    if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree:
         return "main_not_accepted"
-    if not is_plan_approved(board):
+    if not votes_agree:
         return "votes_pending"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if not (ver.get("commands") or ver.get("expected")):
         return "no_verification"
+    gate = compute_debate_quality_gate(board)
+    if gate != "ok":
+        return gate
     return "converged"
 
 
@@ -1089,6 +1240,20 @@ def record_debate_turn(
         stances = dict(b.get("debate_actor_stance") or {})
         stances[actor] = stance
         b["debate_actor_stance"] = stances
+        # Confidence & Evidence-Grounding Gate: record per-actor confidence,
+        # unverified claims, and deterministic per-turn quality signals.
+        confs = dict(b.get("debate_actor_confidence") or {})
+        confs[actor] = float(norm.get("confidence") or 0.0)
+        b["debate_actor_confidence"] = confs
+        unv = dict(b.get("debate_unverified_claims") or {})
+        unv[actor] = [
+            str(c).strip()[:DEBATE_MAX_FIELD_CHARS]
+            for c in (norm.get("unverified_claims") or [])
+            if str(c).strip()
+        ][:12]
+        b["debate_unverified_claims"] = unv
+        quality = compute_debate_quality(b, norm)
+        b["debate_quality"] = quality
         # Update progress signature + budget.
         sig = _debate_signature(b)
         b["debate_progress"] = sig
@@ -1115,6 +1280,8 @@ def record_debate_turn(
             "objections": norm.get("objections") or [],
             "responses": norm.get("responses") or [],
             "plan_hash": str(b.get("plan_hash") or ""),
+            "confidence": float(norm.get("confidence") or 0.0),
+            "quality": quality,
             "ts": _utc_now_iso(),
         }
         log.append(entry)
@@ -1128,6 +1295,11 @@ def record_debate_turn(
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
         conv = compute_debate_convergence(b)
+        # Hold approval while the quality gate (confidence/grounding) is unmet,
+        # so unanimous votes alone cannot open the write-lock prematurely.
+        if b["plan_consensus"] == "approved" and conv != "converged":
+            b["plan_consensus"] = "negotiating"
+            b["approved_plan_hash"] = ""
         if conv == "converged":
             b["debate_status"] = "converged"
             b["debate_waiting_for"] = ""
@@ -1136,7 +1308,7 @@ def record_debate_turn(
             b["debate_status"] = "running"
             b["debate_waiting_for"] = "web_relay" if actor != "web_relay" else "helper"
         elif stance == "accept":
-            b["debate_status"] = "running"
+            b["debate_status"] = conv if conv in DEBATE_QUALITY_GATE_REASONS else "running"
             b["debate_waiting_for"] = ""
         elif b.get("debate_status") in ("idle", ""):
             b["debate_status"] = "running"
@@ -1212,6 +1384,14 @@ def format_debate_packet(board: dict[str, Any]) -> str:
         lines.append(
             f"Budget: calls={budget.get('provider_calls', 0)} chars={budget.get('chars_used', 0)}"
             + (f" deadline_at={budget.get('deadline_at')}" if budget.get("deadline_at") else "")
+        )
+    confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+    quality = board.get("debate_quality") if isinstance(board.get("debate_quality"), dict) else {}
+    if confs or quality:
+        lines.append(
+            f"Quality gate: {compute_debate_quality_gate(board)} | confidences={confs}"
+            + (f" | grounded_ratio={quality.get('grounded_ratio')}" if quality else "")
+            + (f" | ungrounded_refs={quality.get('ungrounded_refs')}" if quality.get("ungrounded_refs") else "")
         )
     last_err = str(board.get("debate_last_error") or "").strip()
     if last_err:

@@ -127,6 +127,33 @@ def select_next_actor(
     # Helper fact-check BEFORE Main sign-off when helper is available.
     if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
         return "helper"
+    # Confidence & Evidence-Grounding Gate: votes may agree while confidence or
+    # grounding is still below threshold. Route a targeted extra turn to the
+    # weakest actor instead of converging prematurely.
+    votes_agree = all(
+        str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree"
+        for r in ("helper", "reviewer", "executor")
+    )
+    if votes_agree:
+        gate = collab_blackboard.compute_debate_quality_gate(board)
+        if gate == "ungrounded_evidence":
+            return "helper" if helper_avail else "web_relay"
+        if gate == "unverified_claims":
+            unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+            for a in ("web_relay", "helper", "main"):
+                claims = unv.get(a)
+                if isinstance(claims, list) and any(str(c).strip() for c in claims):
+                    return a
+        if gate == "low_confidence":
+            confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+
+            def _conf(a: str) -> float:
+                try:
+                    return float(confs.get(a))
+                except (TypeError, ValueError):
+                    return 0.0
+
+            return min(("web_relay", "helper", "main"), key=_conf)
     # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
@@ -169,7 +196,8 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         "web_relay": web_role_line,
         "helper": (
             "You are the Helper actor (Context Broker/Fact Checker). Verify factual claims against the "
-            "repo/test described above, return evidence with verified=true/false, and emit stance='accept' "
+            "repo/test described above by reading the actual cited file:line slices, return evidence with "
+            "verified=true/false based on what you read, and emit stance='accept' "
             "when claims check out without blockers (or stance='counter' with objections[] and evidence if a claim fails)."
         ),
         "main": (
@@ -186,13 +214,34 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
-        '"verification":{"commands":["..."],"expected":["..."]},"confidence":0.8}.\n'
+        '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],"confidence":0.8}.\n'
         "Every substantive turn (propose/revise/counter/reject/accept) MUST include at least 5 concrete what_if_risks scenarios (edge cases, failures, timeouts, concurrency, or regressions).\n"
+        "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
+        "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
         f"Current Plan:\n{plan_text}\n\n"
         f"{packet}\n\n"
+        f"{_debate_quality_feedback(board)}"
         f"Recent Debate Log:\n{debate_ctx}\n"
+    )
+
+
+def _debate_quality_feedback(board: dict[str, Any]) -> str:
+    """Tell the actor exactly which quality gate is unmet and what to fix."""
+    gate = collab_blackboard.compute_debate_quality_gate(board)
+    if gate == "ok":
+        return ""
+    confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+    quality = board.get("debate_quality") if isinstance(board.get("debate_quality"), dict) else {}
+    unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+    return (
+        f"Quality gate NOT met: {gate}. Actor confidences: {confs}. "
+        f"Grounded evidence ratio: {quality.get('grounded_ratio')}. "
+        f"Ungrounded refs: {quality.get('ungrounded_refs') or []}. "
+        f"Open unverified claims: { {a: c for a, c in unv.items() if c} }.\n"
+        "Fix this before accepting: read the cited file:line slices to ground every claim, "
+        "resolve or explicitly list remaining unknowns in unverified_claims, and raise confidence only after verification.\n\n"
     )
 
 

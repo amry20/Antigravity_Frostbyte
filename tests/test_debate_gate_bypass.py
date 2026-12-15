@@ -47,7 +47,7 @@ def _turn(actor: str, stance: str, **kw) -> dict:
         "responses": [],
         "proposed_changes": [{"file": "a.py", "symbol": "f", "change": "x", "verify": "pytest"}],
         "verification": {"commands": ["pytest -q"], "expected": ["pass"], "evidence": []},
-        "confidence": 0.8,
+        "confidence": 0.9,
     }
     base.update(kw)
     return base
@@ -83,6 +83,9 @@ class LegacyVoteGateTests(unittest.TestCase):
                 "plan_negotiation_round": 1,
                 "debate_status": "waiting_main",
                 "debate_waiting_for": "main",
+                "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9},
+                "debate_quality": {"grounded_ratio": 1.0},
+                "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
             },
             base_dir=self.cdir,
         )
@@ -105,6 +108,7 @@ class LegacyVoteGateTests(unittest.TestCase):
             plan_hash="h1",
             stance="accept",
             reasoning=["Verified plan against local repo; tests cover the change."],
+            confidence=0.9,
             base_dir=self.cdir,
         )
         self.assertEqual(b["executor_plan_vote"], "agree")
@@ -214,6 +218,9 @@ class StaleReviewerRevoteTests(unittest.TestCase):
                 "plan_consensus": "rejected",
                 "debate_status": "waiting_main",
                 "debate_actor_stance": {"web_relay": "counter", "helper": "accept", "main": "accept"},
+                "debate_actor_confidence": {"helper": 0.9, "main": 0.9, "web_relay": 0.9},
+                "debate_quality": {"grounded_ratio": 1.0},
+                "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
                 "plan_open_objections": [
                     {"id": "obj-001", "severity": "major", "status": "resolved", "raised_by": "web_relay"}
                 ],
