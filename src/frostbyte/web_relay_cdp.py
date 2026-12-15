@@ -194,6 +194,44 @@ def _http_get_json(url: str, timeout: float = _CDP_HTTP_TIMEOUT_S) -> Any:
     return json.loads(raw)
 
 
+def probe_cdp_endpoint(
+    port: int = 9222,
+    *,
+    host: str = "127.0.0.1",
+    timeout_sec: float = 1.5,
+) -> dict[str, Any]:
+    """Passively probe a loopback CDP `/json/version` endpoint without launching a browser."""
+    endpoint = f"http://{host}:{int(port)}/json/version"
+    t0 = time.monotonic()
+    try:
+        ver = _http_get_json(endpoint, timeout=max(0.1, float(timeout_sec)))
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if not isinstance(ver, dict):
+            return {
+                "reachable": False,
+                "endpoint": endpoint,
+                "browser": "",
+                "error": f"unexpected_response:{type(ver).__name__}",
+                "latency_ms": latency_ms,
+            }
+        return {
+            "reachable": True,
+            "endpoint": endpoint,
+            "browser": str(ver.get("Browser") or ver.get("User-Agent") or ""),
+            "error": "",
+            "latency_ms": latency_ms,
+        }
+    except Exception as exc:
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "reachable": False,
+            "endpoint": endpoint,
+            "browser": "",
+            "error": str(exc),
+            "latency_ms": latency_ms,
+        }
+
+
 def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
     length = len(payload)
     mask_key = os.urandom(4)

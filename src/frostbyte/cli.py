@@ -234,6 +234,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qrep.add_argument("--web-relay-dir", default=None, help="Override Web Relay directory")
     p_qrep.add_argument("--stale-hours", type=float, default=6.0, help="Hours before quota snapshot is marked stale (default: 6.0)")
 
+    p_rdoc = sub.add_parser("relay-doctor", help="Diagnose Web Relay health (read-only)")
+    p_rdoc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_rdoc.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
+    p_rdoc.add_argument("--cdp-port", type=int, default=None, help="Loopback CDP port to probe (default: 9222)")
+    p_rdoc.add_argument("--timeout", type=float, default=1.5, help="Passive CDP probe timeout in seconds (default: 1.5)")
+    p_rdoc.add_argument("--cookie-stale-hours", type=float, default=24.0, help="Hours before cookie is marked stale (default: 24.0)")
+    p_rdoc.add_argument("--stale-lock-seconds", type=float, default=180.0, help="Seconds before a held lock is marked stale (default: 180.0)")
+    p_rdoc.add_argument("--stale-task-seconds", type=float, default=900.0, help="Seconds before an orphaned running task is flagged (default: 900.0)")
+
     return parser
 
 
@@ -947,6 +956,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_quota_report(report) + "\n")
         return 0
+
+    if args.subcommand == "relay-doctor":
+        from .relay_doctor import build_relay_doctor_report, format_relay_doctor_report
+
+        rdir: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
+        report = build_relay_doctor_report(
+            base_dir=rdir,
+            data_dir=cfg.data_dir,
+            cdp_port=args.cdp_port,
+            cdp_timeout_sec=args.timeout,
+            cookie_stale_hours=args.cookie_stale_hours,
+            stale_lock_seconds=args.stale_lock_seconds,
+            stale_task_seconds=args.stale_task_seconds,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_relay_doctor_report(report) + "\n")
+        return int(report.get("exit_code", 1))
 
     return 1
 
