@@ -1801,6 +1801,50 @@ class TestDashboard(unittest.TestCase):
             p.write_text('{"n": 99}\n', encoding="utf-8")
             self.assertEqual(_read_jsonl(p), [{"n": 99}])
 
+    def test_by_provider_exposes_cache_drops_and_incremental_collect_metrics(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.dashboard import collect_metrics
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = Config(data_dir=base)
+            mitm_dir = base / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"ts": "2026-12-15T10:00:00Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 50_000, "cached_tokens": 45_000},
+                {"ts": "2026-12-15T10:00:10Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 52_000, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction"},
+                {"ts": "2026-12-15T10:00:20Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 54_000, "cached_tokens": 51_000},
+                {"ts": "2026-12-15T10:00:30Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 56_000, "cached_tokens": 0, "cache_drop_reason": "msg[2]_changed"},
+                {"ts": "2026-12-15T10:01:00Z", "host": "chatgpt.com", "model": "gpt-6.2-sol", "session_id": "c1", "prompt_tokens": 60_000, "cached_tokens": 55_000},
+                {"ts": "2026-12-15T10:01:10Z", "host": "chatgpt.com", "model": "gpt-6.2-sol", "session_id": "c1", "prompt_tokens": 62_000, "cached_tokens": 0, "cache_drop_reason": "local_prefix"},
+            ]
+            usage_p = mitm_dir / "usage.jsonl"
+            usage_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            m1 = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            gp = m1["mitm"]["by_provider"]["gemini"]
+            cp = m1["mitm"]["by_provider"]["codex"]
+            self.assertEqual(gp["cache_drops"], 2)
+            self.assertEqual(gp["upstream_cache_drops"], 1)
+            self.assertEqual(gp["local_cache_drops"], 1)
+            self.assertEqual(cp["cache_drops"], 1)
+            self.assertEqual(cp["upstream_cache_drops"], 0)
+            self.assertEqual(cp["local_cache_drops"], 1)
+
+            # Append 1 codex upstream drop and verify incremental cache updates accurately
+            with usage_p.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": "2026-12-15T10:01:20Z", "host": "chatgpt.com", "model": "gpt-6.2-sol", "session_id": "c1", "prompt_tokens": 64_000, "cached_tokens": 60_000}) + "\n")
+                fh.write(json.dumps({"ts": "2026-12-15T10:01:30Z", "host": "chatgpt.com", "model": "gpt-6.2-sol", "session_id": "c1", "prompt_tokens": 66_000, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction"}) + "\n")
+
+            m2 = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            cp2 = m2["mitm"]["by_provider"]["codex"]
+            self.assertEqual(cp2["cache_drops"], 2)
+            self.assertEqual(cp2["upstream_cache_drops"], 1)
+            self.assertEqual(cp2["local_cache_drops"], 1)
+            self.assertEqual(m2["mitm"]["output_usage"]["cache_drops"], 4)
+            self.assertEqual(m2["mitm"]["output_usage"]["upstream_cache_drops"], 2)
+            self.assertEqual(m2["mitm"]["output_usage"]["local_cache_drops"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2891,6 +2891,25 @@ def handle_pre_invocation(
                 disp_prespin = _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35)
                 prespin_task_id = str(disp_prespin.get("task_id") or "")
                 dispatched_prespin = bool(prespin_task_id)
+                if prespin_task_id:
+                    try:
+                        if disp_prespin.get("status") in ("completed", "failed", "error", "cancelled", "timed_out"):
+                            collab_blackboard.clear_pending_web_task(rid, task_id=prespin_task_id, base_dir=cdir)
+                        else:
+                            collab_blackboard.set_pending_web_task(
+                                rid,
+                                task_id=prespin_task_id,
+                                purpose="plan",
+                                model=plan_model,
+                                relay_id=target_rid,
+                                prompt_preview=plan_prompt,
+                                hops_used=1,
+                                max_hops=5,
+                                status="running",
+                                base_dir=cdir,
+                            )
+                    except Exception:
+                        pass
                 if not prespin_task_id:
                     dispatched_prespin = bool(smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True))
                 if not dispatched_prespin:
@@ -3165,11 +3184,17 @@ def handle_pre_invocation(
                 pre_answer_text = str(disp_res.get("text") or "").strip()
                 pre_model_disp = str(disp_res.get("model_display") or "").strip()
                 try:
+                    collab_blackboard.clear_pending_web_task(rid, task_id=pre_task_id, base_dir=cdir)
                     collab_blackboard.update_blackboard(
                         rid,
                         {"reviewer_summary": pre_answer_text[:420]},
                         base_dir=cdir,
                     )
+                except Exception:
+                    pass
+            elif pre_task_id and disp_res.get("status") in ("failed", "error", "cancelled", "timed_out"):
+                try:
+                    collab_blackboard.clear_pending_web_task(rid, task_id=pre_task_id, base_dir=cdir)
                 except Exception:
                     pass
 

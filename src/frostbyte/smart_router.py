@@ -3201,6 +3201,13 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             )
             return {"ok": True, "task_id": task_id, "status": "completed", "hops_used": hops_used, "model": model_label}
     finally:
+        if status != "running":
+            try:
+                collab_blackboard.clear_pending_web_task(session_key, task_id=task_id, base_dir=collab_dir)
+                if root_task_id and root_task_id != task_id:
+                    collab_blackboard.clear_pending_web_task(session_key, task_id=root_task_id, base_dir=collab_dir)
+            except Exception:
+                pass
         if root_task_id and web_relay_store.TASK_ID_RE.fullmatch(root_task_id):
             if isinstance(final_task, dict) and (task_id != root_task_id or bool(final_task.get("collab_managed"))):
                 root_updates: dict[str, Any] = {

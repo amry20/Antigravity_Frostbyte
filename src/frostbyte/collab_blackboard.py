@@ -151,6 +151,58 @@ def _prune_notes(notes: Any, *, now: float) -> list[dict[str, Any]]:
     return kept[-MAX_ADVISORY_NOTES:]
 
 
+def _resolve_sibling_relay_dir(base_dir: Path | str | None = None) -> Path | None:
+    if base_dir is not None:
+        sibling = Path(base_dir).expanduser().resolve().parent / "web_relay"
+        if sibling.is_dir():
+            return sibling
+    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
+        return None
+    if base_dir is not None:
+        return Path(base_dir).expanduser().resolve().parent / "web_relay"
+    return None
+
+
+def _reconcile_pending_web_task(board: dict[str, Any], *, base_dir: Path | str | None = None) -> bool:
+    """Clear stale or already-terminal pending_web_task from an in-memory board dict.
+
+    Returns True if pending_web_task was cleared.
+    """
+    pt = board.get("pending_web_task")
+    if not isinstance(pt, dict) or pt.get("status") != "running":
+        return False
+    created = float(pt.get("created_at") or 0.0)
+    stale = created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS
+    if not stale:
+        tid = str(pt.get("task_id") or "").strip()
+        if tid and tid != "prespin_pending":
+            try:
+                from . import web_relay_store
+
+                relay_dir = _resolve_sibling_relay_dir(base_dir)
+                t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
+                if isinstance(t_rec, dict):
+                    t_st = str(t_rec.get("status") or "")
+                    if t_st in ("failed", "error", "cancelled", "timed_out"):
+                        stale = True
+                    elif t_st == "completed" and bool(t_rec.get("collab_done", True)):
+                        stale = True
+                    elif t_rec.get("next_task_id"):
+                        next_rec = web_relay_store.load_task(str(t_rec.get("next_task_id") or ""), base_dir=relay_dir)
+                        if isinstance(next_rec, dict):
+                            nt_st = str(next_rec.get("status") or "")
+                            if nt_st in ("failed", "error", "cancelled", "timed_out"):
+                                stale = True
+                            elif nt_st == "completed" and bool(next_rec.get("collab_done", True)) and bool(t_rec.get("collab_done", True)):
+                                stale = True
+            except Exception:
+                pass
+    if stale:
+        board["pending_web_task"] = {}
+        return True
+    return False
+
+
 def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
@@ -171,32 +223,7 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
         merged["modified_files"] = []
     merged["no_diff_tool_turns"] = max(0, int(merged.get("no_diff_tool_turns") or 0))
     merged["task_active"] = bool(merged.get("task_active", False))
-    pt = merged.get("pending_web_task")
-    if isinstance(pt, dict) and pt.get("status") == "running":
-        created = float(pt.get("created_at") or 0.0)
-        stale = created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS
-        if not stale:
-            tid = str(pt.get("task_id") or "").strip()
-            if tid and tid != "prespin_pending":
-                try:
-                    from . import web_relay_store
-
-                    relay_dir = (
-                        None
-                        if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
-                        else (Path(base_dir).expanduser().resolve().parent / "web_relay" if base_dir is not None else None)
-                    )
-                    t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
-                    if isinstance(t_rec, dict):
-                        t_st = str(t_rec.get("status") or "")
-                        if t_st in ("failed", "error", "cancelled", "timed_out"):
-                            stale = True
-                        elif t_st == "completed" and bool(t_rec.get("collab_done", True)):
-                            stale = True
-                except Exception:
-                    pass
-        if stale:
-            merged["pending_web_task"] = {}
+    _reconcile_pending_web_task(merged, base_dir=base_dir)
     return merged
 
 
@@ -461,22 +488,60 @@ def set_pending_web_task(
     status: str = "running",
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
+    tid = str(task_id or "").strip()
+    st = str(status or "running").strip()
+    if st == "running" and tid and tid != "prespin_pending":
+        try:
+            from . import web_relay_store
+
+            relay_dir = _resolve_sibling_relay_dir(base_dir)
+            t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
+            if isinstance(t_rec, dict):
+                t_st = str(t_rec.get("status") or "")
+                if t_st in ("failed", "error", "cancelled", "timed_out") or (
+                    t_st == "completed" and bool(t_rec.get("collab_done", True))
+                ):
+                    return clear_pending_web_task(session_key, task_id=tid, base_dir=base_dir)
+        except Exception:
+            pass
     pending = {
-        "task_id": str(task_id or "").strip(),
+        "task_id": tid,
         "purpose": str(purpose or "qa").strip(),
         "model": str(model or "auto").strip(),
         "relay_id": str(relay_id or "").strip(),
         "prompt_preview": " ".join(str(prompt_preview or "").split())[:160],
         "hops_used": max(0, int(hops_used)),
         "max_hops": max(1, int(max_hops)),
-        "status": str(status or "running").strip(),
+        "status": st,
         "created_at": time.time(),
     }
     return update_blackboard(session_key, {"pending_web_task": pending}, base_dir=base_dir)
 
 
-def clear_pending_web_task(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
-    return update_blackboard(session_key, {"pending_web_task": {}}, base_dir=base_dir)
+def clear_pending_web_task(
+    session_key: str,
+    *,
+    task_id: str | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    if not task_id:
+        return update_blackboard(session_key, {"pending_web_task": {}}, base_dir=base_dir)
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    now = time.time()
+    target_tid = str(task_id).strip()
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        pt = merged.get("pending_web_task")
+        if isinstance(pt, dict) and pt:
+            cur_tid = str(pt.get("task_id") or "").strip()
+            if cur_tid in ("", "prespin_pending", target_tid):
+                merged["pending_web_task"] = {}
+                merged["updated_at"] = now
+                merged["updated_at_iso"] = _utc_now_iso()
+                _write_json_unlocked(bpath, merged)
+        return merged
 
 
 def set_last_audit_plan(
@@ -916,6 +981,7 @@ def list_blackboards(limit: int = 30, *, base_dir: Path | str | None = None) -> 
         data = _read_json_unlocked(p)
         if data:
             data["advisory_notes"] = _prune_notes(data.get("advisory_notes"), now=now)
+            _reconcile_pending_web_task(data, base_dir=cdir)
             out.append(data)
     return out
 

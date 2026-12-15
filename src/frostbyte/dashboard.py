@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import webbrowser
+from collections import deque
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,24 +67,29 @@ from .state_store import read_json_dict as _read_json_dict, read_jsonl as _raw_r
 
 
 _JSONL_CACHE_LOCK = threading.Lock()
-_JSONL_CACHE: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
+_JSONL_CACHE: dict[Path, tuple[int, int, int, list[dict[str, Any]]]] = {}
+_METRICS_CACHE_LOCK = threading.Lock()
+_JSON_KEY_COUNT_CACHE: dict[Path, tuple[int, int, int]] = {}
+_CLI_METRICS_CACHE: dict[Path, tuple[int, int, dict[str, Any], list[dict[str, Any]]]] = {}
+_MITM_LEDGER_AGG_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+_USAGE_AGG_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 
 
-def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
-    """Stat-cached incremental JSONL reader for fast dashboard polling."""
+def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Stat-cached incremental JSONL reader returning (rows, size, mtime_ns, generation)."""
     try:
         resolved = path.resolve()
         st = resolved.stat()
     except OSError:
-        return []
+        return [], 0, 0, 0
     size = int(st.st_size)
     mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
     with _JSONL_CACHE_LOCK:
         cached = _JSONL_CACHE.get(resolved)
         if cached is not None:
-            c_size, c_mtime, c_rows = cached
+            c_size, c_mtime, c_gen, c_rows = cached
             if size == c_size and mtime_ns == c_mtime:
-                return list(c_rows[-limit:]) if (limit is not None and len(c_rows) > limit) else list(c_rows)
+                return list(c_rows), size, mtime_ns, c_gen
             if size > c_size and c_size > 0:
                 try:
                     with resolved.open("rb") as fh:
@@ -103,14 +109,69 @@ def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
                                         continue
                                     if isinstance(obj, dict):
                                         new_rows.append(obj)
-                                _JSONL_CACHE[resolved] = (size, mtime_ns, new_rows)
-                                return list(new_rows[-limit:]) if (limit is not None and len(new_rows) > limit) else list(new_rows)
+                                _JSONL_CACHE[resolved] = (size, mtime_ns, c_gen, new_rows)
+                                return list(new_rows), size, mtime_ns, c_gen
                 except OSError:
                     pass
+            next_gen = c_gen + 1
+        else:
+            next_gen = 1
     rows = _raw_read_jsonl(path, limit=None)
     with _JSONL_CACHE_LOCK:
-        _JSONL_CACHE[resolved] = (size, mtime_ns, rows)
-    return list(rows[-limit:]) if (limit is not None and len(rows) > limit) else list(rows)
+        _JSONL_CACHE[resolved] = (size, mtime_ns, next_gen, rows)
+    return list(rows), size, mtime_ns, next_gen
+
+
+def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
+    """Stat-cached incremental JSONL reader for fast dashboard polling."""
+    rows, _, _, _ = _read_jsonl_with_sig(path)
+    return list(rows[-limit:]) if (limit is not None and len(rows) > limit) else rows
+
+
+def _count_json_dict_keys(path: Path) -> int:
+    """Stat-cached dict key count for large JSON state files (e.g. frozen_prefixes.json)."""
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return 0
+    size = int(st.st_size)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    with _METRICS_CACHE_LOCK:
+        cached = _JSON_KEY_COUNT_CACHE.get(resolved)
+        if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+            return cached[2]
+    count = 0
+    try:
+        fdata = json.loads(resolved.read_text(encoding="utf-8"))
+        if isinstance(fdata, dict):
+            count = len(fdata)
+    except (OSError, json.JSONDecodeError):
+        return 0
+    with _METRICS_CACHE_LOCK:
+        _JSON_KEY_COUNT_CACHE[resolved] = (size, mtime_ns, count)
+    return count
+
+
+def _get_cli_metrics(ledger_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Stat-cached SavingsLedger summary and recent CLI events (single incremental read)."""
+    try:
+        resolved = ledger_path.resolve()
+        st = resolved.stat()
+        size = int(st.st_size)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    except OSError:
+        return SavingsLedger(ledger_path).summarize(top_n=10, events=[]), []
+    with _METRICS_CACHE_LOCK:
+        cached = _CLI_METRICS_CACHE.get(resolved)
+        if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+            return dict(cached[2]), list(cached[3])
+    cli_events = _read_jsonl(ledger_path)
+    cli_summary = SavingsLedger(ledger_path).summarize(top_n=10, events=cli_events)
+    recent_cli = list(reversed(cli_events[-25:]))
+    with _METRICS_CACHE_LOCK:
+        _CLI_METRICS_CACHE[resolved] = (size, mtime_ns, dict(cli_summary), list(recent_cli))
+    return cli_summary, recent_cli
 
 
 def _detect_provider(host: str = "", path: str = "", model: str = "") -> str:
@@ -221,130 +282,217 @@ def _empty_provider_bucket() -> dict[str, Any]:
         "main_cached_tokens": 0,
         "main_uncached_tokens": 0,
         "main_cache_hit_pct": 0.0,
+        "cache_drops": 0,
+        "upstream_cache_drops": 0,
+        "local_cache_drops": 0,
+        "ttl_expired_turns": 0,
         "models": [],
     }
 
 
-def collect_metrics(
-    config: Config,
-    *,
-    mitm_dir: Path | None = None,
-    mitm_port: int = 8082,
-) -> dict[str, Any]:
-    """Collect CLI ledger, MITM proxy ledger/debug, and runtime health metrics."""
-    ledger = SavingsLedger(config.ledger_path)
-    cli_summary = ledger.summarize(top_n=10)
-    cli_events = ledger.read_events()
-    recent_cli = list(reversed(cli_events[-25:]))
-
-    m_dir = mitm_dir or (config.data_dir / "mitm")
-    mitm_events = _read_jsonl(m_dir / "ledger.jsonl")
-    by_provider: dict[str, dict[str, Any]] = {
-        "gemini": _empty_provider_bucket(),
-        "codex": _empty_provider_bucket(),
+def _clone_mitm_agg_state(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **state,
+        "by_provider": {p: dict(b) for p, b in state["by_provider"].items()},
+        "recent": deque(state["recent"], maxlen=25),
     }
-    provider_models: dict[str, set[str]] = {"gemini": set(), "codex": set()}
-    annotated_mitm: list[dict[str, Any]] = []
-    for ev in mitm_events:
+
+
+def _collect_mitm_ledger_agg(ledger_path: Path) -> dict[str, Any]:
+    """Incrementally aggregate mitm/ledger.jsonl metrics across /api/metrics calls."""
+    events, _, _, gen = _read_jsonl_with_sig(ledger_path)
+    total_len = len(events)
+    try:
+        resolved = ledger_path.resolve()
+    except OSError:
+        resolved = ledger_path
+
+    state: dict[str, Any] | None = None
+    start_idx = 0
+    if gen > 0:
+        with _METRICS_CACHE_LOCK:
+            cached = _MITM_LEDGER_AGG_CACHE.get(resolved)
+            if cached is not None and cached[0] == gen:
+                c_count = cached[1]
+                if total_len == c_count:
+                    return _clone_mitm_agg_state(cached[2])
+                if total_len > c_count:
+                    state = _clone_mitm_agg_state(cached[2])
+                    start_idx = c_count
+
+    if state is None:
+        state = {
+            "requests": 0,
+            "by_provider": {
+                "gemini": _empty_provider_bucket(),
+                "codex": _empty_provider_bucket(),
+            },
+            "raw_chars": 0,
+            "out_chars": 0,
+            "tail_raw_chars": 0,
+            "tail_out_chars": 0,
+            "frozen_hits": 0,
+            "frozen_chars_saved": 0,
+            "rewrites": 0,
+            "tail_rewrites": 0,
+            "compactions": 0,
+            "codex_chain_resets": 0,
+            "thought_sig_chars_latest": 0,
+            "thought_sig_chars_max": 0,
+            "recent": deque(maxlen=25),
+        }
+
+    recent_start = max(start_idx, total_len - 25)
+    by_prov = state["by_provider"]
+    recent_q: deque[dict[str, Any]] = state["recent"]
+
+    for idx in range(start_idx, total_len):
+        ev = events[idx]
         prov = _detect_provider(str(ev.get("host", "")), str(ev.get("path", "")))
-        b = by_provider[prov]
+        b = by_prov[prov]
+        rc = int(ev.get("raw_chars", 0))
+        oc = int(ev.get("out_chars", 0))
+        trc = int(ev.get("tail_raw_chars", 0))
+        toc = int(ev.get("tail_out_chars", 0))
+        fresh = bool(ev.get("fresh"))
+        extended = bool(ev.get("extended"))
+        frozen_hit = ev.get("boundary", 0) > 0 and not fresh and not extended
+        not_rewritten = not fresh and not extended
+        psc = int(ev.get("prefix_saved_chars", 0)) if not_rewritten else 0
+        tail_rew = bool(ev.get("tail_rewritten"))
+        comp = bool(ev.get("compact_fresh") or ev.get("compact_extended"))
+
         b["requests"] += 1
-        b["raw_chars"] += int(ev.get("raw_chars", 0))
-        b["out_chars"] += int(ev.get("out_chars", 0))
-        b["tail_raw_chars"] += int(ev.get("tail_raw_chars", 0))
-        b["tail_out_chars"] += int(ev.get("tail_out_chars", 0))
-        if ev.get("boundary", 0) > 0 and not ev.get("fresh") and not ev.get("extended"):
+        b["raw_chars"] += rc
+        b["out_chars"] += oc
+        b["tail_raw_chars"] += trc
+        b["tail_out_chars"] += toc
+        if frozen_hit:
             b["frozen_hits"] += 1
-        if not ev.get("fresh") and not ev.get("extended"):
-            b["frozen_chars_saved"] += int(ev.get("prefix_saved_chars", 0))
-        if ev.get("fresh") or ev.get("extended"):
+        if not_rewritten:
+            b["frozen_chars_saved"] += psc
+        if not not_rewritten:
             b["rewrites"] += 1
-        if ev.get("tail_rewritten"):
+        if tail_rew:
             b["tail_rewrites"] += 1
-        if ev.get("compact_fresh") or ev.get("compact_extended"):
+        if comp:
             b["compactions"] += 1
-        annotated_mitm.append({**ev, "provider": prov})
 
-    mitm_raw_chars = sum(int(ev.get("raw_chars", 0)) for ev in mitm_events)
-    mitm_out_chars = sum(int(ev.get("out_chars", 0)) for ev in mitm_events)
-    mitm_tail_raw_chars = sum(int(ev.get("tail_raw_chars", 0)) for ev in mitm_events)
-    mitm_tail_out_chars = sum(int(ev.get("tail_out_chars", 0)) for ev in mitm_events)
-    mitm_chars_saved = max(0, mitm_raw_chars - mitm_out_chars + mitm_tail_raw_chars - mitm_tail_out_chars)
-    mitm_tokens_saved = mitm_chars_saved // 4
-    mitm_frozen_hits = sum(
-        1 for ev in mitm_events if ev.get("boundary", 0) > 0 and not ev.get("fresh") and not ev.get("extended")
-    )
-    mitm_frozen_chars_saved = sum(
-        int(ev.get("prefix_saved_chars", 0))
-        for ev in mitm_events
-        if not ev.get("fresh") and not ev.get("extended")
-    )
-    mitm_rewrites = sum(
-        1 for ev in mitm_events if ev.get("fresh") or ev.get("extended")
-    )
-    mitm_tail_rewrites = sum(1 for ev in mitm_events if ev.get("tail_rewritten"))
-    mitm_compactions = sum(
-        1 for ev in mitm_events if ev.get("compact_fresh") or ev.get("compact_extended")
-    )
-    mitm_codex_chain_resets = sum(1 for ev in mitm_events if ev.get("codex_chain_reset"))
-    codex_chain_raw = _read_json_dict(m_dir / CODEX_CHAIN_STATE_FILENAME)
-    codex_chains_summary = {
-        "active_chains": len(codex_chain_raw) if isinstance(codex_chain_raw, dict) else 0,
-        "total_resets": (
-            sum(int(v.get("reset_count", 0)) for v in codex_chain_raw.values() if isinstance(v, dict))
-            if isinstance(codex_chain_raw, dict)
-            else 0
-        ),
-        "max_epoch": (
-            max((int(v.get("active_epoch", 0)) for v in codex_chain_raw.values() if isinstance(v, dict)), default=0)
-            if isinstance(codex_chain_raw, dict)
-            else 0
-        ),
-        "prewarmed_summaries": (
-            sum(1 for v in codex_chain_raw.values() if isinstance(v, dict) and isinstance(v.get("pending_summary"), dict))
-            if isinstance(codex_chain_raw, dict)
-            else 0
-        ),
+        state["requests"] += 1
+        state["raw_chars"] += rc
+        state["out_chars"] += oc
+        state["tail_raw_chars"] += trc
+        state["tail_out_chars"] += toc
+        if frozen_hit:
+            state["frozen_hits"] += 1
+        if not_rewritten:
+            state["frozen_chars_saved"] += psc
+        if not not_rewritten:
+            state["rewrites"] += 1
+        if tail_rew:
+            state["tail_rewrites"] += 1
+        if comp:
+            state["compactions"] += 1
+        if ev.get("codex_chain_reset"):
+            state["codex_chain_resets"] += 1
+        sig_val = int(ev.get("thought_signature_chars", 0))
+        if sig_val > 0:
+            state["thought_sig_chars_latest"] = sig_val
+            if sig_val > state["thought_sig_chars_max"]:
+                state["thought_sig_chars_max"] = sig_val
+        if idx >= recent_start:
+            recent_q.append({**ev, "provider": prov})
+
+    if gen > 0:
+        with _METRICS_CACHE_LOCK:
+            _MITM_LEDGER_AGG_CACHE[resolved] = (gen, total_len, _clone_mitm_agg_state(state))
+    return state
+
+
+def _clone_usage_agg_state(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **state,
+        "by_provider": {p: dict(b) for p, b in state["by_provider"].items()},
+        "provider_models": {p: set(m) for p, m in state["provider_models"].items()},
+        "prev_main_cached_by_sess": dict(state["prev_main_cached_by_sess"]),
+        "prev_main_cb_by_sess": dict(state["prev_main_cb_by_sess"]),
+        "prev_main_ts_by_sess": dict(state["prev_main_ts_by_sess"]),
+        "recent": deque(state["recent"], maxlen=40),
     }
-    sig_values = [
-        int(ev.get("thought_signature_chars", 0))
-        for ev in mitm_events
-        if int(ev.get("thought_signature_chars", 0)) > 0
-    ]
-    mitm_thought_sig_chars_latest = sig_values[-1] if sig_values else 0
-    mitm_thought_sig_chars_max = max(sig_values) if sig_values else 0
 
-    usage_events = _read_jsonl(m_dir / "usage.jsonl")
-    u_turns = len(usage_events)
-    u_prompt = 0
-    u_cached = 0
-    u_uncached = 0
-    u_candidates = 0
-    u_thoughts = 0
-    u_output = 0
-    u_total = 0
-    u_shaped = 0
-    compacted_turns = 0
-    m_turns = 0
-    m_prompt = 0
-    m_cached = 0
-    m_uncached = 0
-    m_candidates = 0
-    m_thoughts = 0
-    m_output = 0
-    helper_turns = 0
-    cache_drops = 0
-    upstream_cache_drops = 0
-    ttl_expired_turns = 0
-    high_thought_turns = 0
-    upstream_errors = 0
-    http_errors = 0
-    prev_main_cached_by_sess: dict[str, int] = {}
-    prev_main_cb_by_sess: dict[str, int] = {}
-    prev_main_ts_by_sess: dict[str, float] = {}
 
-    annotated_usage: list[dict[str, Any]] = []
-    for ev in usage_events:
+def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
+    """Incrementally aggregate mitm/usage.jsonl metrics across /api/metrics calls."""
+    usage_events, _, _, gen = _read_jsonl_with_sig(usage_path)
+    total_len = len(usage_events)
+    try:
+        resolved = usage_path.resolve()
+    except OSError:
+        resolved = usage_path
+
+    state: dict[str, Any] | None = None
+    start_idx = 0
+    if gen > 0:
+        with _METRICS_CACHE_LOCK:
+            cached = _USAGE_AGG_CACHE.get(resolved)
+            if cached is not None and cached[0] == gen:
+                c_count = cached[1]
+                if total_len == c_count:
+                    return _clone_usage_agg_state(cached[2])
+                if total_len > c_count:
+                    state = _clone_usage_agg_state(cached[2])
+                    start_idx = c_count
+
+    if state is None:
+        state = {
+            "u_turns": 0,
+            "u_prompt": 0,
+            "u_cached": 0,
+            "u_uncached": 0,
+            "u_candidates": 0,
+            "u_thoughts": 0,
+            "u_output": 0,
+            "u_total": 0,
+            "u_shaped": 0,
+            "compacted_turns": 0,
+            "m_turns": 0,
+            "m_prompt": 0,
+            "m_cached": 0,
+            "m_uncached": 0,
+            "m_candidates": 0,
+            "m_thoughts": 0,
+            "m_output": 0,
+            "helper_turns": 0,
+            "cache_drops": 0,
+            "upstream_cache_drops": 0,
+            "ttl_expired_turns": 0,
+            "high_thought_turns": 0,
+            "upstream_errors": 0,
+            "http_errors": 0,
+            "prompt_strip_turns": 0,
+            "prompt_strip_chars": 0,
+            "by_provider": {
+                "gemini": _empty_provider_bucket(),
+                "codex": _empty_provider_bucket(),
+            },
+            "provider_models": {"gemini": set(), "codex": set()},
+            "prev_main_cached_by_sess": {},
+            "prev_main_cb_by_sess": {},
+            "prev_main_ts_by_sess": {},
+            "recent": deque(maxlen=40),
+        }
+
+    recent_start = max(start_idx, total_len - 40)
+    by_prov = state["by_provider"]
+    provider_models = state["provider_models"]
+    prev_main_cached_by_sess = state["prev_main_cached_by_sess"]
+    prev_main_cb_by_sess = state["prev_main_cb_by_sess"]
+    prev_main_ts_by_sess = state["prev_main_ts_by_sess"]
+    recent_q: deque[dict[str, Any]] = state["recent"]
+
+    for idx in range(start_idx, total_len):
+        ev = usage_events[idx]
+        state["u_turns"] += 1
         pt = int(ev.get("prompt_tokens") or 0)
         ct = int(ev.get("cached_tokens") or 0)
         uncached = max(0, pt - ct)
@@ -396,9 +544,9 @@ def collect_metrics(
         raw_status_code = ev.get("status_code")
         status_code = int(raw_status_code) if raw_status_code is not None else 200
         if status_code == 0:
-            upstream_errors += 1
+            state["upstream_errors"] += 1
         elif status_code >= 400:
-            http_errors += 1
+            state["http_errors"] += 1
         raw_cache_drop = (
             (not non_main)
             and status_code == 200
@@ -415,33 +563,38 @@ def collect_metrics(
         )
         cache_drop = raw_cache_drop and (not ttl_expired)
         high_thoughts = th > max(300, cand * 2)
+        drop_reason = str(ev.get("cache_drop_reason") or "").strip()
 
-        u_prompt += pt
-        u_cached += ct
-        u_uncached += uncached
-        u_candidates += cand
-        u_thoughts += th
-        u_output += out_tok
-        u_total += tot_tok
+        state["u_prompt"] += pt
+        state["u_cached"] += ct
+        state["u_uncached"] += uncached
+        state["u_candidates"] += cand
+        state["u_thoughts"] += th
+        state["u_output"] += out_tok
+        state["u_total"] += tot_tok
         if shaped:
-            u_shaped += 1
+            state["u_shaped"] += 1
         if ev.get("compacted"):
-            compacted_turns += 1
+            state["compacted_turns"] += 1
         if ttl_expired:
-            ttl_expired_turns += 1
+            state["ttl_expired_turns"] += 1
         if cache_drop:
-            cache_drops += 1
-            if str(ev.get("cache_drop_reason") or "").strip() == "upstream_eviction":
-                upstream_cache_drops += 1
+            state["cache_drops"] += 1
+            if drop_reason == "upstream_eviction":
+                state["upstream_cache_drops"] += 1
         if high_thoughts:
-            high_thought_turns += 1
+            state["high_thought_turns"] += 1
+        sc = int(ev.get("stripped_count", 0))
+        if sc > 0:
+            state["prompt_strip_turns"] += 1
+        state["prompt_strip_chars"] += int(ev.get("stripped_chars", 0))
 
         prov = _detect_provider(
             str(ev.get("host", "")),
             str(ev.get("path", "")),
             str(ev.get("model", "")),
         )
-        pb = by_provider[prov]
+        pb = by_prov[prov]
         pb["turns"] += 1
         pb["prompt_tokens"] += pt
         pb["cached_tokens"] += ct
@@ -449,25 +602,31 @@ def collect_metrics(
         pb["candidates_tokens"] += cand
         pb["thoughts_tokens"] += th
         pb["output_tokens"] += out_tok
+        if ttl_expired:
+            pb["ttl_expired_turns"] += 1
+        if cache_drop:
+            pb["cache_drops"] += 1
+            if drop_reason == "upstream_eviction":
+                pb["upstream_cache_drops"] += 1
         mdl_name = str(ev.get("model", "")).removeprefix("models/").strip()
         if mdl_name:
             provider_models[prov].add(mdl_name)
 
         if non_main:
-            helper_turns += 1
+            state["helper_turns"] += 1
             pb["helper_turns"] += 1
         else:
-            m_turns += 1
+            state["m_turns"] += 1
             pb["main_turns"] += 1
             pb["main_prompt_tokens"] += pt
             pb["main_cached_tokens"] += ct
             pb["main_uncached_tokens"] += uncached
-            m_prompt += pt
-            m_cached += ct
-            m_uncached += uncached
-            m_candidates += cand
-            m_thoughts += th
-            m_output += out_tok
+            state["m_prompt"] += pt
+            state["m_cached"] += ct
+            state["m_uncached"] += uncached
+            state["m_candidates"] += cand
+            state["m_thoughts"] += th
+            state["m_output"] += out_tok
             if cb > 0:
                 prev_main_cb_by_sess[sess_id] = cb
             if baseline_reset or ct > 0:
@@ -475,19 +634,128 @@ def collect_metrics(
             if ev_ts is not None:
                 prev_main_ts_by_sess[sess_id] = ev_ts
 
-        annotated_usage.append({
-            **ev,
-            "provider": prov,
-            "uncached_tokens": uncached,
-            "is_helper": helper,
-            "is_checkpoint": is_checkpoint,
-            "cache_drop": cache_drop,
-            "ttl_expired": ttl_expired,
-            "idle_sec": round(idle_sec, 1) if idle_sec is not None else None,
-            "high_thoughts": high_thoughts,
-            "compacted": bool(ev.get("compacted")),
-            "thought_signature_chars": int(ev.get("thought_signature_chars", 0)),
-        })
+        if idx >= recent_start:
+            recent_q.append({
+                **ev,
+                "provider": prov,
+                "uncached_tokens": uncached,
+                "is_helper": helper,
+                "is_checkpoint": is_checkpoint,
+                "cache_drop": cache_drop,
+                "ttl_expired": ttl_expired,
+                "idle_sec": round(idle_sec, 1) if idle_sec is not None else None,
+                "high_thoughts": high_thoughts,
+                "compacted": bool(ev.get("compacted")),
+                "thought_signature_chars": int(ev.get("thought_signature_chars", 0)),
+            })
+
+    if gen > 0:
+        with _METRICS_CACHE_LOCK:
+            _USAGE_AGG_CACHE[resolved] = (gen, total_len, _clone_usage_agg_state(state))
+    return state
+
+
+def collect_metrics(
+    config: Config,
+    *,
+    mitm_dir: Path | None = None,
+    mitm_port: int = 8082,
+) -> dict[str, Any]:
+    """Collect CLI ledger, MITM proxy ledger/debug, and runtime health metrics."""
+    cli_summary, recent_cli = _get_cli_metrics(config.ledger_path)
+
+    m_dir = mitm_dir or (config.data_dir / "mitm")
+    mitm_agg = _collect_mitm_ledger_agg(m_dir / "ledger.jsonl")
+    mitm_raw_chars = mitm_agg["raw_chars"]
+    mitm_out_chars = mitm_agg["out_chars"]
+    mitm_tail_raw_chars = mitm_agg["tail_raw_chars"]
+    mitm_tail_out_chars = mitm_agg["tail_out_chars"]
+    mitm_chars_saved = max(0, mitm_raw_chars - mitm_out_chars + mitm_tail_raw_chars - mitm_tail_out_chars)
+    mitm_tokens_saved = mitm_chars_saved // 4
+    mitm_frozen_hits = mitm_agg["frozen_hits"]
+    mitm_frozen_chars_saved = mitm_agg["frozen_chars_saved"]
+    mitm_rewrites = mitm_agg["rewrites"]
+    mitm_tail_rewrites = mitm_agg["tail_rewrites"]
+    mitm_compactions = mitm_agg["compactions"]
+    mitm_codex_chain_resets = mitm_agg["codex_chain_resets"]
+    codex_chain_raw = _read_json_dict(m_dir / CODEX_CHAIN_STATE_FILENAME)
+    codex_chains_summary = {
+        "active_chains": len(codex_chain_raw) if isinstance(codex_chain_raw, dict) else 0,
+        "total_resets": (
+            sum(int(v.get("reset_count", 0)) for v in codex_chain_raw.values() if isinstance(v, dict))
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+        "max_epoch": (
+            max((int(v.get("active_epoch", 0)) for v in codex_chain_raw.values() if isinstance(v, dict)), default=0)
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+        "prewarmed_summaries": (
+            sum(1 for v in codex_chain_raw.values() if isinstance(v, dict) and isinstance(v.get("pending_summary"), dict))
+            if isinstance(codex_chain_raw, dict)
+            else 0
+        ),
+    }
+    mitm_thought_sig_chars_latest = mitm_agg["thought_sig_chars_latest"]
+    mitm_thought_sig_chars_max = mitm_agg["thought_sig_chars_max"]
+    annotated_mitm = list(mitm_agg["recent"])
+
+    usage_agg = _collect_usage_agg(m_dir / "usage.jsonl")
+    u_turns = usage_agg["u_turns"]
+    u_prompt = usage_agg["u_prompt"]
+    u_cached = usage_agg["u_cached"]
+    u_uncached = usage_agg["u_uncached"]
+    u_candidates = usage_agg["u_candidates"]
+    u_thoughts = usage_agg["u_thoughts"]
+    u_output = usage_agg["u_output"]
+    u_total = usage_agg["u_total"]
+    u_shaped = usage_agg["u_shaped"]
+    compacted_turns = usage_agg["compacted_turns"]
+    m_turns = usage_agg["m_turns"]
+    m_prompt = usage_agg["m_prompt"]
+    m_cached = usage_agg["m_cached"]
+    m_uncached = usage_agg["m_uncached"]
+    m_candidates = usage_agg["m_candidates"]
+    m_thoughts = usage_agg["m_thoughts"]
+    m_output = usage_agg["m_output"]
+    helper_turns = usage_agg["helper_turns"]
+    cache_drops = usage_agg["cache_drops"]
+    upstream_cache_drops = usage_agg["upstream_cache_drops"]
+    ttl_expired_turns = usage_agg["ttl_expired_turns"]
+    high_thought_turns = usage_agg["high_thought_turns"]
+    upstream_errors = usage_agg["upstream_errors"]
+    http_errors = usage_agg["http_errors"]
+    prompt_strip_turns = usage_agg["prompt_strip_turns"]
+    prompt_strip_chars = usage_agg["prompt_strip_chars"]
+    provider_models = usage_agg["provider_models"]
+    annotated_usage = list(usage_agg["recent"])
+
+    by_provider: dict[str, dict[str, Any]] = {}
+    for prov in ("gemini", "codex"):
+        mb = mitm_agg["by_provider"][prov]
+        ub = usage_agg["by_provider"][prov]
+        merged_b = dict(mb)
+        for fld in (
+            "turns",
+            "main_turns",
+            "helper_turns",
+            "prompt_tokens",
+            "cached_tokens",
+            "uncached_tokens",
+            "candidates_tokens",
+            "thoughts_tokens",
+            "output_tokens",
+            "main_prompt_tokens",
+            "main_cached_tokens",
+            "main_uncached_tokens",
+            "cache_drops",
+            "upstream_cache_drops",
+            "ttl_expired_turns",
+        ):
+            merged_b[fld] = ub[fld]
+        merged_b["local_cache_drops"] = max(0, ub["cache_drops"] - ub["upstream_cache_drops"])
+        by_provider[prov] = merged_b
 
     shaping_cfg = load_shaping_config(m_dir)
     quota_state = load_quota_state(m_dir)
@@ -507,19 +775,10 @@ def collect_metrics(
 
     prompt_catalog = load_prompt_catalog(m_dir)
     codex_prompt_catalog = load_codex_prompt_catalog(m_dir)
-    prompt_strip_turns = sum(1 for ev in usage_events if int(ev.get("stripped_count", 0)) > 0)
-    prompt_strip_chars = sum(int(ev.get("stripped_chars", 0)) for ev in usage_events)
 
     frozen_count = 0
     for store_name in ("frozen_prefixes.json", "compact_epochs.json"):
-        store_path = m_dir / store_name
-        if store_path.is_file():
-            try:
-                fdata = json.loads(store_path.read_text(encoding="utf-8"))
-                if isinstance(fdata, dict):
-                    frozen_count += len(fdata)
-            except (OSError, json.JSONDecodeError):
-                pass
+        frozen_count += _count_json_dict_keys(m_dir / store_name)
 
     plugin_dir = default_plugin_target_dir()
     plugin_installed = plugin_dir.is_dir()
@@ -566,7 +825,7 @@ def collect_metrics(
             "recent": recent_cli,
         },
         "mitm": {
-            "requests": len(mitm_events),
+            "requests": mitm_agg["requests"],
             "rewrites": mitm_rewrites,
             "tail_rewrites": mitm_tail_rewrites,
             "compactions": mitm_compactions,
@@ -1862,6 +2121,20 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                                 resp_payload["model_display"] = web_relay_client.normalize_mode_display(
                                     str(done.get("model_display") or done.get("model") or "")
                                 )
+                            eff_cdir = Path(job["collab_dir"]) if job.get("collab_dir") else cdir
+                            sess_k = str(job.get("session_key") or "").strip()
+                            if sess_k and (
+                                st_val in ("failed", "error", "cancelled", "timed_out")
+                                or (st_val == "completed" and bool(done.get("collab_done", True)))
+                            ):
+                                try:
+                                    collab_blackboard.clear_pending_web_task(
+                                        sess_k,
+                                        task_id=task_id,
+                                        base_dir=eff_cdir,
+                                    )
+                                except Exception:
+                                    pass
                 self._send_json(HTTPStatus.OK, resp_payload)
                 return
             if path == "/api/web-relay/auto-route/clear":

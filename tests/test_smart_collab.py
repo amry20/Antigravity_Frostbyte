@@ -6048,6 +6048,82 @@ class TestSmartCollab(unittest.TestCase):
             ("fast", "high"),
         )
 
+    def test_pending_web_task_race_reconciled_after_pre_dispatch_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            cdir.mkdir(parents=True, exist_ok=True)
+            rdir.mkdir(parents=True, exist_ok=True)
+
+            t = web_relay_store.create_task(prompt="check", model="fast", relay_id="r1", collab_managed=True, base_dir=rdir)
+            tid = t["task_id"]
+            web_relay_store.update_task(tid, {"status": "completed", "text": "done", "collab_done": True}, base_dir=rdir)
+
+            # 1) set_pending_web_task must not mark an already-completed pre-dispatched task as running
+            board = collab_blackboard.set_pending_web_task(
+                "sess-race",
+                task_id=tid,
+                purpose="qa",
+                status="running",
+                base_dir=cdir,
+            )
+            self.assertEqual(board["pending_web_task"], {})
+
+            # 2) If a stale running entry existed on disk (e.g. from prespin or pre-completion write),
+            # list_blackboards and summarize_collab_stats reconcile it cleanly.
+            collab_blackboard.update_blackboard(
+                "sess-race",
+                {
+                    "pending_web_task": {
+                        "task_id": tid,
+                        "purpose": "qa",
+                        "status": "running",
+                        "created_at": time.time(),
+                    }
+                },
+                base_dir=cdir,
+            )
+            boards = collab_blackboard.list_blackboards(limit=10, base_dir=cdir)
+            self.assertEqual(boards[0]["pending_web_task"], {})
+            stats = collab_blackboard.summarize_collab_stats(base_dir=cdir)
+            self.assertEqual(stats["pending_tasks"], 0)
+
+            # 3) clear_pending_web_task(task_id=...) only clears matching/prespin tasks, never a newer task
+            t2 = web_relay_store.create_task(prompt="newer", model="fast", relay_id="r1", collab_managed=True, base_dir=rdir)
+            tid2 = t2["task_id"]
+            collab_blackboard.set_pending_web_task("sess-race", task_id=tid2, purpose="qa", status="running", base_dir=cdir)
+            collab_blackboard.clear_pending_web_task("sess-race", task_id=tid, base_dir=cdir)
+            loaded = collab_blackboard.load_blackboard("sess-race", base_dir=cdir)
+            self.assertEqual(loaded["pending_web_task"]["task_id"], tid2)
+            collab_blackboard.clear_pending_web_task("sess-race", task_id=tid2, base_dir=cdir)
+            loaded2 = collab_blackboard.load_blackboard("sess-race", base_dir=cdir)
+            self.assertEqual(loaded2["pending_web_task"], {})
+
+            # 4) run_collab_job clears pending_web_task in finally even if post-processing raises
+            t3 = web_relay_store.create_task(prompt="boom", model="fast", relay_id="r1", collab_managed=True, base_dir=rdir)
+            tid3 = t3["task_id"]
+            web_relay_store.update_task(tid3, {"status": "completed", "text": "FIX_PLAN: test"}, base_dir=rdir)
+            with patch.object(smart_router, "validate_plan_with_helper", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    smart_router.run_collab_job(
+                        {
+                            "session_key": "sess-race-boom",
+                            "task_id": tid3,
+                            "purpose": "plan",
+                            "model": "fast",
+                            "relay_id": "r1",
+                            "prompt": "make plan",
+                            "collab_managed": True,
+                            "collab_dir": str(cdir),
+                            "relay_dir": str(rdir),
+                        }
+                    )
+            b_boom = collab_blackboard.load_blackboard("sess-race-boom", base_dir=cdir)
+            self.assertEqual(b_boom["pending_web_task"], {})
+            t3_after = web_relay_store.load_task(tid3, base_dir=rdir)
+            self.assertTrue(t3_after["collab_done"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,8 +106,13 @@ class SavingsLedger:
                     events.append(obj)
         return events
 
-    def summarize(self, top_n: int = 10) -> dict[str, Any]:
-        events = self.read_events()
+    def summarize(
+        self,
+        top_n: int = 10,
+        *,
+        events: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        events = self.read_events() if events is None else events
         total_raw = 0
         total_out = 0
         total_tokens_saved = 0
