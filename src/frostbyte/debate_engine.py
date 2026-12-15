@@ -48,7 +48,7 @@ def debate_config_from_env() -> DebateConfig:
 
 
 def debate_enabled() -> bool:
-    return (os.environ.get("FROSTBYTE_DEBATE_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"})
+    return (os.environ.get("FROSTBYTE_DEBATE_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"})
 
 
 def init_debate_budget(board: dict[str, Any], config: DebateConfig, *, now: float | None = None) -> dict[str, Any]:
@@ -74,23 +74,34 @@ def _open_blockers(board: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def select_next_actor(board: dict[str, Any]) -> str:
+def select_next_actor(
+    board: dict[str, Any],
+    *,
+    available_actors: set[str] | None = None,
+) -> str:
     """Pick the next actor that has the floor given current board state."""
     log = board.get("plan_debate_log") or []
     plan_cons = str(board.get("plan_consensus") or "none")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+    helper_avail = available_actors is None or ("helper" in available_actors)
     # No proposal yet → Web Relay proposer.
     if not log and plan_cons in ("none", ""):
         return "web_relay"
-    # Open blocker/major objections → Web Relay challenger/revise.
-    if _open_blockers(board):
+    # Open blocker/major objections → route to the actor that needs to respond/revise.
+    open_blockers = _open_blockers(board)
+    if open_blockers:
+        raised_by = str(open_blockers[-1].get("raised_by") or "").strip().lower()
+        if raised_by == "web_relay":
+            if helper_avail and str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
+                return "helper"
+            return "main"
         return "web_relay"
+    # Helper fact-check BEFORE Main sign-off when helper is available.
+    if helper_avail and str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
+        return "helper"
     # Plan present, no objections, main hasn't accepted → Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
-    # Helper fact-check before final acceptance if helper hasn't verified yet.
-    if str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
-        return "helper"
     return "main"
 
 
@@ -107,12 +118,27 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
     debate_ctx = collab_blackboard.format_plan_debate_log(board)
     packet = collab_blackboard.format_debate_packet(board)
+    if actor == "web_relay":
+        open_blockers = _open_blockers(board)
+        if not log and str(board.get("plan_consensus") or "none") in ("none", ""):
+            web_role_line = (
+                "You are the Web Relay PROPOSER. Produce a concrete initial plan with proposed_changes, "
+                "assumptions, trade-offs, and verification.commands/expected using stance='propose'."
+            )
+        elif open_blockers:
+            web_role_line = (
+                "You are the Web Relay REVISER. Address every open blocker/major objection via responses[] "
+                "(objection_id, disposition, rationale, evidence_refs) and emit stance='revise' or 'counter'."
+            )
+        else:
+            web_role_line = (
+                "You are the Web Relay CHALLENGER. Critique assumptions, edge cases, and missing tests with "
+                "concrete evidence; emit stance='counter' with objections[] if gaps exist, or 'accept' noting remaining risks."
+            )
+    else:
+        web_role_line = ""
     role_line = {
-        "web_relay": (
-            "You are the Web Relay actor (Proposer/Challenger). If there is no plan yet, provide a concrete "
-            "plan with proposed_changes + verification. If there are open objections, address them with evidence "
-            "and revise the plan."
-        ),
+        "web_relay": web_role_line,
         "helper": (
             "You are the Helper actor (Context Broker/Fact Checker). Verdict: verify factual claims against the "
             "repo/test described above, return evidence with verified=true/false, or object with evidence."
@@ -221,7 +247,7 @@ def step_debate(
             base_dir=base_dir,
         )
 
-    chosen = str(actor or select_next_actor(board)).strip().lower()
+    chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
     if chosen == "main":
         return collab_blackboard.update_blackboard(
             session_key,

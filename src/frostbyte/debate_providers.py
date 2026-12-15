@@ -80,7 +80,7 @@ class HelperDebateProvider(DebateProvider):
                 mitm_dir=mitm_dir,
                 timeout_sec=timeout,
                 helper_model=getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
-                max_tokens=1024,
+                max_tokens=4096,
                 response_schema=None,
             )
         except Exception as exc:

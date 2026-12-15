@@ -2538,6 +2538,62 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     relay_id = str(job.get("relay_id") or session_key).strip() or session_key
     if cwd is not None and str(cwd).strip() and not relay_id.startswith("ws_"):
         relay_id = build_collab_relay_id(relay_id, workspace_cwd=cwd)
+
+    from . import debate_engine, debate_providers
+
+    debate_flag = job.get("debate_enabled")
+    use_debate = debate_engine.debate_enabled() if debate_flag is None else bool(debate_flag)
+    if purpose == "plan" and use_debate:
+        cur_b = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+        if prompt and not str(cur_b.get("goal_summary") or "").strip():
+            collab_blackboard.update_blackboard(
+                session_key,
+                {"goal_summary": prompt[:2000]},
+                base_dir=collab_dir,
+            )
+        mitm_dir_raw = job.get("mitm_dir")
+        mitm_dir_arg = Path(mitm_dir_raw) if mitm_dir_raw else None
+        providers = job.get("debate_providers") or debate_providers.build_default_providers(
+            mitm_dir=mitm_dir_arg,
+            relay_dir=relay_dir,
+            relay_id=relay_id,
+            web_model=model,
+            web_effort=effort,
+        )
+        final_board = debate_engine.run_debate_loop(
+            session_key,
+            providers=providers,
+            max_steps=job.get("max_hops_cap") or job.get("max_hops"),
+            base_dir=collab_dir,
+        )
+        collab_blackboard.clear_pending_web_task(
+            session_key,
+            task_id=str(job.get("task_id") or ""),
+            base_dir=collab_dir,
+        )
+        packet_txt = collab_blackboard.format_debate_packet(final_board)
+        if packet_txt:
+            collab_blackboard.add_advisory_note(
+                session_key,
+                source="web_relay",
+                purpose="plan",
+                model=model,
+                task_id=str(job.get("task_id") or ""),
+                text=packet_txt,
+                ttl_sec=600.0,
+                base_dir=collab_dir,
+            )
+        return {
+            "ok": True,
+            "session_key": session_key,
+            "purpose": purpose,
+            "status": str(final_board.get("debate_status") or "waiting_main"),
+            "debate_status": final_board.get("debate_status"),
+            "plan_consensus": final_board.get("plan_consensus"),
+            "plan_hash": final_board.get("plan_hash"),
+            "board": final_board,
+        }
+
     max_hops = max(1, min(8, int(job.get("max_hops") or 5)))
     base_max_hops = max_hops
     dynamic_hops = bool(job.get("dynamic_max_hops", False))
@@ -2833,6 +2889,13 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 if _NEEDS_CONTEXT_REPLY_RE.search(cleaned_p) is not None:
                     return False
                 if web_relay_client.is_canned_gemini_error_text(cleaned_p):
+                    return False
+                parsed_turn = collab_blackboard.extract_debate_turn(cleaned_p)
+                if parsed_turn is not None:
+                    norm_turn = collab_blackboard.normalize_debate_turn(parsed_turn)
+                    return not collab_blackboard.validate_debate_turn(norm_turn)
+                low = cleaned_p.lower().strip(" .!:")
+                if low in ("lgtm", "setuju", "agree", "ok", "approved"):
                     return False
                 return "FIX_PLAN:" in cleaned_p or len(cleaned_p) >= 20
 

@@ -382,5 +382,130 @@ class CompositeToolsOptimizationTests(unittest.TestCase):
         self.assertIn("skipped 1 file(s)", joined)
 
 
+class DebateWiringAndSchedulingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name) / "collab"
+        self.rdir = Path(self._tmp.name) / "relay"
+        self.sid = "wire-sess"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_select_next_actor_runs_helper_before_main_and_routes_web_relay_blocker(self) -> None:
+        board = {
+            "plan_consensus": "pending",
+            "plan_debate_log": [{"actor": "web_relay", "stance": "propose", "note": "plan"}],
+            "debate_actor_stance": {"web_relay": "propose"},
+            "plan_open_objections": [],
+        }
+        self.assertEqual(
+            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            "helper",
+        )
+        board["plan_open_objections"] = [
+            {"id": "obj-001", "severity": "blocker", "status": "open", "raised_by": "web_relay"}
+        ]
+        self.assertEqual(
+            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            "helper",
+        )
+        board["debate_actor_stance"]["helper"] = "verify"
+        self.assertEqual(
+            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            "main",
+        )
+        board["plan_open_objections"] = [
+            {"id": "obj-002", "severity": "blocker", "status": "open", "raised_by": "helper"}
+        ]
+        self.assertEqual(
+            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            "web_relay",
+        )
+
+    def test_helper_provider_uses_4096_max_tokens(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_helper_json(prompt, **kwargs):
+            captured.update(kwargs)
+            return _turn(actor="helper", stance="verify")
+
+        with patch("frostbyte.smart_router.call_helper_llm_json", side_effect=fake_helper_json):
+            prov = debate_providers.HelperDebateProvider(mitm_dir=self.cdir)
+            res = prov.run_turn("check claims", actor="helper")
+        self.assertTrue(res.ok)
+        self.assertEqual(captured.get("max_tokens"), 4096)
+
+    def test_run_collab_job_wires_debate_engine_when_enabled(self) -> None:
+        from frostbyte import smart_router
+
+        class FakeWebProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                )
+
+        class FakeHelperProvider:
+            name = "helper"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="helper", turn=_turn(actor="helper", stance="verify")
+                )
+
+        res = smart_router.run_collab_job(
+            {
+                "session_key": self.sid,
+                "purpose": "plan",
+                "prompt": "Audit and fix debate wiring",
+                "collab_dir": str(self.cdir),
+                "relay_dir": str(self.rdir),
+                "debate_enabled": True,
+                "debate_providers": {
+                    "web_relay": FakeWebProvider(),
+                    "helper": FakeHelperProvider(),
+                },
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["debate_status"], "waiting_main")
+        self.assertEqual(res["board"]["debate_actor_stance"].get("helper"), "verify")
+        self.assertEqual(res["board"]["reviewer_plan_vote"], "agree")
+
+    def test_debate_enabled_defaults_true_and_honors_zero_override(self) -> None:
+        import os
+        from frostbyte import smart_router
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "FROSTBYTE_DEBATE_ENABLED"}
+        with patch.dict(os.environ, env_clean, clear=True):
+            self.assertTrue(debate_engine.debate_enabled())
+        with patch.dict(os.environ, {"FROSTBYTE_DEBATE_ENABLED": "0"}):
+            self.assertFalse(debate_engine.debate_enabled())
+
+        class FakeWebProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                )
+
+        with patch.dict(os.environ, env_clean, clear=True):
+            res = smart_router.run_collab_job(
+                {
+                    "session_key": f"{self.sid}-default",
+                    "purpose": "plan",
+                    "prompt": "Default debate loop check",
+                    "collab_dir": str(self.cdir),
+                    "relay_dir": str(self.rdir),
+                    "debate_providers": {"web_relay": FakeWebProvider()},
+                }
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["debate_status"], "waiting_main")
+
+
 if __name__ == "__main__":
     unittest.main()

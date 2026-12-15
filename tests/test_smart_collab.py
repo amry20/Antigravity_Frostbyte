@@ -4962,6 +4962,7 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": sid,
                         "purpose": "plan",
+                        "debate_enabled": False,
                         "prompt": "Plan a fix for parser bug",
                         "max_hops": 4,
                         "timeout": 30,
@@ -5012,6 +5013,7 @@ class TestSmartCollab(unittest.TestCase):
                         {
                             "session_key": sid2,
                             "purpose": "plan",
+                            "debate_enabled": False,
                             "prompt": "Plan a fix",
                             "max_hops": 3,
                             "timeout": 30,
@@ -5475,6 +5477,7 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": "canned-plan",
                         "purpose": "plan",
+                        "debate_enabled": False,
                         "prompt": "fix bug",
                         "collab_dir": str(cdir),
                         "relay_dir": str(rdir),
@@ -5802,8 +5805,10 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": sid,
                         "purpose": "plan",
+                        "debate_enabled": False,
                         "prompt": "fix things",
                         "task_id": "task_aaaaaaaaaaaa",
+                        "debate_enabled": False,
                         "max_hops": 1,
                         "collab_dir": str(cdir),
                         "relay_dir": str(rdir),
@@ -5868,6 +5873,7 @@ class TestSmartCollab(unittest.TestCase):
                         "purpose": "plan",
                         "prompt": "fix a.py",
                         "task_id": "task_aaaaaaaaaaaa",
+                        "debate_enabled": False,
                         "max_hops": 1,
                         "max_hops_cap": 3,
                         "dynamic_max_hops": True,
@@ -6214,6 +6220,7 @@ class TestSmartCollab(unittest.TestCase):
                             "session_key": "sess-race-boom",
                             "task_id": tid3,
                             "purpose": "plan",
+                            "debate_enabled": False,
                             "model": "fast",
                             "relay_id": "r1",
                             "prompt": "make plan",

@@ -602,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
         reneg_relay_id = ""
         if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
+                from . import debate_engine
+
                 ws_raw = str(b.get("workspace_cwd") or "").strip()
                 ws_cwd = Path(ws_raw) if ws_raw else Path.cwd()
                 rid_ws = smart_router.build_collab_relay_id(args.sid, workspace_cwd=ws_cwd)
@@ -610,9 +612,13 @@ def main(argv: list[str] | None = None) -> int:
                 next_round = int(b.get("plan_negotiation_round") or 1) + 1
                 debate_ctx = collab_blackboard.format_plan_debate_log(b)
                 debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_ctx}" if debate_ctx else ""
+                use_debate = debate_engine.debate_enabled() or (
+                    str(b.get("debate_status") or "").strip().lower() not in ("", "idle")
+                )
                 reneg_job = {
                     "session_key": args.sid,
                     "purpose": "plan",
+                    "debate_enabled": use_debate,
                     "prompt": (
                         f"[Executor Pre-Execution Objection | Round {next_round}]\n"
                         f"Executor objected:\n{obj_txt}\n"
