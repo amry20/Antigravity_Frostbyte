@@ -1131,6 +1131,11 @@ def test_mcp_fb_web_chat_defaults_to_workspace_relay_when_omitted(
     data = json.loads(resp["result"]["content"][0]["text"])
     assert data["relay_id"] == web_relay_store.build_workspace_relay_id(ws_dir)
     assert seen_relays[0] == data["relay_id"]
+    log_path = web_relay_store.auto_route_log_path(tmp_path / "web_relay")
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert '"router_source":"mcp_server"' in log_text
+    assert '"web_model":"auto"' in log_text
 
     # Explicit new_chat=True leaves relay_id empty so a fresh chat can be created when requested
     mcp_server.handle_mcp_request(

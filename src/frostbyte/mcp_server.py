@@ -458,19 +458,24 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any], cfg: Config | None =
             dm=bool(args.get("dm", False)),
             timeout=_opt_int(args, "timeout", 180, minimum=30, maximum=1800),
         )
+        resolved_model = str((task or {}).get("model") or args.get("model") or "auto")
+        log_base_dir = (Path(cfg.data_dir).expanduser().resolve() / "web_relay") if cfg is not None else None
         try:
             web_relay_store.append_auto_route_log(
                 {
                     "conversation_id": eff_cid or eff_relay_id,
                     "route": "web_relay",
                     "reason": "fb_web_chat_direct",
-                    "model": str((task or {}).get("model") or args.get("model") or ""),
+                    "model": resolved_model,
+                    "web_model": resolved_model,
+                    "router_source": "mcp_server",
                     "injected": False,
                     "prompt_preview": prompt,
                     "task_id": str((task or {}).get("task_id") or ""),
                     "relay_id": eff_relay_id,
                     "outcome": "dispatched",
-                }
+                },
+                base_dir=log_base_dir,
             )
         except Exception:
             pass

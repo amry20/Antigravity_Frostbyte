@@ -822,9 +822,9 @@ def _check_consecutive_tool_and_diff_circuit(
         cmd_str
         and re.match(r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py)\s+-c\b", cmd_str, re.IGNORECASE)
         and not re.search(
-            r"(?i)(?:write_text|write_bytes|open\s*\([^)]*['\"][wa+]|unlink\s*\(|remove\s*\(|rmtree\s*\("
-            r"|mkdir\s*\(|rename\s*\(|replace\s*\(|subprocess|os\.system|shutil\.|\.commit\s*\("
-            r"|git\s+(?:add|commit|push))",
+            r"(?i)(?:write_text|write_bytes|open\s*\([^)]*['\"][wax+]|unlink\s*\(|rmtree\s*\("
+            r"|os\.(?:remove|rename|replace)\s*\(|shutil\.(?:rmtree|move|copy)"
+            r"|mkdir\s*\(|\.rename\s*\(|\.commit\s*\(|git\s+(?:add|commit|push))",
             cmd_str,
         )
     )

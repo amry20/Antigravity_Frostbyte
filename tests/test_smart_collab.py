@@ -5297,6 +5297,23 @@ class TestSmartCollab(unittest.TestCase):
                         cfg, sid=sid, tool_name="run_command", args=ro_args, payload={"conversationId": sid}
                     )
                 )
+            ro_subproc_args = {
+                "CommandLine": (
+                    "python -c \"import subprocess; "
+                    "print(subprocess.run(['git','status'], capture_output=True, text=True).stdout.replace('a','b'))\""
+                ),
+                "cwd": str(ws),
+            }
+            for _ in range(6):
+                self.assertIsNone(
+                    hook._check_consecutive_tool_and_diff_circuit(
+                        cfg,
+                        sid="sess-introspect-subproc",
+                        tool_name="run_command",
+                        args=ro_subproc_args,
+                        payload={"conversationId": "sess-introspect-subproc"},
+                    )
+                )
             wr_args = {"CommandLine": "python -c \"open('x','w').write('y')\"", "cwd": str(ws)}
             wr_sid = "sess-introspect-write"
             denied = None
