@@ -1423,3 +1423,147 @@ def test_mcp_fb_web_chat_and_status_auto_resolve_needs_context_via_helper(
     status_data = json.loads(status_resp["result"]["content"][0]["text"])
     assert status_data["task_id"] == chat_data["task_id"]
     assert status_data["display_text"] == "Verified: web_relay_store and web_relay_client are present."
+
+
+def test_relay_max_turns_raised_and_mid_task_check_does_not_burn_turn_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert web_relay_store.DEFAULT_RELAY_MAX_TURNS >= 200
+    web_relay_store.save_cookie("__Secure-1PSID=abc; SAPISID=xyz", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {"logged_in": True, "snlm0e": "tok", "f_sid": "1", "bl": "boq_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    web_relay_store.save_relay(
+        "ws_mid_check_budget",
+        {"conversation_id": "c_mid_keep", "parent_request_id": "r_0", "parent_response_id": "rc_0", "turn_count": 3},
+        base_dir=tmp_path,
+    )
+
+    def _fake_sg(**kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        return (
+            "200",
+            "ok",
+            [{"conversationId": "c_mid_keep", "requestId": "r_1", "responseId": "rc_1", "text": "ON_TRACK: ok"}],
+            False,
+            "",
+            False,
+        )
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        it = items[0]
+        return {
+            "conversationId": str(it["conversationId"]),
+            "requestId": str(it["requestId"]),
+            "responseId": str(it["responseId"]),
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": str(it["text"]),
+            "display_text": str(it["text"]),
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(
+        prompt="[Mid-Task Check | turn=12]\nGoal: fix bug",
+        model="fast",
+        relay_id="ws_mid_check_budget",
+        base_dir=tmp_path,
+    )
+    assert res["ok"] is True
+    rel = web_relay_store.load_relay("ws_mid_check_budget", base_dir=tmp_path)
+    assert rel["conversation_id"] == "c_mid_keep"
+    assert rel["parent_request_id"] == "r_1"
+    assert rel["turn_count"] == 3
+
+
+def test_canned_err_fallback_preserves_explicit_account_and_uses_reentrant_relay_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=acctA; SAPISID=xyz", base_dir=tmp_path, account_id="AcctA")
+    web_relay_store.save_state(
+        {"logged_in": True, "snlm0e": "tokA", "f_sid": "1", "bl": "boq_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+        account_id="AcctA",
+    )
+    web_relay_store.save_cookie("__Secure-1PSID=acctB; SAPISID=xyz", base_dir=tmp_path, account_id="AcctB")
+    web_relay_store.save_state(
+        {"logged_in": True, "snlm0e": "tokB", "f_sid": "2", "bl": "boq_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+        account_id="AcctB",
+    )
+    web_relay_store.set_active_account("AcctB", base_dir=tmp_path)
+    web_relay_store.save_relay(
+        "ws_acct_keep",
+        {"conversation_id": "c_acctA_1", "parent_request_id": "r_a0", "parent_response_id": "rc_a0"},
+        base_dir=tmp_path,
+        account_id="AcctA",
+    )
+
+    seen_models: list[str] = []
+
+    def _fake_sg(**kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        seen_models.append(str(kw.get("url") or ""))
+        if len(seen_models) == 1:
+            return (
+                "200",
+                "canned",
+                [
+                    {
+                        "conversationId": "c_acctA_1",
+                        "requestId": "r_a1",
+                        "responseId": "rc_a1",
+                        "text": "I encountered an error doing what you asked. Could you try again?",
+                    }
+                ],
+                False,
+                "",
+                False,
+            )
+        return (
+            "200",
+            "ok",
+            [{"conversationId": "c_acctA_1", "requestId": "r_a2", "responseId": "rc_a2", "text": "Recovered cleanly"}],
+            False,
+            "",
+            False,
+        )
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        it = items[0]
+        return {
+            "conversationId": str(it["conversationId"]),
+            "requestId": str(it["requestId"]),
+            "responseId": str(it["responseId"]),
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": str(it["text"]),
+            "display_text": str(it["text"]),
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(
+        prompt="Test recovery",
+        model="pro",
+        relay_id="ws_acct_keep",
+        account_id="AcctA",
+        base_dir=tmp_path,
+    )
+    assert res["ok"] is True
+    assert res["account_id"] == "AcctA"
+    assert len(seen_models) == 2
+    rel_a = web_relay_store.load_relay("ws_acct_keep", base_dir=tmp_path, account_id="AcctA")
+    assert rel_a["conversation_id"] == "c_acctA_1"
+    assert rel_a["parent_request_id"] == "r_a2"
+    assert (tmp_path / "relays" / ".ws_acct_keep.turn.lock").is_file()

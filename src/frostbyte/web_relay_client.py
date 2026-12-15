@@ -1707,17 +1707,20 @@ def raw_worker_polling() -> Any:
         _RAW_WORKER_POLL.active = prev
 
 
-def _get_relay_lock(relay_id: str, base_dir: Path | str | None) -> Any:
+def _get_relay_lock(relay_id: str, base_dir: Path | str | None, *, timeout_sec: float = 120.0) -> Any:
     rid = str(relay_id or "").strip()
     if not rid:
         return contextlib.nullcontext()
-    key = (str(web_relay_store.resolve_web_relay_dir(base_dir)), rid)
-    with _RELAY_LOCKS_GUARD:
-        lock = _RELAY_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _RELAY_LOCKS[key] = lock
-        return lock
+    try:
+        return web_relay_store.relay_turn_lock(rid, base_dir, timeout_sec=timeout_sec)
+    except ValueError:
+        key = (str(web_relay_store.resolve_web_relay_dir(base_dir)), rid)
+        with _RELAY_LOCKS_GUARD:
+            lock = _RELAY_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                _RELAY_LOCKS[key] = lock
+            return lock
 
 
 _HANDOVER_SUMMARY_PROMPT = (
@@ -1795,7 +1798,8 @@ def stream_gemini_turn(
     _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
-    with _get_relay_lock(relay_id, base_dir):
+    lock_wait = max(45.0, float(timeout) + 20.0)
+    with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
         return _stream_gemini_turn_unlocked(
             prompt=prompt,
             state=state,
@@ -2230,7 +2234,11 @@ def _stream_gemini_turn_unlocked(
             allow_unauth=allow_unauth,
             on_frame=on_frame,
             cancel_event=cancel_event,
+            account_id=eff_acct,
             base_dir=base_dir,
+            workspace_path=workspace_path,
+            max_turns=max_turns,
+            max_chars=max_chars,
             _allow_canned_fallback=False,
         )
     if canned_err:
@@ -2347,11 +2355,13 @@ def _stream_gemini_turn_unlocked(
             web_relay_store.save_relay(relay_id, coords, base_dir=base_dir, account_id=eff_acct)
             if ok and not _skip_rotation:
                 out_len = len(str(summary.get("display_text") or summary.get("text") or ""))
+                is_light_check = prompt.lstrip().startswith("[Mid-Task Check")
                 web_relay_store.record_relay_turn(
                     relay_id,
                     prompt_chars=len(prompt or ""),
                     output_chars=out_len,
                     workspace_path=workspace_path,
+                    count_turn=(not is_light_check),
                     base_dir=base_dir,
                     account_id=eff_acct,
                 )

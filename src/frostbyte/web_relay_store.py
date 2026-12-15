@@ -32,8 +32,8 @@ RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_TASK_TTL_SECONDS = 86_400
-DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "60") or 60))
-DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "600000") or 600000))
+DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "240") or 240))
+DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "1200000") or 1200000))
 DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "2") or 2))
 _GLOBAL_STATE_KEYS = (
     "auto_route",
@@ -269,11 +269,11 @@ def _get_thread_lock(lock_path: Path) -> threading.RLock:
         return lock
 
 
-def _lock_fd(fd: int) -> None:
+def _lock_fd(fd: int, timeout_sec: float = 15.0) -> None:
     if sys.platform != "win32":
         fcntl.flock(fd, fcntl.LOCK_EX)
         return
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
     delay = 0.01
     last_err: OSError | None = None
     while True:
@@ -303,7 +303,7 @@ def _unlock_fd(fd: int) -> None:
 
 
 @contextmanager
-def file_flock(lock_path: Path) -> Iterator[None]:
+def file_flock(lock_path: Path, *, timeout_sec: float = 15.0) -> Iterator[None]:
     """Reentrant intra-process RLock + cross-process exclusive file lock."""
     resolved = lock_path.resolve()
     tlock = _get_thread_lock(resolved)
@@ -323,7 +323,7 @@ def file_flock(lock_path: Path) -> Iterator[None]:
                     os.chmod(resolved, 0o600)
                 except OSError:
                     pass
-            _lock_fd(fd)
+            _lock_fd(fd, timeout_sec=timeout_sec)
         depths[resolved] = depth + 1
         try:
             yield
@@ -903,6 +903,20 @@ def _relay_paths(relay_id: str, base_dir: Path | str | None = None) -> tuple[Pat
     return rdir / f"{rid}.json", rdir / f".{rid}.lock"
 
 
+@contextmanager
+def relay_turn_lock(
+    relay_id: str,
+    base_dir: Path | str | None = None,
+    *,
+    timeout_sec: float = 120.0,
+) -> Iterator[None]:
+    """Serialize turns for the same relay across threads and processes (separate from metadata I/O lock)."""
+    rid = validate_relay_id(relay_id)
+    turn_lock_path = relays_dir_path(base_dir) / f".{rid}.turn.lock"
+    with file_flock(turn_lock_path, timeout_sec=timeout_sec):
+        yield
+
+
 def _apply_acct_coords_view(out: dict[str, Any], coords: dict[str, Any], eff_acct: str) -> dict[str, Any]:
     out["account_id"] = eff_acct
     out["conversation_id"] = str(coords.get("conversation_id") or "")
@@ -1185,6 +1199,7 @@ def record_relay_turn(
     output_chars: int = 0,
     seen_files: dict[str, dict[str, Any]] | None = None,
     workspace_path: str = "",
+    count_turn: bool = True,
     base_dir: Path | str | None = None,
     account_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1196,7 +1211,10 @@ def record_relay_turn(
         cur = _read_json_unlocked(rpath)
         coords_map = dict(cur.get("account_coords") or {}) if isinstance(cur.get("account_coords"), dict) else {}
         prev_c = dict(coords_map.get(eff_acct) or {})
-        prev_c["turn_count"] = max(0, int(prev_c.get("turn_count") or 0)) + 1
+        if count_turn:
+            prev_c["turn_count"] = max(0, int(prev_c.get("turn_count") or 0)) + 1
+        else:
+            prev_c.setdefault("turn_count", 0)
         prev_c["approx_chars"] = max(0, int(prev_c.get("approx_chars") or 0)) + max(0, int(prompt_chars)) + max(0, int(output_chars))
         prev_c.setdefault("generation", 1)
         if seen_files:

@@ -4408,6 +4408,108 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(m_wait.call_count, 1)
                 self.assertIsNone(sc_res)
 
+    def test_mitm_watchdog_falls_back_to_active_workspace_cwd_instead_of_orphan_collab_chat(self) -> None:
+        import os
+
+        from frostbyte import hook, web_relay_store
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo_ws"
+            ws.mkdir()
+            mdir = root / "mitm"
+            cdir = root / "collab"
+            rdir = root / "web_relay"
+            mdir.mkdir()
+            expected_ws_rid = web_relay_store.build_workspace_relay_id(ws)
+            web_relay_store.save_state(
+                {
+                    "logged_in": True,
+                    "auto_route": True,
+                    "auto_route_policy": "smart",
+                    "active_workspace_cwd": str(ws),
+                    "active_workspace_relay_id": expected_ws_rid,
+                },
+                base_dir=rdir,
+            )
+            # Simulate an orphan MITM blackboard where hook.py didn't inject fb_sid (workspace_cwd="")
+            collab_blackboard.update_blackboard(
+                "orphan123456",
+                {"last_route": "tools", "goal_summary": "fix bug"},
+                base_dir=cdir,
+            )
+            collab_blackboard.record_telemetry_signal("orphan123456", turn_kind="routine_tool", base_dir=cdir)
+            collab_blackboard.record_telemetry_signal("orphan123456", turn_kind="routine_tool", base_dir=cdir)
+            pipe = MitmPipeline(mitm_dir=mdir)
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir)}),
+                patch.object(smart_router, "pack_git_diff_context", return_value=("diff --git a/a.py b/a.py\n+1", ["a.py"])),
+                patch.object(smart_router, "compute_git_diff_hash", return_value="hash_orphan_1"),
+                patch.object(smart_router, "trigger_collab_job_thread") as m_thr,
+            ):
+                pipe._maybe_trigger_collab_watchdog(
+                    {
+                        "session_id": "orphan123456",
+                        "is_helper": False,
+                        "is_checkpoint": False,
+                        "turn_kind": "routine_tool",
+                        "has_function_call": True,
+                        "thoughts_tokens": 50,
+                        "output_tokens": 100,
+                    }
+                )
+            m_thr.assert_called_once()
+            job_sent = m_thr.call_args.args[0]
+            self.assertEqual(job_sent["relay_id"], expected_ws_rid)
+            self.assertEqual(job_sent["cwd"], str(ws))
+            b_after = collab_blackboard.load_blackboard("orphan123456", base_dir=cdir)
+            self.assertEqual(b_after["workspace_cwd"], str(ws))
+            self.assertEqual(b_after["workspace_relay_id"], expected_ws_rid)
+
+            # _extract_workspace_cwd also recognizes workspaceRoots / workspacePaths
+            extracted = hook._extract_workspace_cwd({"workspaceRoots": [str(ws)]})
+            self.assertEqual(extracted, ws.resolve())
+
+    def test_investigative_and_followup_questions_stay_off_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            mdir = tp / "mitm"
+            mdir.mkdir()
+            with patch.object(smart_router, "call_helper_llm_json", return_value=None):
+                d_path_qa = smart_router.classify_prompt_hybrid(
+                    "ketika web relay meminat NEEDS_CONTEXT: src/frostbyte/web_relay_client.py:2185-2265 siapa yang memberi atau yang menyediakan ?",
+                    policy="smart",
+                    mitm_dir=mdir,
+                    workspace_cwd=tp,
+                )
+                self.assertEqual(d_path_qa["route"], "hybrid_pack")
+                self.assertTrue(d_path_qa["needs_local_context"])
+
+                d_prev_qa = smart_router.classify_prompt_hybrid(
+                    "kenapa turn sebelumnya masih memakan token?",
+                    policy="smart",
+                    mitm_dir=mdir,
+                    workspace_cwd=tp,
+                )
+                self.assertEqual(d_prev_qa["route"], "web_relay")
+
+                d_read_qa = smart_router.classify_prompt_hybrid(
+                    "baca file src/frostbyte/smart_router.py:1-50 kenapa ini terjadi?",
+                    policy="smart",
+                    mitm_dir=mdir,
+                    workspace_cwd=tp,
+                )
+                self.assertEqual(d_read_qa["route"], "hybrid_pack")
+
+                d_mutate = smart_router.classify_prompt_hybrid(
+                    "edit file src/frostbyte/smart_router.py dan jalankan pytest",
+                    policy="smart",
+                    mitm_dir=mdir,
+                    workspace_cwd=tp,
+                )
+                self.assertEqual(d_mutate["route"], "tools")
+
 
 if __name__ == "__main__":
     unittest.main()

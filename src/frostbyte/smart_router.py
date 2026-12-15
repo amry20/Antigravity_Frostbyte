@@ -27,7 +27,7 @@ _TOOL_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_TOOL_ACTION_RE = re.compile(
-    r"\b(?:edit|ubah|ganti|perbaiki|fix|refactor|hapus|buat(?:kan)?\s+file|tulis\s+(?:kode|file|tes|test)|run|jalankan|build|compile|flash|upload|commit|push|pull|diff|status|grep|search|cari\s+di\s+(?:kode|repo|file)|cek\s+(?:file|kode|log|error|port)|baca\s+file|read\s+file|install|uninstall|pytest|git\s+|restart|implementasi|implement|kerjakan|lanjut(?:kan)?)\b",
+    r"\b(?:edit|ubah|ganti|perbaiki|fix|refactor|hapus|buat(?:kan)?\s+file|tulis\s+(?:kode|file|tes|test)|run|jalankan|build|compile|flash|upload|commit|push|pull|install|uninstall|pytest|git\s+|restart|implementasi|implement|kerjakan|terapkan|lanjut(?:kan)?)\b",
     re.IGNORECASE,
 )
 _SHORT_CONT_RE = re.compile(
@@ -1584,8 +1584,8 @@ def classify_prompt_hybrid(
             "- First resolve implicit/short follow-ups ('ada ide?', 'kenapa?', 'audit lagi', 'terapkan', 'perbaiki semua') using `primary_goal`, `recent_turns`, and `previous_turn_goal`.\n"
             "Step 1 — Execution vs Read-Only (`mutates_or_executes`):\n"
             "- Does the user want file edits or local command execution NOW (write/fix code, apply a pending Fix Plan, run tests/build, git commit/push, flash)?\n"
-            "- If NO (read-only: understand/study repo, audit, review, explain, diagnose, plan, Q&A) -> NEVER pick `tools`! Pick `hybrid_pack` (needs workspace facts, e.g. 'apa ada yang salah di project ini' / 'cek bug di repo') or `web_relay` (conceptual / session-log Q&A).\n"
-            "- If YES (including explicit directives like 'kerjakan', 'terapkan', 'lakukan', 'fix', 'implement') -> pick `tools`.\n"
+            "- If NO (read-only: conceptual/investigative questions, code reading/tracing, study repo, audit, review, explain, diagnose, plan, Q&A — EVEN IF mentioning file paths, line ranges, symbols, or referring to previous turns like 'sebelumnya'/'tadi'/'turn sebelumnya') -> `mutates_or_executes=false` and NEVER pick `tools`! Pick `hybrid_pack` (needs workspace files/code/diff, e.g. 'apa ada yang salah di project ini' / 'siapa yang memanggil file.py:10-20') or `web_relay` (conceptual / session-log Q&A).\n"
+            "- If YES (STRICTLY mutating workspace files or executing local commands/tests/build/git/flash/restart, including explicit directives like 'kerjakan', 'terapkan', 'lakukan', 'fix', 'implement') -> pick `tools`.\n"
             "Step 2 — Scope & Evidence Precondition (check Workspace & Session State):\n"
             "- `meta_orchestrator_audit`: true ONLY if user asks to audit/diagnose FrostByte's codebase/runtime bugs or inspect logs (NOT when user simply talks to Helper/penengah or asks about Helper's role/capabilities/policy, which belongs to `helper_direct`). When true: pick `route='web_relay'`, `needs_runtime_brief=true`, `needs_project_overview=false`, `needs_local_context=false`, `needs_git_diff=false` (unless `workspace_repo` is FrostByte/Super RTK and specific `.py` files are requested).\n"
             "- `needs_project_overview`: true ONLY if user wants to understand/audit the `workspace_repo` project itself (false when `meta_orchestrator_audit=true`).\n"
@@ -1690,6 +1690,13 @@ def classify_prompt_hybrid(
     is_short_cont = bool(_SHORT_CONT_RE.match(text))
     is_standalone_qa = bool(_STANDALONE_QA_RE.search(text))
     is_hybrid_q = bool(_HYBRID_ANALYTICAL_RE.search(text)) and has_path and not has_action
+    is_investigative_q = bool(
+        is_standalone_qa
+        or is_hybrid_q
+        or _QA_STARTER_RE.match(text)
+        or _HYBRID_ANALYTICAL_RE.search(text)
+        or ("?" in text)
+    )
 
     if _ALL_THREE_TEAM_RE.search(text) and not has_action:
         return _finish(
@@ -1702,6 +1709,24 @@ def classify_prompt_hybrid(
     if is_short_cont:
         return _finish("tools", "short_continuation", helper_error=helper_err_str)
     if _CONTEXT_REF_RE.search(text):
+        if norm_policy in ("smart", "aggressive") and not has_action and is_investigative_q:
+            if has_path:
+                return _finish(
+                    "hybrid_pack",
+                    "context_followup_hybrid",
+                    router_source="fast_regex",
+                    router_hint="thinking" if _THINKING_HINT_RE.search(text) else "fast",
+                    needs_ctx=True,
+                    hints=_extract_file_hints(text),
+                    helper_error=helper_err_str,
+                )
+            return _finish(
+                "web_relay",
+                "context_followup_qa",
+                router_source="fast_regex",
+                needs_runtime=True,
+                helper_error=helper_err_str,
+            )
         return _finish("tools", "context_followup", helper_error=helper_err_str)
     words = text.split()
     if len(words) <= 3 and "?" not in text and not _QA_STARTER_RE.match(text):
@@ -1714,16 +1739,26 @@ def classify_prompt_hybrid(
         )
         return _finish("tools", "tool_keyword", plan_prespin=heavy_task, requires_post_review=heavy_task, hints=_extract_file_hints(text), helper_error=helper_err_str)
     if has_path and not is_hybrid_q:
+        if norm_policy in ("smart", "aggressive") and is_investigative_q:
+            return _finish(
+                "hybrid_pack",
+                "investigative_path_qa",
+                router_source="fast_regex",
+                router_hint="thinking" if _THINKING_HINT_RE.search(text) else "fast",
+                needs_ctx=True,
+                hints=_extract_file_hints(text),
+                helper_error=helper_err_str,
+            )
         return _finish("tools", "path_or_code", plan_prespin=(norm_policy in ("smart", "aggressive") and len(text) >= 120), hints=_extract_file_hints(text), helper_error=helper_err_str)
     if is_standalone_qa and not has_path:
         src = "quota_shift" if quota_low else "fast_regex"
         return _finish("web_relay", "standalone_qa", router_source=src, helper_error=helper_err_str)
-    if is_hybrid_q and quota_low:
+    if is_hybrid_q and (quota_low or norm_policy in ("smart", "aggressive")):
         return _finish(
             "hybrid_pack",
-            "quota_hybrid_fallback",
-            router_source="quota_shift",
-            router_hint="thinking",
+            "quota_hybrid_fallback" if quota_low else "hybrid_analytical_qa",
+            router_source="quota_shift" if quota_low else "fast_regex",
+            router_hint="thinking" if _THINKING_HINT_RE.search(text) else "fast",
             needs_ctx=True,
             hints=_extract_file_hints(text),
             helper_error=helper_err_str,

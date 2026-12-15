@@ -1855,6 +1855,19 @@ def handle_session_start(
         workspace = _resolve_session_workspace(payload)
         if workspace is None:
             return {}
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from . import web_relay_store
+
+                rdir_ss = (Path(cfg.data_dir).expanduser().resolve() / "web_relay").resolve()
+                ws_rid_ss = web_relay_store.build_workspace_relay_id(workspace)
+                if ws_rid_ss.startswith("ws_"):
+                    web_relay_store.update_state(
+                        {"active_workspace_relay_id": ws_rid_ss, "active_workspace_cwd": str(workspace)},
+                        base_dir=rdir_ss,
+                    )
+            except Exception:
+                pass
         reminder = _build_session_tool_reminder(cfg)
         reminder_bytes = len(reminder.encode("utf-8")) + 1
         snapshot = session_snapshot(
@@ -2027,12 +2040,21 @@ def _extract_prompt_from_transcript(transcript_path_raw: Any) -> str:
 def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
     import urllib.parse
 
-    for key in ("cwd", "workspacePath", "workspace_path"):
+    for key in ("cwd", "workingDirectory", "working_directory", "workspacePath", "workspace_path"):
         val = str(data.get(key) or "").strip()
         if val:
             p = Path(val).expanduser()
             if p.is_dir():
                 return p.resolve()
+    for list_key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"):
+        vals = data.get(list_key)
+        if isinstance(vals, list):
+            for raw in vals:
+                val = str(raw or "").strip()
+                if val:
+                    p = Path(val).expanduser()
+                    if p.is_dir():
+                        return p.resolve()
     uris = data.get("workspaceUris") or data.get("workspace_uris")
     if isinstance(uris, list):
         for raw in uris:
@@ -2737,21 +2759,25 @@ def handle_pre_invocation(
         needs_runtime = bool(decision.get("needs_runtime_brief"))
         has_local_evidence = bool(ctx_sections)
         if route == "hybrid_pack" and not has_local_evidence and not needs_runtime:
-            _log_route(
-                "tools",
-                f"{reason}:no_local_evidence",
-                target_model,
-                False,
-                inv_num,
-                router_source=router_src,
-                router_model=router_mdl,
-                helper_error=helper_err,
-                web_model=target_model,
-                outcome="hybrid_no_evidence_tools",
-                router_ms=router_ms,
-                relay_target=target_rid,
-            )
-            return {}
+            if not decision.get("target_hints") or is_meta_audit:
+                route = "web_relay"
+                needs_runtime = True
+            else:
+                _log_route(
+                    "tools",
+                    f"{reason}:no_local_evidence",
+                    target_model,
+                    False,
+                    inv_num,
+                    router_source=router_src,
+                    router_model=router_mdl,
+                    helper_error=helper_err,
+                    web_model=target_model,
+                    outcome="hybrid_no_evidence_tools",
+                    router_ms=router_ms,
+                    relay_target=target_rid,
+                )
+                return {}
 
         if route in ("web_relay", "hybrid_pack") and (
             needs_runtime or ctx_sections or policy in ("smart", "aggressive")

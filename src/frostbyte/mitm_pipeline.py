@@ -653,6 +653,25 @@ class MitmPipeline:
                 return
 
             board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
+            eff_ws_raw = str(board.get("workspace_cwd") or w_state.get("active_workspace_cwd") or "").strip()
+            eff_relay_id = ""
+            if eff_ws_raw:
+                eff_relay_id = smart_router.build_collab_relay_id(sid, workspace_cwd=eff_ws_raw)
+            else:
+                active_ws_rid = str(w_state.get("active_workspace_relay_id") or "").strip()
+                if active_ws_rid:
+                    try:
+                        eff_relay_id = web_relay_store.validate_relay_id(active_ws_rid)
+                    except ValueError:
+                        eff_relay_id = ""
+                if not eff_relay_id:
+                    eff_relay_id = smart_router.build_collab_relay_id(sid, workspace_cwd=None)
+            if eff_ws_raw and not str(board.get("workspace_cwd") or "").strip():
+                board = collab_blackboard.update_blackboard(
+                    sid,
+                    {"workspace_cwd": eff_ws_raw, "workspace_relay_id": eff_relay_id},
+                    base_dir=collab_dir,
+                )
             if sig.get("can_consult"):
                 consult_prompt = smart_router.build_stuck_consult_prompt(
                     stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
@@ -674,28 +693,26 @@ class MitmPipeline:
                     },
                     base_dir=collab_dir,
                 )
-                smart_router.trigger_collab_job_thread(
-                    {
-                        "session_key": sid,
-                        "purpose": "consult",
-                        "prompt": consult_prompt,
-                        "model": model_alias,
-                        "effort": effort,
-                        "relay_id": smart_router.build_collab_relay_id(
-                            sid,
-                            workspace_cwd=board.get("workspace_cwd"),
-                        ),
-                        "max_hops": 2,
-                        "timeout": 75,
-                        "collab_dir": str(collab_dir) if collab_dir else None,
-                        "relay_dir": str(relay_dir) if relay_dir else None,
-                    }
-                )
+                consult_job: dict[str, Any] = {
+                    "session_key": sid,
+                    "purpose": "consult",
+                    "prompt": consult_prompt,
+                    "model": model_alias,
+                    "effort": effort,
+                    "relay_id": eff_relay_id,
+                    "max_hops": 2,
+                    "timeout": 75,
+                    "collab_dir": str(collab_dir) if collab_dir else None,
+                    "relay_dir": str(relay_dir) if relay_dir else None,
+                }
+                if eff_ws_raw:
+                    consult_job["cwd"] = eff_ws_raw
+                smart_router.trigger_collab_job_thread(consult_job)
                 return
 
             # Live 3-Engineer Tek-Tokan: periodic mid-task peer check every 3 routine_tool turns
             now_ts = time.time()
-            ws_raw = str(board.get("workspace_cwd") or "").strip()
+            ws_raw = eff_ws_raw
             ws_path = Path(ws_raw) if ws_raw else None
             turn_kind_now = str(entry.get("turn_kind") or "")
             tools_turns = int(sig.get("tools_turn_count") or 0)
@@ -777,7 +794,7 @@ class MitmPipeline:
                                 "prompt": mid_prompt,
                                 "model": mid_model,
                                 "effort": mid_effort,
-                                "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
+                                "relay_id": eff_relay_id,
                                 "max_hops": 1,
                                 "timeout": 45,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
@@ -851,7 +868,7 @@ class MitmPipeline:
                                 "prompt": rev_prompt,
                                 "model": rev_model,
                                 "effort": rev_effort,
-                                "relay_id": smart_router.build_collab_relay_id(sid, workspace_cwd=ws_path),
+                                "relay_id": eff_relay_id,
                                 "diff_hash": diff_hash,
                                 "max_hops": 3,
                                 "timeout": 110,
