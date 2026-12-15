@@ -3612,10 +3612,14 @@ function renderOutputUsage(d) {
   const wrTurns = allRows.filter(r => r.is_web_relay || r.provider === 'web_relay').length;
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
   const upDrops = Number(outU.upstream_cache_drops || 0);
+  const driftDrops = Number(outU.replica_drift_drops || 0);
   const localDrops = Number(outU.local_cache_drops || 0);
   const ttlExpiredCount = Number(outU.ttl_expired_turns || 0);
+  const upLabel = driftDrops > 0
+    ? `${fmtNum(upDrops)} upstream (${fmtNum(driftDrops)} drift)`
+    : `${fmtNum(upDrops)} upstream`;
   const dropBreakdown = upDrops > 0 || localDrops > 0
-    ? ` (${fmtNum(upDrops)} upstream/${fmtNum(localDrops)} local)`
+    ? ` (${upLabel}/${fmtNum(localDrops)} local)`
     : '';
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
@@ -3665,7 +3669,9 @@ function renderOutputUsage(d) {
       }
       if (r.cache_drop) {
         const cdReason = String(r.cache_drop_reason || '').trim();
-        if (cdReason === 'upstream_eviction') {
+        if (cdReason === 'upstream_replica_drift') {
+          turnPill += ' <span class="pill amber" title="Upstream multi-replica Pool-B drift (request prefix identical, Pool-A cache preserved)">cache drop · replica drift</span>';
+        } else if (cdReason === 'upstream_eviction') {
           turnPill += ' <span class="pill amber" title="Upstream server cache eviction / replica miss (request prefix verified identical)">cache drop · upstream</span>';
         } else {
           const cdTitle = cdReason ? `Cache drop reason: ${cdReason}` : 'Cache drop';

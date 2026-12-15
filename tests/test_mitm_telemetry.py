@@ -2556,6 +2556,109 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             # Persisted session_cache_tracks ensures cache_drop_reason is diagnosed (never null)
             self.assertEqual(res2.usage_entry["cache_drop_reason"], "upstream_eviction")
 
+    def test_upstream_replica_drift_preserves_peak_and_tracks_conn(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon = MitmPipeline(mitm_dir=mitm_dir)
+            addon.auto_compact = False
+            contents = [
+                {"role": "user", "parts": [{"text": "hello " * 20}]},
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "step 1"}]},
+            ]
+            hdrs = {"authorization": "Bearer tok-1"}
+
+            def _send(cur_contents: list[dict], *, prompt_tok: int, cached_tok: int, conn_id: str, peer: str):
+                req = asyncio.run(
+                    addon.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        headers=hdrs,
+                        raw_text=json.dumps({
+                            "model": "gemini-4-hydrogen",
+                            "project": "p1",
+                            "request": {"contents": cur_contents},
+                        }),
+                    )
+                )
+                req.metadata["frostbyte_conn"] = {
+                    "server_conn_id": conn_id,
+                    "server_peer": peer,
+                    "server_alpn": "h2",
+                }
+                res = addon.process_response(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    status_code=200,
+                    headers={"content-type": "application/json"},
+                    raw_content=json.dumps(
+                        {"response": {"usageMetadata": {"promptTokenCount": prompt_tok, "cachedContentTokenCount": cached_tok}}}
+                    ).encode("utf-8"),
+                    metadata=req.metadata,
+                )
+                return req, res
+
+            # Turn 1: Pool A warm (60,406 prompt tokens)
+            _, r1 = _send(contents, prompt_tok=60_406, cached_tok=58_000, conn_id="connA", peer="142.250.1.1:443")
+            self.assertIsNone(r1.usage_entry["cache_drop_reason"])
+
+            # Turn 2: Pool B cold miss (0 cached) on new connection -> upstream_eviction + conn_changed=True
+            contents = contents + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "step 2"}]}]
+            _, r2 = _send(contents, prompt_tok=64_000, cached_tok=0, conn_id="connB", peer="142.250.1.2:443")
+            self.assertEqual(r2.usage_entry["cache_drop_reason"], "upstream_eviction")
+            self.assertTrue(r2.usage_entry["conn_changed"])
+            self.assertEqual(r2.usage_entry["server_conn_id"], "connB")
+            self.assertEqual(r2.usage_entry["server_alpn"], "h2")
+
+            # Turn 3: Back to Pool A (132,357 -> 129,138 cached)
+            contents = contents + [{"role": "model", "parts": [{"text": "ok2"}]}, {"role": "user", "parts": [{"text": "step 3"}]}]
+            _, r3 = _send(contents, prompt_tok=132_357, cached_tok=129_138, conn_id="connA", peer="142.250.1.1:443")
+            self.assertIsNone(r3.usage_entry["cache_drop_reason"])
+
+            # Turn 4: Pool B returns stale snapshot matching Turn 1 (60,406 - 2 = 60,404) -> upstream_replica_drift
+            contents = contents + [{"role": "model", "parts": [{"text": "ok3"}]}, {"role": "user", "parts": [{"text": "step 4"}]}]
+            _, r4 = _send(contents, prompt_tok=133_632, cached_tok=60_404, conn_id="connB", peer="142.250.1.2:443")
+            self.assertEqual(r4.usage_entry["cache_drop_reason"], "upstream_replica_drift")
+
+            # Turn 5: Peak baseline (129,138) was preserved across Pool-B drift so a drop to 0 is still caught
+            contents = contents + [{"role": "model", "parts": [{"text": "ok4"}]}, {"role": "user", "parts": [{"text": "step 5"}]}]
+            _, r5 = _send(contents, prompt_tok=135_000, cached_tok=0, conn_id="connB", peer="142.250.1.2:443")
+            self.assertEqual(r5.usage_entry["cache_drop_reason"], "upstream_eviction")
+            dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("reason=upstream_replica_drift", dbg)
+            self.assertIn("server_conn=connB", dbg)
+            self.assertIn("alpn=h2", dbg)
+
+            # Without frostbyte_conn, server_alpn is recorded as None
+            req_no_conn = asyncio.run(
+                addon.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers=hdrs,
+                    raw_text=json.dumps({
+                        "model": "gemini-4-hydrogen",
+                        "project": "p1",
+                        "request": {"contents": contents},
+                    }),
+                )
+            )
+            res_no_conn = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps(
+                    {"response": {"usageMetadata": {"promptTokenCount": 135_100, "cachedContentTokenCount": 130_000}}}
+                ).encode("utf-8"),
+                metadata=req_no_conn.metadata,
+            )
+            self.assertIsNone(res_no_conn.usage_entry["server_alpn"])
+
 
 if __name__ == "__main__":
     unittest.main()

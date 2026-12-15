@@ -2027,6 +2027,13 @@ def test_list_tasks_throttles_orphan_reap_and_orders_by_mtime(
     assert reaped == 2
     assert web_relay_store.load_task(t_old["task_id"], base_dir=tmp_path)["status"] == "failed"
 
+    # Terminal tasks are cached in _TERMINAL_REAP_SEEN so a subsequent reap returns 0 cleanly
+    assert orig_reap(max_age_seconds=0.0, base_dir=tmp_path) == 0
+    # Re-opening / updating a task to running invalidates _TERMINAL_REAP_SEEN for that task
+    web_relay_store.update_task(t_old["task_id"], {"status": "running"}, base_dir=tmp_path)
+    assert orig_reap(max_age_seconds=0.0, base_dir=tmp_path) == 1
+    assert web_relay_store.load_task(t_old["task_id"], base_dir=tmp_path)["status"] == "failed"
+
 
 def test_run_stream_with_disconnect_retry_propagates_max_total_timeout(
     monkeypatch: Any,

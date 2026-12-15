@@ -1845,6 +1845,39 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(m2["mitm"]["output_usage"]["upstream_cache_drops"], 2)
             self.assertEqual(m2["mitm"]["output_usage"]["local_cache_drops"], 2)
 
+    def test_upstream_replica_drift_and_peak_baseline_preservation(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.dashboard import collect_metrics, render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = Config(data_dir=base)
+            mitm_dir = base / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Turn 1: Pool A warm (60,406 prompt tokens)
+                {"ts": "2026-12-15T13:57:49Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 60_406, "cached_tokens": 56_188},
+                # Turn 2: Pool A climbs to 129,138 cached
+                {"ts": "2026-12-15T14:02:26Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 132_357, "cached_tokens": 129_138},
+                # Turn 3: Pool B returns stale snapshot (60,404 == 60,406 - 2), logged as upstream_eviction -> reclassified to upstream_replica_drift
+                {"ts": "2026-12-15T14:02:32Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 133_632, "cached_tokens": 60_404, "cache_drop_reason": "upstream_eviction"},
+                # Turn 4: Subsequent miss (0) after Pool-B drift still detects drop against preserved Pool-A peak (129,138)
+                {"ts": "2026-12-15T14:02:36Z", "model": "gemini-4-hydrogen", "session_id": "s1", "prompt_tokens": 134_000, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction"},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["cache_drops"], 2)
+            self.assertEqual(out_u["upstream_cache_drops"], 2)
+            self.assertEqual(out_u["replica_drift_drops"], 1)
+            self.assertEqual(out_u["local_cache_drops"], 0)
+            by_ts = {r["ts"]: r for r in out_u["recent"]}
+            self.assertEqual(by_ts["2026-12-15T14:02:32Z"]["cache_drop_reason"], "upstream_replica_drift")
+            self.assertTrue(by_ts["2026-12-15T14:02:32Z"]["replica_drift"])
+            html = render_dashboard_html()
+            self.assertIn("upstream_replica_drift", html)
+            self.assertIn("replica_drift_drops", html)
+
 
 if __name__ == "__main__":
     unittest.main()

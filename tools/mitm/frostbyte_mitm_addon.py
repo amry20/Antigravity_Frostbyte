@@ -75,9 +75,35 @@ class FrostByteMitmAddon:
             flow.metadata["frostbyte_sse"] = collector
             flow.response.stream = collector.feed
 
+    @staticmethod
+    def _conn_telemetry(flow: http.HTTPFlow) -> dict[str, Any]:
+        info: dict[str, Any] = {}
+        sc = getattr(flow, "server_conn", None)
+        if sc is not None:
+            sc_id = str(getattr(sc, "id", "") or "").strip()
+            if sc_id:
+                info["server_conn_id"] = sc_id[:12]
+            pn = getattr(sc, "peername", None) or getattr(sc, "address", None)
+            if isinstance(pn, (tuple, list)) and len(pn) >= 2:
+                info["server_peer"] = f"{pn[0]}:{pn[1]}"
+            alpn = getattr(sc, "alpn", None)
+            if isinstance(alpn, (bytes, bytearray)) and alpn:
+                info["server_alpn"] = alpn.decode("ascii", errors="replace")
+            elif isinstance(alpn, str) and alpn:
+                info["server_alpn"] = alpn
+        cc = getattr(flow, "client_conn", None)
+        if cc is not None:
+            cc_id = str(getattr(cc, "id", "") or "").strip()
+            if cc_id:
+                info["client_conn_id"] = cc_id[:12]
+        return info
+
     def response(self, flow: http.HTTPFlow) -> None:
         if flow.response is None or flow.metadata.get("frostbyte_short_circuited"):
             return
+        conn_info = self._conn_telemetry(flow)
+        if conn_info:
+            flow.metadata["frostbyte_conn"] = conn_info
         get_resp_text = getattr(flow.response, "get_text", None)
         outcome = self.pipeline.process_response(
             host=flow.request.pretty_host,
@@ -95,6 +121,9 @@ class FrostByteMitmAddon:
     def error(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("frostbyte_short_circuited"):
             return
+        conn_info = self._conn_telemetry(flow)
+        if conn_info:
+            flow.metadata["frostbyte_conn"] = conn_info
         err_obj = getattr(flow, "error", None)
         err_msg = str(getattr(err_obj, "msg", "") or err_obj or "upstream_error")
         resp = getattr(flow, "response", None)

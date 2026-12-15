@@ -26,6 +26,7 @@ from .plugin_installer import default_plugin_target_dir, validate_plugin_dir
 from .prompt_inspector import load_codex_prompt_catalog, load_prompt_catalog
 from .quota_tracker import (
     CODEX_QUOTA_HISTORY_FILENAME,
+    QUOTA_HISTORY_FILENAME,
     is_quota_stale,
     load_codex_quota_auth,
     load_codex_quota_history,
@@ -73,10 +74,13 @@ _JSON_KEY_COUNT_CACHE: dict[Path, tuple[int, int, int]] = {}
 _CLI_METRICS_CACHE: dict[Path, tuple[int, int, dict[str, Any], list[dict[str, Any]]]] = {}
 _MITM_LEDGER_AGG_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 _USAGE_AGG_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+_QUOTA_HIST_CACHE: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
+_PLUGIN_SYNC_CACHE: dict[Path, tuple[float, int, bool, list[str]]] = {}
+_PLUGIN_SYNC_TTL_SECONDS = 10.0
 
 
-def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, int]:
-    """Stat-cached incremental JSONL reader returning (rows, size, mtime_ns, generation)."""
+def _read_jsonl_with_sig_view(path: Path) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Stat-cached incremental JSONL reader returning internal list view (do not mutate!)."""
     try:
         resolved = path.resolve()
         st = resolved.stat()
@@ -89,7 +93,7 @@ def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, in
         if cached is not None:
             c_size, c_mtime, c_gen, c_rows = cached
             if size == c_size and mtime_ns == c_mtime:
-                return list(c_rows), size, mtime_ns, c_gen
+                return c_rows, size, mtime_ns, c_gen
             if size > c_size and c_size > 0:
                 try:
                     with resolved.open("rb") as fh:
@@ -110,7 +114,7 @@ def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, in
                                     if isinstance(obj, dict):
                                         new_rows.append(obj)
                                 _JSONL_CACHE[resolved] = (size, mtime_ns, c_gen, new_rows)
-                                return list(new_rows), size, mtime_ns, c_gen
+                                return new_rows, size, mtime_ns, c_gen
                 except OSError:
                     pass
             next_gen = c_gen + 1
@@ -119,7 +123,56 @@ def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, in
     rows = _raw_read_jsonl(path, limit=None)
     with _JSONL_CACHE_LOCK:
         _JSONL_CACHE[resolved] = (size, mtime_ns, next_gen, rows)
-    return list(rows), size, mtime_ns, next_gen
+    return rows, size, mtime_ns, next_gen
+
+
+def _read_jsonl_with_sig(path: Path) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Stat-cached incremental JSONL reader returning (rows, size, mtime_ns, generation)."""
+    rows, size, mtime_ns, gen = _read_jsonl_with_sig_view(path)
+    return list(rows), size, mtime_ns, gen
+
+
+def _cached_load_quota_history(m_dir: Path, filename: str) -> list[dict[str, Any]]:
+    qpath = m_dir / filename
+    try:
+        resolved = qpath.resolve()
+        st = resolved.stat()
+        size = int(st.st_size)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    except OSError:
+        return []
+    with _METRICS_CACHE_LOCK:
+        cached = _QUOTA_HIST_CACHE.get(resolved)
+        if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+            return list(cached[2])
+    items = load_quota_history(m_dir, history_filename=filename)
+    with _METRICS_CACHE_LOCK:
+        _QUOTA_HIST_CACHE[resolved] = (size, mtime_ns, list(items))
+    return items
+
+
+def _cached_validate_plugin(plugin_dir: Path) -> tuple[bool, list[str]]:
+    if not plugin_dir.is_dir():
+        return False, ["Not installed"]
+    try:
+        resolved = plugin_dir.resolve()
+        st = resolved.stat()
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    except OSError:
+        return True, validate_plugin_dir(plugin_dir, check_sync=True)
+    now = time.monotonic()
+    with _METRICS_CACHE_LOCK:
+        cached = _PLUGIN_SYNC_CACHE.get(resolved)
+        if (
+            cached is not None
+            and (now - cached[0]) < _PLUGIN_SYNC_TTL_SECONDS
+            and cached[1] == mtime_ns
+        ):
+            return cached[2], list(cached[3])
+    issues = validate_plugin_dir(plugin_dir, check_sync=True)
+    with _METRICS_CACHE_LOCK:
+        _PLUGIN_SYNC_CACHE[resolved] = (now, mtime_ns, True, list(issues))
+    return True, issues
 
 
 def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
@@ -286,6 +339,7 @@ def _empty_provider_bucket() -> dict[str, Any]:
         "main_cache_hit_pct": 0.0,
         "cache_drops": 0,
         "upstream_cache_drops": 0,
+        "replica_drift_drops": 0,
         "local_cache_drops": 0,
         "ttl_expired_turns": 0,
         "models": [],
@@ -302,7 +356,7 @@ def _clone_mitm_agg_state(state: dict[str, Any]) -> dict[str, Any]:
 
 def _collect_mitm_ledger_agg(ledger_path: Path) -> dict[str, Any]:
     """Incrementally aggregate mitm/ledger.jsonl metrics across /api/metrics calls."""
-    events, _, _, gen = _read_jsonl_with_sig(ledger_path)
+    events, _, _, gen = _read_jsonl_with_sig_view(ledger_path)
     total_len = len(events)
     try:
         resolved = ledger_path.resolve()
@@ -422,6 +476,8 @@ def _clone_usage_agg_state(state: dict[str, Any]) -> dict[str, Any]:
         "by_provider": {p: dict(b) for p, b in state["by_provider"].items()},
         "provider_models": {p: set(m) for p, m in state["provider_models"].items()},
         "prev_main_cached_by_sess": dict(state["prev_main_cached_by_sess"]),
+        "prev_main_peak_cached_by_sess": dict(state["prev_main_peak_cached_by_sess"]),
+        "seen_main_pts_by_sess": {k: deque(v, maxlen=16) for k, v in state["seen_main_pts_by_sess"].items()},
         "prev_main_cb_by_sess": dict(state["prev_main_cb_by_sess"]),
         "prev_main_ts_by_sess": dict(state["prev_main_ts_by_sess"]),
         "recent": deque(state["recent"], maxlen=40),
@@ -430,7 +486,7 @@ def _clone_usage_agg_state(state: dict[str, Any]) -> dict[str, Any]:
 
 def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
     """Incrementally aggregate mitm/usage.jsonl metrics across /api/metrics calls."""
-    usage_events, _, _, gen = _read_jsonl_with_sig(usage_path)
+    usage_events, _, _, gen = _read_jsonl_with_sig_view(usage_path)
     total_len = len(usage_events)
     try:
         resolved = usage_path.resolve()
@@ -472,6 +528,7 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             "helper_turns": 0,
             "cache_drops": 0,
             "upstream_cache_drops": 0,
+            "replica_drift_drops": 0,
             "ttl_expired_turns": 0,
             "high_thought_turns": 0,
             "upstream_errors": 0,
@@ -484,6 +541,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             },
             "provider_models": {"gemini": set(), "codex": set()},
             "prev_main_cached_by_sess": {},
+            "prev_main_peak_cached_by_sess": {},
+            "seen_main_pts_by_sess": {},
             "prev_main_cb_by_sess": {},
             "prev_main_ts_by_sess": {},
             "recent": deque(maxlen=40),
@@ -493,6 +552,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
     by_prov = state["by_provider"]
     provider_models = state["provider_models"]
     prev_main_cached_by_sess = state["prev_main_cached_by_sess"]
+    prev_main_peak_cached_by_sess = state["prev_main_peak_cached_by_sess"]
+    seen_main_pts_by_sess = state["seen_main_pts_by_sess"]
     prev_main_cb_by_sess = state["prev_main_cb_by_sess"]
     prev_main_ts_by_sess = state["prev_main_ts_by_sess"]
     recent_q: deque[dict[str, Any]] = state["recent"]
@@ -529,12 +590,14 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         else:
             sess_id = "_default"
         prev_main_cached = prev_main_cached_by_sess.get(sess_id, 0)
+        prev_main_peak_cached = prev_main_peak_cached_by_sess.get(sess_id, 0)
+        effective_prev_cached = max(prev_main_cached, prev_main_peak_cached)
         prev_main_compact_boundary = prev_main_cb_by_sess.get(sess_id, 0)
         cb = int(ev.get("compact_boundary") or 0)
         is_epoch_reset = bool(ev.get("compact_new_epoch")) or (
             cb > 0 and cb != prev_main_compact_boundary
         )
-        prompt_shrank = prev_main_cached >= 10_000 and pt > 0 and pt < int(prev_main_cached * 0.7)
+        prompt_shrank = effective_prev_cached >= 10_000 and pt > 0 and pt < int(effective_prev_cached * 0.7)
         baseline_reset = is_epoch_reset or prompt_shrank
         ev_ts = _parse_iso_ts(ev.get("ts"))
         raw_idle = ev.get("idle_sec")
@@ -561,8 +624,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             and status_code == 200
             and pt > 0
             and (not baseline_reset)
-            and prev_main_cached >= 10_000
-            and ct < int(prev_main_cached * 0.7)
+            and effective_prev_cached >= 10_000
+            and ct < int(effective_prev_cached * 0.7)
         )
         ttl_expired = (
             raw_cache_drop
@@ -573,6 +636,18 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         cache_drop = raw_cache_drop and (not ttl_expired)
         high_thoughts = th > max(300, cand * 2)
         drop_reason = str(ev.get("cache_drop_reason") or "").strip()
+        seen_pts = seen_main_pts_by_sess.get(sess_id)
+        if (
+            cache_drop
+            and drop_reason == "upstream_eviction"
+            and ct > 0
+            and seen_pts
+            and any(ep >= 10_000 and abs(ep - ct) <= 16 for ep in seen_pts)
+        ):
+            effective_drop_reason = "upstream_replica_drift"
+        else:
+            effective_drop_reason = drop_reason
+        is_upstream_drop = effective_drop_reason in ("upstream_eviction", "upstream_replica_drift")
 
         state["u_prompt"] += pt
         state["u_cached"] += ct
@@ -589,8 +664,10 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             state["ttl_expired_turns"] += 1
         if cache_drop:
             state["cache_drops"] += 1
-            if drop_reason == "upstream_eviction":
+            if is_upstream_drop:
                 state["upstream_cache_drops"] += 1
+            if effective_drop_reason == "upstream_replica_drift":
+                state["replica_drift_drops"] += 1
         if high_thoughts:
             state["high_thought_turns"] += 1
         sc = int(ev.get("stripped_count", 0))
@@ -615,8 +692,10 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             pb["ttl_expired_turns"] += 1
         if cache_drop:
             pb["cache_drops"] += 1
-            if drop_reason == "upstream_eviction":
+            if is_upstream_drop:
                 pb["upstream_cache_drops"] += 1
+            if effective_drop_reason == "upstream_replica_drift":
+                pb["replica_drift_drops"] += 1
         mdl_name = str(ev.get("model", "")).removeprefix("models/").strip()
         if mdl_name:
             provider_models[prov].add(mdl_name)
@@ -638,8 +717,22 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             state["m_output"] += out_tok
             if cb > 0:
                 prev_main_cb_by_sess[sess_id] = cb
-            if baseline_reset or ct > 0:
+            if baseline_reset or ttl_expired or (cache_drop and not is_upstream_drop):
                 prev_main_cached_by_sess[sess_id] = ct
+                prev_main_peak_cached_by_sess[sess_id] = ct
+            elif cache_drop and is_upstream_drop:
+                if ct > 0:
+                    prev_main_cached_by_sess[sess_id] = ct
+            else:
+                prev_main_cached_by_sess[sess_id] = ct
+                prev_main_peak_cached_by_sess[sess_id] = max(prev_main_peak_cached, ct)
+            if pt > 0:
+                pts_q = seen_main_pts_by_sess.get(sess_id)
+                if pts_q is None:
+                    pts_q = deque(maxlen=16)
+                    seen_main_pts_by_sess[sess_id] = pts_q
+                if not pts_q or pts_q[-1] != pt:
+                    pts_q.append(pt)
             if ev_ts is not None:
                 prev_main_ts_by_sess[sess_id] = ev_ts
 
@@ -651,6 +744,8 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
                 "is_helper": helper,
                 "is_checkpoint": is_checkpoint,
                 "cache_drop": cache_drop,
+                "cache_drop_reason": effective_drop_reason or ev.get("cache_drop_reason"),
+                "replica_drift": effective_drop_reason == "upstream_replica_drift",
                 "ttl_expired": ttl_expired,
                 "idle_sec": round(idle_sec, 1) if idle_sec is not None else None,
                 "high_thoughts": high_thoughts,
@@ -731,6 +826,7 @@ def collect_metrics(
     helper_turns = usage_agg["helper_turns"]
     cache_drops = usage_agg["cache_drops"]
     upstream_cache_drops = usage_agg["upstream_cache_drops"]
+    replica_drift_drops = usage_agg["replica_drift_drops"]
     ttl_expired_turns = usage_agg["ttl_expired_turns"]
     high_thought_turns = usage_agg["high_thought_turns"]
     upstream_errors = usage_agg["upstream_errors"]
@@ -760,6 +856,7 @@ def collect_metrics(
             "main_uncached_tokens",
             "cache_drops",
             "upstream_cache_drops",
+            "replica_drift_drops",
             "ttl_expired_turns",
         ):
             merged_b[fld] = ub[fld]
@@ -771,14 +868,14 @@ def collect_metrics(
     if not (m_dir / "quota_history.jsonl").is_file():
         from .quota_tracker import record_quota_history
         record_quota_history(m_dir, quota_state)
-    quota_history = summarize_quota_history(load_quota_history(m_dir), quota_state)
+    quota_history = summarize_quota_history(_cached_load_quota_history(m_dir, QUOTA_HISTORY_FILENAME), quota_state)
     quota_auth = load_quota_auth(m_dir)
     quota_refresh_available = bool(quota_auth.get("host") and quota_auth.get("authorization"))
 
     codex_quota_state = load_codex_quota_state(m_dir)
     if not (m_dir / CODEX_QUOTA_HISTORY_FILENAME).is_file():
         record_codex_quota_history(m_dir, codex_quota_state)
-    codex_quota_history = summarize_quota_history(load_codex_quota_history(m_dir), codex_quota_state)
+    codex_quota_history = summarize_quota_history(_cached_load_quota_history(m_dir, CODEX_QUOTA_HISTORY_FILENAME), codex_quota_state)
     codex_quota_auth = load_codex_quota_auth(m_dir)
     codex_quota_refresh_available = bool(codex_quota_auth.get("authorization") or codex_quota_auth.get("cookie"))
 
@@ -790,8 +887,7 @@ def collect_metrics(
         frozen_count += _count_json_dict_keys(m_dir / store_name)
 
     plugin_dir = default_plugin_target_dir()
-    plugin_installed = plugin_dir.is_dir()
-    plugin_issues = validate_plugin_dir(plugin_dir, check_sync=True) if plugin_installed else ["Not installed"]
+    plugin_installed, plugin_issues = _cached_validate_plugin(plugin_dir)
 
     for prov, pb in by_provider.items():
         csaved = max(
@@ -888,6 +984,7 @@ def collect_metrics(
                 "helper_turns": helper_turns,
                 "cache_drops": cache_drops,
                 "upstream_cache_drops": upstream_cache_drops,
+                "replica_drift_drops": replica_drift_drops,
                 "local_cache_drops": max(0, cache_drops - upstream_cache_drops),
                 "ttl_expired_turns": ttl_expired_turns,
                 "high_thought_turns": high_thought_turns,

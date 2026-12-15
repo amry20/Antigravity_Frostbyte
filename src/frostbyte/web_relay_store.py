@@ -1350,6 +1350,7 @@ def create_task(
     }
     with file_flock(lpath):
         _write_json_unlocked(tpath, record)
+    _mark_terminal_task_cache(tpath.parent, tid, None)
     return record
 
 
@@ -1373,12 +1374,30 @@ def update_task(
         cur.update(updates)
         cur["updated_at"] = _utc_now_iso()
         _write_json_unlocked(tpath, cur)
+        _mark_terminal_task_cache(tpath.parent, task_id, None)
         return cur
 
 
 _ORPHAN_REAP_COOLDOWN_SECONDS = 60.0
 _LAST_ORPHAN_REAP_LOCK = threading.Lock()
 _LAST_ORPHAN_REAP_TS: dict[Path, float] = {}
+_TERMINAL_REAP_LOCK = threading.Lock()
+_TERMINAL_REAP_SEEN: dict[Path, dict[str, float]] = {}
+
+
+def _mark_terminal_task_cache(tdir: Path, tid: str, mtime: float | None) -> None:
+    with _TERMINAL_REAP_LOCK:
+        bucket = _TERMINAL_REAP_SEEN.get(tdir)
+        if mtime is None:
+            if bucket is not None:
+                bucket.pop(tid, None)
+            return
+        if bucket is None:
+            bucket = {}
+            _TERMINAL_REAP_SEEN[tdir] = bucket
+        if len(bucket) > 4096:
+            bucket.clear()
+        bucket[tid] = mtime
 
 
 def _has_live_task_thread(task_id: str) -> bool:
@@ -1441,16 +1460,26 @@ def reap_orphaned_running_tasks(
     tdir = tasks_dir_path(base_dir)
     now = time.time()
     reaped = 0
-    for tid, _p, mtime in _iter_task_entries(tdir):
+    with _TERMINAL_REAP_LOCK:
+        seen_terminal = dict(_TERMINAL_REAP_SEEN.get(tdir) or {})
+    new_terminal: dict[str, float] = {}
+    for tid, tpath, mtime in _iter_task_entries(tdir):
         if _has_live_task_thread(tid):
+            continue
+        if seen_terminal.get(tid) == mtime:
             continue
         if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
             continue
         try:
-            tpath, lpath = _task_paths(tid, base_dir)
+            peek = _read_json_unlocked(tpath)
+            if not peek or peek.get("status") != "running":
+                new_terminal[tid] = mtime
+                continue
+            lpath = tdir / f".{tid}.lock"
             with file_flock(lpath):
                 data = _read_json_unlocked(tpath)
                 if not data or data.get("status") != "running":
+                    new_terminal[tid] = mtime
                     continue
                 now_iso = _utc_now_iso()
                 data["status"] = "failed"
@@ -1463,6 +1492,12 @@ def reap_orphaned_running_tasks(
                 reaped += 1
         except OSError:
             continue
+    if new_terminal:
+        with _TERMINAL_REAP_LOCK:
+            bucket = _TERMINAL_REAP_SEEN.setdefault(tdir, {})
+            if len(bucket) > 4096:
+                bucket.clear()
+            bucket.update(new_terminal)
     return reaped
 
 

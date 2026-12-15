@@ -2883,6 +2883,32 @@ class MitmPipeline:
                     prev_snap = tracks.pop(old_root)
                     break
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
+            prev_peak_ct = int(prev_snap.get("peak_cached_tokens") or 0) if prev_snap is not None else 0
+            prev_peak_at = prev_snap.get("peak_updated_at") if prev_snap is not None else None
+            now_wall_drop = time.time()
+            if (
+                prev_peak_ct > prev_ct
+                and (
+                    not isinstance(prev_peak_at, (int, float))
+                    or prev_peak_at <= 0
+                    or (now_wall_drop - float(prev_peak_at)) < cache_ttl_sec
+                )
+            ):
+                prev_ct_eff = prev_peak_ct
+            else:
+                prev_ct_eff = prev_ct
+            prev_recent_pts = [
+                int(x)
+                for x in (prev_snap.get("recent_prompt_tokens") or [])
+                if isinstance(x, (int, float)) and int(x) > 0
+            ][-16:] if prev_snap is not None else []
+            conn_info = meta.get("frostbyte_conn") if isinstance(meta.get("frostbyte_conn"), dict) else {}
+            curr_server_conn_id = str(conn_info.get("server_conn_id") or "")
+            curr_server_peer = str(conn_info.get("server_peer") or "")
+            prev_server_conn_id = str(prev_snap.get("server_conn_id") or "") if prev_snap is not None else ""
+            conn_changed = bool(curr_server_conn_id and prev_server_conn_id and curr_server_conn_id != prev_server_conn_id)
+            prev_server_alpn = str(prev_snap.get("server_alpn") or "") if (prev_snap is not None and not conn_changed) else ""
+            curr_server_alpn = str(conn_info.get("server_alpn") or "") or prev_server_alpn
             prev_meta_parts = (
                 prev_snap.get("req_meta_parts")
                 if prev_snap is not None and isinstance(prev_snap.get("req_meta_parts"), dict)
@@ -2895,8 +2921,8 @@ class MitmPipeline:
             )
             if (
                 prev_snap is not None
-                and prev_ct > 0
-                and (curr_ct == 0 or (prev_ct >= 10_000 and curr_ct < int(prev_ct * 0.7)))
+                and prev_ct_eff > 0
+                and (curr_ct == 0 or (prev_ct_eff >= 10_000 and curr_ct < int(prev_ct_eff * 0.7)))
                 and (idle_sec is None or float(idle_sec) < cache_ttl_sec)
             ):
                 if req_meta.get("sys_hash") != prev_snap.get("sys_hash"):
@@ -2979,23 +3005,51 @@ class MitmPipeline:
                                 else:
                                     cache_drop_reason = f"msg[{wire_mismatch_idx}]_keyorder_changed"
                             else:
-                                cache_drop_reason = "upstream_eviction"
+                                if curr_ct > 0 and any(
+                                    ep >= 10_000 and abs(ep - curr_ct) <= 16
+                                    for ep in prev_recent_pts
+                                ):
+                                    cache_drop_reason = "upstream_replica_drift"
+                                else:
+                                    cache_drop_reason = "upstream_eviction"
                 self._debug_req(
                     method,
                     host,
                     path,
                     f"CACHE-DROP-DIFF sess={req_meta.get('session_id') or '-'} "
-                    f"reason={cache_drop_reason} prev_ct={prev_ct} curr_ct={curr_ct} "
+                    f"reason={cache_drop_reason} prev_ct={prev_ct_eff} curr_ct={curr_ct} "
                     f"pt={usage.get('prompt_tokens')} idle={idle_sec} "
-                    f"wire_identical={cache_drop_reason == 'upstream_eviction'}"
+                    f"wire_identical={cache_drop_reason in ('upstream_eviction', 'upstream_replica_drift')}"
+                    + (f" server_conn={curr_server_conn_id}" if curr_server_conn_id else "")
+                    + (f" peer={curr_server_peer}" if curr_server_peer else "")
+                    + (f" alpn={curr_server_alpn}" if curr_server_alpn else "")
+                    + (f" conn_changed={conn_changed}" if curr_server_conn_id and prev_server_conn_id else "")
                     + (f" meta_changed={','.join(meta_changed[:4])}" if meta_changed else ""),
                 )
+            curr_pt_val = int(usage.get("prompt_tokens") or 0)
+            if curr_pt_val > 0 and (not prev_recent_pts or prev_recent_pts[-1] != curr_pt_val):
+                prev_recent_pts.append(curr_pt_val)
+            next_recent_pts = prev_recent_pts[-16:]
+            is_upstream_drop_r = cache_drop_reason in ("upstream_eviction", "upstream_replica_drift")
+            if is_upstream_drop_r:
+                next_peak_ct = prev_ct_eff
+                next_peak_at = (
+                    float(prev_peak_at)
+                    if isinstance(prev_peak_at, (int, float)) and prev_peak_at > 0
+                    else now_wall_drop
+                )
+            elif cache_drop_reason or lane_rewritten:
+                next_peak_ct = curr_ct
+                next_peak_at = now_wall_drop
+            else:
+                next_peak_ct = max(curr_ct, prev_ct_eff)
+                next_peak_at = now_wall_drop
             new_snap = {
                 "sys_hash": req_meta.get("sys_hash"),
                 "tools_hash": req_meta.get("tools_hash"),
                 "gen_hash": req_meta.get("gen_hash"),
                 "context_config_hash": req_meta.get("context_config_hash"),
-                "updated_at": time.time(),
+                "updated_at": now_wall_drop,
                 "compact_boundary": req_meta.get("compact_boundary"),
                 "req_meta_hash": req_meta.get("req_meta_hash"),
                 "req_meta_parts": dict(req_meta.get("req_meta_parts") or {}),
@@ -3005,6 +3059,12 @@ class MitmPipeline:
                 "msg_hashes": curr_hashes,
                 "wire_msg_hashes": list(req_meta.get("wire_msg_hashes") or []),
                 "cached_tokens": curr_ct,
+                "peak_cached_tokens": next_peak_ct,
+                "peak_updated_at": next_peak_at,
+                "recent_prompt_tokens": next_recent_pts,
+                "server_conn_id": curr_server_conn_id or prev_server_conn_id,
+                "server_peer": curr_server_peer or (str(prev_snap.get("server_peer") or "") if prev_snap else ""),
+                "server_alpn": curr_server_alpn,
             }
             tracks[lane_root] = new_snap
             tracks.move_to_end(lane_root)
@@ -3059,6 +3119,17 @@ class MitmPipeline:
             "has_thought_parts": usage["has_thought_parts"],
             "response_bytes": usage["response_bytes"],
         }
+        conn_meta = meta.get("frostbyte_conn") if isinstance(meta.get("frostbyte_conn"), dict) else {}
+        alpn_val = str(conn_meta.get("server_alpn") or "")
+        if not alpn_val and conn_meta.get("server_conn_id") and "curr_server_alpn" in locals():
+            alpn_val = curr_server_alpn
+        entry["server_alpn"] = alpn_val or None
+        if conn_meta.get("server_conn_id"):
+            entry["server_conn_id"] = str(conn_meta["server_conn_id"])
+            if conn_meta.get("server_peer"):
+                entry["server_peer"] = str(conn_meta["server_peer"])
+            if status_code == 200 and req_meta.get("session_key") and "conn_changed" in locals():
+                entry["conn_changed"] = bool(conn_changed)
         self.server_intel.observe_content_response(
             host=host,
             path=path,
@@ -3180,6 +3251,14 @@ class MitmPipeline:
             "has_thought_parts": usage["has_thought_parts"],
             "response_bytes": usage["response_bytes"],
         }
+        conn_meta = meta.get("frostbyte_conn") if isinstance(meta.get("frostbyte_conn"), dict) else {}
+        entry["server_alpn"] = str(conn_meta.get("server_alpn") or "") or None
+        if conn_meta.get("server_conn_id"):
+            entry["server_conn_id"] = str(conn_meta["server_conn_id"])
+            if conn_meta.get("server_peer"):
+                entry["server_peer"] = str(conn_meta["server_peer"])
+            if status_code == 200 and req_meta.get("session_key") and "conn_changed" in locals():
+                entry["conn_changed"] = bool(conn_changed)
         self._record_usage(entry)
         self._maybe_trigger_collab_watchdog(entry)
         self._debug_req(
