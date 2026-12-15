@@ -91,7 +91,8 @@ def read_slices(
             end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
         except (TypeError, ValueError):
             end_line = start_line + 120
-        if raw_sid is not None and not raw_path:
+        disk_path = _resolve_path(raw_path, root) if raw_path else None
+        if raw_sid is not None and (disk_path is None or not disk_path.is_file()):
             try:
                 sid = int(raw_sid)
                 if sid <= 0:
@@ -117,7 +118,7 @@ def read_slices(
                         f"{body}\n"
                     )
         else:
-            path = _resolve_path(raw_path, root)
+            path = disk_path if disk_path is not None else _resolve_path(raw_path, root)
             if not path.is_file():
                 block = f"### {raw_path}\n[error: file not found]\n"
             elif symbol_query:

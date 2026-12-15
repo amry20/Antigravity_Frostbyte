@@ -1848,6 +1848,16 @@ _CANNED_GEMINI_ERROR_TEXTS = frozenset(
         "i encountered an error doing what you asked. could you try again?",
         "i seem to be encountering an error. can i try something else for you?",
         "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+        "as a language model, i'm not trained to help with that.",
+        "i'm a text-based ai and can't assist with that.",
+        "i can't help with that.",
+        "sebagai model bahasa, saya tidak dirancang untuk membantu soal itu.",
+        "sebagai model bahasa, saya tidak dapat membantu dengan itu.",
+        "sebagai model bahasa, saya tidak dapat membantu soal itu.",
+        "maaf, saya tidak dapat membantu dengan permintaan ini.",
+        "saya mengalami kesalahan saat melakukan apa yang anda minta. bisakah anda mencoba lagi?",
+        "sepertinya saya mengalami kesalahan. bolehkah saya mencoba sesuatu yang lain untuk anda?",
+        "saya kesulitan memenuhi permintaan anda. bisakah saya membantu hal lain sebagai gantinya?",
     }
 )
 

@@ -2653,8 +2653,6 @@ def handle_pre_invocation(
                 prev_locked
                 and _NEW_ACTION_DIRECTIVE_RE.search(goal_now)
                 and not _READONLY_GOAL_CONSTRAINT_RE.search(goal_now)
-                and not _PURE_APPLY_RE.match(goal_now)
-                and not has_active_audit_plan
             )
             if releases_lock:
                 is_followup_msg = False

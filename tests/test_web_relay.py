@@ -2166,3 +2166,41 @@ def test_cancel_task_marks_running_task_timed_out(tmp_path: Path) -> None:
     assert out["status"] == "timed_out"
     assert out["timed_out"] is True
     assert any("watchdog timeout" in str(e.get("message") or "") for e in out["errors"])
+
+
+def test_indonesian_canned_refusal_triggers_fallback_and_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Indonesian Gemini Web canned refusals must be detected and trigger auto fallback."""
+    refusal = "Sebagai model bahasa, saya tidak dirancang untuk membantu soal itu."
+    assert web_relay_client.is_canned_gemini_error_text(refusal) is True
+    assert web_relay_client.is_canned_gemini_error_text("  " + refusal + "\n") is True
+
+    web_relay_store.save_cookie("__Secure-1PSID=test; SAPISID=test", base_dir=tmp_path)
+    web_relay_store.update_state(
+        {"logged_in": True, "snlm0e": "at1", "cfb2h": "boq_1", "fdrfje": "123", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    inner_canned = json.dumps([None, ["c_id1", "r_id1"], None, None, [["rc_id1", [refusal]]]])
+    raw_canned = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner_canned]]) + "\n"
+    items_canned = web_relay_client.decode_stream_generate_items(raw_canned)
+
+    inner_ok = json.dumps([None, ["c_id1", "r_id2"], None, None, [["rc_id2", ["Jawaban valid setelah fallback"]]]])
+    raw_ok = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner_ok]]) + "\n"
+    items_ok = web_relay_client.decode_stream_generate_items(raw_ok)
+
+    calls = {"n": 0}
+
+    def _fake_sg(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ("200", raw_canned, items_canned, False, "", False)
+        return ("200", raw_ok, items_ok, False, "", False)
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    res = web_relay_client.stream_gemini_turn(
+        prompt="audit", model="pro", relay_id="r-id-canned", timeout=60, base_dir=tmp_path
+    )
+    assert calls["n"] == 2
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Jawaban valid setelah fallback"

@@ -127,6 +127,34 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("10: diag_line_10", out)
         self.assertIn("14: diag_line_14", out)
         self.assertNotIn("diag_line_15", out)
+
+        fallback_res = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "fb_read_slices",
+                    "arguments": {
+                        "requests": [
+                            {
+                                "source_id": idx.source_id,
+                                "path": "missing_label_only.json",
+                                "start_line": 10,
+                                "end_line": 12,
+                            },
+                        ]
+                    },
+                },
+            },
+            self.cfg,
+        )
+        self.assertFalse(fallback_res["result"].get("isError"))
+        fallback_out = fallback_res["result"]["content"][0]["text"]
+        self.assertIn(f"source_id={idx.source_id}", fallback_out)
+        self.assertIn("10: diag_line_10", fallback_out)
+        self.assertIn("12: diag_line_12", fallback_out)
+        self.assertNotIn("file not found", fallback_out)
         self.assertEqual(Config(data_dir=self.root).max_bytes, 8192)
         with unittest.mock.patch.dict("os.environ", {}, clear=False):
             import os

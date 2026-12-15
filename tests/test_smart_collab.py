@@ -5612,6 +5612,53 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(board["executor_plan_vote"], "pending")
             self.assertEqual(board["modified_files"], [])
 
+            # Even with an active audit plan and pure-apply phrasing ("kerjakan semua"),
+            # an explicit execution directive must release prev_locked ("jangan edit file dulu").
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "primary_goal": old_goal,
+                    "goal_summary": old_goal,
+                    "plan_consensus": "approved",
+                    "helper_plan_vote": "agree",
+                    "reviewer_plan_vote": "agree",
+                    "executor_plan_vote": "agree",
+                    "plan_negotiation_round": 1,
+                },
+                base_dir=cdir,
+            )
+            collab_blackboard.set_last_audit_plan(
+                sid,
+                text="FIX_PLAN: patch hook.py",
+                model="pro",
+                task_id="task_p1",
+                purpose="plan",
+                ttl_sec=600.0,
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": "", "FROSTBYTE_WEB_RELAY_DIR": ""},
+                clear=False,
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": sid,
+                        "lastUserInput": "kerjakan semua",
+                        "workspacePath": str(base),
+                        "invocationNum": 0,
+                    },
+                    config=Config(data_dir=base),
+                    relay_base_dir=rdir,
+                )
+            board2 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board2["primary_goal"], "kerjakan semua")
+            self.assertNotIn("jangan edit", board2["primary_goal"])
+            self.assertEqual(board2["plan_consensus"], "approved")
+
     def test_stale_last_exec_summary_cleared_and_guarded_in_brief(self) -> None:
         from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
         from frostbyte.config import Config
