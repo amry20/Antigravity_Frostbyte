@@ -715,6 +715,29 @@ def _debate_str_list(value: Any) -> list[str]:
     return [str(x).strip()[:DEBATE_MAX_FIELD_CHARS] for x in value if str(x).strip()]
 
 
+_DEBATE_ACTOR_ALIASES = {
+    "web_relay_proposer": "web_relay",
+    "web_relay_challenger": "web_relay",
+    "web_relay_reviser": "web_relay",
+    "webrelay": "web_relay",
+    "reviewer": "web_relay",
+    "senior_reviewer": "web_relay",
+    "executor": "main",
+    "main_ide": "main",
+    "lead_engineer": "main",
+    "ide": "main",
+    "fact_checker": "helper",
+    "context_broker": "helper",
+    "helper_model": "helper",
+}
+
+
+def _normalize_debate_actor(raw: Any) -> str:
+    """Map role-echo aliases (e.g. 'web_relay_proposer', 'reviewer') to canonical actors."""
+    a = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return _DEBATE_ACTOR_ALIASES.get(a, a)
+
+
 def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
     src = turn if isinstance(turn, dict) else {}
     evidence: list[dict[str, Any]] = []
@@ -812,7 +835,7 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema": str(src.get("schema") or DEBATE_TURN_SCHEMA).strip(),
         "round": max(0, rnd),
-        "actor": str(src.get("actor") or "").strip().lower(),
+        "actor": _normalize_debate_actor(src.get("actor")),
         "model": str(src.get("model") or "").strip()[:120],
         "stance": str(src.get("stance") or "").strip().lower(),
         "plan_hash": str(src.get("plan_hash") or "").strip()[:64],
@@ -1019,7 +1042,12 @@ def _ground_evidence_ref(ref: str, workspace: Path) -> bool:
 
 
 def compute_debate_quality(board: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any]:
-    """Deterministic per-turn quality signals: evidence grounding, what-if completeness, reasoning substance.
+    """Deterministic quality signals: evidence grounding, what-if completeness, reasoning substance.
+
+    Grounding is cumulative over the evidence supporting the CURRENT plan: the
+    latest propose/revise turn and every turn after it, plus the incoming turn.
+    A fresh propose/revise supersedes older plan evidence. Hallucinated refs in
+    earlier turns therefore cannot be masked by a later clean turn.
 
     Grounding is assessed against the session workspace when available; without a
     resolvable workspace it is marked not assessable and does not block convergence.
@@ -1027,20 +1055,33 @@ def compute_debate_quality(board: dict[str, Any], turn: dict[str, Any]) -> dict[
     ws_raw = str(board.get("workspace_cwd") or "").strip()
     workspace = Path(ws_raw) if ws_raw else None
     assessable = workspace is not None and workspace.is_dir()
+    if str(turn.get("stance") or "").strip().lower() in ("propose", "revise"):
+        scoped: list[dict[str, Any]] = [turn]
+    else:
+        log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+        start = 0
+        for idx in range(len(log) - 1, -1, -1):
+            if str(log[idx].get("stance") or "").strip().lower() in ("propose", "revise"):
+                start = idx
+                break
+        scoped = log[start:] + [turn]
     file_refs: list[str] = []
+    seen_refs: set[str] = set()
     grounded = 0
     ungrounded: list[str] = []
-    for ev in turn.get("evidence") or []:
-        if not isinstance(ev, dict) or str(ev.get("kind") or "") != "file":
-            continue
-        ref = str(ev.get("ref") or "").strip()
-        if not ref:
-            continue
-        file_refs.append(ref)
-        if not assessable or _ground_evidence_ref(ref, workspace):
-            grounded += 1
-        else:
-            ungrounded.append(ref)
+    for item in scoped:
+        for ev in item.get("evidence") or []:
+            if not isinstance(ev, dict) or str(ev.get("kind") or "") != "file":
+                continue
+            ref = str(ev.get("ref") or "").strip()
+            if not ref or ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            file_refs.append(ref)
+            if not assessable or _ground_evidence_ref(ref, workspace):
+                grounded += 1
+            else:
+                ungrounded.append(ref)
     if file_refs:
         grounded_ratio = grounded / len(file_refs)
     else:

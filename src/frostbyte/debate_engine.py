@@ -87,6 +87,27 @@ def select_next_actor(
     # No proposal yet → Web Relay proposer.
     if not log and plan_cons in ("none", ""):
         return "web_relay"
+    # No propose/revise ever recorded and no real plan_hash → still waiting for
+    # the proposer. Never let helper/main spin on verification without a plan
+    # (e.g. when earlier proposer turns were rejected by validation). Skipped for
+    # legacy logs without stances and when all votes already agree (quality-gate
+    # routing owns that state).
+    has_proposal = any(
+        isinstance(item, dict) and str(item.get("stance") or "").strip().lower() in ("propose", "revise")
+        for item in log
+    )
+    has_debate_entries = any(isinstance(item, dict) and str(item.get("stance") or "").strip() for item in log)
+    votes_agree_now = all(
+        str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree"
+        for r in ("helper", "reviewer", "executor")
+    )
+    if (
+        has_debate_entries
+        and not has_proposal
+        and not votes_agree_now
+        and str(board.get("plan_hash") or "").strip() in ("", "n/a")
+    ):
+        return "web_relay"
     # Open blocker/major objections -> route to the actor that needs to respond/revise.
     open_blockers = _open_blockers(board)
     if open_blockers:
@@ -207,8 +228,9 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     }.get(actor, "You are a debate actor.")
     return (
         f"{role_line}\n"
-        "Reply ONLY with one JSON object matching schema fb.debate.turn.v1 "
-        '{"schema":"fb.debate.turn.v1","actor":"<actor>","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
+        "Reply ONLY with one JSON object matching schema fb.debate.turn.v1. "
+        f'The "actor" field MUST be exactly "{actor}" (not your role name). '
+        '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
         '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
         '"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
@@ -300,6 +322,17 @@ def check_debate_fuses(
     window = max(2, int(config.no_progress_window))
     if len(hist) >= window and len(set(hist[-window:])) == 1:
         return "deadlocked" if len(_open_blockers(board)) >= 2 else "no_progress"
+    # Repetition fuse: the same actor repeating the same stance for `window`
+    # consecutive turns is a loop even when note text/confidence jitter keeps
+    # the progress signature changing (e.g. endless helper 'verify' turns).
+    tail = [x for x in (board.get("plan_debate_log") or [])[-window:] if isinstance(x, dict)]
+    if len(tail) >= window:
+        keys = {
+            (str(x.get("role") or x.get("actor") or "").strip().lower(), str(x.get("stance") or "").strip().lower())
+            for x in tail
+        }
+        if len(keys) == 1:
+            return "deadlocked" if len(_open_blockers(board)) >= 2 else "no_progress"
     return None
 
 
