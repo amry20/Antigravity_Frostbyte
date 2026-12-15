@@ -1373,24 +1373,55 @@ def update_task(
         return cur
 
 
+_ORPHAN_REAP_COOLDOWN_SECONDS = 60.0
+_LAST_ORPHAN_REAP_LOCK = threading.Lock()
+_LAST_ORPHAN_REAP_TS: dict[Path, float] = {}
+
+
 def _has_live_task_thread(task_id: str) -> bool:
     expected = f"fb-web-{task_id}"
     return any(t.is_alive() and t.name == expected for t in threading.enumerate())
 
 
+def _iter_task_entries(tdir: Path) -> list[tuple[str, Path, float]]:
+    entries: list[tuple[str, Path, float]] = []
+    try:
+        with os.scandir(tdir) as it:
+            for de in it:
+                name = de.name
+                if not (name.startswith("task_") and name.endswith(".json")):
+                    continue
+                tid = name[:-5]
+                if not TASK_ID_RE.fullmatch(tid):
+                    continue
+                try:
+                    mtime = de.stat().st_mtime
+                except OSError:
+                    continue
+                entries.append((tid, Path(de.path), mtime))
+    except OSError:
+        return []
+    return entries
+
+
 def list_tasks(limit: int = 20, base_dir: Path | str | None = None) -> list[dict[str, Any]]:
-    reap_orphaned_running_tasks(
-        max_age_seconds=DEFAULT_ORPHAN_TASK_AGE_SECONDS,
-        base_dir=base_dir,
-    )
     tdir = tasks_dir_path(base_dir)
-    files = sorted(
-        (p for p in tdir.glob("task_*.json") if TASK_ID_RE.fullmatch(p.stem)),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    now = time.monotonic()
+    should_reap = False
+    with _LAST_ORPHAN_REAP_LOCK:
+        last_ts = _LAST_ORPHAN_REAP_TS.get(tdir, 0.0)
+        if (now - last_ts) >= _ORPHAN_REAP_COOLDOWN_SECONDS:
+            _LAST_ORPHAN_REAP_TS[tdir] = now
+            should_reap = True
+    if should_reap:
+        reap_orphaned_running_tasks(
+            max_age_seconds=DEFAULT_ORPHAN_TASK_AGE_SECONDS,
+            base_dir=base_dir,
+        )
+    entries = _iter_task_entries(tdir)
+    entries.sort(key=lambda item: item[2], reverse=True)
     out: list[dict[str, Any]] = []
-    for p in files[: max(1, int(limit))]:
+    for _tid, p, _mtime in entries[: max(1, int(limit))]:
         data = _read_json_unlocked(p)
         if data:
             out.append(data)
@@ -1407,16 +1438,12 @@ def reap_orphaned_running_tasks(
     tdir = tasks_dir_path(base_dir)
     now = time.time()
     reaped = 0
-    for p in list(tdir.glob("task_*.json")):
-        tid = p.stem
-        if not TASK_ID_RE.fullmatch(tid):
-            continue
+    for tid, _p, mtime in _iter_task_entries(tdir):
         if _has_live_task_thread(tid):
             continue
+        if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
+            continue
         try:
-            st = p.stat()
-            if max_age_seconds > 0 and (now - st.st_mtime) < max_age_seconds:
-                continue
             tpath, lpath = _task_paths(tid, base_dir)
             with file_flock(lpath):
                 data = _read_json_unlocked(tpath)

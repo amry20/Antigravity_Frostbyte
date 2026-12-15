@@ -372,6 +372,8 @@ def run_supervisor(
                     str(mitm_port),
                     "--set",
                     "termlog_verbosity=warn",
+                    "--set",
+                    "http2_ping_keepalive=10",
                     "--allow-hosts",
                     r"(.*\.)?(googleapis\.com|openai\.com|chatgpt\.com)",
                 ]

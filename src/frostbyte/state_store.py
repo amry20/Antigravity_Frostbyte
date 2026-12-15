@@ -99,16 +99,35 @@ def read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
 
 
 def read_tail_lines(path: Path, limit: int = 30) -> list[str]:
-    """Read the last ``limit`` lines of ``path``."""
-    if not path.is_file():
+    """Read the last ``limit`` lines of ``path`` without reading huge files into memory."""
+    if limit <= 0 or not path.is_file():
         return []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        file_size = path.stat().st_size
+        if file_size <= 0:
+            return []
+        chunk_bytes = max(65536, int(limit) * 2048)
+        if file_size <= chunk_bytes:
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        with path.open("rb") as fh:
+            pos = file_size
+            chunks: list[bytes] = []
+            nl_count = 0
+            while pos > 0 and nl_count <= limit:
+                read_len = min(pos, chunk_bytes)
+                pos -= read_len
+                fh.seek(pos)
+                data = fh.read(read_len)
+                chunks.append(data)
+                nl_count += data.count(b"\n")
+                chunk_bytes *= 2
+        raw_tail = b"".join(reversed(chunks))
+        lines = raw_tail.decode("utf-8", errors="replace").splitlines()
+        if pos > 0 and lines:
+            lines = lines[1:]
+        return lines[-limit:]
     except OSError:
         return []
-    if limit <= 0:
-        return []
-    return lines[-limit:]
 
 
 class StateStore(Protocol):

@@ -1787,6 +1787,20 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(by_id[t_fail["task_id"]]["status_code"], 0)
             self.assertEqual(by_id[t_fail["task_id"]]["model"], "fast")
 
+    def test_read_jsonl_incremental_cache_append_and_truncate(self) -> None:
+        from frostbyte.dashboard import _read_jsonl
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "usage.jsonl"
+            p.write_text('{"n": 1}\n{"n": 2}\n', encoding="utf-8")
+            self.assertEqual(_read_jsonl(p), [{"n": 1}, {"n": 2}])
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write('{"n": 3}\n')
+            self.assertEqual(_read_jsonl(p), [{"n": 1}, {"n": 2}, {"n": 3}])
+            # Overwrite with smaller content forces full re-read
+            p.write_text('{"n": 99}\n', encoding="utf-8")
+            self.assertEqual(_read_jsonl(p), [{"n": 99}])
+
 
 if __name__ == "__main__":
     unittest.main()

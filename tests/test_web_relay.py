@@ -1936,3 +1936,138 @@ def test_stream_gemini_turn_retries_once_on_pre_first_byte_disconnect(
     assert res["ok"] is True
     assert res["status"] == "completed"
     assert res["summary"]["display_text"] == "Recovered answer"
+
+
+def test_stream_gemini_turn_canned_error_fallback_avoids_outer_lock_reentry(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Canned-error fallback must call _stream_gemini_turn_unlocked without re-entering outer stream_gemini_turn."""
+    web_relay_store.save_cookie("__Secure-1PSID=test; SAPISID=test", base_dir=tmp_path)
+    web_relay_store.update_state(
+        {"logged_in": True, "snlm0e": "at1", "cfb2h": "boq_1", "fdrfje": "123", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    inner_canned = json.dumps([None, ["c_c1", "r_c1"], None, None, [["rc_c1", ["I seem to be encountering an error. Can I try something else for you?"]]]])
+    raw_canned = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner_canned]]) + "\n"
+    items_canned = web_relay_client.decode_stream_generate_items(raw_canned)
+
+    inner_ok = json.dumps([None, ["c_c1", "r_c2"], None, None, [["rc_c2", ["Recovered on auto"]]]])
+    raw_ok = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner_ok]]) + "\n"
+    items_ok = web_relay_client.decode_stream_generate_items(raw_ok)
+
+    seq = {"n": 0}
+
+    def _fake_sg(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        seq["n"] += 1
+        if seq["n"] == 1:
+            return ("200", raw_canned, items_canned, False, "", False)
+        return ("200", raw_ok, items_ok, False, "", False)
+
+    lock_entries = {"n": 0}
+    orig_get_lock = web_relay_client._get_relay_lock
+
+    def _counting_lock(*a: Any, **kw: Any) -> Any:
+        lock_entries["n"] += 1
+        return orig_get_lock(*a, **kw)
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "_get_relay_lock", _counting_lock)
+    res = web_relay_client.stream_gemini_turn(
+        prompt="hello", model="pro", relay_id="r-canned", timeout=60, base_dir=tmp_path
+    )
+    assert lock_entries["n"] == 1
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Recovered on auto"
+
+
+def test_list_tasks_throttles_orphan_reap_and_orders_by_mtime(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """list_tasks must throttle auto-reap to 60s and return tasks ordered newest-first via os.scandir."""
+    import os
+    import time as _time
+
+    t_old = web_relay_store.create_task(prompt="old", relay_id="r_old", base_dir=tmp_path)
+    t_new = web_relay_store.create_task(prompt="new", relay_id="r_new", base_dir=tmp_path)
+    old_path, _ = web_relay_store._task_paths(t_old["task_id"], tmp_path)
+    new_path, _ = web_relay_store._task_paths(t_new["task_id"], tmp_path)
+    now_wall = _time.time()
+    os.utime(old_path, (now_wall - 120, now_wall - 120))
+    os.utime(new_path, (now_wall - 30, now_wall - 30))
+
+    reap_calls: list[float] = []
+    orig_reap = web_relay_store.reap_orphaned_running_tasks
+
+    def _spy_reap(*, max_age_seconds: float = 1800.0, reason: str = "...", base_dir: Path | str | None = None) -> int:
+        reap_calls.append(max_age_seconds)
+        return orig_reap(max_age_seconds=max_age_seconds, reason=reason, base_dir=base_dir)
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(web_relay_store.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(web_relay_store, "reap_orphaned_running_tasks", _spy_reap)
+
+    tdir = web_relay_store.tasks_dir_path(tmp_path)
+    web_relay_store._LAST_ORPHAN_REAP_TS.pop(tdir, None)
+
+    listed_1 = web_relay_store.list_tasks(limit=10, base_dir=tmp_path)
+    assert [t["task_id"] for t in listed_1] == [t_new["task_id"], t_old["task_id"]]
+    assert len(reap_calls) == 1
+
+    clock["now"] += 10.0  # within 60s cooldown
+    listed_2 = web_relay_store.list_tasks(limit=10, base_dir=tmp_path)
+    assert [t["task_id"] for t in listed_2] == [t_new["task_id"], t_old["task_id"]]
+    assert len(reap_calls) == 1
+
+    clock["now"] += web_relay_store._ORPHAN_REAP_COOLDOWN_SECONDS + 1.0
+    web_relay_store.list_tasks(limit=10, base_dir=tmp_path)
+    assert len(reap_calls) == 2
+
+    # Direct reap with max_age_seconds=0.0 bypasses list_tasks cooldown and reaps immediately
+    reaped = orig_reap(max_age_seconds=0.0, base_dir=tmp_path)
+    assert reaped == 2
+    assert web_relay_store.load_task(t_old["task_id"], base_dir=tmp_path)["status"] == "failed"
+
+
+def test_run_stream_with_disconnect_retry_propagates_max_total_timeout(
+    monkeypatch: Any,
+) -> None:
+    """_run_stream_with_disconnect_retry must cap idle timeout to idle_cap and propagate _STREAM_MAX_TOTAL_LOCAL."""
+    seen: list[dict[str, Any]] = []
+
+    class _CaptureCurlCfg(RuntimeError):
+        pass
+
+    def _fake_curl_cfg(**kwargs: Any) -> str:
+        seen.append({"cfg_timeout": kwargs.get("timeout"), "connect_timeout": kwargs.get("connect_timeout")})
+        raise _CaptureCurlCfg("stop")
+
+    monkeypatch.setattr(web_relay_client, "_format_curl_config", _fake_curl_cfg)
+
+    def _wrapped_stream(**kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        seen.append(
+            {
+                "idle_timeout_arg": kw["timeout"],
+                "local_cap": getattr(web_relay_client._STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None),
+            }
+        )
+        try:
+            web_relay_client._stream_http_raw_impl(**kw)
+        except _CaptureCurlCfg:
+            pass
+        return ("200", "ok", [{"text": "done"}], False, "", False)
+
+    assert getattr(web_relay_client._STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None) is None
+    res = web_relay_client._run_stream_with_disconnect_retry(
+        _wrapped_stream,
+        url="https://gemini.google.com/stream",
+        headers=[],
+        body="{}",
+        timeout_fn=lambda: 240,
+        rem_fn=lambda _m: 240,
+        idle_cap=120,
+    )
+    assert res[0] == "200"
+    assert seen[0]["idle_timeout_arg"] == 120
+    assert seen[0]["local_cap"] == 255
+    assert seen[1]["cfg_timeout"] == 255
+    assert getattr(web_relay_client._STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None) is None

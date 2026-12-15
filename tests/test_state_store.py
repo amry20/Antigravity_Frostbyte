@@ -58,3 +58,17 @@ def test_read_json_and_jsonl_tolerate_corrupt_files(tmp_path: Path) -> None:
     target = tmp_path / "atomic.json"
     atomic_write_json(target, {"x": 42})
     assert read_json_dict(target) == {"x": 42}
+
+
+def test_read_tail_lines_large_file_preserves_multibyte_utf8(tmp_path: Path) -> None:
+    """Backward binary chunking (>64 KiB) must not corrupt multi-byte UTF-8 characters."""
+    big = tmp_path / "big_usage.jsonl"
+    # Multi-byte emoji/CJK content exceeding 140 KiB across >1500 lines
+    rows = [f'{{"idx":{i},"txt":"é🚀 — {("x" * 70)}"}}\n' for i in range(1600)]
+    big.write_text("".join(rows), encoding="utf-8")
+    assert big.stat().st_size > 130_000
+    tail = read_tail_lines(big, limit=5)
+    assert len(tail) == 5
+    assert tail[0].startswith('{"idx":1595,')
+    assert tail[-1].startswith('{"idx":1599,')
+    assert "é🚀" in tail[-1]

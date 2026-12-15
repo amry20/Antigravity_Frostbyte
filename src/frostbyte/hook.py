@@ -836,7 +836,7 @@ def _check_consecutive_tool_and_diff_circuit(
     is_publish_cmd = bool(
         cmd_str
         and re.search(
-            r"(?i)\b(?:git\s+(?:add|commit|push)|frostbyte(?:\.cli)?\s+install-plugin)\b",
+            r"(?i)\b(?:git\s+(?:add|commit|push)|frostbyte(?:\.cli)?\s+(?:install-plugin|plan-vote))\b",
             cmd_str,
         )
     )

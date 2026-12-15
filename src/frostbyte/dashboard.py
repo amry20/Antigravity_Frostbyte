@@ -62,7 +62,55 @@ def _is_port_open(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
-from .state_store import read_json_dict as _read_json_dict, read_jsonl as _read_jsonl, read_tail_lines as _read_tail_lines
+from .state_store import read_json_dict as _read_json_dict, read_jsonl as _raw_read_jsonl, read_tail_lines as _read_tail_lines
+
+
+_JSONL_CACHE_LOCK = threading.Lock()
+_JSONL_CACHE: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
+
+
+def _read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
+    """Stat-cached incremental JSONL reader for fast dashboard polling."""
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return []
+    size = int(st.st_size)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+    with _JSONL_CACHE_LOCK:
+        cached = _JSONL_CACHE.get(resolved)
+        if cached is not None:
+            c_size, c_mtime, c_rows = cached
+            if size == c_size and mtime_ns == c_mtime:
+                return list(c_rows[-limit:]) if (limit is not None and len(c_rows) > limit) else list(c_rows)
+            if size > c_size and c_size > 0:
+                try:
+                    with resolved.open("rb") as fh:
+                        fh.seek(c_size - 1)
+                        prev_b = fh.read(1)
+                        if prev_b == b"\n":
+                            tail_bytes = fh.read(size - c_size)
+                            if tail_bytes.endswith(b"\n"):
+                                new_rows = list(c_rows)
+                                for raw_ln in tail_bytes.decode("utf-8", errors="replace").splitlines():
+                                    s = raw_ln.strip()
+                                    if not s:
+                                        continue
+                                    try:
+                                        obj = json.loads(s)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(obj, dict):
+                                        new_rows.append(obj)
+                                _JSONL_CACHE[resolved] = (size, mtime_ns, new_rows)
+                                return list(new_rows[-limit:]) if (limit is not None and len(new_rows) > limit) else list(new_rows)
+                except OSError:
+                    pass
+    rows = _raw_read_jsonl(path, limit=None)
+    with _JSONL_CACHE_LOCK:
+        _JSONL_CACHE[resolved] = (size, mtime_ns, rows)
+    return list(rows[-limit:]) if (limit is not None and len(rows) > limit) else list(rows)
 
 
 def _detect_provider(host: str = "", path: str = "", model: str = "") -> str:

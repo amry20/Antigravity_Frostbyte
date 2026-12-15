@@ -1607,6 +1607,9 @@ def _is_pre_first_byte_disconnect(
     return bool(err and _TRANSIENT_DISCONNECT_RE.search(err))
 
 
+_STREAM_MAX_TOTAL_LOCAL = threading.local()
+
+
 def _run_stream_with_disconnect_retry(
     stream_fn: Callable[..., tuple[str, str, list[dict[str, Any]], bool, str, bool]],
     *,
@@ -1618,17 +1621,25 @@ def _run_stream_with_disconnect_retry(
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     max_retries: int = 1,
+    idle_cap: int | None = 120,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     attempt = 0
     while True:
-        res = stream_fn(
-            url=url,
-            headers=headers,
-            body=body,
-            timeout=timeout_fn(),
-            on_frame=on_frame,
-            cancel_event=cancel_event,
-        )
+        rem_total = max(1, int(timeout_fn()))
+        eff_idle = min(rem_total, int(idle_cap)) if (idle_cap is not None and idle_cap > 0) else rem_total
+        prev_max_total = getattr(_STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None)
+        _STREAM_MAX_TOTAL_LOCAL.max_total_timeout = max(30, rem_total + 15)
+        try:
+            res = stream_fn(
+                url=url,
+                headers=headers,
+                body=body,
+                timeout=eff_idle,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+            )
+        finally:
+            _STREAM_MAX_TOTAL_LOCAL.max_total_timeout = prev_max_total
         http_status, body_text, items, timed_out, stderr_text, cancelled = res
         if attempt >= max_retries or rem_fn(0) < 15:
             return res
@@ -1658,6 +1669,10 @@ def _stream_http_raw_impl(
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     marker = "__FB_HTTP_STATUS__:"
     idle_timeout = max(1, int(timeout or 180))
+    if max_total_timeout is None:
+        local_cap = getattr(_STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None)
+        if local_cap is not None:
+            max_total_timeout = max(int(idle_timeout) + 15, int(local_cap))
     eff_max_total = (
         max(15, int(max_total_timeout))
         if max_total_timeout is not None
@@ -2439,10 +2454,10 @@ def _stream_gemini_turn_unlocked(
         )
 
     canned_err = _is_canned_gemini_error(summary)
-    if canned_err and _allow_canned_fallback and not cancelled and _rem_timeout(0) >= 15:
+    if canned_err and _allow_canned_fallback and not cancelled and not timed_out and _rem_timeout(0) >= 20:
         cur_mode_cat = str(meta.get("mode_cat_enum") or "")
         if cur_mode_cat != "MODE_CATEGORY_AUTO":
-            return stream_gemini_turn(
+            return _stream_gemini_turn_unlocked(
                 prompt=prompt,
                 state=local_state,
                 cookie_str=eff_cookie,
@@ -2463,9 +2478,11 @@ def _stream_gemini_turn_unlocked(
                 workspace_path=workspace_path,
                 max_turns=max_turns,
                 max_chars=max_chars,
+                cdp_max_uses=cdp_max_uses,
                 _allow_canned_fallback=False,
+                _force_cdp_check=_force_cdp_check,
             )
-        return stream_gemini_turn(
+        return _stream_gemini_turn_unlocked(
             prompt=prompt,
             state=local_state,
             cookie_str=eff_cookie,
@@ -2486,7 +2503,9 @@ def _stream_gemini_turn_unlocked(
             workspace_path=workspace_path,
             max_turns=max_turns,
             max_chars=max_chars,
+            cdp_max_uses=cdp_max_uses,
             _allow_canned_fallback=False,
+            _force_cdp_check=_force_cdp_check,
         )
     if canned_err:
         errs = list(summary.get("errors") or [])
