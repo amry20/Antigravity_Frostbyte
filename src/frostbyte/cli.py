@@ -228,6 +228,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wlogin.add_argument("--authuser", default="0", help="Google authuser index (default: 0)")
     p_wlogin.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds (default: 180)")
 
+    p_qrep = sub.add_parser("quota-report", help="Show Gemini quota status per Web Relay account")
+    p_qrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON quota report")
+    p_qrep.add_argument("--mitm-dir", default=None, help="Override MITM quota directory")
+    p_qrep.add_argument("--web-relay-dir", default=None, help="Override Web Relay directory")
+    p_qrep.add_argument("--stale-hours", type=float, default=6.0, help="Hours before quota snapshot is marked stale (default: 6.0)")
+
     return parser
 
 
@@ -913,6 +919,34 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
         return 0 if res.get("status") == "logged_in" else 1
+
+    if args.subcommand == "quota-report":
+        from .quota_tracker import build_quota_report, format_quota_report
+
+        env_mitm = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
+        if args.mitm_dir:
+            mdir = Path(args.mitm_dir).expanduser()
+        elif env_mitm:
+            mdir = Path(env_mitm).expanduser()
+        else:
+            mdir = cfg.data_dir / "mitm"
+        if args.web_relay_dir:
+            rdir: Path | None = Path(args.web_relay_dir).expanduser()
+        elif (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
+            rdir = None
+        else:
+            rdir = cfg.data_dir / "web_relay"
+        stale_sec = max(1.0, float(args.stale_hours) * 3600.0)
+        report = build_quota_report(
+            mdir,
+            web_relay_dir=rdir,
+            stale_after_seconds=stale_sec,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_quota_report(report) + "\n")
+        return 0
 
     return 1
 

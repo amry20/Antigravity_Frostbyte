@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -95,7 +96,7 @@ def _sanitize_quota_state(raw: Any) -> dict[str, Any]:
         cr = raw_tier.get("credits_remaining")
         if cr is None:
             tier["credits_remaining"] = None
-        elif isinstance(cr, (int, float)) and not isinstance(cr, bool):
+        elif isinstance(cr, (int, float)) and not isinstance(cr, bool) and math.isfinite(float(cr)):
             tier["credits_remaining"] = cr
         if isinstance(raw_tier.get("credits"), list):
             tier["credits"] = [dict(c) for c in raw_tier["credits"] if isinstance(c, dict)]
@@ -114,7 +115,7 @@ def _sanitize_quota_state(raw: Any) -> dict[str, Any]:
                         w[pct_key] = None
                     else:
                         fval = _to_float_or_none(pv)
-                        if fval is not None:
+                        if fval is not None and 0.0 <= fval <= 100.0:
                             w[pct_key] = fval
             for sk in ("reset_at", "label", "description", "source"):
                 sv = raw_w.get(sk)
@@ -702,7 +703,10 @@ def refresh_antigravity_quota(
 
 def _to_float_or_none(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return round(float(val), 1)
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        return round(fval, 1)
     return None
 
 
@@ -1480,5 +1484,304 @@ def refresh_codex_quota(
         "reason": "upstream_failed",
         "error": last_error or "Codex quota endpoints returned no quota data.",
     }
+
+
+def _format_duration_compact(seconds: int | float | None) -> str:
+    if seconds is None:
+        return "n/a"
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def _build_window_report(
+    window: dict[str, Any],
+    *,
+    now: datetime,
+    updated_dt: datetime | None,
+    age_seconds: float | None,
+    stale_after_seconds: float,
+) -> dict[str, Any]:
+    available = bool(window.get("available"))
+    rem_pct = window.get("remaining_pct")
+    used_pct = window.get("used_pct")
+    if rem_pct is not None and (not isinstance(rem_pct, (int, float)) or not math.isfinite(float(rem_pct)) or not (0.0 <= float(rem_pct) <= 100.0)):
+        rem_pct = None
+    if used_pct is not None and (not isinstance(used_pct, (int, float)) or not math.isfinite(float(used_pct)) or not (0.0 <= float(used_pct) <= 100.0)):
+        used_pct = None
+    if available and rem_pct is None and used_pct is None:
+        available = False
+    elif available and rem_pct is not None and used_pct is None:
+        used_pct = max(0.0, min(100.0, round(100.0 - float(rem_pct), 1)))
+    elif available and used_pct is not None and rem_pct is None:
+        rem_pct = max(0.0, min(100.0, round(100.0 - float(used_pct), 1)))
+
+    reset_at = str(window.get("reset_at") or "")
+    reset_dt = _parse_rfc3339(reset_at)
+    expired = bool(available and reset_dt is not None and reset_dt <= now)
+    reset_in_sec: int | None = None
+    if reset_dt is not None:
+        reset_in_sec = max(0, int((reset_dt - now).total_seconds()))
+
+    stale = bool(
+        available
+        and (
+            expired
+            or updated_dt is None
+            or (age_seconds is not None and age_seconds >= stale_after_seconds)
+        )
+    )
+    return {
+        "available": available,
+        "stale": stale,
+        "expired": expired,
+        "remaining_pct": round(float(rem_pct), 1) if (available and rem_pct is not None) else None,
+        "used_pct": round(float(used_pct), 1) if (available and used_pct is not None) else None,
+        "reset_at": reset_at,
+        "reset_in_sec": reset_in_sec,
+        "label": str(window.get("label") or ""),
+        "source": str(window.get("source") or ""),
+    }
+
+
+def build_quota_report(
+    mitm_dir: Path | str,
+    *,
+    web_relay_dir: Path | str | None = None,
+    state_filename: str = QUOTA_STATE_FILENAME,
+    stale_after_seconds: float = 21600.0,
+    now_ts: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a safe, non-misleading Gemini quota report per Web Relay account."""
+    now = now_ts or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    mdir = Path(mitm_dir)
+    state_path = mdir / state_filename
+    file_exists = False
+    try:
+        file_exists = state_path.is_file()
+    except OSError:
+        file_exists = False
+
+    raw = _safe_read_json_dict(state_path) if file_exists else None
+    if not file_exists:
+        capture_status = "missing"
+        state = default_quota_state()
+    elif raw is None:
+        capture_status = "corrupt"
+        state = default_quota_state()
+    else:
+        state = _sanitize_quota_state(raw)
+        updated_dt_chk = _parse_rfc3339(state.get("updated_at"))
+        has_any_window = bool(state["five_hour"].get("available") or state["one_week"].get("available"))
+        has_tier = bool((state["tier"].get("name") or state["tier"].get("id") or "").strip())
+        has_captured = bool(updated_dt_chk is not None or has_any_window or has_tier or state.get("sources_seen"))
+        capture_status = "fresh" if has_captured else "never_captured"
+
+    updated_at = str(state.get("updated_at") or "")
+    updated_dt = _parse_rfc3339(updated_at)
+    age_seconds: float | None = None
+    if updated_dt is not None:
+        age_seconds = max(0.0, (now - updated_dt).total_seconds())
+
+    stale_thresh = max(1.0, float(stale_after_seconds))
+    five_hour_rep = _build_window_report(
+        state["five_hour"],
+        now=now,
+        updated_dt=updated_dt,
+        age_seconds=age_seconds,
+        stale_after_seconds=stale_thresh,
+    )
+    one_week_rep = _build_window_report(
+        state["one_week"],
+        now=now,
+        updated_dt=updated_dt,
+        age_seconds=age_seconds,
+        stale_after_seconds=stale_thresh,
+    )
+
+    if capture_status == "fresh":
+        if (
+            updated_dt is None
+            or (age_seconds is not None and age_seconds >= stale_thresh)
+            or five_hour_rep["stale"]
+            or one_week_rep["stale"]
+        ):
+            capture_status = "stale"
+
+    tier_raw = state.get("tier") or {}
+    tier_info = {
+        "id": str(tier_raw.get("id") or ""),
+        "name": str(tier_raw.get("name") or ""),
+        "project": str(tier_raw.get("project") or ""),
+        "credits_remaining": tier_raw.get("credits_remaining"),
+        "credits": list(tier_raw.get("credits") or []),
+    }
+
+    warnings: list[str] = []
+    if capture_status == "missing":
+        warnings.append("Quota state file not found; no CloudCode quota has been captured yet.")
+    elif capture_status == "corrupt":
+        warnings.append("Quota state file is corrupt or unreadable; refusing to display misleading numbers.")
+    elif capture_status == "never_captured":
+        warnings.append("Quota state has no captured windows yet; send a request via MITM proxy first.")
+    elif capture_status == "stale":
+        warnings.append("Quota snapshot is stale or a reset window has already elapsed; numbers may be outdated.")
+
+    raw_accounts: list[dict[str, Any]] = []
+    try:
+        from . import web_relay_store
+
+        raw_accounts = web_relay_store.list_accounts(base_dir=web_relay_dir)
+    except Exception:
+        raw_accounts = []
+
+    accounts_out: list[dict[str, Any]] = []
+    if raw_accounts:
+        for acct in raw_accounts:
+            usage = acct.get("usage") if isinstance(acct.get("usage"), dict) else {}
+            is_active = bool(acct.get("is_active"))
+            entry: dict[str, Any] = {
+                "account_id": str(acct.get("account_id") or ""),
+                "label": str(acct.get("label") or acct.get("account_email") or acct.get("account_id") or ""),
+                "account_email": str(acct.get("account_email") or ""),
+                "authuser": str(acct.get("authuser") or "0"),
+                "is_active": is_active,
+                "logged_in": bool(acct.get("logged_in")),
+                "registered": True,
+                "relay_quota_status": str(acct.get("quota_status") or "ok"),
+                "cooldown_remaining_sec": int(usage.get("cooldown_remaining_sec") or 0),
+                "last_24h_requests": int(usage.get("last_24h_requests") or 0),
+                "quota_linked": is_active,
+                "quota_note": "active_mitm_capture" if is_active else "not_captured_for_inactive_account",
+                "five_hour": dict(five_hour_rep) if is_active else None,
+                "one_week": dict(one_week_rep) if is_active else None,
+            }
+            accounts_out.append(entry)
+    else:
+        accounts_out.append({
+            "account_id": "default",
+            "label": "default (no Web Relay accounts registered)",
+            "account_email": "",
+            "authuser": "0",
+            "is_active": True,
+            "logged_in": False,
+            "registered": False,
+            "relay_quota_status": "unknown",
+            "cooldown_remaining_sec": 0,
+            "last_24h_requests": 0,
+            "quota_linked": True,
+            "quota_note": "active_mitm_capture",
+            "five_hour": dict(five_hour_rep),
+            "one_week": dict(one_week_rep),
+        })
+
+    return {
+        "mitm_dir": str(mdir),
+        "state_file": str(state_path),
+        "capture_status": capture_status,
+        "stale": capture_status == "stale",
+        "updated_at": updated_at,
+        "age_seconds": int(age_seconds) if age_seconds is not None else None,
+        "tier": tier_info,
+        "five_hour": five_hour_rep,
+        "one_week": one_week_rep,
+        "accounts": accounts_out,
+        "warnings": warnings,
+    }
+
+
+def _format_window_line(name: str, win: dict[str, Any] | None, capture_status: str) -> str:
+    if capture_status in ("missing", "corrupt", "never_captured"):
+        return f"  {name}: n/a ({capture_status})"
+    if not isinstance(win, dict) or not win.get("available"):
+        return f"  {name}: n/a (not captured)"
+    rem = win.get("remaining_pct")
+    used = win.get("used_pct")
+    if rem is None or used is None:
+        return f"  {name}: n/a (invalid)"
+    tags: list[str] = []
+    if win.get("expired"):
+        tags.append("EXPIRED")
+    elif win.get("stale"):
+        tags.append("STALE")
+    tag_str = f" [{'/'.join(tags)}]" if tags else ""
+    reset_at = str(win.get("reset_at") or "").strip()
+    reset_in = win.get("reset_in_sec")
+    if reset_at:
+        if win.get("expired"):
+            reset_str = f" · reset elapsed ({reset_at})"
+        elif reset_in is not None:
+            reset_str = f" · resets in {_format_duration_compact(reset_in)} ({reset_at})"
+        else:
+            reset_str = f" · resets {reset_at}"
+    else:
+        reset_str = ""
+    return f"  {name}: {rem:.1f}% left ({used:.1f}% used){reset_str}{tag_str}"
+
+
+def format_quota_report(report: dict[str, Any]) -> str:
+    """Format a quota report dict into concise, human-readable text."""
+    status = str(report.get("capture_status") or "unknown").upper()
+    age_sec = report.get("age_seconds")
+    age_note = f" (age {_format_duration_compact(age_sec)})" if age_sec is not None else ""
+    lines = [f"Gemini Quota Report [{status}{age_note}]"]
+
+    tier = report.get("tier") if isinstance(report.get("tier"), dict) else {}
+    tier_parts: list[str] = []
+    t_name = str(tier.get("name") or "").strip()
+    t_id = str(tier.get("id") or "").strip()
+    t_proj = str(tier.get("project") or "").strip()
+    if t_name and t_id and t_id.lower() not in t_name.lower():
+        tier_parts.append(f"{t_name} ({t_id})")
+    elif t_name or t_id:
+        tier_parts.append(t_name or t_id)
+    if t_proj:
+        tier_parts.append(f"project={t_proj}")
+    credits_rem = tier.get("credits_remaining")
+    if credits_rem is not None:
+        tier_parts.append(f"credits={credits_rem}")
+    else:
+        credits_list = tier.get("credits") or []
+        c_items = [
+            f"{c.get('type') or 'credits'}:{c.get('amount') if c.get('amount') is not None else ('min ' + str(c.get('minimum')))}"
+            for c in credits_list
+            if isinstance(c, dict) and (c.get("amount") is not None or c.get("minimum") is not None)
+        ]
+        if c_items:
+            tier_parts.append("credits=" + ", ".join(c_items))
+    if tier_parts:
+        lines.append("Tier: " + " · ".join(tier_parts))
+
+    for w in report.get("warnings") or []:
+        lines.append(f"Warning: {w}")
+
+    cap_status = str(report.get("capture_status") or "unknown")
+    for acct in report.get("accounts") or []:
+        role_tag = "ACTIVE" if acct.get("is_active") else "INACTIVE"
+        label = str(acct.get("label") or acct.get("account_id") or "default")
+        email = str(acct.get("account_email") or "").strip()
+        id_str = f"{label} ({email})" if (email and email not in label) else label
+        r_status = str(acct.get("relay_quota_status") or "unknown")
+        cd = int(acct.get("cooldown_remaining_sec") or 0)
+        cd_str = f" (cooldown {_format_duration_compact(cd)})" if cd > 0 else ""
+        lines.append(f"[{role_tag}] {id_str} · relay={r_status}{cd_str}")
+        if acct.get("quota_linked"):
+            lines.append(_format_window_line("5h", acct.get("five_hour"), cap_status))
+            lines.append(_format_window_line("1w", acct.get("one_week"), cap_status))
+        else:
+            lines.append("  5h / 1w: n/a (not captured for inactive account)")
+
+    return "\n".join(lines)
 
 

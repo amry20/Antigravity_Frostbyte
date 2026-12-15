@@ -7,12 +7,19 @@ only 2 provider calls, with no challenger turn and no Main debate turn.
 
 from __future__ import annotations
 
+import json
 import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from frostbyte import collab_blackboard as cb
-from frostbyte import debate_engine
+from frostbyte import debate_engine, smart_router, web_relay_client
+from frostbyte.config import Config
+from frostbyte.dashboard import make_handler
 from frostbyte.debate_providers import DebateTurnResult
 
 
@@ -181,3 +188,162 @@ class DebateLoopChallengerTests(unittest.TestCase):
         tpath = self.cdir / "debate" / f"{self.sid}.jsonl"
         lines = [ln for ln in tpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len(lines), 3)
+
+
+class StaleReviewerRevoteTests(unittest.TestCase):
+    """Revision rounds must not stall when the reviewer vote is a stale `object`."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name)
+        self.sid = "stale-revote-test"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_stale_board(self) -> None:
+        cb.update_blackboard(
+            self.sid,
+            {
+                "goal_summary": "test goal",
+                "plan_hash": "h1",
+                "plan_negotiation_round": 1,
+                "helper_plan_vote": "agree",
+                "reviewer_plan_vote": "object",
+                "executor_plan_vote": "agree",
+                "plan_consensus": "rejected",
+                "debate_status": "waiting_main",
+                "debate_actor_stance": {"web_relay": "counter", "helper": "accept", "main": "accept"},
+                "plan_open_objections": [
+                    {"id": "obj-001", "severity": "major", "status": "resolved", "raised_by": "web_relay"}
+                ],
+                "plan_debate_log": [
+                    {"actor": "web_relay", "role": "reviewer", "stance": "propose", "note": "plan"},
+                    {"actor": "web_relay", "role": "reviewer", "stance": "counter", "note": "gaps"},
+                    {"actor": "helper", "role": "helper", "stance": "accept", "note": "verified"},
+                    {"role": "executor", "stance": "accept", "vote": "agree", "note": ""},
+                ],
+            },
+            base_dir=self.cdir,
+        )
+
+    def test_stale_reviewer_object_gives_web_relay_the_floor(self) -> None:
+        self._seed_stale_board()
+        board = cb.load_blackboard(self.sid, base_dir=self.cdir)
+        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        board["reviewer_plan_vote"] = "agree"
+        self.assertEqual(debate_engine.select_next_actor(board), "main")
+
+    def test_reneg_job_revotes_and_approves_without_orphan_task(self) -> None:
+        self._seed_stale_board()
+
+        class FakeWebProvider:
+            name = "web_relay"
+
+            def __init__(self):
+                self.calls = 0
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                return DebateTurnResult(
+                    ok=True,
+                    provider="web_relay",
+                    turn=_turn(
+                        "web_relay",
+                        "accept",
+                        proposed_changes=[],
+                        verification={},
+                        responses=[
+                            {"objection_id": "obj-001", "disposition": "resolved", "rationale": "fixed"}
+                        ],
+                    ),
+                )
+
+        web = FakeWebProvider()
+        res = smart_router.run_collab_job(
+            {
+                "session_key": self.sid,
+                "purpose": "plan",
+                "prompt": "[Executor Pre-Execution Objection | Round 2] re-vote please",
+                "collab_dir": str(self.cdir),
+                "debate_enabled": True,
+                "debate_providers": {"web_relay": web},
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(web.calls, 1, "revision round must schedule exactly one Web Relay re-vote")
+        b = cb.load_blackboard(self.sid, base_dir=self.cdir)
+        self.assertEqual(b["reviewer_plan_vote"], "agree")
+        self.assertEqual(b["plan_consensus"], "approved")
+
+
+class DashboardDebateDispatchTests(unittest.TestCase):
+    """Plan debate jobs must not pre-create an orphan raw Web Relay task."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tp = Path(self._tmp.name)
+        self.mitm_dir = self.tp / "mitm"
+        self.mitm_dir.mkdir()
+        (self.mitm_dir / "events.jsonl").write_text("", encoding="utf-8")
+        (self.mitm_dir / "usage.jsonl").write_text("", encoding="utf-8")
+        self.cfg = Config(data_dir=self.tp)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.cfg, mitm_dir=self.mitm_dir))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def _dispatch(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/collab/dispatch",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def test_plan_debate_job_skips_raw_task_and_reports_marker(self) -> None:
+        with (
+            patch.object(web_relay_client, "start_background_turn") as sbt,
+            patch.object(smart_router, "trigger_collab_job_thread") as tcj,
+        ):
+            body = self._dispatch(
+                {
+                    "session_key": "dash-debate-1",
+                    "purpose": "plan",
+                    "debate_enabled": True,
+                    "prompt": "plan this change",
+                    "collab_dir": str(self.tp / "collab"),
+                    "relay_dir": str(self.tp / "web_relay"),
+                }
+            )
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["task_id"], "prespin_pending")
+        self.assertTrue(body.get("debate_managed"))
+        sbt.assert_not_called()
+        tcj.assert_called_once()
+
+    def test_plan_job_with_debate_disabled_keeps_legacy_precreation(self) -> None:
+        with (
+            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_000011112222"}) as sbt,
+            patch.object(smart_router, "trigger_collab_job_thread"),
+        ):
+            body = self._dispatch(
+                {
+                    "session_key": "dash-debate-2",
+                    "purpose": "plan",
+                    "debate_enabled": False,
+                    "prompt": "plan this change",
+                    "collab_dir": str(self.tp / "collab"),
+                    "relay_dir": str(self.tp / "web_relay"),
+                }
+            )
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["task_id"], "task_000011112222")
+        sbt.assert_called_once()

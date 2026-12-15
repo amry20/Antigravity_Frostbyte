@@ -2186,6 +2186,29 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         pass
                 eff_diff_hash = str(job.get("diff_hash") or "").strip()
                 task_id = str(job.get("task_id") or "").strip()
+                # Pre-execution plan jobs driven by the Thinking Engineers debate
+                # engine schedule their own one-shot provider turns. Pre-creating a
+                # raw Web Relay task here would orphan it (the debate path never
+                # consumes job["task_id"]), wasting a call and stalling revision
+                # rounds. Hand the job straight to run_collab_job and report the
+                # existing `prespin_pending` marker so callers do not double-dispatch.
+                from . import debate_engine
+
+                debate_plan_job = (
+                    eff_purpose == "plan"
+                    and not task_id
+                    and (
+                        job.get("debate_enabled") is True
+                        or (job.get("debate_enabled") is None and debate_engine.debate_enabled())
+                    )
+                )
+                if debate_plan_job:
+                    smart_router.trigger_collab_job_thread(job)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "task_id": "prespin_pending", "status": "running", "debate_managed": True},
+                    )
+                    return
                 if not task_id:
                     dup_tid = _dedup_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, diff_hash=eff_diff_hash)
                     if dup_tid:

@@ -96,6 +96,11 @@ def select_next_actor(
                 return "helper"
             return "main"
         return "web_relay"
+    # All objections resolved but the reviewer vote is still a stale `object`
+    # (e.g. the executor requested a re-vote): give Web Relay the floor to
+    # re-vote instead of bouncing back to Main, which stalls the revision round.
+    if str(board.get("reviewer_plan_vote") or "").strip().lower() == "object":
+        return "web_relay"
     # One independent CHALLENGER turn after each Web Relay proposal/revision,
     # before helper fact-check or Main sign-off (design §5.1 step 2).
     last_entry = log[-1] if log else None
