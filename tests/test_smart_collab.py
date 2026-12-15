@@ -4573,6 +4573,64 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIsNotNone(sc_res)
             self.assertEqual(m_wait.call_args.kwargs["wait_seconds"], 22.0)
 
+    def test_pre_execution_three_party_plan_consensus_gate(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            sid = "plan-gate-sess"
+            b0 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b0["plan_consensus"], "none")
+
+            b1 = collab_blackboard.record_plan_vote(
+                sid, reviewer_vote="agree", helper_vote="object", negotiation_round=1, base_dir=cdir
+            )
+            self.assertEqual(b1["plan_consensus"], "rejected")
+
+            b2 = collab_blackboard.record_plan_vote(
+                sid, reviewer_vote="agree", helper_vote="agree", executor_vote="pending", negotiation_round=2, base_dir=cdir
+            )
+            self.assertEqual(b2["plan_consensus"], "negotiating")
+            self.assertFalse(collab_blackboard.is_plan_approved(b2))
+
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}):
+                deny_res = hook._check_collab_write_lock(sid)
+                self.assertIsNotNone(deny_res)
+                self.assertEqual(deny_res["decision"], "deny")
+                self.assertIn("negotiating", deny_res["reason"])
+                self.assertIn("plan-vote", deny_res["reason"])
+
+                from frostbyte import cli as fb_cli
+
+                rc = fb_cli.main(["plan-vote", "--sid", sid, "--vote", "agree"])
+                self.assertEqual(rc, 0)
+                b3 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b3["plan_consensus"], "approved")
+                self.assertTrue(collab_blackboard.is_plan_approved(b3))
+                self.assertIsNone(hook._check_collab_write_lock(sid))
+
+                # Changing plan_hash invalidates stale approval and requires re-voting
+                h1 = collab_blackboard.compute_plan_hash("plan v1")
+                h2 = collab_blackboard.compute_plan_hash("plan v2")
+                b4 = collab_blackboard.record_plan_vote(
+                    sid, reviewer_vote="agree", helper_vote="agree", executor_vote="agree", plan_hash=h1, base_dir=cdir
+                )
+                self.assertTrue(collab_blackboard.is_plan_approved(b4, plan_hash=h1))
+                b5 = collab_blackboard.record_plan_vote(
+                    sid, reviewer_vote="agree", plan_hash=h2, negotiation_round=1, base_dir=cdir
+                )
+                self.assertEqual(b5["plan_consensus"], "negotiating")
+                self.assertFalse(collab_blackboard.is_plan_approved(b5, plan_hash=h2))
+
+                # Executor objection via CLI records reason without crashing
+                rc_obj = fb_cli.main(["plan-vote", "--sid", sid, "--vote", "object", "--reason", "missing verify cmd"])
+                self.assertEqual(rc_obj, 0)
+                b6 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b6["plan_consensus"], "rejected")
+                self.assertEqual(b6["plan_objection_note"], "missing verify cmd")
+
 
 if __name__ == "__main__":
     unittest.main()

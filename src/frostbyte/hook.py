@@ -496,6 +496,19 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         if not bpath.is_file():
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        if (
+            str(board.get("plan_consensus") or "none") in ("negotiating", "rejected")
+            and int(board.get("plan_negotiation_round") or 0) >= 1
+            and str(board.get("executor_plan_vote") or "pending") != "agree"
+        ):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked file mutation while 3-party pre-execution plan consensus is '{board.get('plan_consensus')}' "
+                    f"(awaiting executor_plan_vote='agree'). Verify plan feasibility and run "
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree` first."
+                ),
+            }
         if bool(board.get("escalation_flag")):
             return None
         if str(board.get("last_route") or "") not in ("web_relay", "hybrid_pack"):
@@ -2488,6 +2501,14 @@ def handle_pre_invocation(
                 board_patch["review_round"] = 0
                 board_patch["last_review_diff_hash"] = ""
                 board_patch["signoff_note"] = ""
+                board_patch["plan_consensus"] = "none"
+                board_patch["helper_plan_vote"] = "pending"
+                board_patch["reviewer_plan_vote"] = "pending"
+                board_patch["executor_plan_vote"] = "pending"
+                board_patch["plan_negotiation_round"] = 0
+                board_patch["plan_hash"] = ""
+                board_patch["approved_plan_hash"] = ""
+                board_patch["plan_objection_note"] = ""
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
@@ -2603,8 +2624,9 @@ def handle_pre_invocation(
                 )
                 plan_msg = (
                     f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
-                    "Apply the exact patch/directives below directly via `edit_file` / `fb_apply_edits` "
-                    "(do NOT re-read or re-scan files already specified), run the verify command, and stop concisely once passing:\n\n"
+                    "Pre-Execution 3-Party Gate: verify feasibility/regression risk of the plan below (Helper & Reviewer have voted); "
+                    f"if sound, run `python -m frostbyte.cli plan-vote --sid {rid} --vote agree` to unlock `plan_consensus='approved'` and apply the exact patch via `edit_file` / `fb_apply_edits` "
+                    "(do NOT re-scan files already specified), then run the verify command and stop concisely once passing:\n\n"
                     f"{str(audit_plan.get('text') or '')[:1500]}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}

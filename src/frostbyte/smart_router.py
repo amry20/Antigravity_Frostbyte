@@ -2630,6 +2630,73 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 break
 
         model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+        if (
+            status == "completed"
+            and text
+            and purpose in ("plan", "qa", "hybrid_pack")
+            and _NEEDS_CONTEXT_REPLY_RE.search(text) is None
+            and (purpose in ("plan", "hybrid_pack") or "FIX_PLAN:" in text or len(text) >= 240)
+        ):
+            val_res = validate_plan_with_helper(
+                text,
+                prompt_goal=str(job.get("prompt") or ""),
+                mitm_dir=eff_mitm_dir,
+            )
+            h_vote = str(val_res.get("vote") or "pending")
+            p_hash = collab_blackboard.compute_plan_hash(text)
+            neg_round = 1
+            if h_vote == "object" and hops_used < max_hops and cid and req_id and resp_id:
+                collab_blackboard.record_plan_vote(
+                    session_key,
+                    reviewer_vote="agree",
+                    helper_vote="object",
+                    negotiation_round=neg_round,
+                    plan_hash=p_hash,
+                    objection_note=str(val_res.get("reason") or ""),
+                    base_dir=collab_dir,
+                )
+                obj_reason = str(val_res.get("reason") or "Verify feasibility against local repo facts.")[:350]
+                revise_prompt = (
+                    f"[Helper Pre-Execution Objection | Round {neg_round}]\n"
+                    f"Helper (`{DEFAULT_HELPER_CONTEXT_MODEL}`) objected to the proposal:\n{obj_reason}\n\n"
+                    "Revise the FIX_PLAN / proposal to address this objection concisely before Executor validation."
+                )
+                hops_used += 1
+                t_rev = web_relay_client.start_background_turn(
+                    prompt=revise_prompt,
+                    model=model,
+                    effort=effort,
+                    relay_id=relay_id,
+                    conversation_id=cid,
+                    parent_request_id=req_id,
+                    parent_response_id=resp_id,
+                    timeout=timeout_s,
+                    base_dir=relay_dir,
+                )
+                t_rev_id = str(t_rev.get("task_id") or "")
+                t_rev_done = _wait_until_terminal(t_rev_id, timeout_s=timeout_s, base_dir=relay_dir) if t_rev_id else None
+                if isinstance(t_rev_done, dict) and str(t_rev_done.get("status") or "") == "completed":
+                    final_task = t_rev_done
+                    text = str(t_rev_done.get("display_text") or t_rev_done.get("text") or "").strip()
+                    task_id = t_rev_id
+                    p_hash = collab_blackboard.compute_plan_hash(text)
+                    neg_round += 1
+                    val_res2 = validate_plan_with_helper(
+                        text,
+                        prompt_goal=str(job.get("prompt") or ""),
+                        mitm_dir=eff_mitm_dir,
+                    )
+                    h_vote = str(val_res2.get("vote") or "pending")
+            collab_blackboard.record_plan_vote(
+                session_key,
+                reviewer_vote="agree",
+                helper_vote=h_vote,
+                executor_vote="pending",
+                negotiation_round=neg_round,
+                plan_hash=p_hash,
+                base_dir=collab_dir,
+            )
+
         if status == "completed" and text:
             low_txt = text.lower()
             verdict = parse_review_verdict(text) if purpose == "post_fix_review" else ""
@@ -3178,6 +3245,46 @@ def try_run_deterministic_check(prompt: str, *, cwd: Path | None = None, timeout
     if len(clean_out) > 1500:
         clean_out = clean_out[:1470].rstrip() + "\n... [truncated]"
     return {"label": label, "output": clean_out}
+
+
+def validate_plan_with_helper(
+    proposal_text: str,
+    *,
+    prompt_goal: str = "",
+    mitm_dir: Path | None = None,
+) -> dict[str, str]:
+    """Have Helper LLM challenge a Web Relay proposal against goal/feasibility before Executor runs."""
+    if mitm_dir is None or os.environ.get("PYTEST_CURRENT_TEST"):
+        return {"vote": "agree", "reason": "offline_skip"}
+    val_prompt = (
+        "You are Role 1 (Helper) in FrostByte's Pre-Execution 3-Party Plan Consensus.\n"
+        "Review the Senior Reviewer's proposal against the user goal.\n"
+        "Reply ONLY JSON: {\"vote\": \"agree\"|\"object\", \"reason\": \"<= 25 words\"}.\n"
+        "Vote 'object' ONLY if the proposal has an obvious missing file/verification step or contradicts the user goal.\n\n"
+        f"User Goal: {prompt_goal[:400]}\n"
+        f"Proposal:\n{proposal_text[:1200]}"
+    )
+    res = call_helper_llm_json(
+        val_prompt,
+        mitm_dir=mitm_dir,
+        timeout_sec=max(4.0, DEFAULT_HELPER_TIMEOUT_SEC),
+        helper_model=DEFAULT_HELPER_CONTEXT_MODEL,
+        max_tokens=96,
+        response_schema={
+            "type": "OBJECT",
+            "properties": {
+                "vote": {"type": "STRING", "enum": ["agree", "object"]},
+                "reason": {"type": "STRING"},
+            },
+            "required": ["vote", "reason"],
+        },
+    )
+    if isinstance(res, dict) and str(res.get("vote") or "").strip().lower() in ("agree", "object"):
+        return {
+            "vote": str(res["vote"]).strip().lower(),
+            "reason": str(res.get("reason") or "").strip()[:240],
+        }
+    return {"vote": "pending", "reason": "helper_timeout_fallback"}
 
 
 def _main(argv: list[str] | None = None) -> int:

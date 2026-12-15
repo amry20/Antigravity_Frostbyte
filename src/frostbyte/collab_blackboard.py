@@ -104,6 +104,14 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "reviewer_summary": "",
         "last_test_summary": {},
         "last_error_excerpt": "",
+        "plan_consensus": "none",
+        "helper_plan_vote": "pending",
+        "reviewer_plan_vote": "pending",
+        "executor_plan_vote": "pending",
+        "plan_negotiation_round": 0,
+        "plan_hash": "",
+        "approved_plan_hash": "",
+        "plan_objection_note": "",
     }
 
 
@@ -239,6 +247,122 @@ def is_diff_approved(board: dict[str, Any], diff_hash: str = "") -> bool:
     if diff_hash and diff_hash != approved_hash:
         return False
     return True
+
+
+def compute_plan_hash(plan_text: str) -> str:
+    """Return short SHA-256 digest binding pre-execution consensus votes to a specific plan revision."""
+    import hashlib
+
+    norm = " ".join(str(plan_text or "").split())
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def compute_plan_consensus(board: dict[str, Any]) -> str:
+    """Compute pre-execution 3-party plan consensus ('none'|'negotiating'|'approved'|'rejected')."""
+    if not isinstance(board, dict):
+        return "none"
+    votes = (
+        str(board.get("helper_plan_vote") or "pending").strip().lower(),
+        str(board.get("reviewer_plan_vote") or "pending").strip().lower(),
+        str(board.get("executor_plan_vote") or "pending").strip().lower(),
+    )
+    if any(v in ("object", "rejected") for v in votes):
+        return "rejected"
+    if all(v == "agree" for v in votes):
+        p_hash = str(board.get("plan_hash") or "").strip()
+        a_hash = str(board.get("approved_plan_hash") or "").strip()
+        if p_hash and a_hash and p_hash != a_hash:
+            return "negotiating"
+        return "approved"
+    if any(v == "agree" for v in votes):
+        return "negotiating"
+    return "none"
+
+
+def is_plan_approved(board: dict[str, Any], plan_hash: str = "") -> bool:
+    """Return True when all 3 parties agreed on the plan (and optional plan_hash matches)."""
+    if compute_plan_consensus(board) != "approved":
+        return False
+    if plan_hash:
+        a_hash = str(board.get("approved_plan_hash") or "").strip()
+        if a_hash and a_hash != plan_hash:
+            return False
+    return True
+
+
+def reset_plan_consensus(
+    session_key: str,
+    *,
+    plan_hash: str = "",
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Reset pre-execution plan votes for a new task or revised plan."""
+    sid = validate_session_key(session_key)
+    cdir = resolve_collab_dir(base_dir)
+    bpath, lpath = _board_paths(sid, cdir)
+    with file_flock(lpath):
+        b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
+        b["plan_consensus"] = "none"
+        b["helper_plan_vote"] = "pending"
+        b["reviewer_plan_vote"] = "pending"
+        b["executor_plan_vote"] = "pending"
+        b["plan_negotiation_round"] = 0
+        b["plan_hash"] = str(plan_hash or "").strip()
+        b["approved_plan_hash"] = ""
+        b["plan_objection_note"] = ""
+        b["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, b)
+        return b
+
+
+def record_plan_vote(
+    session_key: str,
+    *,
+    helper_vote: str | None = None,
+    reviewer_vote: str | None = None,
+    executor_vote: str | None = None,
+    negotiation_round: int | None = None,
+    plan_hash: str | None = None,
+    objection_note: str | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically record pre-execution plan votes and recompute `plan_consensus`."""
+    sid = validate_session_key(session_key)
+    cdir = resolve_collab_dir(base_dir)
+    bpath, lpath = _board_paths(sid, cdir)
+    with file_flock(lpath):
+        b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
+        if plan_hash is not None:
+            new_h = str(plan_hash).strip()
+            old_h = str(b.get("plan_hash") or "").strip()
+            if new_h and old_h and new_h != old_h:
+                b["helper_plan_vote"] = "pending"
+                b["reviewer_plan_vote"] = "pending"
+                b["executor_plan_vote"] = "pending"
+                b["approved_plan_hash"] = ""
+            b["plan_hash"] = new_h
+        if helper_vote is not None:
+            b["helper_plan_vote"] = str(helper_vote).strip().lower() or "pending"
+        if reviewer_vote is not None:
+            b["reviewer_plan_vote"] = str(reviewer_vote).strip().lower() or "pending"
+        if executor_vote is not None:
+            b["executor_plan_vote"] = str(executor_vote).strip().lower() or "pending"
+        if negotiation_round is not None:
+            b["plan_negotiation_round"] = max(0, int(negotiation_round))
+        if objection_note is not None:
+            b["plan_objection_note"] = str(objection_note).strip()[:400]
+        if (
+            b.get("helper_plan_vote") == "agree"
+            and b.get("reviewer_plan_vote") == "agree"
+            and b.get("executor_plan_vote") == "agree"
+        ):
+            b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
+        b["plan_consensus"] = compute_plan_consensus(b)
+        b["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, b)
+        return b
 
 
 def set_pending_web_task(

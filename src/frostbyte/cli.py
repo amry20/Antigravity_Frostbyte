@@ -125,6 +125,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
 
+    p_plan_vote = sub.add_parser("plan-vote", help="Record pre-execution 3-party plan consensus vote")
+    p_plan_vote.add_argument("--sid", required=True, help="Collab blackboard session key")
+    p_plan_vote.add_argument("--vote", required=True, choices=["agree", "object"], help="Vote value")
+    p_plan_vote.add_argument("--role", default="executor", choices=["executor", "helper", "reviewer"], help="Voter role")
+    p_plan_vote.add_argument("--reason", default="", help="Objection or approval note")
+    p_plan_vote.add_argument("--plan-hash", default="", help="Optional plan hash to bind vote")
+
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -521,6 +528,64 @@ def main(argv: list[str] | None = None) -> int:
         from .batch_tools import session_snapshot
 
         sys.stdout.write(session_snapshot(args.root) + "\n")
+        return 0
+
+    if args.subcommand == "plan-vote":
+        from . import collab_blackboard, smart_router
+
+        kw: dict[str, Any] = {}
+        if args.role == "helper":
+            kw["helper_vote"] = args.vote
+        elif args.role == "reviewer":
+            kw["reviewer_vote"] = args.vote
+        else:
+            kw["executor_vote"] = args.vote
+        if args.plan_hash:
+            kw["plan_hash"] = args.plan_hash
+        if args.reason:
+            kw["objection_note"] = args.reason
+        b = collab_blackboard.record_plan_vote(args.sid, **kw)
+        renegotiated = False
+        if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                ws_cwd = Path(str(b.get("workspace_cwd") or Path.cwd()))
+                rid_ws = smart_router.build_collab_relay_id(args.sid, workspace_cwd=ws_cwd)
+                obj_txt = str(args.reason or "Executor objected; revise plan for feasibility.")[:350]
+                smart_router.trigger_collab_job_thread(
+                    {
+                        "session_key": args.sid,
+                        "purpose": "plan",
+                        "prompt": (
+                            f"[Executor Pre-Execution Objection | Round {int(b.get('plan_negotiation_round') or 1) + 1}]\n"
+                            f"Executor objected:\n{obj_txt}\n\n"
+                            "Revise the FIX_PLAN to address this objection so Helper, Reviewer, and Executor can all agree."
+                        ),
+                        "model": "fast",
+                        "effort": "low",
+                        "relay_id": rid_ws,
+                        "max_hops": 4,
+                        "timeout": 90,
+                        "cwd": str(ws_cwd),
+                    }
+                )
+                renegotiated = True
+            except Exception:
+                renegotiated = False
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "session_key": b.get("session_key"),
+                    "plan_consensus": b.get("plan_consensus"),
+                    "helper_plan_vote": b.get("helper_plan_vote"),
+                    "reviewer_plan_vote": b.get("reviewer_plan_vote"),
+                    "executor_plan_vote": b.get("executor_plan_vote"),
+                    "plan_hash": b.get("plan_hash"),
+                    "renegotiated": renegotiated,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
         return 0
 
     if args.subcommand == "doctor":
