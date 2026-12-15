@@ -2265,3 +2265,214 @@ def test_stream_gemini_turn_falls_back_to_auto_on_quota_429(
     assert res["ok"] is True
     assert res["meta"]["mode_cat_enum"] == "MODE_CATEGORY_AUTO"
     assert res["summary"]["display_text"] == "Auto answered after quota"
+
+
+def test_cdp_precheck_backoff_and_outside_relay_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient CDP failure triggers backoff without holding relay_turn_lock."""
+    web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+        },
+        base_dir=tmp_path,
+    )
+
+    events: list[str] = []
+    cdp_calls: list[dict[str, Any]] = []
+
+    def _fake_cdp_refresh(**kwargs: Any) -> dict[str, Any]:
+        cdp_calls.append(kwargs)
+        events.append("cdp_check")
+        return {"triggered": True, "status": "error", "logged_in": False, "error": "cdp_port_unreachable"}
+
+    orig_get_lock = web_relay_client._get_relay_lock
+
+    def _tracked_get_lock(relay_id: str, base_dir: Path | str | None, *, timeout_sec: float = 120.0) -> Any:
+        events.append("acquire_lock")
+        return orig_get_lock(relay_id, base_dir, timeout_sec=timeout_sec)
+
+    ok_payload = [None, ["c_1", "r_1"], None, None, [["rc_1", ["OK"], None, None, None, None, None, None, [2]]], None, None, None, "r_1"]
+    ok_raw = ")]}'\n\n80\n" + json.dumps([["wrb.fr", None, json.dumps(ok_payload)]]) + "\n"
+    monkeypatch.setattr(web_relay_cdp, "maybe_refresh_cdp_before_use", _fake_cdp_refresh)
+    monkeypatch.setattr(web_relay_client, "_get_relay_lock", _tracked_get_lock)
+    monkeypatch.setattr(
+        web_relay_client,
+        "_stream_generate_http_callback",
+        lambda **_kw: ("200", ok_raw, web_relay_client.decode_stream_generate_items(ok_raw), False, "", False),
+    )
+
+    res1 = web_relay_client.stream_gemini_turn(
+        prompt="turn 1", model="fast", relay_id="r_cdp_lock", timeout=60, base_dir=tmp_path, _force_cdp_check=True
+    )
+    res2 = web_relay_client.stream_gemini_turn(
+        prompt="turn 2", model="fast", relay_id="r_cdp_lock", timeout=60, base_dir=tmp_path, _force_cdp_check=True
+    )
+    assert res1["ok"] is True
+    assert res2["ok"] is True
+    # Only 1 CDP pre-check was executed; turn 2 was skipped by backoff.
+    assert len(cdp_calls) == 1
+    # CDP pre-check ran BEFORE acquiring relay_turn_lock.
+    assert events[:2] == ["cdp_check", "acquire_lock"]
+    web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+
+
+def test_cdp_recovery_with_backoff_preserves_parent_response_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-failure CDP recovery retries with backoff and preserves original parent_response_id."""
+    web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=old; SAPISID=old", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_old",
+            "gql_sub_unavailable": True,
+        },
+        base_dir=tmp_path,
+    )
+    web_relay_store.save_relay(
+        "r_preserve",
+        {
+            "conversation_id": "c_orig",
+            "parent_request_id": "r_orig",
+            "parent_response_id": "rc_orig",
+        },
+        base_dir=tmp_path,
+    )
+
+    err13_raw = ")]}'\n\n39\n" + json.dumps([["wrb.fr", None, None, None, None, [13]]]) + "\n"
+    ok_payload = [None, ["c_orig", "r_new"], None, None, [["rc_new", ["Recovered with parent"], None, None, None, None, None, None, [2]]], None, None, None, "r_new"]
+    ok_raw = ")]}'\n\n120\n" + json.dumps([["wrb.fr", None, json.dumps(ok_payload)]]) + "\n"
+
+    cdp_attempts = {"n": 0}
+    sg_bodies: list[str] = []
+
+    def _fake_cdp_refresh(*, force: bool = False, **_kw: Any) -> dict[str, Any]:
+        if not force:
+            return {"triggered": False, "status": "fresh", "logged_in": True}
+        cdp_attempts["n"] += 1
+        if cdp_attempts["n"] == 1:
+            return {"triggered": True, "status": "error", "logged_in": False, "error": "transient_ws_drop"}
+        web_relay_store.save_cookie("__Secure-1PSID=fresh; SAPISID=fresh", base_dir=tmp_path)
+        web_relay_store.update_state({"snlm0e": "at_fresh", "logged_in": True}, base_dir=tmp_path)
+        return {"triggered": True, "status": "logged_in", "logged_in": True}
+
+    def _fake_sg(*, body: str, headers: list[str], **_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        decoded = urllib.parse.unquote_plus(body)
+        sg_bodies.append(decoded)
+        cookie_hdr = next((h for h in headers if h.startswith("Cookie:")), "")
+        if "fresh" not in cookie_hdr:
+            # First two attempts (initial + SG err-13 retry) fail with err13 / 401
+            if len(sg_bodies) == 1:
+                return ("200", err13_raw, web_relay_client.decode_stream_generate_items(err13_raw), False, "", False)
+            return ("401", "unauthorized", [], False, "", False)
+        return ("200", ok_raw, web_relay_client.decode_stream_generate_items(ok_raw), False, "", False)
+
+    monkeypatch.setattr(web_relay_cdp, "maybe_refresh_cdp_before_use", _fake_cdp_refresh)
+    monkeypatch.setattr(web_relay_client, "sync_session", lambda **kw: {"snlm0e": "at_old", "f_sid": "123", "bl": "boq_1"})
+    monkeypatch.setattr(web_relay_client, "fetch_conversation_turns", lambda *_a, **_kw: [])
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client.time, "sleep", lambda _s: None)
+
+    res = web_relay_client.stream_gemini_turn(
+        prompt="continue", model="fast", relay_id="r_preserve", timeout=60, base_dir=tmp_path, _force_cdp_check=True
+    )
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Recovered with parent"
+    assert cdp_attempts["n"] == 2
+    # The final recovered SG call must still carry original parent_response_id ("rc_orig"), NOT "".
+    assert "rc_orig" in sg_bodies[-1]
+    saved = web_relay_store.load_relay("r_preserve", base_dir=tmp_path)
+    assert saved["parent_response_id"] == "rc_new"
+    web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+
+
+def test_failed_turn_does_not_overwrite_parent_response_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed or timed-out turn must not overwrite saved parent_response_id in relay store."""
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {"logged_in": True, "bl": "boq_1", "f_sid": "123", "snlm0e": "at_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    web_relay_store.save_relay(
+        "r_keep_parent",
+        {
+            "conversation_id": "c_keep",
+            "parent_request_id": "r_keep",
+            "parent_response_id": "rc_keep",
+        },
+        base_dir=tmp_path,
+    )
+
+    partial_payload = [None, ["c_keep", "r_bad"], None, None, [["rc_bad", ["Partial"], None, None, None, None, None, None, [2]]], None, None, None, "r_bad"]
+    partial_raw = ")]}'\n\n80\n" + json.dumps([["wrb.fr", None, json.dumps(partial_payload)]]) + "\n"
+    monkeypatch.setattr(
+        web_relay_client,
+        "_stream_generate_http_callback",
+        lambda **_kw: ("200", partial_raw, web_relay_client.decode_stream_generate_items(partial_raw), True, "", False),
+    )
+
+    res = web_relay_client.stream_gemini_turn(
+        prompt="fail me", model="fast", relay_id="r_keep_parent", timeout=30, base_dir=tmp_path
+    )
+    assert res["ok"] is False
+    assert res["status"] == "timed_out"
+    saved = web_relay_store.load_relay("r_keep_parent", base_dir=tmp_path)
+    assert saved["parent_response_id"] == "rc_keep"
+
+
+def test_run_stream_with_disconnect_retry_backoff_and_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_run_stream_with_disconnect_retry retries with exponential backoff and respects cancel_event."""
+    waits: list[float] = []
+    monkeypatch.setattr(web_relay_client.time, "sleep", lambda s: waits.append(s))
+
+    attempts = {"n": 0}
+
+    def _flaky_stream(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            return ("000", "", [], False, "curl: (52) Empty reply from server", False)
+        return ("200", "ok", [{"text": "done"}], False, "", False)
+
+    res = web_relay_client._run_stream_with_disconnect_retry(
+        _flaky_stream,
+        url="https://example.invalid",
+        headers=[],
+        body="{}",
+        timeout_fn=lambda: 30,
+        rem_fn=lambda _m=0: 30,
+    )
+    assert res[0] == "200"
+    assert attempts["n"] == 3
+    assert waits == [0.35, 0.7]
+
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    cancel_attempts = {"n": 0}
+
+    def _cancelled_stream(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        cancel_attempts["n"] += 1
+        return ("000", "", [], False, "curl: (52) Empty reply from server", False)
+
+    res_c = web_relay_client._run_stream_with_disconnect_retry(
+        _cancelled_stream,
+        url="https://example.invalid",
+        headers=[],
+        body="{}",
+        timeout_fn=lambda: 30,
+        rem_fn=lambda _m=0: 30,
+        cancel_event=cancel_ev,
+    )
+    assert cancel_attempts["n"] == 1
+    assert res_c[0] == "000"

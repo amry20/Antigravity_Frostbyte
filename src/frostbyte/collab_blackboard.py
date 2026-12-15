@@ -45,7 +45,7 @@ DEBATE_STATUSES = frozenset(
         "escalated",
     }
 )
-DEBATE_CLOSED_OBJECTION_STATUSES = frozenset({"resolved", "accepted_risk"})
+DEBATE_CLOSED_OBJECTION_STATUSES = frozenset({"resolved", "accepted_risk", "superseded"})
 _ROLE_TO_ACTOR = {"executor": "main", "reviewer": "web_relay", "helper": "helper"}
 _ACTOR_TO_ROLE = {"main": "executor", "web_relay": "reviewer", "helper": "helper"}
 
@@ -466,6 +466,13 @@ def record_plan_vote(
                 b["reviewer_plan_vote"] = "pending"
                 b["executor_plan_vote"] = "pending"
                 b["approved_plan_hash"] = ""
+                b["plan_objection_note"] = ""
+                b["debate_last_error"] = ""
+                obs_prev = b.get("plan_open_objections")
+                if isinstance(obs_prev, list):
+                    for o in obs_prev:
+                        if isinstance(o, dict) and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES:
+                            o["status"] = "superseded"
             b["plan_hash"] = new_h
         eff_role_pre = str(actor_role or "").strip().lower()
         if not eff_role_pre:

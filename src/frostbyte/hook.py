@@ -2711,9 +2711,17 @@ def handle_pre_invocation(
                 board_patch["modified_files"] = []
                 board_patch["last_exec_summary"] = {}
                 board_patch["last_peer_check_diff_hash"] = ""
+            prev_plan_cons = (
+                collab_blackboard.compute_plan_consensus(prev_board) if isinstance(prev_board, dict) else "none"
+            )
             preserve_plan_votes = bool(
                 (route == "tools" and has_active_audit_plan)
-                or (prev_primary and primary_goal_now == prev_primary and is_followup_msg)
+                or (
+                    prev_primary
+                    and primary_goal_now == prev_primary
+                    and is_followup_msg
+                    and not (route == "tools" and not has_active_audit_plan and prev_plan_cons == "rejected")
+                )
             )
             if goal_now != prev_goal:
                 board_patch["consensus"] = "pending" if (route == "tools" and board_patch["requires_post_review"]) else "none"

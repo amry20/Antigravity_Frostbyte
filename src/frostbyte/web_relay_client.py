@@ -1620,7 +1620,7 @@ def _run_stream_with_disconnect_retry(
     rem_fn: Callable[[int], int],
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
-    max_retries: int = 1,
+    max_retries: int = 2,
     idle_cap: int | None = 120,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     attempt = 0
@@ -1641,7 +1641,9 @@ def _run_stream_with_disconnect_retry(
         finally:
             _STREAM_MAX_TOTAL_LOCAL.max_total_timeout = prev_max_total
         http_status, body_text, items, timed_out, stderr_text, cancelled = res
-        if attempt >= max_retries or rem_fn(0) < 15:
+        if cancel_event is not None and cancel_event.is_set():
+            return res
+        if attempt >= max_retries or rem_fn(0) < 8:
             return res
         if not _is_pre_first_byte_disconnect(
             http_status=http_status,
@@ -1652,8 +1654,14 @@ def _run_stream_with_disconnect_retry(
             stderr_text=stderr_text,
         ):
             return res
+        delay = min(2.0, 0.35 * (2 ** attempt), max(0.0, float(rem_fn(0)) - 5.0))
         attempt += 1
-        time.sleep(0.35)
+        if delay > 0:
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    return res
+            else:
+                time.sleep(delay)
 
 
 def _stream_http_raw_impl(
@@ -1891,6 +1899,157 @@ _RELAY_LOCKS_GUARD = threading.Lock()
 _RELAY_LOCKS: dict[tuple[str, str], threading.RLock] = {}
 _RAW_WORKER_POLL = threading.local()
 
+_CDP_RECOVERY_GUARD = threading.Lock()
+_CDP_BACKOFF_STATE: dict[tuple[str, str], dict[str, Any]] = {}
+_CDP_BACKOFF_BASE_SEC = 2.0
+_CDP_BACKOFF_MAX_SEC = 30.0
+
+
+def _cdp_backoff_key(base_dir: Path | str | None, account_id: str | None) -> tuple[str, str]:
+    eff_acct = str(account_id or "default").strip() or "default"
+    return (str(web_relay_store.resolve_web_relay_dir(base_dir)), eff_acct)
+
+
+def _cdp_backoff_remaining(
+    base_dir: Path | str | None,
+    account_id: str | None,
+    *,
+    now: float | None = None,
+) -> float:
+    cur_now = time.monotonic() if now is None else float(now)
+    key = _cdp_backoff_key(base_dir, account_id)
+    with _CDP_RECOVERY_GUARD:
+        entry = _CDP_BACKOFF_STATE.get(key)
+        if not entry:
+            return 0.0
+        rem = float(entry.get("next_retry_at") or 0.0) - cur_now
+        return rem if rem > 0.0 else 0.0
+
+
+def _record_cdp_outcome(
+    base_dir: Path | str | None,
+    account_id: str | None,
+    *,
+    ok: bool,
+    error: str = "",
+    now: float | None = None,
+) -> float:
+    cur_now = time.monotonic() if now is None else float(now)
+    key = _cdp_backoff_key(base_dir, account_id)
+    with _CDP_RECOVERY_GUARD:
+        if ok:
+            _CDP_BACKOFF_STATE.pop(key, None)
+            return 0.0
+        prev = _CDP_BACKOFF_STATE.get(key) or {}
+        failures = int(prev.get("failures") or 0) + 1
+        delay = min(_CDP_BACKOFF_MAX_SEC, _CDP_BACKOFF_BASE_SEC * (2 ** min(failures - 1, 4)))
+        _CDP_BACKOFF_STATE[key] = {
+            "failures": failures,
+            "next_retry_at": cur_now + delay,
+            "last_error": str(error or ""),
+        }
+        return delay
+
+
+def _reset_cdp_backoff(base_dir: Path | str | None = None, account_id: str | None = None) -> None:
+    with _CDP_RECOVERY_GUARD:
+        if base_dir is None and account_id is None:
+            _CDP_BACKOFF_STATE.clear()
+            return
+        _CDP_BACKOFF_STATE.pop(_cdp_backoff_key(base_dir, account_id), None)
+
+
+def _maybe_precheck_cdp_with_backoff(
+    *,
+    account_id: str,
+    base_dir: Path | str | None,
+    max_uses: int | None,
+    timeout: int | float,
+) -> dict[str, Any]:
+    rem_backoff = _cdp_backoff_remaining(base_dir, account_id)
+    if rem_backoff > 0.0:
+        return {
+            "triggered": False,
+            "status": "backoff",
+            "logged_in": False,
+            "backoff_remaining": round(rem_backoff, 3),
+        }
+    headless_to = min(10.0, max(3.0, float(timeout) * 0.25))
+    try:
+        from . import web_relay_cdp
+
+        cdp_res = web_relay_cdp.maybe_refresh_cdp_before_use(
+            account_id=account_id,
+            base_dir=base_dir,
+            max_uses=max_uses,
+            headless_timeout_sec=headless_to,
+        )
+        if cdp_res.get("triggered"):
+            if cdp_res.get("logged_in"):
+                _record_cdp_outcome(base_dir, account_id, ok=True)
+            elif cdp_res.get("status") in ("error", "expired", "busy", "waiting_login", "cooldown"):
+                _record_cdp_outcome(
+                    base_dir,
+                    account_id,
+                    ok=False,
+                    error=str(cdp_res.get("error") or cdp_res.get("status") or ""),
+                )
+        return cdp_res
+    except Exception as exc:
+        _record_cdp_outcome(base_dir, account_id, ok=False, error=str(exc))
+        return {"triggered": True, "status": "error", "logged_in": False, "error": str(exc)}
+
+
+def _recover_cdp_session_with_backoff(
+    *,
+    account_id: str,
+    base_dir: Path | str | None,
+    rem_fn: Callable[[int], int],
+    cancel_event: threading.Event | None = None,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    last_res: dict[str, Any] = {"triggered": False, "status": "skipped", "logged_in": False}
+    for attempt in range(max(1, int(max_attempts))):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        rem = rem_fn(0)
+        if rem < 12:
+            break
+        if attempt > 0:
+            delay = min(1.5, 0.4 * (2 ** (attempt - 1)), max(0.0, float(rem) - 10.0))
+            if delay > 0:
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        break
+                else:
+                    time.sleep(delay)
+        headless_to = min(12.0, max(4.0, float(rem_fn(0)) * 0.4))
+        try:
+            from . import web_relay_cdp
+
+            cdp_res = web_relay_cdp.maybe_refresh_cdp_before_use(
+                account_id=account_id,
+                base_dir=base_dir,
+                force=True,
+                headless_timeout_sec=headless_to,
+            )
+            last_res = cdp_res
+            if cdp_res.get("logged_in"):
+                _record_cdp_outcome(base_dir, account_id, ok=True)
+                return cdp_res
+            _record_cdp_outcome(
+                base_dir,
+                account_id,
+                ok=False,
+                error=str(cdp_res.get("error") or cdp_res.get("status") or ""),
+            )
+            if cdp_res.get("status") in ("skipped", "cooldown") or cdp_res.get("method") == "no_browser":
+                break
+        except Exception as exc:
+            _record_cdp_outcome(base_dir, account_id, ok=False, error=str(exc))
+            last_res = {"triggered": True, "status": "error", "logged_in": False, "error": str(exc)}
+    return last_res
+
 
 @contextlib.contextmanager
 def raw_worker_polling() -> Any:
@@ -1995,7 +2154,26 @@ def stream_gemini_turn(
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
     deadline = time.monotonic() + max(15.0, float(timeout))
-    lock_wait = min(25.0, max(5.0, float(timeout) * 0.35))
+    should_precheck_cdp = (
+        cookie_str is None
+        and state is None
+        and not allow_unauth
+        and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
+    )
+    if should_precheck_cdp:
+        eff_acct_pre = (
+            web_relay_store.validate_account_id(account_id)
+            if account_id
+            else web_relay_store.get_active_account_id(base_dir)
+        )
+        _maybe_precheck_cdp_with_backoff(
+            account_id=eff_acct_pre,
+            base_dir=base_dir,
+            max_uses=cdp_max_uses,
+            timeout=timeout,
+        )
+    rem_for_lock = max(1.0, deadline - time.monotonic())
+    lock_wait = min(25.0, max(5.0, float(timeout) * 0.35), rem_for_lock)
     try:
         with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
             return _stream_gemini_turn_unlocked(
@@ -2022,6 +2200,8 @@ def stream_gemini_turn(
                 cdp_max_uses=cdp_max_uses,
                 _allow_canned_fallback=_allow_canned_fallback,
                 _force_cdp_check=_force_cdp_check,
+                _pre_cdp_checked=should_precheck_cdp,
+                _allow_cdp_recovery=should_precheck_cdp,
                 _deadline=deadline,
             )
     except TimeoutError as exc:
@@ -2054,6 +2234,8 @@ def _stream_gemini_turn_unlocked(
     _allow_canned_fallback: bool = True,
     _skip_rotation: bool = False,
     _force_cdp_check: bool = False,
+    _pre_cdp_checked: bool = False,
+    _allow_cdp_recovery: bool | None = None,
     _cdp_retried: bool = False,
     _deadline: float | None = None,
 ) -> dict[str, Any]:
@@ -2069,17 +2251,14 @@ def _stream_gemini_turn_unlocked(
         and not _skip_rotation
         and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
     )
-    if should_check_cdp:
-        try:
-            from . import web_relay_cdp
-
-            web_relay_cdp.maybe_refresh_cdp_before_use(
-                account_id=eff_acct,
-                base_dir=base_dir,
-                max_uses=cdp_max_uses,
-            )
-        except Exception:
-            pass
+    can_cdp_recover = should_check_cdp if _allow_cdp_recovery is None else bool(_allow_cdp_recovery)
+    if should_check_cdp and not _pre_cdp_checked:
+        _maybe_precheck_cdp_with_backoff(
+            account_id=eff_acct,
+            base_dir=base_dir,
+            max_uses=cdp_max_uses,
+            timeout=timeout,
+        )
     local_state = dict(state) if state is not None else web_relay_store.load_state(base_dir, account_id=eff_acct)
     eff_cookie = (cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir, account_id=eff_acct)).strip()
     if not eff_cookie and not allow_unauth:
@@ -2141,6 +2320,11 @@ def _stream_gemini_turn_unlocked(
             if handover:
                 prompt = f"[Workspace Context Handover Summary (Chat Gen {gen})]\n{handover}\n\n{prompt}"
 
+    orig_conversation_id = conversation_id
+    orig_parent_request_id = parent_request_id
+    orig_parent_response_id = parent_response_id
+    leaf_reconciled = False
+
     turn_id = str(uuid.uuid4())
     _, variables, meta = build_graphql_payloads(
         prompt=prompt,
@@ -2187,6 +2371,7 @@ def _stream_gemini_turn_unlocked(
     timed_out = False
     stderr_text = ""
     cancelled = False
+    has_sg_auth_err = False
 
     if not used_stream_generate:
         xsrf = str(local_state.get("graphql_xsrf") or "")
@@ -2377,6 +2562,7 @@ def _stream_gemini_turn_unlocked(
                         parent_request_id = new_req
                         parent_response_id = new_resp
                         updated_leaf = True
+                        leaf_reconciled = True
                         break
                 if not updated_leaf and parent_response_id:
                     parent_response_id = ""
@@ -2511,9 +2697,9 @@ def _stream_gemini_turn_unlocked(
                 model="auto",
                 mode_id="",
                 effort=effort,
-                conversation_id=conversation_id,
-                parent_request_id=parent_request_id,
-                parent_response_id=parent_response_id,
+                conversation_id=conversation_id if leaf_reconciled else orig_conversation_id,
+                parent_request_id=parent_request_id if leaf_reconciled else orig_parent_request_id,
+                parent_response_id=parent_response_id if leaf_reconciled else orig_parent_response_id,
                 relay_id=relay_id,
                 dm=dm,
                 timeout=_rem_timeout(15),
@@ -2528,6 +2714,9 @@ def _stream_gemini_turn_unlocked(
                 cdp_max_uses=cdp_max_uses,
                 _allow_canned_fallback=False,
                 _force_cdp_check=_force_cdp_check,
+                _pre_cdp_checked=True,
+                _allow_cdp_recovery=can_cdp_recover,
+                _cdp_retried=_cdp_retried,
                 _deadline=deadline,
             )
         if canned_err and cur_mode_cat == "MODE_CATEGORY_AUTO":
@@ -2555,49 +2744,57 @@ def _stream_gemini_turn_unlocked(
                 cdp_max_uses=cdp_max_uses,
                 _allow_canned_fallback=False,
                 _force_cdp_check=_force_cdp_check,
+                _pre_cdp_checked=True,
+                _allow_cdp_recovery=can_cdp_recover,
+                _cdp_retried=_cdp_retried,
                 _deadline=deadline,
             )
 
-    if not ok and not _cdp_retried and should_check_cdp and _rem_timeout(0) >= 15 and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
-        try:
-            from . import web_relay_cdp
-
-            cdp_res = web_relay_cdp.maybe_refresh_cdp_before_use(
+    if (
+        not ok
+        and not cancelled
+        and not _cdp_retried
+        and can_cdp_recover
+        and _rem_timeout(0) >= 12
+        and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "") or has_sg_auth_err)
+    ):
+        cdp_res = _recover_cdp_session_with_backoff(
+            account_id=eff_acct,
+            base_dir=base_dir,
+            rem_fn=_rem_timeout,
+            cancel_event=cancel_event,
+        )
+        if cdp_res.get("logged_in"):
+            return _stream_gemini_turn_unlocked(
+                prompt=prompt,
+                state=None,
+                cookie_str=None,
+                model=model,
+                mode_id=mode_id,
+                effort=effort,
+                conversation_id=conversation_id if leaf_reconciled else orig_conversation_id,
+                parent_request_id=parent_request_id if leaf_reconciled else orig_parent_request_id,
+                parent_response_id=parent_response_id if leaf_reconciled else orig_parent_response_id,
+                relay_id=relay_id,
+                dm=dm,
+                timeout=_rem_timeout(15),
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
                 account_id=eff_acct,
                 base_dir=base_dir,
-                force=True,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                cdp_max_uses=cdp_max_uses,
+                _allow_canned_fallback=_allow_canned_fallback,
+                _skip_rotation=_skip_rotation,
+                _force_cdp_check=_force_cdp_check,
+                _pre_cdp_checked=True,
+                _allow_cdp_recovery=can_cdp_recover,
+                _cdp_retried=True,
+                _deadline=deadline,
             )
-            if cdp_res.get("logged_in"):
-                return _stream_gemini_turn_unlocked(
-                    prompt=prompt,
-                    state=None,
-                    cookie_str=None,
-                    model=model,
-                    mode_id=mode_id,
-                    effort=effort,
-                    conversation_id=conversation_id,
-                    parent_request_id=parent_request_id,
-                    parent_response_id=parent_response_id,
-                    relay_id=relay_id,
-                    dm=dm,
-                    timeout=_rem_timeout(15),
-                    allow_unauth=allow_unauth,
-                    on_frame=on_frame,
-                    cancel_event=cancel_event,
-                    account_id=eff_acct,
-                    base_dir=base_dir,
-                    workspace_path=workspace_path,
-                    max_turns=max_turns,
-                    max_chars=max_chars,
-                    cdp_max_uses=cdp_max_uses,
-                    _allow_canned_fallback=_allow_canned_fallback,
-                    _skip_rotation=_skip_rotation,
-                    _force_cdp_check=_force_cdp_check,
-                    _cdp_retried=True,
-                    _deadline=deadline,
-                )
-        except Exception:
-            pass
 
     if not _skip_rotation and not allow_unauth and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check):
         try:
@@ -2654,7 +2851,7 @@ def _stream_gemini_turn_unlocked(
     cid_out = str(summary.get("conversationId") or conversation_id)
     req_out = str(summary.get("requestId") or "")
     resp_out = str(summary.get("responseId") or "")
-    if cid_out and req_out and resp_out:
+    if ok and cid_out and req_out and resp_out:
         coords = {
             "conversation_id": cid_out,
             "parent_request_id": req_out,

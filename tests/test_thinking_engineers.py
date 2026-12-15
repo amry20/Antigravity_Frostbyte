@@ -796,6 +796,132 @@ class AuditAnomalyFixTests(unittest.TestCase):
         self.assertIn("Main IDE Turn", msg)
         self.assertIn("--response-to obj-001", msg)
 
+    def test_new_plan_hash_supersedes_old_objections_and_allows_consensus(self) -> None:
+        from frostbyte import collab_blackboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "sess-supersede"
+            collab_blackboard.record_plan_vote(
+                sid,
+                plan_hash="oldhash111111111",
+                helper_vote="object",
+                actor_role="helper",
+                objection_note="truncated patch",
+                base_dir=cdir,
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "plan_open_objections": [
+                        {
+                            "id": "obj-old-1",
+                            "owner": "helper",
+                            "severity": "blocker",
+                            "status": "open",
+                            "message": "truncated patch",
+                        }
+                    ]
+                },
+                base_dir=cdir,
+            )
+            b_old = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(collab_blackboard.compute_plan_consensus(b_old), "rejected")
+
+            # New plan_hash supersedes old votes and old open objections.
+            collab_blackboard.record_plan_vote(
+                sid,
+                plan_hash="newhash222222222",
+                reviewer_vote="agree",
+                actor_role="reviewer",
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                plan_hash="newhash222222222",
+                helper_vote="agree",
+                actor_role="helper",
+                base_dir=cdir,
+            )
+            b_final = collab_blackboard.record_plan_vote(
+                sid,
+                plan_hash="newhash222222222",
+                executor_vote="agree",
+                actor_role="executor",
+                base_dir=cdir,
+            )
+            self.assertEqual(collab_blackboard.compute_plan_consensus(b_final), "approved")
+            self.assertTrue(collab_blackboard.is_plan_approved(b_final, "newhash222222222"))
+            self.assertEqual(b_final["plan_open_objections"][0]["status"], "superseded")
+
+    def test_followup_tools_turn_resets_stale_rejected_prespin_without_active_plan(self) -> None:
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            sid = "sess-stale-prespin"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "Audit arsitektur",
+                    "primary_goal": "Audit arsitektur",
+                    "last_route": "web_relay",
+                    "last_audit_plan": {},
+                },
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                plan_hash="138cb1f72172024e",
+                helper_vote="object",
+                actor_role="helper",
+                objection_note="prespin rejected",
+                base_dir=cdir,
+            )
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "requires_post_review": False,
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                },
+                clear=False,
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": "saya setuju",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                    relay_base_dir=rdir,
+                )
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(collab_blackboard.compute_plan_consensus(board), "none")
+            self.assertEqual(board.get("helper_plan_vote"), "pending")
+            self.assertEqual(board.get("plan_hash"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
