@@ -2467,9 +2467,40 @@ def _stream_gemini_turn_unlocked(
         )
 
     canned_err = _is_canned_gemini_error(summary)
-    if canned_err and _allow_canned_fallback and not cancelled and not timed_out and _rem_timeout(0) >= 20:
-        cur_mode_cat = str(meta.get("mode_cat_enum") or "")
-        if cur_mode_cat != "MODE_CATEGORY_AUTO":
+    if canned_err:
+        errs = list(summary.get("errors") or [])
+        errs.append({"message": canned_err})
+        summary["errors"] = errs
+
+    elapsed = round(time.monotonic() - started, 3)
+    has_curl_err = bool(stderr_text and not items)
+    has_unmarked_stream_ok = (
+        not http_status
+        and not stderr_text
+        and not canned_err
+        and bool(str(summary.get("display_text") or summary.get("text") or "").strip())
+    )
+    ok = (
+        ((http_status == "200") or has_unmarked_stream_ok)
+        and not timed_out
+        and not cancelled
+        and not summary.get("errors")
+        and not has_curl_err
+    )
+    cur_mode_cat = str(meta.get("mode_cat_enum") or "")
+    err_blob = " ".join(
+        str(e.get("message") or e) for e in (summary.get("errors") or [])
+    ) + " " + str(stderr_text or "")
+    context_limit_hit = bool(_CONTEXT_LIMIT_ERR_RE.search(err_blob))
+    if (
+        not ok
+        and not cancelled
+        and not timed_out
+        and not context_limit_hit
+        and _allow_canned_fallback
+        and _rem_timeout(0) >= 20
+    ):
+        if cur_mode_cat != "MODE_CATEGORY_AUTO" and http_status not in ("401", "403"):
             return _stream_gemini_turn_unlocked(
                 prompt=prompt,
                 state=local_state,
@@ -2496,52 +2527,33 @@ def _stream_gemini_turn_unlocked(
                 _force_cdp_check=_force_cdp_check,
                 _deadline=deadline,
             )
-        return _stream_gemini_turn_unlocked(
-            prompt=prompt,
-            state=local_state,
-            cookie_str=eff_cookie,
-            model=model or "auto",
-            mode_id="",
-            effort=effort,
-            conversation_id="",
-            parent_request_id="",
-            parent_response_id="",
-            relay_id=relay_id,
-            dm=dm,
-            timeout=_rem_timeout(15),
-            allow_unauth=allow_unauth,
-            on_frame=on_frame,
-            cancel_event=cancel_event,
-            account_id=eff_acct,
-            base_dir=base_dir,
-            workspace_path=workspace_path,
-            max_turns=max_turns,
-            max_chars=max_chars,
-            cdp_max_uses=cdp_max_uses,
-            _allow_canned_fallback=False,
-            _force_cdp_check=_force_cdp_check,
-            _deadline=deadline,
-        )
-    if canned_err:
-        errs = list(summary.get("errors") or [])
-        errs.append({"message": canned_err})
-        summary["errors"] = errs
-
-    elapsed = round(time.monotonic() - started, 3)
-    has_curl_err = bool(stderr_text and not items)
-    has_unmarked_stream_ok = (
-        not http_status
-        and not stderr_text
-        and not canned_err
-        and bool(str(summary.get("display_text") or summary.get("text") or "").strip())
-    )
-    ok = (
-        ((http_status == "200") or has_unmarked_stream_ok)
-        and not timed_out
-        and not cancelled
-        and not summary.get("errors")
-        and not has_curl_err
-    )
+        if canned_err and cur_mode_cat == "MODE_CATEGORY_AUTO":
+            return _stream_gemini_turn_unlocked(
+                prompt=prompt,
+                state=local_state,
+                cookie_str=eff_cookie,
+                model=model or "auto",
+                mode_id="",
+                effort=effort,
+                conversation_id="",
+                parent_request_id="",
+                parent_response_id="",
+                relay_id=relay_id,
+                dm=dm,
+                timeout=_rem_timeout(15),
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+                account_id=eff_acct,
+                base_dir=base_dir,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                cdp_max_uses=cdp_max_uses,
+                _allow_canned_fallback=False,
+                _force_cdp_check=_force_cdp_check,
+                _deadline=deadline,
+            )
 
     if not ok and not _cdp_retried and should_check_cdp and _rem_timeout(0) >= 15 and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
         try:

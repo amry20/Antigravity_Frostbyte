@@ -80,7 +80,7 @@ def _normalize_model_alias(raw_model: str) -> tuple[str, str]:
         return "fast", "low"
     if norm in ("hydrogen-thinking-medium", "4-hydrogen-thinking-medium"):
         return "fast", "medium"
-    if norm in ("hydrogen-thinking", "4-hydrogen-thinking"):
+    if norm in ("hydrogen-thinking", "4-hydrogen-thinking", "hydrogen-thinking-high", "4-hydrogen-thinking-high"):
         return "fast", "high"
     if norm in ("hydrogen", "4-hydrogen"):
         return "fast", ""
@@ -112,10 +112,11 @@ def clamp_web_model_and_effort(
             eff = min_eff_raw
 
     max_m = str(st_cap.get("max_web_model") or os.environ.get("FROSTBYTE_MAX_WEB_MODEL") or "").strip().lower()
-    max_eff = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "high").strip().lower() or "high"
+    max_eff_raw = str(st_cap.get("max_web_effort") or os.environ.get("FROSTBYTE_MAX_WEB_EFFORT") or "").strip().lower()
+    max_eff = max_eff_raw or "high"
     if max_m and max_m not in ("auto", "smart"):
         max_m_alias, max_m_eff = _normalize_model_alias(max_m)
-        if not max_eff and max_m_eff:
+        if not max_eff_raw and max_m_eff:
             max_eff = max_m_eff
         if (
             max_m_alias in _MODEL_RANK
@@ -124,6 +125,8 @@ def clamp_web_model_and_effort(
             m_alias = max_m_alias
             if eff != "low" and max_eff in _EFFORT_RANK:
                 eff = max_eff
+    if max_eff in _EFFORT_RANK and _EFFORT_RANK.get(eff, 0) > _EFFORT_RANK[max_eff]:
+        eff = max_eff
     return m_alias, eff
 _RATE_LIMIT_RE = re.compile(
     r"(?:rate[\s_-]*limit|too\s+many\s+requests|resource[\s_-]*exhausted|quota\s*(?:exceeded|limit|exhausted)|usage\s*limit|limit\s*reached|try\s+again\s+later|terlalu\s+banyak\s+permintaan|batas\s+penggunaan|\b429\b)",

@@ -1752,7 +1752,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         patch["auto_route_policy"] = prev_pol if prev_pol in ("smart", "conservative", "aggressive") else "smart"
                 if "auto_route_model" in body:
                     patch["auto_route_model"] = str(body.get("auto_route_model") or "auto").strip() or "auto"
-                allowed_models = {"", "auto", "fast", "flash-lite", "fast-dynamic", "flash-plus", "pro", "thinking", "ultra"}
+                allowed_models = {"", "auto", "fast", "hydrogen-thinking", "hydrogen-thinking-high", "flash-lite", "fast-dynamic", "flash-plus", "pro", "thinking", "ultra"}
                 for fld in ("min_web_model", "max_web_model"):
                     if fld in body:
                         val = str(body.get(fld) or "").strip().lower()

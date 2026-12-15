@@ -2204,3 +2204,57 @@ def test_indonesian_canned_refusal_triggers_fallback_and_detection(
     assert calls["n"] == 2
     assert res["ok"] is True
     assert res["summary"]["display_text"] == "Jawaban valid setelah fallback"
+
+
+def test_stream_gemini_turn_falls_back_to_auto_on_quota_429(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+            "available_models": [
+                {"id": "8c46e95b1a07cecc", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO", "mode_category_num": 4, "is_default": True},
+                {"id": "1111222233334444", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST", "mode_category_num": 1},
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    calls: list[int] = []
+
+    def _fake_sg(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls.append(1)
+        if len(calls) == 1:
+            return ("429", "quota exceeded", [{"text": "quota exceeded for this model"}], False, "", False)
+        return ("200", "ok", [{"text": "Auto answered after quota"}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        txt = str(items[0]["text"])
+        return {
+            "conversationId": "c_q1",
+            "requestId": "r_q1",
+            "responseId": "rc_q1",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": txt,
+            "display_text": txt,
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "MODE_CATEGORY_FAST",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(
+        prompt="audit", model="fast", timeout=60, base_dir=tmp_path
+    )
+    assert len(calls) == 2
+    assert res["ok"] is True
+    assert res["meta"]["mode_cat_enum"] == "MODE_CATEGORY_AUTO"
+    assert res["summary"]["display_text"] == "Auto answered after quota"

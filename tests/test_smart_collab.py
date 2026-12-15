@@ -6026,5 +6026,28 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertFalse(any("NEEDS_CONTEXT:" in n for n in notes))
 
 
+    def test_web_relay_max_hydrogen_thinking_high_alias_and_effort_cap(self) -> None:
+        state = {
+            "max_web_model": "hydrogen-thinking",
+            "max_web_effort": "high",
+            "min_web_model": "fast",
+            "min_web_effort": "high",
+            "available_models": [
+                {"id": "1", "name": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+                {"id": "2", "name": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+            ],
+        }
+        self.assertEqual(web_relay_store.clamp_web_model_and_effort("pro", "max", state), ("fast", "high"))
+        self.assertEqual(web_relay_store.clamp_web_model_and_effort("thinking", "max", state), ("fast", "high"))
+        self.assertEqual(web_relay_store.clamp_web_model_and_effort("fast", "max", state), ("fast", "high"))
+        self.assertEqual(web_relay_store.clamp_web_model_and_effort("auto", "high", state), ("auto", "high"))
+        self.assertEqual(
+            smart_router.pick_smart_web_model(
+                "Analisis mendalam race condition", preferred_model="pro", state=state
+            ),
+            ("fast", "high"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
