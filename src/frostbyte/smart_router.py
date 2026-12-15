@@ -2991,12 +2991,22 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     base_dir=collab_dir,
                 )
                 try:
+                    clean_mid_model = {
+                        "MODE_CATEGORY_FAST": "fast",
+                        "MODE_CATEGORY_FAST_DYNAMIC_THINKING": "fast-dynamic",
+                        "MODE_CATEGORY_PRO": "pro",
+                    }.get(
+                        model_label,
+                        str((final_task or {}).get("model") or model or model_label or "fast").strip(),
+                    )
                     web_relay_store.append_auto_route_log(
                         {
                             "conversation_id": session_key,
                             "route": "mid_task_check",
                             "reason": mid_status,
-                            "model": model_label,
+                            "model": clean_mid_model,
+                            "web_model": clean_mid_model,
+                            "router_source": "mid_task_watchdog",
                             "injected": True,
                             "prompt_preview": text[:180],
                             "task_id": task_id,

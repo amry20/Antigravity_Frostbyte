@@ -5425,6 +5425,98 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(board["reviewer_plan_vote"], "pending")
             self.assertTrue(board["escalation_flag"])
 
+    def test_mid_task_check_logs_router_source_and_clean_web_model(self) -> None:
+        from unittest.mock import patch
+        from frostbyte import collab_blackboard, smart_router, web_relay_client, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            collab_blackboard.update_blackboard("mid-log-sid", {"goal_summary": "audit"}, base_dir=cdir)
+            task = {
+                "task_id": "task_mid_log_1",
+                "status": "completed",
+                "display_text": "ON_TRACK: checks align cleanly.",
+                "text": "ON_TRACK: checks align cleanly.",
+                "model": "fast",
+                "model_display": "MODE_CATEGORY_FAST",
+            }
+            with patch.object(
+                web_relay_client, "start_background_turn", return_value={"task_id": "task_mid_log_1", "status": "running"}
+            ), patch.object(smart_router, "_wait_until_terminal", return_value=task):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "mid-log-sid",
+                        "purpose": "mid_task_check",
+                        "prompt": "diff",
+                        "model": "fast",
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            logs = web_relay_store.list_auto_route_logs(limit=5, base_dir=rdir)
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["route"], "mid_task_check")
+            self.assertEqual(logs[0]["router_source"], "mid_task_watchdog")
+            self.assertEqual(logs[0]["web_model"], "fast")
+            self.assertEqual(logs[0]["model"], "fast")
+
+    def test_hook_primary_goal_updates_on_long_oke_prefixed_new_directive(self) -> None:
+        from unittest.mock import patch
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            sid = "goal-oke-sid"
+            old_goal = "sebelum kalian kerjakan, jelaskan dampak 4 temuan live"
+            collab_blackboard.update_blackboard(sid, {"primary_goal": old_goal, "goal_summary": old_goal}, base_dir=cdir)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=rdir,
+            )
+
+            def _run_prompt(text: str) -> dict[str, Any]:
+                payload = {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": sid,
+                    "lastUserInput": text,
+                    "workspacePath": str(base),
+                    "invocationNum": 0,
+                }
+                fake_dec = {
+                    "route": "tools",
+                    "web_model": "fast",
+                    "effort": "low",
+                    "router_source": "helper_llm",
+                    "router_model": "gemini-3.5-flash-lite",
+                    "reason": "test",
+                    "requires_post_review": False,
+                    "router_ms": 5,
+                }
+                with patch.dict(
+                    os.environ,
+                    {"FROSTBYTE_COLLAB_DIR": "", "FROSTBYTE_WEB_RELAY_DIR": ""},
+                    clear=False,
+                ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                    smart_router, "compute_git_diff_hash", return_value=""
+                ):
+                    hook.handle_pre_invocation(payload, config=Config(data_dir=base), relay_base_dir=rdir)
+                return collab_blackboard.load_blackboard(sid, base_dir=cdir)
+
+            b1 = _run_prompt("oke, kerjakan perbaikanya")
+            self.assertEqual(b1["primary_goal"], old_goal)
+
+            new_audit = (
+                "oke, saya ingin kalian jujur. Sekarang audit hasil perbaikan itu, "
+                "amati apa yang terjadi di server, tangkap output anomali, lalu laporkan."
+            )
+            b2 = _run_prompt(new_audit)
+            self.assertEqual(b2["primary_goal"], " ".join(new_audit.split())[:280])
+
 
 if __name__ == "__main__":
     unittest.main()

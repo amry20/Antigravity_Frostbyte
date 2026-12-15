@@ -289,19 +289,21 @@ def collect_metrics(
     upstream_cache_drops = 0
     ttl_expired_turns = 0
     high_thought_turns = 0
+    upstream_errors = 0
+    http_errors = 0
     prev_main_cached_by_sess: dict[str, int] = {}
     prev_main_cb_by_sess: dict[str, int] = {}
     prev_main_ts_by_sess: dict[str, float] = {}
 
     annotated_usage: list[dict[str, Any]] = []
     for ev in usage_events:
-        pt = int(ev.get("prompt_tokens", 0))
-        ct = int(ev.get("cached_tokens", 0))
+        pt = int(ev.get("prompt_tokens") or 0)
+        ct = int(ev.get("cached_tokens") or 0)
         uncached = max(0, pt - ct)
-        cand = int(ev.get("candidates_tokens", 0))
-        th = int(ev.get("thoughts_tokens", 0))
-        out_tok = int(ev.get("output_tokens", cand + th))
-        tot_tok = int(ev.get("total_tokens", 0))
+        cand = int(ev.get("candidates_tokens") or 0)
+        th = int(ev.get("thoughts_tokens") or 0)
+        out_tok = int(ev.get("output_tokens") if ev.get("output_tokens") is not None else (cand + th))
+        tot_tok = int(ev.get("total_tokens") or 0)
         shaped = bool(ev.get("budget_shaped"))
         is_checkpoint = bool(ev.get("is_checkpoint"))
         helper = bool(
@@ -345,6 +347,10 @@ def collect_metrics(
             )
         raw_status_code = ev.get("status_code")
         status_code = int(raw_status_code) if raw_status_code is not None else 200
+        if status_code == 0:
+            upstream_errors += 1
+        elif status_code >= 400:
+            http_errors += 1
         raw_cache_drop = (
             (not non_main)
             and status_code == 200
@@ -569,6 +575,11 @@ def collect_metrics(
                 "local_cache_drops": max(0, cache_drops - upstream_cache_drops),
                 "ttl_expired_turns": ttl_expired_turns,
                 "high_thought_turns": high_thought_turns,
+                "upstream_errors": upstream_errors,
+                "http_errors": http_errors,
+                "debug_upstream_errors": sum(
+                    1 for ln in _read_tail_lines(m_dir / "debug.jsonl", limit=200) if ":: UPSTREAM-ERROR " in ln
+                ),
                 "main": {
                     "turns": m_turns,
                     "prompt_tokens": m_prompt,
@@ -721,6 +732,11 @@ def _annotate_and_merge_web_relay_turns(
                 "auto_routed": matched_log is not None,
                 "auto_route_reason": str((matched_log or {}).get("reason") or ""),
                 "model": disp_model or req_model,
+                "status_code": 200 if str(t.get("status") or "") == "completed" else 0,
+                "error": None,
+                "mitm_rewritten": False,
+                "tail_rewritten": False,
+                "cache_drop_reason": None,
                 "prompt_tokens": 0,
                 "cached_tokens": 0,
                 "uncached_tokens": 0,

@@ -1678,7 +1678,68 @@ class TestDashboard(unittest.TestCase):
 
             ou = metrics["mitm"]["output_usage"]
             self.assertEqual(ou["cache_drops"], 0)
+            self.assertEqual(ou["http_errors"], 1)
+            self.assertEqual(ou["upstream_errors"], 0)
             self.assertFalse(any(r.get("cache_drop") for r in ou["recent"]))
+
+    def test_collect_metrics_counts_upstream_errors_and_normalizes_web_relay_rows(self) -> None:
+        import os
+        from unittest.mock import patch
+        from frostbyte import web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = Config(data_dir=base)
+            mitm_dir = base / "mitm"
+            relay_dir = base / "web_relay"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            relay_dir.mkdir(parents=True, exist_ok=True)
+            (mitm_dir / "debug.jsonl").write_text(
+                "18:36:44 GET aicode.googleapis.com/v1alpha:fetchConfig :: UPSTREAM-ERROR status=0 err=Client disconnected.\n",
+                encoding="utf-8",
+            )
+            (mitm_dir / "usage.jsonl").write_text(
+                json.dumps(
+                    {
+                        "ts": "2026-12-15T11:36:44Z",
+                        "host": "daily-cloudcode-pa.googleapis.com",
+                        "path": "/v1internal:streamGenerateContent",
+                        "model": "gemini-4-hydrogen",
+                        "status_code": 0,
+                        "error": "Server disconnected",
+                        "prompt_tokens": None,
+                        "cached_tokens": None,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            task = web_relay_store.create_task(
+                prompt="cek status",
+                model="fast",
+                effort="low",
+                relay_id="ws_norm_1",
+                base_dir=relay_dir,
+            )
+            web_relay_store.update_task(
+                task["task_id"],
+                {
+                    "created_at": "2026-12-15T11:38:19Z",
+                    "updated_at": "2026-12-15T11:38:19Z",
+                    "status": "completed",
+                    "display_text": "ok",
+                },
+                base_dir=relay_dir,
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
+                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
+            ou = metrics["mitm"]["output_usage"]
+            self.assertEqual(ou["upstream_errors"], 1)
+            self.assertEqual(ou["debug_upstream_errors"], 1)
+            wr_row = next(r for r in ou["recent"] if r.get("is_web_relay"))
+            self.assertEqual(wr_row["status_code"], 200)
+            self.assertIs(wr_row["mitm_rewritten"], False)
+            self.assertIs(wr_row["tail_rewritten"], False)
 
 
 if __name__ == "__main__":

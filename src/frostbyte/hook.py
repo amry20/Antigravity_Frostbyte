@@ -2522,11 +2522,28 @@ def handle_pre_invocation(
         try:
             goal_now = " ".join(prompt.split())[:280]
             prev_primary = str(prev_board.get("primary_goal") or "").strip()
-            is_followup_msg = (
+            _ack_match = re.match(
+                r"^(?:oke|ok|ya)(?:[,.:!\s]+(.*))?$",
+                goal_now,
+                re.IGNORECASE,
+            )
+            _ack_tail = (_ack_match.group(1) or "").strip() if _ack_match else ""
+            _is_ack_followup = bool(_ack_match) and (
                 len(goal_now.split()) <= 7
                 or bool(
                     re.match(
-                        r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua|oke|ok|ya)\b",
+                        r"^(?:terapkan|lakukan|lanjut(?:kan)?|kerjakan|perbaiki(?:\s+semua)?|eksekusi)\b",
+                        _ack_tail,
+                        re.IGNORECASE,
+                    )
+                )
+            )
+            is_followup_msg = (
+                len(goal_now.split()) <= 7
+                or _is_ack_followup
+                or bool(
+                    re.match(
+                        r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua)\b",
                         goal_now,
                         re.IGNORECASE,
                     )
