@@ -1018,8 +1018,20 @@ def _check_consecutive_tool_and_diff_circuit(
             }
             if diff_hash:
                 updates["last_observed_diff_hash"] = diff_hash
-            if diff_hash or bool(board.get("requires_post_review")) or bool(board.get("modified_files")):
-                updates["task_active"] = True
+            baseline_hash = str(board.get("baseline_diff_hash") or "")
+            live_diff = bool(diff_hash) and diff_hash != baseline_hash
+            has_modified = bool(board.get("modified_files"))
+            pending_task = board.get("pending_web_task")
+            review_pending = bool(board.get("requires_post_review")) and (
+                str(board.get("consensus") or "") == "pending"
+                or (
+                    isinstance(pending_task, dict)
+                    and pending_task.get("purpose") == "post_fix_review"
+                    and str(pending_task.get("status") or "running") == "running"
+                )
+            )
+            review_pending_with_diff = bool(review_pending and (live_diff or has_modified))
+            updates["task_active"] = bool(live_diff or has_modified or review_pending_with_diff)
             collab_blackboard.update_blackboard(sid, updates, base_dir=cdir)
     except Exception:
         pass

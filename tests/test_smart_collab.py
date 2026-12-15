@@ -5946,6 +5946,73 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(denied["decision"], "deny")
                 self.assertIn("Circuit breaker", denied["reason"])
 
+    def test_task_active_follows_real_diff_and_resets_when_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "collab"
+            cdir.mkdir()
+            cfg = Config(data_dir=root / "data", guard_tool_loops=True, guard_max_no_diff_turns=8)
+            sid = "conv-task-active"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "fix dashboard cache tracking",
+                    "primary_goal": "fix dashboard cache tracking",
+                    "last_route": "tools",
+                    "workspace_cwd": str(root),
+                    "baseline_diff_hash": "",
+                    "requires_post_review": True,
+                    "consensus": "pending",
+                    "modified_files": [],
+                    "task_active": True,
+                },
+                base_dir=cdir,
+            )
+
+            call_idx = [0]
+
+            def _call(diff: str):
+                call_idx[0] += 1
+                with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}, clear=False), patch.object(
+                    smart_router, "compute_git_diff_hash", return_value=diff
+                ):
+                    res = process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid,
+                            "cwd": str(root),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo check-{call_idx[0]}"}},
+                        },
+                        config=cfg,
+                    )
+                return res, collab_blackboard.load_blackboard(sid, base_dir=cdir)
+
+            res, board = _call("")
+            self.assertEqual(res["decision"], "allow", msg=res)
+            self.assertFalse(board["task_active"])
+            self.assertTrue(board["requires_post_review"])
+
+            res, board = _call("diff-real")
+            self.assertEqual(res["decision"], "allow", msg=res)
+            self.assertTrue(board["task_active"])
+            self.assertEqual(board["last_observed_diff_hash"], "diff-real")
+            self.assertTrue(board["requires_post_review"])
+
+            res, board = _call("")
+            self.assertEqual(res["decision"], "allow", msg=res)
+            self.assertFalse(board["task_active"])
+            self.assertTrue(board["requires_post_review"])
+
+            collab_blackboard.update_blackboard(sid, {"modified_files": ["src/a.py"]}, base_dir=cdir)
+            res, board = _call("")
+            self.assertEqual(res["decision"], "allow", msg=res)
+            self.assertTrue(board["task_active"])
+
+            collab_blackboard.update_blackboard(sid, {"modified_files": []}, base_dir=cdir)
+            res, board = _call("")
+            self.assertEqual(res["decision"], "allow", msg=res)
+            self.assertFalse(board["task_active"])
+
     def test_run_collab_job_waiter_timeout_marks_timed_out_and_clears_pending(self) -> None:
         from frostbyte import collab_blackboard, smart_router, web_relay_store
 

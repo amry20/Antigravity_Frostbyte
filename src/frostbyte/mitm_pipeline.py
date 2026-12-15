@@ -1896,7 +1896,13 @@ class MitmPipeline:
                     disabled_ids=self.disabled_prompt_components,
                     cache_diff=diff_event,
                 )
-        cache_events = {"prefix_advanced": False, "tail_rewritten": False, "compact_new_epoch": False}
+        cache_events = {
+            "prefix_advanced": False,
+            "prefix_fresh": False,
+            "prefix_extended": False,
+            "tail_rewritten": False,
+            "compact_new_epoch": False,
+        }
         compacted_applied = False
         compact_boundary = 0
         compact_fresh = False
@@ -2402,6 +2408,8 @@ class MitmPipeline:
                 outcome.metadata["frostbyte_mitm"] = True
                 cache_events = {
                     "prefix_advanced": bool(result["fresh"] or result["extended"]),
+                    "prefix_fresh": bool(result.get("fresh")),
+                    "prefix_extended": bool(result.get("extended")),
                     "tail_rewritten": bool(result.get("tail_rewritten")) or ext_tail,
                     "thoughts_dropped": bool(result.get("thoughts_dropped")),
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
@@ -2803,16 +2811,41 @@ class MitmPipeline:
             lane_root = curr_hashes[0] if curr_hashes else "empty"
             tracks = self._session_cache_tracks.setdefault(skey, OrderedDict())
             prev_snap = tracks.get(lane_root)
-            if prev_snap is None and (req_meta.get("compacted") or req_meta.get("compact_new_epoch")) and tracks:
-                for old_root in reversed(list(tracks.keys())):
-                    cand_snap = tracks[old_root]
-                    if (
-                        cand_snap.get("sys_hash") == req_meta.get("sys_hash")
-                        and cand_snap.get("tools_hash") == req_meta.get("tools_hash")
-                    ):
-                        prev_snap = tracks.pop(old_root)
-                        break
             idle_sec = req_meta.get("idle_seconds")
+            cache_ttl_sec = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
+            lane_rewritten = bool(
+                req_meta.get("prefix_advanced")
+                or req_meta.get("prefix_fresh")
+                or req_meta.get("prefix_extended")
+                or req_meta.get("compacted")
+                or req_meta.get("compact_new_epoch")
+            )
+            if prev_snap is None and lane_rewritten and tracks:
+                now_wall = time.time()
+                for old_root in reversed(list(tracks.keys())):
+                    cand_snap = tracks.get(old_root)
+                    if not isinstance(cand_snap, dict):
+                        continue
+                    if (
+                        cand_snap.get("sys_hash") != req_meta.get("sys_hash")
+                        or cand_snap.get("tools_hash") != req_meta.get("tools_hash")
+                        or cand_snap.get("gen_hash") != req_meta.get("gen_hash")
+                        or cand_snap.get("context_config_hash") != req_meta.get("context_config_hash")
+                    ):
+                        continue
+                    if int(cand_snap.get("cached_tokens") or 0) <= 0:
+                        continue
+                    snap_updated_at = cand_snap.get("updated_at")
+                    if isinstance(snap_updated_at, (int, float)) and snap_updated_at > 0:
+                        if (now_wall - float(snap_updated_at)) >= cache_ttl_sec:
+                            continue
+                    elif idle_sec is not None:
+                        if float(idle_sec) >= cache_ttl_sec:
+                            continue
+                    else:
+                        continue
+                    prev_snap = tracks.pop(old_root)
+                    break
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
             prev_meta_parts = (
                 prev_snap.get("req_meta_parts")
@@ -2824,7 +2857,6 @@ class MitmPipeline:
                 k for k in (set(prev_meta_parts) | set(curr_meta_parts))
                 if prev_meta_parts.get(k) != curr_meta_parts.get(k)
             )
-            cache_ttl_sec = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
             if (
                 prev_snap is not None
                 and prev_ct > 0
@@ -2837,6 +2869,8 @@ class MitmPipeline:
                     cache_drop_reason = "tools_changed"
                 elif req_meta.get("gen_hash") != prev_snap.get("gen_hash"):
                     cache_drop_reason = "generationConfig_changed"
+                elif req_meta.get("prefix_fresh"):
+                    cache_drop_reason = "prefix_rewritten_fresh"
                 elif req_meta.get("compact_new_epoch"):
                     cache_drop_reason = "compact_new_epoch"
                 elif req_meta.get("compact_boundary") != prev_snap.get("compact_boundary"):
@@ -2924,6 +2958,8 @@ class MitmPipeline:
                 "sys_hash": req_meta.get("sys_hash"),
                 "tools_hash": req_meta.get("tools_hash"),
                 "gen_hash": req_meta.get("gen_hash"),
+                "context_config_hash": req_meta.get("context_config_hash"),
+                "updated_at": time.time(),
                 "compact_boundary": req_meta.get("compact_boundary"),
                 "req_meta_hash": req_meta.get("req_meta_hash"),
                 "req_meta_parts": dict(req_meta.get("req_meta_parts") or {}),
