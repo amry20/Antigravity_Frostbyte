@@ -286,6 +286,7 @@ def collect_metrics(
     m_output = 0
     helper_turns = 0
     cache_drops = 0
+    upstream_cache_drops = 0
     ttl_expired_turns = 0
     high_thought_turns = 0
     prev_main_cached_by_sess: dict[str, int] = {}
@@ -313,7 +314,7 @@ def collect_metrics(
             )
         )
         non_main = helper or is_checkpoint
-        sk_raw = ev.get("session_key")
+        sk_raw = ev.get("session_key") or ev.get("session_id")
         if sk_raw:
             sess_id = "|".join(str(x) for x in sk_raw) if isinstance(sk_raw, (list, tuple)) else str(sk_raw)
         elif ev.get("context_config_hash"):
@@ -375,6 +376,8 @@ def collect_metrics(
             ttl_expired_turns += 1
         if cache_drop:
             cache_drops += 1
+            if str(ev.get("cache_drop_reason") or "").strip() == "upstream_eviction":
+                upstream_cache_drops += 1
         if high_thoughts:
             high_thought_turns += 1
 
@@ -561,6 +564,8 @@ def collect_metrics(
                 "compacted_turns": compacted_turns,
                 "helper_turns": helper_turns,
                 "cache_drops": cache_drops,
+                "upstream_cache_drops": upstream_cache_drops,
+                "local_cache_drops": max(0, cache_drops - upstream_cache_drops),
                 "ttl_expired_turns": ttl_expired_turns,
                 "high_thought_turns": high_thought_turns,
                 "main": {

@@ -4631,6 +4631,455 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(b6["plan_consensus"], "rejected")
                 self.assertEqual(b6["plan_objection_note"], "missing verify cmd")
 
+    def test_pre_execution_no_override_when_rejected(self) -> None:
+        import os
+        from frostbyte import cli as fb_cli, hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "plan-reject-lock"
+            h1 = collab_blackboard.compute_plan_hash("FIX_PLAN: step 1")
+            b1 = collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="object",
+                negotiation_round=1,
+                plan_hash=h1,
+                objection_note="missing verification",
+                base_dir=cdir,
+            )
+            self.assertEqual(b1["plan_consensus"], "rejected")
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}):
+                rc = fb_cli.main(["plan-vote", "--sid", sid, "--vote", "agree"])
+                self.assertEqual(rc, 0)
+                b2 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b2["executor_plan_vote"], "agree")
+                self.assertEqual(b2["plan_consensus"], "rejected")
+                self.assertFalse(collab_blackboard.is_plan_approved(b2))
+                deny_res = hook._check_collab_write_lock(sid)
+                self.assertIsNotNone(deny_res)
+                self.assertEqual(deny_res["decision"], "deny")
+                self.assertIn("rejected", deny_res["reason"])
+
+    def test_pre_execution_handoff_preserves_votes_on_followup(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            mdir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state({"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=rdir)
+            sid = "handoff-preserve-sess"
+            h1 = collab_blackboard.compute_plan_hash("FIX_PLAN: patch hook.py")
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "tolong audit modul hook dan buat rencana perbaikan",
+                    "primary_goal": "tolong audit modul hook dan buat rencana perbaikan",
+                    "last_route": "web_relay",
+                },
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="agree",
+                executor_vote="pending",
+                negotiation_round=1,
+                plan_hash=h1,
+                base_dir=cdir,
+            )
+            collab_blackboard.set_last_audit_plan(
+                sid,
+                text="FIX_PLAN: patch hook.py and run pytest",
+                model="fast",
+                task_id="t-audit-1",
+                purpose="plan",
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir), "FROSTBYTE_MITM_DIR": str(mdir)},
+            ), patch.object(
+                smart_router,
+                "classify_prompt_hybrid",
+                return_value={
+                    "route": "tools",
+                    "reason": "apply_plan",
+                    "web_model": "fast",
+                    "effort": "low",
+                    "router_source": "test",
+                    "router_ms": 1,
+                    "requires_post_review": True,
+                    "plan_prespin": False,
+                },
+            ):
+                out = handle_pre_invocation(
+                    {"conversationId": sid, "prompt": "terapkan", "invocationNum": 0, "workspacePath": str(tp)},
+                    relay_base_dir=rdir,
+                )
+                msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("Pre-Execution 3-Party Gate", msg)
+                b_after = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b_after["helper_plan_vote"], "agree")
+                self.assertEqual(b_after["reviewer_plan_vote"], "agree")
+                self.assertEqual(b_after["executor_plan_vote"], "pending")
+                self.assertEqual(b_after["plan_consensus"], "negotiating")
+                self.assertEqual(b_after["plan_hash"], h1)
+                deny_res = hook._check_collab_write_lock(sid)
+                self.assertIsNotNone(deny_res)
+                self.assertEqual(deny_res["decision"], "deny")
+
+                # Unrelated brand-new long prompt without active audit plan resets pre-execution votes
+                handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": "buat fitur baru untuk mengekspor metrik prometheus ke file terpisah sekarang",
+                        "invocationNum": 0,
+                        "workspacePath": str(tp),
+                    },
+                    relay_base_dir=rdir,
+                )
+                b_reset = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b_reset["plan_consensus"], "none")
+                self.assertEqual(b_reset["helper_plan_vote"], "pending")
+                self.assertIsNone(hook._check_collab_write_lock(sid))
+
+    def test_pre_execution_prespin_write_lock(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            mdir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state({"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=rdir)
+            sid = "prespin-lock-sess"
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir), "FROSTBYTE_MITM_DIR": str(mdir)},
+            ), patch.object(
+                smart_router,
+                "classify_prompt_hybrid",
+                return_value={
+                    "route": "tools",
+                    "reason": "bug_fix",
+                    "web_model": "pro",
+                    "effort": "low",
+                    "router_source": "test",
+                    "router_ms": 1,
+                    "requires_post_review": True,
+                    "plan_prespin": True,
+                    "target_hints": ["src/app.py"],
+                },
+            ), patch.object(hook, "_try_dashboard_collab_dispatch", return_value={}), patch.object(
+                smart_router, "trigger_collab_job_async", return_value=True
+            ) as m_async:
+                saved_pytest = os.environ.pop("PYTEST_CURRENT_TEST", None)
+                try:
+                    handle_pre_invocation(
+                        {"conversationId": sid, "prompt": "perbaiki bug kritis pada modul parser sekarang", "invocationNum": 0, "workspacePath": str(tp)},
+                    )
+                finally:
+                    if saved_pytest is not None:
+                        os.environ["PYTEST_CURRENT_TEST"] = saved_pytest
+                self.assertTrue(m_async.called)
+                b_mid = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b_mid["last_route"], "tools")
+                self.assertEqual(b_mid["pending_web_task"]["purpose"], "plan")
+                self.assertEqual(b_mid["pending_web_task"]["status"], "running")
+                deny_res = hook._check_collab_write_lock(sid)
+                self.assertIsNotNone(deny_res)
+                self.assertEqual(deny_res["decision"], "deny")
+
+                # Escalation / prespin failure unlocks write gate
+                collab_blackboard.update_blackboard(sid, {"escalation_flag": True, "pending_web_task": {}}, base_dir=cdir)
+                self.assertIsNone(hook._check_collab_write_lock(sid))
+
+    def test_pre_execution_cli_detached_renegotiation(self) -> None:
+        import os
+        from frostbyte import cli as fb_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            rdir = Path(tmp) / "relay"
+            mdir = Path(tmp) / "mitm"
+            sid = "cli-reneg-sess"
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="agree",
+                negotiation_round=1,
+                plan_hash="abc123",
+                base_dir=cdir,
+            )
+            env_patch = {
+                "FROSTBYTE_COLLAB_DIR": str(cdir),
+                "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                "FROSTBYTE_MITM_DIR": str(mdir),
+            }
+            with patch.dict(os.environ, env_patch), patch.object(
+                smart_router, "trigger_collab_job_async", return_value=True
+            ) as m_async, patch.object(smart_router, "trigger_collab_job_thread") as m_thread:
+                saved_pytest = os.environ.pop("PYTEST_CURRENT_TEST", None)
+                try:
+                    rc = fb_cli.main(["plan-vote", "--sid", sid, "--vote", "object", "--reason", "wrong target file"])
+                finally:
+                    if saved_pytest is not None:
+                        os.environ["PYTEST_CURRENT_TEST"] = saved_pytest
+                self.assertEqual(rc, 0)
+                self.assertFalse(m_thread.called)
+                self.assertEqual(m_async.call_count, 1)
+                self.assertTrue(m_async.call_args.kwargs.get("allow_subprocess"))
+                job_arg = m_async.call_args.args[0]
+                self.assertEqual(job_arg["purpose"], "plan")
+                self.assertEqual(job_arg["negotiation_round"], 2)
+
+    def test_pre_execution_multi_round_helper_reviewer_negotiation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            sid = "multi-round-neg"
+
+            start_calls: list[dict[str, object]] = []
+
+            def fake_start_turn(**kwargs: object) -> dict[str, object]:
+                idx = len(start_calls) + 1
+                start_calls.append(dict(kwargs))
+                return {"task_id": f"task-r{idx}", "status": "running"}
+
+            replies = {
+                "task-r1": {
+                    "task_id": "task-r1",
+                    "status": "completed",
+                    "text": "FIX_PLAN: v1 initial proposal",
+                    "conversation_id": "c1",
+                    "request_id": "req1",
+                    "response_id": "resp1",
+                },
+                "task-r2": {
+                    "task_id": "task-r2",
+                    "status": "completed",
+                    "text": "FIX_PLAN: v2 added edge case handling",
+                    "conversation_id": "c1",
+                    "request_id": "req2",
+                    "response_id": "resp2",
+                },
+                "task-r3": {
+                    "task_id": "task-r3",
+                    "status": "completed",
+                    "text": "FIX_PLAN: v3 added edge case and pytest verification",
+                    "conversation_id": "c1",
+                    "request_id": "req3",
+                    "response_id": "resp3",
+                },
+            }
+            helper_votes = iter(
+                [
+                    {"vote": "object", "reason": "missing edge case"},
+                    {"vote": "object", "reason": "missing pytest verification"},
+                    {"vote": "agree", "reason": "complete"},
+                ]
+            )
+
+            with patch.object(web_relay_client, "start_background_turn", side_effect=fake_start_turn), patch.object(
+                smart_router, "_wait_until_terminal", side_effect=lambda tid, **kw: replies.get(tid)
+            ), patch.object(smart_router, "validate_plan_with_helper", side_effect=lambda *a, **kw: next(helper_votes)):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": sid,
+                        "purpose": "plan",
+                        "prompt": "Plan a fix for parser bug",
+                        "max_hops": 4,
+                        "timeout": 30,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                        "cwd": str(tp),
+                    }
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["hops_used"], 3)
+                b = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                self.assertEqual(b["reviewer_plan_vote"], "agree")
+                self.assertEqual(b["helper_plan_vote"], "agree")
+                self.assertEqual(b["executor_plan_vote"], "pending")
+                self.assertEqual(b["plan_consensus"], "negotiating")
+                self.assertEqual(b["plan_negotiation_round"], 3)
+                self.assertEqual(b["plan_objection_note"], "")
+                self.assertEqual(b["plan_hash"], collab_blackboard.compute_plan_hash("FIX_PLAN: v3 added edge case and pytest verification"))
+
+                # If revision fails, reviewer_plan_vote must NOT be hardcoded 'agree'
+                sid2 = "multi-round-fail"
+                fail_calls: list[dict[str, object]] = []
+
+                def fake_start_fail(**kwargs: object) -> dict[str, object]:
+                    idx = len(fail_calls) + 1
+                    fail_calls.append(dict(kwargs))
+                    return {"task_id": f"fail-r{idx}", "status": "running"}
+
+                fail_replies = {
+                    "fail-r1": {
+                        "task_id": "fail-r1",
+                        "status": "completed",
+                        "text": "FIX_PLAN: v1 broken",
+                        "conversation_id": "c2",
+                        "request_id": "req1",
+                        "response_id": "resp1",
+                    },
+                    "fail-r2": {"task_id": "fail-r2", "status": "failed", "text": ""},
+                }
+                with patch.object(web_relay_client, "start_background_turn", side_effect=fake_start_fail), patch.object(
+                    smart_router, "_wait_until_terminal", side_effect=lambda tid, **kw: fail_replies.get(tid)
+                ), patch.object(
+                    smart_router,
+                    "validate_plan_with_helper",
+                    return_value={"vote": "object", "reason": "needs verification"},
+                ):
+                    smart_router.run_collab_job(
+                        {
+                            "session_key": sid2,
+                            "purpose": "plan",
+                            "prompt": "Plan a fix",
+                            "max_hops": 3,
+                            "timeout": 30,
+                            "collab_dir": str(cdir),
+                            "relay_dir": str(rdir),
+                            "cwd": str(tp),
+                        }
+                    )
+                b_fail = collab_blackboard.load_blackboard(sid2, base_dir=cdir)
+                self.assertEqual(b_fail["reviewer_plan_vote"], "pending")
+                self.assertEqual(b_fail["helper_plan_vote"], "object")
+                self.assertEqual(b_fail["plan_consensus"], "rejected")
+
+    def test_team_discussion_not_hijacked_by_helper_direct_and_records_debate_log(self) -> None:
+        import io
+        from frostbyte import cli as fb_cli, collab_blackboard, smart_router, web_relay_store
+        from frostbyte.hook import pre_invocation_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            (repo / "docs").mkdir()
+            (repo / "docs" / "plan.md").write_text("# 3-party", encoding="utf-8")
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            cdir.mkdir()
+            rdir.mkdir()
+            mdir.mkdir()
+
+            # 1) helper_direct must NOT hijack 3-engineer / doc-path discussion prompts
+            hijack_attempt = {
+                "route": "helper_direct",
+                "mutates_or_executes": False,
+                "addressed_to_all_three": False,
+                "web_model": "fast",
+                "reason": "helper_direct_hijack",
+                "helper_note": "Saya yang atur semuanya.",
+            }
+            prompt_3e = "saya ingin 3 engineer ini saling tektokan saat diskusi seperti di docs/plan.md, kenapa tidak bisa?"
+            with patch.object(smart_router, "call_helper_llm_json", return_value=hijack_attempt):
+                dec = smart_router.classify_prompt_hybrid(
+                    prompt_3e,
+                    policy="smart",
+                    workspace_cwd=repo,
+                    board={},
+                )
+            self.assertEqual(dec["route"], "hybrid_pack")
+            self.assertTrue(dec["addressed_to_all_three"])
+            self.assertEqual(smart_router.pick_smart_web_model(prompt_3e, preferred_model="smart"), ("thinking", "high"))
+
+            # 2) plan_debate_log preserves multi-round Helper <-> Reviewer <-> Executor exchange
+            sid = "debate-log-sess"
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                negotiation_round=1,
+                plan_hash="h1",
+                actor_role="reviewer",
+                debate_note="Proposal v1",
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                helper_vote="object",
+                negotiation_round=1,
+                plan_hash="h1",
+                objection_note="Missing edge case",
+                actor_role="helper",
+                debate_note="Missing edge case",
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="agree",
+                executor_vote="agree",
+                negotiation_round=2,
+                plan_hash="h2",
+                actor_role="executor",
+                debate_note="Verified local tests pass",
+                base_dir=cdir,
+            )
+            b = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(len(b["plan_debate_log"]), 3)
+            self.assertEqual([e["role"] for e in b["plan_debate_log"]], ["reviewer", "helper", "executor"])
+            formatted = collab_blackboard.format_plan_debate_log(b)
+            self.assertIn("[R1] reviewer (agree", formatted)
+            self.assertIn("[R1] helper (object", formatted)
+            self.assertIn("[R2] executor (agree", formatted)
+
+            # 3) cli plan-vote outputs plan_debate_log & plan_negotiation_round
+            with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir)}):
+                out_buf = io.StringIO()
+                with patch("sys.stdout", out_buf):
+                    rc = fb_cli.main(["plan-vote", "--sid", "debate-cli", "--vote", "agree", "--reason", "looks solid"])
+            self.assertEqual(rc, 0)
+            cli_res = json.loads(out_buf.getvalue())
+            self.assertEqual(cli_res["executor_plan_vote"], "agree")
+            self.assertTrue(cli_res["plan_debate_log"])
+            self.assertEqual(cli_res["plan_debate_log"][-1]["role"], "executor")
+
+            # 4) tri_role_qa enables bounded 1-2 exchange cross-critique in hook.py
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "fast"},
+                base_dir=rdir,
+            )
+            stdin_b = io.StringIO(json.dumps({"conversationId": "conv-tektok", "cwd": str(repo), "prompt": prompt_3e}))
+            stdout_b = io.StringIO()
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                        "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "PYTEST_CURRENT_TEST": "",
+                    },
+                ),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec),
+                patch(
+                    "frostbyte.hook._try_dashboard_collab_dispatch",
+                    return_value={"task_id": "task_tk1", "status": "completed", "text": "Pendapat Reviewer", "model_display": "thinking"},
+                ),
+                patch("sys.stdin", stdin_b),
+                patch("sys.stdout", stdout_b),
+            ):
+                rc_hook = pre_invocation_main()
+            self.assertEqual(rc_hook, 0)
+            inj = json.loads(stdout_b.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("capped at 1-2 cross-critique exchanges", inj)
+            self.assertIn("[4. Konsensus Diskusi 3-Engineer]", inj)
+
 
 if __name__ == "__main__":
     unittest.main()

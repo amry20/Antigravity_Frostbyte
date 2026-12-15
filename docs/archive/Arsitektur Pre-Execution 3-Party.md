@@ -146,6 +146,16 @@ Pemeriksaan langsung pada `src/frostbyte/` menunjukkan bahwa meskipun unit test 
 
 ---
 
+## 7. Pembaruan Implementasi (Multi-Round Debate & Cross-Critique)
+
+Seluruh 5 celah historis pada bagian 6 sudah ditutup pada implementasi aktual (`hook.py`, `smart_router.py`, `cli.py`, `collab_blackboard.py`) dan dilengkapi mekanisme diskusi interaktif 3-pihak:
+
+1. **Riwayat Debat Persisten (`plan_debate_log`):** `collab_blackboard.py` menyimpan jejak putaran suara/sanggahan (`round`, `role`, `vote`, `note`, `plan_hash`, `ts`) maksimal 12 entri via `record_plan_vote()` dan menampilkannya lewat `format_plan_debate_log()` ke `validate_plan_with_helper()`, revisi Web Relay (`run_collab_job` & `cli.py plan-vote`), serta `[FrostByte Mini-Team Handoff]`.
+2. **Pengetatan `helper_direct`:** `smart_router.classify_prompt_hybrid()` memperluas `_ALL_THREE_TEAM_RE` (`3 engineer`, `3-party`, `tektokan`, `diskusi tim`, `roundtable`) dan melarang `helper_direct` memotong pertanyaan diskusi 3-pihak, audit arsitektur, atau prompt yang merujuk file/dokumen repo.
+3. **Cross-Critique pada `tri_role_qa`:** `hook.py` kini mengizinkan dan mengarahkan Executor memverifikasi klaim Helper/Reviewer terhadap kode/test lokal serta melakukan 1–2 putaran sanggahan balik ke `fb-web-relay` bila ada celah atau ketidaksepakatan sebelum merangkum `[4. Konsensus Diskusi 3-Engineer]`.
+
+---
+
 ## 7. Invariant Uji Kontrak (Definition of Done)
 
 Sebelum arsitektur ini dinyatakan *hardened* sepenuhnya, seluruh kondisi berikut wajib teruji otomatis di `tests/test_smart_collab.py`:

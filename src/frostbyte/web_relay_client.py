@@ -1555,6 +1555,16 @@ def _stream_http_raw_impl(
         timed_out = False
         cancelled = False
 
+        def _consume_bytes(chunk_bytes: bytes) -> None:
+            nonlocal last_activity
+            last_activity = time.monotonic()
+            text_chunk = decoder.decode(chunk_bytes, final=False)
+            raw_chunks.append(text_chunk)
+            for it in stream_parser.push(text_chunk):
+                items.append(it)
+                if on_frame is not None and not _is_xsrf_400_frame(it):
+                    on_frame(extract_frame_snapshot(it), it)
+
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1567,18 +1577,17 @@ def _stream_http_raw_impl(
                 events = sel.select(timeout=min(0.25, remaining))
                 if not events:
                     if proc.poll() is not None:
+                        while sel.select(timeout=0.0):
+                            chunk_bytes = os.read(stdout_fd, 4096)
+                            if not chunk_bytes:
+                                break
+                            _consume_bytes(chunk_bytes)
                         break
                     continue
                 chunk_bytes = os.read(stdout_fd, 4096)
                 if not chunk_bytes:
                     break
-                last_activity = time.monotonic()
-                text_chunk = decoder.decode(chunk_bytes, final=False)
-                raw_chunks.append(text_chunk)
-                for it in stream_parser.push(text_chunk):
-                    items.append(it)
-                    if on_frame is not None and not _is_xsrf_400_frame(it):
-                        on_frame(extract_frame_snapshot(it), it)
+                _consume_bytes(chunk_bytes)
             tail = decoder.decode(b"", final=True)
             if tail:
                 raw_chunks.append(tail)
@@ -2248,7 +2257,19 @@ def _stream_gemini_turn_unlocked(
 
     elapsed = round(time.monotonic() - started, 3)
     has_curl_err = bool(stderr_text and not items)
-    ok = (http_status == "200") and not timed_out and not cancelled and not summary.get("errors") and not has_curl_err
+    has_unmarked_stream_ok = (
+        not http_status
+        and not stderr_text
+        and not canned_err
+        and bool(str(summary.get("display_text") or summary.get("text") or "").strip())
+    )
+    ok = (
+        ((http_status == "200") or has_unmarked_stream_ok)
+        and not timed_out
+        and not cancelled
+        and not summary.get("errors")
+        and not has_curl_err
+    )
 
     if not ok and not _cdp_retried and should_check_cdp and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
         try:

@@ -3562,12 +3562,17 @@ function renderOutputUsage(d) {
   const helperTurns = Number(outU.helper_turns || 0);
   const wrTurns = allRows.filter(r => r.is_web_relay || r.provider === 'web_relay').length;
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
+  const upDrops = Number(outU.upstream_cache_drops || 0);
+  const localDrops = Number(outU.local_cache_drops || 0);
   const ttlExpiredCount = Number(outU.ttl_expired_turns || 0);
+  const dropBreakdown = upDrops > 0 || localDrops > 0
+    ? ` (${fmtNum(upDrops)} upstream/${fmtNum(localDrops)} local)`
+    : '';
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
     (wrTurns > 0 ? ` · ${fmtNum(wrTurns)} web_relay` : '') +
     ` · ${usageProviderFilter} · ${usageScopeFilter}` +
-    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts` : '') +
+    (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts${dropBreakdown}` : '') +
     (ttlExpiredCount > 0 ? ` · ${fmtNum(ttlExpiredCount)} ttl` : '');
 
   document.getElementById('u-output-tok').textContent =
@@ -3609,7 +3614,16 @@ function renderOutputUsage(d) {
         const idleLabel = r.idle_sec != null ? `${Math.round(r.idle_sec)}s` : '>=240s';
         turnPill += ` <span class="pill muted" title="Backend cache TTL expired after ${esc(idleLabel)} idle">ttl expired</span>`;
       }
-      if (r.cache_drop) turnPill += ' <span class="pill red">cache drop</span>';
+      if (r.cache_drop) {
+        const cdReason = String(r.cache_drop_reason || '').trim();
+        if (cdReason === 'upstream_eviction') {
+          turnPill += ' <span class="pill amber" title="Upstream server cache eviction / replica miss (request prefix verified identical)">cache drop · upstream</span>';
+        } else {
+          const cdTitle = cdReason ? `Cache drop reason: ${cdReason}` : 'Cache drop';
+          const cdLabel = cdReason ? `cache drop · ${cdReason}` : 'cache drop';
+          turnPill += ` <span class="pill red" title="${esc(cdTitle)}">${esc(cdLabel)}</span>`;
+        }
+      }
       if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     }
     const provPill = rProv === 'web_relay'

@@ -1588,3 +1588,98 @@ def test_canned_err_fallback_preserves_explicit_account_and_uses_reentrant_relay
     assert rel_a["conversation_id"] == "c_acctA_1"
     assert rel_a["parent_request_id"] == "r_a2"
     assert (tmp_path / "relays" / ".ws_acct_keep.turn.lock").is_file()
+
+
+def test_stream_http_raw_drains_trailing_marker_after_proc_exit(monkeypatch: Any) -> None:
+    """When proc exits right as select returns empty, remaining stdout marker bytes must still be drained."""
+    payload = b')]}\'\n\n100\n[["wrb.fr",null,"[null,[\\"c1\\",\\"r1\\"],null,null,[[\\"rc1\\",[\\"Hello\\"]]]]"]]\n__FB_HTTP_STATUS__:200'
+    chunks = [payload[:90], payload[90:], b""]
+
+    class _FakePipe:
+        def fileno(self) -> int:
+            return 42
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = type("S", (), {"write": lambda *a: None, "close": lambda *a: None})()
+            self.stdout = _FakePipe()
+            self.stderr = type("E", (), {"read": lambda *a: b""})()
+            self.returncode = 0
+            self._polls = 0
+
+        def poll(self) -> int | None:
+            self._polls += 1
+            return 0 if self._polls >= 1 else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    class _FakeSelector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def select(self, timeout: float | None = None) -> list[bool]:
+            self.calls += 1
+            # First call yields first chunk; second call simulates timeout right as proc exits;
+            # third call (timeout=0.0 during drain) yields trailing marker bytes.
+            if self.calls == 2:
+                return []
+            return [True]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(web_relay_client.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(web_relay_client, "_pipe_selector", lambda fd: _FakeSelector())
+    monkeypatch.setattr(web_relay_client.os, "read", lambda fd, n: chunks.pop(0) if chunks else b"")
+
+    http_status, _body, items, timed_out, stderr_text, cancelled = web_relay_client._stream_http_raw_impl(
+        url="https://example.invalid",
+        headers=[],
+        body="{}",
+        timeout=30,
+        parser=web_relay_client.StreamGenerateStreamParser(),
+    )
+    assert http_status == "200"
+    assert not timed_out and not cancelled and stderr_text == ""
+    assert any(it.get("data", {}).get("generate", {}).get("turn") for it in items)
+
+
+def test_stream_gemini_turn_accepts_unmarked_valid_stream_without_errors(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """If http_status is empty (missing write-out marker) but valid text arrived with zero errors/stderr, mark completed."""
+    web_relay_store.save_cookie("__Secure-1PSID=test; SAPISID=test", base_dir=tmp_path)
+    web_relay_store.update_state(
+        {"logged_in": True, "snlm0e": "at1", "cfb2h": "boq_1", "fdrfje": "123", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    inner = json.dumps([None, ["c_unm", "r_unm"], None, None, [["rc_unm", ["Complete 4272-char answer"]]]])
+    raw_partial = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner]]) + "\n"
+    items_partial = web_relay_client.decode_stream_generate_items(raw_partial)
+
+    monkeypatch.setattr(
+        web_relay_client,
+        "_stream_generate_http_callback",
+        lambda **kw: ("", raw_partial, items_partial, False, "", False),
+    )
+    res_ok = web_relay_client.stream_gemini_turn(prompt="hello", model="fast", base_dir=tmp_path)
+    assert res_ok["ok"] is True
+    assert res_ok["status"] == "completed"
+    assert res_ok["summary"]["display_text"] == "Complete 4272-char answer"
+
+    # Empty http_status WITH stderr or empty text must still fail
+    monkeypatch.setattr(
+        web_relay_client,
+        "_stream_generate_http_callback",
+        lambda **kw: ("", raw_partial, items_partial, False, "curl: (92) HTTP/2 stream error", False),
+    )
+    res_err = web_relay_client.stream_gemini_turn(prompt="hello", model="fast", base_dir=tmp_path)
+    assert res_err["ok"] is False
+    assert res_err["status"] == "failed"

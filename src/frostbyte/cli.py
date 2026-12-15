@@ -531,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "plan-vote":
-        from . import collab_blackboard, smart_router
+        from . import collab_blackboard, smart_router, state_store, web_relay_store
 
         kw: dict[str, Any] = {}
         if args.role == "helper":
@@ -544,31 +544,42 @@ def main(argv: list[str] | None = None) -> int:
             kw["plan_hash"] = args.plan_hash
         if args.reason:
             kw["objection_note"] = args.reason
+            kw["debate_note"] = args.reason
+        kw["actor_role"] = args.role
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
+        reneg_relay_id = ""
         if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
-                ws_cwd = Path(str(b.get("workspace_cwd") or Path.cwd()))
+                ws_raw = str(b.get("workspace_cwd") or "").strip()
+                ws_cwd = Path(ws_raw) if ws_raw else Path.cwd()
                 rid_ws = smart_router.build_collab_relay_id(args.sid, workspace_cwd=ws_cwd)
+                reneg_relay_id = rid_ws
                 obj_txt = str(args.reason or "Executor objected; revise plan for feasibility.")[:350]
-                smart_router.trigger_collab_job_thread(
-                    {
-                        "session_key": args.sid,
-                        "purpose": "plan",
-                        "prompt": (
-                            f"[Executor Pre-Execution Objection | Round {int(b.get('plan_negotiation_round') or 1) + 1}]\n"
-                            f"Executor objected:\n{obj_txt}\n\n"
-                            "Revise the FIX_PLAN to address this objection so Helper, Reviewer, and Executor can all agree."
-                        ),
-                        "model": "fast",
-                        "effort": "low",
-                        "relay_id": rid_ws,
-                        "max_hops": 4,
-                        "timeout": 90,
-                        "cwd": str(ws_cwd),
-                    }
-                )
-                renegotiated = True
+                next_round = int(b.get("plan_negotiation_round") or 1) + 1
+                debate_ctx = collab_blackboard.format_plan_debate_log(b)
+                debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_ctx}" if debate_ctx else ""
+                reneg_job = {
+                    "session_key": args.sid,
+                    "purpose": "plan",
+                    "prompt": (
+                        f"[Executor Pre-Execution Objection | Round {next_round}]\n"
+                        f"Executor objected:\n{obj_txt}\n"
+                        f"{debate_sec}\n\n"
+                        "Revise the FIX_PLAN to address this objection so Helper, Reviewer, and Executor can all agree."
+                    ),
+                    "model": "fast",
+                    "effort": "low",
+                    "relay_id": rid_ws,
+                    "max_hops": 4,
+                    "timeout": 90,
+                    "negotiation_round": next_round,
+                    "collab_dir": str(collab_blackboard.resolve_collab_dir()),
+                    "relay_dir": str(web_relay_store.resolve_web_relay_dir()),
+                    "mitm_dir": str(state_store.resolve_mitm_dir()),
+                    "cwd": str(ws_cwd),
+                }
+                renegotiated = bool(smart_router.trigger_collab_job_async(reneg_job, allow_subprocess=True))
             except Exception:
                 renegotiated = False
         sys.stdout.write(
@@ -579,8 +590,11 @@ def main(argv: list[str] | None = None) -> int:
                     "helper_plan_vote": b.get("helper_plan_vote"),
                     "reviewer_plan_vote": b.get("reviewer_plan_vote"),
                     "executor_plan_vote": b.get("executor_plan_vote"),
+                    "plan_negotiation_round": int(b.get("plan_negotiation_round") or 0),
                     "plan_hash": b.get("plan_hash"),
+                    "plan_debate_log": list(b.get("plan_debate_log") or [])[-5:],
                     "renegotiated": renegotiated,
+                    "reneg_relay_id": reneg_relay_id,
                 },
                 ensure_ascii=False,
             )

@@ -112,6 +112,7 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "plan_hash": "",
         "approved_plan_hash": "",
         "plan_objection_note": "",
+        "plan_debate_log": [],
     }
 
 
@@ -273,7 +274,7 @@ def compute_plan_consensus(board: dict[str, Any]) -> str:
     if all(v == "agree" for v in votes):
         p_hash = str(board.get("plan_hash") or "").strip()
         a_hash = str(board.get("approved_plan_hash") or "").strip()
-        if p_hash and a_hash and p_hash != a_hash:
+        if p_hash and a_hash != p_hash:
             return "negotiating"
         return "approved"
     if any(v == "agree" for v in votes):
@@ -287,7 +288,7 @@ def is_plan_approved(board: dict[str, Any], plan_hash: str = "") -> bool:
         return False
     if plan_hash:
         a_hash = str(board.get("approved_plan_hash") or "").strip()
-        if a_hash and a_hash != plan_hash:
+        if a_hash != plan_hash:
             return False
     return True
 
@@ -312,6 +313,7 @@ def reset_plan_consensus(
         b["plan_hash"] = str(plan_hash or "").strip()
         b["approved_plan_hash"] = ""
         b["plan_objection_note"] = ""
+        b["plan_debate_log"] = []
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         return b
@@ -326,9 +328,11 @@ def record_plan_vote(
     negotiation_round: int | None = None,
     plan_hash: str | None = None,
     objection_note: str | None = None,
+    actor_role: str | None = None,
+    debate_note: str | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Atomically record pre-execution plan votes and recompute `plan_consensus`."""
+    """Atomically record pre-execution plan votes, append debate log, and recompute `plan_consensus`."""
     sid = validate_session_key(session_key)
     cdir = resolve_collab_dir(base_dir)
     bpath, lpath = _board_paths(sid, cdir)
@@ -353,6 +357,43 @@ def record_plan_vote(
             b["plan_negotiation_round"] = max(0, int(negotiation_round))
         if objection_note is not None:
             b["plan_objection_note"] = str(objection_note).strip()[:400]
+        raw_log = b.get("plan_debate_log")
+        debate_log = [dict(x) for x in raw_log if isinstance(x, dict)] if isinstance(raw_log, list) else []
+        eff_role = str(actor_role or "").strip().lower()
+        if not eff_role:
+            if executor_vote is not None and helper_vote is None and reviewer_vote is None:
+                eff_role = "executor"
+            elif helper_vote is not None and reviewer_vote is None and executor_vote is None:
+                eff_role = "helper"
+            elif reviewer_vote is not None and helper_vote is None and executor_vote is None:
+                eff_role = "reviewer"
+            elif objection_note:
+                eff_role = "helper" if b.get("helper_plan_vote") == "object" else "reviewer"
+        if eff_role in ("helper", "reviewer", "executor"):
+            eff_vote = str(b.get(f"{eff_role}_plan_vote") or "pending")
+            eff_note = str(debate_note if debate_note is not None else (objection_note or "")).strip()[:280]
+            if eff_vote != "pending" or eff_note:
+                entry = {
+                    "round": int(b.get("plan_negotiation_round") or 0),
+                    "role": eff_role,
+                    "vote": eff_vote,
+                    "note": eff_note,
+                    "plan_hash": str(b.get("plan_hash") or ""),
+                    "ts": _utc_now_iso(),
+                }
+                last_e = debate_log[-1] if debate_log else None
+                if (
+                    not isinstance(last_e, dict)
+                    or last_e.get("round") != entry["round"]
+                    or last_e.get("role") != entry["role"]
+                    or last_e.get("vote") != entry["vote"]
+                    or last_e.get("note") != entry["note"]
+                    or last_e.get("plan_hash") != entry["plan_hash"]
+                ):
+                    debate_log.append(entry)
+                    if len(debate_log) > 12:
+                        debate_log = debate_log[-12:]
+        b["plan_debate_log"] = debate_log
         if (
             b.get("helper_plan_vote") == "agree"
             and b.get("reviewer_plan_vote") == "agree"
@@ -363,6 +404,27 @@ def record_plan_vote(
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         return b
+
+
+def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 6) -> str:
+    """Format recent 3-party pre-execution debate turns for shared peer context."""
+    raw = board.get("plan_debate_log") if isinstance(board, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return ""
+    lines: list[str] = []
+    for item in raw[-max(1, int(max_entries)):]:
+        if not isinstance(item, dict):
+            continue
+        rnd = int(item.get("round") or 0)
+        role = str(item.get("role") or "?").strip()
+        vote = str(item.get("vote") or "pending").strip()
+        note = str(item.get("note") or "").strip()[:180]
+        ph = str(item.get("plan_hash") or "")[:8]
+        line = f"- [R{rnd}] {role} ({vote}" + (f", hash={ph}" if ph else "") + ")"
+        if note:
+            line += f": {note}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def set_pending_web_task(

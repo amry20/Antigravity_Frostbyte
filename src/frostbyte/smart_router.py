@@ -257,7 +257,7 @@ def pick_smart_web_model(
     if is_test_prompt:
         return _apply_max_cap("fast", "low")
     rank = {"fast": 1, "pro": 2, "thinking": 3}
-    if purpose == "hybrid_pack" or _THINKING_HINT_RE.search(test_probe_text):
+    if purpose == "hybrid_pack" or _THINKING_HINT_RE.search(test_probe_text) or _ALL_THREE_TEAM_RE.search(test_probe_text):
         floor = "thinking"
     elif _PRO_HINT_RE.search(test_probe_text):
         floor = "pro"
@@ -1414,7 +1414,9 @@ _DIRECT_MAIN_IDE_RE = re.compile(
 _ALL_THREE_TEAM_RE = re.compile(
     r"\b(?:kalian\s+(?:semua|bertiga|ber-?3|ketiganya)|tanya\s+(?:kalian\s+(?:semua|bertiga)|ketiganya)"
     r"|pendapat\s+kalian\s+(?:semua|bertiga)|semua\s+(?:peran|role|engineer)"
-    r"|all\s+(?:three|3)\s+(?:of\s+you|roles|engineers)|tim\s+3[\s-]*engineer)\b",
+    r"|all\s+(?:three|3)\s+(?:of\s+you|roles|engineers)|tim\s+3[\s-]*engineer"
+    r"|(?:3|tiga)\s+(?:engineer|peran|pihak)|3[\s-]*party"
+    r"|diskusi(?:kan)?\s+(?:bertiga|tim|bareng)|saling\s+tektok(?:an)?|tektok(?:an)?|roundtable)\b",
     re.IGNORECASE,
 )
 
@@ -1595,8 +1597,8 @@ def classify_prompt_hybrid(
             "- `web_model`: 'fast' (short Q&A/status, ANY smoke tests, unit tests, Python test scripts, or web relay tests — NEVER 'pro' for tests), 'pro' (non-test production audit/review/architecture), 'thinking' (math/DSP/concurrency/deep root-cause).\n"
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
-            "- `addressed_to_all_three`: true if user explicitly addresses ALL three roles / the whole team ('kalian semua', 'kalian bertiga', 'semua peran', 'all three of you', 'pendapat kalian bertiga', or asking each role to answer individually). When true and `mutates_or_executes=false`, pick `route='web_relay'` (or `'hybrid_pack'` if workspace context is needed).\n"
-            "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) when the user is addressing YOU (Role 1 / Helper / penengah / router) directly—e.g. asking how you coordinate, why a route was chosen, or asking Helper directly—without needing Web Relay or local tool execution. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
+            "- `addressed_to_all_three`: true if user addresses ALL three roles / the whole 3-engineer team ('kalian semua', 'kalian bertiga', '3 engineer', '3-party', 'tektokan', 'diskusi tim', 'all three of you', or asking how the 3 engineers discuss/collaborate together). When true and `mutates_or_executes=false`, pick `route='hybrid_pack'` (if workspace files/docs are mentioned) or `route='web_relay'` — NEVER `helper_direct`.\n"
+            "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) ONLY when the user asks a trivial 1-on-1 question directly to YOU (Helper/router alone) with NO repo file/doc references and NO 3-engineer discussion/critique needed. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
             "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine first-person answer/validation using concrete facts (`consensus_state`, `last_test_summary`, `file:line`) — NO normative speech/pidato ('saya memastikan...', 'kami berkomitmen...'). Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
@@ -1627,8 +1629,20 @@ def classify_prompt_hybrid(
                 h_meta = bool(helper_res.get("meta_orchestrator_audit"))
                 h_all_three = bool(helper_res.get("addressed_to_all_three")) or bool(_ALL_THREE_TEAM_RE.search(text))
                 h_helper_note = str(helper_res.get("helper_note") or "").strip()[: (1200 if h_route == "helper_direct" else 420)]
-                if h_route == "helper_direct" and not h_helper_note:
-                    h_route = "web_relay"
+                if h_route == "helper_direct" and (
+                    not h_helper_note
+                    or h_all_three
+                    or h_meta
+                    or bool(h_hints)
+                    or bool(_TOOL_PATH_RE.search(text))
+                ):
+                    h_route = (
+                        "hybrid_pack"
+                        if (h_overview or h_ctx or h_diff or bool(h_hints) or bool(_TOOL_PATH_RE.search(text)))
+                        else "web_relay"
+                    )
+                    if not h_hints and h_route == "hybrid_pack":
+                        h_hints = _extract_file_hints(text)
                 mutates = helper_res.get("mutates_or_executes")
                 if h_meta and h_route != "helper_direct":
                     h_runtime = True
@@ -2637,28 +2651,73 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             and _NEEDS_CONTEXT_REPLY_RE.search(text) is None
             and (purpose in ("plan", "hybrid_pack") or "FIX_PLAN:" in text or len(text) >= 240)
         ):
+            cur_board_plan = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+            prev_round = int(cur_board_plan.get("plan_negotiation_round") or 0)
+            explicit_neg_round = job.get("negotiation_round")
+            if explicit_neg_round is not None:
+                neg_round = max(1, int(explicit_neg_round))
+            elif prev_round >= 1 and str(cur_board_plan.get("plan_consensus") or "") == "rejected":
+                neg_round = prev_round + 1
+            else:
+                neg_round = 1
+
+            def _is_valid_reviewer_plan(plan_txt: str, st: str) -> bool:
+                cleaned_p = str(plan_txt or "").strip()
+                if st != "completed" or not cleaned_p:
+                    return False
+                if _NEEDS_CONTEXT_REPLY_RE.search(cleaned_p) is not None:
+                    return False
+                return "FIX_PLAN:" in cleaned_p or len(cleaned_p) >= 20
+
+            rev_vote = "agree" if _is_valid_reviewer_plan(text, status) else "pending"
+            debate_hist = collab_blackboard.format_plan_debate_log(cur_board_plan)
             val_res = validate_plan_with_helper(
                 text,
                 prompt_goal=str(job.get("prompt") or ""),
+                debate_history=debate_hist,
                 mitm_dir=eff_mitm_dir,
             )
             h_vote = str(val_res.get("vote") or "pending")
+            h_reason = str(val_res.get("reason") or "").strip()
+            obj_note = h_reason if h_vote == "object" else ""
             p_hash = collab_blackboard.compute_plan_hash(text)
-            neg_round = 1
-            if h_vote == "object" and hops_used < max_hops and cid and req_id and resp_id:
+            if rev_vote == "agree" and h_vote != "object":
                 collab_blackboard.record_plan_vote(
                     session_key,
-                    reviewer_vote="agree",
-                    helper_vote="object",
+                    reviewer_vote=rev_vote,
                     negotiation_round=neg_round,
                     plan_hash=p_hash,
-                    objection_note=str(val_res.get("reason") or ""),
+                    actor_role="reviewer",
+                    debate_note=text[:240],
                     base_dir=collab_dir,
                 )
-                obj_reason = str(val_res.get("reason") or "Verify feasibility against local repo facts.")[:350]
+            while h_vote == "object" and hops_used < max_hops:
+                cid = str(final_task.get("conversation_id") or "")
+                req_id = str(final_task.get("request_id") or "")
+                resp_id = str(final_task.get("response_id") or "")
+                if not (cid and req_id and resp_id):
+                    break
+                collab_blackboard.record_plan_vote(
+                    session_key,
+                    reviewer_vote=rev_vote,
+                    helper_vote="object",
+                    executor_vote="pending",
+                    negotiation_round=neg_round,
+                    plan_hash=p_hash,
+                    objection_note=obj_note,
+                    actor_role="helper",
+                    debate_note=obj_note or "Helper objected to proposal",
+                    base_dir=collab_dir,
+                )
+                cur_debate = collab_blackboard.format_plan_debate_log(
+                    collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+                )
+                debate_ctx = f"\nRecent 3-Party Debate Log:\n{cur_debate}\n" if cur_debate else ""
+                obj_reason = (obj_note or "Verify feasibility against local repo facts.")[:350]
                 revise_prompt = (
                     f"[Helper Pre-Execution Objection | Round {neg_round}]\n"
-                    f"Helper (`{DEFAULT_HELPER_CONTEXT_MODEL}`) objected to the proposal:\n{obj_reason}\n\n"
+                    f"Helper (`{DEFAULT_HELPER_CONTEXT_MODEL}`) objected to the proposal:\n{obj_reason}\n"
+                    f"{debate_ctx}\n"
                     "Revise the FIX_PLAN / proposal to address this objection concisely before Executor validation."
                 )
                 hops_used += 1
@@ -2674,28 +2733,79 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     base_dir=relay_dir,
                 )
                 t_rev_id = str(t_rev.get("task_id") or "")
+                if t_rev_id:
+                    collab_blackboard.set_pending_web_task(
+                        session_key,
+                        task_id=t_rev_id,
+                        purpose=purpose,
+                        model=model,
+                        relay_id=relay_id,
+                        prompt_preview=f"[plan-rev round {neg_round}]",
+                        hops_used=hops_used,
+                        max_hops=max_hops,
+                        status="running",
+                        base_dir=collab_dir,
+                    )
                 t_rev_done = _wait_until_terminal(t_rev_id, timeout_s=timeout_s, base_dir=relay_dir) if t_rev_id else None
                 if isinstance(t_rev_done, dict) and str(t_rev_done.get("status") or "") == "completed":
+                    rev_text = str(t_rev_done.get("display_text") or t_rev_done.get("text") or "").strip()
+                    if not _is_valid_reviewer_plan(rev_text, "completed"):
+                        rev_vote = "pending"
+                        obj_note = obj_note or "Reviewer revision returned empty or non-plan output."
+                        break
                     final_task = t_rev_done
-                    text = str(t_rev_done.get("display_text") or t_rev_done.get("text") or "").strip()
+                    text = rev_text
                     task_id = t_rev_id
+                    model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
                     p_hash = collab_blackboard.compute_plan_hash(text)
                     neg_round += 1
-                    val_res2 = validate_plan_with_helper(
+                    rev_vote = "agree"
+                    collab_blackboard.record_plan_vote(
+                        session_key,
+                        reviewer_vote=rev_vote,
+                        negotiation_round=neg_round,
+                        plan_hash=p_hash,
+                        actor_role="reviewer",
+                        debate_note=rev_text[:240],
+                        base_dir=collab_dir,
+                    )
+                    cur_debate = collab_blackboard.format_plan_debate_log(
+                        collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+                    )
+                    val_res = validate_plan_with_helper(
                         text,
                         prompt_goal=str(job.get("prompt") or ""),
+                        debate_history=cur_debate,
                         mitm_dir=eff_mitm_dir,
                     )
-                    h_vote = str(val_res2.get("vote") or "pending")
+                    h_vote = str(val_res.get("vote") or "pending")
+                    h_reason = str(val_res.get("reason") or "").strip()
+                    obj_note = h_reason if h_vote == "object" else ""
+                else:
+                    rev_vote = "pending"
+                    obj_note = obj_note or "Reviewer revision failed or timed out."
+                    break
             collab_blackboard.record_plan_vote(
                 session_key,
-                reviewer_vote="agree",
+                reviewer_vote=rev_vote,
                 helper_vote=h_vote,
                 executor_vote="pending",
                 negotiation_round=neg_round,
                 plan_hash=p_hash,
+                objection_note=obj_note,
+                actor_role="helper" if h_vote in ("agree", "object") else "reviewer",
+                debate_note=(h_reason if h_reason and h_reason != "offline_skip" else ""),
                 base_dir=collab_dir,
             )
+            if h_reason and h_reason not in ("offline_skip", "helper_timeout_fallback"):
+                try:
+                    collab_blackboard.update_blackboard(
+                        session_key,
+                        {"helper_summary": h_reason[:420]},
+                        base_dir=collab_dir,
+                    )
+                except Exception:
+                    pass
 
         if status == "completed" and text:
             low_txt = text.lower()
@@ -3251,17 +3361,20 @@ def validate_plan_with_helper(
     proposal_text: str,
     *,
     prompt_goal: str = "",
+    debate_history: str = "",
     mitm_dir: Path | None = None,
 ) -> dict[str, str]:
     """Have Helper LLM challenge a Web Relay proposal against goal/feasibility before Executor runs."""
     if mitm_dir is None or os.environ.get("PYTEST_CURRENT_TEST"):
         return {"vote": "agree", "reason": "offline_skip"}
+    hist_block = f"Recent 3-Party Debate Log:\n{debate_history[:800]}\n\n" if debate_history else ""
     val_prompt = (
         "You are Role 1 (Helper) in FrostByte's Pre-Execution 3-Party Plan Consensus.\n"
-        "Review the Senior Reviewer's proposal against the user goal.\n"
+        "Review the Senior Reviewer's proposal against the user goal and any prior debate rounds.\n"
         "Reply ONLY JSON: {\"vote\": \"agree\"|\"object\", \"reason\": \"<= 25 words\"}.\n"
         "Vote 'object' ONLY if the proposal has an obvious missing file/verification step or contradicts the user goal.\n\n"
         f"User Goal: {prompt_goal[:400]}\n"
+        f"{hist_block}"
         f"Proposal:\n{proposal_text[:1200]}"
     )
     res = call_helper_llm_json(

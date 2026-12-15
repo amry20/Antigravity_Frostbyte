@@ -15,9 +15,10 @@ Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`).
   - `Auto-Compact V2` (`DEFAULT_COMPACT_MIN_MESSAGES=96`, `DEFAULT_COMPACT_MIN_CHARS=360_000`) mengisolasi epoch per `Conversation ID` (`session_activity.json`), menjaga keseimbangan `functionCall`/`functionResponse` (`_compute_prefix_call_balance()` satu-pass O(N)), serta memakai `bust_out_chars` `1.25` di `_apply_prefix`.
   - `externalize_preserve_latest=False` default agar stubbing ContextStore (`>=16KB`) tidak memutasi `contents[-1]` turn sebelumnya; `call_mcp_tool(fb_read_slices)` tidak pernah di-rearsip.
   - `restart_compact=True` dengan guard `restart_compact_min_idle_sec=240` melindungi KV cache Google saat restart proxy cepat.
-- **Prompt Shaping & Dashboard (`prompt_inspector.py`, `generation_shaper.py`, `dashboard.py`, `dashboard.html`)**:
+  - `Prompt Shaping & Dashboard` (`prompt_inspector.py`, `generation_shaper.py`, `dashboard.py`, `dashboard.html`):
   - `PinnedSystemStore` & `ToolDescCache` menstabilkan `sys_hash` & `tools_hash` hingga epoch baru; `compact_manifests=True` memadatkan `<skills>`, `<mcp_servers>`, dan `<subagents>`.
-  - `native_checkpoint_strip_snapshots=True` & `ambient_skill_desc_max_chars=120`.
+  - `native_checkpoint_strip_snapshots=True` & `ambient_skill_desc_max_chars=192`.
+  - `CACHE-DROP-DIFF` (`mitm_pipeline.py`) mengecek `wire_msg_hashes` (dict key order), `req_meta_hash`, `wire_rewritten`, `auth_hash`, dan `hdr_hash` sebelum menandai `upstream_eviction` (`wire_identical=True`); `dashboard.py` mengisolasi sesi via `session_key or session_id` dan memisah `upstream_cache_drops` vs `local_cache_drops`.
   - Dashboard `127.0.0.1:8787` (`POST /api/shaping` -> `%LOCALAPPDATA%\frostbyte\mitm\shaping_config.json`), Web Relay multi-akun (`accounts_meta.json`), dan tab **3D Office** (`/api/office-state`, solid drywall rooms + doorways, CanvasTexture screens, Web Audio API).
 - **ContextStore & MCP (`context_store.py`, `sandbox.py`, `mcp_server.py`, `composite_tools.py`)**:
   - SQLite FTS5 (`porter unicode61`, BM25) di `context.db`; semua output MCP di-cap `<= 8.8 KB` via `cap_utf8_bytes()`.
@@ -27,8 +28,10 @@ Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`).
   - `plugin/agents/fb-web-relay.md` **tanpa** `tools:` di frontmatter (registry Antigravity menolak `call_mcp_tool`/`mcp_*` bila `tools:` diisi); `fb_web_status` default `wait_seconds=25.0`.
   - **Workspace Relay Persisten (`ws_<hash12>`)**: `build_collab_relay_id` memetakan workspace ke `ws_<hash12>` (`DEFAULT_RELAY_MAX_TURNS=240`, `DEFAULT_RELAY_MAX_CHARS=1200000`; `mid_task_check` `count_turn=False`), `relay_turn_lock` memakai `.turn.lock` terpisah dari `.lock` metadata I/O agar lintas-proses tidak memicu `rpc_err_13`, dan `mitm_pipeline` fallback ke `active_workspace_cwd`/`active_workspace_relay_id` saat `board["workspace_cwd"]` kosong; `reap_orphaned_running_tasks` dijalankan saat startup `serve_dashboard`.
   - **Closed-Loop Consensus & Locks**: `compute_tri_consensus` mensyaratkan `executor_verified=True`, `reviewer_signoff="approved"`, dan `helper_signoff="approved"`. `_record_session_edit_guard` mereset `executor_verified=False` & `last_test_summary={}` saat edit; `PreInvocation` `inv_num==0` mereset stale `escalation_flag`; `PostInvocation` finish gate + `_check_git_commit_consensus_lock` + `_check_collab_write_lock` menjaga konsensus.
+  - **Pre-Execution 3-Party Plan Consensus (`collab_blackboard.py`, `hook.py`, `smart_router.py`, `cli.py`)**: `_check_collab_write_lock` wajib `is_plan_approved(board)` saat `plan_negotiation_round>=1`/`plan_consensus!="none"` dan mengunci `pending_web_task(purpose="plan", status="running")` termasuk saat `plan_prespin` (`route="tools"`). `handle_pre_invocation` menjaga vote saat follow-up / active `last_audit_plan`; `run_collab_job` menegosiasikan `Helper <-> Reviewer` iteratif hingga `max_hops`; `cli plan-vote --vote object` dispatch via `trigger_collab_job_async(..., allow_subprocess=True)`.
   - **Circuit Breaker**: `guard_max_no_diff_turns=4`, mengecualikan `is_publish_cmd`, `is_verify_cmd` (`pytest`/`doctor`), dan read-only `git status|diff|log|show|branch`.
   - **Short-Circuit Guard (`mitm_pipeline.py`)**: `_maybe_short_circuit_web_relay` melewatkan task `collab_managed=True` yang `collab_done=False` atau berisi `NEEDS_CONTEXT:`.
+  - **Stream Pipe Drain & Unmarked Payload (`web_relay_client.py`)**: `_stream_http_raw_impl` menguras sisa `stdout_fd` via `sel.select(timeout=0.0)` saat `proc.poll() is not None` agar `__FB_HTTP_STATUS__:200` tidak tertinggal; `stream_gemini_turn` menerima `http_status==""` jika `display_text` valid tanpa `errors`/`stderr`/timeout/cancel.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

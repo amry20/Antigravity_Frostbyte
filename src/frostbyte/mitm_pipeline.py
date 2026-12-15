@@ -2429,13 +2429,46 @@ class MitmPipeline:
             outcome.rewritten_text = json.dumps(out_body, ensure_ascii=False, separators=(",", ":"))
 
         msg_hashes: list[str] = []
+        wire_msg_hashes: list[str] = []
         if not is_helper and not is_checkpoint and session_key and isinstance(wrapper.get("contents"), list):
             for _m in wrapper["contents"]:
                 try:
                     _m_raw = json.dumps(_m, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                    _m_wire = json.dumps(_m, ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     _m_raw = str(_m)
+                    _m_wire = _m_raw
                 msg_hashes.append(hashlib.sha256(_m_raw.encode("utf-8", errors="replace")).hexdigest()[:16])
+                wire_msg_hashes.append(hashlib.sha256(_m_wire.encode("utf-8", errors="replace")).hexdigest()[:16])
+
+        _env_skip_body = {"request", "requestId", "contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
+        _env_skip_wrap = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
+        _req_meta_obj = {
+            "body": {str(k): v for k, v in body.items() if str(k) not in _env_skip_body} if isinstance(body, dict) else {},
+            "wrapper": {str(k): v for k, v in wrapper.items() if str(k) not in _env_skip_wrap} if isinstance(wrapper, dict) else {},
+        }
+        try:
+            _req_meta_raw = json.dumps(_req_meta_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        except Exception:
+            _req_meta_raw = str(_req_meta_obj)
+        req_meta_hash = hashlib.sha256(_req_meta_raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+        _auth_val = _header_get(req_headers, "authorization").strip()
+        auth_hash = hashlib.sha256(_auth_val.encode("utf-8", errors="replace")).hexdigest()[:12] if _auth_val else ""
+        _routing_hdrs = sorted(
+            (str(k).lower(), str(v))
+            for k, v in req_headers.items()
+            if str(k).lower().startswith(("x-goog-", "x-client-"))
+            or str(k).lower() in {"chatgpt-account-id", "x-session-id", "x-codex-session-id", "conversation-id"}
+        )
+        hdr_hash = (
+            hashlib.sha256(
+                json.dumps(_routing_hdrs, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
+            ).hexdigest()[:12]
+            if _routing_hdrs
+            else ""
+        )
+        wire_rewritten = outcome.rewritten_text is not None
 
         rewrite_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
         outcome.metadata["frostbyte_req"] = {
@@ -2481,6 +2514,11 @@ class MitmPipeline:
             "context_config_hash": context_config_hash,
             "idle_seconds": idle_seconds,
             "msg_hashes": msg_hashes,
+            "wire_msg_hashes": wire_msg_hashes,
+            "req_meta_hash": req_meta_hash,
+            "auth_hash": auth_hash,
+            "hdr_hash": hdr_hash,
+            "wire_rewritten": wire_rewritten,
             **context_parts,
             **cache_events,
             "start_mono": time.monotonic(),
@@ -2725,8 +2763,32 @@ class MitmPipeline:
                     cache_drop_reason = "compact_new_epoch"
                 elif req_meta.get("compact_boundary") != prev_snap.get("compact_boundary"):
                     cache_drop_reason = "compact_boundary_changed"
+                elif req_meta.get("prefix_advanced"):
+                    cache_drop_reason = "prefix_rewritten"
+                elif (
+                    prev_snap.get("req_meta_hash") is not None
+                    and req_meta.get("req_meta_hash") != prev_snap.get("req_meta_hash")
+                ):
+                    cache_drop_reason = "request_meta_changed"
+                elif (
+                    prev_snap.get("wire_rewritten") is not None
+                    and req_meta.get("wire_rewritten") != prev_snap.get("wire_rewritten")
+                ):
+                    cache_drop_reason = "wire_format_changed"
+                elif (
+                    prev_snap.get("auth_hash") is not None
+                    and req_meta.get("auth_hash") != prev_snap.get("auth_hash")
+                ):
+                    cache_drop_reason = "auth_changed"
+                elif (
+                    prev_snap.get("hdr_hash") is not None
+                    and req_meta.get("hdr_hash") != prev_snap.get("hdr_hash")
+                ):
+                    cache_drop_reason = "headers_changed"
                 else:
                     prev_hashes = list(prev_snap.get("msg_hashes") or [])
+                    prev_wire_hashes = list(prev_snap.get("wire_msg_hashes") or [])
+                    curr_wire_hashes = list(req_meta.get("wire_msg_hashes") or [])
                     if len(curr_hashes) < len(prev_hashes):
                         cache_drop_reason = f"messages_shrunk({len(prev_hashes)}->{len(curr_hashes)})"
                     else:
@@ -2746,21 +2808,42 @@ class MitmPipeline:
                         if mismatch_idx is not None and mismatch_idx < prefix_limit:
                             cache_drop_reason = f"msg[{mismatch_idx}]_changed"
                         else:
-                            cache_drop_reason = "upstream_eviction"
+                            wire_mismatch_idx = (
+                                next(
+                                    (
+                                        idx
+                                        for idx in range(min(len(prev_wire_hashes), len(curr_wire_hashes), prefix_limit))
+                                        if prev_wire_hashes[idx] != curr_wire_hashes[idx]
+                                    ),
+                                    None,
+                                )
+                                if prev_wire_hashes and len(curr_wire_hashes) == len(curr_hashes)
+                                else None
+                            )
+                            if wire_mismatch_idx is not None:
+                                cache_drop_reason = f"msg[{wire_mismatch_idx}]_keyorder_changed"
+                            else:
+                                cache_drop_reason = "upstream_eviction"
                 self._debug_req(
                     method,
                     host,
                     path,
                     f"CACHE-DROP-DIFF sess={req_meta.get('session_id') or '-'} "
                     f"reason={cache_drop_reason} prev_ct={prev_ct} curr_ct={curr_ct} "
-                    f"pt={usage.get('prompt_tokens')} idle={idle_sec}",
+                    f"pt={usage.get('prompt_tokens')} idle={idle_sec} "
+                    f"wire_identical={cache_drop_reason == 'upstream_eviction'}",
                 )
             new_snap = {
                 "sys_hash": req_meta.get("sys_hash"),
                 "tools_hash": req_meta.get("tools_hash"),
                 "gen_hash": req_meta.get("gen_hash"),
                 "compact_boundary": req_meta.get("compact_boundary"),
+                "req_meta_hash": req_meta.get("req_meta_hash"),
+                "wire_rewritten": req_meta.get("wire_rewritten"),
+                "auth_hash": req_meta.get("auth_hash"),
+                "hdr_hash": req_meta.get("hdr_hash"),
                 "msg_hashes": curr_hashes,
+                "wire_msg_hashes": list(req_meta.get("wire_msg_hashes") or []),
                 "cached_tokens": curr_ct,
             }
             tracks[lane_root] = new_snap

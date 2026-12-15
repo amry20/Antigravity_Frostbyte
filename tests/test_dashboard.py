@@ -629,6 +629,34 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("ttl_expired_turns", html)
         self.assertIn(".pill.muted", html)
 
+    def test_cache_drop_isolated_by_session_id_and_tracks_upstream_vs_local(self) -> None:
+        from frostbyte.dashboard import render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Two distinct sessions sharing the same context_config_hash, differentiated only by session_id
+                {"ts": "2026-12-15T09:58:00Z", "model": "gemini-4-hydrogen", "session_id": "sess-1", "context_config_hash": "shared-cfg", "messages": 20, "prompt_tokens": 50_000, "cached_tokens": 45_000},
+                {"ts": "2026-12-15T09:58:05Z", "model": "gemini-4-hydrogen", "session_id": "sess-2", "context_config_hash": "shared-cfg", "messages": 10, "prompt_tokens": 42_000, "cached_tokens": 0},
+                # Upstream drop in sess-1
+                {"ts": "2026-12-15T09:58:10Z", "model": "gemini-4-hydrogen", "session_id": "sess-1", "context_config_hash": "shared-cfg", "messages": 22, "prompt_tokens": 52_000, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction"},
+                # Recovers then local mutation drop in sess-1
+                {"ts": "2026-12-15T09:58:15Z", "model": "gemini-4-hydrogen", "session_id": "sess-1", "context_config_hash": "shared-cfg", "messages": 24, "prompt_tokens": 54_000, "cached_tokens": 51_998},
+                {"ts": "2026-12-15T09:58:20Z", "model": "gemini-4-hydrogen", "session_id": "sess-1", "context_config_hash": "shared-cfg", "messages": 26, "prompt_tokens": 56_000, "cached_tokens": 0, "cache_drop_reason": "msg[2]_changed"},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["cache_drops"], 2)
+            self.assertEqual(out_u["upstream_cache_drops"], 1)
+            self.assertEqual(out_u["local_cache_drops"], 1)
+            html = render_dashboard_html()
+            self.assertIn("cache drop · upstream", html)
+            self.assertIn("upstream_cache_drops", html)
+
     def test_shaping_relocate_dynamic_sys_tags_toggle_and_cache_diffs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

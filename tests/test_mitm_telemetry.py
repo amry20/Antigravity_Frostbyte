@@ -1960,6 +1960,152 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 assert req2.rewritten_text is not None
                 self.assertIn("SPECULATIVE_PRECOMPACT_OK", req2.rewritten_text)
 
+    def test_cache_drop_diff_diagnoses_wire_keyorder_meta_and_auth_changes(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon = MitmPipeline(mitm_dir=mitm_dir)
+            msg0_a = {"role": "user", "parts": [{"text": "hello " * 20}]}
+            msg0_b = {"parts": [{"text": "hello " * 20}], "role": "user"}  # different key order!
+            base_contents = [
+                msg0_a,
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "step 1"}]},
+            ]
+            hdrs1 = {"authorization": "Bearer tok-1", "x-goog-user-project": "proj-1"}
+            req1 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                headers=hdrs1,
+                raw_text=json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": base_contents}}),
+            ))
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 30000, "cachedContentTokenCount": 25000}}}).encode("utf-8"),
+                metadata=req1.metadata,
+            )
+
+            # 1) Dict key order change in msg[0] must be caught as msg[0]_keyorder_changed
+            req2 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                headers=hdrs1,
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "project": "p1",
+                    "request": {"contents": [msg0_b] + base_contents[1:] + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "step 2"}]}]},
+                }),
+            ))
+            res2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 31000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req2.metadata,
+            )
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "msg[0]_keyorder_changed")
+
+            # Warm baseline on req3
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 31000, "cachedContentTokenCount": 28000}}}).encode("utf-8"),
+                metadata=req2.metadata,
+            )
+
+            # 2) Request envelope metadata change (e.g. project changed) -> request_meta_changed
+            req4 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                headers=hdrs1,
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "project": "p2",
+                    "request": {"contents": [msg0_b] + base_contents[1:] + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "step 2"}]}, {"role": "model", "parts": [{"text": "ok2"}]}, {"role": "user", "parts": [{"text": "step 3"}]}]},
+                }),
+            ))
+            res4 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 32000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req4.metadata,
+            )
+            self.assertEqual(res4.usage_entry["cache_drop_reason"], "request_meta_changed")
+
+            # Warm baseline again, then rotate auth -> auth_changed
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 32000, "cachedContentTokenCount": 29000}}}).encode("utf-8"),
+                metadata=req4.metadata,
+            )
+            hdrs2 = {"authorization": "Bearer tok-2", "x-goog-user-project": "proj-1"}
+            req5 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                headers=hdrs2,
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "project": "p2",
+                    "request": {"contents": [msg0_b] + base_contents[1:] + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "step 2"}]}, {"role": "model", "parts": [{"text": "ok2"}]}, {"role": "user", "parts": [{"text": "step 3"}]}, {"role": "model", "parts": [{"text": "ok3"}]}, {"role": "user", "parts": [{"text": "step 4"}]}]},
+                }),
+            ))
+            res5 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 33000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req5.metadata,
+            )
+            self.assertEqual(res5.usage_entry["cache_drop_reason"], "auth_changed")
+
+            # Warm baseline, then genuine wire-identical drop -> upstream_eviction + wire_identical=True
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 33000, "cachedContentTokenCount": 30000}}}).encode("utf-8"),
+                metadata=req5.metadata,
+            )
+            req6 = asyncio.run(addon.process_request(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                headers=hdrs2,
+                raw_text=json.dumps({
+                    "model": "gemini-4-hydrogen",
+                    "project": "p2",
+                    "request": {"contents": [msg0_b] + base_contents[1:] + [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "step 2"}]}, {"role": "model", "parts": [{"text": "ok2"}]}, {"role": "user", "parts": [{"text": "step 3"}]}, {"role": "model", "parts": [{"text": "ok3"}]}, {"role": "user", "parts": [{"text": "step 4"}]}, {"role": "model", "parts": [{"text": "ok4"}]}, {"role": "user", "parts": [{"text": "step 5"}]}]},
+                }),
+            ))
+            res6 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 34000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req6.metadata,
+            )
+            self.assertEqual(res6.usage_entry["cache_drop_reason"], "upstream_eviction")
+            dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("reason=upstream_eviction", dbg)
+            self.assertIn("wire_identical=True", dbg)
+
 
 if __name__ == "__main__":
     unittest.main()

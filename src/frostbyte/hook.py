@@ -496,33 +496,41 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         if not bpath.is_file():
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
-        if (
-            str(board.get("plan_consensus") or "none") in ("negotiating", "rejected")
-            and int(board.get("plan_negotiation_round") or 0) >= 1
-            and str(board.get("executor_plan_vote") or "pending") != "agree"
-        ):
+        plan_cons = collab_blackboard.compute_plan_consensus(board)
+        plan_round = int(board.get("plan_negotiation_round") or 0)
+        if (plan_round >= 1 or plan_cons != "none") and not collab_blackboard.is_plan_approved(board):
+            pending_roles = [
+                r
+                for r in ("helper", "reviewer", "executor")
+                if str(board.get(f"{r}_plan_vote") or "pending").strip().lower() != "agree"
+            ]
+            roles_txt = ", ".join(pending_roles) if pending_roles else "plan_hash mismatch"
             return {
                 "decision": "deny",
                 "reason": (
-                    f"Blocked file mutation while 3-party pre-execution plan consensus is '{board.get('plan_consensus')}' "
-                    f"(awaiting executor_plan_vote='agree'). Verify plan feasibility and run "
-                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree` first."
+                    f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
+                    f"(awaiting agree from: {roles_txt}). Verify plan feasibility and run "
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree` or `--vote object --reason \"...\"` first."
                 ),
             }
         if bool(board.get("escalation_flag")):
             return None
-        if str(board.get("last_route") or "") not in ("web_relay", "hybrid_pack"):
-            return None
         pt = board.get("pending_web_task")
         if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
             return None
-        if str(pt.get("purpose") or "") not in ("plan", "qa", "hybrid_pack", "needs_context"):
+        pt_purpose = str(pt.get("purpose") or "")
+        last_route = str(board.get("last_route") or "")
+        if pt_purpose == "plan":
+            pass
+        elif last_route in ("web_relay", "hybrid_pack") and pt_purpose in ("qa", "hybrid_pack", "needs_context"):
+            pass
+        else:
             return None
         created = float(pt.get("created_at") or 0.0)
         if created > 0.0 and (time.time() - created) >= 120.0:
             return None
         tid = str(pt.get("task_id") or "").strip()
-        if tid:
+        if tid and tid != "prespin_pending":
             try:
                 t_rec = web_relay_store.load_task(tid)
             except Exception:
@@ -2495,20 +2503,33 @@ def handle_pre_invocation(
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
             elif route in ("web_relay", "hybrid_pack"):
                 board_patch["last_audit_plan"] = {}
+            prev_plan = prev_board.get("last_audit_plan") if isinstance(prev_board.get("last_audit_plan"), dict) else {}
+            has_active_audit_plan = False
+            if prev_plan.get("text") and not prev_plan.get("consumed_by_main"):
+                p_created = float(prev_plan.get("created_at") or 0.0)
+                p_ttl = float(prev_plan.get("ttl_sec") or 600.0)
+                if p_created > 0.0 and (time.time() - p_created) <= p_ttl:
+                    has_active_audit_plan = True
+            preserve_plan_votes = bool(
+                (route == "tools" and has_active_audit_plan)
+                or (prev_primary and primary_goal_now == prev_primary and is_followup_msg)
+            )
             if goal_now != prev_goal:
                 board_patch["consensus"] = "pending" if (route == "tools" and board_patch["requires_post_review"]) else "none"
                 board_patch["approved_diff_hash"] = ""
                 board_patch["review_round"] = 0
                 board_patch["last_review_diff_hash"] = ""
                 board_patch["signoff_note"] = ""
-                board_patch["plan_consensus"] = "none"
-                board_patch["helper_plan_vote"] = "pending"
-                board_patch["reviewer_plan_vote"] = "pending"
-                board_patch["executor_plan_vote"] = "pending"
-                board_patch["plan_negotiation_round"] = 0
-                board_patch["plan_hash"] = ""
-                board_patch["approved_plan_hash"] = ""
-                board_patch["plan_objection_note"] = ""
+                if not preserve_plan_votes:
+                    board_patch["plan_consensus"] = "none"
+                    board_patch["helper_plan_vote"] = "pending"
+                    board_patch["reviewer_plan_vote"] = "pending"
+                    board_patch["executor_plan_vote"] = "pending"
+                    board_patch["plan_negotiation_round"] = 0
+                    board_patch["plan_hash"] = ""
+                    board_patch["approved_plan_hash"] = ""
+                    board_patch["plan_objection_note"] = ""
+                    board_patch["plan_debate_log"] = []
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
@@ -2622,12 +2643,15 @@ def handle_pre_invocation(
                     outcome="tools_with_audit_plan",
                     router_ms=router_ms,
                 )
+                debate_log_txt = collab_blackboard.format_plan_debate_log(prev_board)
+                debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_log_txt}" if debate_log_txt else ""
                 plan_msg = (
                     f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
                     "Pre-Execution 3-Party Gate: verify feasibility/regression risk of the plan below (Helper & Reviewer have voted); "
                     f"if sound, run `python -m frostbyte.cli plan-vote --sid {rid} --vote agree` to unlock `plan_consensus='approved'` and apply the exact patch via `edit_file` / `fb_apply_edits` "
-                    "(do NOT re-scan files already specified), then run the verify command and stop concisely once passing:\n\n"
-                    f"{str(audit_plan.get('text') or '')[:1500]}"
+                    f"(if infeasible or conflicting with tests/code, run `python -m frostbyte.cli plan-vote --sid {rid} --vote object --reason \"...\"` to trigger a Reviewer revision round), "
+                    "then run the verify command and stop concisely once passing:\n\n"
+                    f"{str(audit_plan.get('text') or '')[:1500]}{debate_sec}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
             prespin_task_id = ""
@@ -2652,10 +2676,31 @@ def handle_pre_invocation(
                     "mitm_dir": str(mdir) if mdir else None,
                     "cwd": str(ws_cwd),
                 }
+                try:
+                    collab_blackboard.set_pending_web_task(
+                        rid,
+                        task_id="prespin_pending",
+                        purpose="plan",
+                        model=plan_model,
+                        relay_id=target_rid,
+                        prompt_preview=plan_prompt,
+                        hops_used=1,
+                        max_hops=5,
+                        status="running",
+                        base_dir=cdir,
+                    )
+                except Exception:
+                    pass
                 disp_prespin = _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35)
                 prespin_task_id = str(disp_prespin.get("task_id") or "")
+                dispatched_prespin = bool(prespin_task_id)
                 if not prespin_task_id:
-                    smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True)
+                    dispatched_prespin = bool(smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True))
+                if not dispatched_prespin:
+                    try:
+                        collab_blackboard.clear_pending_web_task(rid, base_dir=cdir)
+                    except Exception:
+                        pass
             _log_route(
                 route,
                 reason,
@@ -2865,11 +2910,13 @@ def handle_pre_invocation(
 
         tri_role_note = ""
         if bool(decision.get("addressed_to_all_three")):
+            debate_ctx = collab_blackboard.format_plan_debate_log(prev_board)
             tri_role_note = (
                 "\n\n[Tri-Role Roundtable — Independent Voice Separation]\n"
                 "- The user is addressing ALL THREE roles separately (Helper, Senior Reviewer/Web Relay, Main IDE Executor).\n"
                 "- Answer ONLY as `[2. Senior Reviewer — Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
-                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections—Helper and Main IDE will provide their own independent responses separately."
+                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections—Helper and Main IDE will critique and verify locally, and may send 1-2 short cross-critique replies back to you before final consensus."
+                + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
 
         if ctx_sections:
@@ -2954,14 +3001,20 @@ def handle_pre_invocation(
                 m_badge = pre_model_disp or target_model
                 needs_exec = ("NEEDS_LOCAL_TOOLS:" in pre_answer_text) or ("FIX_PLAN:" in pre_answer_text.upper())
                 if is_all_three and not needs_exec:
+                    debate_tail = collab_blackboard.format_plan_debate_log(
+                        collab_blackboard.load_blackboard(rid, base_dir=cdir)
+                    )
+                    debate_hint = f"\nShared Debate Log:\n{debate_tail}\n" if debate_tail else ""
                     msg = (
                         f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections in your final reply:\n"
+                        "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
                         "1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim from below (do NOT rewrite or summarize Helper's own words):\n"
                         f"{helper_block}\n\n"
-                        f"2) Present `[2. Senior Reviewer — Web Relay ({m_badge})]` verbatim/cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
+                        f"2) Present `[2. Senior Reviewer — Web Relay ({m_badge})]` cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
-                        "3) Add `[3. Main IDE Executor]` independently in your own voice (Executor & Verifier) before sending the final reply."
+                        f"{debate_hint}"
+                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests if needed. "
+                        f"If you find a factual gap, contradiction, or unresolved tradeoff, send a concise counter-argument to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can respond before you summarize `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 elif needs_exec:
                     msg = (
@@ -2999,10 +3052,10 @@ def handle_pre_invocation(
                 if is_all_three:
                     msg = (
                         f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections in your final reply:\n"
+                        "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
                         f"1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
                         f"2) Gather `[2. Senior Reviewer — Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer — Web Relay]` and NOT write Helper's or Main IDE's part).\n"
-                        "3) Add `[3. Main IDE Executor]` independently in your own voice (Executor & Verifier) before sending the final reply."
+                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests; if there is a gap or disagreement, run at most 1-2 short cross-critique replies via `fb-web-relay` before writing `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 else:
                     msg = (
