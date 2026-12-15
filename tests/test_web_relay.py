@@ -2071,3 +2071,98 @@ def test_run_stream_with_disconnect_retry_propagates_max_total_timeout(
     assert seen[0]["local_cap"] == 255
     assert seen[1]["cfg_timeout"] == 255
     assert getattr(web_relay_client._STREAM_MAX_TOTAL_LOCAL, "max_total_timeout", None) is None
+
+
+def test_stream_gemini_turn_uses_shared_deadline_for_canned_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+            "available_models": [
+                {"id": "8c46e95b1a07cecc", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO", "mode_category_num": 4, "is_default": True},
+                {"id": "1111222233334444", "name": "Flash", "mode_category": "MODE_CATEGORY_FAST", "mode_category_num": 1},
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    calls: list[int] = []
+
+    def _fake_sg(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls.append(1)
+        if len(calls) == 1:
+            return (
+                "200",
+                "ok",
+                [{"text": "I'm having a hard time fulfilling your request. Can I help you with something else instead?"}],
+                False,
+                "",
+                False,
+            )
+        return ("200", "ok", [{"text": "Recovered after fallback"}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        txt = str(items[0]["text"])
+        return {
+            "conversationId": "c1",
+            "requestId": "r1",
+            "responseId": "rc1",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": txt,
+            "display_text": txt,
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "MODE_CATEGORY_FAST",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    deadlines: list[float | None] = []
+    orig_unlocked = web_relay_client._stream_gemini_turn_unlocked
+
+    def _wrapped(**kwargs: Any) -> dict[str, Any]:
+        deadlines.append(kwargs.get("_deadline"))
+        return orig_unlocked(**kwargs)
+
+    monkeypatch.setattr(web_relay_client, "_stream_gemini_turn_unlocked", _wrapped)
+    res = web_relay_client.stream_gemini_turn(prompt="review diff", model="fast", timeout=60, base_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Recovered after fallback"
+    assert len(deadlines) >= 2
+    assert deadlines[0] is not None
+    assert deadlines[1] == deadlines[0]
+
+
+def test_default_relay_char_budget_forces_rotation() -> None:
+    assert web_relay_store.DEFAULT_RELAY_MAX_CHARS == 450_000
+    need, reason = web_relay_store.should_rotate_relay(
+        {
+            "conversation_id": "c_big",
+            "turn_count": 20,
+            "approx_chars": web_relay_store.DEFAULT_RELAY_MAX_CHARS,
+        }
+    )
+    assert need is True
+    assert reason.startswith("char_limit:")
+
+
+def test_cancel_task_marks_running_task_timed_out(tmp_path: Path) -> None:
+    task = web_relay_store.create_task(prompt="long audit", base_dir=tmp_path)
+    out = web_relay_client.cancel_task(
+        task["task_id"],
+        status="timed_out",
+        reason="watchdog timeout",
+        base_dir=tmp_path,
+    )
+    assert isinstance(out, dict)
+    assert out["status"] == "timed_out"
+    assert out["timed_out"] is True
+    assert any("watchdog timeout" in str(e.get("message") or "") for e in out["errors"])

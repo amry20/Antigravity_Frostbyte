@@ -5806,6 +5806,178 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(board["plan_consensus"], "negotiating")
             self.assertTrue(board["plan_hash"])
 
+    def test_circuit_breaker_exempts_readonly_goal_and_mcp_introspection(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "collab"
+            cdir.mkdir()
+            cfg = Config(data_dir=root / "data", guard_tool_loops=True, guard_max_no_diff_turns=2)
+            sid = "conv-readonly-audit"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "audit jujur, laporkan kejanggalan. jangan edit file dulu",
+                    "primary_goal": "audit jujur, laporkan kejanggalan. jangan edit file dulu",
+                    "last_route": "web_relay",
+                    "task_active": False,
+                },
+                base_dir=cdir,
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}, clear=False), patch.object(
+                smart_router, "compute_git_diff_hash", return_value="same-hash"
+            ):
+                for idx in range(4):
+                    res = hook.process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid,
+                            "cwd": str(root),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo audit-{idx}"}},
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow", msg=res)
+
+                sid_mcp = "conv-mcp-introspect"
+                for idx in range(4):
+                    res = hook.process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid_mcp,
+                            "cwd": str(root),
+                            "toolCall": {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": '"frostbyte"',
+                                    "ToolName": '"fb_execute"',
+                                    "Arguments": json.dumps({"code": f"print({idx})"}),
+                                },
+                            },
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(res["decision"], "allow", msg=res)
+
+                sid_mut = "conv-mcp-mutation"
+                for idx in range(2):
+                    allowed = hook.process_hook_payload(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "conversationId": sid_mut,
+                            "cwd": str(root),
+                            "toolCall": {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": '"frostbyte"',
+                                    "ToolName": '"fb_execute"',
+                                    "Arguments": json.dumps({"code": f"open('out{idx}.py','w').write('x')"}),
+                                },
+                            },
+                        },
+                        config=cfg,
+                    )
+                    self.assertEqual(allowed["decision"], "allow", msg=allowed)
+                denied = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid_mut,
+                        "cwd": str(root),
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": '"frostbyte"',
+                                "ToolName": '"fb_execute"',
+                                "Arguments": json.dumps({"code": "open('out2.py','w').write('x')"}),
+                            },
+                        },
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(denied["decision"], "deny")
+                self.assertIn("Circuit breaker", denied["reason"])
+
+    def test_run_collab_job_waiter_timeout_marks_timed_out_and_clears_pending(self) -> None:
+        from frostbyte import collab_blackboard, smart_router, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "collab"
+            rdir = root / "relay"
+            rdir.mkdir(parents=True)
+            sid = "job-waiter-timeout"
+            task = web_relay_store.create_task(prompt="audit server", relay_id="ws_test", base_dir=rdir)
+            tid = task["task_id"]
+            running = {**task, "task_id": tid, "status": "running"}
+            with patch.object(smart_router, "_wait_until_terminal", return_value=running):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": sid,
+                        "purpose": "qa",
+                        "prompt": "audit server",
+                        "task_id": tid,
+                        "max_hops": 1,
+                        "timeout": 20,
+                        "suppress_advisory": True,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "timed_out")
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board["pending_web_task"], {})
+            task_after = web_relay_store.load_task(tid, base_dir=rdir)
+            self.assertEqual(task_after["status"], "timed_out")
+            self.assertTrue(task_after["timed_out"])
+
+    def test_post_fix_and_mid_check_incomplete_need_context_no_raw_advisory(self) -> None:
+        from frostbyte import collab_blackboard, smart_router, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdir = root / "collab"
+            rdir = root / "relay"
+            rdir.mkdir(parents=True)
+            needs = "NEEDS_CONTEXT: src/a.py:1-5"
+
+            for sid, purpose in (("review-incomplete", "post_fix_review"), ("mid-incomplete", "mid_task_check")):
+                task = web_relay_store.create_task(prompt="review diff", relay_id="ws_test", base_dir=rdir)
+                tid = task["task_id"]
+                web_relay_store.update_task(
+                    tid,
+                    {"status": "completed", "display_text": needs, "text": needs},
+                    base_dir=rdir,
+                )
+                done = web_relay_store.load_task(tid, base_dir=rdir)
+                with patch.object(smart_router, "_wait_until_terminal", return_value=done):
+                    res = smart_router.run_collab_job(
+                        {
+                            "session_key": sid,
+                            "purpose": purpose,
+                            "prompt": "review diff",
+                            "task_id": tid,
+                            "diff_hash": "diff-1",
+                            "max_hops": 1,
+                            "timeout": 20,
+                            "collab_dir": str(cdir),
+                            "relay_dir": str(rdir),
+                        }
+                    )
+                self.assertTrue(res["ok"])
+                board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                notes = [str(n.get("text") or "") for n in board.get("advisory_notes") or []]
+                if purpose == "post_fix_review":
+                    self.assertEqual(board["consensus"], "pending")
+                    self.assertEqual(board["reviewer_signoff"], "pending")
+                    self.assertEqual(board["last_audit_plan"], {})
+                    self.assertTrue(any("Review Incomplete" in n for n in notes))
+                else:
+                    self.assertTrue(any("Mid-Check Incomplete" in n for n in notes))
+                self.assertFalse(any("NEEDS_CONTEXT:" in n for n in notes))
+
 
 if __name__ == "__main__":
     unittest.main()

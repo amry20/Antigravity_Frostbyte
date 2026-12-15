@@ -2565,6 +2565,33 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
 
         status = str(final_task.get("status") or "")
         text = str(final_task.get("display_text") or final_task.get("text") or "").strip()
+        if status == "running":
+            try:
+                web_relay_client.cancel_task(
+                    task_id,
+                    status="timed_out",
+                    reason=f"Web Relay task exceeded waiter timeout ({timeout_s}s).",
+                    base_dir=relay_dir,
+                )
+            except Exception:
+                pass
+            try:
+                web_relay_store.update_task(
+                    task_id,
+                    {
+                        "status": "timed_out",
+                        "timed_out": True,
+                        "collab_done": True,
+                        "errors": [{"message": f"Task exceeded waiter timeout ({timeout_s}s)."}],
+                    },
+                    base_dir=relay_dir,
+                )
+            except Exception:
+                pass
+            final_task = {**final_task, "status": "timed_out", "timed_out": True}
+            status = "timed_out"
+            text = ""
+            collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
         if status == "completed" and text and web_relay_client.is_canned_gemini_error_text(text):
             status = "failed"
 
@@ -2710,6 +2737,11 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         plan_incomplete = bool(
             status == "completed"
             and purpose == "plan"
+            and _NEEDS_CONTEXT_REPLY_RE.search(text) is not None
+        )
+        review_incomplete = bool(
+            status == "completed"
+            and purpose in ("post_fix_review", "mid_task_check")
             and _NEEDS_CONTEXT_REPLY_RE.search(text) is not None
         )
         if plan_incomplete:
@@ -2957,7 +2989,33 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
 
             if purpose == "post_fix_review":
                 cur_b_rev = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
-                if verdict == "approved":
+                if review_incomplete:
+                    incomplete_note = (
+                        f"[Review Incomplete | round={rev_round}] Reviewer requested more local context "
+                        f"and issued no LGTM/FIX_NEEDED after {hops_used} hop(s); consensus stays pending."
+                    )
+                    collab_blackboard.set_consensus_state(
+                        session_key,
+                        consensus="pending",
+                        approved_diff_hash="",
+                        signoff_note=incomplete_note,
+                        review_round=rev_round,
+                        model=model_label,
+                        task_id=task_id,
+                        reviewer_signoff="pending",
+                        base_dir=collab_dir,
+                    )
+                    collab_blackboard.add_advisory_note(
+                        session_key,
+                        source="web_relay",
+                        purpose="post_fix_review",
+                        model=model_label,
+                        task_id=task_id,
+                        text=incomplete_note,
+                        ttl_sec=180.0,
+                        base_dir=collab_dir,
+                    )
+                elif verdict == "approved":
                     test_info = cur_b_rev.get("last_test_summary") if isinstance(cur_b_rev.get("last_test_summary"), dict) else {}
                     has_test_record = bool(test_info)
                     has_edits = bool(cur_b_rev.get("requires_post_review") or cur_b_rev.get("modified_files"))
@@ -3058,7 +3116,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     {"last_route": "tools", "requires_post_review": True, "consensus": "pending"},
                     base_dir=collab_dir,
                 )
-            if not plan_incomplete and not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and (
+            if not plan_incomplete and not review_incomplete and not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and (
                 purpose in ("plan", "consult", "post_fix_review")
                 or (purpose == "hybrid_pack" and ("fix plan" in low_txt or "fix_plan:" in low_txt or "needs_local_tools:" in low_txt))
             ):
@@ -3074,8 +3132,15 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     base_dir=collab_dir,
                 )
             if purpose == "mid_task_check":
-                mid_status = "on_track" if is_ok_mid_check else "watch_out"
-                mid_badge = f"[Mid-Check · Web Relay ({model_label}) | {mid_status.upper()}] {text[:240]}"
+                if review_incomplete:
+                    mid_status = "incomplete"
+                    mid_badge = (
+                        f"[Mid-Check Incomplete | {model_label}] Reviewer requested more local context "
+                        f"and gave no ON_TRACK/WATCH_OUT verdict after {hops_used} hop(s)."
+                    )
+                else:
+                    mid_status = "on_track" if is_ok_mid_check else "watch_out"
+                    mid_badge = f"[Mid-Check · Web Relay ({model_label}) | {mid_status.upper()}] {text[:240]}"
                 collab_blackboard.add_advisory_note(
                     session_key,
                     source="web_relay",
@@ -3113,7 +3178,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     )
                 except Exception:
                     pass
-            elif not plan_incomplete and not is_lgtm_review and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
+            elif not plan_incomplete and not review_incomplete and not is_lgtm_review and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
                 adv_text = (
                     f"[3-Engineer Consensus: FIX_NEEDED | round={rev_round}] {text}"
                     if (purpose == "post_fix_review" and verdict == "rejected")

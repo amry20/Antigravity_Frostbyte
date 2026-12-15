@@ -167,6 +167,15 @@ _TEST_EVIDENCE_CMD_RE = re.compile(
     r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b",
     re.IGNORECASE,
 )
+_PY_MUTATION_RE = re.compile(
+    r"(?i)(?:write_text|write_bytes|open\s*\([^)]*['\"][wax+]|unlink\s*\(|rmtree\s*\("
+    r"|os\.(?:remove|rename|replace|mkdir|makedirs)\s*\(|shutil\.(?:rmtree|move|copy)\w*\s*\("
+    r"|Path\([^)]*\)\.(?:touch|write_text|write_bytes|unlink|mkdir|rename|replace)\s*\("
+    r"|mkdir\s*\(|\.rename\s*\(|\.commit\s*\(|git\s+(?:add|commit|push))"
+)
+_READONLY_MCP_TOOL_NAMES = frozenset(
+    {"fb_read_slices", "fb_batch_search", "fb_search", "fb_stats", "fb_web_status"}
+)
 
 
 def _looks_like_test_evidence_command(cmd: str) -> bool:
@@ -796,6 +805,37 @@ def _resolve_tool_cwd(payload: dict[str, Any], args: dict[str, Any], sid: str) -
     return None
 
 
+def _mcp_inner_tool_and_args(tool_name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Resolve the effective MCP tool/arguments from `call_mcp_tool` wrappers."""
+    eff_name = str(tool_name or "").strip().strip("\"'")
+    eff_args = args
+    if eff_name in ("call_mcp_tool", "mcp_call_tool", "invoke_mcp_tool"):
+        eff_name = str(args.get("ToolName") or args.get("tool_name") or "").strip().strip("\"'")
+        raw_args = args.get("Arguments")
+        if raw_args is None:
+            raw_args = args.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+            except Exception:
+                parsed = {}
+            eff_args = parsed if isinstance(parsed, dict) else {}
+        elif isinstance(raw_args, dict):
+            eff_args = raw_args
+    return eff_name, eff_args
+
+
+def _is_readonly_mcp_tool_call(tool_name: str, args: dict[str, Any]) -> bool:
+    """Return True for MCP read tools and safe read-only `fb_execute` Python snippets."""
+    eff_name, eff_args = _mcp_inner_tool_and_args(tool_name, args)
+    if eff_name in _READONLY_MCP_TOOL_NAMES:
+        return True
+    if eff_name == "fb_execute":
+        code = str(eff_args.get("code") or eff_args.get("Code") or "").strip()
+        return bool(code) and not _PY_MUTATION_RE.search(code)
+    return False
+
+
 def _check_consecutive_tool_and_diff_circuit(
     cfg: Config,
     *,
@@ -859,15 +899,9 @@ def _check_consecutive_tool_and_diff_circuit(
     is_introspect_cmd = bool(
         cmd_str
         and re.match(r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py)\s+-c\b", cmd_str, re.IGNORECASE)
-        and not re.search(
-            r"(?i)(?:write_text|write_bytes|open\s*\([^)]*['\"][wax+]|unlink\s*\(|rmtree\s*\("
-            r"|os\.(?:remove|rename|replace)\s*\(|shutil\.(?:rmtree|move|copy)"
-            r"|mkdir\s*\(|\.rename\s*\(|\.commit\s*\(|git\s+(?:add|commit|push))",
-            cmd_str,
-        )
+        and not _PY_MUTATION_RE.search(cmd_str)
     )
     is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload) or is_publish_cmd
-    is_circuit_exempt = is_no_diff_exempt or is_verify_cmd or is_readonly_git_cmd or is_introspect_cmd
     ws_path = _resolve_tool_cwd(payload, args, sid)
     diff_hash = ""
     if ws_path is not None:
@@ -901,6 +935,20 @@ def _check_consecutive_tool_and_diff_circuit(
                 state["last_user_marker"] = cur_marker
     except Exception:
         board_for_guard = None
+
+    readonly_goal = False
+    if board_for_guard is not None:
+        goal_blob = f"{board_for_guard.get('goal_summary') or ''} {board_for_guard.get('primary_goal') or ''}"
+        readonly_goal = bool(_READONLY_GOAL_CONSTRAINT_RE.search(goal_blob))
+    is_readonly_mcp = _is_readonly_mcp_tool_call(tool_name, args)
+    is_circuit_exempt = (
+        is_no_diff_exempt
+        or is_verify_cmd
+        or is_readonly_git_cmd
+        or is_introspect_cmd
+        or is_readonly_mcp
+        or (readonly_goal and not is_write_tool)
+    )
 
     if not is_write_tool and not is_no_diff_exempt and not replayed_step and board_for_guard is not None:
         try:
@@ -2497,6 +2545,9 @@ def handle_pre_invocation(
                                 ),
                                 "diff_hash": cur_diff_hash,
                                 "max_hops": 5,
+                                "max_hops_cap": 9,
+                                "dynamic_max_hops": True,
+                                "max_loop_seconds": 360 if rev_model == "pro" else 200,
                                 "timeout": 240 if rev_model == "pro" else 120,
                                 "wait_seconds": 0.0,
                                 "collab_dir": str(cdir) if cdir else None,

@@ -1984,6 +1984,7 @@ def stream_gemini_turn(
     _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
+    deadline = time.monotonic() + max(15.0, float(timeout))
     lock_wait = max(45.0, float(timeout) + 20.0)
     with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
         return _stream_gemini_turn_unlocked(
@@ -2010,6 +2011,7 @@ def stream_gemini_turn(
             cdp_max_uses=cdp_max_uses,
             _allow_canned_fallback=_allow_canned_fallback,
             _force_cdp_check=_force_cdp_check,
+            _deadline=deadline,
         )
 
 
@@ -2040,6 +2042,7 @@ def _stream_gemini_turn_unlocked(
     _skip_rotation: bool = False,
     _force_cdp_check: bool = False,
     _cdp_retried: bool = False,
+    _deadline: float | None = None,
 ) -> dict[str, Any]:
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
@@ -2159,7 +2162,7 @@ def _stream_gemini_turn_unlocked(
     )
 
     started = time.monotonic()
-    deadline = started + max(15.0, float(timeout))
+    deadline = float(_deadline) if _deadline is not None else started + max(15.0, float(timeout))
 
     def _rem_timeout(min_s: int = 5) -> int:
         return max(min_s, int(deadline - time.monotonic()))
@@ -2481,6 +2484,7 @@ def _stream_gemini_turn_unlocked(
                 cdp_max_uses=cdp_max_uses,
                 _allow_canned_fallback=False,
                 _force_cdp_check=_force_cdp_check,
+                _deadline=deadline,
             )
         return _stream_gemini_turn_unlocked(
             prompt=prompt,
@@ -2506,6 +2510,7 @@ def _stream_gemini_turn_unlocked(
             cdp_max_uses=cdp_max_uses,
             _allow_canned_fallback=False,
             _force_cdp_check=_force_cdp_check,
+            _deadline=deadline,
         )
     if canned_err:
         errs = list(summary.get("errors") or [])
@@ -2528,7 +2533,7 @@ def _stream_gemini_turn_unlocked(
         and not has_curl_err
     )
 
-    if not ok and not _cdp_retried and should_check_cdp and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
+    if not ok and not _cdp_retried and should_check_cdp and _rem_timeout(0) >= 15 and (http_status in ("401", "403") or not str(local_state.get("snlm0e") or "")):
         try:
             from . import web_relay_cdp
 
@@ -2550,7 +2555,7 @@ def _stream_gemini_turn_unlocked(
                     parent_response_id=parent_response_id,
                     relay_id=relay_id,
                     dm=dm,
-                    timeout=timeout,
+                    timeout=_rem_timeout(15),
                     allow_unauth=allow_unauth,
                     on_frame=on_frame,
                     cancel_event=cancel_event,
@@ -2564,6 +2569,7 @@ def _stream_gemini_turn_unlocked(
                     _skip_rotation=_skip_rotation,
                     _force_cdp_check=_force_cdp_check,
                     _cdp_retried=True,
+                    _deadline=deadline,
                 )
         except Exception:
             pass
@@ -2574,7 +2580,7 @@ def _stream_gemini_turn_unlocked(
         except Exception:
             pass
 
-    if not ok and not _skip_rotation and relay_id and conversation_id:
+    if not ok and not _skip_rotation and relay_id and conversation_id and _rem_timeout(0) >= 15:
         err_blob = " ".join(
             str(e.get("message") or e) for e in (summary.get("errors") or [])
         ) + " " + str(stderr_text or "")
@@ -2606,7 +2612,7 @@ def _stream_gemini_turn_unlocked(
                 parent_response_id="",
                 relay_id=relay_id,
                 dm=dm,
-                timeout=timeout,
+                timeout=_rem_timeout(15),
                 allow_unauth=allow_unauth,
                 on_frame=on_frame,
                 cancel_event=cancel_event,
@@ -2617,6 +2623,7 @@ def _stream_gemini_turn_unlocked(
                 max_chars=max_chars,
                 _allow_canned_fallback=_allow_canned_fallback,
                 _skip_rotation=True,
+                _deadline=deadline,
             )
 
     cid_out = str(summary.get("conversationId") or conversation_id)
@@ -2671,6 +2678,11 @@ def _stream_gemini_turn_unlocked(
     }
 
 
+_ACTIVE_TASK_CONTROLS_LOCK = threading.Lock()
+_ACTIVE_TASK_CANCELS: dict[str, threading.Event] = {}
+_ACTIVE_TASK_CANCEL_STATUS: dict[str, str] = {}
+
+
 def _execute_task_worker(
     task_id: str,
     *,
@@ -2686,6 +2698,7 @@ def _execute_task_worker(
     timeout: int,
     account_id: str | None = None,
     base_dir: Path | str | None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
@@ -2724,6 +2737,10 @@ def _execute_task_worker(
                     patch[k_dst] = snap[k_src]
             web_relay_store.update_task(task_id, patch, base_dir=base_dir)
 
+    own_cancel = cancel_event if cancel_event is not None else threading.Event()
+    watchdog = threading.Timer(max(15.0, float(timeout) + 8.0), own_cancel.set)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         res = stream_gemini_turn(
             prompt=prompt,
@@ -2737,9 +2754,17 @@ def _execute_task_worker(
             dm=dm,
             timeout=timeout,
             on_frame=_on_frame,
+            cancel_event=own_cancel,
             account_id=eff_acct,
             base_dir=base_dir,
         )
+        if own_cancel.is_set() and str(res.get("status") or "") in ("cancelled", "failed", "timed_out"):
+            with _ACTIVE_TASK_CONTROLS_LOCK:
+                requested_status = _ACTIVE_TASK_CANCEL_STATUS.get(task_id, "")
+            final_status = requested_status or "timed_out"
+            res["status"] = final_status
+            res["timed_out"] = final_status == "timed_out"
+            res["cancelled"] = final_status == "cancelled"
         summary = res["summary"]
         out_txt = str(summary.get("display_text") or summary.get("text") or "")
         errs_list = summary.get("errors") or ([] if not res["stderr"] else [{"message": res["stderr"]}])
@@ -2818,6 +2843,11 @@ def _execute_task_worker(
             },
             base_dir=base_dir,
         )
+    finally:
+        watchdog.cancel()
+        with _ACTIVE_TASK_CONTROLS_LOCK:
+            _ACTIVE_TASK_CANCELS.pop(task_id, None)
+            _ACTIVE_TASK_CANCEL_STATUS.pop(task_id, None)
 
 
 def start_background_turn(
@@ -2879,6 +2909,10 @@ def start_background_turn(
         base_dir=base_dir,
     )
     tid = task["task_id"]
+    cancel_event = threading.Event()
+    with _ACTIVE_TASK_CONTROLS_LOCK:
+        _ACTIVE_TASK_CANCELS[tid] = cancel_event
+        _ACTIVE_TASK_CANCEL_STATUS.pop(tid, None)
     thread = threading.Thread(
         target=_execute_task_worker,
         kwargs={
@@ -2895,11 +2929,48 @@ def start_background_turn(
             "timeout": timeout,
             "account_id": eff_acct,
             "base_dir": base_dir,
+            "cancel_event": cancel_event,
         },
         name=f"fb-web-{tid}",
         daemon=True,
     )
     thread.start()
+    return task
+
+
+def cancel_task(
+    task_id: str,
+    *,
+    status: str = "cancelled",
+    reason: str = "",
+    base_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Signal a running background task to stop and persist its terminal status."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    with _ACTIVE_TASK_CONTROLS_LOCK:
+        ev = _ACTIVE_TASK_CANCELS.get(tid)
+        if ev is not None:
+            _ACTIVE_TASK_CANCEL_STATUS[tid] = status
+    if ev is not None:
+        ev.set()
+    task = web_relay_store.load_task(tid, base_dir=base_dir)
+    if not isinstance(task, dict):
+        return None
+    cur_status = str(task.get("status") or "")
+    if cur_status == "completed":
+        return task
+    if cur_status == "running" or status == "timed_out":
+        upd: dict[str, Any] = {
+            "status": status,
+            "errors": list(task.get("errors") or []) + ([{"message": reason}] if reason else []),
+        }
+        if status == "timed_out":
+            upd["timed_out"] = True
+        if status == "cancelled":
+            upd["cancelled"] = True
+        return web_relay_store.update_task(tid, upd, base_dir=base_dir)
     return task
 
 
