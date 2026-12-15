@@ -512,7 +512,9 @@ class PrefixRewriter:
 
         k = best["len"]
         if k >= cutoff or (cutoff - k < self.extend_min):
-            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+            p_raw = int(best.get("raw_chars", 0))
+            p_out = int(best.get("out_chars", 0))
+            saved = max(0, p_raw - p_out)
             return {**msg, "parts": best["messages"] + parts[k:]}, {
                 "boundary": k,
                 "parts_tail_start": len(best["messages"]),
@@ -521,6 +523,8 @@ class PrefixRewriter:
                 "raw_chars": 0,
                 "out_chars": 0,
                 "prefix_saved_chars": saved,
+                "prefix_raw_chars": p_raw,
+                "prefix_out_chars": p_out,
             }
 
         seg, raw_c, out_c = self._summarize_parts_list(
@@ -1472,6 +1476,8 @@ class PrefixRewriter:
                     protect_latest_response=True,
                 )
                 saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
+                p_raw = int(best.get("raw_chars", 0))
+                p_out = int(best.get("out_chars", 0))
                 res: dict[str, Any] = {
                     "contents": out_contents,
                     "messages": len(contents),
@@ -1482,6 +1488,8 @@ class PrefixRewriter:
                     "raw_chars": 0,
                     "out_chars": 0,
                     "prefix_saved_chars": saved,
+                    "prefix_raw_chars": p_raw,
+                    "prefix_out_chars": p_out,
                     "compacted": True,
                     "compact_hit": True,
                     "compact_extended": False,
@@ -2547,6 +2555,7 @@ class PrefixRewriter:
             best0 = self._find_best(m0_hashes, 1)
             raw0 = out0 = 0
             saved0 = 0
+            p_raw0 = p_out0 = 0
             fresh0 = False
             if best0 is None:
                 head0, raw0, out0 = self._rewrite(contents[:1], drop_old_thoughts=drop_old_thoughts)
@@ -2554,7 +2563,9 @@ class PrefixRewriter:
                 fresh0 = True
             else:
                 head0 = best0["messages"]
-                saved0 = max(0, int(best0.get("raw_chars", 0)) - int(best0.get("out_chars", 0)))
+                p_raw0 = int(best0.get("raw_chars", 0))
+                p_out0 = int(best0.get("out_chars", 0))
+                saved0 = max(0, p_raw0 - p_out0)
 
             new_m1, pstats = self._apply_parts_frozen(
                 contents[1], protect_latest_response=True, drop_old_thoughts=drop_old_thoughts
@@ -2566,6 +2577,8 @@ class PrefixRewriter:
                 raw_chars=raw0 + pstats["raw_chars"],
                 out_chars=out0 + pstats["out_chars"],
                 prefix_saved_chars=saved0 + pstats["prefix_saved_chars"],
+                prefix_raw_chars=p_raw0 + int(pstats.get("prefix_raw_chars", 0)),
+                prefix_out_chars=p_out0 + int(pstats.get("prefix_out_chars", 0)),
             )
             return {"contents": head0 + [new_m1], **stats}
 
@@ -2606,9 +2619,18 @@ class PrefixRewriter:
             return {"contents": rewritten + contents[target:], **stats}
 
         k = best["len"]
+        p_raw = int(best.get("raw_chars", 0))
+        p_out = int(best.get("out_chars", 0))
         if k >= target:
-            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
-            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
+            saved = max(0, p_raw - p_out)
+            stats.update(
+                boundary=k,
+                raw_chars=0,
+                out_chars=0,
+                prefix_saved_chars=saved,
+                prefix_raw_chars=p_raw,
+                prefix_out_chars=p_out,
+            )
             return {"contents": best["messages"] + contents[k:], **stats}
 
         delta_rewritable = (
@@ -2626,8 +2648,15 @@ class PrefixRewriter:
             or (self.extend_min_chars > 0 and delta_rewritable < self.extend_min_chars)
         ):
             # Below extend thresholds: keep frozen boundary (cache stays hot).
-            saved = max(0, int(best.get("raw_chars", 0)) - int(best.get("out_chars", 0)))
-            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=saved)
+            saved = max(0, p_raw - p_out)
+            stats.update(
+                boundary=k,
+                raw_chars=0,
+                out_chars=0,
+                prefix_saved_chars=saved,
+                prefix_raw_chars=p_raw,
+                prefix_out_chars=p_out,
+            )
             return {"contents": best["messages"] + contents[k:], **stats}
 
         # Boundary advances only when both message count/char delta and cache-break-even savings clear thresholds.
@@ -2635,7 +2664,7 @@ class PrefixRewriter:
             contents[k:target], msg_offset=k, drop_old_thoughts=drop_old_thoughts, total_messages=n
         )
         seg_saved = raw - out
-        prev_out = int(best.get("out_chars", 0))
+        prev_out = p_out
         # Gemini invalidates the entire contents cache on any prefix mutation (down to sys+tools),
         # so extending an already-frozen prefix must clear both prev_out (+ base_prefix_chars)
         # and 75% of the full uncached re-send cost (base_prefix_chars + prev_out + out + tail).
@@ -2650,8 +2679,15 @@ class PrefixRewriter:
             else 0
         )
         if seg_saved <= 0 or (required_savings > 0 and seg_saved < required_savings):
-            prev_saved = max(0, int(best.get("raw_chars", 0)) - prev_out)
-            stats.update(boundary=k, raw_chars=0, out_chars=0, prefix_saved_chars=prev_saved)
+            prev_saved = max(0, p_raw - prev_out)
+            stats.update(
+                boundary=k,
+                raw_chars=0,
+                out_chars=0,
+                prefix_saved_chars=prev_saved,
+                prefix_raw_chars=p_raw,
+                prefix_out_chars=prev_out,
+            )
             return {"contents": best["messages"] + contents[k:], **stats}
         combined = best["messages"] + seg
         total_raw = int(best.get("raw_chars", 0)) + raw

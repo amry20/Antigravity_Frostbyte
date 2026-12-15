@@ -274,9 +274,11 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertTrue(is_ide_helper_turn(1, "gemini-4-hydrogen-sonar", None))
         self.assertTrue(is_ide_helper_turn(4, "gemini-4-hydrogen-sonar", "HIGH"))
         self.assertTrue(is_ide_helper_turn(5, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertTrue(is_ide_helper_turn(7, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertTrue(is_ide_helper_turn(12, "gemini-3.5-flash-lite", "HIGH"))
         self.assertFalse(is_ide_helper_turn(2, "gemini-4-hydrogen", "MINIMAL"))
         self.assertFalse(is_ide_helper_turn(1, "gemini-4-hydrogen-high", "HIGH"))
-        self.assertFalse(is_ide_helper_turn(7, "gemini-3.5-flash-lite", "MINIMAL"))
+        self.assertFalse(is_ide_helper_turn(7, "gemini-4-hydrogen", "MINIMAL"))
 
     def test_adaptive_thinking_steps_down_thinking_level_and_caps_max_output(self) -> None:
         contents = [{"role": "user", "parts": [{"functionResponse": {"name": "grep", "response": {"matches": 2}}}]}]
@@ -2355,9 +2357,71 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             ledger_rows = [json.loads(x) for x in (mitm_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
             usage_rows = [json.loads(x) for x in (mitm_dir / "usage.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
             self.assertTrue(ledger_rows[-1]["tail_rewritten"])
+            self.assertEqual(ledger_rows[-1]["model"], "gemini-4-hydrogen")
+            self.assertEqual(ledger_rows[-1]["stage"], "tail_only")
+            self.assertGreater(ledger_rows[-1]["raw_chars"], 0)
+            self.assertGreater(ledger_rows[-1]["out_chars"], 0)
             self.assertTrue(usage_rows[-1]["tail_rewritten"])
             self.assertTrue(usage_rows[-1]["mitm_rewritten"])
             self.assertTrue(res_out.usage_entry["tail_rewritten"])
+
+            # Frozen prefix hit + tail-only rewrite populates model, stage=tail_only, tail/raw chars, and prefix_raw/out_chars
+            mitm_dir2 = Path(tmp_str) / "mitm2"
+            pipe2 = MitmPipeline(mitm_dir=mitm_dir2)
+            pipe2.rewriter.min_messages = 3
+            pipe2.rewriter.tail_keep = 2
+            pipe2.rewriter.min_chars = 100
+            pipe2.rewriter.tail_eager_min_chars = 500
+            pipe2.rewriter.min_rewrite_savings_chars = 0
+            pipe2.rewriter.extend_min = 6
+            pipe2.auto_compact = False
+            pipe2.externalize_large_responses = False
+            noisy = "\n".join(f"log row {i}: " + "x" * 50 for i in range(60))
+            base_msgs = [
+                {"role": "user", "parts": [{"text": "Start task"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "p"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": noisy}}}]},
+                {"role": "model", "parts": [{"text": "Got it"}]},
+                {"role": "user", "parts": [{"text": "Next"}]},
+            ]
+            asyncio.run(
+                pipe2.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": base_msgs}}),
+                )
+            )
+            noisy_tail = "\n".join(f"err line {i}: " + "y" * 50 for i in range(60))
+            msgs_turn2 = base_msgs + [
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "p2"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": noisy_tail}}}]},
+                {"role": "model", "parts": [{"text": "Done"}]},
+            ]
+            asyncio.run(
+                pipe2.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": msgs_turn2}}),
+                )
+            )
+            rows2 = [json.loads(x) for x in (mitm_dir2 / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(rows2[-1]["model"], "gemini-4-hydrogen")
+            self.assertEqual(rows2[-1]["stage"], "tail_only")
+            self.assertTrue(rows2[-1]["tail_rewritten"])
+            self.assertGreater(rows2[-1]["prefix_saved_chars"], 0)
+            self.assertGreater(rows2[-1]["prefix_raw_chars"], rows2[-1]["prefix_out_chars"])
+            self.assertEqual(rows2[-1]["raw_chars"], rows2[-1]["tail_raw_chars"])
+            self.assertEqual(rows2[-1]["out_chars"], rows2[-1]["tail_out_chars"])
+            self.assertGreater(rows2[-1]["raw_chars"], rows2[-1]["out_chars"])
+
+            from frostbyte.config import Config
+            from frostbyte.dashboard import collect_metrics
+            metrics2 = collect_metrics(Config(data_dir=Path(tmp_str)), mitm_dir=mitm_dir2)
+            # Confirm tail_only does not double-count tail chars into both raw_chars and tail_raw_chars
+            self.assertEqual(metrics2["mitm"]["raw_chars"], rows2[0]["raw_chars"])
+            self.assertEqual(metrics2["mitm"]["tail_raw_chars"], rows2[-1]["tail_raw_chars"])
 
     def test_addon_error_hook_logs_upstream_drop_without_zero_to_200_coercion(self) -> None:
         import asyncio

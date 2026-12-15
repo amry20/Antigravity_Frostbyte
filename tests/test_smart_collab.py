@@ -734,6 +734,8 @@ class TestSmartCollab(unittest.TestCase):
             )
             stats = collab_blackboard.summarize_collab_stats(base_dir=collab_dir)
             self.assertEqual(stats["pending_tasks"], 0)
+            disk_after_list = json.loads((collab_dir / "sess-stale.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_list["pending_web_task"], {})
             self.assertEqual(collab_blackboard.load_blackboard("sess-stale", base_dir=collab_dir)["pending_web_task"], {})
 
     def test_sync_session_auth_failure_persists_logged_out_and_last_error(self) -> None:

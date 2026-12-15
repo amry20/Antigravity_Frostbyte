@@ -10,12 +10,12 @@ from typing import Any
 _CONTEXT_CONFIG_KEYS = ("systemInstruction", "tools", "toolConfig")
 
 def is_ide_helper_turn(messages: int, model: str, thinking_level: str | None) -> bool:
-    """Detect short IDE helper calls (e.g. flash-lite, sonar, or single-turn MINIMAL)."""
-    if messages > 6:
-        return False
+    """Detect IDE helper and lightweight subagent calls (flash-lite, sonar, or single-turn MINIMAL)."""
     m = (model or "").lower()
     if "flash-lite" in m or "sonar" in m:
         return True
+    if messages > 6:
+        return False
     tl = (thinking_level or "").upper()
     return messages <= 1 and tl == "MINIMAL"
 

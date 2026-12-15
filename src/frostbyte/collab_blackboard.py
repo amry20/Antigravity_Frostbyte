@@ -203,6 +203,23 @@ def _reconcile_pending_web_task(board: dict[str, Any], *, base_dir: Path | str |
     return False
 
 
+def _persist_reconciled_pending_web_task(session_key: str, *, base_dir: Path | str | None = None) -> None:
+    """Persist cleared pending_web_task to disk under file lock when raw board is stale."""
+    try:
+        sk = validate_session_key(session_key)
+        bpath, lpath = _board_paths(sk, base_dir)
+        if not bpath.is_file():
+            return
+        with file_flock(lpath):
+            cur = _read_json_unlocked(bpath)
+            if cur and _reconcile_pending_web_task(cur, base_dir=base_dir):
+                cur["updated_at"] = time.time()
+                cur["updated_at_iso"] = _utc_now_iso()
+                _write_json_unlocked(bpath, cur)
+    except (ValueError, OSError):
+        pass
+
+
 def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
@@ -223,7 +240,8 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
         merged["modified_files"] = []
     merged["no_diff_tool_turns"] = max(0, int(merged.get("no_diff_tool_turns") or 0))
     merged["task_active"] = bool(merged.get("task_active", False))
-    _reconcile_pending_web_task(merged, base_dir=base_dir)
+    if _reconcile_pending_web_task(merged, base_dir=base_dir):
+        _persist_reconciled_pending_web_task(sk, base_dir=base_dir)
     return merged
 
 
@@ -981,7 +999,8 @@ def list_blackboards(limit: int = 30, *, base_dir: Path | str | None = None) -> 
         data = _read_json_unlocked(p)
         if data:
             data["advisory_notes"] = _prune_notes(data.get("advisory_notes"), now=now)
-            _reconcile_pending_web_task(data, base_dir=cdir)
+            if _reconcile_pending_web_task(data, base_dir=cdir):
+                _persist_reconciled_pending_web_task(str(data.get("session_key") or p.stem), base_dir=cdir)
             out.append(data)
     return out
 

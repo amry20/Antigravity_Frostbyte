@@ -218,12 +218,14 @@ def _detect_active_fat_sessions(
             continue
         if not isinstance(row, dict):
             continue
+        ev_model = str(row.get("model", ""))
+        ev_ml = ev_model.lower()
         helper = bool(
             row.get("is_helper")
-            if "is_helper" in row
+            if ("is_helper" in row and "flash-lite" not in ev_ml and "sonar" not in ev_ml)
             else is_ide_helper_turn(
                 int(row.get("messages", 0)),
-                str(row.get("model", "")),
+                ev_model,
                 row.get("thinking_level_req"),
             )
         )
@@ -361,6 +363,11 @@ def _collect_mitm_ledger_agg(ledger_path: Path) -> dict[str, Any]:
         psc = int(ev.get("prefix_saved_chars", 0)) if not_rewritten else 0
         tail_rew = bool(ev.get("tail_rewritten"))
         comp = bool(ev.get("compact_fresh") or ev.get("compact_extended"))
+        if (ev.get("stage") == "tail_only") or (
+            not fresh and not extended and not comp and tail_rew and trc > 0 and rc == trc and oc == toc
+        ):
+            rc = 0
+            oc = 0
 
         b["requests"] += 1
         b["raw_chars"] += rc
@@ -502,12 +509,14 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         tot_tok = int(ev.get("total_tokens") or 0)
         shaped = bool(ev.get("budget_shaped"))
         is_checkpoint = bool(ev.get("is_checkpoint"))
+        ev_model = str(ev.get("model", ""))
+        ev_ml = ev_model.lower()
         helper = bool(
             ev.get("is_helper")
-            if "is_helper" in ev
+            if ("is_helper" in ev and "flash-lite" not in ev_ml and "sonar" not in ev_ml)
             else is_ide_helper_turn(
                 int(ev.get("messages", 0)),
-                str(ev.get("model", "")),
+                ev_model,
                 ev.get("thinking_level_req"),
             )
         )
@@ -1347,14 +1356,16 @@ def _collect_office_state(
     latest_helper_turn: dict[str, Any] = {}
     for ev in reversed(usage_tail):
         t_kind = str(ev.get("turn_kind") or "")
-        is_hlp = bool(ev.get("is_helper")) or (
-            is_ide_helper_turn(
+        ev_model = str(ev.get("model") or "")
+        ev_ml = ev_model.lower()
+        is_hlp = (
+            bool(ev.get("is_helper"))
+            if ("is_helper" in ev and "flash-lite" not in ev_ml and "sonar" not in ev_ml)
+            else is_ide_helper_turn(
                 int(ev.get("messages") or 0),
-                str(ev.get("model") or ""),
+                ev_model,
                 ev.get("thinking_level_req"),
             )
-            if "is_helper" not in ev
-            else False
         )
         if not latest_helper_turn and is_hlp:
             latest_helper_turn = ev

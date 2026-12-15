@@ -2003,6 +2003,8 @@ class MitmPipeline:
                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         "host": host,
                         "path": path.split("?")[0],
+                        "model": model_name,
+                        "stage": "helper_condensed",
                         "messages": len(contents),
                         "boundary": 0,
                         "fresh": False,
@@ -2240,20 +2242,31 @@ class MitmPipeline:
                     self.stats["compact_chars_saved"] += chain_prev_chars - chain_out_chars
                 if breakdown is None:
                     breakdown = measure_contents_breakdown(contents)
+                ext_tail_raw = int(ext_res.get("raw_chars", 0)) if ext_tail else 0
+                ext_tail_out = int(ext_res.get("out_chars", 0)) if ext_tail else 0
+                rec_stage = (
+                    "compacted"
+                    if codex_chain_reset
+                    else ("tail_only" if ext_tail else "pass_through")
+                )
                 self._record({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "host": host,
                     "path": path.split("?")[0],
+                    "model": model_name,
+                    "stage": rec_stage,
                     "messages": int(result.get("messages", len(contents))),
                     "boundary": 0,
                     "fresh": False,
                     "extended": False,
-                    "raw_chars": chain_prev_chars,
-                    "out_chars": chain_out_chars,
+                    "raw_chars": chain_prev_chars if codex_chain_reset else ext_tail_raw,
+                    "out_chars": chain_out_chars if codex_chain_reset else ext_tail_out,
                     "prefix_saved_chars": 0,
+                    "prefix_raw_chars": 0,
+                    "prefix_out_chars": 0,
                     "tail_rewritten": ext_tail,
-                    "tail_raw_chars": int(ext_res.get("raw_chars", 0)) if ext_tail else 0,
-                    "tail_out_chars": int(ext_res.get("out_chars", 0)) if ext_tail else 0,
+                    "tail_raw_chars": ext_tail_raw,
+                    "tail_out_chars": ext_tail_out,
                     "thoughts_dropped_chars": 0,
                     "legacy_latest_restored": False,
                     "context_config_hash": context_config_hash,
@@ -2375,20 +2388,43 @@ class MitmPipeline:
                     )
 
                 ext_tail = bool(ext_modified and ext_res.get("saved_chars", 0) > 0)
+                tail_rw = bool(result.get("tail_rewritten")) or ext_tail
+                tail_raw = int(result.get("tail_raw_chars", 0)) + (int(ext_res.get("raw_chars", 0)) if ext_tail else 0)
+                tail_out = int(result.get("tail_out_chars", 0)) + (int(ext_res.get("out_chars", 0)) if ext_tail else 0)
+                prefix_raw_chars = int(result.get("prefix_raw_chars", 0))
+                prefix_out_chars = int(result.get("prefix_out_chars", 0))
+                if compacted_applied:
+                    rec_stage = "compacted"
+                elif result.get("fresh"):
+                    rec_stage = "prefix_fresh"
+                elif result.get("extended"):
+                    rec_stage = "prefix_extended"
+                elif tail_rw:
+                    rec_stage = "tail_only"
+                elif int(result.get("boundary", 0)) > 0:
+                    rec_stage = "frozen_hit"
+                else:
+                    rec_stage = "rewritten"
+                rec_raw_chars = tail_raw if (rec_stage == "tail_only" and raw_chars == 0 and out_chars == 0) else raw_chars
+                rec_out_chars = tail_out if (rec_stage == "tail_only" and raw_chars == 0 and out_chars == 0) else out_chars
                 self._record({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "host": host,
                     "path": path.split("?")[0],
+                    "model": model_name,
+                    "stage": rec_stage,
                     "messages": result["messages"],
                     "boundary": result["boundary"],
                     "fresh": result["fresh"],
                     "extended": result["extended"],
-                    "raw_chars": raw_chars,
-                    "out_chars": out_chars,
+                    "raw_chars": rec_raw_chars,
+                    "out_chars": rec_out_chars,
                     "prefix_saved_chars": prefix_saved_chars,
-                    "tail_rewritten": bool(result.get("tail_rewritten")) or ext_tail,
-                    "tail_raw_chars": int(result.get("tail_raw_chars", 0)) + (int(ext_res.get("raw_chars", 0)) if ext_tail else 0),
-                    "tail_out_chars": int(result.get("tail_out_chars", 0)) + (int(ext_res.get("out_chars", 0)) if ext_tail else 0),
+                    "prefix_raw_chars": prefix_raw_chars,
+                    "prefix_out_chars": prefix_out_chars,
+                    "tail_rewritten": tail_rw,
+                    "tail_raw_chars": tail_raw,
+                    "tail_out_chars": tail_out,
                     "thoughts_dropped_chars": int(result.get("thoughts_dropped_chars", 0)),
                     "legacy_latest_restored": bool(result.get("legacy_latest_restored")),
                     "context_config_hash": context_config_hash,
