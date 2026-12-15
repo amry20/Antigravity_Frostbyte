@@ -1250,6 +1250,27 @@ def test_mandatory_cdp_refresh_on_first_and_every_2_web_relay_uses(
     assert "__Secure-1PSID=cdp_2" in web_relay_store.load_cookie(base_dir=tmp_path)
 
 
+def test_default_cdp_refresh_triggers_before_every_use(
+    tmp_path: Path,
+) -> None:
+    web_relay_store.save_state({"logged_in": True, "snlm0e": "tok_init"}, base_dir=tmp_path)
+    need_1, _, reason_1 = web_relay_store.should_trigger_cdp_refresh(base_dir=tmp_path)
+    assert need_1 is True
+    assert reason_1 == "never_cdp_refreshed"
+
+    web_relay_store.mark_cdp_refreshed(base_dir=tmp_path)
+    need_2, uses_2, reason_2 = web_relay_store.should_trigger_cdp_refresh(base_dir=tmp_path)
+    assert need_2 is True
+    assert uses_2 == 0
+    assert reason_2 == "every_use"
+
+    web_relay_store.record_cdp_relay_use(base_dir=tmp_path)
+    need_3, uses_3, reason_3 = web_relay_store.should_trigger_cdp_refresh(base_dir=tmp_path)
+    assert need_3 is True
+    assert uses_3 == 1
+    assert reason_3 == "every_use"
+
+
 def test_mcp_fb_web_reply_without_task_id_reuses_active_workspace_relay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

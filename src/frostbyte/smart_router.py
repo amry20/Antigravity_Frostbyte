@@ -2465,7 +2465,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     relay_id = str(job.get("relay_id") or session_key).strip() or session_key
     if cwd is not None and str(cwd).strip() and not relay_id.startswith("ws_"):
         relay_id = build_collab_relay_id(relay_id, workspace_cwd=cwd)
-    max_hops = max(1, min(4, int(job.get("max_hops") or 3)))
+    max_hops = max(1, min(8, int(job.get("max_hops") or 5)))
     timeout_s = max(20, min(300, int(job.get("timeout") or 180)))
     hints = [str(x) for x in (job.get("hints") or []) if str(x).strip()]
     task_id = str(job.get("task_id") or "").strip()
@@ -2922,7 +2922,7 @@ def auto_resolve_direct_needs_context_task(
     mitm_dir: Path | None = None,
     relay_dir: Path | str | None = None,
     wait_seconds: float = 0.0,
-    max_hops: int = 2,
+    max_hops: int = 5,
 ) -> dict[str, Any] | None:
     """Automatically fulfill NEEDS_CONTEXT replies on direct MCP web_chat/reply/status calls via Helper LLM."""
     cur = follow_web_task_chain(task, base_dir=relay_dir)

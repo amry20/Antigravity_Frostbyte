@@ -34,7 +34,7 @@ DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_TASK_TTL_SECONDS = 86_400
 DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "240") or 240))
 DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "1200000") or 1200000))
-DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "2") or 2))
+DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "1") or 1))
 _GLOBAL_STATE_KEYS = (
     "auto_route",
     "auto_route_policy",
@@ -1067,13 +1067,15 @@ def should_trigger_cdp_refresh(
     base_dir: Path | str | None = None,
     account_id: str | None = None,
 ) -> tuple[bool, int, str]:
-    """Return `(needs_cdp, uses_count, reason)` when never refreshed via CDP or uses >= max_uses (default 2)."""
+    """Return `(needs_cdp, uses_count, reason)` when never refreshed via CDP or uses >= max_uses (default 1 = every use)."""
     st = load_state(base_dir=base_dir, account_id=account_id)
     uses = max(0, int(st.get("wr_uses_since_cdp_refresh") or 0))
     last_cdp = float(st.get("last_cdp_refresh_at") or 0.0)
     limit = max(1, int(max_uses if max_uses is not None else DEFAULT_CDP_REFRESH_MAX_USES))
     if last_cdp <= 0.0:
         return True, uses, "never_cdp_refreshed"
+    if limit <= 1:
+        return True, uses, "every_use"
     if uses >= limit:
         return True, uses, f"use_limit:{uses}/{limit}"
     return False, uses, ""

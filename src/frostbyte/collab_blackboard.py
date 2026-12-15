@@ -250,7 +250,7 @@ def set_pending_web_task(
     relay_id: str = "",
     prompt_preview: str = "",
     hops_used: int = 0,
-    max_hops: int = 2,
+    max_hops: int = 5,
     status: str = "running",
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:

@@ -775,7 +775,7 @@ def maybe_refresh_cdp_before_use(
     interactive_fallback: bool = True,
     headless_timeout_sec: float = 18.0,
 ) -> dict[str, Any]:
-    """Trigger CDP cookie refresh before Web Relay use on first use or every `max_uses` (default 2) uses."""
+    """Trigger CDP cookie refresh before Web Relay use on first use or every `max_uses` (default 1) uses."""
     with _CDP_USE_LOCK:
         eff_acct = (
             web_relay_store.validate_account_id(account_id)
