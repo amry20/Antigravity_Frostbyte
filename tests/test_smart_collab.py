@@ -5386,6 +5386,45 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(board["modified_files"], [])
             self.assertEqual(board["last_test_summary"], {})
 
+    def test_run_collab_job_treats_canned_reply_as_failed_not_valid_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            canned = "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+            task = {
+                "task_id": "task_canned1",
+                "status": "completed",
+                "display_text": canned,
+                "text": canned,
+                "conversation_id": "c1",
+                "request_id": "r1",
+                "response_id": "p1",
+                "model_display": "MODE_CATEGORY_PRO",
+            }
+            with patch.object(
+                web_relay_client, "start_background_turn", return_value={"task_id": "task_canned1", "status": "running"}
+            ), patch.object(smart_router, "_wait_until_terminal", return_value=task), patch.object(
+                smart_router, "validate_plan_with_helper"
+            ) as m_val:
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "canned-plan",
+                        "purpose": "plan",
+                        "prompt": "fix bug",
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "failed")
+            self.assertFalse(m_val.called)
+            board = collab_blackboard.load_blackboard("canned-plan", base_dir=cdir)
+            self.assertEqual(board["plan_consensus"], "none")
+            self.assertEqual(board["plan_negotiation_round"], 0)
+            self.assertEqual(board["reviewer_plan_vote"], "pending")
+            self.assertTrue(board["escalation_flag"])
+
 
 if __name__ == "__main__":
     unittest.main()

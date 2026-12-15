@@ -2525,6 +2525,8 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
 
         status = str(final_task.get("status") or "")
         text = str(final_task.get("display_text") or final_task.get("text") or "").strip()
+        if status == "completed" and text and web_relay_client.is_canned_gemini_error_text(text):
+            status = "failed"
 
         # Loop A: Multi-hop Helper <-> Web Relay grounding (files, folders, & targeted diffs)
         eff_mitm_dir: Path | None = None
@@ -2668,6 +2670,8 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 if st != "completed" or not cleaned_p:
                     return False
                 if _NEEDS_CONTEXT_REPLY_RE.search(cleaned_p) is not None:
+                    return False
+                if web_relay_client.is_canned_gemini_error_text(cleaned_p):
                     return False
                 return "FIX_PLAN:" in cleaned_p or len(cleaned_p) >= 20
 

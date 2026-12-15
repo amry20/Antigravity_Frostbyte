@@ -1686,16 +1686,36 @@ def _refresh_xsrf_threadsafe(
         return new_xsrf
 
 
-def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
-    if summary.get("thoughts") or summary.get("modelAttributionName"):
-        return ""
-    txt = str(summary.get("text") or "").strip()
-    low = txt.lower()
-    if low in (
+_CANNED_GEMINI_ERROR_TEXTS = frozenset(
+    {
         "i encountered an error doing what you asked. could you try again?",
         "i seem to be encountering an error. can i try something else for you?",
         "i'm having a hard time fulfilling your request. can i help you with something else instead?",
-    ):
+    }
+)
+
+
+def _normalize_gemini_reply_text(text: str) -> str:
+    normalized = (
+        str(text or "")
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    return " ".join(normalized.split()).strip().lower()
+
+
+def is_canned_gemini_error_text(text: str) -> bool:
+    """Return True when *text* is one of Gemini Web's canned refusal/error replies."""
+    return _normalize_gemini_reply_text(text) in _CANNED_GEMINI_ERROR_TEXTS
+
+
+def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
+    txt = str(summary.get("text") or summary.get("display_text") or "").strip()
+    if not txt:
+        return ""
+    if is_canned_gemini_error_text(txt):
         return txt
     return ""
 
@@ -2220,23 +2240,42 @@ def _stream_gemini_turn_unlocked(
         )
 
     canned_err = _is_canned_gemini_error(summary)
-    if (
-        canned_err
-        and _allow_canned_fallback
-        and not cancelled
-        and meta.get("mode_cat_enum") not in ("MODE_CATEGORY_AUTO", "MODE_CATEGORY_FAST")
-        and _rem_timeout(0) >= 15
-    ):
+    if canned_err and _allow_canned_fallback and not cancelled and _rem_timeout(0) >= 15:
+        cur_mode_cat = str(meta.get("mode_cat_enum") or "")
+        if cur_mode_cat != "MODE_CATEGORY_AUTO":
+            return stream_gemini_turn(
+                prompt=prompt,
+                state=local_state,
+                cookie_str=eff_cookie,
+                model="auto",
+                mode_id="",
+                effort=effort,
+                conversation_id=conversation_id,
+                parent_request_id=parent_request_id,
+                parent_response_id=parent_response_id,
+                relay_id=relay_id,
+                dm=dm,
+                timeout=_rem_timeout(15),
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+                account_id=eff_acct,
+                base_dir=base_dir,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                _allow_canned_fallback=False,
+            )
         return stream_gemini_turn(
             prompt=prompt,
             state=local_state,
             cookie_str=eff_cookie,
-            model="auto",
+            model=model or "auto",
             mode_id="",
             effort=effort,
-            conversation_id=conversation_id,
-            parent_request_id=parent_request_id,
-            parent_response_id=parent_response_id,
+            conversation_id="",
+            parent_request_id="",
+            parent_response_id="",
             relay_id=relay_id,
             dm=dm,
             timeout=_rem_timeout(15),

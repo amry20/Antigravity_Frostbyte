@@ -604,6 +604,132 @@ def test_stream_gemini_turn_marks_curl_error_failed(tmp_path: Path, monkeypatch:
     assert res["status"] == "failed"
 
 
+def test_is_canned_gemini_error_ignores_model_attribution_and_unicode_apostrophe() -> None:
+    summary = {
+        "text": "I\u2019m having a hard time fulfilling your request.   Can I help you with something else instead?",
+        "modelAttributionName": "MODE_CATEGORY_PRO",
+        "thoughts": ["internal"],
+    }
+    assert web_relay_client._is_canned_gemini_error(summary)
+    assert web_relay_client.is_canned_gemini_error_text(
+        "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    )
+    assert not web_relay_client.is_canned_gemini_error_text("Normal explanation about error handling.")
+
+
+def test_stream_gemini_turn_falls_back_to_auto_on_canned_fast_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+            "available_models": [
+                {"id": "8c46e95b1a07cecc", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO", "mode_category_num": 4, "is_default": True},
+                {"id": "1111222233334444", "name": "Flash", "mode_category": "MODE_CATEGORY_FAST", "mode_category_num": 1},
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    calls: list[int] = []
+
+    def _fake_sg(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls.append(1)
+        if len(calls) == 1:
+            return (
+                "200",
+                "ok",
+                [{"text": "I'm having a hard time fulfilling your request. Can I help you with something else instead?"}],
+                False,
+                "",
+                False,
+            )
+        return ("200", "ok", [{"text": "Recovered after fallback"}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        txt = str(items[0]["text"])
+        return {
+            "conversationId": "c1",
+            "requestId": "r1",
+            "responseId": "rc1",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": txt,
+            "display_text": txt,
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "MODE_CATEGORY_FAST",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(prompt="review diff", model="fast", base_dir=tmp_path)
+    assert len(calls) == 2
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["summary"]["display_text"] == "Recovered after fallback"
+    assert res["meta"]["mode_cat_enum"] == "MODE_CATEGORY_AUTO"
+
+
+def test_stream_gemini_turn_falls_back_to_fresh_chat_on_canned_auto_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "123",
+            "snlm0e": "at_1",
+            "gql_sub_unavailable": True,
+            "available_models": [
+                {"id": "8c46e95b1a07cecc", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO", "mode_category_num": 4, "is_default": True},
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    calls: list[int] = []
+
+    def _fake_sg(**kwargs: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls.append(1)
+        if len(calls) == 1:
+            return (
+                "200",
+                "ok",
+                [{"text": "I seem to be encountering an error. Can I try something else for you?"}],
+                False,
+                "",
+                False,
+            )
+        return ("200", "ok", [{"text": "Fresh chat answer"}], False, "", False)
+
+    def _fake_summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        txt = str(items[0]["text"])
+        return {
+            "conversationId": "c_auto_2" if len(calls) > 1 else "c_auto_1",
+            "requestId": "r1",
+            "responseId": "rc1",
+            "phases": ["COMPLETED"],
+            "thoughts": [],
+            "status_updates": [],
+            "text": txt,
+            "display_text": txt,
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "MODE_CATEGORY_AUTO",
+            "resolvedModeCategory": "",
+        }
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _fake_summarize)
+    res = web_relay_client.stream_gemini_turn(prompt="explain", model="auto", base_dir=tmp_path)
+    assert len(calls) == 2
+    assert res["ok"] is True
+    assert res["summary"]["display_text"] == "Fresh chat answer"
+
+
 def test_stream_gemini_turn_falls_back_to_auto_on_canned_pro_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     web_relay_store.save_state(
