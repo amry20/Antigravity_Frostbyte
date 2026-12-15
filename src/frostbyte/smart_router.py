@@ -2519,7 +2519,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         loop_budget_sec = max(float(job.get("timeout") or 180) * 1.5, 150.0)
     loop_deadline = time.monotonic() + max(20.0, loop_budget_sec)
-    timeout_s = max(20, min(300, int(job.get("timeout") or 180)))
+    timeout_s = max(20, min(600, int(job.get("timeout") or (240 if model == "pro" else 180))))
     hints = [str(x) for x in (job.get("hints") or []) if str(x).strip()]
     task_id = str(job.get("task_id") or "").strip()
 

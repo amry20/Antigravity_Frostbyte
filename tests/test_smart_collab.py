@@ -3633,13 +3633,17 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIn("Tri-Role Roundtable — Independent Voice Separation", seen_dispatch[0]["prompt"])
             self.assertIn("Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`", seen_dispatch[0]["prompt"])
 
-            # 4) reap_orphaned_running_tasks marks zombie running tasks as error while keeping completed ones
+            # 4) reap_orphaned_running_tasks marks zombie running tasks as failed while keeping completed ones
             t_run = web_relay_store.create_task(prompt="p1", base_dir=rdir)
             t_done = web_relay_store.create_task(prompt="p2", base_dir=rdir)
             web_relay_store.update_task(t_done["task_id"], {"status": "completed"}, base_dir=rdir)
             reaped = web_relay_store.reap_orphaned_running_tasks(max_age_seconds=0.0, base_dir=rdir)
             self.assertEqual(reaped, 1)
-            self.assertEqual(web_relay_store.load_task(t_run["task_id"], base_dir=rdir)["status"], "error")
+            reaped_rec = web_relay_store.load_task(t_run["task_id"], base_dir=rdir)
+            self.assertEqual(reaped_rec["status"], "failed")
+            self.assertIsInstance(reaped_rec["updated_at"], str)
+            self.assertIn("T", reaped_rec["updated_at"])
+            self.assertTrue(reaped_rec.get("errors"))
             self.assertEqual(web_relay_store.load_task(t_done["task_id"], base_dir=rdir)["status"], "completed")
 
     def test_mediator_persists_helper_and_reviewer_summaries_and_injects_on_tools(self) -> None:
@@ -5540,6 +5544,73 @@ class TestSmartCollab(unittest.TestCase):
             )
             b2 = _run_prompt(new_audit)
             self.assertEqual(b2["primary_goal"], " ".join(new_audit.split())[:280])
+
+    def test_hook_primary_goal_released_after_readonly_constraint(self) -> None:
+        from unittest.mock import patch
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            sid = "goal-readonly-release"
+            old_goal = (
+                "sudah saya restart, audit jujur, pantau server, ambil kejanggalan, "
+                "diskusikan, dan laporkan ke saya. jangan edit file dulu"
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "primary_goal": old_goal,
+                    "goal_summary": old_goal,
+                    "plan_consensus": "rejected",
+                    "helper_plan_vote": "object",
+                    "reviewer_plan_vote": "agree",
+                    "plan_negotiation_round": 1,
+                    "modified_files": ["src/old.py"],
+                },
+                base_dir=cdir,
+            )
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "reason": "test",
+                "requires_post_review": False,
+                "router_ms": 5,
+            }
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": "", "FROSTBYTE_WEB_RELAY_DIR": ""},
+                clear=False,
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": sid,
+                        "lastUserInput": "oke, perbaiki semuanya",
+                        "workspacePath": str(base),
+                        "invocationNum": 0,
+                    },
+                    config=Config(data_dir=base),
+                    relay_base_dir=rdir,
+                )
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board["primary_goal"], "oke, perbaiki semuanya")
+            self.assertNotIn("jangan edit", board["primary_goal"])
+            self.assertEqual(board["plan_negotiation_round"], 0)
+            self.assertEqual(board["helper_plan_vote"], "pending")
+            self.assertEqual(board["reviewer_plan_vote"], "pending")
+            self.assertEqual(board["executor_plan_vote"], "pending")
+            self.assertEqual(board["modified_files"], [])
 
     def test_stale_last_exec_summary_cleared_and_guarded_in_brief(self) -> None:
         from frostbyte import collab_blackboard, hook, smart_router, web_relay_store

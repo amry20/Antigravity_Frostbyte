@@ -394,6 +394,18 @@ def run_supervisor(
                     print(f"[ok] MITM Proxy started on http://{host}:{mitm_port} (no extra window)", flush=True)
 
         # 2. Start Web Monitor UI in-process
+        try:
+            from . import web_relay_store
+
+            relay_dir_reap = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (config.data_dir / "web_relay")
+            reaped_tasks = web_relay_store.reap_orphaned_running_tasks(
+                max_age_seconds=0.0,
+                base_dir=relay_dir_reap,
+            )
+            if reaped_tasks > 0:
+                print(f"[ok] Reaped {reaped_tasks} orphaned Web Relay task(s).", flush=True)
+        except Exception:
+            pass
         if _is_port_open(host, ui_port):
             url = f"http://{host}:{ui_port}/"
             if _probe_frostbyte_ui(host, ui_port):

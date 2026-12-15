@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import urllib.parse
 from pathlib import Path
@@ -1839,3 +1840,99 @@ def test_stream_gemini_turn_accepts_unmarked_valid_stream_without_errors(
     res_err = web_relay_client.stream_gemini_turn(prompt="hello", model="fast", base_dir=tmp_path)
     assert res_err["ok"] is False
     assert res_err["status"] == "failed"
+
+
+def test_stream_http_raw_impl_uses_headroom_max_time_beyond_idle_timeout(
+    monkeypatch: Any,
+) -> None:
+    """curl max-time must exceed idle_timeout + 15 so active thinking streams aren't killed at ~125s."""
+    seen_cfg: dict[str, str] = {}
+
+    class _FakeStdin:
+        def write(self, data: bytes) -> int:
+            seen_cfg["cfg"] = data.decode("utf-8", errors="replace")
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    class _FakeStdout:
+        def fileno(self) -> int:
+            return 101
+
+    class _FakeStderr:
+        def read(self) -> bytes:
+            return b""
+
+    class _FakeProc:
+        returncode = 0
+        stdin = _FakeStdin()
+        stdout = _FakeStdout()
+        stderr = _FakeStderr()
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    class _FakeSelector:
+        def select(self, timeout: float | None = None) -> list[bool]:
+            return [True]
+
+        def close(self) -> None:
+            pass
+
+    chunks = [b")]}\'\n\n[]\n__FB_HTTP_STATUS__:200\n"]
+    monkeypatch.setattr(web_relay_client.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(web_relay_client, "_pipe_selector", lambda fd: _FakeSelector())
+    monkeypatch.setattr(web_relay_client.os, "read", lambda fd, n: chunks.pop(0) if chunks else b"")
+
+    http_status, _body, _items, timed_out, _stderr, _cancelled = web_relay_client._stream_http_raw_impl(
+        url="https://example.invalid",
+        headers=[],
+        body="{}",
+        timeout=110,
+        parser=web_relay_client.StreamGenerateStreamParser(),
+    )
+    assert http_status == "200"
+    assert not timed_out
+    m = re.search(r"max-time\s*=\s*(\d+)", seen_cfg.get("cfg", ""))
+    assert m is not None
+    assert int(m.group(1)) >= 280
+
+
+def test_stream_gemini_turn_retries_once_on_pre_first_byte_disconnect(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Transient empty-body pre-first-byte disconnects should retry once cleanly."""
+    web_relay_store.save_cookie("__Secure-1PSID=test; SAPISID=test", base_dir=tmp_path)
+    web_relay_store.update_state(
+        {"logged_in": True, "snlm0e": "at1", "cfb2h": "boq_1", "fdrfje": "123", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    inner = json.dumps([None, ["c_r1", "r_r1"], None, None, [["rc_r1", ["Recovered answer"]]]])
+    raw_ok = ")]}'\n\n100\n" + json.dumps([["wrb.fr", None, inner]]) + "\n"
+    items_ok = web_relay_client.decode_stream_generate_items(raw_ok)
+
+    calls = {"n": 0}
+
+    def _fake_sg(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ("000", "", [], False, "curl: (52) Empty reply from server", False)
+        return ("200", raw_ok, items_ok, False, "", False)
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client.time, "sleep", lambda _s: None)
+    res = web_relay_client.stream_gemini_turn(prompt="hello", model="fast", timeout=60, base_dir=tmp_path)
+    assert calls["n"] == 2
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["summary"]["display_text"] == "Recovered answer"

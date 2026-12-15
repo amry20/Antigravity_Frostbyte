@@ -32,6 +32,7 @@ RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_TASK_TTL_SECONDS = 86_400
+DEFAULT_ORPHAN_TASK_AGE_SECONDS = 900.0
 DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "240") or 240))
 DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "1200000") or 1200000))
 DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "1") or 1))
@@ -1372,7 +1373,16 @@ def update_task(
         return cur
 
 
+def _has_live_task_thread(task_id: str) -> bool:
+    expected = f"fb-web-{task_id}"
+    return any(t.is_alive() and t.name == expected for t in threading.enumerate())
+
+
 def list_tasks(limit: int = 20, base_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    reap_orphaned_running_tasks(
+        max_age_seconds=DEFAULT_ORPHAN_TASK_AGE_SECONDS,
+        base_dir=base_dir,
+    )
     tdir = tasks_dir_path(base_dir)
     files = sorted(
         (p for p in tdir.glob("task_*.json") if TASK_ID_RE.fullmatch(p.stem)),
@@ -1393,13 +1403,15 @@ def reap_orphaned_running_tasks(
     reason: str = "Task interrupted (server restarted or task stalled)",
     base_dir: Path | str | None = None,
 ) -> int:
-    """Mark stale or pre-restart orphaned `running` tasks as `error` so UI/blackboard do not hang."""
+    """Mark stale or pre-restart orphaned `running` tasks as `failed` so UI/blackboard do not hang."""
     tdir = tasks_dir_path(base_dir)
     now = time.time()
     reaped = 0
     for p in list(tdir.glob("task_*.json")):
         tid = p.stem
         if not TASK_ID_RE.fullmatch(tid):
+            continue
+        if _has_live_task_thread(tid):
             continue
         try:
             st = p.stat()
@@ -1410,10 +1422,13 @@ def reap_orphaned_running_tasks(
                 data = _read_json_unlocked(tpath)
                 if not data or data.get("status") != "running":
                     continue
-                data["status"] = "error"
+                now_iso = _utc_now_iso()
+                data["status"] = "failed"
                 data["error"] = reason
-                data["updated_at"] = now
-                data["updated_at_iso"] = _utc_now_iso()
+                if not data.get("errors"):
+                    data["errors"] = [{"message": reason}]
+                data["updated_at"] = now_iso
+                data["updated_at_iso"] = now_iso
                 _write_json_unlocked(tpath, data)
                 reaped += 1
         except OSError:

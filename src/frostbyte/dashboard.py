@@ -1787,7 +1787,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         model=str(job.get("model") or "auto"),
                         effort=str(job.get("effort") or "auto"),
                         relay_id=eff_relay_id,
-                        timeout=max(20, min(300, int(job.get("timeout") or 90))),
+                        timeout=max(20, min(600, int(job.get("timeout") or (240 if str(job.get("model") or "").strip().lower() == "pro" else 120)))),
                         collab_managed=True,
                         base_dir=eff_rdir,
                     )
@@ -2054,7 +2054,10 @@ def serve_dashboard(
 ) -> int:
     """Start the blocking HTTP dashboard server until interrupted."""
     try:
-        web_relay_store.reap_orphaned_running_tasks(max_age_seconds=0.0)
+        web_relay_store.reap_orphaned_running_tasks(
+            max_age_seconds=0.0,
+            base_dir=_web_relay_base_dir(config),
+        )
     except Exception:
         pass
     server = ThreadingHTTPServer((host, port), make_handler(config, mitm_port=mitm_port))

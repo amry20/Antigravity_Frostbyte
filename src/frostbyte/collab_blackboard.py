@@ -174,7 +174,28 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
     pt = merged.get("pending_web_task")
     if isinstance(pt, dict) and pt.get("status") == "running":
         created = float(pt.get("created_at") or 0.0)
-        if created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS:
+        stale = created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS
+        if not stale:
+            tid = str(pt.get("task_id") or "").strip()
+            if tid and tid != "prespin_pending":
+                try:
+                    from . import web_relay_store
+
+                    relay_dir = (
+                        None
+                        if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
+                        else (Path(base_dir).expanduser().resolve().parent / "web_relay" if base_dir is not None else None)
+                    )
+                    t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
+                    if isinstance(t_rec, dict):
+                        t_st = str(t_rec.get("status") or "")
+                        if t_st in ("failed", "error", "cancelled", "timed_out"):
+                            stale = True
+                        elif t_st == "completed" and bool(t_rec.get("collab_done", True)):
+                            stale = True
+                except Exception:
+                    pass
+        if stale:
             merged["pending_web_task"] = {}
     return merged
 

@@ -149,6 +149,20 @@ def _valid_session_id(payload: dict[str, Any]) -> str:
 
 
 _QUOTED_CMD_SEGMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_READONLY_GOAL_CONSTRAINT_RE = re.compile(
+    r"\b(?:jangan|don'?t|do\s+not|no)\s+(?:edit|ubah|modify|write|tulis|kerjakan|melakukan\s+perubahan|lakukan\s+perubahan)\b"
+    r"|\bread[- ]?only\b",
+    re.IGNORECASE,
+)
+_NEW_ACTION_DIRECTIVE_RE = re.compile(
+    r"\b(?:perbaiki\w*|fix\b|kerjakan|terapkan|lakukan|eksekusi|implement\w*|ubah|edit\b|patch\b|refactor\b|build\b|buat|tambah|hapus|delete\b|remove\b)\b",
+    re.IGNORECASE,
+)
+_PURE_APPLY_RE = re.compile(
+    r"^(?:oke|ok|ya|sip|gas)?[,\s]*(?:terapkan|lakukan|lanjut(?:kan)?|kerjakan|eksekusi)"
+    r"(?:\s+(?:semua(?:nya)?|perbaika\w*|rencana\w*|plan(?:nya)?))?[.!?]*$",
+    re.IGNORECASE,
+)
 _TEST_EVIDENCE_CMD_RE = re.compile(
     r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b",
     re.IGNORECASE,
@@ -2483,7 +2497,7 @@ def handle_pre_invocation(
                                 ),
                                 "diff_hash": cur_diff_hash,
                                 "max_hops": 5,
-                                "timeout": 110,
+                                "timeout": 240 if rev_model == "pro" else 120,
                                 "wait_seconds": 0.0,
                                 "collab_dir": str(cdir) if cdir else None,
                                 "relay_dir": str(rdir) if rdir else None,
@@ -2546,6 +2560,13 @@ def handle_pre_invocation(
         try:
             goal_now = " ".join(prompt.split())[:280]
             prev_primary = str(prev_board.get("primary_goal") or "").strip()
+            prev_plan = prev_board.get("last_audit_plan") if isinstance(prev_board.get("last_audit_plan"), dict) else {}
+            has_active_audit_plan = False
+            if prev_plan.get("text") and not prev_plan.get("consumed_by_main"):
+                p_created = float(prev_plan.get("created_at") or 0.0)
+                p_ttl = float(prev_plan.get("ttl_sec") or 600.0)
+                if p_created > 0.0 and (time.time() - p_created) <= p_ttl:
+                    has_active_audit_plan = True
             _ack_match = re.match(
                 r"^(?:oke|ok|ya)(?:[,.:!\s]+(.*))?$",
                 goal_now,
@@ -2573,6 +2594,19 @@ def handle_pre_invocation(
                     )
                 )
             )
+            prev_locked = bool(
+                _READONLY_GOAL_CONSTRAINT_RE.search(prev_primary)
+                or _READONLY_GOAL_CONSTRAINT_RE.search(prev_goal)
+            )
+            releases_lock = bool(
+                prev_locked
+                and _NEW_ACTION_DIRECTIVE_RE.search(goal_now)
+                and not _READONLY_GOAL_CONSTRAINT_RE.search(goal_now)
+                and not _PURE_APPLY_RE.match(goal_now)
+                and not has_active_audit_plan
+            )
+            if releases_lock:
+                is_followup_msg = False
             primary_goal_now = prev_primary if (prev_primary and is_followup_msg) else goal_now
             board_patch: dict[str, Any] = {
                 "goal_summary": goal_now,
@@ -2600,13 +2634,6 @@ def handle_pre_invocation(
                 board_patch["modified_files"] = []
                 board_patch["last_exec_summary"] = {}
                 board_patch["last_peer_check_diff_hash"] = ""
-            prev_plan = prev_board.get("last_audit_plan") if isinstance(prev_board.get("last_audit_plan"), dict) else {}
-            has_active_audit_plan = False
-            if prev_plan.get("text") and not prev_plan.get("consumed_by_main"):
-                p_created = float(prev_plan.get("created_at") or 0.0)
-                p_ttl = float(prev_plan.get("ttl_sec") or 600.0)
-                if p_created > 0.0 and (time.time() - p_created) <= p_ttl:
-                    has_active_audit_plan = True
             preserve_plan_votes = bool(
                 (route == "tools" and has_active_audit_plan)
                 or (prev_primary and primary_goal_now == prev_primary and is_followup_msg)
@@ -2789,8 +2816,8 @@ def handle_pre_invocation(
                     "max_hops": 5,
                     "max_hops_cap": 9,
                     "dynamic_max_hops": True,
-                    "max_loop_seconds": 180,
-                    "timeout": 120,
+                    "max_loop_seconds": 360 if plan_model == "pro" else 210,
+                    "timeout": 240 if plan_model == "pro" else 150,
                     "wait_seconds": 0.0,
                     "collab_dir": str(cdir) if cdir else None,
                     "relay_dir": str(rdir) if rdir else None,
@@ -3072,8 +3099,8 @@ def handle_pre_invocation(
                     "max_hops": 6 if (decision["route"] == "hybrid_pack" or target_model == "pro") else 5,
                     "max_hops_cap": 10,
                     "dynamic_max_hops": True,
-                    "max_loop_seconds": 180,
-                    "timeout": 110 if decision["route"] == "hybrid_pack" else 90,
+                    "max_loop_seconds": 360 if target_model == "pro" else 210,
+                    "timeout": 240 if target_model == "pro" else (140 if decision["route"] == "hybrid_pack" else 110),
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,
                     "collab_managed": True,

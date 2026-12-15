@@ -1579,6 +1579,72 @@ def decode_stream_generate_items(raw_text: str) -> list[dict[str, Any]]:
     return items
 
 
+_TRANSIENT_DISCONNECT_RE = re.compile(
+    r"(empty reply|closed connection|server closed|connection reset|reset by peer|"
+    r"connection was aborted|broken pipe|recv failure|unexpected eof|"
+    r"ssl_read|http/2 stream|curl:\s*\((?:35|52|55|56|92)\))",
+    re.I,
+)
+
+
+def _is_pre_first_byte_disconnect(
+    *,
+    http_status: str,
+    body_text: str,
+    items: list[dict[str, Any]],
+    timed_out: bool,
+    cancelled: bool,
+    stderr_text: str,
+) -> bool:
+    if cancelled or timed_out or items or (body_text or "").strip():
+        return False
+    st = str(http_status or "").strip()
+    if st not in ("", "0", "000"):
+        return False
+    err = str(stderr_text or "").strip()
+    if st in ("0", "000") and not err:
+        return True
+    return bool(err and _TRANSIENT_DISCONNECT_RE.search(err))
+
+
+def _run_stream_with_disconnect_retry(
+    stream_fn: Callable[..., tuple[str, str, list[dict[str, Any]], bool, str, bool]],
+    *,
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout_fn: Callable[[], int],
+    rem_fn: Callable[[int], int],
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    max_retries: int = 1,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    attempt = 0
+    while True:
+        res = stream_fn(
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=timeout_fn(),
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+        )
+        http_status, body_text, items, timed_out, stderr_text, cancelled = res
+        if attempt >= max_retries or rem_fn(0) < 15:
+            return res
+        if not _is_pre_first_byte_disconnect(
+            http_status=http_status,
+            body_text=body_text,
+            items=items,
+            timed_out=timed_out,
+            cancelled=cancelled,
+            stderr_text=stderr_text,
+        ):
+            return res
+        attempt += 1
+        time.sleep(0.35)
+
+
 def _stream_http_raw_impl(
     *,
     url: str,
@@ -1588,9 +1654,15 @@ def _stream_http_raw_impl(
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
     parser: Any | None = None,
+    max_total_timeout: int | None = None,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     marker = "__FB_HTTP_STATUS__:"
     idle_timeout = max(1, int(timeout or 180))
+    eff_max_total = (
+        max(15, int(max_total_timeout))
+        if max_total_timeout is not None
+        else max(30, int(idle_timeout) * 2 + 60, int(idle_timeout) + 180)
+    )
     conn_to = min(15, idle_timeout)
     stream_parser = parser if parser is not None else GraphQLArrayStreamParser()
 
@@ -1601,7 +1673,7 @@ def _stream_http_raw_impl(
             method="POST",
             headers=headers,
             body_path=body_path,
-            timeout=max(15, int(idle_timeout) + 15),
+            timeout=eff_max_total,
             connect_timeout=conn_to,
             write_out=f"{marker}%{{http_code}}",
             proxy=_get_proxy(),
@@ -2105,11 +2177,13 @@ def _stream_gemini_turn_unlocked(
             return hdrs
 
         gql_cap = min(_rem_timeout(), max(10, min(18, int(timeout) // 4)))
-        http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+            _stream_http_raw_callback,
             url=gql_sub_url,
             headers=_build_headers(xsrf),
             body=body,
-            timeout=gql_cap,
+            timeout_fn=lambda cap=gql_cap: min(_rem_timeout(), cap),
+            rem_fn=_rem_timeout,
             on_frame=on_frame,
             cancel_event=cancel_event,
         )
@@ -2117,11 +2191,13 @@ def _stream_gemini_turn_unlocked(
         if not cancelled and time.monotonic() < deadline and _is_xsrf_400_error(http_status, body_text) and eff_cookie:
             new_xsrf = _refresh_xsrf_threadsafe(eff_cookie, rpc_prefix, xsrf, local_state, base_dir=base_dir)
             if new_xsrf and time.monotonic() < deadline:
-                http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+                http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+                    _stream_http_raw_callback,
                     url=gql_sub_url,
                     headers=_build_headers(new_xsrf),
                     body=body,
-                    timeout=_rem_timeout(),
+                    timeout_fn=_rem_timeout,
+                    rem_fn=_rem_timeout,
                     on_frame=on_frame,
                     cancel_event=cancel_event,
                 )
@@ -2222,11 +2298,13 @@ def _stream_gemini_turn_unlocked(
             return sg_url, sg_hdrs, sg_body
 
         sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
-        http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+            _stream_generate_http_callback,
             url=sg_url,
             headers=sg_hdrs,
             body=sg_body,
-            timeout=_rem_timeout(),
+            timeout_fn=_rem_timeout,
+            rem_fn=_rem_timeout,
             on_frame=on_frame,
             cancel_event=cancel_event,
         )
@@ -2272,11 +2350,13 @@ def _stream_gemini_turn_unlocked(
                 if not updated_leaf and parent_response_id:
                     parent_response_id = ""
             sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
-            http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+            http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+                _stream_generate_http_callback,
                 url=sg_url,
                 headers=sg_hdrs,
                 body=sg_body,
-                timeout=_rem_timeout(),
+                timeout_fn=_rem_timeout,
+                rem_fn=_rem_timeout,
                 on_frame=on_frame,
                 cancel_event=cancel_event,
             )
@@ -2324,11 +2404,13 @@ def _stream_gemini_turn_unlocked(
             parent_request_id = ""
             parent_response_id = ""
             sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
-            http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_generate_http_callback(
+            http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+                _stream_generate_http_callback,
                 url=sg_url,
                 headers=sg_hdrs,
                 body=sg_body,
-                timeout=_rem_timeout(),
+                timeout_fn=_rem_timeout,
+                rem_fn=_rem_timeout,
                 on_frame=on_frame,
                 cancel_event=cancel_event,
             )

@@ -3067,6 +3067,11 @@ class MitmPipeline:
             "collab_session_id": str(req_meta.get("collab_session_id") or ""),
             "idle_sec": round(req_meta["idle_seconds"], 1) if req_meta.get("idle_seconds") is not None else None,
             "status_code": eff_status,
+            "disconnect_stage": (
+                "pre_first_byte"
+                if (eff_status == 0 and int(usage.get("response_bytes") or 0) == 0)
+                else "post_first_byte"
+            ),
             "error": clean_err,
             "elapsed_ms": elapsed_ms,
             "messages": req_meta["messages"],
@@ -3266,7 +3271,31 @@ class MitmPipeline:
                 return False
             board = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
             pt = board.get("pending_web_task")
-            return isinstance(pt, dict) and str(pt.get("status") or "") == "running"
+            if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
+                return False
+            created = float(pt.get("created_at") or 0.0)
+            if created > 0.0 and (time.time() - created) > float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS):
+                return False
+            tid = str(pt.get("task_id") or "").strip()
+            if tid and tid != "prespin_pending":
+                try:
+                    from . import web_relay_store
+
+                    relay_dir = (
+                        None
+                        if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
+                        else (self._mitm_dir.parent / "web_relay")
+                    )
+                    t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
+                except Exception:
+                    t_rec = None
+                if isinstance(t_rec, dict):
+                    t_st = str(t_rec.get("status") or "")
+                    if t_st in ("failed", "error", "cancelled", "timed_out"):
+                        return False
+                    if t_st == "completed" and bool(t_rec.get("collab_done", True)):
+                        return False
+            return True
         except Exception:
             return False
 
