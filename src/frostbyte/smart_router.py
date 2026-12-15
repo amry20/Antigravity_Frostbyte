@@ -2022,6 +2022,7 @@ _MID_HELPER_SCHEMA: dict[str, Any] = {
 def verify_mid_task_with_helper(
     *,
     primary_goal: str = "",
+    current_step: str = "",
     diff_text: str = "",
     changed_files: list[str] | None = None,
     test_summary: str = "",
@@ -2034,13 +2035,21 @@ def verify_mid_task_with_helper(
     """Run a concise mid-task Helper check so Executor's intermediate steps are actively cross-checked."""
     files_str = ", ".join(str(f) for f in (changed_files or [])[:6]) or "(none)"
     scrubbed_diff, _ = scrub_secrets((diff_text or "")[:1800])
+    step_str = str(current_step or "").strip()[:220]
+    step_line = (
+        f"Current User Step: {step_str}\n"
+        if step_str and step_str != str(primary_goal or "").strip()[:220]
+        else ""
+    )
     prompt = (
         f"You are Role 1 (Helper, gemini-3.5-flash-lite) checking Executor mid-task at turn={int(tools_turn_count)}.\n"
         "Output JSON `{status: 'ON_TRACK'|'WATCH_OUT', note: '...'}`.\n"
         "Format `note` strictly as terse evidence (<= 180 chars, NO speech/filler): "
         "`<files/cmd> | <verified or risk vs primary_goal>`.\n"
-        "Pick 'WATCH_OUT' if tests are failing, errors repeat, or diff drifts from primary_goal.\n\n"
+        "Pick 'WATCH_OUT' if tests are failing, errors repeat, or diff drifts from primary_goal/current_step.\n"
+        "If Diff Excerpt is '(no diff)' and Changed Files is '(none)', do NOT warn about edits from earlier turns.\n\n"
         f"Primary Goal: {str(primary_goal or '')[:280]}\n"
+        f"{step_line}"
         f"Changed Files: {files_str}\n"
         f"Test Summary: {str(test_summary or 'none')[:200]}\n"
         f"Error Excerpt: {str(error_excerpt or 'none')[:220]}\n"
@@ -2069,6 +2078,7 @@ def run_mid_task_helper_check(
     *,
     session_key: str,
     primary_goal: str = "",
+    current_step: str = "",
     diff_text: str = "",
     changed_files: list[str] | None = None,
     test_summary: str = "",
@@ -2081,6 +2091,7 @@ def run_mid_task_helper_check(
     """Execute mid-task Helper check and persist visible advisory + route log."""
     res = verify_mid_task_with_helper(
         primary_goal=primary_goal,
+        current_step=current_step,
         diff_text=diff_text,
         changed_files=changed_files,
         test_summary=test_summary,
@@ -2425,12 +2436,26 @@ def pack_collab_brief(
             )
             lex = b.get("last_exec_summary")
             if isinstance(lex, dict) and lex:
-                lines.append(
-                    f"Last Exec Summary: files={','.join((lex.get('files_changed') or [])[:5]) or '-'} "
-                    f"diff_hash={lex.get('diff_hash') or '-'} reviewed={bool(lex.get('review_triggered'))} "
-                    f"consensus={b.get('consensus') or lex.get('verdict') or 'none'} round={int(b.get('review_round') or 0)} "
-                    f"at={lex.get('updated_at_iso') or '-'}"
+                cur_goal = str(b.get("primary_goal") or b.get("goal_summary") or "").strip()[:160]
+                cur_step = str(b.get("goal_summary") or "").strip()[:160]
+                lex_goal = str(lex.get("goal") or "").strip()[:160]
+                is_meta_audit = bool(decision and decision.get("meta_orchestrator_audit"))
+                goal_matches = (
+                    is_meta_audit
+                    or not lex_goal
+                    or not cur_goal
+                    or lex_goal == cur_goal
+                    or lex_goal in cur_goal
+                    or cur_goal in lex_goal
+                    or (cur_step and (lex_goal == cur_step or lex_goal in cur_step or cur_step in lex_goal))
                 )
+                if goal_matches:
+                    lines.append(
+                        f"Last Exec Summary: files={','.join((lex.get('files_changed') or [])[:5]) or '-'} "
+                        f"diff_hash={lex.get('diff_hash') or '-'} reviewed={bool(lex.get('review_triggered'))} "
+                        f"consensus={b.get('consensus') or lex.get('verdict') or 'none'} round={int(b.get('review_round') or 0)} "
+                        f"at={lex.get('updated_at_iso') or '-'}"
+                    )
         except Exception:
             pass
 
@@ -2480,6 +2505,20 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     if cwd is not None and str(cwd).strip() and not relay_id.startswith("ws_"):
         relay_id = build_collab_relay_id(relay_id, workspace_cwd=cwd)
     max_hops = max(1, min(8, int(job.get("max_hops") or 5)))
+    base_max_hops = max_hops
+    dynamic_hops = bool(job.get("dynamic_max_hops", False))
+    hard_max_hops = max_hops
+    if dynamic_hops:
+        try:
+            cap_raw = int(job.get("max_hops_cap") or (base_max_hops + 4))
+        except (TypeError, ValueError):
+            cap_raw = base_max_hops + 4
+        hard_max_hops = max(base_max_hops, min(12, cap_raw))
+    try:
+        loop_budget_sec = float(job.get("max_loop_seconds") or max(float(job.get("timeout") or 180) * 1.5, 150.0))
+    except (TypeError, ValueError):
+        loop_budget_sec = max(float(job.get("timeout") or 180) * 1.5, 150.0)
+    loop_deadline = time.monotonic() + max(20.0, loop_budget_sec)
     timeout_s = max(20, min(300, int(job.get("timeout") or 180)))
     hints = [str(x) for x in (job.get("hints") or []) if str(x).strip()]
     task_id = str(job.get("task_id") or "").strip()
@@ -2505,7 +2544,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         relay_id=relay_id,
         prompt_preview=prompt,
         hops_used=1,
-        max_hops=max_hops,
+        max_hops=hard_max_hops,
         status="running",
         base_dir=collab_dir,
     )
@@ -2516,6 +2555,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     hops_used = 1
     model_label = model
     seen_ctx: set[str] = set()
+    seen_needs: set[str] = set()
 
     try:
         final_task = _wait_until_terminal(task_id, timeout_s=timeout_s, base_dir=relay_dir)
@@ -2541,10 +2581,26 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         elif not os.environ.get("PYTEST_CURRENT_TEST"):
             from .state_store import resolve_mitm_dir
             eff_mitm_dir = resolve_mitm_dir()
-        while status == "completed" and hops_used < max_hops:
+        while status == "completed" and hops_used < hard_max_hops:
             ctx_match = _NEEDS_CONTEXT_REPLY_RE.search(text)
             if ctx_match is None:
                 break
+            need_sig = " ".join((ctx_match.group(0) or "").split()).lower()[:400]
+            if need_sig and need_sig in seen_needs:
+                break
+            if need_sig:
+                seen_needs.add(need_sig)
+            if hops_used >= base_max_hops:
+                if not dynamic_hops:
+                    break
+                if time.monotonic() >= loop_deadline - 15.0:
+                    break
+            if purpose == "plan":
+                ctx_max_files, ctx_file_bytes, ctx_total_bytes = 6, 8192, 24576
+            elif purpose in ("post_fix_review", "mid_task_check"):
+                ctx_max_files, ctx_file_bytes, ctx_total_bytes = 4, 10240, 20480
+            else:
+                ctx_max_files, ctx_file_bytes, ctx_total_bytes = 4, 3072, 8192
             ctx_block, files_added, eff_hints, resolved_by_helper = resolve_needs_context_with_helper(
                 text,
                 hints,
@@ -2553,9 +2609,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 seen_ctx=seen_ctx,
                 purpose=purpose,
                 prompt_context=prompt,
-                max_files=4,
-                max_file_bytes=10240 if purpose in ("post_fix_review", "mid_task_check") else 3072,
-                max_total_bytes=20480 if purpose in ("post_fix_review", "mid_task_check") else 8192,
+                max_files=ctx_max_files,
+                max_file_bytes=ctx_file_bytes,
+                max_total_bytes=ctx_total_bytes,
             )
             if not eff_hints and seen_ctx:
                 break
@@ -2627,7 +2683,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 relay_id=relay_id,
                 prompt_preview=f"[hop {hops_used}] {', '.join(files_added)}",
                 hops_used=hops_used,
-                max_hops=max_hops,
+                max_hops=hard_max_hops,
                 status="running",
                 base_dir=collab_dir,
             )
@@ -2645,11 +2701,50 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     task_id = task_id_next
                 break
 
-        model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+        model_label = web_relay_client.normalize_mode_display(
+                    str(final_task.get("model_display") or final_task.get("model") or model).strip(),
+                    fallback=model,
+                )
         plan_upper = text.upper()
         plan_like = ("FIX_PLAN:" in plan_upper) or ("NEEDS_LOCAL_TOOLS:" in plan_upper)
-        if (
+        plan_incomplete = bool(
             status == "completed"
+            and purpose == "plan"
+            and _NEEDS_CONTEXT_REPLY_RE.search(text) is not None
+        )
+        if plan_incomplete:
+            cur_incomplete_board = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+            prev_incomplete_round = int(cur_incomplete_board.get("plan_negotiation_round") or 0)
+            incomplete_round = max(1, prev_incomplete_round + 1 if prev_incomplete_round >= 1 else 1)
+            incomplete_reason = (
+                f"Reviewer requested NEEDS_CONTEXT and did not produce FIX_PLAN after {hops_used} hop(s); "
+                "pre-execution gate stays locked until Executor votes."
+            )
+            collab_blackboard.record_plan_vote(
+                session_key,
+                reviewer_vote="pending",
+                helper_vote="pending",
+                executor_vote="pending",
+                negotiation_round=incomplete_round,
+                plan_hash="",
+                objection_note=incomplete_reason,
+                actor_role="reviewer",
+                debate_note=(text[:240] or incomplete_reason),
+                base_dir=collab_dir,
+            )
+            collab_blackboard.add_advisory_note(
+                session_key,
+                source="web_relay",
+                purpose="plan",
+                model=model_label,
+                task_id=task_id,
+                text=f"[Plan Incomplete | round={incomplete_round}] {incomplete_reason} {text[:240]}",
+                ttl_sec=180.0,
+                base_dir=collab_dir,
+            )
+        if (
+            not plan_incomplete
+            and status == "completed"
             and text
             and purpose in ("plan", "qa", "hybrid_pack")
             and _NEEDS_CONTEXT_REPLY_RE.search(text) is None
@@ -2697,7 +2792,10 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     debate_note=text[:240],
                     base_dir=collab_dir,
                 )
-            while h_vote == "object" and hops_used < max_hops:
+            while h_vote == "object" and hops_used < hard_max_hops and (
+                hops_used < base_max_hops
+                or (dynamic_hops and time.monotonic() < loop_deadline - 15.0)
+            ):
                 cid = str(final_task.get("conversation_id") or "")
                 req_id = str(final_task.get("request_id") or "")
                 resp_id = str(final_task.get("response_id") or "")
@@ -2790,7 +2888,10 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 final_task = t_rev_done if isinstance(t_rev_done, dict) else final_task
                 text = rev_text
                 task_id = t_rev_id
-                model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+                model_label = web_relay_client.normalize_mode_display(
+                    str(final_task.get("model_display") or final_task.get("model") or model).strip(),
+                    fallback=model,
+                )
                 p_hash = collab_blackboard.compute_plan_hash(text)
                 neg_round += 1
                 rev_vote = "agree"
@@ -2957,7 +3058,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     {"last_route": "tools", "requires_post_review": True, "consensus": "pending"},
                     base_dir=collab_dir,
                 )
-            if not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and (
+            if not plan_incomplete and not is_lgtm_review and not is_ok_mid_check and not is_trunc_only and (
                 purpose in ("plan", "consult", "post_fix_review")
                 or (purpose == "hybrid_pack" and ("fix plan" in low_txt or "fix_plan:" in low_txt or "needs_local_tools:" in low_txt))
             ):
@@ -2991,13 +3092,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     base_dir=collab_dir,
                 )
                 try:
-                    clean_mid_model = {
-                        "MODE_CATEGORY_FAST": "fast",
-                        "MODE_CATEGORY_FAST_DYNAMIC_THINKING": "fast-dynamic",
-                        "MODE_CATEGORY_PRO": "pro",
-                    }.get(
+                    clean_mid_model = web_relay_client.normalize_mode_display(
                         model_label,
-                        str((final_task or {}).get("model") or model or model_label or "fast").strip(),
+                        fallback=str((final_task or {}).get("model") or model or "fast").strip(),
                     )
                     web_relay_store.append_auto_route_log(
                         {
@@ -3016,7 +3113,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     )
                 except Exception:
                     pass
-            elif not is_lgtm_review and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
+            elif not plan_incomplete and not is_lgtm_review and not is_trunc_only and not (job.get("suppress_advisory") and hops_used == 1):
                 adv_text = (
                     f"[3-Engineer Consensus: FIX_NEEDED | round={rev_round}] {text}"
                     if (purpose == "post_fix_review" and verdict == "rejected")
@@ -3052,7 +3149,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                             "status": str(final_task.get("status") or status or "completed"),
                             "display_text": final_task.get("display_text") or text,
                             "text": final_task.get("text") or text,
-                            "model_display": final_task.get("model_display") or model_label,
+                            "model_display": web_relay_client.normalize_mode_display(
+                                final_task.get("model_display") or model_label
+                            ),
                             "conversation_id": final_task.get("conversation_id") or "",
                             "request_id": final_task.get("request_id") or "",
                             "response_id": final_task.get("response_id") or "",

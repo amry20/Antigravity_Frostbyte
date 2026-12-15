@@ -1741,6 +1741,52 @@ class TestDashboard(unittest.TestCase):
             self.assertIs(wr_row["mitm_rewritten"], False)
             self.assertIs(wr_row["tail_rewritten"], False)
 
+    def test_web_relay_running_status_code_and_mode_category_normalization(self) -> None:
+        import os
+        from unittest.mock import patch
+        from frostbyte import web_relay_store
+        from frostbyte.config import Config
+        from frostbyte.dashboard import collect_metrics
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = Config(data_dir=base)
+            mitm_dir = base / "mitm"
+            relay_dir = base / "web_relay"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            relay_dir.mkdir(parents=True, exist_ok=True)
+
+            t_run = web_relay_store.create_task(prompt="running task", model="fast", relay_id="r_run", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_run["task_id"],
+                {"status": "running", "model_display": "MODE_CATEGORY_FAST", "updated_at": "2026-12-15T12:00:02Z"},
+                base_dir=relay_dir,
+            )
+            t_req = web_relay_store.create_task(prompt="needs input", model="pro", relay_id="r_req", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_req["task_id"],
+                {"status": "requires_input", "model_display": "MODE_CATEGORY_PRO", "updated_at": "2026-12-15T12:00:01Z"},
+                base_dir=relay_dir,
+            )
+            t_fail = web_relay_store.create_task(prompt="failed task", model="fast", relay_id="r_fail", base_dir=relay_dir)
+            web_relay_store.update_task(
+                t_fail["task_id"],
+                {"status": "failed", "model_display": "MODE_CATEGORY_FAST", "updated_at": "2026-12-15T12:00:00Z"},
+                base_dir=relay_dir,
+            )
+
+            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
+                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
+            ou = metrics["mitm"]["output_usage"]
+            self.assertEqual(ou["upstream_errors"], 0)
+            by_id = {r["web_relay_task_id"]: r for r in ou["recent"] if r.get("is_web_relay")}
+            self.assertIsNone(by_id[t_run["task_id"]]["status_code"])
+            self.assertEqual(by_id[t_run["task_id"]]["model"], "fast")
+            self.assertEqual(by_id[t_req["task_id"]]["status_code"], 200)
+            self.assertEqual(by_id[t_req["task_id"]]["model"], "pro")
+            self.assertEqual(by_id[t_fail["task_id"]]["status_code"], 0)
+            self.assertEqual(by_id[t_fail["task_id"]]["model"], "fast")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2289,6 +2289,73 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(metrics["mitm"]["output_usage"]["recent"][0]["status_code"], 0)
             self.assertEqual(metrics["mitm"]["output_usage"]["cache_drops"], 0)
 
+    def test_restart_persists_tail_frozen_and_cache_tracks(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon1 = MitmPipeline(mitm_dir=mitm_dir)
+            addon1.auto_compact = False
+            addon1.drop_old_thoughts = True
+            addon1.rewriter.drop_old_thoughts = True
+            addon1.rewriter.tail_eager_min_chars = 0
+
+            contents_t1 = [
+                {"role": "user", "parts": [{"text": "init " * 40}]},
+                {"role": "user", "parts": [{"text": "step 1"}]},
+                {"role": "model", "parts": [{"thought": True, "text": "secret thought " * 20}, {"text": "answer 1"}]},
+            ]
+            req1 = asyncio.run(
+                addon1.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers={"authorization": "Bearer tok-1"},
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": contents_t1}}),
+                )
+            )
+            addon1.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 30000, "cachedContentTokenCount": 25000}}}).encode("utf-8"),
+                metadata=req1.metadata,
+            )
+            self.assertTrue((mitm_dir / "tail_frozen.json").is_file())
+            self.assertTrue((mitm_dir / "session_cache_tracks.json").is_file())
+
+            # Simulate mitmdump restart with a fresh MitmPipeline instance
+            addon2 = MitmPipeline(mitm_dir=mitm_dir)
+            addon2.auto_compact = False
+            addon2.drop_old_thoughts = True
+            addon2.rewriter.drop_old_thoughts = True
+            addon2.rewriter.tail_eager_min_chars = 0
+
+            contents_t2 = contents_t1 + [{"role": "user", "parts": [{"text": "follow up"}]}]
+            req2 = asyncio.run(
+                addon2.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers={"authorization": "Bearer tok-1"},
+                    raw_text=json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": contents_t2}}),
+                )
+            )
+            # Already-sent prefix messages must remain identical across restart (no retroactive THOUGHTS-DROPPED)
+            self.assertEqual(req2.metadata["frostbyte_req"]["wire_msg_hashes"][:3], req1.metadata["frostbyte_req"]["wire_msg_hashes"][:3])
+            res2 = addon2.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 31000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+                metadata=req2.metadata,
+            )
+            # Persisted session_cache_tracks ensures cache_drop_reason is diagnosed (never null)
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "upstream_eviction")
+
 
 if __name__ == "__main__":
     unittest.main()

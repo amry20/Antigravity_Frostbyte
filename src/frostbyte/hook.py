@@ -2596,6 +2596,10 @@ def handle_pre_invocation(
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
             elif route in ("web_relay", "hybrid_pack"):
                 board_patch["last_audit_plan"] = {}
+            if re.search(r"\b(?:jangan|don'?t|do\s+not|no)\s+(?:edit|ubah|modify|write|tulis)\b", goal_now, re.IGNORECASE):
+                board_patch["modified_files"] = []
+                board_patch["last_exec_summary"] = {}
+                board_patch["last_peer_check_diff_hash"] = ""
             prev_plan = prev_board.get("last_audit_plan") if isinstance(prev_board.get("last_audit_plan"), dict) else {}
             has_active_audit_plan = False
             if prev_plan.get("text") and not prev_plan.get("consumed_by_main"):
@@ -2623,6 +2627,9 @@ def handle_pre_invocation(
                 board_patch["task_active"] = False
                 if not preserve_plan_votes:
                     board_patch["modified_files"] = []
+                    if prev_goal and not decision.get("meta_orchestrator_audit"):
+                        board_patch["last_exec_summary"] = {}
+                        board_patch["last_peer_check_diff_hash"] = ""
                     board_patch["plan_consensus"] = "none"
                     board_patch["helper_plan_vote"] = "pending"
                     board_patch["reviewer_plan_vote"] = "pending"
@@ -2780,6 +2787,9 @@ def handle_pre_invocation(
                     "relay_id": target_rid,
                     "hints": decision.get("target_hints") or [],
                     "max_hops": 5,
+                    "max_hops_cap": 9,
+                    "dynamic_max_hops": True,
+                    "max_loop_seconds": 180,
                     "timeout": 120,
                     "wait_seconds": 0.0,
                     "collab_dir": str(cdir) if cdir else None,
@@ -3060,6 +3070,9 @@ def handle_pre_invocation(
                     "relay_id": target_rid,
                     "hints": packed_hints,
                     "max_hops": 6 if (decision["route"] == "hybrid_pack" or target_model == "pro") else 5,
+                    "max_hops_cap": 10,
+                    "dynamic_max_hops": True,
+                    "max_loop_seconds": 180,
                     "timeout": 110 if decision["route"] == "hybrid_pack" else 90,
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,

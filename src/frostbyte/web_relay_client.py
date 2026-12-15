@@ -89,6 +89,25 @@ MODE_CATEGORY_ENUM_TO_INT: dict[str, int] = {
 MODE_CATEGORY_INT_TO_ENUM: dict[int, str] = {
     proto_num: enum_name for enum_name, proto_num in MODE_CATEGORY_ENUM_TO_INT.items()
 }
+_MODE_CATEGORY_DISPLAY_MAP: dict[str, str] = {
+    enum_name: alias for alias, (enum_name, _num) in MODE_CATEGORY_SPECS.items()
+}
+
+
+def normalize_mode_display(raw_model: Any, fallback: str = "") -> str:
+    """Normalize internal MODE_CATEGORY_* enums into human-readable model labels."""
+    val = str(raw_model or "").strip()
+    fb = str(fallback or "").strip()
+    if not val:
+        return fb
+    upper = val.upper()
+    if upper in _MODE_CATEGORY_DISPLAY_MAP:
+        return _MODE_CATEGORY_DISPLAY_MAP[upper]
+    if upper == "MODE_CATEGORY_UNSPECIFIED":
+        return fb or "auto"
+    if upper.startswith("MODE_CATEGORY_"):
+        return upper.removeprefix("MODE_CATEGORY_").lower().replace("_", "-")
+    return val
 
 EFFORT_SPECS: dict[str, tuple[str, int]] = {
     "unspecified": ("THINKING_LEVEL_UNSPECIFIED", 0),
@@ -2648,7 +2667,9 @@ def _execute_task_worker(
                 "conversation_id": summary.get("conversationId") or conversation_id,
                 "request_id": summary.get("requestId") or "",
                 "response_id": summary.get("responseId") or "",
-                "model_display": summary.get("modelAttributionName") or res["meta"].get("mode_cat_enum") or "",
+                "model_display": normalize_mode_display(
+                    summary.get("modelAttributionName") or res["meta"].get("mode_cat_enum") or ""
+                ),
                 "phases": summary.get("phases") or acc_phases,
                 "thoughts": summary.get("thoughts") or acc_thoughts,
                 "status_updates": summary.get("status_updates") or acc_status,

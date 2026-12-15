@@ -292,6 +292,7 @@ class MitmPipeline:
             FrozenPrefixStore(d / "frozen_prefixes.json"),
             compact_store=FrozenPrefixStore(d / "compact_epochs.json", max_entries=32),
             model_summary_store=self.model_summary_store,
+            tail_store_path=d / "tail_frozen.json",
             tail_keep=int(os.environ.get("FROSTBYTE_MITM_TAIL_KEEP", DEFAULT_TAIL_KEEP)),
             min_messages=int(os.environ.get("FROSTBYTE_MITM_MIN_MESSAGES", DEFAULT_MIN_MESSAGES)),
             min_chars=int(os.environ.get("FROSTBYTE_MITM_MIN_CHARS", DEFAULT_MIN_CHARS)),
@@ -328,8 +329,9 @@ class MitmPipeline:
         self._session_tool_desc_snapshots: dict[str, dict[str, str]] = {}
         self._strip_pins_path = d / "strip_pins.json"
         self._session_strip_snapshots: dict[str, dict[str, Any]] = self._load_strip_snapshots()
+        self._cache_tracks_path = d / "session_cache_tracks.json"
         self._session_cache_snap: dict[str, dict[str, Any]] = {}
-        self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = {}
+        self._session_cache_tracks: dict[str, OrderedDict[str, dict[str, Any]]] = self._load_session_cache_tracks()
         self._session_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
         self._session_codex_ctx_snap: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
         self._pin_to_fb_sid: OrderedDict[str, str] = OrderedDict()
@@ -742,8 +744,13 @@ class MitmPipeline:
                     ).hexdigest()[:16]
                 prev_pc_hash = str(board.get("last_peer_check_diff_hash") or "")
                 prev_rev_hash = str(board.get("last_review_diff_hash") or "")
+                baseline_hash = str(board.get("baseline_diff_hash") or "")
+                no_turn_edits = bool(pc_diff_hash and baseline_hash and pc_diff_hash == baseline_hash and not prio_files)
+                eff_diff_block = "" if no_turn_edits else diff_block
+                eff_diff_files = [] if no_turn_edits else (diff_files or prio_files)
                 diff_changed = bool(
-                    pc_diff_hash
+                    (not no_turn_edits)
+                    and pc_diff_hash
                     and not collab_blackboard.is_diff_approved(board, pc_diff_hash)
                     and pc_diff_hash != prev_pc_hash
                     and pc_diff_hash != prev_rev_hash
@@ -768,8 +775,9 @@ class MitmPipeline:
                             kwargs={
                                 "session_key": sid,
                                 "primary_goal": str(board.get("primary_goal") or board.get("goal_summary") or ""),
-                                "diff_text": diff_block,
-                                "changed_files": diff_files or prio_files,
+                                "current_step": str(board.get("last_user_step") or board.get("goal_summary") or ""),
+                                "diff_text": eff_diff_block,
+                                "changed_files": eff_diff_files,
                                 "test_summary": test_ev,
                                 "error_excerpt": str(board.get("last_error_excerpt") or ""),
                                 "tools_turn_count": tools_turns,
@@ -975,6 +983,36 @@ class MitmPipeline:
         except OSError:
             pass
 
+    def _load_session_cache_tracks(self) -> dict[str, OrderedDict[str, dict[str, Any]]]:
+        out: dict[str, OrderedDict[str, dict[str, Any]]] = {}
+        raw = _state_read_json_dict(self._cache_tracks_path)
+        if raw is None:
+            return out
+        for skey, tracks_raw in raw.items():
+            if not isinstance(skey, str) or not skey or not isinstance(tracks_raw, dict):
+                continue
+            od: OrderedDict[str, dict[str, Any]] = OrderedDict()
+            for lane_root, snap in tracks_raw.items():
+                if isinstance(lane_root, str) and isinstance(snap, dict):
+                    od[lane_root] = snap
+            while len(od) > 16:
+                od.popitem(last=False)
+            if od:
+                out[skey] = od
+                self._session_cache_snap[skey] = od[next(reversed(od))]
+        return out
+
+    def _save_session_cache_tracks(self) -> None:
+        try:
+            payload: dict[str, dict[str, Any]] = {}
+            for skey in list(self._session_cache_snap.keys())[-32:]:
+                tracks = self._session_cache_tracks.get(skey)
+                if tracks:
+                    payload[skey] = dict(list(tracks.items())[-8:])
+            _state_atomic_write_json(self._cache_tracks_path, payload, separators=(",", ":"))
+        except OSError:
+            pass
+
     def _record_codex_resp_session(self, resp_id: str, pin_key: str) -> None:
         rid = resp_id.strip()
         pkey = pin_key.strip()
@@ -1077,7 +1115,10 @@ class MitmPipeline:
             or ans.lstrip().upper().startswith("FIX_PLAN:")
         ):
             return None
-        badge = str(task.get("model_display") or task.get("model") or target_model).strip() or target_model
+        badge = web_relay_client.normalize_mode_display(
+            str(task.get("model_display") or task.get("model") or target_model).strip(),
+            fallback=target_model,
+        ) or target_model
         out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
         if collab_sid:
             try:
@@ -2359,6 +2400,7 @@ class MitmPipeline:
                 cache_events = {
                     "prefix_advanced": bool(result["fresh"] or result["extended"]),
                     "tail_rewritten": bool(result.get("tail_rewritten")) or ext_tail,
+                    "thoughts_dropped": bool(result.get("thoughts_dropped")),
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
             if (
@@ -2839,7 +2881,10 @@ class MitmPipeline:
                             else max(0, len(prev_hashes) - 1)
                         )
                         if mismatch_idx is not None and mismatch_idx < prefix_limit:
-                            cache_drop_reason = f"msg[{mismatch_idx}]_changed"
+                            if req_meta.get("thoughts_dropped"):
+                                cache_drop_reason = f"msg[{mismatch_idx}]_thoughts_dropped"
+                            else:
+                                cache_drop_reason = f"msg[{mismatch_idx}]_changed"
                         else:
                             wire_mismatch_idx = (
                                 next(
@@ -2854,7 +2899,12 @@ class MitmPipeline:
                                 else None
                             )
                             if wire_mismatch_idx is not None:
-                                cache_drop_reason = f"msg[{wire_mismatch_idx}]_keyorder_changed"
+                                if req_meta.get("thoughts_dropped"):
+                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_thoughts_dropped"
+                                elif req_meta.get("tail_rewritten"):
+                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_tail_rewritten"
+                                else:
+                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_keyorder_changed"
                             else:
                                 cache_drop_reason = "upstream_eviction"
                 self._debug_req(
@@ -2890,6 +2940,7 @@ class MitmPipeline:
                 evicted_skey = next(iter(self._session_cache_snap))
                 self._session_cache_snap.pop(evicted_skey, None)
                 self._session_cache_tracks.pop(evicted_skey, None)
+            self._save_session_cache_tracks()
 
         entry = {
             "ts": req_meta["ts"],

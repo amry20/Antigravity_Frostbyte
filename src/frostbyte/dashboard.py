@@ -713,10 +713,19 @@ def _annotate_and_merge_web_relay_turns(
                 matched_log = lg
                 break
         req_model = str(t.get("model") or "auto").strip() or "auto"
-        disp_model = str(t.get("model_display") or "").strip()
+        disp_model = web_relay_client.normalize_mode_display(str(t.get("model_display") or "").strip(), req_model)
         effort = str(t.get("effort") or "").strip()
         prompt_txt = str(t.get("prompt") or "")
         out_txt = str(t.get("display_text") or t.get("text") or "")
+        wr_status = str(t.get("status") or "").strip()
+        raw_http = str(t.get("http_status") or "").strip()
+        http_num = int(raw_http) if raw_http.isdigit() else 0
+        if wr_status in ("completed", "requires_input"):
+            wr_status_code: int | None = http_num if 200 <= http_num < 600 else 200
+        elif wr_status in ("running", "pending", "queued", ""):
+            wr_status_code = None
+        else:
+            wr_status_code = http_num if http_num >= 400 else 0
         wr_rows.append(
             {
                 "ts": ts,
@@ -724,7 +733,7 @@ def _annotate_and_merge_web_relay_turns(
                 "is_web_relay": True,
                 "is_helper": False,
                 "turn_kind": "web_relay",
-                "web_relay_status": str(t.get("status") or ""),
+                "web_relay_status": wr_status,
                 "web_relay_task_id": str(t.get("task_id") or ""),
                 "web_relay_relay_id": str(t.get("relay_id") or ""),
                 "web_relay_requested_model": req_model,
@@ -732,7 +741,7 @@ def _annotate_and_merge_web_relay_turns(
                 "auto_routed": matched_log is not None,
                 "auto_route_reason": str((matched_log or {}).get("reason") or ""),
                 "model": disp_model or req_model,
-                "status_code": 200 if str(t.get("status") or "") == "completed" else 0,
+                "status_code": wr_status_code,
                 "error": None,
                 "mitm_rewritten": False,
                 "tail_rewritten": False,
@@ -1802,7 +1811,9 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             resp_payload["status"] = st_val
                             if st_val == "completed" and ans:
                                 resp_payload["text"] = ans[:16000]
-                                resp_payload["model_display"] = str(done.get("model_display") or done.get("model") or "")
+                                resp_payload["model_display"] = web_relay_client.normalize_mode_display(
+                                    str(done.get("model_display") or done.get("model") or "")
+                                )
                 self._send_json(HTTPStatus.OK, resp_payload)
                 return
             if path == "/api/web-relay/auto-route/clear":

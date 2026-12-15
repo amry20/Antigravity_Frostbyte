@@ -14,7 +14,7 @@ Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`).
   - `adaptive_thinking` **OFF by default** (`FROSTBYTE_MITM_ADAPTIVE_THINKING=0`) untuk mencegah *cache miss*; `max_output_tokens_cap=16384`, `thinking_budget_cap=4096`.
   - `Auto-Compact V2` (`DEFAULT_COMPACT_MIN_MESSAGES=96`, `DEFAULT_COMPACT_MIN_CHARS=360_000`) mengisolasi epoch per `Conversation ID` (`session_activity.json`), menjaga keseimbangan `functionCall`/`functionResponse` (`_compute_prefix_call_balance()` satu-pass O(N)), serta memakai `bust_out_chars` `1.25` di `_apply_prefix`.
   - `externalize_preserve_latest=False` default agar stubbing ContextStore (`>=16KB`) tidak memutasi `contents[-1]` turn sebelumnya; `call_mcp_tool(fb_read_slices)` tidak pernah di-rearsip.
-  - `restart_compact=True` dengan guard `restart_compact_min_idle_sec=240` melindungi KV cache Google saat restart proxy cepat.
+  - `restart_compact=True` dengan guard `restart_compact_min_idle_sec=240` melindungi KV cache Google saat restart proxy cepat; `tail_frozen.json` (`PrefixRewriter`) & `session_cache_tracks.json` (`MitmPipeline`) mem-persist freeze tail & cache track lintas restart.
   - `Prompt Shaping & Dashboard` (`prompt_inspector.py`, `generation_shaper.py`, `dashboard.py`, `dashboard.html`):
   - `PinnedSystemStore` & `ToolDescCache` menstabilkan `sys_hash` & `tools_hash` hingga epoch baru; `compact_manifests=True` memadatkan `<skills>`, `<mcp_servers>`, dan `<subagents>`.
   - `native_checkpoint_strip_snapshots=True` & `ambient_skill_desc_max_chars=192`.
@@ -31,7 +31,8 @@ Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`).
   - **Pre-Execution 3-Party Plan Consensus (`collab_blackboard.py`, `hook.py`, `smart_router.py`, `cli.py`)**: `_check_collab_write_lock` wajib `is_plan_approved(board)` saat `plan_negotiation_round>=1`/`plan_consensus!="none"` dan mengunci `pending_web_task(purpose="plan", status="running")` termasuk saat `plan_prespin` (`route="tools"`). `handle_pre_invocation` menjaga vote saat follow-up / active `last_audit_plan`; `run_collab_job` menegosiasikan `Helper <-> Reviewer` iteratif hingga `max_hops`; `cli plan-vote --vote object` dispatch via `trigger_collab_job_async(..., allow_subprocess=True)`.
   - **Circuit Breaker**: `guard_max_no_diff_turns=4`, mengecualikan `is_publish_cmd`, `is_verify_cmd` (`pytest`/`doctor`), dan read-only `git status|diff|log|show|branch`.
   - **Short-Circuit Guard (`mitm_pipeline.py`)**: `_maybe_short_circuit_web_relay` melewatkan task `collab_managed=True` yang `collab_done=False` atau berisi `NEEDS_CONTEXT:`.
-  - **Stream Pipe Drain & Unmarked Payload (`web_relay_client.py`)**: `_stream_http_raw_impl` menguras sisa `stdout_fd` via `sel.select(timeout=0.0)` saat `proc.poll() is not None` agar `__FB_HTTP_STATUS__:200` tidak tertinggal; `stream_gemini_turn` menerima `http_status==""` jika `display_text` valid tanpa `errors`/`stderr`/timeout/cancel.
+  - **Stream Pipe Drain & Unmarked Payload (`web_relay_client.py`)**: `_stream_http_raw_impl` menguras sisa `stdout_fd` via `sel.select(timeout=0.0)` saat `proc.poll() is not None` agar `__FB_HTTP_STATUS__:200` tidak tertinggal; `stream_gemini_turn` menerima `http_status==""` jika `display_text` valid tanpa `errors`/`stderr`/timeout/cancel; `normalize_mode_display` menormalisasi `MODE_CATEGORY_*` enum & `dashboard.py` memakai `status_code=None` untuk task `running`/`pending`.
+  - **Stale Exec Summary Guard (`hook.py`, `smart_router.py`, `mitm_pipeline.py`)**: `last_exec_summary` di-reset saat goal berubah (kecuali `meta_orchestrator_audit`) atau instruksi non-edit (`jangan edit ...`), dan `pack_collab_brief` melewatkan `Last Exec Summary` yang goal-nya tidak cocok.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

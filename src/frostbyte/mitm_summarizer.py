@@ -179,6 +179,8 @@ class PrefixRewriter:
         archive_tool_args_enabled: bool = False,
         archive_tool_args_min_chars: int = 1500,
         archive_tool_args_keep_tail_msgs: int = 32,
+        tail_store_path: Path | None = None,
+        tail_store_max_entries: int = 512,
     ) -> None:
         self.store = store
         self.compact_store = compact_store
@@ -211,8 +213,99 @@ class PrefixRewriter:
         self._tail_response_cache: OrderedDict[bytes, tuple[dict[str, Any], int, int]] = OrderedDict()
         self._model_summary_cache: OrderedDict[str, str] = OrderedDict()
         self._tail_frozen: OrderedDict[tuple[str, int, str], dict[str, Any]] = OrderedDict()
+        self._tail_frozen_unchanged: OrderedDict[tuple[str, int, str], None] = OrderedDict()
+        self._tail_persist_order: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
         self._parts_tail_frozen: OrderedDict[tuple[str, int, str], dict[str, Any]] = OrderedDict()
+        self._parts_tail_frozen_unchanged: OrderedDict[tuple[str, int, str], None] = OrderedDict()
+        self._parts_persist_order: OrderedDict[tuple[str, int, str], bool] = OrderedDict()
         self._tail_session_epoch_ts: OrderedDict[str, float] = OrderedDict()
+        self.tail_store_path = Path(tail_store_path) if tail_store_path is not None else None
+        self.tail_store_max_entries = max(32, int(tail_store_max_entries))
+        self._load_tail_frozen()
+
+    def _load_tail_frozen(self) -> None:
+        if self.tail_store_path is None or not self.tail_store_path.is_file():
+            return
+        try:
+            raw = json.loads(self.tail_store_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        tail_raw = raw.get("tail")
+        if isinstance(tail_raw, dict):
+            for k_str, val in tail_raw.items():
+                if not isinstance(k_str, str) or not isinstance(val, dict):
+                    continue
+                try:
+                    parsed_k = json.loads(k_str)
+                    if not isinstance(parsed_k, list) or len(parsed_k) != 3:
+                        continue
+                    fkey = (str(parsed_k[0]), int(parsed_k[1]), str(parsed_k[2]))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    continue
+                if val.get("u"):
+                    self._tail_frozen_unchanged[fkey] = None
+                    self._tail_persist_order[fkey] = True
+                elif isinstance(val.get("v"), dict):
+                    self._tail_frozen[fkey] = val["v"]
+                    self._tail_persist_order[fkey] = False
+        parts_raw = raw.get("parts")
+        if isinstance(parts_raw, dict):
+            for k_str, val in parts_raw.items():
+                if not isinstance(k_str, str) or not isinstance(val, dict):
+                    continue
+                try:
+                    parsed_k = json.loads(k_str)
+                    if not isinstance(parsed_k, list) or len(parsed_k) != 3:
+                        continue
+                    pfkey = (str(parsed_k[0]), int(parsed_k[1]), str(parsed_k[2]))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    continue
+                if val.get("u"):
+                    self._parts_tail_frozen_unchanged[pfkey] = None
+                    self._parts_persist_order[pfkey] = True
+                elif isinstance(val.get("v"), dict):
+                    self._parts_tail_frozen[pfkey] = val["v"]
+                    self._parts_persist_order[pfkey] = False
+
+    def _save_tail_frozen(self) -> None:
+        if self.tail_store_path is None:
+            return
+        try:
+            while len(self._tail_persist_order) > self.tail_store_max_entries:
+                old_k, _ = self._tail_persist_order.popitem(last=False)
+                self._tail_frozen_unchanged.pop(old_k, None)
+            while len(self._parts_persist_order) > self.tail_store_max_entries:
+                old_pk, _ = self._parts_persist_order.popitem(last=False)
+                self._parts_tail_frozen_unchanged.pop(old_pk, None)
+            tail_out: dict[str, Any] = {}
+            for fkey, is_unch in self._tail_persist_order.items():
+                k_str = json.dumps([fkey[0], fkey[1], fkey[2]], ensure_ascii=False, separators=(",", ":"))
+                if is_unch:
+                    tail_out[k_str] = {"u": 1}
+                else:
+                    val = self._tail_frozen.get(fkey)
+                    if isinstance(val, dict):
+                        tail_out[k_str] = {"v": val}
+            parts_out: dict[str, Any] = {}
+            for pfkey, is_unch in self._parts_persist_order.items():
+                k_str = json.dumps([pfkey[0], pfkey[1], pfkey[2]], ensure_ascii=False, separators=(",", ":"))
+                if is_unch:
+                    parts_out[k_str] = {"u": 1}
+                else:
+                    val = self._parts_tail_frozen.get(pfkey)
+                    if isinstance(val, dict):
+                        parts_out[k_str] = {"v": val}
+            self.tail_store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.tail_store_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"tail": tail_out, "parts": parts_out}, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            tmp.replace(self.tail_store_path)
+        except OSError:
+            pass
 
     def _rewrite(
         self,
@@ -880,8 +973,15 @@ class PrefixRewriter:
             fkey = (tail_scope, idx, chain_hashes[idx - eff_start])
             frozen_msg = self._tail_frozen.get(fkey)
             if frozen_msg is None:
-                break
+                if fkey in self._tail_frozen_unchanged:
+                    frozen_msg = out_contents[idx]
+                    self._tail_frozen[fkey] = frozen_msg
+                    self._tail_frozen_unchanged.move_to_end(fkey)
+                else:
+                    break
             self._tail_frozen.move_to_end(fkey)
+            if fkey in self._tail_persist_order:
+                self._tail_persist_order.move_to_end(fkey)
             if frozen_msg != out_contents[idx]:
                 if work is None:
                     work = list(out_contents)
@@ -915,12 +1015,27 @@ class PrefixRewriter:
 
             if not pruned_skills and len(cur) == n:
                 freeze_end = max(first_unfrozen, n - 1) if self.tail_eager_min_chars > 0 else n
+                added_tail = False
                 for idx in range(first_unfrozen, freeze_end):
                     fkey = (tail_scope, idx, chain_hashes[idx - eff_start])
+                    is_unchanged = cur[idx] == out_contents[idx]
+                    if self._tail_persist_order.get(fkey) is not is_unchanged or fkey not in self._tail_frozen:
+                        added_tail = True
                     self._tail_frozen[fkey] = cur[idx]
                     self._tail_frozen.move_to_end(fkey)
+                    if is_unchanged:
+                        self._tail_frozen_unchanged[fkey] = None
+                        self._tail_frozen_unchanged.move_to_end(fkey)
+                    else:
+                        self._tail_frozen_unchanged.pop(fkey, None)
+                    self._tail_persist_order[fkey] = is_unchanged
+                    self._tail_persist_order.move_to_end(fkey)
                 while len(self._tail_frozen) > 4096:
-                    self._tail_frozen.popitem(last=False)
+                    evicted_k, _ = self._tail_frozen.popitem(last=False)
+                    self._tail_frozen_unchanged.pop(evicted_k, None)
+                    self._tail_persist_order.pop(evicted_k, None)
+                if added_tail and self.tail_store_path is not None:
+                    self._save_tail_frozen()
 
         th_saved = max(0, th_raw - th_out) if th_rewritten else 0
         return cur, tail_rewritten, tail_raw, tail_out_chars, th_rewritten, th_saved
@@ -982,8 +1097,15 @@ class PrefixRewriter:
                 pfkey = (parts_scope, p_i, part_chain_hashes[p_i - part_start])
                 frozen_part = self._parts_tail_frozen.get(pfkey)
                 if frozen_part is None:
-                    break
+                    if pfkey in self._parts_tail_frozen_unchanged:
+                        frozen_part = last_parts[p_i]
+                        self._parts_tail_frozen[pfkey] = frozen_part
+                        self._parts_tail_frozen_unchanged.move_to_end(pfkey)
+                    else:
+                        break
                 self._parts_tail_frozen.move_to_end(pfkey)
+                if pfkey in self._parts_persist_order:
+                    self._parts_persist_order.move_to_end(pfkey)
                 if frozen_part != last_parts[p_i]:
                     if new_parts is None:
                         new_parts = list(last_parts)
@@ -1262,12 +1384,27 @@ class PrefixRewriter:
 
         final_parts = new_parts if new_parts is not None else last_parts
         if self.tail_eager_min_chars <= 0 and first_unfrozen_part < len(final_parts):
+            added_parts = False
             for p_i in range(first_unfrozen_part, len(final_parts)):
                 pfkey = (parts_scope, p_i, part_chain_hashes[p_i - part_start])
+                is_unchanged = final_parts[p_i] == last_parts[p_i]
+                if self._parts_persist_order.get(pfkey) is not is_unchanged or pfkey not in self._parts_tail_frozen:
+                    added_parts = True
                 self._parts_tail_frozen[pfkey] = final_parts[p_i]
                 self._parts_tail_frozen.move_to_end(pfkey)
+                if is_unchanged:
+                    self._parts_tail_frozen_unchanged[pfkey] = None
+                    self._parts_tail_frozen_unchanged.move_to_end(pfkey)
+                else:
+                    self._parts_tail_frozen_unchanged.pop(pfkey, None)
+                self._parts_persist_order[pfkey] = is_unchanged
+                self._parts_persist_order.move_to_end(pfkey)
             while len(self._parts_tail_frozen) > 2048:
-                self._parts_tail_frozen.popitem(last=False)
+                evicted_pk, _ = self._parts_tail_frozen.popitem(last=False)
+                self._parts_tail_frozen_unchanged.pop(evicted_pk, None)
+                self._parts_persist_order.pop(evicted_pk, None)
+            if added_parts and self.tail_store_path is not None:
+                self._save_tail_frozen()
 
         if new_parts is None:
             return rewritten, False, 0, 0

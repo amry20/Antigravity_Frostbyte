@@ -5541,6 +5541,200 @@ class TestSmartCollab(unittest.TestCase):
             b2 = _run_prompt(new_audit)
             self.assertEqual(b2["primary_goal"], " ".join(new_audit.split())[:280])
 
+    def test_stale_last_exec_summary_cleared_and_guarded_in_brief(self) -> None:
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            sid = "conv-stale-lex"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "primary_goal": "fix old bug",
+                    "goal_summary": "fix old bug",
+                    "modified_files": ["old_file.py"],
+                    "last_exec_summary": {
+                        "goal": "fix old bug",
+                        "files_changed": ["old_file.py"],
+                        "diff_hash": "abc123",
+                        "review_triggered": False,
+                    },
+                },
+                base_dir=cdir,
+            )
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=rdir,
+            )
+
+            # pack_collab_brief must omit Last Exec Summary when goal mismatches
+            collab_blackboard.update_blackboard(
+                sid,
+                {"primary_goal": "audit live server only", "goal_summary": "audit live server only"},
+                base_dir=cdir,
+            )
+            brief = smart_router.pack_collab_brief(
+                session_key=sid,
+                include_logs=True,
+                collab_dir=cdir,
+                relay_dir=rdir,
+            )
+            self.assertNotIn("old_file.py", brief)
+            self.assertNotIn("Last Exec Summary:", brief)
+
+            # hook must clear last_exec_summary & modified_files on negative edit constraint ("jangan edit file dulu")
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "primary_goal": "fix old bug",
+                    "goal_summary": "fix old bug",
+                    "modified_files": ["old_file.py"],
+                    "last_exec_summary": {"goal": "fix old bug", "files_changed": ["old_file.py"], "diff_hash": "abc123"},
+                },
+                base_dir=cdir,
+            )
+            payload = {
+                "hookEventName": "PreInvocation",
+                "conversationId": sid,
+                "lastUserInput": "jangan edit file dulu",
+                "workspacePath": str(base),
+                "invocationNum": 0,
+            }
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "reason": "test",
+                "requires_post_review": False,
+                "router_ms": 5,
+            }
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": "", "FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
+                patch.object(smart_router, "compute_git_diff_hash", return_value=""),
+            ):
+                hook.handle_pre_invocation(payload, config=Config(data_dir=base), relay_base_dir=rdir)
+            b_after = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b_after.get("last_exec_summary"), {})
+            self.assertEqual(b_after.get("modified_files"), [])
+
+    def test_plan_job_need_context_exhaustion_locks_gate(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            sid = "plan-needsctx-lock"
+            needs = "NEEDS_CONTEXT: src/frostbyte/mitm_pipeline.py:760-860"
+            task = {
+                "task_id": "task_aaaaaaaaaaaa",
+                "status": "completed",
+                "conversation_id": "c1",
+                "request_id": "r1",
+                "response_id": "rc1",
+                "model_display": "MODE_CATEGORY_FAST",
+                "display_text": needs,
+                "text": needs,
+            }
+            with patch.object(smart_router, "_wait_until_terminal", return_value=task):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": sid,
+                        "purpose": "plan",
+                        "prompt": "fix things",
+                        "task_id": "task_aaaaaaaaaaaa",
+                        "max_hops": 1,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board["plan_negotiation_round"], 1)
+            self.assertEqual(board["plan_consensus"], "none")
+            self.assertEqual(board["helper_plan_vote"], "pending")
+            self.assertEqual(board["reviewer_plan_vote"], "pending")
+            self.assertEqual(board["executor_plan_vote"], "pending")
+            self.assertEqual(board["last_audit_plan"], {})
+            note = collab_blackboard.pop_next_advisory_note(sid, base_dir=cdir)
+            self.assertIsNotNone(note)
+            self.assertIn("Plan Incomplete", note["text"])
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}):
+                deny = hook._check_collab_write_lock(sid)
+            self.assertIsNotNone(deny)
+            self.assertEqual(deny["decision"], "deny")
+
+    def test_plan_job_dynamic_hops_extends_within_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            (tp / "src").mkdir()
+            (tp / "src" / "a.py").write_text("print(1)\n", encoding="utf-8")
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            sid = "plan-dyn-hops"
+            t1 = {
+                "task_id": "task_aaaaaaaaaaaa",
+                "status": "completed",
+                "conversation_id": "c1",
+                "request_id": "r1",
+                "response_id": "rc1",
+                "model_display": "MODE_CATEGORY_FAST",
+                "display_text": "NEEDS_CONTEXT: src/a.py:1-5",
+                "text": "NEEDS_CONTEXT: src/a.py:1-5",
+            }
+            t2 = {
+                "task_id": "task_bbbbbbbbbbbb",
+                "status": "completed",
+                "conversation_id": "c1",
+                "request_id": "r2",
+                "response_id": "rc2",
+                "model_display": "MODE_CATEGORY_FAST",
+                "display_text": "FIX_PLAN: patch src/a.py | Verify: pytest -q",
+                "text": "FIX_PLAN: patch src/a.py | Verify: pytest -q",
+            }
+            with patch.object(smart_router, "_wait_until_terminal", side_effect=[t1, t2]), patch.object(
+                web_relay_client,
+                "start_background_turn",
+                return_value={"task_id": "task_bbbbbbbbbbbb", "status": "running"},
+            ) as m_start, patch.object(
+                smart_router,
+                "resolve_needs_context_with_helper",
+                return_value=("### File: src/a.py\nprint(1)", ["src/a.py"], ["src/a.py:1-5"], False),
+            ) as m_ctx:
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": sid,
+                        "purpose": "plan",
+                        "prompt": "fix a.py",
+                        "task_id": "task_aaaaaaaaaaaa",
+                        "max_hops": 1,
+                        "max_hops_cap": 3,
+                        "dynamic_max_hops": True,
+                        "timeout": 30,
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                        "cwd": str(tp),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hops_used"], 2)
+            self.assertEqual(m_start.call_count, 1)
+            self.assertEqual(m_ctx.call_count, 1)
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board["plan_negotiation_round"], 1)
+            self.assertEqual(board["reviewer_plan_vote"], "agree")
+            self.assertEqual(board["helper_plan_vote"], "agree")
+            self.assertEqual(board["executor_plan_vote"], "pending")
+            self.assertEqual(board["plan_consensus"], "negotiating")
+            self.assertTrue(board["plan_hash"])
+
 
 if __name__ == "__main__":
     unittest.main()
