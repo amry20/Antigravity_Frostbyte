@@ -99,10 +99,10 @@ _NEEDS_CONTEXT_REPLY_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_HINT_RE = re.compile(
-    r"([A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|c|h|cpp|hpp|go|rs|java|kt|json|ya?ml|toml|md|sh|ps1|html|css)(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*))?)\b"
+    r"([A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|c|h|cpp|hpp|go|rs|java|kt|json|ya?ml|toml|md|sh|ps1|html|css)(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.-]*))?)\b"
 )
 _PATH_WITH_SLASH_RE = re.compile(
-    r"(?:^|[\s,`\"'(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*))?)(?=$|[\s,`\"'),;:])"
+    r"(?:^|[\s,`\"'(])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?(?::(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.-]*))?)(?=$|[\s,`\"'),;:])"
 )
 _TRUNCATION_COMPLAINT_RE = re.compile(
     r"(?:truncated|omitted|cut\s*off|terpotong|did\s+not\s+expand\s+NEEDS_CONTEXT)",
@@ -572,7 +572,7 @@ def _split_path_spec(raw: str) -> tuple[str, str]:
     idx = s.rfind(":")
     if idx >= 2:
         cand_spec = s[idx + 1 :].strip()
-        if re.fullmatch(r"(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.]*)", cand_spec):
+        if re.fullmatch(r"(?:\d+(?:-\d+)?|[A-Za-z_][A-Za-z0-9_.-]*)", cand_spec):
             return s[:idx].strip(), cand_spec
     return s, ""
 
@@ -1332,6 +1332,25 @@ def resolve_needs_context_with_helper(
             for dn in diff_names:
                 if dn not in files_added:
                     files_added.append(dn)
+
+    if ctx_block and eff_hints:
+        delivered = {str(f).replace("\\", "/").lower() for f in files_added}
+        missing: list[str] = []
+        for h in eff_hints:
+            base, _spec = _split_path_spec(str(h))
+            norm = base.replace("\\", "/").lower().lstrip("./")
+            if not norm:
+                continue
+            if norm in delivered or any(d == norm or d.endswith("/" + norm) for d in delivered):
+                continue
+            missing.append(str(h))
+        if missing:
+            ctx_block = (
+                ctx_block
+                + "\n\n[frostbyte: requested target(s) not yet delivered (max_files/budget): "
+                + ", ".join(missing[:8])
+                + ". Re-request with NEEDS_CONTEXT: path:start-end for the remaining slice]"
+            )
 
     return ctx_block, files_added, eff_hints, resolved_by_helper
 
@@ -2543,7 +2562,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
 
     debate_flag = job.get("debate_enabled")
     use_debate = debate_engine.debate_enabled() if debate_flag is None else bool(debate_flag)
-    if purpose == "plan" and use_debate:
+    if purpose in ("plan", "hybrid_pack") and use_debate:
         cur_b = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
         if prompt and not str(cur_b.get("goal_summary") or "").strip():
             collab_blackboard.update_blackboard(
@@ -2566,6 +2585,19 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             max_steps=job.get("max_hops_cap") or job.get("max_hops"),
             base_dir=collab_dir,
         )
+        if purpose == "hybrid_pack":
+            # hybrid_pack is Q&A/roundtable analysis, not a pre-execution write-lock gate.
+            final_board = collab_blackboard.update_blackboard(
+                session_key,
+                {
+                    "plan_consensus": "none",
+                    "plan_negotiation_round": 0,
+                    "helper_plan_vote": "pending",
+                    "reviewer_plan_vote": "pending",
+                    "executor_plan_vote": "pending",
+                },
+                base_dir=collab_dir,
+            )
         collab_blackboard.clear_pending_web_task(
             session_key,
             task_id=str(job.get("task_id") or ""),
@@ -2576,7 +2608,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             collab_blackboard.add_advisory_note(
                 session_key,
                 source="web_relay",
-                purpose="plan",
+                purpose=purpose,
                 model=model,
                 task_id=str(job.get("task_id") or ""),
                 text=packet_txt,
@@ -2712,7 +2744,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     break
                 if time.monotonic() >= loop_deadline - 15.0:
                     break
-            if purpose == "plan":
+            if purpose in ("plan", "hybrid_pack"):
                 ctx_max_files, ctx_file_bytes, ctx_total_bytes = 6, 8192, 24576
             elif purpose in ("post_fix_review", "mid_task_check"):
                 ctx_max_files, ctx_file_bytes, ctx_total_bytes = 4, 10240, 20480
@@ -3313,8 +3345,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 root_updates: dict[str, Any] = {
                     "collab_done": True,
                     "hops_used": hops_used,
-                    "next_task_id": task_id,
                 }
+                if task_id and task_id != root_task_id:
+                    root_updates["next_task_id"] = task_id
                 if task_id != root_task_id:
                     root_updates.update(
                         {

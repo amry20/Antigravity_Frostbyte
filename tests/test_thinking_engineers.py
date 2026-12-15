@@ -410,10 +410,21 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
             "helper",
         )
-        board["debate_actor_stance"]["helper"] = "verify"
+        board["helper_plan_vote"] = "agree"
         self.assertEqual(
             debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
             "main",
+        )
+        # Non-web_relay proposer triggers CHALLENGER turn for web_relay.
+        board_cc = {
+            "plan_consensus": "negotiating",
+            "plan_debate_log": [{"actor": "main", "stance": "propose", "note": "alt plan"}],
+            "debate_actor_stance": {"main": "propose"},
+            "plan_open_objections": [],
+        }
+        self.assertEqual(
+            debate_engine.select_next_actor(board_cc, available_actors={"web_relay", "helper", "main"}),
+            "web_relay",
         )
         board["plan_open_objections"] = [
             {"id": "obj-002", "severity": "blocker", "status": "open", "raised_by": "helper"}
@@ -452,7 +463,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
 
             def run_turn(self, prompt, *, actor="", packet=None):
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="helper", turn=_turn(actor="helper", stance="verify")
+                    ok=True, provider="helper", turn=_turn(actor="helper", stance="accept")
                 )
 
         res = smart_router.run_collab_job(
@@ -471,6 +482,59 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["debate_status"], "waiting_main")
+        self.assertEqual(res["board"]["helper_plan_vote"], "agree")
+        self.assertEqual(res["board"]["reviewer_plan_vote"], "agree")
+
+    def test_run_collab_job_hybrid_pack_wires_debate_without_write_lock(self) -> None:
+        from frostbyte import collab_blackboard as cb, smart_router
+
+        class FakeWebProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                )
+
+        class FakeHelperProvider:
+            name = "helper"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="helper", turn=_turn(actor="helper", stance="accept")
+                )
+
+        res = smart_router.run_collab_job(
+            {
+                "session_key": f"{self.sid}-hybrid",
+                "purpose": "hybrid_pack",
+                "prompt": "Analyze architecture options",
+                "collab_dir": str(self.cdir),
+                "relay_dir": str(self.rdir),
+                "debate_providers": {"web_relay": FakeWebProvider(), "helper": FakeHelperProvider()},
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["purpose"], "hybrid_pack")
+        self.assertEqual(res["debate_status"], "waiting_main")
+        # hybrid_pack must NOT activate the pre-execution file write-lock.
+        b = cb.load_blackboard(f"{self.sid}-hybrid", base_dir=self.cdir)
+        self.assertEqual(b["plan_consensus"], "none")
+        self.assertEqual(b["plan_negotiation_round"], 0)
+        self.assertTrue(len(b["plan_debate_log"]) >= 2)
+
+    def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
+        from frostbyte import web_relay_client
+
+        with patch.object(web_relay_client, "_get_relay_lock", side_effect=TimeoutError("locked")):
+            with self.assertRaises(TimeoutError) as ctx:
+                web_relay_client.stream_gemini_turn(
+                    prompt="hi",
+                    relay_id="ws_busy",
+                    timeout=60,
+                    base_dir=self.rdir,
+                )
+        self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
         self.assertEqual(res["board"]["debate_actor_stance"].get("helper"), "verify")
         self.assertEqual(res["board"]["reviewer_plan_vote"], "agree")
 
@@ -505,6 +569,174 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["debate_status"], "waiting_main")
+
+    def test_run_collab_job_hybrid_pack_wires_debate_without_write_lock(self) -> None:
+        from frostbyte import collab_blackboard as cb, smart_router
+
+        class FakeWebProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                )
+
+        class FakeHelperProvider:
+            name = "helper"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="helper", turn=_turn(actor="helper", stance="accept")
+                )
+
+        res = smart_router.run_collab_job(
+            {
+                "session_key": f"{self.sid}-hybrid",
+                "purpose": "hybrid_pack",
+                "prompt": "Analyze architecture options",
+                "collab_dir": str(self.cdir),
+                "relay_dir": str(self.rdir),
+                "debate_providers": {"web_relay": FakeWebProvider(), "helper": FakeHelperProvider()},
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["purpose"], "hybrid_pack")
+        self.assertEqual(res["debate_status"], "waiting_main")
+        # hybrid_pack must NOT activate the pre-execution file write-lock.
+        b = cb.load_blackboard(f"{self.sid}-hybrid", base_dir=self.cdir)
+        self.assertEqual(b["plan_consensus"], "none")
+        self.assertEqual(b["plan_negotiation_round"], 0)
+        self.assertTrue(len(b["plan_debate_log"]) >= 2)
+
+    def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
+        from frostbyte import web_relay_client
+
+        with patch.object(web_relay_client, "_get_relay_lock", side_effect=TimeoutError("locked")):
+            with self.assertRaises(TimeoutError) as ctx:
+                web_relay_client.stream_gemini_turn(
+                    prompt="hi",
+                    relay_id="ws_busy",
+                    timeout=60,
+                    base_dir=self.rdir,
+                )
+        self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
+
+
+class AuditAnomalyFixTests(unittest.TestCase):
+    def test_hyphenated_symbol_spec_preserved(self) -> None:
+        from frostbyte import smart_router as sr
+
+        self.assertEqual(
+            sr._split_path_spec("src/frostbyte/cli.py:plan-vote"),
+            ("src/frostbyte/cli.py", "plan-vote"),
+        )
+        hints = sr._extract_file_hints(
+            "NEEDS_CONTEXT: src/frostbyte/cli.py:plan-vote", None, allow_bare_dirs=True
+        )
+        self.assertIn("src/frostbyte/cli.py:plan-vote", hints)
+        self.assertNotIn("src/frostbyte/cli.py", hints)
+
+    def test_symbol_query_resolves_to_real_symbol_not_guessed_range(self) -> None:
+        from frostbyte import smart_router as sr
+
+        repo_root = Path(__file__).resolve().parents[1]
+        block, files, _ = sr.pack_local_context(
+            "",
+            ["src/frostbyte/smart_router.py:run_collab_job"],
+            cwd=repo_root,
+            max_files=1,
+            max_file_bytes=4096,
+            max_total_bytes=8192,
+            allow_bare_dirs=True,
+        )
+        self.assertIn("smart_router.py", files[0])
+        self.assertIn("def run_collab_job", block)
+        self.assertNotIn("def call_helper_llm_json", block)
+
+    def test_omitted_targets_get_explicit_notice(self) -> None:
+        from frostbyte import smart_router as sr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+            (root / "b.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+            needs = "NEEDS_CONTEXT: a.py:1-2\nNEEDS_CONTEXT: b.py:1-2"
+            block, files, _hints, _helper = sr.resolve_needs_context_with_helper(
+                needs,
+                None,
+                cwd=root,
+                mitm_dir=None,
+                max_files=1,
+                max_file_bytes=1024,
+                max_total_bytes=2048,
+            )
+        self.assertTrue(files)
+        self.assertIn("not yet delivered", block)
+        self.assertIn("b.py:1-2", block)
+
+    def test_hook_injects_debate_packet_when_waiting_main(self) -> None:
+        import os
+        from frostbyte import hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "web_relay"
+            sid = "hook-wait-main"
+            prompt = "lanjutkan perbaikan"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": prompt,
+                    "primary_goal": prompt,
+                    "debate_status": "waiting_main",
+                    "debate_waiting_for": "main",
+                    "plan_hash": "h1",
+                    "plan_open_objections": [
+                        {"id": "obj-001", "severity": "blocker", "claim": "c", "status": "open"}
+                    ],
+                },
+                base_dir=cdir,
+            )
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "requires_post_review": False,
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                },
+                clear=False,
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                smart_router, "compute_git_diff_hash", return_value=""
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": prompt,
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                    relay_base_dir=rdir,
+                )
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("FrostByte Debate Packet", msg)
+        self.assertIn("Main IDE Turn", msg)
+        self.assertIn("--response-to obj-001", msg)
 
 
 if __name__ == "__main__":

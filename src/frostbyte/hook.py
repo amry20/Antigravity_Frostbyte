@@ -2743,6 +2743,16 @@ def handle_pre_invocation(
                     board_patch["approved_plan_hash"] = ""
                     board_patch["plan_objection_note"] = ""
                     board_patch["plan_debate_log"] = []
+                    board_patch["debate_status"] = "idle"
+                    board_patch["debate_waiting_for"] = ""
+                    board_patch["plan_open_objections"] = []
+                    board_patch["debate_budget"] = {}
+                    board_patch["debate_progress"] = ""
+                    board_patch["debate_progress_history"] = []
+                    board_patch["debate_actor_stance"] = {}
+                    board_patch["debate_verification"] = {}
+                    board_patch["debate_last_error"] = ""
+                    board_patch["debate_outcome_reason"] = ""
             collab_blackboard.update_blackboard(
                 rid,
                 board_patch,
@@ -2799,6 +2809,50 @@ def handle_pre_invocation(
                     ]
                 }
             return {}
+
+        try:
+            _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+        except Exception:
+            _debate_board = None
+        if (
+            route == "tools"
+            and isinstance(_debate_board, dict)
+            and str(_debate_board.get("debate_status") or "").strip().lower() == "waiting_main"
+        ):
+            packet_txt = collab_blackboard.format_debate_packet(_debate_board)
+            open_ids = [
+                str(o.get("id") or "")
+                for o in (_debate_board.get("plan_open_objections") or [])
+                if isinstance(o, dict)
+                and str(o.get("severity") or "") in ("blocker", "major")
+                and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+            ]
+            resp_flags = " ".join(f"--response-to {oid}" for oid in open_ids if oid)
+            msg = (
+                f"[FrostByte Debate Packet | Main IDE Turn | fb_sid={rid}]\n"
+                "You are the Main IDE actor in the Thinking Engineers debate. Verify claims against the local repo/tests "
+                "before answering. Do NOT edit files until plan_consensus=approved.\n"
+                f"{packet_txt}\n"
+                "Respond with your stance via CLI:\n"
+                f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" {resp_flags}` "
+                "(accept requires --response-to for every open blocker/major objection)\n"
+                f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --reason \"...\"`\n"
+            )
+            _log_route(
+                route,
+                reason,
+                target_model,
+                True,
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                helper_error=helper_err,
+                web_model=target_model,
+                outcome="debate_waiting_main",
+                router_ms=router_ms,
+                relay_target=target_rid,
+            )
+            return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
         if route == "tools":
             det_res = (

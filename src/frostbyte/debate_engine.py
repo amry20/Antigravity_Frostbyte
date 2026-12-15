@@ -87,19 +87,33 @@ def select_next_actor(
     # No proposal yet → Web Relay proposer.
     if not log and plan_cons in ("none", ""):
         return "web_relay"
-    # Open blocker/major objections → route to the actor that needs to respond/revise.
+    # Open blocker/major objections -> route to the actor that needs to respond/revise.
     open_blockers = _open_blockers(board)
     if open_blockers:
         raised_by = str(open_blockers[-1].get("raised_by") or "").strip().lower()
         if raised_by == "web_relay":
-            if helper_avail and str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
+            if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
                 return "helper"
             return "main"
         return "web_relay"
+    # If a non-web_relay actor proposed/revised last, give web_relay a CHALLENGER turn before helper/main.
+    last_proposer = ""
+    for item in reversed(log):
+        if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
+            last_proposer = str(item.get("actor") or item.get("role") or "").strip().lower()
+            if last_proposer == "reviewer":
+                last_proposer = "web_relay"
+            break
+    if (
+        last_proposer
+        and last_proposer != "web_relay"
+        and str(stances.get("web_relay") or "").strip().lower() not in ("accept", "counter", "reject")
+    ):
+        return "web_relay"
     # Helper fact-check BEFORE Main sign-off when helper is available.
-    if helper_avail and str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
+    if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
         return "helper"
-    # Plan present, no objections, main hasn't accepted → Main gets the floor.
+    # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
     return "main"
@@ -140,8 +154,9 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     role_line = {
         "web_relay": web_role_line,
         "helper": (
-            "You are the Helper actor (Context Broker/Fact Checker). Verdict: verify factual claims against the "
-            "repo/test described above, return evidence with verified=true/false, or object with evidence."
+            "You are the Helper actor (Context Broker/Fact Checker). Verify factual claims against the "
+            "repo/test described above, return evidence with verified=true/false, and emit stance='accept' "
+            "when claims check out without blockers (or stance='counter' with objections[] and evidence if a claim fails)."
         ),
         "main": (
             "You are the Main IDE actor (Lead Engineer). Provide independent reasoning + evidence, respond to every "

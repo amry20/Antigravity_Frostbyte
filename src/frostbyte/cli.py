@@ -615,6 +615,12 @@ def main(argv: list[str] | None = None) -> int:
                 use_debate = debate_engine.debate_enabled() or (
                     str(b.get("debate_status") or "").strip().lower() not in ("", "idle")
                 )
+                reneg_model, reneg_effort = smart_router.pick_smart_web_model(
+                    obj_txt,
+                    preferred_model="auto",
+                    state=web_relay_store.load_state(),
+                    purpose="plan",
+                )
                 reneg_job = {
                     "session_key": args.sid,
                     "purpose": "plan",
@@ -625,8 +631,8 @@ def main(argv: list[str] | None = None) -> int:
                         f"{debate_sec}\n\n"
                         "Revise the FIX_PLAN to address this objection so Helper, Reviewer, and Executor can all agree."
                     ),
-                    "model": "fast",
-                    "effort": "low",
+                    "model": reneg_model,
+                    "effort": reneg_effort,
                     "relay_id": rid_ws,
                     "max_hops": 4,
                     "max_hops_cap": 8,

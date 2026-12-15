@@ -1995,34 +1995,37 @@ def stream_gemini_turn(
 ) -> dict[str, Any]:
     """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
     deadline = time.monotonic() + max(15.0, float(timeout))
-    lock_wait = max(45.0, float(timeout) + 20.0)
-    with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
-        return _stream_gemini_turn_unlocked(
-            prompt=prompt,
-            state=state,
-            cookie_str=cookie_str,
-            model=model,
-            mode_id=mode_id,
-            effort=effort,
-            conversation_id=conversation_id,
-            parent_request_id=parent_request_id,
-            parent_response_id=parent_response_id,
-            relay_id=relay_id,
-            dm=dm,
-            timeout=timeout,
-            allow_unauth=allow_unauth,
-            on_frame=on_frame,
-            cancel_event=cancel_event,
-            account_id=account_id,
-            base_dir=base_dir,
-            workspace_path=workspace_path,
-            max_turns=max_turns,
-            max_chars=max_chars,
-            cdp_max_uses=cdp_max_uses,
-            _allow_canned_fallback=_allow_canned_fallback,
-            _force_cdp_check=_force_cdp_check,
-            _deadline=deadline,
-        )
+    lock_wait = min(25.0, max(5.0, float(timeout) * 0.35))
+    try:
+        with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
+            return _stream_gemini_turn_unlocked(
+                prompt=prompt,
+                state=state,
+                cookie_str=cookie_str,
+                model=model,
+                mode_id=mode_id,
+                effort=effort,
+                conversation_id=conversation_id,
+                parent_request_id=parent_request_id,
+                parent_response_id=parent_response_id,
+                relay_id=relay_id,
+                dm=dm,
+                timeout=timeout,
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+                account_id=account_id,
+                base_dir=base_dir,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                cdp_max_uses=cdp_max_uses,
+                _allow_canned_fallback=_allow_canned_fallback,
+                _force_cdp_check=_force_cdp_check,
+                _deadline=deadline,
+            )
+    except TimeoutError as exc:
+        raise TimeoutError(f"relay_lock_busy:{relay_id}:waited_{int(lock_wait)}s ({exc})") from exc
 
 
 def _stream_gemini_turn_unlocked(
@@ -2498,7 +2501,7 @@ def _stream_gemini_turn_unlocked(
         and not timed_out
         and not context_limit_hit
         and _allow_canned_fallback
-        and _rem_timeout(0) >= 20
+        and _rem_timeout(0) >= (35 if canned_err else 20)
     ):
         if cur_mode_cat != "MODE_CATEGORY_AUTO" and http_status not in ("401", "403"):
             return _stream_gemini_turn_unlocked(

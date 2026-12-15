@@ -654,6 +654,7 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": "sess-audit-1",
                         "purpose": "hybrid_pack",
+                        "debate_enabled": False,
                         "prompt": "Audit perubahan kode terakhir",
                         "model": "pro",
                         "max_hops": 2,
@@ -713,6 +714,7 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": "sess-sup-fail",
                         "purpose": "hybrid_pack",
+                        "debate_enabled": False,
                         "prompt": "Audit diff",
                         "model": "pro",
                         "suppress_advisory": True,
@@ -1905,6 +1907,7 @@ class TestSmartCollab(unittest.TestCase):
                     {
                         "session_key": "sess-mh",
                         "purpose": "hybrid_pack",
+                        "debate_enabled": False,
                         "prompt": "apa ada yang salah di project ini",
                         "model": "pro",
                         "relay_id": "r1",
