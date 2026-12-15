@@ -545,6 +545,10 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
         plan_cons = collab_blackboard.compute_plan_consensus(board)
         plan_round = int(board.get("plan_negotiation_round") or 0)
+        if plan_cons == "approved":
+            # Approved pre-execution plan opens the write-lock. A still-running read-only
+            # Web Relay audit/QA task must not re-block the executor from applying the fix.
+            return None
         if (plan_round >= 1 or plan_cons != "none") and not collab_blackboard.is_plan_approved(board):
             pending_roles = [
                 r

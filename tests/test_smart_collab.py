@@ -4664,6 +4664,40 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(b6["plan_consensus"], "rejected")
                 self.assertEqual(b6["plan_objection_note"], "missing verify cmd")
 
+    def test_approved_plan_not_reblocked_by_running_web_task(self) -> None:
+        import os
+        import time
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "plan-approved-audit"
+            h = collab_blackboard.compute_plan_hash("FIX_PLAN: server_alpn fix")
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="agree",
+                executor_vote="agree",
+                negotiation_round=1,
+                plan_hash=h,
+                base_dir=cdir,
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "pending_web_task": {
+                        "task_id": "prespin_pending",
+                        "purpose": "plan",
+                        "status": "running",
+                        "created_at": time.time(),
+                    },
+                    "last_route": "web_relay",
+                },
+                base_dir=cdir,
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}):
+                self.assertIsNone(hook._check_collab_write_lock(sid))
+
     def test_pre_execution_no_override_when_rejected(self) -> None:
         import os
         from frostbyte import cli as fb_cli, hook

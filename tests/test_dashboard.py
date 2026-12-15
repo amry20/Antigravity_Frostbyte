@@ -603,13 +603,15 @@ class TestDashboard(unittest.TestCase):
                 {"ts": "2026-12-11T15:15:34Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 630, "prompt_tokens": 72_000, "cached_tokens": 0},
                 # Turn 5: 5s later recovers again
                 {"ts": "2026-12-11T15:15:39Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 632, "prompt_tokens": 73_000, "cached_tokens": 70_000},
-                # Turn 6: 300s idle (>= 240s) but partial cached_tokens > 0 -> real partial cache_drop
+                # Turn 6: 300s idle (>= 240s) + partial cached_tokens > 0 (no explicit drop_reason) -> partial ttl_expired, NOT cache_drop
                 {"ts": "2026-12-11T15:20:39Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 634, "prompt_tokens": 74_000, "cached_tokens": 10_000},
+                # Turn 7: 300s idle (>= 240s) WITH explicit cache_drop_reason -> real cache_drop, NOT ttl_expired
+                {"ts": "2026-12-11T15:25:39Z", "model": "gemini-4-hydrogen", "context_config_hash": "sess1", "messages": 636, "prompt_tokens": 75_000, "cached_tokens": 0, "cache_drop_reason": "system_changed"},
             ]
             (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
             out_u = metrics["mitm"]["output_usage"]
-            self.assertEqual(out_u["ttl_expired_turns"], 1)
+            self.assertEqual(out_u["ttl_expired_turns"], 2)
             self.assertEqual(out_u["cache_drops"], 2)
             by_ts = {r["ts"]: r for r in out_u["recent"] if not r["is_helper"]}
             self.assertTrue(by_ts["2026-12-11T15:15:14Z"]["ttl_expired"])
@@ -617,8 +619,10 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(by_ts["2026-12-11T15:15:14Z"]["idle_sec"], 437.0)
             self.assertFalse(by_ts["2026-12-11T15:15:34Z"]["ttl_expired"])
             self.assertTrue(by_ts["2026-12-11T15:15:34Z"]["cache_drop"])
-            self.assertFalse(by_ts["2026-12-11T15:20:39Z"]["ttl_expired"])
-            self.assertTrue(by_ts["2026-12-11T15:20:39Z"]["cache_drop"])
+            self.assertTrue(by_ts["2026-12-11T15:20:39Z"]["ttl_expired"])
+            self.assertFalse(by_ts["2026-12-11T15:20:39Z"]["cache_drop"])
+            self.assertFalse(by_ts["2026-12-11T15:25:39Z"]["ttl_expired"])
+            self.assertTrue(by_ts["2026-12-11T15:25:39Z"]["cache_drop"])
 
     def test_dashboard_html_renders_ttl_expired_pill(self) -> None:
         from frostbyte.dashboard import render_dashboard_html

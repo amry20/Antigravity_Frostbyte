@@ -627,15 +627,15 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             and effective_prev_cached >= 10_000
             and ct < int(effective_prev_cached * 0.7)
         )
+        drop_reason = str(ev.get("cache_drop_reason") or "").strip()
         ttl_expired = (
             raw_cache_drop
-            and ct == 0
+            and (not drop_reason)
             and idle_sec is not None
             and idle_sec >= CACHE_TTL_IDLE_SECONDS
         )
         cache_drop = raw_cache_drop and (not ttl_expired)
         high_thoughts = th > max(300, cand * 2)
-        drop_reason = str(ev.get("cache_drop_reason") or "").strip()
         seen_pts = seen_main_pts_by_sess.get(sess_id)
         if (
             cache_drop
