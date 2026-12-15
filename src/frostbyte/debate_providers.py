@@ -114,12 +114,16 @@ class WebRelayDebateProvider(DebateProvider):
         model: str = "fast",
         effort: str = "low",
         timeout_sec: int = 180,
+        max_retries: int = 3,
+        retry_intervals: tuple[float, ...] = (1.0, 1.5, 2.0),
     ):
         self.relay_dir = Path(relay_dir) if relay_dir is not None else None
         self.relay_id = relay_id
         self.model = model
         self.effort = effort
         self.timeout_sec = int(timeout_sec)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_intervals = tuple(float(x) for x in retry_intervals) if retry_intervals else (1.0, 1.5, 2.0)
 
     def run_turn(self, prompt: str, *, actor: str = "web_relay", packet: dict[str, Any] | None = None) -> DebateTurnResult:
         import time
@@ -136,48 +140,84 @@ class WebRelayDebateProvider(DebateProvider):
         relay_id = self.relay_id
         if not relay_id and isinstance(packet, dict):
             relay_id = str(packet.get("relay_id") or packet.get("session_key") or "").strip()
-        try:
-            task = web_relay_client.start_background_turn(
-                prompt=prompt,
-                model=self.model,
-                effort=self.effort,
-                relay_id=relay_id,
-                timeout=self.timeout_sec,
-                base_dir=relay_dir,
-            )
-            task_id = str(task.get("task_id") or "")
-            if not task_id:
-                return DebateTurnResult(
-                    ok=False,
-                    provider=self.name,
-                    error="web_relay_no_task_id",
-                    latency_ms=int((time.monotonic() - t0) * 1000),
+
+        max_attempts = 1 + self.max_retries
+        deadline = t0 + max(15.0, float(self.timeout_sec))
+        last_error = "web_relay_failed"
+
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 1.0:
+                    break
+                delay = min(self.retry_intervals[min(attempt - 1, len(self.retry_intervals) - 1)], max(0.0, rem - 1.0))
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    acct_id = web_relay_store.get_active_account_id(relay_dir)
+                    web_relay_client._recover_cdp_session_with_backoff(
+                        account_id=acct_id,
+                        base_dir=relay_dir,
+                        rem_fn=lambda min_s=0: max(int(min_s), int(deadline - time.monotonic())),
+                        max_attempts=1,
+                    )
+                except Exception:
+                    pass
+                if deadline - time.monotonic() <= 1.0:
+                    break
+
+            attempt_timeout = max(5, int(deadline - time.monotonic()))
+            try:
+                task = web_relay_client.start_background_turn(
+                    prompt=prompt,
+                    model=self.model,
+                    effort=self.effort,
+                    relay_id=relay_id,
+                    timeout=attempt_timeout,
+                    base_dir=relay_dir,
                 )
-            done = smart_router._wait_until_terminal(task_id, timeout_s=self.timeout_sec, base_dir=relay_dir)
-        except Exception as exc:
-            return DebateTurnResult(
-                ok=False,
-                provider=self.name,
-                error=f"web_relay_exception:{type(exc).__name__}",
-                latency_ms=int((time.monotonic() - t0) * 1000),
-            )
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        if not isinstance(done, dict):
-            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_missing", latency_ms=latency_ms)
-        status = str(done.get("status") or "")
-        if status != "completed":
-            return DebateTurnResult(
-                ok=False,
-                provider=self.name,
-                error=f"web_relay_{status or 'failed'}",
-                latency_ms=latency_ms,
-            )
-        text = str(done.get("display_text") or done.get("text") or "").strip()
-        if not text:
-            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_empty", latency_ms=latency_ms)
-        if web_relay_client.is_canned_gemini_error_text(text):
-            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_canned_error", latency_ms=latency_ms)
-        return _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
+                task_id = str(task.get("task_id") or "")
+                if not task_id:
+                    last_error = "web_relay_no_task_id"
+                    continue
+                done = smart_router._wait_until_terminal(task_id, timeout_s=attempt_timeout, base_dir=relay_dir)
+            except Exception as exc:
+                last_error = f"web_relay_exception:{type(exc).__name__}"
+                continue
+
+            if not isinstance(done, dict):
+                last_error = "web_relay_missing"
+                continue
+            status = str(done.get("status") or "")
+            if status != "completed":
+                if status == "running" and task_id:
+                    try:
+                        web_relay_client.cancel_task(
+                            task_id,
+                            status="timed_out",
+                            reason="Debate attempt timed out",
+                            base_dir=relay_dir,
+                        )
+                    except Exception:
+                        pass
+                last_error = f"web_relay_{status or 'failed'}"
+                continue
+            text = str(done.get("display_text") or done.get("text") or "").strip()
+            if not text:
+                last_error = "web_relay_empty"
+                continue
+            if web_relay_client.is_canned_gemini_error_text(text):
+                last_error = "web_relay_canned_error"
+                continue
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            return _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
+
+        return DebateTurnResult(
+            ok=False,
+            provider=self.name,
+            error=last_error,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
 
 
 def build_default_providers(

@@ -96,6 +96,15 @@ def select_next_actor(
                 return "helper"
             return "main"
         return "web_relay"
+    # One independent CHALLENGER turn after each Web Relay proposal/revision,
+    # before helper fact-check or Main sign-off (design §5.1 step 2).
+    last_entry = log[-1] if log else None
+    if (
+        isinstance(last_entry, dict)
+        and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer")
+        and str(last_entry.get("stance") or "").strip().lower() in ("propose", "revise")
+    ):
+        return "web_relay"
     # If a non-web_relay actor proposed/revised last, give web_relay a CHALLENGER turn before helper/main.
     last_proposer = ""
     for item in reversed(log):
@@ -168,10 +177,12 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         "Reply ONLY with one JSON object matching schema fb.debate.turn.v1 "
         '{"schema":"fb.debate.turn.v1","actor":"<actor>","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
         '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
-        '"assumptions":["..."],"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
+        '"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
+        '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
         '"verification":{"commands":["..."],"expected":["..."]},"confidence":0.8}.\n'
+        "Every substantive turn (propose/revise/counter/reject/accept) MUST include at least 5 concrete what_if_risks scenarios (edge cases, failures, timeouts, concurrency, or regressions).\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
         f"Current Plan:\n{plan_text}\n\n"

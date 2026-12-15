@@ -598,7 +598,9 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                     f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
                     f"(helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
                     "Verify plan feasibility against the local repo, then run exactly one: "
-                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}` (only if helper=agree, reviewer=agree, and the plan is sound) or "
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\"{hash_arg}` "
+                    "(only if helper=agree, reviewer=agree, and the plan is sound; reasoning must be your own non-empty analysis — "
+                    "a bare agree is rejected as incomplete while a debate is active) or "
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round."
                 ),
             }
@@ -675,8 +677,9 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
             "Do NOT edit files until all three parties agree on this exact plan_hash. Verify the plan against the local repo, then run exactly one:\n"
-            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}{response_args}` "
-            "(accept requires --response-to for every open blocker/major objection, or it is rejected as incomplete)\n"
+            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\"{hash_arg}{response_args}` "
+            "(accept requires non-empty --reasoning with your own analysis, plus --response-to for every open blocker/major objection, "
+            "or it is rejected as incomplete)\n"
             f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
             "Never vote agree merely to open the write lock."
         )
@@ -2879,8 +2882,10 @@ def handle_pre_invocation(
                 f"{packet_txt}\n"
                 "Respond with your stance via CLI:\n"
                 f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" {resp_flags}` "
-                "(accept requires --response-to for every open blocker/major objection)\n"
-                f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --reason \"...\"`\n"
+                "(--reasoning must be your own non-empty analysis of the plan; accept also requires --response-to for every "
+                "open blocker/major objection; a bare agree is rejected as incomplete and the gate stays locked)\n"
+                f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
+                "(cite file:line or test results; your counter triggers the next Web Relay round)\n"
             )
             _log_route(
                 route,
@@ -3430,10 +3435,12 @@ def handle_pre_invocation(
                 if pre_task_id:
                     task_instr = (
                         f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
-                        f"Call `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=10)` directly "
+                        f"Call `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=25)` directly "
                         "(do NOT spawn a `fb-web-relay` subagent and do NOT call `fb_web_chat`); "
-                        "if status is timed_out/failed or display_text is empty after polling, "
-                        "escalate immediately and continue with local tools + Helper without stalling"
+                        "if `status == \"running\"` (multi-hop `NEEDS_CONTEXT` may still be running), "
+                        "poll `fb_web_status` up to 3 times (`wait_seconds=25`); "
+                        "escalate immediately to local tools + Helper ONLY if `status` is `timed_out`/`failed`/`cancelled`, "
+                        "or `status == \"completed\"` with empty `display_text`, or still `running` after 3 polls"
                     )
                 else:
                     task_instr = (

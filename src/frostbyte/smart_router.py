@@ -3344,6 +3344,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
         if root_task_id and web_relay_store.TASK_ID_RE.fullmatch(root_task_id):
+            eff_terminal_status = "failed" if status == "running" else status
             if isinstance(final_task, dict) and (task_id != root_task_id or bool(final_task.get("collab_managed"))):
                 root_updates: dict[str, Any] = {
                     "collab_done": True,
@@ -3352,9 +3353,14 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 if task_id and task_id != root_task_id:
                     root_updates["next_task_id"] = task_id
                 if task_id != root_task_id:
+                    final_st = str(final_task.get("status") or "")
+                    if eff_terminal_status in ("failed", "timed_out", "cancelled", "error") and final_st in ("", "running", "completed"):
+                        synced_status = eff_terminal_status
+                    else:
+                        synced_status = final_st or eff_terminal_status or "completed"
                     root_updates.update(
                         {
-                            "status": str(final_task.get("status") or status or "completed"),
+                            "status": synced_status,
                             "display_text": final_task.get("display_text") or text,
                             "text": final_task.get("text") or text,
                             "model_display": web_relay_client.normalize_mode_display(
@@ -3366,9 +3372,14 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                             "errors": final_task.get("errors") or [],
                         }
                     )
+                elif eff_terminal_status in ("failed", "timed_out", "cancelled", "error") and str(final_task.get("status") or "") != eff_terminal_status:
+                    root_updates["status"] = eff_terminal_status
                 web_relay_store.update_task(root_task_id, root_updates, base_dir=relay_dir)
             else:
-                web_relay_store.update_task(root_task_id, {"collab_done": True}, base_dir=relay_dir)
+                fallback_updates: dict[str, Any] = {"collab_done": True}
+                if eff_terminal_status in ("failed", "timed_out", "cancelled", "error"):
+                    fallback_updates["status"] = eff_terminal_status
+                web_relay_store.update_task(root_task_id, fallback_updates, base_dir=relay_dir)
 
     # Never raise a false escalation while task is still actively streaming
     if status == "running":

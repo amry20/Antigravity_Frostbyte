@@ -2130,6 +2130,17 @@ def raw_worker_polling() -> Any:
         _RAW_WORKER_POLL.active = prev
 
 
+@contextlib.contextmanager
+def _acquire_thread_rlock(lock: threading.RLock, *, timeout_sec: float, label: str) -> Any:
+    acquired = lock.acquire(timeout=max(0.1, float(timeout_sec)))
+    if not acquired:
+        raise TimeoutError(f"Timed out waiting for relay lock: {label}")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def _get_relay_lock(relay_id: str, base_dir: Path | str | None, *, timeout_sec: float = 120.0) -> Any:
     rid = str(relay_id or "").strip()
     if not rid:
@@ -2143,7 +2154,7 @@ def _get_relay_lock(relay_id: str, base_dir: Path | str | None, *, timeout_sec: 
             if lock is None:
                 lock = threading.RLock()
                 _RELAY_LOCKS[key] = lock
-            return lock
+            return _acquire_thread_rlock(lock, timeout_sec=timeout_sec, label=rid)
 
 
 _HANDOVER_SUMMARY_PROMPT = (
@@ -3276,11 +3287,20 @@ def wait_for_task(
         task = web_relay_store.load_task(task_id, base_dir=base_dir)
         if task is None:
             return None
-        still_collab = (not raw_mode) and bool(task.get("collab_managed")) and not bool(task.get("collab_done"))
-        if task.get("status") != "running" and not still_collab:
+        task_status = str(task.get("status") or "")
+        still_collab = (
+            (not raw_mode)
+            and bool(task.get("collab_managed"))
+            and not bool(task.get("collab_done"))
+            and task_status in ("running", "completed")
+        )
+        if task_status != "running" and not still_collab:
             return task
         if time.monotonic() >= deadline:
-            if still_collab and task.get("status") != "running":
-                return {**task, "status": "running", "display_text": "", "text": ""}
+            if still_collab and task_status != "running":
+                cur_phases = [p for p in (task.get("phases") or []) if p != "COMPLETED"]
+                if not cur_phases:
+                    cur_phases = ["STREAMING"]
+                return {**task, "status": "running", "phases": cur_phases, "display_text": "", "text": ""}
             return task
         time.sleep(0.15)

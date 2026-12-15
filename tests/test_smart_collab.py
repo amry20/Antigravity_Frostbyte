@@ -6237,6 +6237,30 @@ class TestSmartCollab(unittest.TestCase):
             t3_after = web_relay_store.load_task(tid3, base_dir=rdir)
             self.assertTrue(t3_after["collab_done"])
 
+            # 5) Canned Gemini error in run_collab_job syncs root task status='failed' and collab_done=True
+            t4 = web_relay_store.create_task(prompt="canned", model="pro", relay_id="r1", collab_managed=True, base_dir=rdir)
+            tid4 = t4["task_id"]
+            canned = "I encountered an error doing what you asked. Could you try again?"
+            web_relay_store.update_task(tid4, {"status": "completed", "display_text": canned, "text": canned}, base_dir=rdir)
+            res4 = smart_router.run_collab_job(
+                {
+                    "session_key": "sess-race-canned",
+                    "task_id": tid4,
+                    "purpose": "hybrid_pack",
+                    "debate_enabled": False,
+                    "model": "pro",
+                    "relay_id": "r1",
+                    "prompt": "help",
+                    "collab_managed": True,
+                    "collab_dir": str(cdir),
+                    "relay_dir": str(rdir),
+                }
+            )
+            self.assertFalse(res4["ok"])
+            t4_after = web_relay_store.load_task(tid4, base_dir=rdir)
+            self.assertEqual(t4_after["status"], "failed")
+            self.assertTrue(t4_after["collab_done"])
+
 
 if __name__ == "__main__":
     unittest.main()

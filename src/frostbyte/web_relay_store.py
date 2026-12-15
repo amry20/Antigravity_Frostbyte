@@ -280,12 +280,23 @@ def _get_thread_lock(lock_path: Path) -> threading.RLock:
 
 
 def _lock_fd(fd: int, timeout_sec: float = 15.0) -> None:
-    if sys.platform != "win32":
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return
     deadline = time.monotonic() + max(1.0, float(timeout_sec))
     delay = 0.01
     last_err: OSError | None = None
+    if sys.platform != "win32":
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                last_err = exc
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(delay)
+                delay = min(0.15, delay * 1.5)
+        if last_err is not None:
+            raise TimeoutError(f"Timed out waiting for file lock: {last_err}") from last_err
+        return
     while True:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -298,7 +309,7 @@ def _lock_fd(fd: int, timeout_sec: float = 15.0) -> None:
             time.sleep(delay)
             delay = min(0.15, delay * 1.5)
     if last_err is not None:
-        raise last_err
+        raise TimeoutError(f"Timed out waiting for file lock: {last_err}") from last_err
 
 
 def _unlock_fd(fd: int) -> None:
@@ -322,7 +333,10 @@ def file_flock(lock_path: Path, *, timeout_sec: float = 15.0) -> Iterator[None]:
         depths = {}
         _LOCK_DEPTH_LOCAL.depths = depths
 
-    with tlock:
+    acquired = tlock.acquire(timeout=max(0.1, float(timeout_sec)))
+    if not acquired:
+        raise TimeoutError(f"Timed out waiting for lock: {resolved}")
+    try:
         depth = depths.get(resolved, 0)
         fd: int | None = None
         if depth == 0:
@@ -333,7 +347,11 @@ def file_flock(lock_path: Path, *, timeout_sec: float = 15.0) -> Iterator[None]:
                     os.chmod(resolved, 0o600)
                 except OSError:
                     pass
-            _lock_fd(fd, timeout_sec=timeout_sec)
+            try:
+                _lock_fd(fd, timeout_sec=timeout_sec)
+            except Exception:
+                os.close(fd)
+                raise
         depths[resolved] = depth + 1
         try:
             yield
@@ -348,6 +366,8 @@ def file_flock(lock_path: Path, *, timeout_sec: float = 15.0) -> Iterator[None]:
                     _unlock_fd(fd)
                 finally:
                     os.close(fd)
+    finally:
+        tlock.release()
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

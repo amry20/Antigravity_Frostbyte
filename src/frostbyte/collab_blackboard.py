@@ -23,6 +23,7 @@ MAX_ADVISORY_CHARS = 1600
 MAX_RECENT_TURNS = 6
 
 DEBATE_TURN_SCHEMA = "fb.debate.turn.v1"
+DEBATE_MIN_WHAT_IF_RISKS = 5
 DEBATE_ACTORS = frozenset({"main", "web_relay", "helper"})
 DEBATE_STANCES = frozenset(
     {"propose", "revise", "accept", "counter", "reject", "need_context", "verify", "abstain"}
@@ -485,6 +486,11 @@ def record_plan_vote(
             elif objection_note:
                 eff_role_pre = "helper" if b.get("helper_plan_vote") == "object" else "reviewer"
         eff_stance_pre = str(stance or "").strip().lower()
+        debate_active = str(b.get("debate_status") or "").strip().lower() in (
+            "running",
+            "waiting_main",
+            "waiting_provider",
+        )
         if eff_role_pre == "executor" and executor_vote == "agree":
             open_blockers = [
                 o
@@ -505,6 +511,11 @@ def record_plan_vote(
             if missing:
                 executor_vote = "pending"
                 b["debate_last_error"] = "main_accept_without_responses:" + ",".join(missing)
+            elif debate_active and not [r for r in (reasoning or []) if str(r).strip()]:
+                # While a Thinking Engineers debate is active, a bare `--vote agree`
+                # without independent reasoning must never open the write-lock.
+                executor_vote = "pending"
+                b["debate_last_error"] = "main_accept_without_reasoning"
         if helper_vote is not None:
             b["helper_plan_vote"] = str(helper_vote).strip().lower() or "pending"
         if reviewer_vote is not None:
@@ -593,6 +604,9 @@ def record_plan_vote(
         ):
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
+        if debate_active and b["plan_consensus"] == "approved":
+            b["debate_status"] = "converged"
+            b["debate_waiting_for"] = ""
         if eff_role in _ROLE_TO_ACTOR and eff_stance_pre:
             stances = dict(b.get("debate_actor_stance") or {})
             stances[_ROLE_TO_ACTOR[eff_role]] = eff_stance_pre
@@ -631,6 +645,14 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
                 f"  · evidence[{str(ev.get('kind') or 'ref')}]: {str(ev.get('ref') or '')[:400]}"
                 f" — {str(ev.get('claim') or '')[:400]}"
             )
+        for wi in item.get("what_if_risks") or []:
+            if isinstance(wi, dict):
+                scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
+                mit = str(wi.get("mitigation") or "").strip()
+                if scen:
+                    lines.append(f"  · what_if: {scen[:300]}" + (f" -> {mit[:200]}" if mit else ""))
+            elif isinstance(wi, str) and wi.strip():
+                lines.append(f"  · what_if: {wi.strip()[:300]}")
     return "\n".join(lines)
 
 
@@ -744,6 +766,29 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         rnd = int(src.get("round") or 0)
     except (TypeError, ValueError):
         rnd = 0
+    what_if_risks: list[dict[str, Any]] = []
+    raw_wi = src.get("what_if_risks")
+    if isinstance(raw_wi, list):
+        for idx, wi in enumerate(raw_wi[:20], start=1):
+            if isinstance(wi, str):
+                s = wi.strip()[:DEBATE_MAX_FIELD_CHARS]
+                if s:
+                    what_if_risks.append({"id": f"wi-{idx}", "scenario": s, "trigger": "", "impact": "", "mitigation": ""})
+            elif isinstance(wi, dict):
+                scen = str(wi.get("scenario") or wi.get("claim") or wi.get("risk") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
+                trig = str(wi.get("trigger") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
+                imp = str(wi.get("impact") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
+                mit = str(wi.get("mitigation") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
+                if scen or trig:
+                    what_if_risks.append(
+                        {
+                            "id": str(wi.get("id") or f"wi-{idx}").strip()[:40],
+                            "scenario": scen,
+                            "trigger": trig,
+                            "impact": imp,
+                            "mitigation": mit,
+                        }
+                    )
     return {
         "schema": str(src.get("schema") or DEBATE_TURN_SCHEMA).strip(),
         "round": max(0, rnd),
@@ -755,6 +800,7 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "reasoning": _debate_str_list(src.get("reasoning")),
         "evidence": evidence,
         "assumptions": _debate_str_list(src.get("assumptions")),
+        "what_if_risks": what_if_risks,
         "objections": objections,
         "responses": responses,
         "proposed_changes": proposed_changes,
@@ -853,6 +899,19 @@ def validate_debate_turn(turn: dict[str, Any], *, open_objections: list[dict[str
             disp = str(resp.get("disposition") or "").strip().lower()
             if disp and disp not in DEBATE_DISPOSITIONS:
                 errors.append("bad_disposition")
+    if stance in ("propose", "revise", "counter", "reject", "accept"):
+        raw_wi = turn.get("what_if_risks")
+        if raw_wi is None or not isinstance(raw_wi, list):
+            errors.append("what_if_risks_insufficient" if raw_wi is None else "bad_what_if_risks")
+        else:
+            valid_wi = [
+                wi
+                for wi in raw_wi
+                if (isinstance(wi, dict) and bool(str(wi.get("scenario") or wi.get("claim") or wi.get("trigger") or "").strip()))
+                or (isinstance(wi, str) and bool(wi.strip()))
+            ]
+            if len(valid_wi) < DEBATE_MIN_WHAT_IF_RISKS:
+                errors.append("what_if_risks_insufficient")
     return errors
 
 
@@ -1052,6 +1111,7 @@ def record_debate_turn(
             "note": (norm.get("summary") or " ".join(norm.get("reasoning") or []))[:DEBATE_MAX_FIELD_CHARS],
             "reasoning": norm.get("reasoning") or [],
             "evidence": norm.get("evidence") or [],
+            "what_if_risks": norm.get("what_if_risks") or [],
             "objections": norm.get("objections") or [],
             "responses": norm.get("responses") or [],
             "plan_hash": str(b.get("plan_hash") or ""),

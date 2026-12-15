@@ -63,34 +63,100 @@ def default_quota_state() -> dict[str, Any]:
     }
 
 
+def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = read_json_dict(path)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _sanitize_quota_state(raw: Any) -> dict[str, Any]:
+    state = default_quota_state()
+    if not isinstance(raw, dict):
+        return state
+
+    for key in ("updated_at", "groups_updated_at", "models_updated_at"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            state[key] = val
+
+    sources = raw.get("sources_seen")
+    if isinstance(sources, list):
+        state["sources_seen"] = [s for s in sources if isinstance(s, str) and s]
+
+    raw_tier = raw.get("tier")
+    if isinstance(raw_tier, dict):
+        tier = dict(state["tier"])
+        for tk in ("id", "name", "description", "project"):
+            tv = raw_tier.get(tk)
+            if isinstance(tv, str):
+                tier[tk] = tv
+        cr = raw_tier.get("credits_remaining")
+        if cr is None:
+            tier["credits_remaining"] = None
+        elif isinstance(cr, (int, float)) and not isinstance(cr, bool):
+            tier["credits_remaining"] = cr
+        if isinstance(raw_tier.get("credits"), list):
+            tier["credits"] = [dict(c) for c in raw_tier["credits"] if isinstance(c, dict)]
+        state["tier"] = tier
+
+    for wk in ("five_hour", "one_week"):
+        raw_w = raw.get(wk)
+        if isinstance(raw_w, dict):
+            w = dict(state[wk])
+            if isinstance(raw_w.get("available"), bool):
+                w["available"] = raw_w["available"]
+            for pct_key in ("remaining_pct", "used_pct"):
+                if pct_key in raw_w:
+                    pv = raw_w[pct_key]
+                    if pv is None:
+                        w[pct_key] = None
+                    else:
+                        fval = _to_float_or_none(pv)
+                        if fval is not None:
+                            w[pct_key] = fval
+            for sk in ("reset_at", "label", "description", "source"):
+                sv = raw_w.get(sk)
+                if isinstance(sv, str):
+                    w[sk] = sv
+            if isinstance(raw_w.get("buckets"), list):
+                w["buckets"] = [dict(b) for b in raw_w["buckets"] if isinstance(b, dict)]
+            state[wk] = w
+
+    raw_groups = raw.get("groups")
+    if isinstance(raw_groups, list):
+        clean_groups: list[dict[str, Any]] = []
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            grp_copy = dict(grp)
+            if "buckets" in grp_copy:
+                if isinstance(grp_copy["buckets"], list):
+                    grp_copy["buckets"] = [dict(b) for b in grp_copy["buckets"] if isinstance(b, dict)]
+                else:
+                    grp_copy["buckets"] = []
+            clean_groups.append(grp_copy)
+        state["groups"] = clean_groups
+
+    raw_models = raw.get("models")
+    if isinstance(raw_models, list):
+        state["models"] = [dict(m) for m in raw_models if isinstance(m, dict)]
+
+    return state
+
+
 def load_quota_state(
     mitm_dir: Path,
     *,
     state_filename: str = QUOTA_STATE_FILENAME,
 ) -> dict[str, Any]:
-    state = default_quota_state()
-    raw = read_json_dict(mitm_dir / state_filename)
-    if raw is None:
-        return state
-    for key in (
-        "updated_at",
-        "sources_seen",
-        "tier",
-        "five_hour",
-        "one_week",
-        "groups",
-        "groups_updated_at",
-        "models",
-        "models_updated_at",
-    ):
-        if key in raw and type(raw[key]) is type(state[key]):
-            if isinstance(state[key], dict):
-                merged = dict(state[key])
-                merged.update(raw[key])
-                state[key] = merged
-            else:
-                state[key] = raw[key]
-    return state
+    try:
+        path = Path(mitm_dir) / state_filename
+    except (TypeError, ValueError):
+        return default_quota_state()
+    raw = _safe_read_json_dict(path)
+    return _sanitize_quota_state(raw)
 
 
 def save_quota_state(
@@ -401,16 +467,7 @@ def merge_quota_state(
     now_ts: datetime | None = None,
 ) -> dict[str, Any]:
     """Merge an endpoint quota capture into persisted quota_state and recompute 5h/1w meters."""
-    state = default_quota_state()
-    if isinstance(existing, dict):
-        for key in state:
-            if key in existing and type(existing[key]) is type(state[key]):
-                if isinstance(state[key], dict):
-                    merged = dict(state[key])
-                    merged.update(existing[key])
-                    state[key] = merged
-                else:
-                    state[key] = existing[key]
+    state = _sanitize_quota_state(existing)
 
     now_dt = (now_ts or datetime.now(timezone.utc)).astimezone(timezone.utc)
     captured_at = str(update.get("captured_at") or now_dt.isoformat())
@@ -501,7 +558,11 @@ def load_quota_auth(
     *,
     auth_filename: str = QUOTA_AUTH_FILENAME,
 ) -> dict[str, Any]:
-    raw = read_json_dict(mitm_dir / auth_filename)
+    try:
+        path = Path(mitm_dir) / auth_filename
+    except (TypeError, ValueError):
+        return {}
+    raw = _safe_read_json_dict(path)
     if raw is None:
         return {}
     return raw
@@ -704,7 +765,10 @@ def load_quota_history(
     limit: int = 240,
     history_filename: str = QUOTA_HISTORY_FILENAME,
 ) -> list[dict[str, Any]]:
-    raw = read_jsonl(mitm_dir / history_filename, limit=limit)
+    try:
+        raw = read_jsonl(Path(mitm_dir) / history_filename, limit=limit)
+    except (OSError, ValueError, TypeError):
+        return []
     parsed: list[tuple[datetime, dict[str, Any]]] = []
     for item in raw:
         if not isinstance(item, dict):

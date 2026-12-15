@@ -26,6 +26,13 @@ def _turn(**kw):
         "reasoning": ["reason"],
         "evidence": [],
         "assumptions": [],
+        "what_if_risks": [
+            {"id": "wi-1", "scenario": "empty input", "trigger": "null payload", "impact": "crash", "mitigation": "guard"},
+            {"id": "wi-2", "scenario": "timeout", "trigger": "slow upstream", "impact": "stall", "mitigation": "deadline"},
+            {"id": "wi-3", "scenario": "corrupt json", "trigger": "truncated file", "impact": "decode err", "mitigation": "fallback"},
+            {"id": "wi-4", "scenario": "concurrent write", "trigger": "two writers", "impact": "race", "mitigation": "flock"},
+            {"id": "wi-5", "scenario": "schema drift", "trigger": "missing key", "impact": "keyerror", "mitigation": "defaults"},
+        ],
         "objections": [],
         "responses": [],
         "proposed_changes": [{"file": "a.py", "symbol": "f", "change": "do x", "verify": "pytest"}],
@@ -51,6 +58,32 @@ class DebateSchemaTests(unittest.TestCase):
         )
         errs = cb.validate_debate_turn(turn)
         self.assertIn("main_reasoning_empty", errs)
+
+    def test_substantive_turns_require_at_least_5_what_if_risks(self) -> None:
+        for stance in ("propose", "revise", "counter", "accept"):
+            kw = {"stance": stance}
+            if stance == "counter":
+                kw["objections"] = [
+                    {"severity": "major", "claim": "c", "evidence_ref": "a.py:1", "requested_change": "fix"}
+                ]
+            turn_0 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=[]))
+            self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_0))
+
+            turn_4 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=["r1", "r2", "r3", "r4"]))
+            self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_4))
+
+            turn_5 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=["r1", "r2", "r3", "r4", "r5"]))
+            self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_5))
+
+    def test_abstain_and_verify_do_not_require_what_if_risks(self) -> None:
+        for stance in ("abstain", "verify", "need_context"):
+            turn = cb.normalize_debate_turn(_turn(stance=stance, what_if_risks=[]))
+            self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn))
+
+    def test_build_debate_prompt_includes_what_if_risks_requirement(self) -> None:
+        prompt = debate_engine.build_debate_prompt({"goal_summary": "test goal"}, "web_relay")
+        self.assertIn("what_if_risks", prompt)
+        self.assertIn("at least 5", prompt)
 
     def test_counter_requires_objection_with_evidence(self) -> None:
         turn = cb.normalize_debate_turn(
@@ -183,19 +216,32 @@ class DebateEngineTests(unittest.TestCase):
         class FakeProvider:
             name = "web_relay"
 
-            def run_turn(self, prompt, *, actor="", packet=None):
-                return debate_providers.DebateTurnResult(ok=True, provider="web_relay", turn=_turn(actor="web_relay"))
+            def __init__(self):
+                self.calls = 0
 
+            def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                stance = "propose" if self.calls == 1 else "accept"
+                return debate_providers.DebateTurnResult(
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
+                )
+
+        prov = FakeProvider()
         board = debate_engine.step_debate(
-            self.sid, providers={"web_relay": FakeProvider()}, base_dir=self.cdir
+            self.sid, providers={"web_relay": prov}, base_dir=self.cdir
         )
         self.assertEqual(board["reviewer_plan_vote"], "agree")
         self.assertEqual(int(board["debate_turn_index"]), 1)
 
-        # Next step selects Main → engine sets waiting_main without calling a provider.
-        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": FakeProvider()}, base_dir=self.cdir)
-        self.assertEqual(board2["debate_status"], "waiting_main")
-        self.assertEqual(board2["debate_waiting_for"], "main")
+        # Next step: independent CHALLENGER turn for web_relay before helper/main.
+        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        self.assertEqual(board2["debate_actor_stance"].get("web_relay"), "accept")
+        self.assertEqual(int(board2["debate_turn_index"]), 2)
+
+        # Then Main gets the floor → engine sets waiting_main without calling a provider.
+        board3 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        self.assertEqual(board3["debate_status"], "waiting_main")
+        self.assertEqual(board3["debate_waiting_for"], "main")
 
     def test_provider_failure_becomes_abstain_not_accept(self) -> None:
         class FailingProvider:
@@ -399,6 +445,13 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             "debate_actor_stance": {"web_relay": "propose"},
             "plan_open_objections": [],
         }
+        # After a Web Relay proposal, an independent CHALLENGER turn comes first.
+        self.assertEqual(
+            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            "web_relay",
+        )
+        board["plan_debate_log"].append({"actor": "web_relay", "stance": "accept", "note": "challenged"})
+        board["debate_actor_stance"]["web_relay"] = "accept"
         self.assertEqual(
             debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
             "helper",
@@ -453,9 +506,14 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         class FakeWebProvider:
             name = "web_relay"
 
+            def __init__(self):
+                self.calls = 0
+
             def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
                 )
 
         class FakeHelperProvider:
@@ -491,9 +549,14 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         class FakeWebProvider:
             name = "web_relay"
 
+            def __init__(self):
+                self.calls = 0
+
             def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
                 )
 
         class FakeHelperProvider:
@@ -549,9 +612,14 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         class FakeWebProvider:
             name = "web_relay"
 
+            def __init__(self):
+                self.calls = 0
+
             def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
                 )
 
         with patch.dict(os.environ, env_clean, clear=True):
@@ -574,9 +642,14 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         class FakeWebProvider:
             name = "web_relay"
 
+            def __init__(self):
+                self.calls = 0
+
             def run_turn(self, prompt, *, actor="", packet=None):
+                self.calls += 1
+                stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance="propose")
+                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
                 )
 
         class FakeHelperProvider:
@@ -1151,6 +1224,137 @@ class AuditAnomalyFixTests(unittest.TestCase):
             self.assertIn("injectSteps", out)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
+
+
+class TestWebRelayProviderRecovery(unittest.TestCase):
+    def test_retries_3_times_with_cdp_recovery_and_1_to_2s_intervals_before_succeeding(self) -> None:
+        from frostbyte import smart_router, web_relay_client, web_relay_store
+
+        provider = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=30)
+        valid_turn = json.dumps(_turn(actor="web_relay", stance="propose"))
+        outcomes = [
+            {"status": "completed", "display_text": ""},
+            {"status": "timed_out", "display_text": ""},
+            {"status": "failed", "display_text": ""},
+            {"status": "completed", "display_text": valid_turn},
+        ]
+        sleep_calls: list[float] = []
+        cdp_calls: list[dict] = []
+
+        def fake_start(**_kw):
+            return {"task_id": f"t_{len(sleep_calls)}"}
+
+        def fake_wait(_tid, **_kw):
+            return outcomes.pop(0)
+
+        def fake_recover(**kw):
+            cdp_calls.append(kw)
+            return {"triggered": True, "logged_in": True}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
+            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
+            patch.object(web_relay_client, "start_background_turn", side_effect=fake_start) as m_start,
+            patch.object(smart_router, "_wait_until_terminal", side_effect=fake_wait),
+            patch.object(web_relay_client, "_recover_cdp_session_with_backoff", side_effect=fake_recover),
+            patch("time.sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+        ):
+            res = provider.run_turn("review this", actor="web_relay")
+
+        self.assertTrue(res.ok)
+        self.assertIsNotNone(res.turn)
+        self.assertEqual(m_start.call_count, 4)
+        self.assertEqual(sleep_calls, [1.0, 1.5, 2.0])
+        self.assertEqual(len(cdp_calls), 3)
+
+    def test_exhausts_3_retries_and_returns_not_ok_without_approving(self) -> None:
+        from frostbyte import smart_router, web_relay_client, web_relay_store
+
+        provider = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=30)
+        sleep_calls: list[float] = []
+        cdp_calls: list[dict] = []
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
+            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
+            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "t_1"}) as m_start,
+            patch.object(smart_router, "_wait_until_terminal", return_value={"status": "completed", "display_text": ""}),
+            patch.object(
+                web_relay_client,
+                "_recover_cdp_session_with_backoff",
+                side_effect=lambda **kw: cdp_calls.append(kw) or {"triggered": True, "logged_in": False},
+            ),
+            patch("time.sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+        ):
+            res = provider.run_turn("review this", actor="web_relay")
+
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error, "web_relay_empty")
+        self.assertEqual(m_start.call_count, 4)
+        self.assertEqual(sleep_calls, [1.0, 1.5, 2.0])
+        self.assertEqual(len(cdp_calls), 3)
+
+    def test_honors_zero_retries_and_tight_deadline_skips_cdp_recovery(self) -> None:
+        from frostbyte import smart_router, web_relay_client, web_relay_store
+
+        p0 = debate_providers.WebRelayDebateProvider(relay_id="r0", timeout_sec=30, max_retries=0)
+        self.assertEqual(p0.max_retries, 0)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
+            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
+            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "t_0"}) as m_start,
+            patch.object(smart_router, "_wait_until_terminal", return_value={"status": "failed", "display_text": ""}),
+            patch.object(web_relay_client, "_recover_cdp_session_with_backoff") as m_cdp,
+            patch("time.sleep") as m_sleep,
+        ):
+            res0 = p0.run_turn("review this", actor="web_relay")
+
+        self.assertFalse(res0.ok)
+        self.assertEqual(res0.error, "web_relay_failed")
+        self.assertEqual(m_start.call_count, 1)
+        self.assertEqual(m_cdp.call_count, 0)
+        self.assertEqual(m_sleep.call_count, 0)
+
+        # Near deadline (<12s left): rem_fn(0) returns < 12 and cancels orphaned running task
+        p1 = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=15, max_retries=1, retry_intervals=(0.01,))
+        self.assertEqual(p1.max_retries, 1)
+        clock = {"t": 100.0}
+
+        def fake_mono() -> float:
+            return clock["t"]
+
+        def fake_wait_seq(_tid, **_kw):
+            if len(observed_rem) == 0 and _tid == "t_a":
+                clock["t"] += 10.0  # only 5s left (< 12s CDP threshold)
+                return {"status": "running", "display_text": ""}
+            return {"status": "completed", "display_text": valid_turn}
+
+        observed_rem: list[int] = []
+
+        def fake_cdp(**kw):
+            observed_rem.append(int(kw["rem_fn"](0)))
+            return {"triggered": False, "status": "skipped", "logged_in": False}
+
+        valid_turn = json.dumps(_turn(actor="web_relay", stance="propose"))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
+            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
+            patch.object(web_relay_client, "start_background_turn", side_effect=[{"task_id": "t_a"}, {"task_id": "t_b"}]),
+            patch.object(smart_router, "_wait_until_terminal", side_effect=fake_wait_seq),
+            patch.object(web_relay_client, "cancel_task") as m_cancel,
+            patch.object(web_relay_client, "_recover_cdp_session_with_backoff", side_effect=fake_cdp),
+            patch("time.monotonic", side_effect=fake_mono),
+            patch("time.sleep"),
+        ):
+            res1 = p1.run_turn("review this", actor="web_relay")
+
+        self.assertTrue(res1.ok)
+        self.assertEqual(observed_rem, [5])
+        m_cancel.assert_called_once()
 
 
 if __name__ == "__main__":

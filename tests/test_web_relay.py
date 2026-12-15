@@ -2583,3 +2583,80 @@ def test_mid_stream_disconnect_with_partial_items_and_noise_retry(
         _allow_canned_fallback=False,
     )
     assert res_turn["ok"] is False
+
+
+def test_wait_for_task_collab_managed_terminal_failure_and_relay_lock_isolation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """collab_managed holds only completed pre-collab_done, never terminal failures; relay_turn_lock isolates per relay_id and honors timeout."""
+    import threading
+
+    # 1) Terminal failure on collab_managed task must not be masked as running
+    t_fail = web_relay_store.create_task(prompt="fail", relay_id="r_fail", collab_managed=True, base_dir=tmp_path)
+    web_relay_store.update_task(
+        t_fail["task_id"],
+        {"status": "failed", "errors": [{"message": "boom"}]},
+        base_dir=tmp_path,
+    )
+    out_fail = web_relay_client.wait_for_task(t_fail["task_id"], wait_seconds=0.2, base_dir=tmp_path)
+    assert out_fail is not None
+    assert out_fail["status"] == "failed"
+
+    # 2) Completed collab_managed task before collab_done=True stays masked as running without COMPLETED phase
+    t_ok = web_relay_store.create_task(prompt="ok", relay_id="r_ok", collab_managed=True, base_dir=tmp_path)
+    web_relay_store.update_task(
+        t_ok["task_id"],
+        {"status": "completed", "phases": ["STREAMING", "COMPLETED"], "display_text": "NEEDS_CONTEXT: a.py", "text": "NEEDS_CONTEXT: a.py"},
+        base_dir=tmp_path,
+    )
+    out_mid = web_relay_client.wait_for_task(t_ok["task_id"], wait_seconds=0.0, base_dir=tmp_path)
+    assert out_mid is not None
+    assert out_mid["status"] == "running"
+    assert "COMPLETED" not in (out_mid.get("phases") or [])
+    assert out_mid["display_text"] == ""
+
+    # 3) Per-relay_id lock isolation: holding r_alpha does not block r_beta, while same r_alpha times out cleanly
+    r_alpha_held = threading.Event()
+    release_alpha = threading.Event()
+    beta_acquired = threading.Event()
+    alpha_timed_out = threading.Event()
+
+    def _hold_alpha() -> None:
+        with web_relay_store.relay_turn_lock("r_alpha", tmp_path, timeout_sec=5.0):
+            r_alpha_held.set()
+            release_alpha.wait(timeout=5.0)
+
+    t = threading.Thread(target=_hold_alpha, daemon=True)
+    t.start()
+    assert r_alpha_held.wait(timeout=2.0)
+    try:
+        with web_relay_store.relay_turn_lock("r_beta", tmp_path, timeout_sec=0.3):
+            beta_acquired.set()
+        assert beta_acquired.is_set()
+
+        try:
+            with web_relay_store.relay_turn_lock("r_alpha", tmp_path, timeout_sec=0.2):
+                pass
+        except TimeoutError:
+            alpha_timed_out.set()
+        assert alpha_timed_out.is_set()
+    finally:
+        release_alpha.set()
+        t.join(timeout=2.0)
+
+    # 4) file_flock closes fd if _lock_fd raises
+    closed_fds: list[int] = []
+    orig_close = web_relay_store.os.close
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        orig_close(fd)
+
+    monkeypatch.setattr(web_relay_store.os, "close", _spy_close)
+    monkeypatch.setattr(web_relay_store, "_lock_fd", lambda _fd, timeout_sec=15.0: (_ for _ in ()).throw(OSError("busy")))
+    try:
+        with web_relay_store.file_flock(tmp_path / "leak.lock", timeout_sec=0.2):
+            pass
+    except OSError:
+        pass
+    assert len(closed_fds) == 1
