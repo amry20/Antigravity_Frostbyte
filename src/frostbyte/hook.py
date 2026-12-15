@@ -505,12 +505,19 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 if str(board.get(f"{r}_plan_vote") or "pending").strip().lower() != "agree"
             ]
             roles_txt = ", ".join(pending_roles) if pending_roles else "plan_hash mismatch"
+            hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
+            rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
+            ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
+            ph = str(board.get("plan_hash") or "").strip()
+            hash_arg = f" --plan-hash {ph}" if ph else ""
             return {
                 "decision": "deny",
                 "reason": (
                     f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
-                    f"(awaiting agree from: {roles_txt}). Verify plan feasibility and run "
-                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree` or `--vote object --reason \"...\"` first."
+                    f"(helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
+                    "Verify plan feasibility against the local repo, then run exactly one: "
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}` (only if helper=agree, reviewer=agree, and the plan is sound) or "
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round."
                 ),
             }
         if bool(board.get("escalation_flag")):
@@ -527,7 +534,7 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         else:
             return None
         created = float(pt.get("created_at") or 0.0)
-        if created > 0.0 and (time.time() - created) >= 120.0:
+        if created > 0.0 and (time.time() - created) >= float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS):
             return None
         tid = str(pt.get("task_id") or "").strip()
         if tid and tid != "prespin_pending":
@@ -548,6 +555,41 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         }
     except Exception:
         return None
+
+
+def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -> str:
+    """Build explicit 3-party vote status and conditional plan-vote guidance for Executor prompts."""
+    if not sid or sid == "default":
+        return ""
+    try:
+        from . import collab_blackboard
+
+        board = collab_blackboard.load_blackboard(sid, base_dir=cdir) if cdir else collab_blackboard.load_blackboard(sid)
+        cons = collab_blackboard.compute_plan_consensus(board)
+        round_n = int(board.get("plan_negotiation_round") or 0)
+        hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
+        rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
+        ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
+        ph = str(board.get("plan_hash") or plan_hash or "").strip()
+        if cons == "none" and round_n == 0:
+            return ""
+        if collab_blackboard.is_plan_approved(board):
+            return (
+                f"Pre-Execution 3-Party Gate: APPROVED (helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}). "
+                "Apply the approved plan and run its verification command."
+            )
+        object_note = str(board.get("plan_objection_note") or "").strip()
+        note_sec = f" Latest objection: {object_note[:240]}" if object_note else ""
+        hash_arg = f" --plan-hash {ph}" if ph else ""
+        return (
+            f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}\n"
+            "Do NOT edit files until all three parties agree on this exact plan_hash. Verify the plan against the local repo, then run exactly one:\n"
+            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}`\n"
+            f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
+            "Never vote agree merely to open the write lock."
+        )
+    except Exception:
+        return ""
 
 
 def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | None:
@@ -776,8 +818,18 @@ def _check_consecutive_tool_and_diff_circuit(
         )
         and not re.search(r"[|&;<>`$\n]|&&|\|\|", cmd_str)
     )
+    is_introspect_cmd = bool(
+        cmd_str
+        and re.match(r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py)\s+-c\b", cmd_str, re.IGNORECASE)
+        and not re.search(
+            r"(?i)(?:write_text|write_bytes|open\s*\([^)]*['\"][wa+]|unlink\s*\(|remove\s*\(|rmtree\s*\("
+            r"|mkdir\s*\(|rename\s*\(|replace\s*\(|subprocess|os\.system|shutil\.|\.commit\s*\("
+            r"|git\s+(?:add|commit|push))",
+            cmd_str,
+        )
+    )
     is_no_diff_exempt = is_exempt_poll or (tool_name in _NO_DIFF_EXEMPT_TOOLS) or _is_subagent_payload(payload) or is_publish_cmd
-    is_circuit_exempt = is_no_diff_exempt or is_verify_cmd or is_readonly_git_cmd
+    is_circuit_exempt = is_no_diff_exempt or is_verify_cmd or is_readonly_git_cmd or is_introspect_cmd
     ws_path = _resolve_tool_cwd(payload, args, sid)
     diff_hash = ""
     if ws_path is not None:
@@ -874,15 +926,15 @@ def _check_consecutive_tool_and_diff_circuit(
         cdir = collab_blackboard.resolve_collab_dir()
         bpath, _ = collab_blackboard._board_paths(sid, cdir)
         if bpath.is_file():
-            collab_blackboard.update_blackboard(
-                sid,
-                {
-                    "task_active": True,
-                    "no_diff_tool_turns": int(state.get("no_diff_tool_turns", 0) or 0),
-                    **({"last_observed_diff_hash": diff_hash} if diff_hash else {}),
-                },
-                base_dir=cdir,
-            )
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            updates: dict[str, Any] = {
+                "no_diff_tool_turns": int(state.get("no_diff_tool_turns", 0) or 0),
+            }
+            if diff_hash:
+                updates["last_observed_diff_hash"] = diff_hash
+            if diff_hash or bool(board.get("requires_post_review")) or bool(board.get("modified_files")):
+                updates["task_active"] = True
+            collab_blackboard.update_blackboard(sid, updates, base_dir=cdir)
     except Exception:
         pass
     return None
@@ -2141,15 +2193,15 @@ def handle_pre_invocation(
 
         data = payload if isinstance(payload, dict) else {}
         raw_key = str(
-            data.get("relayId")
-            or data.get("relay_id")
-            or data.get("sessionKey")
-            or data.get("session_key")
-            or data.get("conversationId")
+            data.get("conversationId")
             or data.get("trajectoryId")
             or data.get("cascadeId")
             or data.get("sessionId")
             or data.get("session_id")
+            or data.get("relayId")
+            or data.get("relay_id")
+            or data.get("sessionKey")
+            or data.get("session_key")
             or ""
         ).strip()
 
@@ -2520,7 +2572,16 @@ def handle_pre_invocation(
                 board_patch["review_round"] = 0
                 board_patch["last_review_diff_hash"] = ""
                 board_patch["signoff_note"] = ""
+                board_patch["executor_verified"] = False
+                board_patch["reviewer_signoff"] = "pending"
+                board_patch["helper_signoff"] = "pending"
+                board_patch["signoff_model"] = ""
+                board_patch["signoff_task_id"] = ""
+                board_patch["last_test_summary"] = {}
+                board_patch["last_error_excerpt"] = ""
+                board_patch["task_active"] = False
                 if not preserve_plan_votes:
+                    board_patch["modified_files"] = []
                     board_patch["plan_consensus"] = "none"
                     board_patch["helper_plan_vote"] = "pending"
                     board_patch["reviewer_plan_vote"] = "pending"
@@ -2643,14 +2704,23 @@ def handle_pre_invocation(
                     outcome="tools_with_audit_plan",
                     router_ms=router_ms,
                 )
-                debate_log_txt = collab_blackboard.format_plan_debate_log(prev_board)
+                gate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+                gate_txt = _plan_gate_instruction(
+                    rid,
+                    cdir=cdir,
+                    plan_hash=str(audit_plan.get("plan_hash") or gate_board.get("plan_hash") or ""),
+                )
+                if not gate_txt:
+                    gate_txt = (
+                        "Pre-Execution 3-Party Gate: inactive (no recorded plan votes). Verify the plan against the local repo, "
+                        "apply the exact patch via `edit_file` / `fb_apply_edits`, then run the verify command and stop concisely once passing."
+                    )
+                debate_log_txt = collab_blackboard.format_plan_debate_log(gate_board)
                 debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_log_txt}" if debate_log_txt else ""
                 plan_msg = (
                     f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
-                    "Pre-Execution 3-Party Gate: verify feasibility/regression risk of the plan below (Helper & Reviewer have voted); "
-                    f"if sound, run `python -m frostbyte.cli plan-vote --sid {rid} --vote agree` to unlock `plan_consensus='approved'` and apply the exact patch via `edit_file` / `fb_apply_edits` "
-                    f"(if infeasible or conflicting with tests/code, run `python -m frostbyte.cli plan-vote --sid {rid} --vote object --reason \"...\"` to trigger a Reviewer revision round), "
-                    "then run the verify command and stop concisely once passing:\n\n"
+                    f"{gate_txt}\n\n"
+                    "Proposed plan:\n"
                     f"{str(audit_plan.get('text') or '')[:1500]}{debate_sec}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
@@ -3017,10 +3087,18 @@ def handle_pre_invocation(
                         f"If you find a factual gap, contradiction, or unresolved tradeoff, send a concise counter-argument to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can respond before you summarize `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 elif needs_exec:
+                    plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
+                    plan_gate_sec = f"{plan_gate_hint}\n\n" if plan_gate_hint else ""
+                    exec_lead = (
+                        "Respect the Pre-Execution 3-Party Gate above before editing; once approved, execute"
+                        if plan_gate_sec
+                        else "Execute"
+                    )
                     msg = (
                         f"[FrostByte Web Relay PLAN READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
+                        f"{plan_gate_sec}"
                         "Web Relay concluded with concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` directives. "
-                        "Execute the exact file/symbol/idea instructions below directly using local tools (do NOT re-scan the repo for files already specified) and verify before Stage-2 consolidation:\n\n"
+                        f"{exec_lead} the exact file/symbol/idea instructions below directly using local tools (do NOT re-scan the repo for files already specified) and verify before Stage-2 consolidation:\n\n"
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
                     )
                 else:

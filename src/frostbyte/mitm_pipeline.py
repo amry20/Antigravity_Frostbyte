@@ -2443,9 +2443,28 @@ class MitmPipeline:
 
         _env_skip_body = {"request", "requestId", "contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
         _env_skip_wrap = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
+        _meta_cache_body_keys = ("model", "project")
+        _meta_cache_wrapper_keys = ("model", "cachedContent")
+
+        def _meta_short_hash(value: Any) -> str:
+            try:
+                _raw_v = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            except Exception:
+                _raw_v = str(value)
+            return hashlib.sha256(_raw_v.encode("utf-8", errors="replace")).hexdigest()[:10]
+
+        req_meta_parts: dict[str, str] = {}
+        if isinstance(body, dict):
+            for _k, _v in body.items():
+                if str(_k) not in _env_skip_body:
+                    req_meta_parts[f"body:{_k}"] = _meta_short_hash(_v)
+        if isinstance(wrapper, dict):
+            for _k, _v in wrapper.items():
+                if str(_k) not in _env_skip_wrap:
+                    req_meta_parts[f"wrapper:{_k}"] = _meta_short_hash(_v)
         _req_meta_obj = {
-            "body": {str(k): v for k, v in body.items() if str(k) not in _env_skip_body} if isinstance(body, dict) else {},
-            "wrapper": {str(k): v for k, v in wrapper.items() if str(k) not in _env_skip_wrap} if isinstance(wrapper, dict) else {},
+            "body": {k: body[k] for k in _meta_cache_body_keys if isinstance(body, dict) and k in body},
+            "wrapper": {k: wrapper[k] for k in _meta_cache_wrapper_keys if isinstance(wrapper, dict) and k in wrapper},
         }
         try:
             _req_meta_raw = json.dumps(_req_meta_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -2516,6 +2535,7 @@ class MitmPipeline:
             "msg_hashes": msg_hashes,
             "wire_msg_hashes": wire_msg_hashes,
             "req_meta_hash": req_meta_hash,
+            "req_meta_parts": req_meta_parts,
             "auth_hash": auth_hash,
             "hdr_hash": hdr_hash,
             "wire_rewritten": wire_rewritten,
@@ -2746,6 +2766,16 @@ class MitmPipeline:
                         break
             idle_sec = req_meta.get("idle_seconds")
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
+            prev_meta_parts = (
+                prev_snap.get("req_meta_parts")
+                if prev_snap is not None and isinstance(prev_snap.get("req_meta_parts"), dict)
+                else {}
+            )
+            curr_meta_parts = req_meta.get("req_meta_parts") if isinstance(req_meta.get("req_meta_parts"), dict) else {}
+            meta_changed = sorted(
+                k for k in (set(prev_meta_parts) | set(curr_meta_parts))
+                if prev_meta_parts.get(k) != curr_meta_parts.get(k)
+            )
             cache_ttl_sec = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
             if (
                 prev_snap is not None
@@ -2831,7 +2861,8 @@ class MitmPipeline:
                     f"CACHE-DROP-DIFF sess={req_meta.get('session_id') or '-'} "
                     f"reason={cache_drop_reason} prev_ct={prev_ct} curr_ct={curr_ct} "
                     f"pt={usage.get('prompt_tokens')} idle={idle_sec} "
-                    f"wire_identical={cache_drop_reason == 'upstream_eviction'}",
+                    f"wire_identical={cache_drop_reason == 'upstream_eviction'}"
+                    + (f" meta_changed={','.join(meta_changed[:4])}" if meta_changed else ""),
                 )
             new_snap = {
                 "sys_hash": req_meta.get("sys_hash"),
@@ -2839,6 +2870,7 @@ class MitmPipeline:
                 "gen_hash": req_meta.get("gen_hash"),
                 "compact_boundary": req_meta.get("compact_boundary"),
                 "req_meta_hash": req_meta.get("req_meta_hash"),
+                "req_meta_parts": dict(req_meta.get("req_meta_parts") or {}),
                 "wire_rewritten": req_meta.get("wire_rewritten"),
                 "auth_hash": req_meta.get("auth_hash"),
                 "hdr_hash": req_meta.get("hdr_hash"),

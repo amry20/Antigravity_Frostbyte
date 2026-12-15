@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -2577,6 +2578,8 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(to_pack, ["src/engine.py:1-2"])
             # After modifying the file, it is marked for re-packing
             mod_file.write_text("def run_engine():\n    return 99\n", encoding="utf-8")
+            newer = time.time() + 5.0
+            os.utime(mod_file, (newer, newer))
             to_pack_mod, already_mod = smart_router.filter_unseen_or_changed_hints(
                 ["src/engine.py"], cwd=ws, relay_id=rid1, relay_dir=relay_dir
             )
@@ -5079,6 +5082,292 @@ class TestSmartCollab(unittest.TestCase):
             inj = json.loads(stdout_b.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("capped at 1-2 cross-critique exchanges", inj)
             self.assertIn("[4. Konsensus Diskusi 3-Engineer]", inj)
+
+    def test_pre_execution_handoff_includes_explicit_votes_and_hash(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            mdir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=rdir
+            )
+            sid = "handoff-explicit"
+            h1 = collab_blackboard.compute_plan_hash("FIX_PLAN: patch hook.py")
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "audit hook.py dan buat rencana",
+                    "primary_goal": "audit hook.py dan buat rencana",
+                    "last_route": "web_relay",
+                },
+                base_dir=cdir,
+            )
+            collab_blackboard.record_plan_vote(
+                sid,
+                reviewer_vote="agree",
+                helper_vote="agree",
+                executor_vote="pending",
+                negotiation_round=1,
+                plan_hash=h1,
+                base_dir=cdir,
+            )
+            collab_blackboard.set_last_audit_plan(
+                sid,
+                text="FIX_PLAN: patch hook.py",
+                model="fast",
+                task_id="t-h1",
+                purpose="plan",
+                plan_hash=h1,
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir), "FROSTBYTE_MITM_DIR": str(mdir)},
+            ), patch.object(
+                smart_router,
+                "classify_prompt_hybrid",
+                return_value={
+                    "route": "tools",
+                    "reason": "apply_plan",
+                    "web_model": "fast",
+                    "effort": "low",
+                    "router_source": "test",
+                    "router_ms": 1,
+                    "requires_post_review": True,
+                    "plan_prespin": False,
+                },
+            ):
+                out = handle_pre_invocation(
+                    {"conversationId": sid, "prompt": "terapkan", "invocationNum": 0, "workspacePath": str(tp)},
+                    relay_base_dir=rdir,
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Pre-Execution 3-Party Gate", msg)
+            self.assertIn("helper=agree", msg)
+            self.assertIn("reviewer=agree", msg)
+            self.assertIn("executor=pending", msg)
+            self.assertIn(f"plan_hash={h1}", msg)
+            self.assertIn(f"--plan-hash {h1}", msg)
+            self.assertNotIn("Helper & Reviewer have voted", msg)
+
+    def test_pre_execution_plan_ready_carries_gate_instruction(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            mdir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "fast"},
+                base_dir=rdir,
+            )
+            sid = "plan-ready-gate"
+            h1 = collab_blackboard.compute_plan_hash("FIX_PLAN: patch app.py and run pytest")
+
+            def fake_disp(job, **kw):
+                collab_blackboard.record_plan_vote(
+                    sid,
+                    reviewer_vote="agree",
+                    helper_vote="agree",
+                    executor_vote="pending",
+                    negotiation_round=1,
+                    plan_hash=h1,
+                    base_dir=cdir,
+                )
+                return {
+                    "task_id": "task_pr1",
+                    "status": "completed",
+                    "text": "NEEDS_LOCAL_TOOLS: FIX_PLAN: patch app.py and run pytest",
+                    "model_display": "fast",
+                }
+
+            decision = {
+                "route": "web_relay",
+                "reason": "qa",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "requires_post_review": False,
+                "plan_prespin": False,
+                "addressed_to_all_three": False,
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "FROSTBYTE_DATA_DIR": str(tp / "data"),
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(mdir),
+                    "PYTEST_CURRENT_TEST": "",
+                },
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=decision), patch.object(
+                hook, "_try_dashboard_collab_dispatch", side_effect=fake_disp
+            ):
+                out = handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": sid,
+                        "invocationNum": 0,
+                        "workspacePath": str(repo),
+                        "lastUserInput": "perbaiki app.py lalu jalankan pytest untuk memastikan",
+                    }
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Web Relay PLAN READY", msg)
+            self.assertIn("Pre-Execution 3-Party Gate", msg)
+            self.assertIn("helper=agree", msg)
+            self.assertIn("reviewer=agree", msg)
+            self.assertIn("executor=pending", msg)
+            self.assertIn("Never vote agree merely to open the write lock", msg)
+            self.assertIn("Respect the Pre-Execution 3-Party Gate above before editing", msg)
+
+    def test_qa_long_answer_does_not_enter_plan_consensus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            answer = (
+                "Penjelasan kerja sama tim: Helper membaca konteks, Reviewer menyusun proposal, "
+                "Executor memverifikasi lokal dan menjalankan test. "
+            ) * 12
+            task = {
+                "task_id": "task_qa1",
+                "status": "completed",
+                "display_text": answer,
+                "text": answer,
+                "conversation_id": "c1",
+                "request_id": "r1",
+                "response_id": "p1",
+                "model_display": "fast",
+            }
+            with patch.object(
+                web_relay_client, "start_background_turn", return_value={"task_id": "task_qa1", "status": "running"}
+            ), patch.object(smart_router, "_wait_until_terminal", return_value=task), patch.object(
+                smart_router, "validate_plan_with_helper"
+            ) as m_val:
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "qa-no-plan",
+                        "purpose": "qa",
+                        "prompt": "jelaskan kerja sama tim",
+                        "collab_dir": str(cdir),
+                        "relay_dir": str(rdir),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertFalse(m_val.called)
+            board = collab_blackboard.load_blackboard("qa-no-plan", base_dir=cdir)
+            self.assertEqual(board["plan_consensus"], "none")
+            self.assertEqual(board["plan_negotiation_round"], 0)
+            self.assertEqual(board["helper_plan_vote"], "pending")
+            self.assertEqual(board["pending_web_task"], {})
+
+    def test_helper_excerpt_keeps_head_and_tail_without_midsentence_cut(self) -> None:
+        text = "\n".join(f"line {i:03d} detail" for i in range(600))
+        excerpt = smart_router._excerpt_for_helper(text, limit=1200)
+        self.assertIn("middle omitted", excerpt)
+        self.assertTrue(excerpt.startswith("line 000 detail"))
+        self.assertTrue(excerpt.rstrip().endswith("line 599 detail"))
+        self.assertLessEqual(len(excerpt), 1300)
+
+    def test_circuit_breaker_exempts_readonly_python_introspection(self) -> None:
+        from frostbyte import hook
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg = Config(data_dir=ws / "data")
+            sid = "sess-introspect"
+            ro_args = {"CommandLine": "python -c \"print('ok')\"", "cwd": str(ws)}
+            for _ in range(6):
+                self.assertIsNone(
+                    hook._check_consecutive_tool_and_diff_circuit(
+                        cfg, sid=sid, tool_name="run_command", args=ro_args, payload={"conversationId": sid}
+                    )
+                )
+            wr_args = {"CommandLine": "python -c \"open('x','w').write('y')\"", "cwd": str(ws)}
+            wr_sid = "sess-introspect-write"
+            denied = None
+            for _ in range(4):
+                denied = hook._check_consecutive_tool_and_diff_circuit(
+                    cfg, sid=wr_sid, tool_name="run_command", args=wr_args, payload={"conversationId": wr_sid}
+                )
+            self.assertIsNotNone(denied)
+            self.assertIn("Circuit breaker", denied["reason"])
+
+    def test_pre_invocation_new_goal_resets_stale_stage2_state(self) -> None:
+        import os
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            rdir = tp / "relay"
+            mdir = tp / "mitm"
+            mdir.mkdir(parents=True, exist_ok=True)
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"}, base_dir=rdir
+            )
+            sid = "stage2-reset"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "tugas lama",
+                    "primary_goal": "tugas lama",
+                    "last_route": "tools",
+                    "consensus": "approved",
+                    "executor_verified": True,
+                    "reviewer_signoff": "approved",
+                    "helper_signoff": "approved",
+                    "modified_files": ["src/old.py"],
+                    "last_test_summary": {"command": "pytest", "exit_code": 0},
+                },
+                base_dir=cdir,
+            )
+            with patch.dict(
+                os.environ,
+                {"FROSTBYTE_COLLAB_DIR": str(cdir), "FROSTBYTE_WEB_RELAY_DIR": str(rdir), "FROSTBYTE_MITM_DIR": str(mdir)},
+            ), patch.object(
+                smart_router,
+                "classify_prompt_hybrid",
+                return_value={
+                    "route": "tools",
+                    "reason": "new_task",
+                    "web_model": "fast",
+                    "effort": "low",
+                    "router_source": "test",
+                    "router_ms": 1,
+                    "requires_post_review": False,
+                    "plan_prespin": False,
+                },
+            ):
+                handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": "buat modul baru untuk mengekspor seluruh metrik prometheus ke file terpisah sekarang",
+                        "invocationNum": 0,
+                        "workspacePath": str(tp),
+                    },
+                    relay_base_dir=rdir,
+                )
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertFalse(board["executor_verified"])
+            self.assertEqual(board["reviewer_signoff"], "pending")
+            self.assertEqual(board["helper_signoff"], "pending")
+            self.assertEqual(board["modified_files"], [])
+            self.assertEqual(board["last_test_summary"], {})
 
 
 if __name__ == "__main__":

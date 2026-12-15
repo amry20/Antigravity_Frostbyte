@@ -2106,6 +2106,72 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertIn("reason=upstream_eviction", dbg)
             self.assertIn("wire_identical=True", dbg)
 
+    def test_cache_drop_ignores_volatile_envelope_metadata(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon = MitmPipeline(mitm_dir=mitm_dir)
+            contents = [
+                {"role": "user", "parts": [{"text": "hello " * 20}]},
+                {"role": "model", "parts": [{"text": "hi"}]},
+                {"role": "user", "parts": [{"text": "step 1"}]},
+            ]
+            hdrs = {"authorization": "Bearer tok-1"}
+
+            def _req(request_type: str, user_agent: str):
+                return asyncio.run(
+                    addon.process_request(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent?alt=sse",
+                        headers=hdrs,
+                        raw_text=json.dumps(
+                            {
+                                "model": "gemini-4-hydrogen",
+                                "project": "p1",
+                                "requestType": request_type,
+                                "userAgent": user_agent,
+                                "request": {"contents": contents},
+                            }
+                        ),
+                    )
+                )
+
+            req1 = _req("agent", "antigravity/1.0")
+            addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps(
+                    {"response": {"usageMetadata": {"promptTokenCount": 30000, "cachedContentTokenCount": 25000}}}
+                ).encode("utf-8"),
+                metadata=req1.metadata,
+            )
+            req2 = _req("chat", "antigravity/1.1")
+            res2 = addon.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps(
+                    {"response": {"usageMetadata": {"promptTokenCount": 30000, "cachedContentTokenCount": 0}}}
+                ).encode("utf-8"),
+                metadata=req2.metadata,
+            )
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "upstream_eviction")
+            meta1 = req1.metadata["frostbyte_req"]
+            meta2 = req2.metadata["frostbyte_req"]
+            self.assertEqual(meta1["req_meta_hash"], meta2["req_meta_hash"])
+            self.assertNotEqual(meta1["req_meta_parts"]["body:requestType"], meta2["req_meta_parts"]["body:requestType"])
+            self.assertNotEqual(meta1["req_meta_parts"]["body:userAgent"], meta2["req_meta_parts"]["body:userAgent"])
+            dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("reason=upstream_eviction", dbg)
+            self.assertIn("meta_changed=", dbg)
+
 
 if __name__ == "__main__":
     unittest.main()

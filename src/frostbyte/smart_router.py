@@ -2644,12 +2644,14 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 break
 
         model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+        plan_upper = text.upper()
+        plan_like = ("FIX_PLAN:" in plan_upper) or ("NEEDS_LOCAL_TOOLS:" in plan_upper)
         if (
             status == "completed"
             and text
             and purpose in ("plan", "qa", "hybrid_pack")
             and _NEEDS_CONTEXT_REPLY_RE.search(text) is None
-            and (purpose in ("plan", "hybrid_pack") or "FIX_PLAN:" in text or len(text) >= 240)
+            and (purpose == "plan" or plan_like)
         ):
             cur_board_plan = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             prev_round = int(cur_board_plan.get("plan_negotiation_round") or 0)
@@ -2714,77 +2716,101 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 )
                 debate_ctx = f"\nRecent 3-Party Debate Log:\n{cur_debate}\n" if cur_debate else ""
                 obj_reason = (obj_note or "Verify feasibility against local repo facts.")[:350]
+                revise_target = "FIX_PLAN / proposal" if "FIX_PLAN:" in text.upper() else "proposal/answer"
                 revise_prompt = (
                     f"[Helper Pre-Execution Objection | Round {neg_round}]\n"
                     f"Helper (`{DEFAULT_HELPER_CONTEXT_MODEL}`) objected to the proposal:\n{obj_reason}\n"
                     f"{debate_ctx}\n"
-                    "Revise the FIX_PLAN / proposal to address this objection concisely before Executor validation."
+                    f"Revise the {revise_target} to address this objection concisely before Executor validation."
                 )
-                hops_used += 1
-                t_rev = web_relay_client.start_background_turn(
-                    prompt=revise_prompt,
-                    model=model,
-                    effort=effort,
-                    relay_id=relay_id,
-                    conversation_id=cid,
-                    parent_request_id=req_id,
-                    parent_response_id=resp_id,
-                    timeout=timeout_s,
-                    base_dir=relay_dir,
-                )
-                t_rev_id = str(t_rev.get("task_id") or "")
-                if t_rev_id:
-                    collab_blackboard.set_pending_web_task(
-                        session_key,
-                        task_id=t_rev_id,
-                        purpose=purpose,
+                rev_text = ""
+                t_rev_done: dict[str, Any] | None = None
+                t_rev_id = ""
+                last_rev_fail = "Reviewer revision failed or timed out."
+                for rev_attempt in range(2):
+                    hops_used += 1
+                    attempt_prompt = revise_prompt
+                    if rev_attempt > 0:
+                        attempt_prompt += (
+                            "\nRetry: the previous revision failed or returned no valid proposal. "
+                            "Return a complete revised proposal now."
+                        )
+                    t_rev = web_relay_client.start_background_turn(
+                        prompt=attempt_prompt,
                         model=model,
+                        effort=effort,
                         relay_id=relay_id,
-                        prompt_preview=f"[plan-rev round {neg_round}]",
-                        hops_used=hops_used,
-                        max_hops=max_hops,
-                        status="running",
-                        base_dir=collab_dir,
+                        conversation_id=cid,
+                        parent_request_id=req_id,
+                        parent_response_id=resp_id,
+                        timeout=timeout_s,
+                        base_dir=relay_dir,
                     )
-                t_rev_done = _wait_until_terminal(t_rev_id, timeout_s=timeout_s, base_dir=relay_dir) if t_rev_id else None
-                if isinstance(t_rev_done, dict) and str(t_rev_done.get("status") or "") == "completed":
-                    rev_text = str(t_rev_done.get("display_text") or t_rev_done.get("text") or "").strip()
-                    if not _is_valid_reviewer_plan(rev_text, "completed"):
-                        rev_vote = "pending"
-                        obj_note = obj_note or "Reviewer revision returned empty or non-plan output."
+                    t_rev_id = str(t_rev.get("task_id") or "")
+                    if t_rev_id:
+                        collab_blackboard.set_pending_web_task(
+                            session_key,
+                            task_id=t_rev_id,
+                            purpose=purpose,
+                            model=model,
+                            relay_id=relay_id,
+                            prompt_preview=f"[plan-rev round {neg_round}]",
+                            hops_used=hops_used,
+                            max_hops=max_hops,
+                            status="running",
+                            base_dir=collab_dir,
+                        )
+                    t_rev_done = _wait_until_terminal(t_rev_id, timeout_s=timeout_s, base_dir=relay_dir) if t_rev_id else None
+                    if isinstance(t_rev_done, dict) and str(t_rev_done.get("status") or "") == "completed":
+                        rev_text = str(t_rev_done.get("display_text") or t_rev_done.get("text") or "").strip()
+                        if _is_valid_reviewer_plan(rev_text, "completed"):
+                            break
+                        last_rev_fail = "Reviewer revision returned empty or non-plan output."
+                    else:
+                        last_rev_fail = "Reviewer revision failed or timed out."
+                    if hops_used >= max_hops:
                         break
-                    final_task = t_rev_done
-                    text = rev_text
-                    task_id = t_rev_id
-                    model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
-                    p_hash = collab_blackboard.compute_plan_hash(text)
-                    neg_round += 1
-                    rev_vote = "agree"
+                if not _is_valid_reviewer_plan(rev_text, "completed"):
+                    rev_vote = "pending"
+                    obj_note = last_rev_fail
                     collab_blackboard.record_plan_vote(
                         session_key,
-                        reviewer_vote=rev_vote,
+                        reviewer_vote="pending",
                         negotiation_round=neg_round,
                         plan_hash=p_hash,
                         actor_role="reviewer",
-                        debate_note=rev_text[:240],
+                        debate_note=last_rev_fail,
                         base_dir=collab_dir,
                     )
-                    cur_debate = collab_blackboard.format_plan_debate_log(
-                        collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
-                    )
-                    val_res = validate_plan_with_helper(
-                        text,
-                        prompt_goal=str(job.get("prompt") or ""),
-                        debate_history=cur_debate,
-                        mitm_dir=eff_mitm_dir,
-                    )
-                    h_vote = str(val_res.get("vote") or "pending")
-                    h_reason = str(val_res.get("reason") or "").strip()
-                    obj_note = h_reason if h_vote == "object" else ""
-                else:
-                    rev_vote = "pending"
-                    obj_note = obj_note or "Reviewer revision failed or timed out."
                     break
+                final_task = t_rev_done if isinstance(t_rev_done, dict) else final_task
+                text = rev_text
+                task_id = t_rev_id
+                model_label = str(final_task.get("model_display") or final_task.get("model") or model).strip()
+                p_hash = collab_blackboard.compute_plan_hash(text)
+                neg_round += 1
+                rev_vote = "agree"
+                collab_blackboard.record_plan_vote(
+                    session_key,
+                    reviewer_vote=rev_vote,
+                    negotiation_round=neg_round,
+                    plan_hash=p_hash,
+                    actor_role="reviewer",
+                    debate_note=rev_text[:240],
+                    base_dir=collab_dir,
+                )
+                cur_debate = collab_blackboard.format_plan_debate_log(
+                    collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+                )
+                val_res = validate_plan_with_helper(
+                    text,
+                    prompt_goal=str(job.get("prompt") or ""),
+                    debate_history=cur_debate,
+                    mitm_dir=eff_mitm_dir,
+                )
+                h_vote = str(val_res.get("vote") or "pending")
+                h_reason = str(val_res.get("reason") or "").strip()
+                obj_note = h_reason if h_vote == "object" else ""
             collab_blackboard.record_plan_vote(
                 session_key,
                 reviewer_vote=rev_vote,
@@ -2931,6 +2957,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 purpose in ("plan", "consult", "post_fix_review")
                 or (purpose == "hybrid_pack" and ("fix plan" in low_txt or "fix_plan:" in low_txt or "needs_local_tools:" in low_txt))
             ):
+                cur_plan_board = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
                 collab_blackboard.set_last_audit_plan(
                     session_key,
                     text=text,
@@ -2938,6 +2965,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     task_id=task_id,
                     purpose=purpose,
                     ttl_sec=600.0,
+                    plan_hash=str(cur_plan_board.get("plan_hash") or ""),
                     base_dir=collab_dir,
                 )
             if purpose == "mid_task_check":
@@ -2992,18 +3020,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 )
             collab_blackboard.update_blackboard(
                 session_key,
-                {
-                    "pending_web_task": {
-                        "task_id": task_id,
-                        "purpose": purpose,
-                        "model": model_label,
-                        "relay_id": relay_id,
-                        "hops_used": hops_used,
-                        "max_hops": max_hops,
-                        "status": "completed",
-                        "created_at": time.time(),
-                    }
-                },
+                {"pending_web_task": {}},
                 base_dir=collab_dir,
             )
             return {"ok": True, "task_id": task_id, "status": "completed", "hops_used": hops_used, "model": model_label}
@@ -3357,6 +3374,24 @@ def try_run_deterministic_check(prompt: str, *, cwd: Path | None = None, timeout
     return {"label": label, "output": clean_out}
 
 
+def _excerpt_for_helper(text: str, limit: int = 6000) -> str:
+    """Return *text* whole when short, else a line-aligned head+tail excerpt (never mid-sentence)."""
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    head_budget = max(1, int(limit * 0.72))
+    tail_budget = max(1, limit - head_budget - 64)
+    head = cleaned[:head_budget]
+    nl = head.rfind("\n")
+    if nl > head_budget // 2:
+        head = head[:nl]
+    tail = cleaned[-tail_budget:]
+    nl_tail = tail.find("\n")
+    if 0 <= nl_tail < tail_budget // 2:
+        tail = tail[nl_tail + 1 :]
+    return f"{head.rstrip()}\n\n...[middle omitted for length; proposal resumes below]...\n\n{tail.lstrip()}"
+
+
 def validate_plan_with_helper(
     proposal_text: str,
     *,
@@ -3370,33 +3405,38 @@ def validate_plan_with_helper(
     hist_block = f"Recent 3-Party Debate Log:\n{debate_history[:800]}\n\n" if debate_history else ""
     val_prompt = (
         "You are Role 1 (Helper) in FrostByte's Pre-Execution 3-Party Plan Consensus.\n"
-        "Review the Senior Reviewer's proposal against the user goal and any prior debate rounds.\n"
+        "Independently challenge the Senior Reviewer's proposal against the user goal and any prior debate rounds.\n"
         "Reply ONLY JSON: {\"vote\": \"agree\"|\"object\", \"reason\": \"<= 25 words\"}.\n"
-        "Vote 'object' ONLY if the proposal has an obvious missing file/verification step or contradicts the user goal.\n\n"
-        f"User Goal: {prompt_goal[:400]}\n"
+        "Vote 'object' if ANY of: (1) a target file/symbol is missing or wrong, (2) there is no concrete verification/test step, "
+        "(3) the proposal contradicts the user goal or an unresolved prior objection, or (4) the patch steps are incomplete.\n"
+        "Do not agree by default; only vote 'agree' when the plan is complete and verifiable.\n"
+        "An explicit 'middle omitted for length' marker is not a defect; judge the visible head and tail.\n\n"
+        f"User Goal: {prompt_goal[:800]}\n"
         f"{hist_block}"
-        f"Proposal:\n{proposal_text[:1200]}"
+        f"Proposal:\n{_excerpt_for_helper(proposal_text)}"
     )
-    res = call_helper_llm_json(
-        val_prompt,
-        mitm_dir=mitm_dir,
-        timeout_sec=max(4.0, DEFAULT_HELPER_TIMEOUT_SEC),
-        helper_model=DEFAULT_HELPER_CONTEXT_MODEL,
-        max_tokens=96,
-        response_schema={
-            "type": "OBJECT",
-            "properties": {
-                "vote": {"type": "STRING", "enum": ["agree", "object"]},
-                "reason": {"type": "STRING"},
+    res: dict[str, Any] | None = None
+    for _attempt in range(2):
+        res = call_helper_llm_json(
+            val_prompt,
+            mitm_dir=mitm_dir,
+            timeout_sec=max(4.0, DEFAULT_HELPER_TIMEOUT_SEC),
+            helper_model=DEFAULT_HELPER_CONTEXT_MODEL,
+            max_tokens=96,
+            response_schema={
+                "type": "OBJECT",
+                "properties": {
+                    "vote": {"type": "STRING", "enum": ["agree", "object"]},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["vote", "reason"],
             },
-            "required": ["vote", "reason"],
-        },
-    )
-    if isinstance(res, dict) and str(res.get("vote") or "").strip().lower() in ("agree", "object"):
-        return {
-            "vote": str(res["vote"]).strip().lower(),
-            "reason": str(res.get("reason") or "").strip()[:240],
-        }
+        )
+        if isinstance(res, dict) and str(res.get("vote") or "").strip().lower() in ("agree", "object"):
+            return {
+                "vote": str(res["vote"]).strip().lower(),
+                "reason": str(res.get("reason") or "").strip()[:240],
+            }
     return {"vote": "pending", "reason": "helper_timeout_fallback"}
 
 

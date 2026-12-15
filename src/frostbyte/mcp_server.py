@@ -458,6 +458,22 @@ def _handle_web_relay_tool(name: str, args: dict[str, Any], cfg: Config | None =
             dm=bool(args.get("dm", False)),
             timeout=_opt_int(args, "timeout", 180, minimum=30, maximum=1800),
         )
+        try:
+            web_relay_store.append_auto_route_log(
+                {
+                    "conversation_id": eff_cid or eff_relay_id,
+                    "route": "web_relay",
+                    "reason": "fb_web_chat_direct",
+                    "model": str((task or {}).get("model") or args.get("model") or ""),
+                    "injected": False,
+                    "prompt_preview": prompt,
+                    "task_id": str((task or {}).get("task_id") or ""),
+                    "relay_id": eff_relay_id,
+                    "outcome": "dispatched",
+                }
+            )
+        except Exception:
+            pass
         if wait_s > 0.0:
             task = web_relay_client.wait_for_task(task["task_id"], wait_seconds=wait_s) or task
             task = _maybe_auto_resolve_web_task(task, args=args, wait_s=wait_s, cfg=cfg) or task

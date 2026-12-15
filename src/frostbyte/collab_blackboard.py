@@ -288,7 +288,7 @@ def is_plan_approved(board: dict[str, Any], plan_hash: str = "") -> bool:
         return False
     if plan_hash:
         a_hash = str(board.get("approved_plan_hash") or "").strip()
-        if a_hash != plan_hash:
+        if a_hash and a_hash != plan_hash:
             return False
     return True
 
@@ -466,6 +466,7 @@ def set_last_audit_plan(
     task_id: str = "",
     purpose: str = "hybrid_pack",
     ttl_sec: float = 600.0,
+    plan_hash: str = "",
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     cleaned = str(text or "").strip()
@@ -478,6 +479,7 @@ def set_last_audit_plan(
         "purpose": str(purpose or "hybrid_pack")[:32],
         "model": str(model or "")[:48],
         "text": cleaned,
+        "plan_hash": str(plan_hash or "").strip()[:32],
         "ttl_sec": max(60.0, float(ttl_sec)),
         "created_at": time.time(),
         "consumed_by_main": False,
