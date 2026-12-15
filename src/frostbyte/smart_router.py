@@ -2347,7 +2347,7 @@ def pack_collab_brief(
         f"Team roles: Helper ({DEFAULT_HELPER_CONTEXT_MODEL}) = Dispatcher/File Reader | You (Web Relay) = Senior Reviewer/Reasoner | Main IDE Model = Executor/Verifier.",
         "History & Context Rules: Leverage existing workspace chat history first; do NOT re-ask for files already sent unless changed. "
         "If an unread local file, line range, or symbol is truly needed, reply ONLY with `NEEDS_CONTEXT: path/file.py:symbol_or_start-end` (Helper will read and send it).",
-        "Directive Rule: Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]`) so Main Model executes directly without searching files.",
+        "Directive Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.",
     ]
     if decision:
         lines.append(
@@ -3126,6 +3126,58 @@ def build_stuck_consult_prompt(
             )
     lines.append("Give 2-3 concise root-cause hypotheses and the single cheapest decisive diagnostic check next.")
     return "\n".join(lines)[:3000]
+
+
+_DETERMINISTIC_CHECK_PATTERNS: tuple[tuple[str, list[str]], ...] = (
+    ("git status", ["git", "status", "--short", "--branch"]),
+    ("git diff --stat", ["git", "diff", "--stat"]),
+    ("frostbyte doctor", [sys.executable, "-m", "frostbyte.cli", "doctor"]),
+)
+_DETERMINISTIC_PROMPT_RE = re.compile(
+    r"^(?:cek|check|run|jalankan|lihat|tampilkan)?\s*(git\s+status|git\s+diff(?:\s+--stat)?|(?:frostbyte|python\s+-m\s+frostbyte\.cli)\s+doctor)[.!?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def try_run_deterministic_check(prompt: str, *, cwd: Path | None = None, timeout_sec: float = 4.5) -> dict[str, Any] | None:
+    """Run strictly read-only deterministic status checks locally so MITM short-circuits at 0 IDE tokens."""
+    text = (prompt or "").strip()
+    m = _DETERMINISTIC_PROMPT_RE.match(text)
+    if not m:
+        return None
+    norm = " ".join(m.group(1).lower().split())
+    cmd: list[str] | None = None
+    label = norm
+    if norm == "git status":
+        cmd = ["git", "status", "--short", "--branch"]
+    elif norm in ("git diff", "git diff --stat"):
+        cmd = ["git", "diff", "--stat"]
+        label = "git diff --stat"
+    elif norm.endswith("doctor"):
+        cmd = [sys.executable, "-m", "frostbyte.cli", "doctor"]
+        label = "frostbyte doctor"
+    if not cmd:
+        return None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or proc.stderr or "").strip() or "(clean / no output)"
+    clean_out, _ = scrub_secrets(out)
+    if len(clean_out) > 1500:
+        clean_out = clean_out[:1470].rstrip() + "\n... [truncated]"
+    return {"label": label, "output": clean_out}
 
 
 def _main(argv: list[str] | None = None) -> int:

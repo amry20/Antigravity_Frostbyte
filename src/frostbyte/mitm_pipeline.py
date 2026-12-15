@@ -1054,7 +1054,11 @@ class MitmPipeline:
 
         t0 = time.monotonic()
         already_checked = task_id in self._short_circuit_checked_tasks
-        wait_s = 0.0 if already_checked else 3.5
+        try:
+            default_wait_s = max(0.0, min(45.0, float(os.environ.get("FROSTBYTE_MITM_WR_WAIT_SEC", "22.0") or 22.0)))
+        except ValueError:
+            default_wait_s = 22.0
+        wait_s = 0.0 if already_checked else default_wait_s
         if not already_checked:
             self._short_circuit_checked_tasks[task_id] = None
             while len(self._short_circuit_checked_tasks) > 256:

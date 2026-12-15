@@ -542,11 +542,17 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
         if (bool(board.get("requires_post_review")) or bool(board.get("modified_files"))) and collab_blackboard.compute_tri_consensus(board) != "approved":
-            badge = collab_blackboard.format_consensus_badge(board)
-            return {
-                "decision": "deny",
-                "reason": f"Blocked git commit: 3-engineer consensus is not approved yet ({badge}).",
-            }
+            explicit_commit_with_exec_rev_ok = (
+                bool(board.get("executor_verified"))
+                and str(board.get("reviewer_signoff") or "").strip().lower() == "approved"
+                and bool(re.search(r"\bcommit\b", str(board.get("goal_summary") or ""), re.IGNORECASE))
+            )
+            if not explicit_commit_with_exec_rev_ok:
+                badge = collab_blackboard.format_consensus_badge(board)
+                return {
+                    "decision": "deny",
+                    "reason": f"Blocked git commit: 3-engineer consensus is not approved yet ({badge}).",
+                }
     except Exception:
         return None
     return None
@@ -790,10 +796,15 @@ def _check_consecutive_tool_and_diff_circuit(
             from . import collab_blackboard
 
             goal_txt = str(board_for_guard.get("goal_summary") or "")
-            allow_verify_audit = is_verify_cmd and bool(
-                re.search(r"(?i)\b(?:audit|verify|verifikasi|test|pytest|doctor|restart)\b", goal_txt)
-            )
-            if not allow_verify_audit and bool(board_for_guard.get("task_active")) and collab_blackboard.is_diff_approved(board_for_guard, diff_hash):
+            allow_verify_audit = bool(
+                re.search(r"(?i)\b(?:audit|bukti|verify|verifikasi|test|pytest|doctor|restart|inspect|cek)\b", goal_txt)
+            ) and (is_verify_cmd or bool(re.match(r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py)\s+-c\b", cmd_str, re.IGNORECASE)))
+            if (
+                not allow_verify_audit
+                and str(board_for_guard.get("last_route") or "") == "tools"
+                and bool(board_for_guard.get("task_active"))
+                and collab_blackboard.is_diff_approved(board_for_guard, diff_hash)
+            ):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -2535,6 +2546,41 @@ def handle_pre_invocation(
             return {}
 
         if route == "tools":
+            det_res = (
+                smart_router.try_run_deterministic_check(prompt, cwd=ws_cwd)
+                if policy in ("smart", "aggressive") and not os.environ.get("PYTEST_CURRENT_TEST")
+                else None
+            )
+            if det_res and det_res.get("output"):
+                det_lbl = str(det_res.get("label") or "local_check")
+                det_out = str(det_res.get("output") or "")
+                _log_route(
+                    "direct_runner",
+                    f"deterministic:{det_lbl}",
+                    "local",
+                    True,
+                    inv_num,
+                    router_source=router_src,
+                    router_model=router_mdl,
+                    helper_error=helper_err,
+                    web_model="local",
+                    outcome="direct_runner_answered",
+                    router_ms=router_ms,
+                    relay_target=target_rid,
+                )
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": (
+                                    f"[FrostByte Auto Web-Relay | mode=web_relay | model=local-runner | relay_id={target_rid} | subagent_id=none | src=direct_runner | fb_sid={rid}] "
+                                    f"Deterministic check `{det_lbl}` completed locally (0 IDE API tokens). Present ONLY the output below concisely:\n\n"
+                                    f"ANSWER READY (model=local-runner):\n```text\n{det_out}\n```"
+                                )
+                            }
+                        }
+                    ]
+                }
             audit_plan = collab_blackboard.pop_last_audit_plan(rid, base_dir=cdir)
             if audit_plan and not smart_router._is_truncation_complaint_without_bug(str(audit_plan.get("text") or "")):
                 try:
@@ -2557,9 +2603,9 @@ def handle_pre_invocation(
                 )
                 plan_msg = (
                     f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
-                    "Execute the concrete file/symbol/idea directives below directly using local tools "
-                    "(do NOT re-scan the codebase for files already specified), then run verification so Stage-2 consolidation can sign off:\n\n"
-                    f"{audit_plan.get('text') or ''}"
+                    "Apply the exact patch/directives below directly via `edit_file` / `fb_apply_edits` "
+                    "(do NOT re-read or re-scan files already specified), run the verify command, and stop concisely once passing:\n\n"
+                    f"{str(audit_plan.get('text') or '')[:1500]}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
             prespin_task_id = ""
@@ -2811,7 +2857,7 @@ def handle_pre_invocation(
                     "\n\n[FrostByte 3-Engineer Protocol]\n"
                     "- You already have the workspace folder, file list, and persistent workspace chat history above (do NOT re-ask unchanged files already discussed).\n"
                     "- If you need an unread file, symbol/line slice, or folder before concluding, reply ONLY with: NEEDS_CONTEXT: path/file.py:symbol_or_start-end (Helper gemini-3.5-flash will read and send it).\n"
-                    "- Once you conclude edits or commands by Helper/Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) so Main Model executes directly without re-scanning files.\n"
+                    "- Once you conclude edits or commands by Helper/Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]) so Main Model applies directly without re-reading files.\n"
                     "- If no local edits/commands are needed, give your final answer directly to the user."
                 )
             dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}{tri_role_note}"

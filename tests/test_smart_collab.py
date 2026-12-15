@@ -1648,7 +1648,8 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIsNone(out_run1.short_circuit_response)
             self.assertIsNone(out_run2.short_circuit_response)
             self.assertEqual(len(seen_waits), 2)
-            self.assertLessEqual(seen_waits[0], 4.0)
+            self.assertLessEqual(seen_waits[0], 25.0)
+            self.assertGreater(seen_waits[0], 0.0)
             self.assertEqual(seen_waits[1], 0.0)
 
             # 5) Addon skips responseheaders/response when short_circuited and normalizes headers
@@ -4509,6 +4510,68 @@ class TestSmartCollab(unittest.TestCase):
                     workspace_cwd=tp,
                 )
                 self.assertEqual(d_mutate["route"], "tools")
+
+    def test_deterministic_check_and_mitm_wait_window(self) -> None:
+        import asyncio
+        import os
+
+        self.assertIsNone(smart_router.try_run_deterministic_check("edit file app.py"))
+        with patch("frostbyte.smart_router.subprocess.run") as m_run:
+            m_run.return_value = type(
+                "Proc", (), {"returncode": 0, "stdout": "## master...origin/main\n", "stderr": ""}
+            )()
+            res = smart_router.try_run_deterministic_check("cek git status")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["label"], "git status")
+        self.assertIn("master", res["output"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            mdir = tp / "mitm"
+            rdir = tp / "web_relay"
+            mdir.mkdir()
+            web_relay_store.save_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            pipe = MitmPipeline(mitm_dir=mdir)
+            pipe.mitm_web_relay_short_circuit = True
+            contents_sc = [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": "[FrostByte Auto Web-Relay | mode=web_relay | model=fast | fb_sid=s2] pre_dispatched_task_id=t_wait22"
+                        }
+                    ],
+                }
+            ]
+            with (
+                patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": str(rdir)}),
+                patch(
+                    "frostbyte.web_relay_client.wait_for_task",
+                    return_value={
+                        "task_id": "t_wait22",
+                        "status": "completed",
+                        "collab_managed": True,
+                        "collab_done": True,
+                        "model_display": "fast",
+                        "display_text": "Answered at 0 IDE tokens",
+                    },
+                ) as m_wait,
+            ):
+                sc_res = asyncio.run(
+                    pipe._maybe_short_circuit_web_relay(
+                        host="daily-cloudcode-pa.googleapis.com",
+                        path="/v1internal:streamGenerateContent",
+                        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+                        contents=contents_sc,
+                        model_name="gemini-4-hydrogen",
+                        collab_sid="s2",
+                    )
+                )
+            self.assertIsNotNone(sc_res)
+            self.assertEqual(m_wait.call_args.kwargs["wait_seconds"], 22.0)
 
 
 if __name__ == "__main__":
