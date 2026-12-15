@@ -2587,17 +2587,20 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         )
         if purpose == "hybrid_pack":
             # hybrid_pack is Q&A/roundtable analysis, not a pre-execution write-lock gate.
-            final_board = collab_blackboard.update_blackboard(
-                session_key,
-                {
-                    "plan_consensus": "none",
-                    "plan_negotiation_round": 0,
-                    "helper_plan_vote": "pending",
-                    "reviewer_plan_vote": "pending",
-                    "executor_plan_vote": "pending",
-                },
-                base_dir=collab_dir,
-            )
+            if not (str(final_board.get("plan_hash") or "").strip() and int(final_board.get("plan_negotiation_round") or 0) > 0):
+                final_board = collab_blackboard.update_blackboard(
+                    session_key,
+                    {
+                        "plan_consensus": "none",
+                        "plan_negotiation_round": 0,
+                        "helper_plan_vote": "pending",
+                        "reviewer_plan_vote": "pending",
+                        "executor_plan_vote": "pending",
+                        "plan_hash": "",
+                        "approved_plan_hash": "",
+                    },
+                    base_dir=collab_dir,
+                )
         collab_blackboard.clear_pending_web_task(
             session_key,
             task_id=str(job.get("task_id") or ""),

@@ -922,6 +922,152 @@ class AuditAnomalyFixTests(unittest.TestCase):
             self.assertEqual(board.get("helper_plan_vote"), "pending")
             self.assertEqual(board.get("plan_hash"), "")
 
+    def test_pre_dispatched_task_avoids_subagent_spawn_and_timed_out_prespin_fails_open(self) -> None:
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            sid = "sess-anti-stall"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "web_relay",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "addressed_to_all_three": True,
+                "requires_post_review": False,
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with patch.dict(
+                os.environ,
+                env_no_pytest,
+                clear=True,
+            ), patch.object(
+                web_relay_store, "resolve_web_relay_dir", return_value=rdir
+            ), patch.object(
+                collab_blackboard, "resolve_collab_dir", return_value=cdir
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                hook, "_try_dashboard_collab_dispatch", return_value={"task_id": "task_pre_999", "status": "running"}
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": "Diskusikan arsitektur ini",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("pre_dispatched_task_id=task_pre_999", msg)
+            self.assertIn("do NOT spawn a `fb-web-relay` subagent", msg)
+
+            # Timed-out prespin task with pending votes must fail open on write-gate instead of deadlocking.
+            collab_blackboard.set_pending_web_task(
+                sid,
+                task_id="task_prespin_timeout",
+                purpose="plan",
+                model="fast",
+                relay_id="ws_test",
+                status="running",
+                base_dir=cdir,
+            )
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "plan_negotiation_round": 1,
+                    "helper_plan_vote": "pending",
+                    "reviewer_plan_vote": "pending",
+                },
+                base_dir=cdir,
+            )
+            with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir), patch.object(
+                web_relay_store, "resolve_web_relay_dir", return_value=rdir
+            ), patch.object(
+                web_relay_store,
+                "load_task",
+                return_value={"task_id": "task_prespin_timeout", "status": "timed_out"},
+            ):
+                gate_res = hook._check_collab_write_lock(sid)
+            self.assertIsNone(gate_res)
+
+    def test_tools_turn0_prespin_activates_gate_and_running_debate_status(self) -> None:
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            sid = "sess-tools-turn0"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "plan_prespin": True,
+                "requires_post_review": True,
+                "target_hints": [],
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with patch.dict(
+                os.environ,
+                env_no_pytest,
+                clear=True,
+            ), patch.object(
+                web_relay_store, "resolve_web_relay_dir", return_value=rdir
+            ), patch.object(
+                collab_blackboard, "resolve_collab_dir", return_value=cdir
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                hook, "_try_dashboard_collab_dispatch", return_value={"task_id": "task_prespin_1", "status": "running"}
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "prompt": "Audit dan perbaiki timeout di src/frostbyte/web_relay_client.py",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(board.get("plan_negotiation_round"), 1)
+            self.assertEqual(board.get("debate_status"), "running")
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

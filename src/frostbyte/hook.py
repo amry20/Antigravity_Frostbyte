@@ -549,16 +549,47 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
             # Approved pre-execution plan opens the write-lock. A still-running read-only
             # Web Relay audit/QA task must not re-block the executor from applying the fix.
             return None
+        if bool(board.get("escalation_flag")):
+            return None
         if (plan_round >= 1 or plan_cons != "none") and not collab_blackboard.is_plan_approved(board):
+            hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
+            rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
+            ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
+            if plan_cons != "rejected" and hv == "pending" and rv == "pending":
+                pt_chk = board.get("pending_web_task")
+                if not isinstance(pt_chk, dict) or not pt_chk:
+                    if (
+                        not str(board.get("plan_hash") or "").strip()
+                        and not str(board.get("plan_objection_note") or "").strip()
+                        and not (board.get("plan_open_objections") or [])
+                    ):
+                        return None
+                if isinstance(pt_chk, dict) and pt_chk:
+                    pt_created = float(pt_chk.get("created_at") or 0.0)
+                    pt_expired = pt_created > 0.0 and (time.time() - pt_created) >= float(
+                        collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS
+                    )
+                    pt_tid = str(pt_chk.get("task_id") or "").strip()
+                    pt_failed = False
+                    if pt_tid and pt_tid != "prespin_pending":
+                        try:
+                            t_chk = web_relay_store.load_task(pt_tid)
+                            pt_failed = isinstance(t_chk, dict) and str(t_chk.get("status") or "") in (
+                                "failed",
+                                "error",
+                                "cancelled",
+                                "timed_out",
+                            )
+                        except Exception:
+                            pt_failed = False
+                    if pt_expired or pt_failed:
+                        return None
             pending_roles = [
                 r
                 for r in ("helper", "reviewer", "executor")
                 if str(board.get(f"{r}_plan_vote") or "pending").strip().lower() != "agree"
             ]
             roles_txt = ", ".join(pending_roles) if pending_roles else "plan_hash mismatch"
-            hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
-            rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
-            ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
             ph = str(board.get("plan_hash") or "").strip()
             hash_arg = f" --plan-hash {ph}" if ph else ""
             return {
@@ -571,8 +602,6 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round."
                 ),
             }
-        if bool(board.get("escalation_flag")):
-            return None
         pt = board.get("pending_web_task")
         if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
             return None
@@ -3002,6 +3031,22 @@ def handle_pre_invocation(
                         pass
                 if not prespin_task_id:
                     dispatched_prespin = bool(smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True))
+                if dispatched_prespin:
+                    try:
+                        cur_b = collab_blackboard.load_blackboard(rid, base_dir=cdir)
+                        if int(cur_b.get("plan_negotiation_round") or 0) == 0:
+                            collab_blackboard.update_blackboard(
+                                rid,
+                                {
+                                    "plan_negotiation_round": 1,
+                                    "debate_status": str(cur_b.get("debate_status") or "idle")
+                                    if str(cur_b.get("debate_status") or "idle") != "idle"
+                                    else "running",
+                                },
+                                base_dir=cdir,
+                            )
+                    except Exception:
+                        pass
                 if not dispatched_prespin:
                     try:
                         collab_blackboard.clear_pending_web_task(rid, base_dir=cdir)
@@ -3042,6 +3087,10 @@ def handle_pre_invocation(
                     )
                 if gather_brief:
                     parts_msg.append(gather_brief)
+                if prespin_task_id or decision.get("plan_prespin"):
+                    prespin_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
+                    if prespin_gate_hint:
+                        parts_msg.append(prespin_gate_hint)
                 parts_msg.append(
                     "Collab Gate: Web Relay peer is active for this task. "
                     "Consult `fb-web-relay` (`Model=\"flash_lite\"`, `model=\"fast\"` or `\"pro\"`) if unexpected anomalies/errors occur, "
@@ -3374,8 +3423,10 @@ def handle_pre_invocation(
                 if pre_task_id:
                     task_instr = (
                         f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
-                        f"Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) "
-                        f"so it calls `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=25)` directly instead of `fb_web_chat`"
+                        f"Call `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=10)` directly "
+                        "(do NOT spawn a `fb-web-relay` subagent and do NOT call `fb_web_chat`); "
+                        "if status is timed_out/failed or display_text is empty after polling, "
+                        "escalate immediately and continue with local tools + Helper without stalling"
                     )
                 else:
                     task_instr = (
