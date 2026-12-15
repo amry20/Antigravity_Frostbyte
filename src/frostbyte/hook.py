@@ -2246,7 +2246,12 @@ def _extract_transcript_turn_info(transcript_path_raw: Any) -> tuple[str, str, s
                     if extracted:
                         step_val = str(rec.get("step_index") or "").strip()
                         return step_val, extracted, latest_source, has_post_user_activity
-            if src in ("SYSTEM", "SYSTEM_SDK") or (src == "MODEL" and str(rec.get("content") or "").strip()):
+            is_session_start_sys = src in ("SYSTEM", "SYSTEM_SDK") and (
+                "injected by a SessionStart hook:" in str(rec.get("content") or "")
+            )
+            if (src in ("SYSTEM", "SYSTEM_SDK") and not is_session_start_sys) or (
+                src == "MODEL" and str(rec.get("content") or "").strip()
+            ):
                 has_post_user_activity = True
         return "", "", latest_source, has_post_user_activity
     except OSError:
@@ -2493,8 +2498,10 @@ def handle_pre_invocation(
         prev_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         goal_norm = " ".join(prompt.split())[:280]
         prev_goal_norm = str(prev_board.get("goal_summary") or "")
+        has_prior_turn = bool(prev_goal_norm or str(prev_board.get("last_user_step") or "").strip())
         is_resumed_step = bool(
             inv_num == 0
+            and has_prior_turn
             and (
                 (user_step and str(prev_board.get("last_user_step") or "") == user_step)
                 or has_post_user_activity

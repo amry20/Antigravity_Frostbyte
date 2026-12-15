@@ -34,6 +34,63 @@ GEMINI_LOGIN_URL = "https://gemini.google.com/app"
 DEFAULT_LOGIN_TIMEOUT_S = 180.0
 _CDP_HTTP_TIMEOUT_S = 3.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_CDP_TARGET_COOLDOWN_BASE_SEC = 3.0
+_CDP_TARGET_COOLDOWN_MAX_SEC = 30.0
+
+_CDP_TARGET_GUARD = threading.Lock()
+_CDP_TARGET_COOLDOWN: dict[str, dict[str, Any]] = {}
+
+
+def _normalize_cdp_target_key(ws_url: str) -> str:
+    return str(ws_url or "").strip()
+
+
+def _is_target_in_cooldown(ws_url: str, *, now: float | None = None) -> float:
+    key = _normalize_cdp_target_key(ws_url)
+    if not key:
+        return 0.0
+    cur_now = time.monotonic() if now is None else float(now)
+    with _CDP_TARGET_GUARD:
+        entry = _CDP_TARGET_COOLDOWN.get(key)
+        if not entry:
+            return 0.0
+        rem = float(entry.get("cooldown_until") or 0.0) - cur_now
+        return rem if rem > 0.0 else 0.0
+
+
+def _record_target_outcome(
+    ws_url: str,
+    *,
+    ok: bool,
+    error: str = "",
+    now: float | None = None,
+) -> float:
+    key = _normalize_cdp_target_key(ws_url)
+    if not key:
+        return 0.0
+    cur_now = time.monotonic() if now is None else float(now)
+    with _CDP_TARGET_GUARD:
+        if ok:
+            _CDP_TARGET_COOLDOWN.pop(key, None)
+            return 0.0
+        prev = _CDP_TARGET_COOLDOWN.get(key) or {}
+        failures = int(prev.get("failures") or 0) + 1
+        delay = min(_CDP_TARGET_COOLDOWN_MAX_SEC, _CDP_TARGET_COOLDOWN_BASE_SEC * (2 ** min(failures - 1, 4)))
+        _CDP_TARGET_COOLDOWN[key] = {
+            "failures": failures,
+            "cooldown_until": cur_now + delay,
+            "last_error": str(error or ""),
+        }
+        return delay
+
+
+def reset_cdp_cooldowns(ws_url: str | None = None) -> None:
+    """Clear per-target CDP cooldown state (all targets if ws_url is None)."""
+    with _CDP_TARGET_GUARD:
+        if ws_url is None:
+            _CDP_TARGET_COOLDOWN.clear()
+            return
+        _CDP_TARGET_COOLDOWN.pop(_normalize_cdp_target_key(ws_url), None)
 
 _GOOGLE_COOKIE_DOMAINS = (
     "gemini.google.com",
@@ -194,8 +251,16 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
 
-    with socket.create_connection((parsed.hostname, parsed.port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+    deadline = time.monotonic() + max(0.2, float(timeout))
+
+    def _remaining_timeout() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError(f"CDP {method} timed out after {timeout:.1f}s")
+        return max(0.05, rem)
+
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=_remaining_timeout()) as sock:
+        sock.settimeout(_remaining_timeout())
         req = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {parsed.hostname}:{parsed.port}\r\n"
@@ -209,6 +274,7 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
 
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
+            sock.settimeout(_remaining_timeout())
             chunk = sock.recv(4096)
             if not chunk:
                 raise ConnectionError("CDP handshake closed before headers completed")
@@ -235,12 +301,15 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
 
         req_id = 1
         cmd = json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8")
+        sock.settimeout(_remaining_timeout())
         _ws_send_frame(sock, 0x1, cmd)
 
         frag_chunks: list[bytes] = []
         while True:
+            sock.settimeout(_remaining_timeout())
             fin, opcode, payload = _ws_recv_frame(sock, buf)
             if opcode == 0x9:  # Ping
+                sock.settimeout(_remaining_timeout())
                 _ws_send_frame(sock, 0xA, payload)
                 continue
             if opcode == 0xA:  # Pong
@@ -295,7 +364,12 @@ def build_cookie_header_from_cdp(cookies: list[dict[str, Any]], *, now: float | 
 
 def inspect_cdp_port(port: int, *, timeout: float = _CDP_HTTP_TIMEOUT_S) -> tuple[list[str], str]:
     """Return (page_urls, google_cookie_header) from a running CDP loopback port."""
-    targets_raw = _http_get_json(f"http://127.0.0.1:{port}/json/list", timeout=timeout)
+    deadline = time.monotonic() + max(0.5, float(timeout))
+
+    def _rem() -> float:
+        return max(0.2, deadline - time.monotonic())
+
+    targets_raw = _http_get_json(f"http://127.0.0.1:{port}/json/list", timeout=_rem())
     targets = targets_raw if isinstance(targets_raw, list) else []
     page_targets = [
         t for t in targets
@@ -303,39 +377,52 @@ def inspect_cdp_port(port: int, *, timeout: float = _CDP_HTTP_TIMEOUT_S) -> tupl
     ]
     page_urls = [str(t.get("url") or "") for t in page_targets]
 
-    chosen_ws = ""
-    for t in page_targets:
+    def _target_rank(t: dict[str, Any]) -> tuple[int, int]:
+        ws = str(t.get("webSocketDebuggerUrl") or "")
         u = str(t.get("url") or "").lower()
+        in_cd = 1 if _is_target_in_cooldown(ws) > 0.0 else 0
         if "gemini.google.com" in u:
-            chosen_ws = str(t["webSocketDebuggerUrl"])
-            break
-    if not chosen_ws:
-        for t in page_targets:
-            u = str(t.get("url") or "").lower()
-            if "google.com" in u:
-                chosen_ws = str(t["webSocketDebuggerUrl"])
-                break
-    if not chosen_ws and page_targets:
-        chosen_ws = str(page_targets[0]["webSocketDebuggerUrl"])
+            return (in_cd, 0)
+        if "google.com" in u:
+            return (in_cd, 1)
+        return (in_cd, 2)
+
+    ordered_targets = sorted(page_targets, key=_target_rank)
+    healthy_targets = [t for t in ordered_targets if _is_target_in_cooldown(str(t.get("webSocketDebuggerUrl") or "")) <= 0.0]
+    candidate_targets = healthy_targets if healthy_targets else ordered_targets[:1]
 
     cookies: list[dict[str, Any]] = []
-    if chosen_ws:
+    for t in candidate_targets:
+        if time.monotonic() >= deadline:
+            break
+        ws_url = str(t.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            continue
         try:
-            res = cdp_call(chosen_ws, "Network.getAllCookies", timeout=timeout)
+            res = cdp_call(ws_url, "Network.getAllCookies", timeout=_rem())
             raw_c = res.get("cookies")
             if isinstance(raw_c, list):
+                _record_target_outcome(ws_url, ok=True)
                 cookies = raw_c
-        except Exception:
+                if cookies:
+                    break
+        except (OSError, TimeoutError, ConnectionError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+            _record_target_outcome(ws_url, ok=False, error=str(exc))
             cookies = []
 
-    if not cookies:
-        ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=timeout)
+    if not cookies and time.monotonic() < deadline:
+        ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=_rem())
         bws = str((ver or {}).get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
-        if bws.startswith("ws://"):
-            res = cdp_call(bws, "Storage.getCookies", timeout=timeout)
-            raw_c = res.get("cookies")
-            if isinstance(raw_c, list):
-                cookies = raw_c
+        if bws.startswith("ws://") and _is_target_in_cooldown(bws) <= 0.0:
+            try:
+                res = cdp_call(bws, "Storage.getCookies", timeout=_rem())
+                raw_c = res.get("cookies")
+                if isinstance(raw_c, list):
+                    _record_target_outcome(bws, ok=True)
+                    cookies = raw_c
+            except (OSError, TimeoutError, ConnectionError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+                _record_target_outcome(bws, ok=False, error=str(exc))
+                cookies = []
 
     return page_urls, build_cookie_header_from_cdp(cookies)
 

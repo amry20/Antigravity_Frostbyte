@@ -1582,7 +1582,7 @@ def decode_stream_generate_items(raw_text: str) -> list[dict[str, Any]]:
 _TRANSIENT_DISCONNECT_RE = re.compile(
     r"(empty reply|closed connection|server closed|connection reset|reset by peer|"
     r"connection was aborted|broken pipe|recv failure|unexpected eof|"
-    r"ssl_read|http/2 stream|curl:\s*\((?:35|52|55|56|92)\))",
+    r"transfer closed|partial file|ssl_read|http/2 stream|curl:\s*\((?:18|35|52|55|56|92)\))",
     re.I,
 )
 
@@ -1596,12 +1596,14 @@ def _is_pre_first_byte_disconnect(
     cancelled: bool,
     stderr_text: str,
 ) -> bool:
-    if cancelled or timed_out or items or (body_text or "").strip():
+    if cancelled or timed_out or items:
         return False
     st = str(http_status or "").strip()
     if st not in ("", "0", "000"):
         return False
     err = str(stderr_text or "").strip()
+    if (body_text or "").strip():
+        return bool(err and _TRANSIENT_DISCONNECT_RE.search(err))
     if st in ("0", "000") and not err:
         return True
     return bool(err and _TRANSIENT_DISCONNECT_RE.search(err))
@@ -1903,6 +1905,7 @@ _CDP_RECOVERY_GUARD = threading.Lock()
 _CDP_BACKOFF_STATE: dict[tuple[str, str], dict[str, Any]] = {}
 _CDP_BACKOFF_BASE_SEC = 2.0
 _CDP_BACKOFF_MAX_SEC = 30.0
+_CDP_CB_FAILURE_THRESHOLD = 3
 
 
 def _cdp_backoff_key(base_dir: Path | str | None, account_id: str | None) -> tuple[str, str]:
@@ -1926,12 +1929,36 @@ def _cdp_backoff_remaining(
         return rem if rem > 0.0 else 0.0
 
 
+def _cdp_circuit_state(
+    base_dir: Path | str | None,
+    account_id: str | None,
+    *,
+    now: float | None = None,
+) -> tuple[str, float]:
+    """Return ('closed'|'open'|'half_open', remaining_cooldown_sec) for scoped CDP circuit breaker."""
+    cur_now = time.monotonic() if now is None else float(now)
+    key = _cdp_backoff_key(base_dir, account_id)
+    with _CDP_RECOVERY_GUARD:
+        entry = _CDP_BACKOFF_STATE.get(key)
+        if not entry:
+            return "closed", 0.0
+        failures = int(entry.get("failures") or 0)
+        if failures < _CDP_CB_FAILURE_THRESHOLD:
+            return "closed", 0.0
+        open_until = float(entry.get("open_until") or entry.get("next_retry_at") or 0.0)
+        rem = open_until - cur_now
+        if rem > 0.0:
+            return "open", rem
+        return "half_open", 0.0
+
+
 def _record_cdp_outcome(
     base_dir: Path | str | None,
     account_id: str | None,
     *,
     ok: bool,
     error: str = "",
+    hard_failure: bool = True,
     now: float | None = None,
 ) -> float:
     cur_now = time.monotonic() if now is None else float(now)
@@ -1941,11 +1968,23 @@ def _record_cdp_outcome(
             _CDP_BACKOFF_STATE.pop(key, None)
             return 0.0
         prev = _CDP_BACKOFF_STATE.get(key) or {}
-        failures = int(prev.get("failures") or 0) + 1
+        prev_failures = int(prev.get("failures") or 0)
+        if not hard_failure:
+            delay = _CDP_BACKOFF_BASE_SEC
+            _CDP_BACKOFF_STATE[key] = {
+                "failures": prev_failures,
+                "next_retry_at": cur_now + delay,
+                "open_until": float(prev.get("open_until") or 0.0),
+                "last_error": str(error or ""),
+            }
+            return delay
+        failures = prev_failures + 1
         delay = min(_CDP_BACKOFF_MAX_SEC, _CDP_BACKOFF_BASE_SEC * (2 ** min(failures - 1, 4)))
+        open_until = (cur_now + delay) if failures >= _CDP_CB_FAILURE_THRESHOLD else float(prev.get("open_until") or 0.0)
         _CDP_BACKOFF_STATE[key] = {
             "failures": failures,
             "next_retry_at": cur_now + delay,
+            "open_until": open_until,
             "last_error": str(error or ""),
         }
         return delay
@@ -1966,8 +2005,16 @@ def _maybe_precheck_cdp_with_backoff(
     max_uses: int | None,
     timeout: int | float,
 ) -> dict[str, Any]:
+    cb_state, cb_rem = _cdp_circuit_state(base_dir, account_id)
+    if cb_state == "open":
+        return {
+            "triggered": False,
+            "status": "circuit_open",
+            "logged_in": False,
+            "backoff_remaining": round(cb_rem, 3),
+        }
     rem_backoff = _cdp_backoff_remaining(base_dir, account_id)
-    if rem_backoff > 0.0:
+    if rem_backoff > 0.0 and cb_state != "half_open":
         return {
             "triggered": False,
             "status": "backoff",
@@ -1985,18 +2032,28 @@ def _maybe_precheck_cdp_with_backoff(
             headless_timeout_sec=headless_to,
         )
         if cdp_res.get("triggered"):
+            st = str(cdp_res.get("status") or "")
             if cdp_res.get("logged_in"):
                 _record_cdp_outcome(base_dir, account_id, ok=True)
-            elif cdp_res.get("status") in ("error", "expired", "busy", "waiting_login", "cooldown"):
+            elif st in ("error", "expired"):
                 _record_cdp_outcome(
                     base_dir,
                     account_id,
                     ok=False,
-                    error=str(cdp_res.get("error") or cdp_res.get("status") or ""),
+                    hard_failure=True,
+                    error=str(cdp_res.get("error") or st),
+                )
+            elif st in ("busy", "waiting_login", "cooldown"):
+                _record_cdp_outcome(
+                    base_dir,
+                    account_id,
+                    ok=False,
+                    hard_failure=False,
+                    error=st,
                 )
         return cdp_res
     except Exception as exc:
-        _record_cdp_outcome(base_dir, account_id, ok=False, error=str(exc))
+        _record_cdp_outcome(base_dir, account_id, ok=False, hard_failure=True, error=str(exc))
         return {"triggered": True, "status": "error", "logged_in": False, "error": str(exc)}
 
 
@@ -2008,8 +2065,17 @@ def _recover_cdp_session_with_backoff(
     cancel_event: threading.Event | None = None,
     max_attempts: int = 2,
 ) -> dict[str, Any]:
+    cb_state, cb_rem = _cdp_circuit_state(base_dir, account_id)
+    if cb_state == "open":
+        return {
+            "triggered": False,
+            "status": "circuit_open",
+            "logged_in": False,
+            "cooldown_remaining": round(cb_rem, 3),
+        }
+    eff_attempts = 1 if cb_state == "half_open" else max(1, int(max_attempts))
     last_res: dict[str, Any] = {"triggered": False, "status": "skipped", "logged_in": False}
-    for attempt in range(max(1, int(max_attempts))):
+    for attempt in range(eff_attempts):
         if cancel_event is not None and cancel_event.is_set():
             break
         rem = rem_fn(0)
@@ -2037,16 +2103,18 @@ def _recover_cdp_session_with_backoff(
             if cdp_res.get("logged_in"):
                 _record_cdp_outcome(base_dir, account_id, ok=True)
                 return cdp_res
+            st = str(cdp_res.get("status") or "")
             _record_cdp_outcome(
                 base_dir,
                 account_id,
                 ok=False,
-                error=str(cdp_res.get("error") or cdp_res.get("status") or ""),
+                hard_failure=st not in ("busy", "waiting_login", "cooldown", "skipped"),
+                error=str(cdp_res.get("error") or st),
             )
-            if cdp_res.get("status") in ("skipped", "cooldown") or cdp_res.get("method") == "no_browser":
+            if st in ("skipped", "cooldown") or cdp_res.get("method") == "no_browser":
                 break
         except Exception as exc:
-            _record_cdp_outcome(base_dir, account_id, ok=False, error=str(exc))
+            _record_cdp_outcome(base_dir, account_id, ok=False, hard_failure=True, error=str(exc))
             last_res = {"triggered": True, "status": "error", "logged_in": False, "error": str(exc)}
     return last_res
 
@@ -2662,7 +2730,7 @@ def _stream_gemini_turn_unlocked(
         summary["errors"] = errs
 
     elapsed = round(time.monotonic() - started, 3)
-    has_curl_err = bool(stderr_text and not items)
+    has_curl_err = bool(stderr_text and (not items or _TRANSIENT_DISCONNECT_RE.search(stderr_text)))
     has_unmarked_stream_ok = (
         not http_status
         and not stderr_text

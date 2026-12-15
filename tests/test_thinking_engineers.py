@@ -1068,6 +1068,90 @@ class AuditAnomalyFixTests(unittest.TestCase):
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
 
+    def test_brand_new_session_after_session_start_is_not_skipped_as_resumed_step(self) -> None:
+        import json
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            sid = "sess-brand-new-after-ss"
+            tpath = base / "transcript.jsonl"
+            tpath.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "step_index": 0,
+                                "source": "USER_EXPLICIT",
+                                "type": "USER_INPUT",
+                                "content": "<USER_REQUEST>\nAudit koneksi putus di web_relay_client.py\n</USER_REQUEST>",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "source": "SYSTEM_SDK",
+                                "type": "SYSTEM_MESSAGE",
+                                "content": "The following system message was injected by a SessionStart hook:\n[Workspace Snapshot]",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "tools",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "plan_prespin": True,
+                "requires_post_review": True,
+                "target_hints": [],
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with patch.dict(
+                os.environ,
+                env_no_pytest,
+                clear=True,
+            ), patch.object(
+                web_relay_store, "resolve_web_relay_dir", return_value=rdir
+            ), patch.object(
+                collab_blackboard, "resolve_collab_dir", return_value=cdir
+            ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+                hook, "_try_dashboard_collab_dispatch", return_value={"task_id": "task_ss_1", "status": "running"}
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": sid,
+                        "transcriptPath": str(tpath),
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            self.assertIn("injectSteps", out)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

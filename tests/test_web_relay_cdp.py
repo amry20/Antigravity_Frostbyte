@@ -275,6 +275,106 @@ class TestWebRelayCdp(unittest.TestCase):
             self.assertIn("__Secure-1PSID=p1", web_relay_store.load_cookie(base_dir=base))
             self.assertTrue(fake_proc.terminated)
 
+    def test_cdp_call_enforces_overall_deadline_on_chatty_socket(self) -> None:
+        port = web_relay_cdp._allocate_loopback_port()
+        stop_ev = threading.Event()
+
+        def _chatty_ws() -> None:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv_sock:
+                srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv_sock.bind(("127.0.0.1", port))
+                srv_sock.listen(1)
+                conn, _ = srv_sock.accept()
+                with conn:
+                    raw = b""
+                    while b"\r\n\r\n" not in raw:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        raw += chunk
+                    key = ""
+                    for line in raw.decode("latin-1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                            break
+                    accept = base64.b64encode(
+                        hashlib.sha1((key + web_relay_cdp._WS_GUID).encode("ascii")).digest()
+                    ).decode("ascii")
+                    conn.sendall(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    # Keep sending unrelated event frames every 60ms without answering id=1
+                    while not stop_ev.is_set():
+                        try:
+                            payload = json.dumps({"method": "Network.loadingFinished", "params": {}}).encode("utf-8")
+                            conn.sendall(bytes([0x81, len(payload)]) + payload)
+                            time.sleep(0.06)
+                        except OSError:
+                            break
+
+        t = threading.Thread(target=_chatty_ws, daemon=True)
+        t.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                web_relay_cdp.cdp_call(
+                    f"ws://127.0.0.1:{port}/devtools/page/chatty",
+                    "Network.getAllCookies",
+                    timeout=0.35,
+                )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5)
+        finally:
+            stop_ev.set()
+            t.join(timeout=1.0)
+
+    def test_inspect_cdp_port_per_target_cooldown_and_failover(self) -> None:
+        web_relay_cdp.reset_cdp_cooldowns()
+        ws_bad = "ws://127.0.0.1:9222/devtools/page/bad_tab"
+        ws_good = "ws://127.0.0.1:9222/devtools/page/good_tab"
+        calls: list[str] = []
+
+        def _fake_http_get(url: str, timeout: float = 3.0):
+            if url.endswith("/json/list"):
+                return [
+                    {"type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": ws_bad},
+                    {"type": "page", "url": "https://accounts.google.com/", "webSocketDebuggerUrl": ws_good},
+                ]
+            return {}
+
+        def _fake_cdp_call(ws_url: str, method: str, params=None, *, timeout: float = 5.0):
+            calls.append(ws_url)
+            if ws_url == ws_bad:
+                raise ConnectionError("tab crashed")
+            return {
+                "cookies": [
+                    {"name": "__Secure-1PSID", "value": "ok-psid", "domain": ".google.com", "expires": -1},
+                ]
+            }
+
+        try:
+            with (
+                patch.object(web_relay_cdp, "_http_get_json", side_effect=_fake_http_get),
+                patch.object(web_relay_cdp, "cdp_call", side_effect=_fake_cdp_call),
+            ):
+                _urls1, ck1 = web_relay_cdp.inspect_cdp_port(9222, timeout=2.0)
+                self.assertIn("__Secure-1PSID=ok-psid", ck1)
+                self.assertEqual(calls, [ws_bad, ws_good])
+                self.assertGreater(web_relay_cdp._is_target_in_cooldown(ws_bad), 0.0)
+
+                calls.clear()
+                _urls2, ck2 = web_relay_cdp.inspect_cdp_port(9222, timeout=2.0)
+                self.assertIn("__Secure-1PSID=ok-psid", ck2)
+                # Bad tab is skipped while in per-target cooldown; goes straight to healthy tab.
+                self.assertEqual(calls, [ws_good])
+        finally:
+            web_relay_cdp.reset_cdp_cooldowns()
+
 
 if __name__ == "__main__":
     unittest.main()

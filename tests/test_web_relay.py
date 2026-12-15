@@ -2476,3 +2476,110 @@ def test_run_stream_with_disconnect_retry_backoff_and_cancel(monkeypatch: pytest
     )
     assert cancel_attempts["n"] == 1
     assert res_c[0] == "000"
+
+
+def test_cdp_circuit_breaker_opens_and_recovers_via_half_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scoped CDP circuit breaker opens after threshold hard failures, isolates accounts, and probes in half-open."""
+    web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+    try:
+        # Non-hard statuses ('busy', 'waiting_login') must not increment hard failure count.
+        web_relay_client._record_cdp_outcome(tmp_path, "acct_a", ok=False, hard_failure=False, error="busy", now=100.0)
+        assert web_relay_client._cdp_circuit_state(tmp_path, "acct_a", now=100.0)[0] == "closed"
+
+        # 3 consecutive hard failures trip circuit for acct_a, while acct_b stays closed.
+        web_relay_client._record_cdp_outcome(tmp_path, "acct_a", ok=False, hard_failure=True, error="err1", now=100.0)
+        web_relay_client._record_cdp_outcome(tmp_path, "acct_a", ok=False, hard_failure=True, error="err2", now=105.0)
+        assert web_relay_client._cdp_circuit_state(tmp_path, "acct_a", now=105.0)[0] == "closed"
+        delay = web_relay_client._record_cdp_outcome(tmp_path, "acct_a", ok=False, hard_failure=True, error="err3", now=110.0)
+        assert delay == 8.0
+        st_a, rem_a = web_relay_client._cdp_circuit_state(tmp_path, "acct_a", now=111.0)
+        assert st_a == "open"
+        assert rem_a > 0.0
+        assert web_relay_client._cdp_circuit_state(tmp_path, "acct_b", now=111.0)[0] == "closed"
+
+        # While open, both precheck and recovery short-circuit without invoking CDP.
+        cdp_calls = {"n": 0}
+
+        def _should_not_run(**_kw: Any) -> dict[str, Any]:
+            cdp_calls["n"] += 1
+            return {"triggered": True, "status": "logged_in", "logged_in": True}
+
+        monkeypatch.setattr(web_relay_cdp, "maybe_refresh_cdp_before_use", _should_not_run)
+        monkeypatch.setattr(web_relay_client.time, "monotonic", lambda: 111.0)
+        pre = web_relay_client._maybe_precheck_cdp_with_backoff(
+            account_id="acct_a", base_dir=tmp_path, max_uses=1, timeout=30
+        )
+        rec = web_relay_client._recover_cdp_session_with_backoff(
+            account_id="acct_a", base_dir=tmp_path, rem_fn=lambda _m=0: 30
+        )
+        assert pre["status"] == "circuit_open"
+        assert rec["status"] == "circuit_open"
+        assert cdp_calls["n"] == 0
+
+        # After cooldown expires -> half_open allows 1 probe attempt and closes on success.
+        monkeypatch.setattr(web_relay_client.time, "monotonic", lambda: 120.0)
+        assert web_relay_client._cdp_circuit_state(tmp_path, "acct_a", now=120.0)[0] == "half_open"
+        rec_probe = web_relay_client._recover_cdp_session_with_backoff(
+            account_id="acct_a", base_dir=tmp_path, rem_fn=lambda _m=0: 30
+        )
+        assert rec_probe["logged_in"] is True
+        assert cdp_calls["n"] == 1
+        assert web_relay_client._cdp_circuit_state(tmp_path, "acct_a", now=120.0)[0] == "closed"
+    finally:
+        web_relay_client._reset_cdp_backoff(base_dir=tmp_path)
+
+
+def test_mid_stream_disconnect_with_partial_items_and_noise_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-stream curl disconnect with partial items must not mark ok=True, and unparsed noise with curl err retries."""
+    attempts = {"n": 0}
+    monkeypatch.setattr(web_relay_client.time, "sleep", lambda _s: None)
+
+    def _noisy_then_ok(**_kw: Any) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return ("000", ")]}'\n", [], False, "curl: (18) transfer closed with outstanding read data remaining", False)
+        return ("200", "ok", [{"text": "done"}], False, "", False)
+
+    res_retry = web_relay_client._run_stream_with_disconnect_retry(
+        _noisy_then_ok,
+        url="https://example.invalid",
+        headers=[],
+        body="{}",
+        timeout_fn=lambda: 30,
+        rem_fn=lambda _m=0: 30,
+    )
+    assert attempts["n"] == 2
+    assert res_retry[0] == "200"
+
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {"logged_in": True, "bl": "boq_1", "f_sid": "123", "snlm0e": "at_1", "gql_sub_unavailable": True},
+        base_dir=tmp_path,
+    )
+    partial_payload = [None, ["c_1", "r_1"], None, None, [["rc_1", ["Partial"], None, None, None, None, None, None, [2]]], None, None, None, "r_1"]
+    partial_raw = ")]}'\n\n80\n" + json.dumps([["wrb.fr", None, json.dumps(partial_payload)]]) + "\n"
+    monkeypatch.setattr(
+        web_relay_client,
+        "_stream_generate_http_callback",
+        lambda **_kw: (
+            "200",
+            partial_raw,
+            web_relay_client.decode_stream_generate_items(partial_raw),
+            False,
+            "curl: (56) Recv failure: Connection reset by peer",
+            False,
+        ),
+    )
+    res_turn = web_relay_client.stream_gemini_turn(
+        prompt="test mid-stream drop",
+        model="fast",
+        relay_id="r_mid_drop",
+        timeout=30,
+        base_dir=tmp_path,
+        _allow_canned_fallback=False,
+    )
+    assert res_turn["ok"] is False
