@@ -343,7 +343,8 @@ def collect_metrics(
                 if (ev_ts is not None and prev_ts is not None and ev_ts >= prev_ts)
                 else None
             )
-        status_code = int(ev.get("status_code", 200) or 200)
+        raw_status_code = ev.get("status_code")
+        status_code = int(raw_status_code) if raw_status_code is not None else 200
         raw_cache_drop = (
             (not non_main)
             and status_code == 200

@@ -92,6 +92,22 @@ class FrostByteMitmAddon:
         if outcome.rewritten_text is not None:
             flow.response.set_text(outcome.rewritten_text)
 
+    def error(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("frostbyte_short_circuited"):
+            return
+        err_obj = getattr(flow, "error", None)
+        err_msg = str(getattr(err_obj, "msg", "") or err_obj or "upstream_error")
+        resp = getattr(flow, "response", None)
+        status_code = int(getattr(resp, "status_code", 0) or 0) if resp is not None else 0
+        self.pipeline.process_error(
+            host=flow.request.pretty_host,
+            path=flow.request.path,
+            method=flow.request.method,
+            error_msg=err_msg,
+            status_code=status_code,
+            metadata=flow.metadata,
+        )
+
     async def websocket_message(self, flow: http.HTTPFlow) -> None:
         ws = getattr(flow, "websocket", None)
         if ws is None or not getattr(ws, "messages", None):

@@ -380,6 +380,7 @@ class MitmPipeline:
             "prompt_strips": 0,
             "prompt_strip_chars_saved": 0,
             "codex_chain_resets": 0,
+            "errors": 0,
             "frostshield_checkpoint_slims": 0,
             "frostshield_checkpoint_saved_chars": 0,
             "frostshield_gt_injections": 0,
@@ -2219,6 +2220,8 @@ class MitmPipeline:
                     "codex_chain_epoch": int(codex_chain_res.get("epoch", 0)) if codex_chain_res else 0,
                     "pass_through": not ext_tail and not codex_chain_reset,
                 })
+                if ext_tail:
+                    cache_events["tail_rewritten"] = True
             else:
                 self.stats["requests"] += 1
                 raw_chars, out_chars = result["raw_chars"], result["out_chars"]
@@ -2355,7 +2358,7 @@ class MitmPipeline:
                 outcome.metadata["frostbyte_mitm"] = True
                 cache_events = {
                     "prefix_advanced": bool(result["fresh"] or result["extended"]),
-                    "tail_rewritten": bool(result.get("tail_rewritten")),
+                    "tail_rewritten": bool(result.get("tail_rewritten")) or ext_tail,
                     "compact_new_epoch": bool(compact_fresh or compact_extended),
                 }
             if (
@@ -2506,7 +2509,7 @@ class MitmPipeline:
             "thinking_budget_req": shaping["thinking_budget"],
             "thinking_level_req": shaping["thinking_level"],
             "max_output_tokens_req": shaping["max_output_tokens"],
-            "mitm_rewritten": rewritten_applied,
+            "mitm_rewritten": bool(rewritten_applied or (ext_modified and not codex_incremental)),
             "helper_condensed": helper_condensed,
             "session_key": session_key,
             "session_pin_key": session_pin_key,
@@ -2950,6 +2953,110 @@ class MitmPipeline:
             f"ms={elapsed_ms}",
         )
         return outcome
+
+    def process_error(
+        self,
+        *,
+        host: str,
+        path: str,
+        method: str = "POST",
+        error_msg: str = "",
+        status_code: int = 0,
+        metadata: Any = None,
+    ) -> dict[str, Any] | None:
+        meta = dict(metadata) if metadata is not None else {}
+        if meta.get("frostbyte_short_circuited") or meta.get("frostbyte_error_recorded"):
+            return None
+        clean_err = " ".join(str(error_msg or "upstream_error").split())[:240]
+        req_meta = meta.get("frostbyte_req")
+        if not isinstance(req_meta, dict):
+            if error_msg and any(
+                h == host or host.endswith("." + h)
+                for h in (TARGET_HOSTS | CODEX_TARGET_HOSTS | {"aicode.googleapis.com", "antigravity.googleapis.com"})
+            ):
+                self._debug_req(method, host, path, f"UPSTREAM-ERROR status={int(status_code or 0)} err={clean_err}")
+            return None
+        if isinstance(metadata, dict) or hasattr(metadata, "__setitem__"):
+            try:
+                metadata["frostbyte_error_recorded"] = True
+            except Exception:
+                pass
+        self.stats["errors"] = int(self.stats.get("errors", 0)) + 1
+        collector = meta.get("frostbyte_sse")
+        usage = (
+            collector.summary()
+            if isinstance(collector, SSEUsageCollector)
+            else {
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "candidates_tokens": 0,
+                "thoughts_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "finish_reason": None,
+                "has_function_call": False,
+                "has_thought_parts": False,
+                "response_bytes": 0,
+                "model_version": "",
+            }
+        )
+        elapsed_ms = max(0, int((time.monotonic() - float(req_meta.get("start_mono") or time.monotonic())) * 1000))
+        eff_status = int(status_code or 0)
+        drop_tag = f"upstream_error:{clean_err[:64]}"
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": host,
+            "path": path.split("?")[0],
+            "model": usage.get("model_version") or req_meta["model"],
+            "codex_protocol": req_meta.get("codex_protocol", ""),
+            "is_helper": bool(req_meta.get("is_helper")),
+            "is_checkpoint": bool(req_meta.get("is_checkpoint")),
+            "session_key": list(req_meta["session_key"]) if req_meta.get("session_key") else None,
+            "session_id": str(req_meta.get("session_id") or ""),
+            "collab_session_id": str(req_meta.get("collab_session_id") or ""),
+            "idle_sec": round(req_meta["idle_seconds"], 1) if req_meta.get("idle_seconds") is not None else None,
+            "status_code": eff_status,
+            "error": clean_err,
+            "elapsed_ms": elapsed_ms,
+            "messages": req_meta["messages"],
+            "req_bytes": req_meta["req_bytes"],
+            "turn_kind": req_meta["turn_kind"],
+            "budget_shaped": req_meta["budget_shaped"],
+            "shaping_reason": req_meta["shaping_reason"],
+            "thinking_budget_req": req_meta["thinking_budget_req"],
+            "thinking_level_req": req_meta["thinking_level_req"],
+            "max_output_tokens_req": req_meta["max_output_tokens_req"],
+            "mitm_rewritten": req_meta["mitm_rewritten"],
+            "compacted": bool(req_meta.get("compacted")),
+            "compact_boundary": int(req_meta.get("compact_boundary", 0)),
+            "stripped_count": int(req_meta.get("stripped_count", 0)),
+            "stripped_chars": int(req_meta.get("stripped_chars", 0)),
+            "thought_signature_chars": int(req_meta.get("thought_signature_chars", 0)),
+            "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
+            "context_config_hash": req_meta["context_config_hash"],
+            "cache_drop_reason": drop_tag,
+            **{k: req_meta.get(k) for k in (
+                "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
+            )},
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": usage["cached_tokens"],
+            "candidates_tokens": usage["candidates_tokens"],
+            "thoughts_tokens": usage["thoughts_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "total_tokens": usage["total_tokens"],
+            "finish_reason": usage["finish_reason"] or "error",
+            "has_function_call": usage["has_function_call"],
+            "has_thought_parts": usage["has_thought_parts"],
+            "response_bytes": usage["response_bytes"],
+        }
+        self._record_usage(entry)
+        self._maybe_trigger_collab_watchdog(entry)
+        self._debug_req(
+            method, host, path,
+            f"UPSTREAM-ERROR status={eff_status} turn={entry['turn_kind']} "
+            f"bytes={entry['req_bytes']} ms={elapsed_ms} err={clean_err}",
+        )
+        return entry
 
     async def process_websocket_message(
         self,

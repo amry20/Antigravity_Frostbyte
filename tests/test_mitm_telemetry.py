@@ -2172,6 +2172,123 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertIn("reason=upstream_eviction", dbg)
             self.assertIn("meta_changed=", dbg)
 
+    def test_tail_rewritten_synced_between_ledger_and_usage_on_externalize(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str) / "mitm"
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            pipe.externalize_large_responses = True
+            pipe.auto_compact = False
+            big_output = "Z" * 24_000
+            payload = {
+                "model": "gemini-4-hydrogen",
+                "project": "p1",
+                "request": {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "inspect huge output"}]},
+                        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.py"}}}]},
+                        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_output}}}]},
+                        {"role": "user", "parts": [{"text": "continue"}]},
+                    ]
+                },
+            }
+            req_out = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    headers={"content-type": "application/json"},
+                    raw_text=json.dumps(payload),
+                )
+            )
+            self.assertTrue(req_out.metadata["frostbyte_req"]["tail_rewritten"])
+            self.assertTrue(req_out.metadata["frostbyte_req"]["mitm_rewritten"])
+            res_out = pipe.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                status_code=200,
+                headers={"content-type": "application/json"},
+                raw_content=json.dumps(
+                    {"response": {"usageMetadata": {"promptTokenCount": 5000, "cachedContentTokenCount": 0}}}
+                ).encode("utf-8"),
+                metadata=req_out.metadata,
+            )
+            ledger_rows = [json.loads(x) for x in (mitm_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            usage_rows = [json.loads(x) for x in (mitm_dir / "usage.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertTrue(ledger_rows[-1]["tail_rewritten"])
+            self.assertTrue(usage_rows[-1]["tail_rewritten"])
+            self.assertTrue(usage_rows[-1]["mitm_rewritten"])
+            self.assertTrue(res_out.usage_entry["tail_rewritten"])
+
+    def test_addon_error_hook_logs_upstream_drop_without_zero_to_200_coercion(self) -> None:
+        import asyncio
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from frostbyte import dashboard
+        from frostbyte.config import Config
+
+        tools_mitm = str(Path(__file__).resolve().parents[1] / "tools" / "mitm")
+        if tools_mitm not in sys.path:
+            sys.path.insert(0, tools_mitm)
+        import frostbyte_mitm_addon as addon_mod
+        with tempfile.TemporaryDirectory() as tmp_str:
+            base_dir = Path(tmp_str) / "frostbyte"
+            mitm_dir = base_dir / "mitm"
+            with patch.object(addon_mod, "_data_dir", return_value=mitm_dir):
+                addon = addon_mod.FrostByteMitmAddon()
+
+            class _Headers(dict):
+                pass
+
+            payload = {
+                "model": "gemini-4-hydrogen",
+                "project": "p1",
+                "request": {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "hello " * 200}]},
+                        {"role": "model", "parts": [{"text": "world"}]},
+                    ]
+                },
+            }
+            raw_text = json.dumps(payload)
+            flow = SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent?alt=sse",
+                    pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                    method="POST",
+                    headers=_Headers({"content-type": "application/json"}),
+                    raw_content=raw_text.encode("utf-8"),
+                    get_text=lambda: raw_text,
+                    set_text=lambda _t: None,
+                ),
+                response=None,
+                error=SimpleNamespace(msg="Server disconnected before response completed"),
+                metadata={},
+            )
+            asyncio.run(addon.request(flow))
+            addon.error(flow)
+            # Idempotent on duplicate error callback
+            addon.error(flow)
+
+            dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("UPSTREAM-ERROR status=0", dbg)
+            self.assertIn("Server disconnected", dbg)
+            usage_rows = [json.loads(x) for x in (mitm_dir / "usage.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(len(usage_rows), 1)
+            self.assertEqual(usage_rows[0]["status_code"], 0)
+            self.assertIn("Server disconnected", usage_rows[0]["error"])
+
+            metrics = dashboard.collect_metrics(Config(data_dir=base_dir), mitm_dir=mitm_dir)
+            self.assertEqual(metrics["mitm"]["output_usage"]["recent"][0]["status_code"], 0)
+            self.assertEqual(metrics["mitm"]["output_usage"]["cache_drops"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

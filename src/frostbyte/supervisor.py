@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 import time
+import urllib.request
 import webbrowser
 from http.server import ThreadingHTTPServer
 
@@ -129,6 +131,18 @@ def _default_mitm_addon() -> Path:
 def _default_ide_path() -> Path:
     local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     return local / "Programs" / "Antigravity IDE" / "Antigravity IDE.exe"
+
+
+def _probe_frostbyte_ui(host: str, port: int, timeout: float = 0.6) -> bool:
+    """Return True if an existing FrostByte Web Monitor UI responds on host:port."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/metrics", timeout=timeout) as resp:
+            if int(getattr(resp, "status", 200) or 200) != 200:
+                return False
+            data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+        return isinstance(data, dict) and isinstance(data.get("runtime"), dict) and "mitm_port" in data["runtime"]
+    except Exception:
+        return False
 
 
 def _is_process_running(exe_name: str) -> bool:
@@ -382,7 +396,17 @@ def run_supervisor(
         # 2. Start Web Monitor UI in-process
         if _is_port_open(host, ui_port):
             url = f"http://{host}:{ui_port}/"
-            print(f"[ok] Web Monitor UI already listening at {url}", flush=True)
+            if _probe_frostbyte_ui(host, ui_port):
+                print(
+                    f"[warn] FrostByte Web Monitor UI already listening at {url} "
+                    "(reusing existing process; stop it before restart if updated UI/API code must load)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[warn] Port {ui_port} is occupied by a non-FrostByte service; skipping Web Monitor UI without terminating it.",
+                    flush=True,
+                )
         else:
             ui_server = ThreadingHTTPServer(
                 (host, ui_port),

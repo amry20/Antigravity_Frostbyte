@@ -74,6 +74,31 @@ class SupervisorTests(unittest.TestCase):
             self.assertIn("-----BEGIN CERTIFICATE-----", bundle.read_text(encoding="utf-8"))
             self.assertEqual(build_combined_ca_bundle(mitm_dir), bundle)
 
+    def test_probe_frostbyte_ui_distinguishes_frostbyte_vs_foreign_service(self) -> None:
+        import io
+        from unittest.mock import patch
+        from frostbyte.supervisor import _probe_frostbyte_ui
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._buf = io.BytesIO(body)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(200, b'{"runtime":{"mitm_port":8082}}')):
+            self.assertTrue(_probe_frostbyte_ui("127.0.0.1", 8787))
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp(200, b'{"service":"hermes_gateway"}')):
+            self.assertFalse(_probe_frostbyte_ui("127.0.0.1", 8787))
+
 
 if __name__ == "__main__":
     unittest.main()
