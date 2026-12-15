@@ -3231,26 +3231,36 @@ def handle_pre_invocation(
             if route == "hybrid_pack":
                 route = "web_relay"
         elif route == "hybrid_pack":
-            route = "tools"
+            route = "web_relay"
+            dispatch_prompt = f"{clean_q}{tri_role_note}"
         elif tri_role_note:
             dispatch_prompt = f"{clean_q}{tri_role_note}"
 
+        collab_purpose = (
+            "hybrid_pack"
+            if (
+                decision["route"] == "hybrid_pack"
+                or bool(decision.get("addressed_to_all_three"))
+                or target_model in ("pro", "thinking")
+            )
+            else "qa"
+        )
         if route == "web_relay" and allow_bg and policy in ("smart", "aggressive"):
             grace_s = 3.8 if target_model in ("fast", "flash-lite", "auto") else 0.0
             disp_res = _try_dashboard_collab_dispatch(
                 {
                     "session_key": rid,
-                    "purpose": "hybrid_pack" if decision["route"] == "hybrid_pack" else "qa",
+                    "purpose": collab_purpose,
                     "prompt": dispatch_prompt,
                     "model": target_model,
                     "effort": target_effort,
                     "relay_id": target_rid,
                     "hints": packed_hints,
-                    "max_hops": 6 if (decision["route"] == "hybrid_pack" or target_model == "pro") else 5,
+                    "max_hops": 6 if (collab_purpose == "hybrid_pack" or target_model == "pro") else 5,
                     "max_hops_cap": 10,
                     "dynamic_max_hops": True,
                     "max_loop_seconds": 360 if target_model == "pro" else 210,
-                    "timeout": 240 if target_model == "pro" else (140 if decision["route"] == "hybrid_pack" else 110),
+                    "timeout": 240 if target_model == "pro" else (140 if collab_purpose == "hybrid_pack" else 110),
                     "wait_seconds": grace_s,
                     "suppress_advisory": True,
                     "collab_managed": True,

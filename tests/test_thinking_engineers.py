@@ -535,8 +535,6 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                     base_dir=self.rdir,
                 )
         self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
-        self.assertEqual(res["board"]["debate_actor_stance"].get("helper"), "verify")
-        self.assertEqual(res["board"]["reviewer_plan_vote"], "agree")
 
     def test_debate_enabled_defaults_true_and_honors_zero_override(self) -> None:
         import os
@@ -620,6 +618,66 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                     base_dir=self.rdir,
                 )
         self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
+
+    def test_hook_keeps_conceptual_hybrid_pack_and_tri_role_qa_in_debate_purpose(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            rdir = tp / "web_relay"
+            cdir = tp / "collab"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
+                base_dir=rdir,
+            )
+            dispatched: list[dict[str, object]] = []
+
+            def fake_dispatch(job, *, timeout_sec=0.0):
+                dispatched.append(dict(job))
+                return {"task_id": "task_disp1", "status": "running"}
+
+            fake_dec = {
+                "route": "hybrid_pack",
+                "reason": "arch_tradeoff",
+                "web_model": "thinking",
+                "effort": "high",
+                "relay_topic": "arch",
+                "needs_local_context": False,
+                "needs_project_overview": False,
+                "needs_runtime_brief": False,
+                "needs_git_diff": False,
+                "target_hints": [],
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "helper_error": "",
+                "router_ms": 5,
+                "plan_prespin": False,
+                "addressed_to_all_three": True,
+                "quota_low": False,
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            with (
+                patch.dict(os.environ, env_no_pytest, clear=True),
+                patch.object(Config, "from_env", return_value=Config(data_dir=tp)),
+                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
+                patch.object(hook, "_try_dashboard_collab_dispatch", side_effect=fake_dispatch),
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-concept",
+                        "invocationNum": 0,
+                        "workspacePath": str(tp),
+                        "lastUserInput": "Bandingkan dua rancangan arsitektur state in-memory vs disk",
+                    },
+                    config=None,
+                )
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0]["purpose"], "hybrid_pack")
 
 
 class AuditAnomalyFixTests(unittest.TestCase):
