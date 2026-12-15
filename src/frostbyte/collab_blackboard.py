@@ -22,6 +22,33 @@ MAX_ADVISORY_NOTES = 8
 MAX_ADVISORY_CHARS = 1600
 MAX_RECENT_TURNS = 6
 
+DEBATE_TURN_SCHEMA = "fb.debate.turn.v1"
+DEBATE_ACTORS = frozenset({"main", "web_relay", "helper"})
+DEBATE_STANCES = frozenset(
+    {"propose", "revise", "accept", "counter", "reject", "need_context", "verify", "abstain"}
+)
+DEBATE_SEVERITIES = frozenset({"blocker", "major", "minor", "question"})
+DEBATE_EVIDENCE_KINDS = frozenset({"file", "test", "diff", "runtime_log", "doc", "reasoning"})
+DEBATE_DISPOSITIONS = frozenset({"resolved", "partially_resolved", "disputed", "accepted_risk"})
+DEBATE_MAX_FIELD_CHARS = 4000
+DEBATE_MAX_RAW_TURN_CHARS = 64000
+DEBATE_STATUSES = frozenset(
+    {
+        "idle",
+        "running",
+        "waiting_main",
+        "waiting_provider",
+        "converged",
+        "deadlocked",
+        "no_progress",
+        "budget_exhausted",
+        "escalated",
+    }
+)
+DEBATE_CLOSED_OBJECTION_STATUSES = frozenset({"resolved", "accepted_risk"})
+_ROLE_TO_ACTOR = {"executor": "main", "reviewer": "web_relay", "helper": "helper"}
+_ACTOR_TO_ROLE = {"main": "executor", "web_relay": "reviewer", "helper": "helper"}
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -113,6 +140,17 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "approved_plan_hash": "",
         "plan_objection_note": "",
         "plan_debate_log": [],
+        "debate_status": "idle",
+        "debate_waiting_for": "",
+        "plan_open_objections": [],
+        "debate_budget": {},
+        "debate_progress": "",
+        "debate_progress_history": [],
+        "debate_turn_index": 0,
+        "debate_actor_stance": {},
+        "debate_verification": {},
+        "debate_last_error": "",
+        "debate_outcome_reason": "",
     }
 
 
@@ -380,6 +418,17 @@ def reset_plan_consensus(
         b["approved_plan_hash"] = ""
         b["plan_objection_note"] = ""
         b["plan_debate_log"] = []
+        b["debate_status"] = "idle"
+        b["debate_waiting_for"] = ""
+        b["plan_open_objections"] = []
+        b["debate_budget"] = {}
+        b["debate_progress"] = ""
+        b["debate_progress_history"] = []
+        b["debate_turn_index"] = 0
+        b["debate_actor_stance"] = {}
+        b["debate_verification"] = {}
+        b["debate_last_error"] = ""
+        b["debate_outcome_reason"] = ""
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         return b
@@ -396,6 +445,11 @@ def record_plan_vote(
     objection_note: str | None = None,
     actor_role: str | None = None,
     debate_note: str | None = None,
+    stance: str | None = None,
+    reasoning: list[str] | None = None,
+    evidence: list[dict[str, Any]] | None = None,
+    responses: list[dict[str, Any]] | None = None,
+    response_to: list[str] | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically record pre-execution plan votes, append debate log, and recompute `plan_consensus`."""
@@ -413,6 +467,37 @@ def record_plan_vote(
                 b["executor_plan_vote"] = "pending"
                 b["approved_plan_hash"] = ""
             b["plan_hash"] = new_h
+        eff_role_pre = str(actor_role or "").strip().lower()
+        if not eff_role_pre:
+            if executor_vote is not None and helper_vote is None and reviewer_vote is None:
+                eff_role_pre = "executor"
+            elif helper_vote is not None and reviewer_vote is None and executor_vote is None:
+                eff_role_pre = "helper"
+            elif reviewer_vote is not None and helper_vote is None and executor_vote is None:
+                eff_role_pre = "reviewer"
+            elif objection_note:
+                eff_role_pre = "helper" if b.get("helper_plan_vote") == "object" else "reviewer"
+        eff_stance_pre = str(stance or "").strip().lower()
+        if eff_role_pre == "executor" and executor_vote == "agree":
+            open_blockers = [
+                o
+                for o in (b.get("plan_open_objections") or [])
+                if isinstance(o, dict)
+                and str(o.get("severity") or "") in ("blocker", "major")
+                and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+            ]
+            responded = {str(x).strip() for x in (response_to or []) if str(x).strip()}
+            for resp in responses or []:
+                if isinstance(resp, dict) and str(resp.get("objection_id") or "").strip():
+                    responded.add(str(resp.get("objection_id")).strip())
+            missing = [
+                str(o.get("id") or "")
+                for o in open_blockers
+                if str(o.get("id") or "") not in responded
+            ]
+            if missing:
+                executor_vote = "pending"
+                b["debate_last_error"] = "main_accept_without_responses:" + ",".join(missing)
         if helper_vote is not None:
             b["helper_plan_vote"] = str(helper_vote).strip().lower() or "pending"
         if reviewer_vote is not None:
@@ -422,7 +507,26 @@ def record_plan_vote(
         if negotiation_round is not None:
             b["plan_negotiation_round"] = max(0, int(negotiation_round))
         if objection_note is not None:
-            b["plan_objection_note"] = str(objection_note).strip()[:400]
+            b["plan_objection_note"] = str(objection_note).strip()[:DEBATE_MAX_FIELD_CHARS]
+        if responses or response_to:
+            obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
+            resp_map: dict[str, dict[str, Any]] = {}
+            for resp in responses or []:
+                if isinstance(resp, dict) and str(resp.get("objection_id") or "").strip():
+                    resp_map[str(resp.get("objection_id")).strip()] = resp
+            for oid in response_to or []:
+                resp_map.setdefault(
+                    str(oid).strip(),
+                    {"objection_id": str(oid).strip(), "disposition": "resolved", "rationale": ""},
+                )
+            for o in obs:
+                r = resp_map.get(str(o.get("id") or "").strip())
+                if r is not None:
+                    disp = str(r.get("disposition") or "resolved").strip().lower() or "resolved"
+                    o["status"] = disp
+                    o["disposition"] = disp
+                    o["response_rationale"] = str(r.get("rationale") or "")[:DEBATE_MAX_FIELD_CHARS]
+            b["plan_open_objections"] = obs
         raw_log = b.get("plan_debate_log")
         debate_log = [dict(x) for x in raw_log if isinstance(x, dict)] if isinstance(raw_log, list) else []
         eff_role = str(actor_role or "").strip().lower()
@@ -437,7 +541,9 @@ def record_plan_vote(
                 eff_role = "helper" if b.get("helper_plan_vote") == "object" else "reviewer"
         if eff_role in ("helper", "reviewer", "executor"):
             eff_vote = str(b.get(f"{eff_role}_plan_vote") or "pending")
-            eff_note = str(debate_note if debate_note is not None else (objection_note or "")).strip()[:280]
+            eff_note = str(debate_note if debate_note is not None else (objection_note or "")).strip()[
+                :DEBATE_MAX_FIELD_CHARS
+            ]
             if eff_vote != "pending" or eff_note:
                 entry = {
                     "round": int(b.get("plan_negotiation_round") or 0),
@@ -447,6 +553,18 @@ def record_plan_vote(
                     "plan_hash": str(b.get("plan_hash") or ""),
                     "ts": _utc_now_iso(),
                 }
+                if eff_stance_pre:
+                    entry["stance"] = eff_stance_pre
+                if reasoning:
+                    entry["reasoning"] = [
+                        str(r).strip()[:DEBATE_MAX_FIELD_CHARS] for r in reasoning if str(r).strip()
+                    ]
+                if evidence:
+                    entry["evidence"] = [dict(e) for e in evidence if isinstance(e, dict)]
+                if responses:
+                    entry["responses"] = [dict(x) for x in responses if isinstance(x, dict)]
+                if response_to:
+                    entry["response_to"] = [str(x) for x in response_to if str(x).strip()]
                 last_e = debate_log[-1] if debate_log else None
                 if (
                     not isinstance(last_e, dict)
@@ -455,6 +573,7 @@ def record_plan_vote(
                     or last_e.get("vote") != entry["vote"]
                     or last_e.get("note") != entry["note"]
                     or last_e.get("plan_hash") != entry["plan_hash"]
+                    or last_e.get("stance") != entry.get("stance")
                 ):
                     debate_log.append(entry)
                     if len(debate_log) > 12:
@@ -467,12 +586,16 @@ def record_plan_vote(
         ):
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
+        if eff_role in _ROLE_TO_ACTOR and eff_stance_pre:
+            stances = dict(b.get("debate_actor_stance") or {})
+            stances[_ROLE_TO_ACTOR[eff_role]] = eff_stance_pre
+            b["debate_actor_stance"] = stances
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         return b
 
 
-def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 6) -> str:
+def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> str:
     """Format recent 3-party pre-execution debate turns for shared peer context."""
     raw = board.get("plan_debate_log") if isinstance(board, dict) else None
     if not isinstance(raw, list) or not raw:
@@ -484,12 +607,550 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 6) -> st
         rnd = int(item.get("round") or 0)
         role = str(item.get("role") or "?").strip()
         vote = str(item.get("vote") or "pending").strip()
-        note = str(item.get("note") or "").strip()[:180]
+        note = str(item.get("note") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
         ph = str(item.get("plan_hash") or "")[:8]
         line = f"- [R{rnd}] {role} ({vote}" + (f", hash={ph}" if ph else "") + ")"
         if note:
             line += f": {note}"
         lines.append(line)
+        for reason in item.get("reasoning") or []:
+            rtxt = str(reason or "").strip()
+            if rtxt:
+                lines.append(f"  · {rtxt[:DEBATE_MAX_FIELD_CHARS]}")
+        for ev in item.get("evidence") or []:
+            if not isinstance(ev, dict):
+                continue
+            lines.append(
+                f"  · evidence[{str(ev.get('kind') or 'ref')}]: {str(ev.get('ref') or '')[:400]}"
+                f" — {str(ev.get('claim') or '')[:400]}"
+            )
+    return "\n".join(lines)
+
+
+def _debate_transcript_path(session_key: str, base_dir: Path | str | None = None) -> Path:
+    sk = validate_session_key(session_key)
+    cdir = resolve_collab_dir(base_dir)
+    return cdir / "debate" / f"{sk}.jsonl"
+
+
+def extract_debate_turn(raw: Any) -> dict[str, Any] | None:
+    """Parse a raw DebateTurn from dict, fenced JSON, plain JSON, or [FB_DEBATE_JSON] marker."""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    marker = "[FB_DEBATE_JSON]"
+    if marker in text:
+        text = text.split(marker, 1)[1].strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    else:
+        brace = text.find("{")
+        end = text.rfind("}")
+        if brace != -1 and end > brace:
+            text = text[brace : end + 1]
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _debate_str_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [str(x).strip()[:DEBATE_MAX_FIELD_CHARS] for x in value if str(x).strip()]
+
+
+def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    src = turn if isinstance(turn, dict) else {}
+    evidence: list[dict[str, Any]] = []
+    for ev in src.get("evidence") or []:
+        if not isinstance(ev, dict):
+            continue
+        evidence.append(
+            {
+                "kind": str(ev.get("kind") or "").strip().lower(),
+                "ref": str(ev.get("ref") or ev.get("evidence_ref") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "claim": str(ev.get("claim") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "verified": bool(ev.get("verified", False)),
+            }
+        )
+    objections: list[dict[str, Any]] = []
+    for ob in src.get("objections") or []:
+        if not isinstance(ob, dict):
+            continue
+        ev_ref = str(ob.get("evidence_ref") or "").strip()
+        if not ev_ref:
+            for ev in ob.get("evidence") or []:
+                if isinstance(ev, dict) and str(ev.get("ref") or "").strip():
+                    ev_ref = str(ev.get("ref")).strip()
+                    break
+        objections.append(
+            {
+                "id": str(ob.get("id") or "").strip()[:64],
+                "severity": str(ob.get("severity") or "").strip().lower(),
+                "claim": str(ob.get("claim") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "evidence_ref": ev_ref[:DEBATE_MAX_FIELD_CHARS],
+                "requested_change": str(ob.get("requested_change") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+            }
+        )
+    responses: list[dict[str, Any]] = []
+    for resp in src.get("responses") or []:
+        if not isinstance(resp, dict):
+            continue
+        responses.append(
+            {
+                "objection_id": str(resp.get("objection_id") or resp.get("response_to") or "").strip()[:64],
+                "disposition": str(resp.get("disposition") or "").strip().lower(),
+                "rationale": str(resp.get("rationale") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "evidence_refs": _debate_str_list(resp.get("evidence_refs") or resp.get("evidence")),
+            }
+        )
+    proposed_changes: list[dict[str, Any]] = []
+    for ch in src.get("proposed_changes") or []:
+        if not isinstance(ch, dict):
+            continue
+        proposed_changes.append(
+            {
+                "file": str(ch.get("file") or "").strip()[:1024],
+                "symbol": str(ch.get("symbol") or "").strip()[:512],
+                "change": str(ch.get("change") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "verify": str(ch.get("verify") or "").strip()[:1024],
+            }
+        )
+    ver = src.get("verification") if isinstance(src.get("verification"), dict) else {}
+    verification = {
+        "commands": _debate_str_list(ver.get("commands")),
+        "expected": _debate_str_list(ver.get("expected")),
+        "evidence": _debate_str_list(ver.get("evidence")),
+    }
+    try:
+        confidence = float(src.get("confidence"))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    try:
+        rnd = int(src.get("round") or 0)
+    except (TypeError, ValueError):
+        rnd = 0
+    return {
+        "schema": str(src.get("schema") or DEBATE_TURN_SCHEMA).strip(),
+        "round": max(0, rnd),
+        "actor": str(src.get("actor") or "").strip().lower(),
+        "model": str(src.get("model") or "").strip()[:120],
+        "stance": str(src.get("stance") or "").strip().lower(),
+        "plan_hash": str(src.get("plan_hash") or "").strip()[:64],
+        "summary": str(src.get("summary") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+        "reasoning": _debate_str_list(src.get("reasoning")),
+        "evidence": evidence,
+        "assumptions": _debate_str_list(src.get("assumptions")),
+        "objections": objections,
+        "responses": responses,
+        "proposed_changes": proposed_changes,
+        "verification": verification,
+        "confidence": max(0.0, min(1.0, confidence)),
+    }
+
+
+def validate_debate_turn(turn: dict[str, Any], *, open_objections: list[dict[str, Any]] | None = None) -> list[str]:
+    """Fail-closed validation of a normalized DebateTurn; returns list of error codes."""
+    errors: list[str] = []
+    if not isinstance(turn, dict):
+        return ["not_object"]
+    if str(turn.get("schema") or "") != DEBATE_TURN_SCHEMA:
+        errors.append("bad_schema")
+    actor = str(turn.get("actor") or "")
+    stance = str(turn.get("stance") or "")
+    if actor not in DEBATE_ACTORS:
+        errors.append("bad_actor")
+    if stance not in DEBATE_STANCES:
+        errors.append("bad_stance")
+    reasoning = turn.get("reasoning") or []
+    if not isinstance(reasoning, list):
+        errors.append("bad_reasoning")
+        reasoning = []
+    if actor == "main" and not reasoning:
+        errors.append("main_reasoning_empty")
+    if stance in ("propose", "revise") and not reasoning:
+        errors.append("reasoning_empty")
+    if stance == "abstain" and not reasoning:
+        errors.append("abstain_requires_reason")
+    objections = turn.get("objections") or []
+    evidence = turn.get("evidence") or []
+    evidence_refs = {str(e.get("ref") or "").strip() for e in evidence if isinstance(e, dict)}
+    for ob in objections:
+        if not isinstance(ob, dict):
+            errors.append("bad_objection")
+            continue
+        if str(ob.get("severity") or "") not in DEBATE_SEVERITIES:
+            errors.append("bad_objection_severity")
+        ev_ref = str(ob.get("evidence_ref") or "").strip()
+        ob_ev = ob.get("evidence") if isinstance(ob.get("evidence"), list) else []
+        has_ev = bool(ev_ref) or bool(evidence_refs) or bool(ob_ev)
+        if stance in ("counter", "reject"):
+            if not str(ob.get("claim") or "").strip():
+                errors.append("objection_claim_empty")
+            if not str(ob.get("requested_change") or "").strip():
+                errors.append("objection_requested_change_empty")
+            if not has_ev:
+                errors.append("objection_evidence_missing")
+        if str(ob.get("id") or "").strip() and not has_ev and stance in ("counter", "reject"):
+            pass
+    for ev in evidence:
+        if isinstance(ev, dict) and str(ev.get("kind") or "") not in DEBATE_EVIDENCE_KINDS:
+            errors.append("bad_evidence_kind")
+    if stance in ("counter", "reject") and not objections:
+        errors.append("counter_requires_objection")
+    if stance in ("propose", "revise"):
+        proposed = turn.get("proposed_changes") or []
+        ver = turn.get("verification") or {}
+        has_ver = bool(ver.get("commands") or ver.get("expected") or ver.get("evidence"))
+        if not proposed and not str(turn.get("summary") or "").strip():
+            errors.append("propose_requires_changes")
+        if not has_ver:
+            errors.append("propose_requires_verification")
+    if stance == "need_context":
+        if not reasoning and not str(turn.get("summary") or "").strip():
+            errors.append("need_context_requires_target")
+    if stance == "accept":
+        open_blockers = [
+            o
+            for o in (open_objections or [])
+            if isinstance(o, dict)
+            and str(o.get("severity") or "") in ("blocker", "major")
+            and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+        ]
+        response_ids = {
+            str(r.get("objection_id") or "").strip()
+            for r in (turn.get("responses") or [])
+            if isinstance(r, dict)
+        }
+        for ob in open_blockers:
+            oid = str(ob.get("id") or "").strip()
+            if oid and oid not in response_ids:
+                errors.append(f"accept_missing_response:{oid}")
+        for resp in turn.get("responses") or []:
+            if not isinstance(resp, dict):
+                continue
+            disp = str(resp.get("disposition") or "").strip().lower()
+            if disp not in DEBATE_DISPOSITIONS:
+                errors.append("bad_disposition")
+            if actor == "main" and not str(resp.get("rationale") or "").strip():
+                errors.append("response_rationale_empty")
+    for resp in turn.get("responses") or []:
+        if isinstance(resp, dict):
+            disp = str(resp.get("disposition") or "").strip().lower()
+            if disp and disp not in DEBATE_DISPOSITIONS:
+                errors.append("bad_disposition")
+    return errors
+
+
+def _debate_signature(board: dict[str, Any]) -> str:
+    import hashlib
+
+    open_ids = sorted(
+        str(o.get("id") or "")
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+    )
+    ev_refs: list[str] = []
+    arg_hashes: list[str] = []
+    for item in (board.get("plan_debate_log") or [])[-6:]:
+        if not isinstance(item, dict):
+            continue
+        for ev in item.get("evidence") or []:
+            if isinstance(ev, dict) and str(ev.get("ref") or "").strip():
+                ev_refs.append(str(ev.get("ref")).strip())
+        note = str(item.get("note") or "").strip()
+        if note:
+            arg_hashes.append(hashlib.sha256(note.encode("utf-8", errors="replace")).hexdigest()[:12])
+    blob = json.dumps(
+        {
+            "plan_hash": str(board.get("plan_hash") or ""),
+            "open_ids": open_ids,
+            "ev_refs": sorted(set(ev_refs)),
+            "args": arg_hashes,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def compute_debate_convergence(board: dict[str, Any]) -> str:
+    """Return 'converged' or a reason token why the pre-execution debate has not converged."""
+    if not isinstance(board, dict):
+        return "idle"
+    open_blockers = [
+        o
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("severity") or "") in ("blocker", "major")
+        and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+    ]
+    if open_blockers:
+        return "open_objections"
+    stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+    if str(stances.get("main") or "").strip().lower() != "accept" and not is_plan_approved(board):
+        return "main_not_accepted"
+    if not is_plan_approved(board):
+        return "votes_pending"
+    ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
+    if not (ver.get("commands") or ver.get("expected")):
+        return "no_verification"
+    return "converged"
+
+
+def record_debate_turn(
+    session_key: str,
+    turn: dict[str, Any] | str,
+    *,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Validate + persist a DebateTurn to jsonl transcript and reduce it into the board (fail-closed)."""
+    sid = validate_session_key(session_key)
+    raw = extract_debate_turn(turn)
+    if raw is None:
+        b0 = load_blackboard(sid, base_dir=base_dir)
+        b0["debate_last_error"] = "invalid_json"
+        update_blackboard(sid, {"debate_last_error": "invalid_json"}, base_dir=base_dir)
+        return b0
+    raw_blob = json.dumps(raw, ensure_ascii=False)
+    if len(raw_blob) > DEBATE_MAX_RAW_TURN_CHARS:
+        update_blackboard(sid, {"debate_last_error": "turn_oversize"}, base_dir=base_dir)
+        return load_blackboard(sid, base_dir=base_dir)
+    norm = normalize_debate_turn(raw)
+    cdir = resolve_collab_dir(base_dir)
+    bpath, lpath = _board_paths(sid, cdir)
+    tpath = _debate_transcript_path(sid, base_dir)
+    with file_flock(lpath):
+        b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
+        open_obs = b.get("plan_open_objections") if isinstance(b.get("plan_open_objections"), list) else []
+        errors = validate_debate_turn(norm, open_objections=open_obs)
+        if errors:
+            b["debate_last_error"] = ",".join(errors)
+            b["updated_at"] = time.time()
+            b["updated_at_iso"] = _utc_now_iso()
+            _write_json_unlocked(bpath, b)
+            return b
+        actor = norm["actor"]
+        role = _ACTOR_TO_ROLE[actor]
+        # Append full turn to jsonl transcript (outside board size).
+        try:
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(norm, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
+        # Reduce responses into objections.
+        obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
+        resp_by_id: dict[str, dict[str, Any]] = {}
+        for resp in norm.get("responses") or []:
+            oid = str(resp.get("objection_id") or "").strip()
+            if not oid:
+                continue
+            resp_by_id[oid] = resp
+            for o in obs:
+                if str(o.get("id") or "") == oid:
+                    disp = str(resp.get("disposition") or "").strip().lower() or "resolved"
+                    o["status"] = disp
+                    o["disposition"] = disp
+                    o["response_rationale"] = str(resp.get("rationale") or "")[:DEBATE_MAX_FIELD_CHARS]
+                    o["resolved_by"] = actor
+        # Add new objections with auto IDs.
+        for ob in norm.get("objections") or []:
+            oid = str(ob.get("id") or "").strip()
+            if not oid:
+                oid = f"obj-{len(obs) + 1:03d}"
+                ob["id"] = oid
+            if any(str(o.get("id") or "") == oid for o in obs):
+                for o in obs:
+                    if str(o.get("id") or "") == oid:
+                        o.update(
+                            {
+                                "severity": ob.get("severity") or o.get("severity") or "major",
+                                "claim": ob.get("claim") or o.get("claim") or "",
+                                "evidence_ref": ob.get("evidence_ref") or o.get("evidence_ref") or "",
+                                "requested_change": ob.get("requested_change") or o.get("requested_change") or "",
+                                "status": o.get("status") or "open",
+                                "raised_by": actor,
+                            }
+                        )
+            else:
+                obs.append(
+                    {
+                        "id": oid,
+                        "severity": ob.get("severity") or "major",
+                        "claim": ob.get("claim") or "",
+                        "evidence_ref": ob.get("evidence_ref") or "",
+                        "requested_change": ob.get("requested_change") or "",
+                        "status": "open",
+                        "raised_by": actor,
+                    }
+                )
+        b["plan_open_objections"] = obs
+        # Apply plan_hash / votes mapped from stance.
+        plan_hash = norm.get("plan_hash") or ""
+        if plan_hash:
+            old_h = str(b.get("plan_hash") or "").strip()
+            if old_h and old_h != plan_hash:
+                b["helper_plan_vote"] = "pending"
+                b["reviewer_plan_vote"] = "pending"
+                b["executor_plan_vote"] = "pending"
+                b["approved_plan_hash"] = ""
+            b["plan_hash"] = plan_hash
+        stance = norm["stance"]
+        if stance in ("propose", "revise"):
+            b[f"{role}_plan_vote"] = "agree"
+            for other in ("helper", "reviewer", "executor"):
+                if other != role:
+                    b[f"{other}_plan_vote"] = "pending"
+            b["approved_plan_hash"] = ""
+            if norm.get("verification"):
+                b["debate_verification"] = norm["verification"]
+        elif stance == "accept":
+            b[f"{role}_plan_vote"] = "agree"
+        elif stance in ("counter", "reject"):
+            b[f"{role}_plan_vote"] = "object"
+            b["plan_objection_note"] = norm.get("summary") or str((norm.get("objections") or [{}])[0].get("claim") or "")
+        # need_context/verify/abstain do not change votes.
+        stances = dict(b.get("debate_actor_stance") or {})
+        stances[actor] = stance
+        b["debate_actor_stance"] = stances
+        # Update progress signature + budget.
+        sig = _debate_signature(b)
+        b["debate_progress"] = sig
+        hist = [str(x) for x in (b.get("debate_progress_history") or []) if str(x).strip()]
+        hist.append(sig)
+        b["debate_progress_history"] = hist[-16:]
+        budget = dict(b.get("debate_budget") or {})
+        budget["provider_calls"] = int(budget.get("provider_calls") or 0) + 1
+        chars = len(raw_blob)
+        budget["chars_used"] = int(budget.get("chars_used") or 0) + chars
+        b["debate_budget"] = budget
+        # Ledger entry (backward-compatible + structured fields).
+        log = [dict(x) for x in (b.get("plan_debate_log") or []) if isinstance(x, dict)]
+        vote_val = str(b.get(f"{role}_plan_vote") or "pending")
+        entry = {
+            "round": int(b.get("plan_negotiation_round") or 0),
+            "role": role,
+            "vote": vote_val,
+            "stance": stance,
+            "note": (norm.get("summary") or " ".join(norm.get("reasoning") or []))[:DEBATE_MAX_FIELD_CHARS],
+            "reasoning": norm.get("reasoning") or [],
+            "evidence": norm.get("evidence") or [],
+            "objections": norm.get("objections") or [],
+            "responses": norm.get("responses") or [],
+            "plan_hash": str(b.get("plan_hash") or ""),
+            "ts": _utc_now_iso(),
+        }
+        log.append(entry)
+        b["plan_debate_log"] = log[-12:]
+        # Approval hash + consensus.
+        if (
+            b.get("helper_plan_vote") == "agree"
+            and b.get("reviewer_plan_vote") == "agree"
+            and b.get("executor_plan_vote") == "agree"
+        ):
+            b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
+        b["plan_consensus"] = compute_plan_consensus(b)
+        conv = compute_debate_convergence(b)
+        if conv == "converged":
+            b["debate_status"] = "converged"
+            b["debate_waiting_for"] = ""
+            b["debate_outcome_reason"] = "converged"
+        elif stance in ("counter", "reject"):
+            b["debate_status"] = "running"
+            b["debate_waiting_for"] = "web_relay" if actor != "web_relay" else "helper"
+        elif stance == "accept":
+            b["debate_status"] = "running"
+            b["debate_waiting_for"] = ""
+        elif b.get("debate_status") in ("idle", ""):
+            b["debate_status"] = "running"
+        b["debate_last_error"] = ""
+        b["updated_at"] = time.time()
+        b["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, b)
+        return b
+
+
+def load_debate_transcript(session_key: str, *, base_dir: Path | str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """Read last *limit* full DebateTurn entries from the session jsonl transcript."""
+    tpath = _debate_transcript_path(session_key, base_dir)
+    if not tpath.is_file():
+        return []
+    turns: list[dict[str, Any]] = []
+    try:
+        for line in tpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                turns.append(obj)
+    except OSError:
+        return []
+    return turns[-max(1, int(limit)):]
+
+
+def format_debate_packet(board: dict[str, Any]) -> str:
+    """Format the full Debate Packet shown to Main IDE: plan hash, open objections, evidence, budget."""
+    if not isinstance(board, dict):
+        return ""
+    lines: list[str] = []
+    ph = str(board.get("plan_hash") or "")
+    status = str(board.get("debate_status") or "idle")
+    waiting = str(board.get("debate_waiting_for") or "")
+    lines.append(
+        f"[FrostByte Debate Packet | plan_hash={ph or 'n/a'} | status={status}"
+        + (f" | waiting_for={waiting}" if waiting else "")
+        + "]"
+    )
+    goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
+    if goal:
+        lines.append(f"Goal: {goal}")
+    obs = [
+        o for o in (board.get("plan_open_objections") or []) if isinstance(o, dict)
+    ]
+    if obs:
+        lines.append("Objections:")
+        for o in obs:
+            st = str(o.get("status") or "open")
+            lines.append(
+                f"- {o.get('id')} [{o.get('severity')}] {st}: {o.get('claim')}"
+                + (f" (evidence: {o.get('evidence_ref')})" if o.get("evidence_ref") else "")
+                + (f" -> {o.get('requested_change')}" if o.get("requested_change") else "")
+            )
+    ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
+    if ver.get("commands") or ver.get("expected"):
+        lines.append(f"Verification: commands={ver.get('commands') or []} expected={ver.get('expected') or []}")
+    stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+    if stances:
+        lines.append(
+            "Votes: helper="
+            f"{board.get('helper_plan_vote')} reviewer={board.get('reviewer_plan_vote')} "
+            f"executor={board.get('executor_plan_vote')} | stances={stances}"
+        )
+    budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
+    if budget:
+        lines.append(
+            f"Budget: calls={budget.get('provider_calls', 0)} chars={budget.get('chars_used', 0)}"
+            + (f" deadline_at={budget.get('deadline_at')}" if budget.get("deadline_at") else "")
+        )
+    last_err = str(board.get("debate_last_error") or "").strip()
+    if last_err:
+        lines.append(f"Last error: {last_err}")
+    verdict = compute_debate_convergence(board)
+    lines.append(f"Convergence: {verdict}")
     return "\n".join(lines)
 
 

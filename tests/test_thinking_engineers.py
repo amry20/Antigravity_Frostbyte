@@ -1,0 +1,386 @@
+"""Tests for Thinking Engineers: DebateTurn schema, debate engine, fuses, CLI, composite I/O."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from frostbyte import collab_blackboard as cb
+from frostbyte import debate_engine, debate_providers
+from frostbyte.composite_tools import _search_python_fallback, apply_edits, read_slices
+
+
+def _turn(**kw):
+    base = {
+        "schema": cb.DEBATE_TURN_SCHEMA,
+        "round": 1,
+        "actor": "web_relay",
+        "model": "test",
+        "stance": "propose",
+        "plan_hash": "h1",
+        "summary": "summary",
+        "reasoning": ["reason"],
+        "evidence": [],
+        "assumptions": [],
+        "objections": [],
+        "responses": [],
+        "proposed_changes": [{"file": "a.py", "symbol": "f", "change": "do x", "verify": "pytest"}],
+        "verification": {"commands": ["pytest -q"], "expected": ["pass"], "evidence": []},
+        "confidence": 0.8,
+    }
+    base.update(kw)
+    return base
+
+
+class DebateSchemaTests(unittest.TestCase):
+    def test_accept_requires_responses_for_open_blockers(self) -> None:
+        open_obs = [{"id": "obj-001", "severity": "blocker", "claim": "x", "status": "open"}]
+        turn = cb.normalize_debate_turn(
+            _turn(actor="main", stance="accept", proposed_changes=[], verification={})
+        )
+        errs = cb.validate_debate_turn(turn, open_objections=open_obs)
+        self.assertIn("accept_missing_response:obj-001", errs)
+
+    def test_main_accept_requires_non_empty_reasoning(self) -> None:
+        turn = cb.normalize_debate_turn(
+            _turn(actor="main", stance="accept", reasoning=[], proposed_changes=[], verification={})
+        )
+        errs = cb.validate_debate_turn(turn)
+        self.assertIn("main_reasoning_empty", errs)
+
+    def test_counter_requires_objection_with_evidence(self) -> None:
+        turn = cb.normalize_debate_turn(
+            _turn(
+                stance="counter",
+                objections=[{"severity": "major", "claim": "c", "requested_change": "ch"}],
+            )
+        )
+        errs = cb.validate_debate_turn(turn)
+        self.assertIn("objection_evidence_missing", errs)
+
+    def test_propose_requires_verification(self) -> None:
+        turn = cb.normalize_debate_turn(_turn(stance="propose", verification={}))
+        errs = cb.validate_debate_turn(turn)
+        self.assertIn("propose_requires_verification", errs)
+
+    def test_abstain_requires_reason(self) -> None:
+        turn = cb.normalize_debate_turn(_turn(stance="abstain", reasoning=[], proposed_changes=[], verification={}))
+        errs = cb.validate_debate_turn(turn)
+        self.assertIn("abstain_requires_reason", errs)
+
+    def test_extract_turn_from_fenced_json(self) -> None:
+        raw = 'prefix\n```json\n{"schema":"fb.debate.turn.v1","actor":"helper","stance":"verify"}\n```\nsuffix'
+        turn = cb.extract_debate_turn(raw)
+        self.assertIsInstance(turn, dict)
+        self.assertEqual(turn["actor"], "helper")
+
+
+class DebateBlackboardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name) / "collab"
+        self.sid = "debate-sess"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_record_turn_writes_full_transcript_and_jsonl(self) -> None:
+        long_reason = "R" * 900
+        turn = _turn(reasoning=[long_reason])
+        board = cb.record_debate_turn(self.sid, turn, base_dir=self.cdir)
+        self.assertEqual(board["reviewer_plan_vote"], "agree")
+        self.assertEqual(board["plan_consensus"], "negotiating")
+        self.assertTrue(board["debate_verification"].get("commands"))
+        tpath = self.cdir / "debate" / f"{self.sid}.jsonl"
+        self.assertTrue(tpath.is_file())
+        rows = cb.load_debate_transcript(self.sid, base_dir=self.cdir)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reasoning"], [long_reason])
+        self.assertIn(long_reason, tpath.read_text(encoding="utf-8"))
+
+    def test_main_accept_without_responses_is_fail_closed(self) -> None:
+        # Web Relay raises a blocker objection.
+        counter = _turn(
+            stance="counter",
+            objections=[
+                {
+                    "id": "obj-001",
+                    "severity": "blocker",
+                    "claim": "stale snapshot",
+                    "evidence_ref": "a.py:1-5",
+                    "requested_change": "add TTL check",
+                }
+            ],
+        )
+        cb.record_debate_turn(self.sid, counter, base_dir=self.cdir)
+        # Main tries to accept with empty reasoning/responses → rejected, vote stays pending.
+        bad_accept = cb.normalize_debate_turn(
+            _turn(actor="main", stance="accept", reasoning=[], responses=[], proposed_changes=[], verification={})
+        )
+        errs = cb.validate_debate_turn(
+            bad_accept, open_objections=cb.load_blackboard(self.sid, base_dir=self.cdir)["plan_open_objections"]
+        )
+        self.assertTrue(errs)
+        cb.record_debate_turn(self.sid, bad_accept, base_dir=self.cdir)
+        board = cb.load_blackboard(self.sid, base_dir=self.cdir)
+        self.assertNotEqual(board["executor_plan_vote"], "agree")
+        self.assertTrue(board["debate_last_error"])
+
+    def test_converges_when_all_votes_agree_and_objections_resolved(self) -> None:
+        cb.update_blackboard(
+            self.sid,
+            {
+                "plan_hash": "h1",
+                "plan_negotiation_round": 1,
+                "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
+            },
+            base_dir=self.cdir,
+        )
+        cb.record_debate_turn(self.sid, _turn(actor="helper", stance="accept", reasoning=["verified"]), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn(actor="web_relay", stance="accept", reasoning=["ok"]), base_dir=self.cdir)
+        board = cb.record_debate_turn(
+            self.sid,
+            _turn(actor="main", stance="accept", reasoning=["independent analysis"], responses=[]),
+            base_dir=self.cdir,
+        )
+        self.assertEqual(board["plan_consensus"], "approved")
+        self.assertEqual(cb.compute_debate_convergence(board), "converged")
+        self.assertEqual(board["debate_status"], "converged")
+
+    def test_format_debate_packet_shows_objections_without_truncation(self) -> None:
+        counter = _turn(
+            stance="counter",
+            objections=[
+                {
+                    "id": "obj-007",
+                    "severity": "blocker",
+                    "claim": "C" * 300,
+                    "evidence_ref": "x.py:1",
+                    "requested_change": "fix it",
+                }
+            ],
+        )
+        board = cb.record_debate_turn(self.sid, counter, base_dir=self.cdir)
+        packet = cb.format_debate_packet(board)
+        self.assertIn("obj-007", packet)
+        self.assertIn("C" * 300, packet)
+
+
+class DebateEngineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name) / "collab"
+        self.sid = "engine-sess"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_step_records_provider_turn_and_schedules_main_next(self) -> None:
+        class FakeProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(ok=True, provider="web_relay", turn=_turn(actor="web_relay"))
+
+        board = debate_engine.step_debate(
+            self.sid, providers={"web_relay": FakeProvider()}, base_dir=self.cdir
+        )
+        self.assertEqual(board["reviewer_plan_vote"], "agree")
+        self.assertEqual(int(board["debate_turn_index"]), 1)
+
+        # Next step selects Main → engine sets waiting_main without calling a provider.
+        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": FakeProvider()}, base_dir=self.cdir)
+        self.assertEqual(board2["debate_status"], "waiting_main")
+        self.assertEqual(board2["debate_waiting_for"], "main")
+
+    def test_provider_failure_becomes_abstain_not_accept(self) -> None:
+        class FailingProvider:
+            name = "web_relay"
+
+            def run_turn(self, prompt, *, actor="", packet=None):
+                return debate_providers.DebateTurnResult(ok=False, provider="web_relay", error="timeout")
+
+        board = debate_engine.step_debate(
+            self.sid, providers={"web_relay": FailingProvider()}, base_dir=self.cdir
+        )
+        self.assertEqual(board["debate_actor_stance"].get("web_relay"), "abstain")
+        self.assertNotEqual(board["reviewer_plan_vote"], "agree")
+
+    def test_fuses(self) -> None:
+        cfg = debate_engine.DebateConfig(no_progress_window=3, budget_calls=2, provider_failure_fuse=2)
+        self.assertEqual(
+            debate_engine.check_debate_fuses({"debate_budget": {"deadline_at": time.time() - 5}}, cfg),
+            "budget_exhausted",
+        )
+        self.assertEqual(
+            debate_engine.check_debate_fuses({"debate_budget": {"provider_calls": 3}}, cfg),
+            "budget_exhausted",
+        )
+        self.assertEqual(
+            debate_engine.check_debate_fuses(
+                {"debate_progress_history": ["same", "same", "same"], "plan_open_objections": []}, cfg
+            ),
+            "no_progress",
+        )
+        self.assertEqual(
+            debate_engine.check_debate_fuses(
+                {
+                    "debate_progress_history": ["same", "same", "same"],
+                    "plan_open_objections": [
+                        {"id": "obj-1", "severity": "blocker", "status": "open"},
+                        {"id": "obj-2", "severity": "major", "status": "open"},
+                    ],
+                },
+                cfg,
+            ),
+            "deadlocked",
+        )
+        self.assertEqual(
+            debate_engine.check_debate_fuses(
+                {
+                    "plan_debate_log": [
+                        {"stance": "abstain", "note": "provider_error:x"},
+                        {"stance": "abstain", "note": "provider_error:y"},
+                    ]
+                },
+                cfg,
+            ),
+            "escalated",
+        )
+
+
+class CliPlanVoteDebateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name) / "collab"
+        self.sid = "cli-debate"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_accept_with_response_to_resolves_objection_and_approves(self) -> None:
+        from frostbyte import cli as fb_cli
+
+        cb.update_blackboard(
+            self.sid,
+            {
+                "plan_hash": "h1",
+                "plan_negotiation_round": 1,
+                "helper_plan_vote": "agree",
+                "reviewer_plan_vote": "agree",
+                "executor_plan_vote": "pending",
+                "plan_open_objections": [
+                    {"id": "obj-001", "severity": "major", "claim": "c", "status": "open"}
+                ],
+                "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
+            },
+            base_dir=self.cdir,
+        )
+        with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(self.cdir)}, clear=False):
+            rc = fb_cli.main(
+                [
+                    "plan-vote",
+                    "--sid",
+                    self.sid,
+                    "--vote",
+                    "agree",
+                    "--stance",
+                    "accept",
+                    "--response-to",
+                    "obj-001",
+                    "--reason",
+                    "verified locally",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        board = cb.load_blackboard(self.sid, base_dir=self.cdir)
+        self.assertEqual(board["executor_plan_vote"], "agree")
+        self.assertEqual(board["plan_consensus"], "approved")
+        obs = board["plan_open_objections"]
+        self.assertEqual(obs[0]["status"], "resolved")
+
+    def test_accept_without_response_to_is_rejected_incomplete(self) -> None:
+        from frostbyte import cli as fb_cli
+
+        cb.update_blackboard(
+            self.sid,
+            {
+                "plan_hash": "h1",
+                "plan_negotiation_round": 1,
+                "helper_plan_vote": "agree",
+                "reviewer_plan_vote": "agree",
+                "executor_plan_vote": "pending",
+                "plan_open_objections": [
+                    {"id": "obj-001", "severity": "blocker", "claim": "c", "status": "open"}
+                ],
+            },
+            base_dir=self.cdir,
+        )
+        with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(self.cdir)}, clear=False):
+            rc = fb_cli.main(["plan-vote", "--sid", self.sid, "--vote", "agree"])
+        self.assertEqual(rc, 0)
+        board = cb.load_blackboard(self.sid, base_dir=self.cdir)
+        self.assertNotEqual(board["executor_plan_vote"], "agree")
+        self.assertIn("main_accept_without_responses", board["debate_last_error"])
+
+
+class CompositeToolsOptimizationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_read_slices_same_file_multiple_slices(self) -> None:
+        f = self.root / "a.py"
+        f.write_text("\n".join(f"line{i}" for i in range(1, 40)), encoding="utf-8")
+        out = read_slices(
+            [
+                {"path": "a.py", "start_line": 1, "end_line": 3},
+                {"path": "a.py", "start_line": 10, "end_line": 12},
+            ],
+            root=self.root,
+        )
+        self.assertIn("1: line1", out)
+        self.assertIn("10: line10", out)
+        self.assertIn("12: line12", out)
+
+    def test_apply_edits_aborts_on_concurrent_modification(self) -> None:
+        f = self.root / "c.py"
+        f.write_bytes(b"A = 1\n")
+        real_read = Path.read_bytes
+        state = {"calls": 0}
+
+        def flaky_read(self_path: Path) -> bytes:
+            if self_path.name == "c.py":
+                state["calls"] += 1
+                if state["calls"] >= 2:
+                    return b"CHANGED = 9\n"
+            return real_read(self_path)
+
+        with patch.object(Path, "read_bytes", flaky_read):
+            res = apply_edits(
+                [{"path": "c.py", "target": "A = 1", "replacement": "A = 2"}], root=self.root
+            )
+        self.assertEqual(res["applied"], 0)
+        self.assertIn("concurrent modification", res["error"])
+        self.assertEqual(f.read_bytes(), b"A = 1\n")
+
+    def test_fallback_search_reports_skipped_large_files(self) -> None:
+        (self.root / "small.txt").write_text("needle here\n", encoding="utf-8")
+        (self.root / "large.txt").write_text("needle " + "x" * 5000, encoding="utf-8")
+        hits = _search_python_fallback(
+            "needle", self.root, is_regex=False, limit=10, max_file_bytes=1000
+        )
+        joined = "\n".join(hits)
+        self.assertIn("small.txt", joined)
+        self.assertIn("skipped 1 file(s)", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,15 +8,18 @@ into single local MCP calls capped safely below Antigravity's spill threshold.
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
+from .web_relay_store import file_flock
 
 
 _SKIP_DIRS = {
@@ -37,6 +40,35 @@ _BINARY_EXTS = {
     ".tar", ".exe", ".dll", ".so", ".dylib", ".bin", ".db", ".sqlite",
     ".pyc", ".pyo", ".whl", ".woff", ".woff2", ".ttf",
 }
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _path_lock(path: Path) -> threading.Lock:
+    key = str(path)
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PATH_LOCKS[key] = lk
+        return lk
+
+
+def _edit_lock_path(path: Path) -> Path:
+    digest = hashlib.sha1(str(path).encode("utf-8", errors="replace")).hexdigest()[:16]
+    lock_dir = Path(tempfile.gettempdir()) / "frostbyte_edit_locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"{digest}.lock"
+
+
+def _env_max_bytes(default: int) -> int:
+    try:
+        raw = int(os.environ.get("FROSTBYTE_COMPOSITE_MAX_BYTES") or default)
+    except (TypeError, ValueError):
+        raw = default
+    return max(256, min(64000, raw))
 
 
 def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
@@ -62,17 +94,18 @@ def read_slices(
     requests: list[dict[str, Any]],
     *,
     root: Path | None = None,
-    max_bytes: int = 8000,
+    max_bytes: int | None = None,
     context_store: Any = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
         return "[frostbyte: no slices requested]"
 
-    max_bytes = max(256, int(max_bytes or 8000))
+    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
     parts: list[str] = []
     used_bytes = 0
     resolved_store = context_store
+    file_cache: dict[Path, list[str]] = {}
     for item in requests[:25]:
         if not isinstance(item, dict):
             continue
@@ -138,7 +171,10 @@ def read_slices(
                 block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
             else:
                 try:
-                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    lines = file_cache.get(path)
+                    if lines is None:
+                        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        file_cache[path] = lines
                     total = len(lines)
                     if total == 0:
                         block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
@@ -212,14 +248,27 @@ def _apply_symbol_edit(
     target: str,
     replacement: str,
     replace_all: bool,
+    index_cache: dict[Any, Any] | None = None,
+    tmp_root: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """Apply a symbol-scoped or full-symbol replacement against ``content``."""
     raw = content.encode("utf-8")
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        tmp_path = tmp_root / (path.name or f"target{path.suffix or '.txt'}")
-        tmp_path.write_bytes(raw)
-        index = get_or_build_index(tmp_path, index_dir=tmp_root / "idx")
+    content_hash = hashlib.sha256(raw).hexdigest()
+    cache_key = (str(path), content_hash)
+    index = index_cache.get(cache_key) if index_cache is not None else None
+    if index is None:
+        base_tmp = tmp_root if tmp_root is not None else Path(tempfile.mkdtemp(prefix="fb-sym-"))
+        try:
+            slot = base_tmp / content_hash[:12]
+            slot.mkdir(parents=True, exist_ok=True)
+            tmp_path = slot / (path.name or f"target{path.suffix or '.txt'}")
+            tmp_path.write_bytes(raw)
+            index = get_or_build_index(tmp_path, index_dir=slot / "idx")
+            if index_cache is not None:
+                index_cache[cache_key] = index
+        finally:
+            if tmp_root is None:
+                shutil.rmtree(base_tmp, ignore_errors=True)
 
     sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
     if sym is None:
@@ -274,6 +323,7 @@ def apply_edits(
     originals: dict[Path, bytes] = {}
     display_names: dict[Path, str] = {}
     errors: list[str] = []
+    index_cache: dict[Any, Any] = {}
 
     for idx, item in enumerate(edits, start=1):
         if not isinstance(item, dict):
@@ -308,6 +358,7 @@ def apply_edits(
                 target=target,
                 replacement=replacement,
                 replace_all=replace_all,
+                index_cache=index_cache,
             )
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}::{symbol_query}): {sym_err}")
@@ -331,7 +382,18 @@ def apply_edits(
         written_paths: list[Path] = []
         try:
             for path, new_text in staged.items():
-                path.write_bytes(new_text.encode("utf-8"))
+                new_bytes = new_text.encode("utf-8")
+                if new_bytes == originals[path]:
+                    written.append(display_names[path])
+                    continue
+                with _path_lock(path), file_flock(_edit_lock_path(path)):
+                    try:
+                        cur_bytes = path.read_bytes()
+                    except OSError as exc:
+                        raise OSError(f"concurrent read failed for {path}: {exc}")
+                    if cur_bytes != originals[path]:
+                        raise OSError(f"concurrent modification detected for {path}; aborting")
+                    path.write_bytes(new_bytes)
                 written_paths.append(path)
                 written.append(display_names[path])
         except OSError as exc:
@@ -445,12 +507,14 @@ def _search_python_fallback(
     *,
     is_regex: bool,
     limit: int,
+    max_file_bytes: int = 512_000,
 ) -> list[str]:
     try:
         rx = re.compile(pattern if is_regex else re.escape(pattern))
     except re.error as exc:
         return [f"[invalid regex: {exc}]"]
     hits: list[str] = []
+    skipped_large = 0
     if search_root.is_file():
         files = [(search_root, search_root.name)]
     else:
@@ -464,19 +528,25 @@ def _search_python_fallback(
         if fpath.suffix.lower() in _BINARY_EXTS:
             continue
         try:
-            if fpath.stat().st_size > 512_000:
+            if fpath.stat().st_size > max_file_bytes:
+                skipped_large += 1
                 continue
-            raw = fpath.read_bytes()
+            with fpath.open("rb") as fh:
+                head = fh.read(1024)
+            if b"\x00" in head:
+                continue
+            with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
+                for lineno, line in enumerate(fh, start=1):
+                    if rx.search(line):
+                        hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                        if len(hits) >= limit:
+                            return hits
         except OSError:
             continue
-        if b"\x00" in raw[:1024]:
-            continue
-        text = raw.decode("utf-8", errors="ignore")
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if rx.search(line):
-                hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
-                if len(hits) >= limit:
-                    return hits
+    if skipped_large:
+        hits.append(
+            f"[frostbyte: skipped {skipped_large} file(s) > {max_file_bytes // 1024}KB in python fallback]"
+        )
     return hits
 
 
@@ -485,14 +555,14 @@ def batch_search(
     *,
     root: Path | None = None,
     max_results_per_query: int = 12,
-    max_bytes: int = 8000,
+    max_bytes: int | None = None,
 ) -> str:
     """Run up to 20 code searches in one local call (uses ``rg`` if available)."""
     if not queries:
         return "[frostbyte: no search queries provided]"
 
     max_results_per_query = max(1, min(50, int(max_results_per_query or 12)))
-    max_bytes = max(256, int(max_bytes or 8000))
+    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
     sections: list[str] = []

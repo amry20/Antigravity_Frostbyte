@@ -2,7 +2,7 @@
 
 Dokumen ini merancang evolusi kolaborasi 3-party FrostByte agar **Web Relay tidak lagi monoton menjadi tukang vote** dan **Main IDE punya kursi debat yang nyata**, tanpa merusak gate keselamatan yang sudah ada.
 
-Status: rancangan, belum diimplementasikan.
+Status: Tahap 1 + Tahap 2 (inti) + §6.2 sudah diimplementasikan (`collab_blackboard.py`, `debate_engine.py`, `debate_providers.py`, `smart_router.py`, `hook.py`, `cli.py`, `composite_tools.py`, `tests/test_thinking_engineers.py`); §6.3 masih pertimbangan terbuka.
 
 ---
 

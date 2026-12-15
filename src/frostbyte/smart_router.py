@@ -2355,6 +2355,39 @@ def pack_git_diff_context(
     return final_block, changed_files[:8]
 
 
+DEBATE_TURN_PROTOCOL = (
+    "DebateTurn Protocol (fb.debate.turn.v1): return ONE JSON object with schema, actor, stance "
+    "(propose|revise|accept|counter|reject|need_context|verify|abstain), plan_hash, summary, reasoning[], "
+    "evidence[] (kind file|test|diff|runtime_log|doc|reasoning, ref, claim, verified), objections[] "
+    "(id, severity blocker|major|minor|question, claim, evidence_ref, requested_change), responses[] "
+    "(objection_id, disposition resolved|partially_resolved|disputed|accepted_risk, rationale, evidence_refs), "
+    "proposed_changes[], verification{commands,expected}, confidence. An empty accept or an accept without "
+    "responses to every open blocker/major objection is invalid."
+)
+
+
+def parse_debate_turn(raw: Any) -> dict[str, Any]:
+    """Parse + normalize a DebateTurn; returns {'ok', 'turn', 'errors'}."""
+    turn = collab_blackboard.extract_debate_turn(raw)
+    if turn is None:
+        return {"ok": False, "turn": None, "errors": ["invalid_json"]}
+    norm = collab_blackboard.normalize_debate_turn(turn)
+    return {"ok": True, "turn": norm, "errors": []}
+
+
+def has_open_debate_blockers(board: dict[str, Any] | None) -> bool:
+    if not isinstance(board, dict):
+        return False
+    for o in board.get("plan_open_objections") or []:
+        if (
+            isinstance(o, dict)
+            and str(o.get("severity") or "") in ("blocker", "major")
+            and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+        ):
+            return True
+    return False
+
+
 def pack_collab_brief(
     *,
     session_key: str,
@@ -2373,6 +2406,7 @@ def pack_collab_brief(
         "History & Context Rules: Leverage existing workspace chat history first; do NOT re-ask for files already sent unless changed. "
         "If an unread local file, line range, or symbol is truly needed, reply ONLY with `NEEDS_CONTEXT: path/file.py:symbol_or_start-end` (Helper will read and send it).",
         "Directive Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.",
+        "DebateTurn: reply as one JSON matching fb.debate.turn.v1 (actor, stance, reasoning[], evidence[], objections[], responses[], verification).",
     ]
     if decision:
         lines.append(
@@ -2461,7 +2495,7 @@ def pack_collab_brief(
 
     joined = "\n".join(lines)
     clean_brief, _ = scrub_secrets(joined)
-    return clean_brief[:2800]
+    return clean_brief[:3600]
 
 
 def _wait_until_terminal(
@@ -2761,7 +2795,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 plan_hash="",
                 objection_note=incomplete_reason,
                 actor_role="reviewer",
-                debate_note=(text[:240] or incomplete_reason),
+                debate_note=(text[:2000] or incomplete_reason),
                 base_dir=collab_dir,
             )
             collab_blackboard.add_advisory_note(
@@ -2821,10 +2855,13 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     negotiation_round=neg_round,
                     plan_hash=p_hash,
                     actor_role="reviewer",
-                    debate_note=text[:240],
+                    debate_note=text[:2000],
                     base_dir=collab_dir,
                 )
-            while h_vote == "object" and hops_used < hard_max_hops and (
+            while (
+                h_vote == "object"
+                or has_open_debate_blockers(collab_blackboard.load_blackboard(session_key, base_dir=collab_dir))
+            ) and hops_used < hard_max_hops and (
                 hops_used < base_max_hops
                 or (dynamic_hops and time.monotonic() < loop_deadline - 15.0)
             ):
@@ -2849,7 +2886,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
                 )
                 debate_ctx = f"\nRecent 3-Party Debate Log:\n{cur_debate}\n" if cur_debate else ""
-                obj_reason = (obj_note or "Verify feasibility against local repo facts.")[:350]
+                obj_reason = (obj_note or "Verify feasibility against local repo facts.")[:800]
                 revise_target = "FIX_PLAN / proposal" if "FIX_PLAN:" in text.upper() else "proposal/answer"
                 revise_prompt = (
                     f"[Helper Pre-Execution Objection | Round {neg_round}]\n"
@@ -2933,7 +2970,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     negotiation_round=neg_round,
                     plan_hash=p_hash,
                     actor_role="reviewer",
-                    debate_note=rev_text[:240],
+                    debate_note=rev_text[:2000],
                     base_dir=collab_dir,
                 )
                 cur_debate = collab_blackboard.format_plan_debate_log(
@@ -3620,9 +3657,51 @@ def validate_plan_with_helper(
         if isinstance(res, dict) and str(res.get("vote") or "").strip().lower() in ("agree", "object"):
             return {
                 "vote": str(res["vote"]).strip().lower(),
-                "reason": str(res.get("reason") or "").strip()[:240],
+                "reason": str(res.get("reason") or "").strip()[:2000],
             }
     return {"vote": "pending", "reason": "helper_timeout_fallback"}
+
+
+def build_web_relay_debate_prompt(
+    *,
+    role: str = "proposer",
+    goal: str = "",
+    plan_text: str = "",
+    debate_log: str = "",
+    packet: str = "",
+) -> str:
+    """Prompt Web Relay as a Proposer or Challenger emitting a DebateTurn JSON."""
+    role_label = "Proposer" if role == "proposer" else "Challenger"
+    return (
+        f"You are the Senior Reviewer ({role_label}) in FrostByte's Thinking Engineers roundtable.\n"
+        f"{DEBATE_TURN_PROTOCOL}\n"
+        "Do not reply with a terse LGTM/vote; always include reasoning, evidence, assumptions/trade-offs, "
+        "and (when countering/rejecting) concrete objections with requested_change.\n\n"
+        f"User Goal:\n{goal}\n\n"
+        f"Current Plan:\n{plan_text}\n\n"
+        f"{packet}\n\n"
+        f"Recent Debate Log:\n{debate_log}\n"
+    )
+
+
+def build_helper_fact_check_prompt(
+    *,
+    goal: str = "",
+    plan_text: str = "",
+    debate_log: str = "",
+    packet: str = "",
+) -> str:
+    """Prompt Helper as Context Broker / Fact Checker emitting a DebateTurn JSON."""
+    return (
+        "You are the Helper (Context Broker & Fact Checker) in FrostByte's Thinking Engineers roundtable.\n"
+        f"{DEBATE_TURN_PROTOCOL}\n"
+        "Verify factual claims against repo/test evidence; set evidence[].verified true/false. "
+        "Only object with evidence. Prefer stance 'verify' or 'accept' when claims check out.\n\n"
+        f"User Goal:\n{goal}\n\n"
+        f"Current Plan:\n{plan_text}\n\n"
+        f"{packet}\n\n"
+        f"Recent Debate Log:\n{debate_log}\n"
+    )
 
 
 def _main(argv: list[str] | None = None) -> int:

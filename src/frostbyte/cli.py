@@ -131,6 +131,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote.add_argument("--role", default="executor", choices=["executor", "helper", "reviewer"], help="Voter role")
     p_plan_vote.add_argument("--reason", default="", help="Objection or approval note")
     p_plan_vote.add_argument("--plan-hash", default="", help="Optional plan hash to bind vote")
+    p_plan_vote.add_argument("--stance", default="", help="DebateTurn stance (propose|revise|accept|counter|reject|need_context|verify|abstain)")
+    p_plan_vote.add_argument("--evidence", action="append", default=[], help="Evidence ref (repeatable)")
+    p_plan_vote.add_argument("--reasoning", action="append", default=[], help="Reasoning bullet (repeatable)")
+    p_plan_vote.add_argument("--response-to", action="append", default=[], help="Objection ID being responded to (repeatable)")
+    p_plan_vote.add_argument("--json", dest="json_payload", default="", help="Raw DebateTurn JSON payload")
 
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -533,6 +538,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "plan-vote":
         from . import collab_blackboard, smart_router, state_store, web_relay_store
 
+        raw_payload = str(getattr(args, "json_payload", "") or "").strip()
+        if raw_payload:
+            b = collab_blackboard.record_debate_turn(args.sid, raw_payload)
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "session_key": b.get("session_key"),
+                        "plan_consensus": b.get("plan_consensus"),
+                        "debate_status": b.get("debate_status"),
+                        "debate_last_error": b.get("debate_last_error"),
+                        "plan_open_objections": b.get("plan_open_objections") or [],
+                        "helper_plan_vote": b.get("helper_plan_vote"),
+                        "reviewer_plan_vote": b.get("reviewer_plan_vote"),
+                        "executor_plan_vote": b.get("executor_plan_vote"),
+                        "plan_negotiation_round": int(b.get("plan_negotiation_round") or 0),
+                        "plan_hash": b.get("plan_hash"),
+                        "plan_debate_log": list(b.get("plan_debate_log") or [])[-5:],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            return 0
+
         kw: dict[str, Any] = {}
         if args.role == "helper":
             kw["helper_vote"] = args.vote
@@ -545,6 +574,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.reason:
             kw["objection_note"] = args.reason
             kw["debate_note"] = args.reason
+        stance = str(getattr(args, "stance", "") or "").strip().lower()
+        if stance:
+            kw["stance"] = stance
+        reasoning = [str(x).strip() for x in (getattr(args, "reasoning", None) or []) if str(x).strip()]
+        if args.reason and args.reason not in reasoning:
+            reasoning.append(args.reason)
+        if reasoning:
+            kw["reasoning"] = reasoning
+        ev_refs = [str(x).strip() for x in (getattr(args, "evidence", None) or []) if str(x).strip()]
+        if ev_refs:
+            kw["evidence"] = [{"kind": "file", "ref": ref, "claim": "", "verified": False} for ref in ev_refs]
+        response_to = [str(x).strip() for x in (getattr(args, "response_to", None) or []) if str(x).strip()]
+        if response_to:
+            kw["response_to"] = response_to
+            kw["responses"] = [
+                {
+                    "objection_id": oid,
+                    "disposition": "resolved" if args.vote == "agree" else "disputed",
+                    "rationale": args.reason or ("accepted" if args.vote == "agree" else "objected"),
+                }
+                for oid in response_to
+            ]
         kw["actor_role"] = args.role
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
@@ -595,6 +646,9 @@ def main(argv: list[str] | None = None) -> int:
                     "executor_plan_vote": b.get("executor_plan_vote"),
                     "plan_negotiation_round": int(b.get("plan_negotiation_round") or 0),
                     "plan_hash": b.get("plan_hash"),
+                    "plan_open_objections": b.get("plan_open_objections") or [],
+                    "debate_status": b.get("debate_status"),
+                    "debate_last_error": b.get("debate_last_error"),
                     "plan_debate_log": list(b.get("plan_debate_log") or [])[-5:],
                     "renegotiated": renegotiated,
                     "reneg_relay_id": reneg_relay_id,

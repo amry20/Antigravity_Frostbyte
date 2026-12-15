@@ -1,0 +1,197 @@
+"""Debate provider adapters for FrostByte Thinking Engineers.
+
+Each provider performs ONE one-shot turn for a single actor and returns a parsed
+DebateTurn (or a provider_error that the arbiter maps to `abstain`, never `accept`).
+The loop, scheduling, and state transitions are owned by `debate_engine` / the
+blackboard, not by any provider process.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import collab_blackboard
+
+
+@dataclass
+class DebateTurnResult:
+    ok: bool
+    provider: str = ""
+    turn: dict[str, Any] | None = None
+    error: str = ""
+    latency_ms: int = 0
+
+
+class DebateProvider:
+    """Interface: run one actor turn for the given prompt and return a DebateTurn."""
+
+    name = "base"
+
+    def run_turn(self, prompt: str, *, actor: str = "", packet: dict[str, Any] | None = None) -> DebateTurnResult:
+        raise NotImplementedError
+
+
+def _parse_turn_result(provider: str, raw: Any, *, actor: str, latency_ms: int = 0) -> DebateTurnResult:
+    parsed = collab_blackboard.extract_debate_turn(raw)
+    if parsed is None:
+        return DebateTurnResult(
+            ok=False,
+            provider=provider,
+            error="provider_malformed_or_empty",
+            latency_ms=latency_ms,
+        )
+    norm = collab_blackboard.normalize_debate_turn(parsed)
+    if not norm.get("actor") and actor:
+        norm["actor"] = actor
+    if not norm.get("schema"):
+        norm["schema"] = collab_blackboard.DEBATE_TURN_SCHEMA
+    return DebateTurnResult(ok=True, provider=provider, turn=norm, latency_ms=latency_ms)
+
+
+class HelperDebateProvider(DebateProvider):
+    """Fact-check / context actor backed by the native Antigravity helper model."""
+
+    name = "helper"
+
+    def __init__(self, *, mitm_dir: Path | str | None = None, timeout_sec: float | None = None):
+        self.mitm_dir = Path(mitm_dir) if mitm_dir is not None else None
+        self.timeout_sec = timeout_sec
+
+    def run_turn(self, prompt: str, *, actor: str = "helper", packet: dict[str, Any] | None = None) -> DebateTurnResult:
+        import time
+
+        from . import smart_router, state_store
+
+        mitm_dir = self.mitm_dir
+        if mitm_dir is None:
+            try:
+                mitm_dir = state_store.resolve_mitm_dir()
+            except Exception:
+                mitm_dir = None
+        t0 = time.monotonic()
+        try:
+            timeout = self.timeout_sec if self.timeout_sec is not None else max(
+                4.0, getattr(smart_router, "DEFAULT_HELPER_TIMEOUT_SEC", 2.8) * 3.0
+            )
+            res = smart_router.call_helper_llm_json(
+                prompt,
+                mitm_dir=mitm_dir,
+                timeout_sec=timeout,
+                helper_model=getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
+                max_tokens=1024,
+                response_schema=None,
+            )
+        except Exception as exc:
+            return DebateTurnResult(
+                ok=False,
+                provider=self.name,
+                error=f"helper_exception:{type(exc).__name__}",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(res, dict):
+            return DebateTurnResult(
+                ok=False,
+                provider=self.name,
+                error="helper_provider_error",
+                latency_ms=latency_ms,
+            )
+        return _parse_turn_result(self.name, res, actor=actor, latency_ms=latency_ms)
+
+
+class WebRelayDebateProvider(DebateProvider):
+    """Proposer/challenger actor backed by the Gemini Web Relay session."""
+
+    name = "web_relay"
+
+    def __init__(
+        self,
+        *,
+        relay_dir: Path | str | None = None,
+        relay_id: str = "",
+        model: str = "fast",
+        effort: str = "low",
+        timeout_sec: int = 180,
+    ):
+        self.relay_dir = Path(relay_dir) if relay_dir is not None else None
+        self.relay_id = relay_id
+        self.model = model
+        self.effort = effort
+        self.timeout_sec = int(timeout_sec)
+
+    def run_turn(self, prompt: str, *, actor: str = "web_relay", packet: dict[str, Any] | None = None) -> DebateTurnResult:
+        import time
+
+        from . import smart_router, web_relay_client, web_relay_store
+
+        t0 = time.monotonic()
+        relay_dir = self.relay_dir
+        if relay_dir is None:
+            try:
+                relay_dir = web_relay_store.resolve_web_relay_dir()
+            except Exception:
+                relay_dir = None
+        relay_id = self.relay_id
+        if not relay_id and isinstance(packet, dict):
+            relay_id = str(packet.get("relay_id") or packet.get("session_key") or "").strip()
+        try:
+            task = web_relay_client.start_background_turn(
+                prompt=prompt,
+                model=self.model,
+                effort=self.effort,
+                relay_id=relay_id,
+                timeout=self.timeout_sec,
+                base_dir=relay_dir,
+            )
+            task_id = str(task.get("task_id") or "")
+            if not task_id:
+                return DebateTurnResult(
+                    ok=False,
+                    provider=self.name,
+                    error="web_relay_no_task_id",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+            done = smart_router._wait_until_terminal(task_id, timeout_s=self.timeout_sec, base_dir=relay_dir)
+        except Exception as exc:
+            return DebateTurnResult(
+                ok=False,
+                provider=self.name,
+                error=f"web_relay_exception:{type(exc).__name__}",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(done, dict):
+            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_missing", latency_ms=latency_ms)
+        status = str(done.get("status") or "")
+        if status != "completed":
+            return DebateTurnResult(
+                ok=False,
+                provider=self.name,
+                error=f"web_relay_{status or 'failed'}",
+                latency_ms=latency_ms,
+            )
+        text = str(done.get("display_text") or done.get("text") or "").strip()
+        if not text:
+            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_empty", latency_ms=latency_ms)
+        if web_relay_client.is_canned_gemini_error_text(text):
+            return DebateTurnResult(ok=False, provider=self.name, error="web_relay_canned_error", latency_ms=latency_ms)
+        return _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
+
+
+def build_default_providers(
+    *,
+    mitm_dir: Path | str | None = None,
+    relay_dir: Path | str | None = None,
+    relay_id: str = "",
+    web_model: str = "fast",
+    web_effort: str = "low",
+    helper_timeout_sec: float | None = None,
+) -> dict[str, DebateProvider]:
+    return {
+        "web_relay": WebRelayDebateProvider(
+            relay_dir=relay_dir, relay_id=relay_id, model=web_model, effort=web_effort
+        ),
+        "helper": HelperDebateProvider(mitm_dir=mitm_dir, timeout_sec=helper_timeout_sec),
+    }

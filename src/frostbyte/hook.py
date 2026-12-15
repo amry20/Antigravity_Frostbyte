@@ -632,10 +632,22 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         object_note = str(board.get("plan_objection_note") or "").strip()
         note_sec = f" Latest objection: {object_note[:240]}" if object_note else ""
         hash_arg = f" --plan-hash {ph}" if ph else ""
+        packet_txt = collab_blackboard.format_debate_packet(board)
+        packet_sec = f"\n{packet_txt}" if packet_txt else ""
+        open_ids = [
+            str(o.get("id") or "")
+            for o in (board.get("plan_open_objections") or [])
+            if isinstance(o, dict)
+            and str(o.get("severity") or "") in ("blocker", "major")
+            and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+        ]
+        response_args = "".join(f" --response-to {oid}" for oid in open_ids if oid)
         return (
-            f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}\n"
+            f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
+            f"{packet_sec}\n"
             "Do NOT edit files until all three parties agree on this exact plan_hash. Verify the plan against the local repo, then run exactly one:\n"
-            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}`\n"
+            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree{hash_arg}{response_args}` "
+            "(accept requires --response-to for every open blocker/major objection, or it is rejected as incomplete)\n"
             f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
             "Never vote agree merely to open the write lock."
         )

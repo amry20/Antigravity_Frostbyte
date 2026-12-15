@@ -1,0 +1,275 @@
+"""Deterministic multi-round debate engine for FrostByte Thinking Engineers.
+
+FrostByte (this module) owns the state machine, scheduling, reducer hand-off, and
+termination fuses. Providers are one-shot; Main IDE turns are requested via the
+hook/CLI (`debate_status=waiting_main`), never executed here.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import collab_blackboard
+
+
+@dataclass
+class DebateConfig:
+    timeout_sec: float = 600.0
+    budget_chars: int = 400000
+    budget_calls: int = 40
+    no_progress_window: int = 5
+    max_steps: int = 12
+    provider_failure_fuse: int = 3
+
+
+def debate_config_from_env() -> DebateConfig:
+    def _f(name: str, default: float) -> float:
+        try:
+            return float(os.environ.get(name) or default)
+        except (TypeError, ValueError):
+            return default
+
+    def _i(name: str, default: int) -> int:
+        try:
+            return int(os.environ.get(name) or default)
+        except (TypeError, ValueError):
+            return default
+
+    return DebateConfig(
+        timeout_sec=_f("FROSTBYTE_DEBATE_TIMEOUT_SEC", 600.0),
+        budget_chars=_i("FROSTBYTE_DEBATE_BUDGET_CHARS", 400000),
+        budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 40),
+        no_progress_window=_i("FROSTBYTE_DEBATE_NO_PROGRESS_WINDOW", 5),
+    )
+
+
+def debate_enabled() -> bool:
+    return (os.environ.get("FROSTBYTE_DEBATE_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"})
+
+
+def init_debate_budget(board: dict[str, Any], config: DebateConfig, *, now: float | None = None) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    budget = dict(board.get("debate_budget") or {})
+    if not budget.get("started_at"):
+        budget["started_at"] = now
+    if not budget.get("deadline_at"):
+        budget["deadline_at"] = now + max(1.0, float(config.timeout_sec))
+    budget.setdefault("chars_used", 0)
+    budget.setdefault("provider_calls", 0)
+    budget.setdefault("tokens_est", 0)
+    return budget
+
+
+def _open_blockers(board: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        o
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("severity") or "") in ("blocker", "major")
+        and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+    ]
+
+
+def select_next_actor(board: dict[str, Any]) -> str:
+    """Pick the next actor that has the floor given current board state."""
+    log = board.get("plan_debate_log") or []
+    plan_cons = str(board.get("plan_consensus") or "none")
+    stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+    # No proposal yet → Web Relay proposer.
+    if not log and plan_cons in ("none", ""):
+        return "web_relay"
+    # Open blocker/major objections → Web Relay challenger/revise.
+    if _open_blockers(board):
+        return "web_relay"
+    # Plan present, no objections, main hasn't accepted → Main gets the floor.
+    if str(stances.get("main") or "").strip().lower() != "accept":
+        return "main"
+    # Helper fact-check before final acceptance if helper hasn't verified yet.
+    if str(stances.get("helper") or "").strip().lower() not in ("accept", "verify"):
+        return "helper"
+    return "main"
+
+
+def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
+    """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
+    goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
+    plan_text = ""
+    log = board.get("plan_debate_log") or []
+    for item in reversed(log):
+        if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
+            plan_text = str(item.get("note") or "")
+            break
+    if not plan_text and isinstance(board.get("last_audit_plan"), dict):
+        plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
+    debate_ctx = collab_blackboard.format_plan_debate_log(board)
+    packet = collab_blackboard.format_debate_packet(board)
+    role_line = {
+        "web_relay": (
+            "You are the Web Relay actor (Proposer/Challenger). If there is no plan yet, provide a concrete "
+            "plan with proposed_changes + verification. If there are open objections, address them with evidence "
+            "and revise the plan."
+        ),
+        "helper": (
+            "You are the Helper actor (Context Broker/Fact Checker). Verdict: verify factual claims against the "
+            "repo/test described above, return evidence with verified=true/false, or object with evidence."
+        ),
+        "main": (
+            "You are the Main IDE actor (Lead Engineer). Provide independent reasoning + evidence, respond to every "
+            "open objection ID, and either accept (with responses for every open objection) or counter/revise."
+        ),
+    }.get(actor, "You are a debate actor.")
+    return (
+        f"{role_line}\n"
+        "Reply ONLY with one JSON object matching schema fb.debate.turn.v1 "
+        '{"schema":"fb.debate.turn.v1","actor":"<actor>","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
+        '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
+        '"assumptions":["..."],"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
+        '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
+        '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
+        '"verification":{"commands":["..."],"expected":["..."]},"confidence":0.8}.\n'
+        "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
+        f"User Goal: {goal}\n"
+        f"Current Plan:\n{plan_text}\n\n"
+        f"{packet}\n\n"
+        f"Recent Debate Log:\n{debate_ctx}\n"
+    )
+
+
+def _abstain_turn(board: dict[str, Any], actor: str, error: str) -> dict[str, Any]:
+    return {
+        "schema": collab_blackboard.DEBATE_TURN_SCHEMA,
+        "round": int(board.get("plan_negotiation_round") or 0),
+        "actor": actor,
+        "model": "",
+        "stance": "abstain",
+        "plan_hash": str(board.get("plan_hash") or ""),
+        "summary": f"provider_error:{error}",
+        "reasoning": [f"Provider failed before producing a valid turn: {error}"],
+        "evidence": [],
+        "assumptions": [],
+        "objections": [],
+        "responses": [],
+        "proposed_changes": [],
+        "verification": {},
+        "confidence": 0.0,
+    }
+
+
+def check_debate_fuses(
+    board: dict[str, Any],
+    config: DebateConfig,
+    *,
+    now: float | None = None,
+) -> str | None:
+    """Return a fuse status token if a stop condition is met, else None."""
+    now = time.time() if now is None else now
+    budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
+    deadline = float(budget.get("deadline_at") or 0.0)
+    if deadline and now > deadline:
+        return "budget_exhausted"
+    if int(budget.get("provider_calls") or 0) > int(config.budget_calls):
+        return "budget_exhausted"
+    if int(budget.get("chars_used") or 0) > int(config.budget_chars):
+        return "budget_exhausted"
+
+    recent = board.get("plan_debate_log") or []
+    fails = 0
+    for item in reversed(recent):
+        if (
+            isinstance(item, dict)
+            and str(item.get("stance") or "") == "abstain"
+            and "provider_error" in str(item.get("note") or "")
+        ):
+            fails += 1
+        else:
+            break
+    if fails >= max(1, int(config.provider_failure_fuse)):
+        return "escalated"
+
+    hist = [str(x) for x in (board.get("debate_progress_history") or []) if str(x).strip()]
+    window = max(2, int(config.no_progress_window))
+    if len(hist) >= window and len(set(hist[-window:])) == 1:
+        return "deadlocked" if len(_open_blockers(board)) >= 2 else "no_progress"
+    return None
+
+
+def step_debate(
+    session_key: str,
+    *,
+    providers: dict[str, Any] | None = None,
+    config: DebateConfig | None = None,
+    actor: str | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run one debate step (schedule one actor), record its turn, and apply fuses."""
+    cfg = config or debate_config_from_env()
+    providers = providers or {}
+    board = collab_blackboard.load_blackboard(session_key, base_dir=base_dir)
+    budget = init_debate_budget(board, cfg)
+    collab_blackboard.update_blackboard(session_key, {"debate_budget": budget}, base_dir=base_dir)
+    board["debate_budget"] = budget
+
+    fuse = check_debate_fuses(board, cfg)
+    if fuse:
+        return collab_blackboard.update_blackboard(
+            session_key,
+            {"debate_status": fuse, "debate_outcome_reason": fuse},
+            base_dir=base_dir,
+        )
+
+    chosen = str(actor or select_next_actor(board)).strip().lower()
+    if chosen == "main":
+        return collab_blackboard.update_blackboard(
+            session_key,
+            {"debate_status": "waiting_main", "debate_waiting_for": "main"},
+            base_dir=base_dir,
+        )
+    provider = providers.get(chosen)
+    if provider is None:
+        return collab_blackboard.update_blackboard(
+            session_key,
+            {"debate_last_error": f"no_provider:{chosen}", "debate_status": "waiting_provider", "debate_waiting_for": chosen},
+            base_dir=base_dir,
+        )
+    prompt = build_debate_prompt(board, chosen)
+    result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+    if not getattr(result, "ok", False) or not getattr(result, "turn", None):
+        err = str(getattr(result, "error", "") or "provider_error")
+        turn = _abstain_turn(board, chosen, err)
+    else:
+        turn = result.turn
+        if not turn.get("plan_hash"):
+            turn["plan_hash"] = str(board.get("plan_hash") or "")
+    board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
+    fuse = check_debate_fuses(board, cfg)
+    if fuse:
+        board = collab_blackboard.update_blackboard(
+            session_key,
+            {"debate_status": fuse, "debate_outcome_reason": fuse},
+            base_dir=base_dir,
+        )
+    return board
+
+
+def run_debate_loop(
+    session_key: str,
+    *,
+    providers: dict[str, Any] | None = None,
+    config: DebateConfig | None = None,
+    max_steps: int | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Drive the debate until convergence, a fuse triggers, or Main gets the floor."""
+    cfg = config or debate_config_from_env()
+    steps = max(1, int(max_steps if max_steps is not None else cfg.max_steps))
+    board = collab_blackboard.load_blackboard(session_key, base_dir=base_dir)
+    for _ in range(steps):
+        board = step_debate(session_key, providers=providers, config=cfg, base_dir=base_dir)
+        status = str(board.get("debate_status") or "")
+        if status in ("converged", "waiting_main", "deadlocked", "no_progress", "budget_exhausted", "escalated"):
+            break
+    return board
