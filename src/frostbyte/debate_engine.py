@@ -521,15 +521,21 @@ def _maybe_prefetch_goal_context(
             return board
         from . import smart_router
 
-        scored: list[tuple[int, Path]] = []
+        scored: list[tuple[float, Path]] = []
         scanned = 0
+        candidates: list[tuple[str, str, Path]] = []
         for p in workspace.glob("src/**/*.py"):
             scanned += 1
             if scanned > 800:
                 break
             name = p.name.lower()
             path_l = str(p.relative_to(workspace)).replace("\\", "/").lower()
-            score = sum((3 if kw in name else 0) + (1 if kw in path_l else 0) for kw in kws)
+            candidates.append((name, path_l, p))
+        # Token rarity: a keyword matching many files (e.g. "report" across
+        # *_report.py CLIs) is a weak signal; rare tokens (e.g. "cache") win.
+        freq = {kw: sum(1 for name, _pl, _p in candidates if kw in name or kw in _pl) for kw in kws}
+        for name, path_l, p in candidates:
+            score = sum(((3 if kw in name else 0) + (1 if kw in path_l else 0)) / max(1, freq.get(kw, 1)) for kw in kws)
             if score > 0:
                 scored.append((score, p))
         scored.sort(key=lambda x: (-x[0], str(x[1])))

@@ -2708,6 +2708,7 @@ def handle_pre_invocation(
                                 changed_files=diff_files,
                                 test_summary=test_ev,
                                 test_verified=test_ver,
+                                agreed_contract=board.get("debate_agreed_contract") or [],
                             )
                             rev_model, rev_effort = smart_router.pick_smart_web_model(
                                 rev_prompt,

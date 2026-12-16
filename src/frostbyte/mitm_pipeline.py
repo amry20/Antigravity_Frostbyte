@@ -879,6 +879,7 @@ class MitmPipeline:
                             test_summary=test_ev,
                             test_verified=bool(test_info.get("verified")),
                             error_excerpt=str(board.get("last_error_excerpt") or ""),
+                            agreed_contract=board.get("debate_agreed_contract") or [],
                         )
                         rev_model, rev_effort = smart_router.pick_smart_web_model(
                             rev_prompt,

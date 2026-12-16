@@ -2134,6 +2134,7 @@ def build_post_fix_review_prompt(
     test_summary: str = "",
     test_verified: bool | None = None,
     error_excerpt: str = "",
+    agreed_contract: list[Any] | None = None,
 ) -> str:
     """Build concise Stage-2 Post-Fix Patch Review prompt after Main IDE Model edits."""
     scrubbed_q, _ = scrub_secrets(last_user_text[:400])
@@ -2156,12 +2157,28 @@ def build_post_fix_review_prompt(
     if error_excerpt and not is_ver:
         clean_err, _ = scrub_secrets(str(error_excerpt)[:500])
         err_line = f"Latest Error Excerpt:\n{clean_err}\n"
+    contract_line = ""
+    contract_items: list[str] = []
+    for c in (agreed_contract or [])[:8]:
+        cname = str(c.get("name") if isinstance(c, dict) else c).strip()
+        cdet = str(c.get("detail") if isinstance(c, dict) else "").strip()
+        if not cname:
+            continue
+        one_line = f"- {cname[:48]}" + (f": {scrub_secrets(cdet[:140])[0]}" if cdet else "")
+        contract_items.append(one_line)
+    if contract_items:
+        contract_line = (
+            "Agreed plan contract (implementation MUST match; any deviation = FIX_NEEDED):\n"
+            + "\n".join(contract_items)
+            + "\n"
+        )
     return (
         "[Stage-2 Review | Read-Only Senior Reviewer]\n"
         f"Goal: {scrubbed_q or '(coding/bug fix)'}\n"
         f"Files: {files_str}\n"
         f"{test_line}"
         f"{err_line}"
+        f"{contract_line}"
         "Check delta for bugs, regressions, edge cases, or missing tests. Be factual and terse (no normative intro/speech).\n"
         "- Unread slice needed: reply ONLY `NEEDS_CONTEXT: path/file.py:start-end`\n"
         "- Sound: start with `LGTM:` + max 2 short evidence bullets (`file:line` / `cmd exit_code`).\n"

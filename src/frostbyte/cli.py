@@ -364,6 +364,36 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_cacherep = sub.add_parser(
+        "cache-report",
+        help="Summarize persisted Layer-1 CommandCache entries, size, TTL status, and categories (read-only)",
+    )
+    p_cacherep.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_cacherep.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum categories/entries to include (default: 10)",
+    )
+    p_cacherep.add_argument(
+        "--all",
+        action="store_true",
+        help="Include all categories and entries without --top truncation",
+    )
+    p_cacherep.add_argument(
+        "--ttl",
+        "--ttl-seconds",
+        dest="ttl_seconds",
+        type=int,
+        default=None,
+        help="Override cache TTL in seconds (default: config cache_ttl_seconds)",
+    )
+    p_cacherep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1209,6 +1239,29 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_codex_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "cache-report":
+        from .cache_report import build_cache_report, format_cache_report
+
+        if int(args.top) <= 0:
+            sys.stderr.write("error: --top must be >= 1\n")
+            return 2
+        if args.ttl_seconds is not None and int(args.ttl_seconds) < 0:
+            sys.stderr.write("error: --ttl must be >= 0\n")
+            return 2
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_cache_report(
+            data_dir=ddir_override,
+            cfg=cfg,
+            top=int(args.top),
+            show_all=bool(args.all),
+            ttl_seconds=int(args.ttl_seconds) if args.ttl_seconds is not None else None,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_cache_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     return 1
