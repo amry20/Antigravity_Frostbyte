@@ -26,6 +26,9 @@ class DebateConfig:
     max_steps: int = 12
     provider_failure_fuse: int = 3
     step_lease_ttl_sec: float = 240.0
+    context_max_hops: int = 3
+    context_max_chars: int = 24000
+    context_max_slices: int = 6
 
 
 def debate_config_from_env() -> DebateConfig:
@@ -47,6 +50,9 @@ def debate_config_from_env() -> DebateConfig:
         budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 40),
         no_progress_window=_i("FROSTBYTE_DEBATE_NO_PROGRESS_WINDOW", 5),
         step_lease_ttl_sec=_f("FROSTBYTE_DEBATE_STEP_LEASE_TTL", 240.0),
+        context_max_hops=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_HOPS", 3),
+        context_max_chars=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_CHARS", 24000),
+        context_max_slices=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_SLICES", 6),
     )
 
 
@@ -146,6 +152,16 @@ def select_next_actor(
                 return "helper"
             return "main"
         return "web_relay"
+    # Unfulfilled need_context from the remote Reviewer (read budget exhausted
+    # or unresolvable path): local verification belongs to Helper, not another
+    # remote round.
+    last_entry = log[-1] if log else None
+    if (
+        isinstance(last_entry, dict)
+        and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer")
+        and str(last_entry.get("stance") or "").strip().lower() == "need_context"
+    ):
+        return "helper" if helper_avail else "main"
     # All objections resolved but the reviewer vote is still a stale `object`
     # (e.g. the executor requested a re-vote): give Web Relay the floor to
     # re-vote instead of bouncing back to Main, which stalls the revision round.
@@ -260,6 +276,13 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
             " Open blocker/major objections are waiting on LOCAL verification the remote Reviewer cannot perform: "
             "read the cited file:line slices yourself and respond to EVERY open objection ID "
             "(disposition='resolved' with verified evidence, or 'disputed' with counter-evidence)."
+        )
+    if actor == "web_relay":
+        role_line += (
+            " If a local file slice is truly required, emit stance='need_context' with "
+            "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary; the local broker sends bounded, "
+            "secret-redacted slices and you continue in the same turn. The read budget is limited — "
+            "never re-request slices already provided."
         )
     return (
         f"{role_line}\n"
@@ -427,6 +450,79 @@ def step_debate(
             )
         prompt = build_debate_prompt(board, chosen)
         result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+        # Local context broker: fulfill web_relay need_context requests with
+        # bounded, secret-redacted workspace slices (reuses the legacy
+        # NEEDS_CONTEXT machinery), within a per-debate read budget. When the
+        # budget is exhausted or a path is unresolvable, the need_context turn
+        # is recorded as-is and the scheduler routes local verification to
+        # Helper (capability-aware fallback).
+        ctx_hops = 0
+        seen_ctx: set[str] = set()
+        seen_reqs: set[str] = set()
+        while (
+            chosen == "web_relay"
+            and getattr(result, "ok", False)
+            and isinstance(getattr(result, "turn", None), dict)
+            and str(result.turn.get("stance") or "").strip().lower() == "need_context"
+            and ctx_hops < max(0, int(cfg.context_max_hops))
+        ):
+            req_turn = result.turn
+            req_text = " ".join(
+                [str(req_turn.get("summary") or "")] + [str(r) for r in (req_turn.get("reasoning") or [])]
+            )
+            req_sig = " ".join(req_text.split()).lower()[:400]
+            if req_sig in seen_reqs:
+                break  # identical re-request: no new context to deliver
+            seen_reqs.add(req_sig)
+            ws_raw = str(board.get("workspace_cwd") or "").strip()
+            workspace = Path(ws_raw) if ws_raw else None
+            ctx_budget = dict(board.get("debate_context_budget") or {})
+            used_chars = int(ctx_budget.get("chars_used") or 0)
+            used_slices = int(ctx_budget.get("slices_used") or 0)
+            if (
+                workspace is None
+                or not workspace.is_dir()
+                or used_chars >= int(cfg.context_max_chars)
+                or used_slices >= int(cfg.context_max_slices)
+            ):
+                break
+            from . import smart_router
+
+            ctx_block, files_added, eff_hints, _ = smart_router.resolve_needs_context_with_helper(
+                req_text,
+                None,
+                cwd=workspace,
+                purpose="plan",
+                seen_ctx=seen_ctx,
+                max_files=max(1, min(3, int(cfg.context_max_slices) - used_slices)),
+                max_file_bytes=8192,
+                max_total_bytes=max(512, min(12288, int(cfg.context_max_chars) - used_chars)),
+            )
+            seen_ctx.update(eff_hints)
+            seen_ctx.update(files_added)
+            if not ctx_block:
+                break
+            # Record the request turn for transcript transparency, then continue
+            # the same actor with the slices appended.
+            board = collab_blackboard.record_debate_turn(session_key, req_turn, base_dir=base_dir)
+            ctx_budget["chars_used"] = used_chars + len(ctx_block)
+            ctx_budget["slices_used"] = used_slices + max(1, len(files_added))
+            board = collab_blackboard.update_blackboard(
+                session_key, {"debate_context_budget": ctx_budget}, base_dir=base_dir
+            )
+            ctx_hops += 1
+            # Renew the step lease: context hops can outlast the original TTL.
+            collab_blackboard.try_acquire_debate_step_lease(
+                session_key, holder, ttl_sec=cfg.step_lease_ttl_sec, base_dir=base_dir
+            )
+            prompt = (
+                build_debate_prompt(board, chosen)
+                + f"\n\n[Local Context Broker | hop {ctx_hops}/{int(cfg.context_max_hops)} | secrets redacted]\n"
+                + ctx_block
+                + "\n\nThe requested slices are above. Emit your final substantive DebateTurn JSON "
+                "(propose/revise/counter/accept) grounded in this evidence; do not re-request slices already provided."
+            )
+            result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
         if not getattr(result, "ok", False) or not getattr(result, "turn", None):
             err = str(getattr(result, "error", "") or "provider_error")
             turn = _abstain_turn(board, chosen, err)

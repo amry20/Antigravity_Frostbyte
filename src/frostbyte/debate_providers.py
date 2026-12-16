@@ -36,6 +36,28 @@ class DebateProvider:
 def _parse_turn_result(provider: str, raw: Any, *, actor: str, latency_ms: int = 0) -> DebateTurnResult:
     parsed = collab_blackboard.extract_debate_turn(raw)
     if parsed is None:
+        # A bare NEEDS_CONTEXT reply (no JSON) from the remote Reviewer is a
+        # valid context request, not a malformed turn: synthesize a
+        # need_context turn so the engine's local broker can fulfill it.
+        if actor == "web_relay":
+            from . import smart_router
+
+            text = raw if isinstance(raw, str) else str(raw or "")
+            m = smart_router._NEEDS_CONTEXT_REPLY_RE.search(text)
+            if m:
+                req = " ".join((m.group(0) or "").split())[:500]
+                return DebateTurnResult(
+                    ok=True,
+                    provider=provider,
+                    turn={
+                        "schema": collab_blackboard.DEBATE_TURN_SCHEMA,
+                        "actor": actor,
+                        "stance": "need_context",
+                        "summary": req,
+                        "reasoning": [req],
+                    },
+                    latency_ms=latency_ms,
+                )
         return DebateTurnResult(
             ok=False,
             provider=provider,
