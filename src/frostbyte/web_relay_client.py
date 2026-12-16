@@ -1810,6 +1810,62 @@ def _stream_http_raw_callback(
     )
 
 
+def _try_cdp_page_transport(
+    *,
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool] | None:
+    """Browser-context transport (u22 root fix): run the batchexecute POST via
+    fetch() inside the logged-in relay page, so Google sees the same client
+    fingerprint as manual chat. Returns None when unavailable -> caller falls
+    back to plain HTTP. Mode: FROSTBYTE_RELAY_TRANSPORT = auto|cdp|http."""
+    mode = (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "auto").strip().lower()
+    if mode == "http":
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST") and mode != "cdp":
+        return None
+    try:
+        from . import web_relay_cdp as cdp
+
+        port = cdp.get_active_cdp_port()
+        if not port:
+            if mode != "cdp":
+                return None
+            port = cdp.launch_relay_browser_keepalive(wait_sec=20)
+            if not port:
+                return None
+        ws = cdp.ensure_gemini_page(port)
+        if not ws:
+            return None
+        hdr: dict[str, str] = {}
+        for h in headers or []:
+            if isinstance(h, str) and ":" in h:
+                k, _, v = h.partition(":")
+                hdr[k.strip()] = v.strip()
+        res = cdp.page_fetch(ws, url, hdr, body, timeout=float(max(15, int(timeout))) + 15.0)
+        if res is None:
+            return None
+        status, text = res
+        parser = StreamGenerateStreamParser()
+        items: list[dict[str, Any]] = []
+        for it in parser.push(text):
+            items.append(it)
+            if on_frame is not None and not _is_xsrf_400_frame(it):
+                try:
+                    on_frame(extract_frame_snapshot(it), it)
+                except Exception:
+                    pass
+        if status == 200 and not text:
+            return None
+        return (str(status), text, items, False, "", bool(cancel_event is not None and cancel_event.is_set()))
+    except Exception:
+        return None
+
+
 def _stream_generate_http_callback(
     *,
     url: str,
@@ -1819,6 +1875,16 @@ def _stream_generate_http_callback(
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    cdp_res = _try_cdp_page_transport(
+        url=url,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        on_frame=on_frame,
+        cancel_event=cancel_event,
+    )
+    if cdp_res is not None:
+        return cdp_res
     return _stream_http_raw_impl(
         url=url,
         headers=headers,

@@ -1040,7 +1040,15 @@ def _relay_preflight(
         return collab_blackboard.update_blackboard(session_key, {"debate_preflight": "skipped"}, base_dir=base_dir)
     ok = False
     try:
-        from . import web_relay_client
+        from . import web_relay_client, web_relay_cdp
+
+        # Transport host: make sure the relay browser exists so the PING (and
+        # every later relay call) runs in a real browser context (u22 fix).
+        try:
+            if (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "auto").strip().lower() != "http":
+                web_relay_cdp.ensure_relay_browser(getattr(prov, "relay_dir", None))
+        except Exception:
+            pass
 
         res = web_relay_client.stream_gemini_turn(
             prompt="Reply with exactly one word: PONG",

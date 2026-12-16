@@ -97,5 +97,36 @@ class NestedToolCallSidTests(unittest.TestCase):
         self.assertEqual(hook._valid_session_id({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file"}}), "")
 
 
+    def test_two_same_workspace_boards_pick_newest(self) -> None:
+        # u22: abandoned u21 board + live u22 board share one workspace; the
+        # write target path must resolve to the NEWEST gate-closed board.
+        import os as _os
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            ws = str(cdir / "proj")
+            _board(cdir, "oldboard01", workspace_cwd=ws)
+            _board(cdir, "newboard02", workspace_cwd=ws)
+            now = _time.time()
+            _os.utime(cdir / "oldboard01.json", (now - 600, now - 600))
+            _os.utime(cdir / "newboard02.json", (now, now))
+            payload = {"toolCall": {"args": {"Path": ws + "/src/x.py"}}}
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
+                got = hook._resolve_gate_sid(payload, "", "write_file")
+            self.assertEqual(got, "newboard02")
+
+    def test_other_workspace_not_matched(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            _board(cdir, "wsboard01", workspace_cwd=str(cdir / "projA"))
+            payload = {"toolCall": {"args": {"Path": str(cdir / "projB" / "x.py")}}}
+            # path known but belongs to another project -> NEVER gate it with
+            # this repo's board (no guessing).
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
+                got = hook._resolve_gate_sid(payload, "", "write_file")
+            self.assertEqual(got, "")
+
+
 if __name__ == "__main__":
     unittest.main()

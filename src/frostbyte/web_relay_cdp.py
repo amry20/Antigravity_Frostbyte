@@ -205,7 +205,7 @@ def _write_cdp_state(port: int, account_id: str, base_dir: Path | str | None = N
 
 def get_active_cdp_port(base_dir: Path | str | None = None, *, probe_timeout: float = 1.2) -> int:
     """Return the relay browser's real, currently-serving CDP port, else 0.
-    Never trusts the file blindly — verifies /json/version on the recorded port."""
+    Never trusts the file blindly - verifies /json/version on the recorded port."""
     try:
         raw = json.loads(_cdp_state_file(base_dir).read_text(encoding="utf-8"))
         port = int(raw.get("port") or 0)
@@ -216,6 +216,179 @@ def get_active_cdp_port(base_dir: Path | str | None = None, *, probe_timeout: fl
     if probe_cdp_endpoint(port, timeout_sec=probe_timeout).get("reachable"):
         return port
     return 0
+
+
+def find_gemini_page(port: int, *, timeout: float = 3.0) -> str:
+    """webSocketDebuggerUrl of a live gemini.google.com page target, else ''."""
+    try:
+        targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json", timeout=timeout)
+    except Exception:
+        return ""
+    if not isinstance(targets, list):
+        return ""
+    for t in targets:
+        if (
+            isinstance(t, dict)
+            and t.get("type") == "page"
+            and str(t.get("url") or "").startswith("https://gemini.google.com")
+        ):
+            ws = str(t.get("webSocketDebuggerUrl") or "")
+            if ws.startswith(("ws://127.0.0.1", "ws://localhost")):
+                return ws
+    return ""
+
+
+def ensure_gemini_page(port: int, *, settle_sec: float = 12.0, timeout: float = 3.0) -> str:
+    """Return a gemini page target ws url, opening the app tab via the browser
+    endpoint when needed (fresh profile -> SPA boot takes a few seconds)."""
+    ws = find_gemini_page(port, timeout=timeout)
+    if ws:
+        return ws
+    try:
+        ver = _http_get_json(f"http://127.0.0.1:{int(port)}/json/version", timeout=timeout)
+        bws = str((ver or {}).get("webSocketDebuggerUrl") or "")
+    except Exception:
+        return ""
+    if not bws.startswith(("ws://127.0.0.1", "ws://localhost")):
+        return ""
+    try:
+        cdp_call(bws, "Target.createTarget", {"url": GEMINI_LOGIN_URL}, timeout=6.0)
+    except Exception:
+        return ""
+    deadline = time.monotonic() + max(2.0, float(settle_sec))
+    while time.monotonic() < deadline:
+        ws = find_gemini_page(port, timeout=timeout)
+        if ws:
+            return ws
+        time.sleep(0.8)
+    return ""
+
+
+def page_fetch(
+    ws_url: str,
+    url: str,
+    headers: dict[str, str],
+    body: str,
+    *,
+    timeout: float = 180.0,
+) -> tuple[int, str] | None:
+    """POST from INSIDE the logged-in browser page (Runtime.evaluate + fetch).
+
+    The request carries the real browser fingerprint (TLS/HTTP2/JA3, headers,
+    cookies, JS-origin session signals) - what makes Google's bot scoring treat
+    it as the same client as manual chat. Returns (status, body_text) or None
+    when the call could not be made (caller falls back to plain HTTP)."""
+    expr = (
+        "(async () => {"
+        "try {"
+        f"const r = await fetch({json.dumps(url)}, {{method:'POST', headers:{json.dumps(headers)},"
+        f" body:{json.dumps(body)}, credentials:'include'}});"
+        "const t = await r.text();"
+        "return JSON.stringify({status: r.status, body: t});"
+        "} catch (e) { return JSON.stringify({status: 0, err: String(e)}); }"
+        "})()"
+    )
+    try:
+        res = cdp_call(
+            ws_url,
+            "Runtime.evaluate",
+            {"expression": expr, "awaitPromise": True, "returnByValue": True},
+            timeout=max(5.0, float(timeout)),
+        )
+    except Exception:
+        return None
+    # cdp_call already unwraps one level: res == {"result": {"type":..., "value":...}}
+    inner = (res or {}).get("result") if isinstance(res, dict) else None
+    value = (inner or {}).get("value") if isinstance(inner, dict) else None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = json.loads(value)
+        status = int(parsed.get("status") or 0)
+        text = str(parsed.get("body") or "")
+        if status <= 0 and parsed.get("err"):
+            last_page_fetch_error = str(parsed.get("err"))[:200]
+            globals()["_LAST_PAGE_FETCH_ERR"] = last_page_fetch_error
+        return (status, text) if status > 0 else None
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+
+def launch_relay_browser_keepalive(
+    base_dir: Path | str | None = None,
+    *,
+    account_id: str | None = None,
+    headless: bool = True,
+    wait_sec: float = 15.0,
+) -> int:
+    """Start (or reuse) the relay browser as a TRANSPORT HOST and keep it open.
+
+    Unlike the login flow (which closes the browser after capturing cookies),
+    this instance stays alive so page_fetch has a real browser context to run
+    in - the fix for per-account bot-scoring of non-browser HTTP clients.
+    Returns the live CDP port, 0 on failure."""
+    live = get_active_cdp_port(base_dir)
+    if live:
+        return live
+    browser = find_cdp_browser()
+    if browser is None:
+        return 0
+    browser_name, browser_path = browser
+    from . import web_relay_store
+
+    eff_acct = account_id or web_relay_store.get_active_account_id(base_dir) or ""
+    try:
+        profile_dir = web_relay_store.resolve_account_browser_profile(eff_acct, base_dir=None)
+    except Exception:
+        return 0
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    cmd = [
+        str(browser_path),
+        f"--remote-debugging-port={port}",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-allow-origins=http://127.0.0.1:{port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if headless:
+        cmd.extend(["--headless=new", "--disable-gpu"])
+    cmd.append(GEMINI_LOGIN_URL)
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except OSError:
+        return 0
+    # Only claim the port in state once OUR process demonstrably serves
+    # DevTools - a single-instance forward (browser already running elsewhere)
+    # exits fast and would otherwise overwrite state with a phantom port.
+    deadline = time.monotonic() + max(2.0, float(wait_sec))
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return 0
+        try:
+            if probe_cdp_endpoint(port, timeout_sec=1.0).get("reachable"):
+                _write_cdp_state(port, eff_acct, base_dir)
+                return port
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return 0
+
+
+def ensure_relay_browser(base_dir: Path | str | None = None, *, wait_sec: float = 15.0) -> int:
+    """Transport entry point: live CDP port, launching the keepalive browser once."""
+    port = get_active_cdp_port(base_dir)
+    if port:
+        return port
+    return launch_relay_browser_keepalive(base_dir, wait_sec=wait_sec)
 
 
 def _allocate_loopback_port() -> int:

@@ -1486,14 +1486,21 @@ def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
 
     provider_roles = (("helper", "helper"), ("reviewer", "web_relay"))
     for role, actor in provider_roles:
-        if _actor_provider_error_streak(board, role) < 2:
+        stuck = _actor_provider_error_streak(board, role) >= 2
+        if role == "reviewer" and (
+            str(board.get("debate_preflight") or "") == "failed" or bool(board.get("debate_relay_degraded"))
+        ):
+            # u22: preflight failure / relay degradation means the reviewer is
+            # unreachable BEFORE any abstain entry exists - the quorum must see it.
+            stuck = True
+        if not stuck:
             continue
         other_role, other_actor = provider_roles[1] if role == "helper" else provider_roles[0]
         if _solid("executor", "main") and _solid(other_role, other_actor):
             other_claims = unv.get(other_actor) or []
             if isinstance(other_claims, list) and any(str(c).strip() for c in other_claims):
                 continue
-            return {"actor": actor, "reason": "provider_error_streak"}
+            return {"actor": actor, "reason": "provider_error_streak" if _actor_provider_error_streak(board, role) >= 2 else "relay_unreachable"}
     return None
 
 
@@ -1520,17 +1527,28 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     # Contract pinning: every actor must have confirmed every pinned contract
     # item before convergence is legal. Checked before vote-pending so the most
     # actionable reason surfaces (sign-offs are collected via accept turns).
+    # u22: a degraded/unreachable relay may be WAIVED - but only through the
+    # strict 2-of-3 quorum, never through silence alone.
+    quorum_pre = _degraded_quorum_check(board)
+    waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
     contract = [
         c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
     ]
     if contract:
         signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
         for a in ("helper", "web_relay", "main"):
+            if a in waived:
+                continue
             confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
             if any(str(c.get("name") or "").strip() not in confirmed for c in contract):
                 return "contract_unconfirmed"
     if not votes_agree:
-        return "votes_pending"
+        remaining_agree = all(
+            str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree" for r in ("helper", "executor")
+        )
+        if not (quorum_pre and waived == {"web_relay"} and remaining_agree):
+            return "votes_pending"
+        board["debate_degraded_quorum"] = quorum_pre
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if not (ver.get("commands") or ver.get("expected")):
         return "no_verification"

@@ -203,5 +203,49 @@ class RelayPreflightTests(unittest.TestCase):
         self.assertEqual(debate_engine.select_next_actor(board), "main")
 
 
+class PreflightQuorumTests(unittest.TestCase):
+    def test_degraded_relay_waived_by_quorum(self) -> None:
+        # u22: preflight failed (no abstain entries) + helper & main solid with
+        # full contract sign-offs -> 2-of-3 quorum must converge, not hang.
+        board = {
+            "plan_debate_log": [
+                {"role": "helper", "stance": "accept", "note": "verified", "confidence": 0.92, "contract_confirmed": ["--json"]},
+            ],
+            "plan_open_objections": [],
+            "debate_actor_stance": {"helper": "accept", "main": "accept"},
+            "helper_plan_vote": "agree",
+            "reviewer_plan_vote": "pending",
+            "executor_plan_vote": "agree",
+            "debate_agreed_contract": [{"name": "--json"}],
+            "debate_contract_signoffs": {"helper": ["--json"], "main": ["--json"]},
+            "debate_actor_confidence": {"helper": 0.92, "main": 0.92},
+            "debate_unverified_claims": {"helper": [], "main": []},
+            "debate_quality": {"grounded_ratio": 1.0},
+            "debate_verification": {"commands": ["pytest"]},
+            "debate_preflight": "failed",
+        }
+        conv = cb.compute_debate_convergence(board)
+        self.assertEqual(conv, "converged")
+        self.assertEqual((board.get("debate_degraded_quorum") or {}).get("actor"), "web_relay")
+
+    def test_no_waiver_without_preflight_signal(self) -> None:
+        board = {
+            "plan_debate_log": [{"role": "helper", "stance": "accept", "note": "v", "confidence": 0.92}],
+            "plan_open_objections": [],
+            "debate_actor_stance": {"helper": "accept", "main": "accept"},
+            "helper_plan_vote": "agree",
+            "reviewer_plan_vote": "pending",
+            "executor_plan_vote": "agree",
+            "debate_agreed_contract": [{"name": "--json"}],
+            "debate_contract_signoffs": {"helper": ["--json"], "main": ["--json"]},
+            "debate_actor_confidence": {"helper": 0.92, "main": 0.92},
+            "debate_quality": {"grounded_ratio": 1.0},
+            "debate_verification": {"commands": ["pytest"]},
+        }
+        # reviewer merely silent (no error streak, no preflight failure) -> NO
+        # waiver: its contract sign-off is still demanded (fail-closed).
+        self.assertEqual(cb.compute_debate_convergence(dict(board)), "contract_unconfirmed")
+
+
 if __name__ == "__main__":
     unittest.main()

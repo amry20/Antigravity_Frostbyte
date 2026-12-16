@@ -155,7 +155,7 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
         from . import collab_blackboard as _cb
 
         cdir = _cb.resolve_collab_dir()
-        cands: list[str] = []
+        cands: list[tuple[float, str, str]] = []
         for bf in sorted(cdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
             bb = _cb.load_blackboard(bf.stem, base_dir=cdir)
             if not bb or str(bb.get("session_key") or "") != bf.stem:
@@ -165,8 +165,32 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
                 or bool(bb.get("plan_debate_log"))
             )
             if live and not _cb.is_plan_approved(bb) and not bb.get("escalation_flag"):
-                cands.append(bf.stem)
-        eff = cands[0] if len(cands) == 1 else ""
+                cands.append((float(bf.stat().st_mtime), bf.stem, str(bb.get("workspace_cwd") or "").strip()))
+        # u22: several gate-closed boards can coexist (abandoned sessions).
+        # Prefer the candidate whose workspace owns the write target, newest
+        # first; only fall back to uniqueness when no path is known.
+        eff = ""
+        _tc0 = (payload or {}).get("toolCall") if isinstance((payload or {}).get("toolCall"), dict) else {}
+        _args0 = _tc0.get("args") if isinstance(_tc0.get("args"), dict) else _tc0
+        _tpath = ""
+        if isinstance(_args0, dict):
+            _tpath = str(
+                _args0.get("Path") or _args0.get("AbsolutePath") or _args0.get("TargetFile") or _args0.get("path") or ""
+            ).strip()
+        if _tpath:
+            try:
+                _tnorm = _tpath.replace("\\", "/").lower()
+                _ws_match = [
+                    (mt, stem) for mt, stem, ws in cands
+                    if ws and _tnorm.startswith(ws.replace("\\", "/").rstrip("/").lower() + "/")
+                ]
+                # Path known: ONLY a workspace-owning board may gate it - other
+                # projects must never be judged against this repo's gate.
+                eff = max(_ws_match)[1] if _ws_match else ""
+            except (OSError, ValueError):
+                eff = ""
+        elif len(cands) == 1:
+            eff = cands[0][1]
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             diag = cdir.parent / "hook_diag.jsonl"
             if not diag.exists() or time.time() - diag.stat().st_mtime > 60.0:
