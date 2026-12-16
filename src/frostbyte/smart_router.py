@@ -2180,8 +2180,14 @@ def pack_git_diff_context(
     max_bytes: int = 6144,
     target_paths: list[str] | None = None,
     priority_files: list[str] | None = None,
+    include_last_commit: bool = True,
 ) -> tuple[str, list[str]]:
-    """Collect read-only git status + diff --stat + per-file budgeted diff, secret-scrubbed."""
+    """Collect read-only git status + diff --stat + per-file budgeted diff, secret-scrubbed.
+
+    include_last_commit=False skips the HEAD~1..HEAD fallback: mid-task checks
+    must judge the CURRENT working tree, not the previous commit (which may be
+    unrelated baseline work and trigger false off-goal warnings).
+    """
     root = (cwd or Path.cwd()).resolve()
     try:
         top = subprocess.run(
@@ -2239,7 +2245,7 @@ def pack_git_diff_context(
                 diff_txt = ((df_cached.stdout or "") + "\n" + diff_txt).strip()
         else:
             diff_txt = df.stdout or ""
-        if not diff_txt.strip():
+        if not diff_txt.strip() and include_last_commit:
             diff_range = ["HEAD~1..HEAD"]
             df_head = subprocess.run(
                 ["git", "-C", str(repo_root), "diff", "HEAD~1..HEAD", "-U3", *pathspec],

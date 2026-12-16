@@ -693,6 +693,86 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         return ""
 
 
+def _maybe_redispatch_gate_hold(
+    sid: str,
+    *,
+    cdir: Any = None,
+    board: dict[str, Any],
+    ws_cwd: Path | None = None,
+    rdir: Path | None = None,
+    mdir: Path | None = None,
+) -> bool:
+    """Quality gate held approval after unanimous votes: dispatch a targeted
+    debate step immediately instead of waiting for the next poll/goal cycle.
+
+    Throttled (45s) and skipped while a web task is already running, so repeated
+    tool calls cannot storm the relay. The debate loop's scheduler routes the
+    turn to the weakest actor (confidence/grounding/unverified claims).
+    """
+    from . import collab_blackboard, smart_router
+
+    try:
+        votes_agree = all(
+            str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree"
+            for r in ("helper", "reviewer", "executor")
+        )
+        if not votes_agree:
+            return False
+        pt = board.get("pending_web_task")
+        if isinstance(pt, dict) and str(pt.get("status") or "") == "running":
+            return False
+        now = time.time()
+        if now - float(board.get("debate_gate_redispatch_at") or 0.0) < 45.0:
+            return False
+        gate = str(board.get("debate_status") or "")
+        collab_blackboard.update_blackboard(sid, {"debate_gate_redispatch_at": now}, base_dir=cdir)
+        rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=str(ws_cwd)) if ws_cwd else sid
+        job = {
+            "session_key": sid,
+            "purpose": "plan",
+            "prompt": (
+                f"[FrostByte Quality Gate Hold | status={gate}] Continue the pre-execution debate: "
+                "the quality gate is unmet (confidence/grounding/unverified claims). Run targeted verification turns."
+            ),
+            "model": "fast",
+            "effort": "auto",
+            "relay_id": rid_ws,
+            "debate_enabled": True,
+            "max_hops": 4,
+            "max_hops_cap": 8,
+            "max_loop_seconds": 150,
+            "timeout": 90,
+            "collab_dir": str(cdir) if cdir else None,
+            "relay_dir": str(rdir) if rdir else None,
+            "mitm_dir": str(mdir) if mdir else None,
+            "cwd": str(ws_cwd) if ws_cwd else None,
+        }
+        try:
+            collab_blackboard.set_pending_web_task(
+                sid,
+                task_id="prespin_pending",
+                purpose="plan",
+                model="fast",
+                relay_id=rid_ws,
+                prompt_preview=job["prompt"],
+                hops_used=1,
+                max_hops=4,
+                status="running",
+                base_dir=cdir,
+            )
+        except Exception:
+            pass
+        ok = bool(smart_router.trigger_collab_job_async(job, allow_subprocess=True))
+        if not ok:
+            try:
+                collab_blackboard.clear_pending_web_task(sid, base_dir=cdir)
+            except Exception:
+                pass
+        return ok
+    except Exception:
+        return False
+
+
 def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | None:
     """Block `git commit` when requires_post_review is active and 3-engineer consensus != approved."""
     if not sid or sid == "default" or not cmd or not re.search(r"\bgit\s+commit\b", cmd, re.IGNORECASE):
@@ -2867,6 +2947,16 @@ def handle_pre_invocation(
             _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         except Exception:
             _debate_board = None
+        if (
+            route == "tools"
+            and isinstance(_debate_board, dict)
+            and str(_debate_board.get("debate_status") or "").strip().lower()
+            in collab_blackboard.DEBATE_QUALITY_GATE_REASONS
+        ):
+            # Gate held approval after unanimous votes: re-dispatch a targeted
+            # verification turn now (throttled) instead of stalling until the
+            # next goal/poll cycle.
+            _maybe_redispatch_gate_hold(rid, cdir=cdir, board=_debate_board, ws_cwd=ws_cwd, rdir=rdir, mdir=mdir)
         if (
             route == "tools"
             and isinstance(_debate_board, dict)

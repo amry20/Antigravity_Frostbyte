@@ -736,6 +736,7 @@ class MitmPipeline:
                     cwd=ws_path,
                     max_bytes=3072,
                     priority_files=prio_files,
+                    include_last_commit=False,
                 )
                 pc_diff_hash = smart_router.compute_git_diff_hash(ws_path) if (diff_block or diff_files) else ""
                 if (diff_block or diff_files) and not pc_diff_hash:

@@ -249,6 +249,29 @@ def _build_parser() -> argparse.ArgumentParser:
     p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_crep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
 
+    p_lrep = sub.add_parser(
+        "ledger-report",
+        help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
+    )
+    p_lrep.add_argument(
+        "--path",
+        default=None,
+        help="Override ledger JSONL path (default: config ledger_path)",
+    )
+    p_lrep.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Stop after scanning N non-empty lines from the start of the file (partial prefix when limit_reached=true)",
+    )
+    p_lrep.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Number of top commands to include (default: 10)",
+    )
+    p_lrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -996,6 +1019,27 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_collab_report(report) + "\n")
+        return 0
+
+    if args.subcommand == "ledger-report":
+        from .ledger_report import build_ledger_report, format_ledger_report
+
+        if args.limit is not None and int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        if int(args.top) <= 0:
+            sys.stderr.write("error: --top must be >= 1\n")
+            return 2
+        lpath = Path(args.path).expanduser() if args.path else cfg.ledger_path
+        report = build_ledger_report(
+            lpath,
+            limit=int(args.limit) if args.limit is not None else None,
+            top_n=int(args.top),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_ledger_report(report) + "\n")
         return 0
 
     return 1
