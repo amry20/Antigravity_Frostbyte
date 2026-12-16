@@ -567,8 +567,13 @@ def is_workspace_diff_relevant(
 
 
 def _split_path_spec(raw: str) -> tuple[str, str]:
-    """Split optional `:symbol` or `:start-end` suffix while preserving Windows drive colons."""
+    """Split optional `:symbol`, `:start-end`, or `:GREP:pattern` suffix (Windows drive colons preserved)."""
     s = str(raw or "").strip()
+    if ":GREP:" in s:
+        path, _, pat = s.partition(":GREP:")
+        if path.strip() and pat.strip():
+            return path.strip(), "GREP:" + pat.strip()
+        s = s.replace(":GREP:", ":")
     idx = s.rfind(":")
     if idx >= 2:
         cand_spec = s[idx + 1 :].strip()
@@ -668,6 +673,21 @@ def _py_symbol_span(full_text: str, spec: str) -> tuple[int, int] | None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == leaf:
                 found = (int(node.lineno), int(getattr(node, "end_lineno", None) or (node.lineno + 80)))
                 break
+    if found is None:
+        leaf = parts[-1] if parts else spec
+        # Module-level constants (NAME = ... / NAME: Type = ...): `_py_symbol_span`
+        # used to miss them, burning a whole NEEDS_CONTEXT hop on the module header.
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == leaf:
+                found = (int(node.lineno), int(getattr(node, "end_lineno", None) or node.lineno))
+                break
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == leaf:
+                        found = (int(node.lineno), int(getattr(node, "end_lineno", None) or node.lineno))
+                        break
+                if found is not None:
+                    break
     return found
 
 
@@ -726,6 +746,32 @@ def _slice_file_by_spec(
     """
     raw_bytes = target.read_bytes()
     cap = max(256, int(max_bytes))
+    if spec.upper().startswith("GREP:"):
+        # Reference search mode: find usage sites of a key/constant/symbol name
+        # in this file without knowing its definition (1 hop instead of 2+).
+        pattern = spec[5:].strip()
+        if not pattern:
+            return f"{rel_posix}:GREP", ""
+        text = raw_bytes[: min(len(raw_bytes), 512_000)].decode("utf-8", errors="replace")
+        try:
+            matcher = re.compile(re.escape(pattern), re.IGNORECASE)
+        except re.error:
+            matcher = re.compile(re.escape(pattern))
+        out_lines: list[str] = []
+        hits = 0
+        for idx_ln, ln_txt in enumerate(text.splitlines(), start=1):
+            if matcher.search(ln_txt):
+                hits += 1
+                out_lines.append(f"L{idx_ln}: {ln_txt.rstrip()[:200]}")
+                if len(out_lines) >= 30:
+                    break
+        label = f"{rel_posix}:GREP:{pattern}"
+        if not out_lines:
+            return label, f"(no matches in {rel_posix})"
+        body = "\n".join(out_lines)
+        if len(body) > cap:
+            body = body[:cap] + "\n... [grep results truncated]"
+        return label, body + f"\n({hits} matches; use NEEDS_CONTEXT: {rel_posix}:start-end or :symbol for the exact slice)"
     if not spec:
         raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
         if len(raw_bytes) > cap:

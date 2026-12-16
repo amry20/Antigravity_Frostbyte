@@ -337,6 +337,33 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_grep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_crep = sub.add_parser(
+        "codex-report",
+        help="Summarize persisted Codex chain state (read-only)",
+    )
+    p_crep.add_argument(
+        "--mitm-dir",
+        default=None,
+        help="Override MITM persistence directory (default: %LOCALAPPDATA%\\frostbyte\\mitm)",
+    )
+    p_crep.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (uses <data-dir>/mitm when --mitm-dir is omitted)",
+    )
+    p_crep.add_argument(
+        "--conversation",
+        default=None,
+        help="Inspect a single Codex conversation/chain ID (default: summarize all chains)",
+    )
+    p_crep.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum chains to display in summary mode (default: 20)",
+    )
+    p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1159,6 +1186,29 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_guard_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "codex-report":
+        from .codex_report import build_codex_report, format_codex_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        if args.conversation is not None and not str(args.conversation).strip():
+            sys.stderr.write("error: --conversation must be non-empty\n")
+            return 2
+        mdir_override: Path | None = Path(args.mitm_dir).expanduser() if args.mitm_dir else None
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_codex_report(
+            mdir_override,
+            data_dir=ddir_override,
+            conversation=args.conversation,
+            limit=int(args.limit),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_codex_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     return 1

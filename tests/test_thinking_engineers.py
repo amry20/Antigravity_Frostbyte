@@ -60,20 +60,24 @@ class DebateSchemaTests(unittest.TestCase):
         self.assertIn("main_reasoning_empty", errs)
 
     def test_substantive_turns_require_at_least_5_what_if_risks(self) -> None:
-        for stance in ("propose", "revise", "counter", "accept"):
+        # propose carries the full risk surface (>= 5)
+        turn_0 = cb.normalize_debate_turn(_turn(stance="propose", what_if_risks=[]))
+        self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_0))
+        turn_4 = cb.normalize_debate_turn(_turn(stance="propose", what_if_risks=["r1", "r2", "r3", "r4"]))
+        self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_4))
+        turn_5 = cb.normalize_debate_turn(_turn(stance="propose", what_if_risks=["r1", "r2", "r3", "r4", "r5"]))
+        self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_5))
+        # later rounds need >= 1 NEW delta risk (no more copy-pasted five)
+        for stance in ("revise", "counter", "accept"):
             kw = {"stance": stance}
             if stance == "counter":
                 kw["objections"] = [
                     {"severity": "major", "claim": "c", "evidence_ref": "a.py:1", "requested_change": "fix"}
                 ]
-            turn_0 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=[]))
-            self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_0))
-
-            turn_4 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=["r1", "r2", "r3", "r4"]))
-            self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_4))
-
-            turn_5 = cb.normalize_debate_turn(_turn(**kw, what_if_risks=["r1", "r2", "r3", "r4", "r5"]))
-            self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_5))
+            turn_none = cb.normalize_debate_turn(_turn(**kw, what_if_risks=[]))
+            self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_none))
+            turn_one = cb.normalize_debate_turn(_turn(**kw, what_if_risks=["delta-risk-1"]))
+            self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_one))
 
     def test_abstain_and_verify_do_not_require_what_if_risks(self) -> None:
         for stance in ("abstain", "verify", "need_context"):
@@ -83,7 +87,8 @@ class DebateSchemaTests(unittest.TestCase):
     def test_build_debate_prompt_includes_what_if_risks_requirement(self) -> None:
         prompt = debate_engine.build_debate_prompt({"goal_summary": "test goal"}, "web_relay")
         self.assertIn("what_if_risks", prompt)
-        self.assertIn("at least 5", prompt)
+        self.assertIn(">= 5", prompt)
+        self.assertIn("delta", prompt)
 
     def test_counter_requires_objection_with_evidence(self) -> None:
         turn = cb.normalize_debate_turn(

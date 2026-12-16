@@ -725,6 +725,35 @@ def _maybe_redispatch_gate_hold(
         if now - float(board.get("debate_gate_redispatch_at") or 0.0) < 45.0:
             return False
         gate = str(board.get("debate_status") or "")
+        # Idle deadline fuse: a gate-held session with no running step is only
+        # evaluated here — past the budget deadline, dispatching more provider
+        # turns would only burn budget. Fuse the debate (fail-closed) instead.
+        if collab_blackboard.apply_debate_deadline_if_expired(board):
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "debate_status": "fused",
+                    "debate_outcome_reason": "deadline_exceeded_idle",
+                    "debate_waiting_for": "",
+                    "plan_consensus": "rejected",
+                    "approved_plan_hash": "",
+                },
+                base_dir=cdir,
+            )
+            collab_blackboard.add_advisory_note(
+                sid,
+                source="helper",
+                purpose="plan",
+                model="",
+                text=(
+                    "[FrostByte Quality Gate] Pre-execution debate stopped: budget deadline exceeded "
+                    "before the quality gate was met. Plan NOT approved — write-lock stays closed. "
+                    "Fix the remaining unverified claims/grounding, then start a new plan."
+                ),
+                ttl_sec=300.0,
+                base_dir=cdir,
+            )
+            return False
         collab_blackboard.update_blackboard(sid, {"debate_gate_redispatch_at": now}, base_dir=cdir)
         rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=str(ws_cwd)) if ws_cwd else sid
         job = {

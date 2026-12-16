@@ -538,14 +538,7 @@ def record_plan_vote(
             elif objection_note:
                 eff_role_pre = "helper" if b.get("helper_plan_vote") == "object" else "reviewer"
         eff_stance_pre = str(stance or "").strip().lower()
-        debate_active = str(b.get("debate_status") or "").strip().lower() in (
-            "running",
-            "waiting_main",
-            "waiting_provider",
-            "low_confidence",
-            "ungrounded_evidence",
-            "unverified_claims",
-        )
+        debate_active = str(b.get("debate_status") or "").strip().lower() in DEBATE_ACTIVE_STATUSES
         if eff_role_pre == "executor" and executor_vote == "agree":
             open_blockers = [
                 o
@@ -668,7 +661,14 @@ def record_plan_vote(
         ):
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
-        if debate_active and b["plan_consensus"] == "approved":
+        if apply_debate_deadline_if_expired(b) or str(b.get("debate_status") or "") == "fused":
+            # Budget deadline exceeded (now or on an earlier vote): the debate is
+            # fused. Record the vote, but never approve — the write-lock stays
+            # closed for this plan (fail-closed idle fuse).
+            if b["plan_consensus"] == "approved":
+                b["plan_consensus"] = "rejected"
+            b["approved_plan_hash"] = ""
+        elif debate_active and b["plan_consensus"] == "approved":
             conv = compute_debate_convergence(b)
             if conv == "converged":
                 b["debate_status"] = "converged"
@@ -1016,7 +1016,11 @@ def validate_debate_turn(turn: dict[str, Any], *, open_objections: list[dict[str
                 if (isinstance(wi, dict) and bool(str(wi.get("scenario") or wi.get("claim") or wi.get("trigger") or "").strip()))
                 or (isinstance(wi, str) and bool(wi.strip()))
             ]
-            if len(valid_wi) < DEBATE_MIN_WHAT_IF_RISKS:
+            # The initial proposal carries the full risk surface; later rounds
+            # only add delta risks for that round's findings (prevents the
+            # copy-pasted five generic scenarios seen in live debates).
+            min_wi = DEBATE_MIN_WHAT_IF_RISKS if stance == "propose" else 1
+            if len(valid_wi) < min_wi:
                 errors.append("what_if_risks_insufficient")
     return errors
 
@@ -1057,6 +1061,79 @@ def _debate_signature(board: dict[str, Any]) -> str:
 DEBATE_MIN_CONFIDENCE = 0.85
 DEBATE_MIN_GROUNDED_RATIO = 0.8
 DEBATE_QUALITY_GATE_REASONS = frozenset({"low_confidence", "ungrounded_evidence", "unverified_claims"})
+DEBATE_ACTIVE_STATUSES = frozenset(
+    {"running", "waiting_main", "waiting_provider", "low_confidence", "ungrounded_evidence", "unverified_claims"}
+)
+
+# A claim about work that does not exist yet ("implementation not written",
+# "tests not executed") cannot be verified during the pre-execution debate by
+# definition; counting it as blocking only invites deadlock or gamed confidence.
+_DEBATE_FUTURE_CLAIM_RE = re.compile(
+    r"belum (?:ditulis|dibuat|diimplementasikan|dieksekusi|dijalankan|ditambahkan|didaftarkan|ada)"
+    r"|not yet (?:written|implemented|executed|run|added|created|registered)"
+    r"|yet to (?:be )?(?:written|implemented|created|added)"
+    r"|will be (?:written|implemented|created|added)"
+    r"|to be (?:written|implemented|created|added)"
+    r"|(?:has|have)(?: not|n't) been (?:written|implemented|executed|run|added|created)"
+)
+_DEBATE_CLAIM_PATH_RE = re.compile(r"[\w./\\-]+\.(?:py|json|jsonl|md|txt|toml|yaml|yml)", re.IGNORECASE)
+
+
+def debate_claim_blocks_gate(claim: Any, workspace: Path | None, shared_files: frozenset[str] | set[str] = frozenset()) -> bool:
+    """True when an unverified claim is verifiable BEFORE execution (gate-blocking).
+
+    Claims about artifacts that do not exist yet (not-yet-written modules,
+    not-yet-run tests) are execution-phase verification, not plan-phase, and are
+    ignored by the quality gate. Claims whose referenced file was already read
+    into the debate's shared slices are shared ground truth — other actors can
+    verify them directly from the Debate Packet, so they do not block either.
+    """
+    text = str(claim or "").strip()
+    if not text:
+        return False
+    if _DEBATE_FUTURE_CLAIM_RE.search(text.lower()):
+        return False
+    paths = _DEBATE_CLAIM_PATH_RE.findall(text)
+    if shared_files:
+        for p in paths:
+            norm = str(p).replace("\\", "/").strip("/")
+            if norm in shared_files or norm.rsplit("/", 1)[-1] in {f.rsplit("/", 1)[-1] for f in shared_files}:
+                return False
+    if paths and workspace is not None and workspace.is_dir():
+        for p in paths:
+            try:
+                if not (workspace / p).exists() and not Path(p).exists():
+                    return False
+            except OSError:
+                continue
+    return True
+
+
+def apply_debate_deadline_if_expired(board: dict[str, Any], *, now: float | None = None) -> bool:
+    """Fuse an idle-but-held debate once its budget deadline passes (fail-closed).
+
+    The deadline fuse normally fires inside active debate steps; a gate-held
+    session with no running step would otherwise hang forever. Call this from
+    vote/redispatch paths so the timeout cap is enforced even while idle.
+    """
+    now = time.time() if now is None else now
+    if not isinstance(board, dict):
+        return False
+    if str(board.get("debate_status") or "").strip().lower() not in DEBATE_ACTIVE_STATUSES:
+        return False
+    budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
+    try:
+        deadline = float(budget.get("deadline_at") or 0.0)
+    except (TypeError, ValueError):
+        deadline = 0.0
+    if not deadline or now <= deadline:
+        return False
+    board["debate_status"] = "fused"
+    board["debate_outcome_reason"] = "deadline_exceeded_idle"
+    board["debate_waiting_for"] = ""
+    board["plan_consensus"] = "rejected"
+    board["approved_plan_hash"] = ""
+    return True
 
 
 def _debate_thresholds() -> tuple[float, float]:
@@ -1180,9 +1257,26 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
         if c < min_conf:
             return "low_confidence"
     unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+    ws_raw = str(board.get("workspace_cwd") or "").strip()
+    workspace: Path | None = None
+    if ws_raw:
+        try:
+            ws_cand = Path(ws_raw)
+            if ws_cand.is_dir():
+                workspace = ws_cand
+        except OSError:
+            workspace = None
+    shared_files: set[str] = set()
+    for sl in board.get("debate_shared_slices") or []:
+        if isinstance(sl, dict):
+            ref = str(sl.get("ref") or "").replace("\\", "/").strip("/")
+            if ref:
+                shared_files.add(ref.split(":")[0].strip())
     for actor in ("helper", "web_relay", "main"):
         claims = unv.get(actor)
-        if isinstance(claims, list) and any(str(c).strip() for c in claims):
+        if isinstance(claims, list) and any(
+            str(c).strip() and debate_claim_blocks_gate(c, workspace, shared_files) for c in claims
+        ):
             return "unverified_claims"
     quality = board.get("debate_quality") if isinstance(board.get("debate_quality"), dict) else {}
     gr = quality.get("grounded_ratio")
@@ -1529,6 +1623,13 @@ def format_debate_packet(board: dict[str, Any]) -> str:
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if ver.get("commands") or ver.get("expected"):
         lines.append(f"Verification: commands={ver.get('commands') or []} expected={ver.get('expected') or []}")
+    shared = [s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict) and str(s.get("content") or "").strip()]
+    if shared:
+        lines.append("Shared slices (ground truth fetched by any actor, secrets redacted — verify against these, do not re-request):")
+        for s in shared:
+            ref = str(s.get("ref") or "")[:120]
+            content = str(s.get("content") or "")[:700]
+            lines.append(f"--- {ref}\n{content}")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     if stances:
         lines.append(

@@ -281,10 +281,13 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     if actor == "web_relay":
         role_line += (
         " If a local file slice is truly required, emit stance='need_context' with "
-        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary; the local broker sends bounded, "
-        "secret-redacted slices and you continue in the same turn. Prefer explicit path:start-end ranges "
-        "(symbol lookups follow re-export chains but may cost an extra hop). The read budget is limited — "
-        "never re-request slices already provided."
+        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary — several requests per turn are allowed; "
+        "the local broker sends bounded, secret-redacted slices and you continue in the same turn. "
+        "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); "
+        "to locate usages of a key/constant without knowing its definition, request "
+        "`NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). "
+        "Slices already fetched by any actor appear in the Debate Packet under 'Shared slices' — verify against them "
+        "instead of re-requesting. The read budget is limited — never re-request slices already provided."
         )
     return (
         f"{role_line}\n"
@@ -297,9 +300,13 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
         '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],"confidence":0.8}.\n'
-        "Every substantive turn (propose/revise/counter/reject/accept) MUST include at least 5 concrete what_if_risks scenarios (edge cases, failures, timeouts, concurrency, or regressions).\n"
+        "what_if_risks minimum: the initial propose needs >= 5 concrete scenarios (edge cases, failures, timeouts, concurrency, regressions); "
+        "revise/counter/accept/reject turns need >= 1 NEW delta risk specific to that round's findings "
+        "— do not copy-paste the same five generic scenarios every turn.\n"
         '"plan_hash" must be a short stable plan ID (e.g. "collab-report-v1"), kept identical across turns about the same plan; never use placeholders like "n/a".\n'
         "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
+        "unverified_claims may only list things verifiable BEFORE execution (schemas, contracts, existing files); "
+        "work that is not yet written/implemented/executed is execution-phase verification — never list it there (the gate ignores it). "
         "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
@@ -324,7 +331,8 @@ def _debate_quality_feedback(board: dict[str, Any]) -> str:
         f"Ungrounded refs: {quality.get('ungrounded_refs') or []}. "
         f"Open unverified claims: { {a: c for a, c in unv.items() if c} }.\n"
         "Fix this before accepting: read the cited file:line slices to ground every claim, "
-        "resolve or explicitly list remaining unknowns in unverified_claims, and raise confidence only after verification.\n\n"
+        "resolve or explicitly list remaining unknowns in unverified_claims, and raise confidence only after verification. "
+        "Claims about not-yet-written artifacts are ignored by the gate — remove them from unverified_claims.\n\n"
     )
 
 
@@ -405,7 +413,7 @@ def check_debate_fuses(
 
 _CONTEXT_TARGET_RE = re.compile(
     r"[\w][\w./\-]*\.(?:py|json|md|txt|toml|ya?ml|go|rs|ts|tsx|js|c|h|cpp|sh|ps1|sql)"
-    r"(?::\d+(?:-\d+)?|:[A-Za-z_][\w.]*)?"
+    r"(?::GREP:[^\s:]+|:\d+(?:-\d+)?|:[A-Za-z_][\w.]*)?"
 )
 
 
@@ -430,6 +438,96 @@ def _extract_context_requests(turn: dict[str, Any]) -> str:
         if targets:
             break  # requests belong in the first field that carries them
     return "\n".join(f"NEEDS_CONTEXT: {t}" for t in targets[:6])
+
+
+_PREFETCH_STOPWORDS = frozenset(
+    {
+        "project", "frostbyte", "perintah", "command", "baru", "dengan", "harus", "tetap",
+        "jangan", "murni", "dukung", "otomasi", "ringkas", "enak", "dibaca", "tanpa",
+        "flag", "tambahkan", "pastikan", "seluruh", "suite", "lulus", "sinkronkan",
+        "konvensi", "repo", "independen", "menyesatkan", "berguna", "menghasilkan",
+    }
+)
+
+
+def _goal_keywords(goal: str) -> list[str]:
+    """Topic keywords from the user goal (for zero-hop pre-fetch)."""
+    toks = re.findall(r"[a-z_]{5,}", str(goal or "").lower())
+    out: list[str] = []
+    for t in toks:
+        if t not in _PREFETCH_STOPWORDS and t not in out:
+            out.append(t)
+    return out[:6]
+
+
+def _maybe_prefetch_goal_context(
+    session_key: str, board: dict[str, Any], cfg: "DebateConfig", *, base_dir: Path | str | None = None
+) -> dict[str, Any]:
+    """Zero-hop grounding: seed the first proposal with 1-2 goal-derived slices.
+
+    Round 1 of every debate used to burn a full need_context hop because the
+    packet started empty. This resolves goal keywords to candidate workspace
+    files (filename/path match), slices their heads, and stores them as shared
+    slices — charged against the same context budget, at most once per debate.
+    """
+    try:
+        if board.get("plan_debate_log"):
+            return board
+        ctx_budget = dict(board.get("debate_context_budget") or {})
+        if int(ctx_budget.get("slices_used") or 0) > 0:
+            return board
+        ws_raw = str(board.get("workspace_cwd") or "").strip()
+        if not ws_raw:
+            return board
+        workspace = Path(ws_raw)
+        if not workspace.is_dir():
+            return board
+        kws = _goal_keywords(str(board.get("goal_summary") or board.get("primary_goal") or ""))
+        if not kws:
+            return board
+        from . import smart_router
+
+        scored: list[tuple[int, Path]] = []
+        scanned = 0
+        for p in workspace.glob("src/**/*.py"):
+            scanned += 1
+            if scanned > 800:
+                break
+            name = p.name.lower()
+            path_l = str(p.relative_to(workspace)).replace("\\", "/").lower()
+            score = sum((3 if kw in name else 0) + (1 if kw in path_l else 0) for kw in kws)
+            if score > 0:
+                scored.append((score, p))
+        scored.sort(key=lambda x: (-x[0], str(x[1])))
+        shared = [s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)]
+        fetched = 0
+        for _score, cand in scored[:2]:
+            try:
+                rel = cand.relative_to(workspace).as_posix()
+                label, snippet = smart_router._slice_file_by_spec(cand, rel, "", 2200, root=workspace)
+            except OSError:
+                continue
+            if not str(snippet or "").strip():
+                continue
+            shared.append({"ref": label, "content": str(snippet)[:900]})
+            fetched += 1
+        if not fetched:
+            return board
+        ctx_budget["slices_used"] = int(ctx_budget.get("slices_used") or 0) + fetched
+        ctx_budget["chars_used"] = int(ctx_budget.get("chars_used") or 0) + sum(
+            len(str(s.get("content") or "")) for s in shared[-fetched:]
+        )
+        board = collab_blackboard.update_blackboard(
+            session_key,
+            {
+                "debate_context_budget": ctx_budget,
+                "debate_shared_slices": shared[-6:],
+            },
+            base_dir=base_dir,
+        )
+        return board
+    except Exception:
+        return board
 
 
 def step_debate(
@@ -464,6 +562,9 @@ def step_debate(
                 {"debate_status": fuse, "debate_outcome_reason": fuse},
                 base_dir=base_dir,
             )
+
+        # Zero-hop grounding before round 1: seed shared slices from the goal.
+        board = _maybe_prefetch_goal_context(session_key, board, cfg, base_dir=base_dir)
 
         chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
         if chosen == "main":
@@ -538,8 +639,20 @@ def step_debate(
             board = collab_blackboard.record_debate_turn(session_key, req_turn, base_dir=base_dir)
             ctx_budget["chars_used"] = used_chars + len(ctx_block)
             ctx_budget["slices_used"] = used_slices + max(1, len(files_added))
+            # Shared ground truth: every actor's Debate Packet now carries the
+            # fetched slices, so others verify instead of re-requesting.
+            shared = [
+                s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)
+            ]
+            first_ref = str(req_text.splitlines()[0].replace("NEEDS_CONTEXT:", "").strip())[:120]
+            shared.append({"ref": first_ref, "content": str(ctx_block)[:900]})
             board = collab_blackboard.update_blackboard(
-                session_key, {"debate_context_budget": ctx_budget}, base_dir=base_dir
+                session_key,
+                {
+                    "debate_context_budget": ctx_budget,
+                    "debate_shared_slices": shared[-6:],
+                },
+                base_dir=base_dir,
             )
             ctx_hops += 1
             # Renew the step lease: context hops can outlast the original TTL.

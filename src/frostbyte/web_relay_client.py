@@ -1872,6 +1872,27 @@ _CANNED_GEMINI_ERROR_TEXTS = frozenset(
 )
 
 
+# Wording of Gemini Web's generic failure replies drifts across releases and
+# locales; match the stable shapes (short replies opening with an error/offline
+# apology) instead of relying only on exact strings.
+_CANNED_GEMINI_ERROR_RE = re.compile(
+    r"^(?:"
+    r"i encountered an error doing what you asked(?:[.,!?]|$)"
+    r"|i (?:seem to be |am )?encountering an error(?:[.,!?]|$)"
+    r"|i'?m having (?:a hard time fulfilling your request|trouble helping you)(?:[.,!?]|$| out)"
+    r"|i'?m sorry,? i'?m having trouble helping you out"
+    r"|i'?m offline right now(?:[.,!?]|$)"
+    r"|sorry,? something (?:did not|didn'?t) work as expected"
+    r"|something went wrong\.? (?:try|please try) again"
+    r"|temporarily (?:unavailable|busy)(?:[.,!?]|$)"
+    r"|(?:sepertinya )?saya mengalami kesalahan(?:[.,!?]|$| saat)"
+    r"|saya kesulitan memenuhi permintaan(?:[.,!?]|$| anda)"
+    r"|maaf,? (?:saya )?(?:tidak dapat|tak bisa) membantu(?:[.,!?]|$| dengan| soal)"
+    r"|maaf,? terjadi kesalahan(?:[.,!?]|$)"
+    r")"
+)
+
+
 def _normalize_gemini_reply_text(text: str) -> str:
     normalized = (
         str(text or "")
@@ -1885,7 +1906,10 @@ def _normalize_gemini_reply_text(text: str) -> str:
 
 def is_canned_gemini_error_text(text: str) -> bool:
     """Return True when *text* is one of Gemini Web's canned refusal/error replies."""
-    return _normalize_gemini_reply_text(text) in _CANNED_GEMINI_ERROR_TEXTS
+    normalized = _normalize_gemini_reply_text(text)
+    if not normalized or len(normalized) > 240:
+        return False
+    return normalized in _CANNED_GEMINI_ERROR_TEXTS or bool(_CANNED_GEMINI_ERROR_RE.match(normalized))
 
 
 def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
@@ -2826,7 +2850,7 @@ def _stream_gemini_turn_unlocked(
                 _deadline=deadline,
             )
         if canned_err and cur_mode_cat == "MODE_CATEGORY_AUTO":
-            return _stream_gemini_turn_unlocked(
+            blind_res = _stream_gemini_turn_unlocked(
                 prompt=prompt,
                 state=local_state,
                 cookie_str=eff_cookie,
@@ -2853,8 +2877,13 @@ def _stream_gemini_turn_unlocked(
                 _pre_cdp_checked=True,
                 _allow_cdp_recovery=can_cdp_recover,
                 _cdp_retried=_cdp_retried,
+                _skip_rotation=True,
                 _deadline=deadline,
             )
+            if not _is_canned_gemini_error(blind_res.get("summary") or {}):
+                return blind_res
+            # Fresh chat hit the same canned wall: fall through to the
+            # handover rotation below instead of failing on a poisoned relay.
 
     if (
         not ok
@@ -2912,6 +2941,50 @@ def _stream_gemini_turn_unlocked(
         err_blob = " ".join(
             str(e.get("message") or e) for e in (summary.get("errors") or [])
         ) + " " + str(stderr_text or "")
+        if canned_err and not _CONTEXT_LIMIT_ERR_RE.search(err_blob):
+            # Gemini Web keeps answering this conversation with canned error
+            # text: abandon it with a handover summary and retry on a fresh chat.
+            rel_cur = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
+            fb_sum = _synthesize_local_relay_summary(
+                relay_id,
+                rel_cur,
+                rot_reason="canned_gemini_error",
+                base_dir=base_dir,
+                account_id=eff_acct,
+            )
+            web_relay_store.rotate_relay_session(
+                relay_id,
+                summary=fb_sum,
+                reason="canned_gemini_error",
+                base_dir=base_dir,
+                account_id=eff_acct,
+            )
+            return _stream_gemini_turn_unlocked(
+                prompt=prompt,
+                state=local_state,
+                cookie_str=eff_cookie,
+                model=model,
+                mode_id=mode_id,
+                effort=effort,
+                conversation_id="",
+                parent_request_id="",
+                parent_response_id="",
+                relay_id=relay_id,
+                dm=dm,
+                timeout=_rem_timeout(15),
+                allow_unauth=allow_unauth,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+                account_id=eff_acct,
+                base_dir=base_dir,
+                workspace_path=workspace_path,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                _allow_canned_fallback=False,
+                _pre_cdp_checked=True,
+                _skip_rotation=True,
+                _deadline=deadline,
+            )
         if _CONTEXT_LIMIT_ERR_RE.search(err_blob):
             rel_cur = web_relay_store.load_relay(relay_id, base_dir, account_id=eff_acct)
             fb_sum = _synthesize_local_relay_summary(
