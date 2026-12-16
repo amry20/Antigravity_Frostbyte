@@ -135,6 +135,9 @@ def test_cards_151_154_and_xml_elicitations() -> None:
 
 
 def test_graphql_stream_parser_and_turn_xsrf_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The GraphQL subscription is now the explicit rollback path; StreamGenerate
+    # is the default protocol.
+    monkeypatch.setenv("FROSTBYTE_RELAY_PROTOCOL", "gql")
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     web_relay_store.save_state(
         {
@@ -376,6 +379,9 @@ def test_fetch_available_models_parses_nested_otaq7b_payload(monkeypatch: Any) -
 
 
 def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: Any) -> None:
+    # This test covers the old protocol's 404 hand-off, which is now the
+    # explicit rollback path only.
+    monkeypatch.setenv("FROSTBYTE_RELAY_PROTOCOL", "gql")
     web_relay_store.save_cookie("__Secure-1PSID=ok; SAPISID=xyz", base_dir=tmp_path)
     web_relay_store.update_state(
         {
@@ -473,12 +479,15 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     inner1 = _sg_inner_req(sg_calls[0][2])
     assert inner1[79] == 3
     assert inner1[80] == 2
-    assert web_relay_store.load_state(tmp_path)["gql_sub_unavailable"] is True
+    # The sticky gql_sub_unavailable flag is gone: the rollback path costs one
+    # 404 per turn instead of poisoning the account state forever.
+    assert not web_relay_store.load_state(tmp_path).get("gql_sub_unavailable")
 
-    # Turn 2: skips gql_sub_url completely and passes [cid, rid, rcid] continuation context
+    # Turn 2: gql is attempted again (explicit rollback), then StreamGenerate
+    # carries the [cid, rid, rcid] continuation context.
     res2 = web_relay_client.stream_gemini_turn(prompt="follow-up", model="fast", relay_id="r_sg", base_dir=tmp_path)
     assert res2["ok"] is True
-    assert len(gql_calls) == 1
+    assert len(gql_calls) == 2
     assert len(sg_calls) == 2
     assert "c_sg1" in sg_calls[1][2] and "r_sg1" in sg_calls[1][2] and "rc_sg1" in sg_calls[1][2]
     hdr2 = _sg_model_header(sg_calls[1][1])
@@ -486,7 +495,7 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     assert hdr2[14] == 1
     assert hdr2[15] == 1
 
-    # Verify sync_session preserves gql_sub_unavailable=True across restarts/refreshes
+    # sync_session no longer persists the retired flag either.
     monkeypatch.setattr(
         web_relay_client,
         "run_curl_request",
@@ -495,7 +504,7 @@ def test_stream_generate_parser_and_404_fallback(tmp_path: Path, monkeypatch: An
     monkeypatch.setattr(web_relay_client, "fetch_graphql_xsrf", lambda *a, **kw: ("200", "xsrf2"))
     monkeypatch.setattr(web_relay_client, "fetch_available_models", lambda *a, **kw: [])
     synced = web_relay_client.sync_session(cookie_str="__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
-    assert synced["gql_sub_unavailable"] is True
+    assert not synced.get("gql_sub_unavailable")
 
 
 def test_stream_generate_parser_captures_wrb_error() -> None:
@@ -644,6 +653,9 @@ def test_is_canned_gemini_error_ignores_model_attribution_and_unicode_apostrophe
 
 
 def test_stream_gemini_turn_falls_back_to_auto_on_canned_fast_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # In-turn "Redo" retries are covered separately; here the legacy fallback
+    # chain must still run once the answer stays canned.
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     web_relay_store.save_state(
         {
@@ -757,6 +769,7 @@ def test_stream_gemini_turn_falls_back_to_fresh_chat_on_canned_auto_error(tmp_pa
 
 
 def test_stream_gemini_turn_falls_back_to_auto_on_canned_pro_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     web_relay_store.save_state(
         {
@@ -1025,6 +1038,7 @@ def test_multi_account_isolation_and_usage_quota_detection(tmp_path: Path) -> No
 
 
 def test_stream_generate_err_13_refreshes_leaf_without_new_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
     web_relay_store.save_cookie("__Secure-1PSID=ok; SAPISID=xyz", base_dir=tmp_path)
     web_relay_store.save_state(
         {
@@ -2143,9 +2157,11 @@ def test_stream_gemini_turn_uses_shared_deadline_for_canned_fallback(
     res = web_relay_client.stream_gemini_turn(prompt="review diff", model="fast", timeout=60, base_dir=tmp_path)
     assert res["ok"] is True
     assert res["summary"]["display_text"] == "Recovered after fallback"
-    assert len(deadlines) >= 2
+    # The canned answer is now absorbed by an in-turn retry, so the whole turn
+    # runs under a single deadline and never re-enters the lock.
+    assert len(calls) == 2
+    assert len(deadlines) == 1
     assert deadlines[0] is not None
-    assert deadlines[1] == deadlines[0]
 
 
 def test_default_relay_char_budget_forces_rotation() -> None:

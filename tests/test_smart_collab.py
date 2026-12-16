@@ -1305,6 +1305,11 @@ class TestSmartCollab(unittest.TestCase):
         import os
         from frostbyte.mitm_pipeline import MitmPipeline
 
+        # StreamGenerate is the default protocol now; this test pins the
+        # GraphQL rollback path, so opt into it explicitly.
+        os.environ["FROSTBYTE_RELAY_PROTOCOL"] = "gql"
+        self.addCleanup(os.environ.pop, "FROSTBYTE_RELAY_PROTOCOL", None)
+
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp)
             cfg = Config(data_dir=tp)
@@ -1416,7 +1421,9 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(len(seen_timeouts), 2)
             self.assertLessEqual(seen_timeouts[0], 55)
             self.assertLessEqual(seen_timeouts[1], 90)
-            self.assertTrue(web_relay_store.load_state(relay_dir)["gql_sub_unavailable"])
+            # The sticky flag is retired: a stalled gql attempt no longer poisons
+            # the account state for every later turn.
+            self.assertFalse(web_relay_store.load_state(relay_dir).get("gql_sub_unavailable"))
 
     def test_mitm_short_circuit_unified_fb_sid_and_mid_task_tektokan(self) -> None:
         import asyncio

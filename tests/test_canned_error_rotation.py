@@ -109,6 +109,9 @@ def _fake_summarize(mode_cat: str, seen: list[dict]) -> Any:
 
 
 def test_explicit_mode_persistent_canned_rotates_relay_once(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # In-turn "Redo" retries are covered in test_stream_generate_protocol.py;
+    # this test pins the fallback chain that runs once retries are exhausted.
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
     _seed(tmp_path, "MODE_CATEGORY_FAST")
     web_relay_store.save_relay(
         "ws_rot",
@@ -148,6 +151,7 @@ def test_explicit_mode_persistent_canned_rotates_relay_once(tmp_path, monkeypatc
 
 
 def test_auto_mode_blind_chat_canned_falls_through_to_rotation(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
     _seed(tmp_path, "MODE_CATEGORY_AUTO")
     web_relay_store.save_relay(
         "ws_rot2",

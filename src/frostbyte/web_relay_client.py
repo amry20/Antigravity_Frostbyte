@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import os
+import random
 import re
 import selectors
 import shutil
@@ -615,7 +616,59 @@ def _find_model_lists(parsed: Any) -> list[list[Any]]:
     return candidates
 
 
-def _parse_models_payload(raw_list: Any) -> list[dict[str, Any]]:
+def _flag_set(flags: Any) -> set[int]:
+    out: set[int] = set()
+    if isinstance(flags, list):
+        for flag in flags:
+            if isinstance(flag, bool):
+                continue
+            if isinstance(flag, int):
+                out.add(flag)
+            elif isinstance(flag, str) and flag.strip().isdigit():
+                out.add(int(flag.strip()))
+    return out
+
+
+def account_model_capacity(tiers: Any, capabilities: Any) -> tuple[int, int]:
+    """Return (capacity, capacity_field) using the reference client's ladder."""
+    tier_flags = _flag_set(tiers)
+    cap_flags = _flag_set(capabilities)
+    if 21 in tier_flags:
+        return 1, 13
+    if 22 in tier_flags:
+        return 2, 13
+    if 115 in cap_flags:
+        return 4, 12
+    if 16 in tier_flags or 106 in cap_flags:
+        return 3, 12
+    if 8 in tier_flags or 19 in cap_flags:
+        return 2, 12
+    return 1, 12
+
+
+def _find_models_status(parsed: Any) -> list[Any]:
+    """Return the user-status array carrying the model list at index 15."""
+    stack: list[Any] = [parsed]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, list):
+            continue
+        if (
+            len(node) > 15
+            and isinstance(node[15], list)
+            and any(_looks_like_model_entry(x) for x in node[15])
+        ):
+            return node
+        stack.extend(x for x in node if isinstance(x, list))
+    return []
+
+
+def _parse_models_payload(
+    raw_list: Any,
+    *,
+    capacity: int = 1,
+    capacity_field: int = 12,
+) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     if not isinstance(raw_list, list):
         return models
@@ -643,6 +696,15 @@ def _parse_models_payload(raw_list: Any) -> list[dict[str, Any]]:
         else:
             cat_num = 0
 
+        # The reference client reads the protocol model number from field 17,
+        # falling back to field 9 and then to 1.
+        model_number = 1
+        for idx in (17, 9):
+            if len(item) > idx and isinstance(item[idx], int) and not isinstance(item[idx], bool):
+                if item[idx] > 0:
+                    model_number = item[idx]
+                break
+
         if name.lower() == "auto":
             cat_enum = "MODE_CATEGORY_AUTO"
             cat_num = MODE_CATEGORY_ENUM_TO_INT.get(cat_enum, 4)
@@ -657,6 +719,9 @@ def _parse_models_payload(raw_list: Any) -> list[dict[str, Any]]:
                 "description": desc,
                 "mode_category_num": cat_num,
                 "mode_category": cat_enum,
+                "model_number": model_number,
+                "capacity": max(1, int(capacity or 1)),
+                "capacity_field": 13 if int(capacity_field or 12) == 13 else 12,
                 "is_default": name.lower() == "auto",
             }
         )
@@ -693,7 +758,14 @@ def fetch_available_models(
             except json.JSONDecodeError:
                 continue
             for candidate in _find_model_lists(parsed):
-                models = _parse_models_payload(candidate)
+                status = _find_models_status(parsed)
+                capacity, capacity_field = account_model_capacity(
+                    status[16] if len(status) > 16 else None,
+                    status[17] if len(status) > 17 else None,
+                )
+                models = _parse_models_payload(
+                    candidate, capacity=capacity, capacity_field=capacity_field
+                )
                 if models:
                     return models
     return []
@@ -826,7 +898,6 @@ def sync_session(
         "snlm0e": snlm0e,
         "rpc_prefix": rpc_prefix,
         "graphql_xsrf": graphql_xsrf,
-        "gql_sub_unavailable": bool(prev.get("gql_sub_unavailable", False)),
         "available_models": models,
         "cookie_health": health,
         "last_error": "",
@@ -893,7 +964,18 @@ def resolve_model_spec(
             if best_alias and best_alias not in ("best", "smart"):
                 return resolve_model_spec(best_alias, override_id, st)
         cat_enum, cat_num = MODE_CATEGORY_SPECS["auto"]
-        return cat_enum, cat_num, override_id
+        # Auto still selects a concrete model on the wire: the web client sends
+        # the account's "Auto" model id, so a missing header is not equivalent.
+        auto_id = override_id
+        if not auto_id:
+            for rec in avail:
+                if rec.get("is_default") or rec.get("mode_category") == cat_enum:
+                    auto_id = str(rec.get("id") or "").strip()
+                    if auto_id:
+                        break
+            if not auto_id and avail:
+                auto_id = str(avail[0].get("id") or "").strip()
+        return cat_enum, cat_num, auto_id
 
     if norm in ("hydrogen", "hydrogen-low", "4-hydrogen-low"):
         norm = "fast"
@@ -906,6 +988,13 @@ def resolve_model_spec(
         if not matched_id:
             for rec in avail:
                 if rec.get("mode_category") == cat_enum and rec.get("id"):
+                    matched_id = str(rec["id"])
+                    break
+        if not matched_id:
+            # A category without its own registry entry (for example "thinking",
+            # which is a level rather than a model) still needs a selector.
+            for rec in avail:
+                if rec.get("is_default") and rec.get("id"):
                     matched_id = str(rec["id"])
                     break
         return cat_enum, cat_num, matched_id
@@ -948,6 +1037,110 @@ def _resolve_stream_model_number(mode_id: str, mode_category_num: int) -> int:
     return max(1, int(mode_category_num or 1))
 
 
+def _stream_model_route(
+    state: dict[str, Any],
+    mode_id: str,
+    mode_category_num: int,
+) -> tuple[int, int, int]:
+    """Return (capacity, capacity_field, model_number) for the selected model."""
+    mid = str(mode_id or "").strip()
+    for rec in state.get("available_models") or []:
+        if not isinstance(rec, dict):
+            continue
+        if mid and str(rec.get("id") or "").strip() == mid:
+            try:
+                discovered_num = int(rec.get("model_number") or 0)
+            except (TypeError, ValueError):
+                discovered_num = 0
+            return (
+                max(1, int(rec.get("capacity") or 1)),
+                13 if int(rec.get("capacity_field") or 12) == 13 else 12,
+                discovered_num if discovered_num > 0 else _resolve_stream_model_number(mid, mode_category_num),
+            )
+    # No registry entry: keep the historically working selector (capacity 4,
+    # field 12) and the protocol model-number table.
+    return 4, 12, _resolve_stream_model_number(mid, mode_category_num)
+
+
+def _relay_protocol() -> str:
+    raw = (os.environ.get("FROSTBYTE_RELAY_PROTOCOL") or "stream_generate").strip().lower()
+    return "gql" if raw in ("gql", "graphql") else "stream_generate"
+
+
+def _relay_max_attempts() -> int:
+    try:
+        value = int(os.environ.get("FROSTBYTE_WEB_MAX_RETRIES", "3") or 3)
+    except ValueError:
+        value = 3
+    return max(1, min(6, value))
+
+
+def _relay_gap_ms() -> tuple[int, int]:
+    """Random pacing window between inference requests, in milliseconds."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("FROSTBYTE_RELAY_PACING_IN_TESTS"):
+        return 0, 0
+    try:
+        low = int(os.environ.get("FROSTBYTE_RELAY_MIN_GAP_MS", "1500") or 0)
+        high = int(os.environ.get("FROSTBYTE_RELAY_MAX_GAP_MS", "4000") or 0)
+    except ValueError:
+        return 1500, 4000
+    low = max(0, low)
+    high = max(low, high)
+    return low, high
+
+
+def _relay_pacing_wait(
+    *,
+    account_id: str,
+    base_dir: Path | str | None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Wait the randomized gap the web UI leaves between two prompts."""
+    low, high = _relay_gap_ms()
+    if high <= 0:
+        return
+    last = 0.0
+    try:
+        state = web_relay_store.load_state(base_dir, account_id=account_id)
+        last = float(state.get("last_inference_end_epoch") or 0.0)
+    except Exception:
+        last = 0.0
+    gap_sec = random.uniform(float(low), float(high)) / 1000.0
+    remaining = gap_sec - (time.time() - last) if last > 0 else gap_sec
+    if remaining <= 0:
+        return
+    remaining = min(remaining, 30.0)
+    if cancel_event is not None:
+        cancel_event.wait(remaining)
+    else:
+        time.sleep(remaining)
+
+
+def _relay_note_request_end(*, account_id: str, base_dir: Path | str | None) -> None:
+    try:
+        web_relay_store.update_state(
+            {"last_inference_end_epoch": time.time()},
+            base_dir=base_dir,
+            account_id=account_id,
+        )
+    except Exception:
+        pass
+
+
+def stream_thinking_flag(effort: str | None) -> int:
+    """Map a FrostByte effort name to the web client's thinking header value.
+
+    The web UI sends 1 for low, 4 for medium and 2 for high (see the reference
+    client's ParseThinkingLevel); the GraphQL enum numbering is unrelated.
+    """
+    key = re.sub(r"[\s_]+", "-", str(effort or "").strip().lower())
+    if key in ("medium", "med"):
+        return 4
+    if key in ("high", "extended", "max", "xhigh", "deep-think"):
+        return 2
+    return 1
+
+
 def build_stream_model_header(
     *,
     model_id: str,
@@ -955,36 +1148,31 @@ def build_stream_model_header(
     thinking_level_num: int = 0,
     session_id: str = "",
     capacity_tail: int = 4,
+    capacity_field: int = 12,
+    model_number: int | None = None,
+    thinking_flag: int | None = None,
 ) -> str:
     """Build the JSPB model selector used by StreamGenerate (modern Gemini Web shape).
 
-    Layout mirrors the browser/Gemini-API selector:
-    ``[1,null,null,null,<model_id>,null,null,0,[4,5,6,8],null,null,<capacity>,
-    null,null,<model_number>,<thinking_flag>,"<session_id>"]``.
-    ``thinking_flag`` is 2 (extended thinking) for medium/high/max effort, else 1.
+    Layout mirrors the reference client: the account capacity sits at field
+    ``capacity_field`` (12 or 13, which makes the header 17 or 18 slots), the
+    protocol model number follows at ``14+offset``, then the thinking flag and
+    the stable per-client generation id.
     """
-    model_number = _resolve_stream_model_number(model_id, mode_category_num)
-    thinking_flag = 2 if int(thinking_level_num or 0) >= 4 else 1
-    session_uuid = str(session_id or uuid.uuid4()).upper()
-    header = [
-        1,
-        None,
-        None,
-        None,
-        str(model_id or ""),
-        None,
-        None,
-        0,
-        [4, 5, 6, 8],
-        None,
-        None,
-        max(1, int(capacity_tail or 4)),
-        None,
-        None,
-        model_number,
-        thinking_flag,
-        session_uuid,
-    ]
+    offset = 1 if int(capacity_field or 12) == 13 else 0
+    number = int(model_number) if model_number is not None else _resolve_stream_model_number(
+        model_id, mode_category_num
+    )
+    flag = int(thinking_flag) if thinking_flag is not None else (2 if int(thinking_level_num or 0) >= 4 else 1)
+    header: list[Any] = [None] * (17 + offset)
+    header[0] = 1
+    header[4] = str(model_id or "")
+    header[7] = 0
+    header[8] = [4, 5, 6, 8]
+    header[int(capacity_field or 12) - 1] = max(1, int(capacity_tail or 1))
+    header[14 + offset] = max(1, number)
+    header[15 + offset] = flag
+    header[16 + offset] = str(session_id or uuid.uuid4()).upper()
     return json.dumps(header, separators=(",", ":"))
 
 
@@ -1923,7 +2111,13 @@ _CANNED_GEMINI_ERROR_TEXTS = frozenset(
     {
         "i encountered an error doing what you asked. could you try again?",
         "i seem to be encountering an error. can i try something else for you?",
+        "i'm offline right now. start a new chat and try again.",
         "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+        "i'm having a hard time fulfilling your request. can i help with something else?",
+        "sorry, something didn't work as expected. try again.",
+        "sorry, something did not work as expected. try again.",
+        "temporarily unavailable. try again later.",
+        "something went wrong. please try again.",
         "as a language model, i'm not trained to help with that.",
         "i'm a text-based ai and can't assist with that.",
         "i can't help with that.",
@@ -1934,6 +2128,8 @@ _CANNED_GEMINI_ERROR_TEXTS = frozenset(
         "saya mengalami kesalahan saat melakukan apa yang anda minta. bisakah anda mencoba lagi?",
         "sepertinya saya mengalami kesalahan. bolehkah saya mencoba sesuatu yang lain untuk anda?",
         "saya kesulitan memenuhi permintaan anda. bisakah saya membantu hal lain sebagai gantinya?",
+        "saya mengalami kesalahan saat melakukan apa yang anda minta. bisakah mencoba lagi?",
+        "maaf, terjadi kesalahan. silakan coba lagi.",
     }
 )
 
@@ -1959,6 +2155,9 @@ _CANNED_GEMINI_ERROR_RE = re.compile(
 )
 
 
+_CANNED_GEMINI_ERROR_FULL_RE = re.compile(_CANNED_GEMINI_ERROR_RE.pattern + r"[\s.!?]*$")
+
+
 def _normalize_gemini_reply_text(text: str) -> str:
     normalized = (
         str(text or "")
@@ -1971,11 +2170,17 @@ def _normalize_gemini_reply_text(text: str) -> str:
 
 
 def is_canned_gemini_error_text(text: str) -> bool:
-    """Return True when *text* is one of Gemini Web's canned refusal/error replies."""
+    """Return True when the whole reply is one of Gemini Web's canned failures.
+
+    The reference client compares the complete trimmed answer, never a prefix:
+    a real answer that merely opens with an apology must not be retried.
+    """
     normalized = _normalize_gemini_reply_text(text)
     if not normalized or len(normalized) > 240:
         return False
-    return normalized in _CANNED_GEMINI_ERROR_TEXTS or bool(_CANNED_GEMINI_ERROR_RE.match(normalized))
+    if normalized in _CANNED_GEMINI_ERROR_TEXTS:
+        return True
+    return bool(_CANNED_GEMINI_ERROR_FULL_RE.match(normalized))
 
 
 def _is_canned_gemini_error(summary: dict[str, Any]) -> str:
@@ -2330,8 +2535,15 @@ def stream_gemini_turn(
     _allow_canned_fallback: bool = True,
     _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
-    """Execute one Gemini Web GraphQL turn with auto-XSRF refresh & interactive card hydration."""
-    deadline = time.monotonic() + max(15.0, float(timeout))
+    """Execute one Gemini Web turn with auto-XSRF refresh & interactive card hydration."""
+    # Waiting for the slot must not eat the turn's own budget: the deadline
+    # starts once the slot is held, like the reference client's one concurrent
+    # request per session.
+    try:
+        slot_wait_cap = float(os.environ.get("FROSTBYTE_RELAY_SLOT_WAIT_SEC", "90") or 90)
+    except ValueError:
+        slot_wait_cap = 90.0
+    slot_wait_deadline = time.monotonic() + max(15.0, slot_wait_cap)
     should_precheck_cdp = (
         cookie_str is None
         and state is None
@@ -2355,7 +2567,7 @@ def stream_gemini_turn(
     lock_retries = int(_RELAY_LOCK_PRIORITY_RETRIES.get(prio_key, 0)) if prio_wait else 0
     lock_wait = 0.0
     for attempt in range(1 + lock_retries):
-        rem_for_lock = max(1.0, deadline - time.monotonic())
+        rem_for_lock = max(1.0, slot_wait_deadline - time.monotonic())
         if prio_wait:
             lock_wait = min(float(prio_wait), rem_for_lock)
         else:
@@ -2366,6 +2578,7 @@ def stream_gemini_turn(
             try:
                 lock_ctx.__enter__()
                 entered = True
+                deadline = time.monotonic() + max(15.0, float(timeout))
                 return _stream_gemini_turn_unlocked(
                     prompt=prompt,
                     state=state,
@@ -2398,7 +2611,7 @@ def stream_gemini_turn(
                 if entered:
                     lock_ctx.__exit__(None, None, None)
         except TimeoutError as exc:
-            if not entered and attempt < lock_retries and (deadline - time.monotonic()) > 6.0:
+            if not entered and attempt < lock_retries and (slot_wait_deadline - time.monotonic()) > 6.0:
                 time.sleep(2.0)
                 continue
             raise TimeoutError(f"relay_lock_busy:{relay_id}:waited_{int(lock_wait)}s ({exc})") from exc
@@ -2560,7 +2773,7 @@ def _stream_gemini_turn_unlocked(
     def _rem_timeout(min_s: int = 5) -> int:
         return max(min_s, int(deadline - time.monotonic()))
 
-    used_stream_generate = bool(local_state.get("gql_sub_unavailable"))
+    used_stream_generate = _relay_protocol() != "gql"
     http_status = ""
     body_text = ""
     items: list[dict[str, Any]] = []
@@ -2616,16 +2829,11 @@ def _stream_gemini_turn_unlocked(
 
         if not cancelled and ((not timed_out and http_status == "404") or (timed_out and not items and _rem_timeout(0) >= 15)):
             used_stream_generate = True
-            if http_status == "404" or (timed_out and not items):
-                local_state["gql_sub_unavailable"] = True
-                web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
 
     if used_stream_generate and not cancelled and time.monotonic() < deadline:
         if not str(local_state.get("snlm0e") or "") and eff_cookie and not allow_unauth:
             refreshed = sync_session(cookie_str=eff_cookie, account_id=eff_acct, base_dir=base_dir)
             local_state.update(refreshed)
-            local_state["gql_sub_unavailable"] = True
-            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
 
         def _build_sg_request(st_cur: dict[str, Any]) -> tuple[str, list[str], str]:
             eff_origin = _get_origin()
@@ -2634,14 +2842,26 @@ def _stream_gemini_turn_unlocked(
             cur_at = str(st_cur.get("snlm0e") or "")
             cur_pref = normalize_rpc_prefix(str(st_cur.get("rpc_prefix") or rpc_prefix))
             hl = (str(st_cur.get("account_locale") or "en").split("-")[0] or "en").strip()
-            reqid = str(int(time.time() * 1000) % 900000 + 100000)
+            reqid = str(random.randint(10000, 99999))
             sg_base = build_rpc_endpoints(cur_pref)["stream_generate_url"]
             sg_url = (
-                f"{sg_base}?bl={urllib.parse.quote(cur_bl, safe='')}"
+                f"{sg_base}?at={urllib.parse.quote(cur_at, safe='')}"
+                f"&bl={urllib.parse.quote(cur_bl, safe='')}"
                 f"&f.sid={urllib.parse.quote(cur_sid, safe='')}"
                 f"&hl={urllib.parse.quote(hl, safe='')}&_reqid={reqid}&rt=c"
             )
             req_uuid = str(uuid.uuid4()).upper()
+            # The web client keeps one client-session id for its whole lifetime;
+            # only the per-request jspb id changes between turns and retries.
+            generation_id = str(st_cur.get("client_generation_id") or "").strip()
+            if not generation_id:
+                generation_id = str(uuid.uuid4()).upper()
+                st_cur["client_generation_id"] = generation_id
+                web_relay_store.update_state(
+                    {"client_generation_id": generation_id},
+                    base_dir=base_dir,
+                    account_id=eff_acct,
+                )
             if conversation_id or parent_request_id or parent_response_id:
                 ctx_meta: list[Any] = [
                     conversation_id or "",
@@ -2659,9 +2879,10 @@ def _stream_gemini_turn_unlocked(
                 ctx_meta = ["", "", "", None, None, None, None, None, None, ""]
             mode_id_val = str(meta.get("mode_id") or "")
             mode_cat_num = int(meta.get("mode_cat_num") or 1)
-            thinking_num = int(meta.get("thinking_num") or 0)
-            model_number = _resolve_stream_model_number(mode_id_val, mode_cat_num)
-            thinking_flag = 2 if thinking_num >= 4 else 1
+            cap_val, cap_field_val, model_number = _stream_model_route(
+                st_cur, mode_id_val, mode_cat_num
+            )
+            thinking_flag = stream_thinking_flag(str(meta.get("effort_input") or effort or ""))
             inner_req: list[Any] = [None] * 81
             inner_req[0] = [prompt, 0, None, None, None, None, 0]
             inner_req[1] = [hl]
@@ -2687,7 +2908,7 @@ def _stream_gemini_turn_unlocked(
             sg_hdrs = [
                 "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
                 f"Origin: {eff_origin}",
-                f"Referer: {eff_origin}/app",
+                f"Referer: {eff_origin}/",
                 "X-Same-Domain: 1",
                 f'x-goog-ext-525005358-jspb: ["{req_uuid}",1]',
             ]
@@ -2697,8 +2918,11 @@ def _stream_gemini_turn_unlocked(
                 hdr_val = build_stream_model_header(
                     model_id=mode_id_val,
                     mode_category_num=mode_cat_num,
-                    thinking_level_num=thinking_num,
-                    session_id=req_uuid,
+                    session_id=generation_id,
+                    capacity_tail=cap_val,
+                    capacity_field=cap_field_val,
+                    model_number=model_number,
+                    thinking_flag=thinking_flag,
                 )
                 sg_hdrs.extend(
                     [
@@ -2709,6 +2933,7 @@ def _stream_gemini_turn_unlocked(
                 )
             return sg_url, sg_hdrs, sg_body
 
+        _relay_pacing_wait(account_id=eff_acct, base_dir=base_dir, cancel_event=cancel_event)
         sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
         http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
             _stream_generate_http_callback,
@@ -2720,6 +2945,7 @@ def _stream_gemini_turn_unlocked(
             on_frame=on_frame,
             cancel_event=cancel_event,
         )
+        _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
         has_sg_auth_err = any(
             isinstance(it, dict)
             and isinstance(it.get("error"), dict)
@@ -2729,8 +2955,6 @@ def _stream_gemini_turn_unlocked(
         if not cancelled and not timed_out and time.monotonic() < deadline and eff_cookie and (http_status in ("400", "401", "403") or has_sg_auth_err):
             refreshed = sync_session(cookie_str=eff_cookie, account_id=eff_acct, base_dir=base_dir)
             local_state.update(refreshed)
-            local_state["gql_sub_unavailable"] = True
-            web_relay_store.update_state({"gql_sub_unavailable": True}, base_dir=base_dir, account_id=eff_acct)
             if conversation_id and any(
                 isinstance(it, dict) and isinstance(it.get("error"), dict) and it["error"].get("code") == 13
                 for it in items
@@ -2828,34 +3052,93 @@ def _stream_gemini_turn_unlocked(
                 cancel_event=cancel_event,
             )
 
-    if not items and body_text:
-        items = decode_stream_generate_items(body_text) if used_stream_generate else decode_json_stream_items(body_text)
-
-    summary = summarize_graphql_items(items) if items else {
-        "conversationId": conversation_id,
-        "requestId": "",
-        "responseId": "",
-        "phases": [],
-        "thoughts": [],
-        "status_updates": [],
-        "text": "",
-        "display_text": "",
-        "interactive_prompts": [],
-        "errors": [],
-        "modelAttributionName": "",
-        "resolvedModeCategory": "",
-    }
-    if not cancelled:
-        summary = web_relay_cards.hydrate_interactive_summary(
-            summary,
-            fetch_turns_fn=lambda cid, lim: fetch_conversation_turns(cid, local_state, eff_cookie, limit=lim),
+    def _decode_items() -> list[dict[str, Any]]:
+        if items:
+            return items
+        if not body_text:
+            return []
+        return (
+            decode_stream_generate_items(body_text)
+            if used_stream_generate
+            else decode_json_stream_items(body_text)
         )
 
-    canned_err = _is_canned_gemini_error(summary)
-    if canned_err:
-        errs = list(summary.get("errors") or [])
-        errs.append({"message": canned_err})
-        summary["errors"] = errs
+    def _summarize_items(cur_items: list[dict[str, Any]]) -> dict[str, Any]:
+        out = summarize_graphql_items(cur_items) if cur_items else {
+            "conversationId": conversation_id,
+            "requestId": "",
+            "responseId": "",
+            "phases": [],
+            "thoughts": [],
+            "status_updates": [],
+            "text": "",
+            "display_text": "",
+            "interactive_prompts": [],
+            "errors": [],
+            "modelAttributionName": "",
+            "resolvedModeCategory": "",
+        }
+        if not cancelled:
+            out = web_relay_cards.hydrate_interactive_summary(
+                out,
+                fetch_turns_fn=lambda cid, lim: fetch_conversation_turns(cid, local_state, eff_cookie, limit=lim),
+            )
+        return out
+
+    def _mark_canned(sum_one: dict[str, Any]) -> str:
+        hit = _is_canned_gemini_error(sum_one)
+        if hit:
+            errs = list(sum_one.get("errors") or [])
+            errs.append({"message": hit})
+            sum_one["errors"] = errs
+        return hit
+
+    items = _decode_items()
+    summary = _summarize_items(items)
+    canned_err = _mark_canned(summary)
+
+    # Retry a canned or empty answer the way the web UI's "Redo" does: same
+    # conversation, brand-new request id and _reqid, short backoff. Session and
+    # chat rotation stay reserved for the case where every attempt fails.
+    attempts_used = 1
+    max_attempts = _relay_max_attempts()
+    while (
+        used_stream_generate
+        and not cancelled
+        and attempts_used < max_attempts
+        and http_status not in ("400", "401", "403")
+        and not any(isinstance(it, dict) and isinstance(it.get("error"), dict) for it in items)
+        and _rem_timeout(0) >= 20
+        # A stalled stream that produced no answer is retried too: Gemini Web
+        # leaves the connection open after a failed turn, like the web UI's
+        # "Redo" button.
+        and (not timed_out or not str(summary.get("display_text") or summary.get("text") or "").strip())
+        and (canned_err or not str(summary.get("text") or summary.get("display_text") or "").strip())
+    ):
+        attempts_used += 1
+        backoff = min(4.0, 2.0 ** (attempts_used - 2))
+        if cancel_event is not None:
+            cancel_event.wait(backoff)
+        else:
+            time.sleep(backoff)
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        _relay_pacing_wait(account_id=eff_acct, base_dir=base_dir, cancel_event=cancel_event)
+        sg_url, sg_hdrs, sg_body = _build_sg_request(local_state)
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _run_stream_with_disconnect_retry(
+            _stream_generate_http_callback,
+            url=sg_url,
+            headers=sg_hdrs,
+            body=sg_body,
+            timeout_fn=_rem_timeout,
+            rem_fn=_rem_timeout,
+            on_frame=on_frame,
+            cancel_event=cancel_event,
+        )
+        _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
+        items = _decode_items()
+        summary = _summarize_items(items)
+        canned_err = _mark_canned(summary)
 
     elapsed = round(time.monotonic() - started, 3)
     has_curl_err = bool(stderr_text and (not items or _TRANSIENT_DISCONNECT_RE.search(stderr_text)))

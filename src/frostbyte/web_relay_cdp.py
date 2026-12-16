@@ -314,6 +314,41 @@ def page_fetch(
         return None
 
 
+def _recover_live_browser_port(profile_dir: Path, base_dir: Path | str | None) -> int:
+    """Find an ALREADY-running Chromium-family browser attached to this relay
+    profile (single-instance forward case): read its --remote-debugging-port
+    from the process command line and verify DevTools answers on it."""
+    try:
+        import subprocess as _sp
+
+        ps = (
+            "Get-CimInstance Win32_Process -Filter \"Name='brave.exe' or Name='chrome.exe' "
+            "or Name='msedge.exe' or Name='chromium.exe'\" | "
+            "ForEach-Object { $_.CommandLine }"
+        )
+        out = _sp.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        ).stdout or ""
+    except Exception:
+        return 0
+    prof_key = str(profile_dir).replace("\\", "/").lower().rstrip("/")
+    for line in out.splitlines():
+        cl = str(line or "")
+        low = cl.replace("\\", "/").lower()
+        if "remote-debugging-port=" not in low or prof_key not in low:
+            continue
+        try:
+            port = int(low.split("remote-debugging-port=", 1)[1].split()[0].strip('"\''))
+        except (ValueError, IndexError):
+            continue
+        if port > 0 and probe_cdp_endpoint(port, timeout_sec=1.2).get("reachable"):
+            return port
+    return 0
+
+
 def launch_relay_browser_keepalive(
     base_dir: Path | str | None = None,
     *,
@@ -367,11 +402,27 @@ def launch_relay_browser_keepalive(
     except OSError:
         return 0
     # Only claim the port in state once OUR process demonstrably serves
-    # DevTools - a single-instance forward (browser already running elsewhere)
-    # exits fast and would otherwise overwrite state with a phantom port.
+    # DevTools. If our launch exited fast (single-instance forward to an
+    # already-running browser on this profile), recover that instance's port
+    # from its DevToolsActivePort file instead of poisoning the state.
     deadline = time.monotonic() + max(2.0, float(wait_sec))
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            recovered = 0
+            dap = Path(profile_dir) / "DevToolsActivePort"
+            try:
+                if dap.is_file():
+                    first = dap.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                    recovered = int(first)
+            except (OSError, ValueError):
+                recovered = 0
+            if recovered <= 0 or not probe_cdp_endpoint(recovered, timeout_sec=1.2).get("reachable"):
+                # headless=new may not write DevToolsActivePort: recover the
+                # live instance's port from its process command line instead.
+                recovered = _recover_live_browser_port(Path(profile_dir), base_dir)
+            if recovered > 0:
+                _write_cdp_state(recovered, eff_acct, base_dir)
+                return recovered
             return 0
         try:
             if probe_cdp_endpoint(port, timeout_sec=1.0).get("reachable"):
