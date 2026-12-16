@@ -1,0 +1,86 @@
+"""Regression (u18 leak): gate sid fallback when native write payloads omit the
+conversation id — resolve the single active gate-closed board instead of
+skipping the lock check entirely."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from frostbyte import collab_blackboard as cb
+from frostbyte import hook
+
+
+def _board(cdir: Path, sid: str, **over) -> None:
+    base = {
+        "goal_summary": "g",
+        "plan_hash": "h1",
+        "plan_negotiation_round": 1,
+        "helper_plan_vote": "agree",
+        "reviewer_plan_vote": "pending",
+        "executor_plan_vote": "pending",
+        "plan_consensus": "negotiating",
+        "debate_status": "running",
+        "plan_debate_log": [{"role": "reviewer", "stance": "propose", "note": "p"}],
+    }
+    base.update(over)
+    cb.update_blackboard(sid, base, base_dir=cdir)
+
+
+class GateSidFallbackTests(unittest.TestCase):
+    def test_explicit_sid_passes_through(self) -> None:
+        self.assertEqual(hook._resolve_gate_sid({}, "given-sid", "write_file"), "given-sid")
+
+    def test_single_active_closed_board_resolved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "collab"
+            cdir.mkdir()
+            _board(cdir, "solo1234")
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+                got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
+            self.assertEqual(got, "solo1234")
+
+    def test_ambiguous_boards_not_guessed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "collab"
+            cdir.mkdir()
+            _board(cdir, "board111")
+            _board(cdir, "board222")
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+                got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
+            self.assertEqual(got, "")
+
+    def test_approved_board_is_not_a_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "collab"
+            cdir.mkdir()
+            _board(
+                cdir,
+                "appr1234",
+                debate_status="converged",
+                plan_consensus="approved",
+                approved_plan_hash="h1",
+                reviewer_plan_vote="agree",
+                executor_plan_vote="agree",
+            )
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+                got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
+            self.assertEqual(got, "")
+
+    def test_write_tool_denied_via_fallback_sid(self) -> None:
+        # End-to-end: empty sid in payload must still DENY via fallback board.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "collab"
+            cdir.mkdir()
+            _board(cdir, "denyfall")
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+                res = hook._check_collab_write_lock(hook._resolve_gate_sid({}, "", "write_file"))
+            self.assertIsNotNone(res)
+            self.assertEqual(res.get("decision"), "deny")
+
+
+if __name__ == "__main__":
+    unittest.main()

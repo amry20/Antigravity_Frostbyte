@@ -3630,12 +3630,12 @@ class TestSmartCollab(unittest.TestCase):
             out_json = json.loads(stdout_buf.getvalue())
             inj = out_json["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Tri-Role Roundtable", inj)
-            self.assertIn("[1. Helper — gemini-3.5-flash-lite]", inj)
-            self.assertIn("[2. Senior Reviewer — Web Relay", inj)
+            self.assertIn("[1. Helper - gemini-3.5-flash-lite]", inj)
+            self.assertIn("[2. Senior Reviewer - Web Relay", inj)
             self.assertIn("[3. Main IDE Executor]", inj)
             self.assertNotIn("Do NOT answer this prompt directly", inj)
             self.assertTrue(seen_dispatch)
-            self.assertIn("Tri-Role Roundtable — Independent Voice Separation", seen_dispatch[0]["prompt"])
+            self.assertIn("Tri-Role Roundtable - Independent Voice Separation", seen_dispatch[0]["prompt"])
             self.assertIn("Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`", seen_dispatch[0]["prompt"])
 
             # 4) reap_orphaned_running_tasks marks zombie running tasks as failed while keeping completed ones

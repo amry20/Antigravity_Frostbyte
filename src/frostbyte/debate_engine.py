@@ -85,10 +85,25 @@ def _open_blockers(board: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _relay_degraded(log: list[Any]) -> bool:
-    """True when the remote Reviewer failed >=2 consecutive turns with provider
-    errors (timeout/lock/abort). A throttled or dead Gemini Web must not keep
-    burning the debate budget — the floor moves to local actors instead."""
+    """True when the remote Reviewer cannot carry the debate: >=2 consecutive
+    provider-error/lock failures, OR >=4 reviewer turns that never produced a
+    propose/revise (hop-thrashing on an aging chat while the plan hangs)."""
     streak = 0
+    relay_turns = 0
+    relay_proposed = False
+    for item in log:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or item.get("actor") or "").strip().lower()
+        if role not in ("reviewer", "web_relay"):
+            continue
+        relay_turns += 1
+        stance = str(item.get("stance") or "").strip().lower()
+        note = str(item.get("note") or "")
+        if stance in ("propose", "revise"):
+            relay_proposed = True
+    if relay_turns >= 4 and not relay_proposed:
+        return True
     for item in reversed(log):
         if not isinstance(item, dict):
             continue
@@ -183,7 +198,7 @@ def _select_next_actor_raw(
             if helper_avail and _stalled_partials("helper") < 2:
                 return "helper"
             return "main"
-        # Targeted objection: the author explicitly aimed it at one actor — that
+        # Targeted objection: the author explicitly aimed it at one actor - that
         # actor answers directly instead of the generic raised_by routing.
         tgt = str(open_blockers[-1].get("target_actor") or "").strip().lower()
         if tgt in ("helper", "web_relay", "main"):
@@ -198,7 +213,7 @@ def _select_next_actor_raw(
             return "main"
         return "web_relay"
     # Fast-track re-poll: all blocker/major objections resolved and every vote
-    # already agrees — give the floor to the actor that has not updated its own
+    # already agrees - give the floor to the actor that has not updated its own
     # stance/confidence yet (e.g. still `counter` or confidence < threshold) so
     # consensus is not held by one actor's stale state. This preempts stale
     # re-vote / challenger scheduling on a settled board.
@@ -306,7 +321,7 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
     ]
     if not has_plan:
         return (
-            "PHASE=SKETCH: keep it short — summary <=400 chars, <=3 proposed_changes, contract entries "
+            "PHASE=SKETCH: keep it short - summary <=400 chars, <=3 proposed_changes, contract entries "
             "only for decisions already made, what_if_risks >=5 ONE-LINERS. Do NOT write the full artifact yet."
         )
     if open_obs:
@@ -317,7 +332,7 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         )
     if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
         return (
-            "PHASE=CRYSTALLIZE: no open objections — emit the FINAL full plan artifact: complete contract[], "
+            "PHASE=CRYSTALLIZE: no open objections - emit the FINAL full plan artifact: complete contract[], "
             "proposed_changes, verification.commands, what_if_risks >=5 with trigger/impact/mitigation."
         )
     return (
@@ -329,12 +344,12 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
 def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any]) -> str:
     """Compact continuation turn for the persistent relay chat: only what is
     NEW since the last delivered turn (log entries by ts, slices by ref) plus a
-    3-line schema reminder — replaces re-sending 30k+ chars every turn."""
+    3-line schema reminder - replaces re-sending 30k+ chars every turn."""
     last_ts = str(marker.get("last_ts") or "")
     seen_refs = {str(r) for r in (marker.get("refs") or [])}
     lines = [
         f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or 'n/a')} | fb_sid={str(board.get('session_key') or '')}]",
-        "Earlier context is already in this chat — do NOT restate it and do NOT re-request slices listed as delivered.",
+        "Earlier context is already in this chat - do NOT restate it and do NOT re-request slices listed as delivered.",
     ]
     new_entries = [
         x
@@ -354,7 +369,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
                 extra += f" (answers: {', '.join(str(r.get('objection_id')) for r in it['responses'] if isinstance(r, dict))})"
             lines.append(f"- {role} {st}: {note}{extra}")
     else:
-        lines.append("New since your last turn: (none — you are being re-asked; answer the pending item above.)")
+        lines.append("New since your last turn: (none - you are being re-asked; answer the pending item above.)")
     new_slices = [
         s
         for s in (board.get("debate_shared_slices") or [])
@@ -382,7 +397,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
 
 def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
-    # Protocol v2: the relay chat is persistent — once the full context was
+    # Protocol v2: the relay chat is persistent - once the full context was
     # delivered for the CURRENT conversation generation, later turns ship only
     # the delta (short prompts => short generations => no timeouts).
     if actor == "web_relay":
@@ -411,14 +426,21 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     repo_map = str(board.get("debate_repo_map") or "").strip()
     if actor == "web_relay":
         open_blockers = _open_blockers(board)
-        if not log and str(board.get("plan_consensus") or "none") in ("none", ""):
+        has_proposal = any(
+            isinstance(x, dict) and str(x.get("stance") or "") in ("propose", "revise") for x in log
+        )
+        if not has_proposal:
+            # Role must not flip while the actor is still gathering context:
+            # until a proposal EXISTS on the board this turn is PROPOSER work
+            # (u18: need_context hops were being answered with a CHALLENGER
+            # wrapper, so nobody ever proposed).
             web_role_line = (
                 "You are the Web Relay PROPOSER. Produce a concrete initial plan with proposed_changes, "
                 "assumptions, trade-offs, and verification.commands/expected using stance='propose'. "
                 "Grounded-first: locate the relevant modules in the Repo Map below; if a core claim concerns a file "
                 "you have not seen a slice of yet, spend need_context reads on it BEFORE proposing (budget is limited "
                 "but this is exactly what it is for). Every core claim must cite file:line evidence you actually saw; "
-                "anything else goes in unverified_claims — never assert schema/field/file facts from memory."
+                "anything else goes in unverified_claims - never assert schema/field/file facts from memory."
             )
         elif open_blockers:
             web_role_line = (
@@ -454,13 +476,13 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     if actor == "web_relay":
         role_line += (
         " If a local file slice is truly required, emit stance='need_context' with "
-        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary — several requests per turn are allowed; "
+        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary - several requests per turn are allowed; "
         "the local broker sends bounded, sanitized slices and you continue in the same turn. "
         "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); "
         "to locate usages of a key/constant without knowing its definition, request "
         "`NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). "
-        "Slices already fetched by any actor appear in the Debate Packet under 'Shared slices' — verify against them "
-        "instead of re-requesting. The read budget is limited — never re-request slices already provided."
+        "Slices already fetched by any actor appear in the Debate Packet under 'Shared slices' - verify against them "
+        "instead of re-requesting. The read budget is limited - never re-request slices already provided."
         )
     return (
         f"{role_line}\n"
@@ -477,14 +499,14 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"contract_confirmed":["--limit","exit_code"],"retracted_claims":["stale claim text"],"confidence":0.8}.\n'
         "what_if_risks minimum: the initial propose needs >= 5 concrete scenarios (edge cases, failures, timeouts, concurrency, regressions); "
         "revise/counter/accept/reject turns need >= 1 NEW delta risk specific to that round's findings "
-        "— do not copy-paste the same five generic scenarios every turn.\n"
+        "- do not copy-paste the same five generic scenarios every turn.\n"
         '"plan_hash" must be a short stable plan ID (e.g. "collab-report-v1"), kept identical across turns about the same plan; never use placeholders like "n/a".\n'
-        "Contract pinning: propose/revise must pin every explicit execution contract in contract[] — CLI flags (name=value), file names, exit codes, JSON output keys. "
+        "Contract pinning: propose/revise must pin every explicit execution contract in contract[] - CLI flags (name=value), file names, exit codes, JSON output keys. "
         "Every actor's accept must list ALL pinned contract names in contract_confirmed (accept without full confirmation is rejected). "
         "Aim objections at the responsible actor with target_actor when known, and retract your own outdated claims via retracted_claims when new evidence invalidates them.\n"
         "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
         "unverified_claims may only list things verifiable BEFORE execution (schemas, contracts, existing files); "
-        "work that is not yet written/implemented/executed is execution-phase verification — never list it there (the gate ignores it). "
+        "work that is not yet written/implemented/executed is execution-phase verification - never list it there (the gate ignores it). "
         "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
@@ -512,7 +534,7 @@ def _debate_quality_feedback(board: dict[str, Any]) -> str:
         f"Open unverified claims: { {a: c for a, c in unv.items() if c} }.\n"
         "Fix this before accepting: read the cited file:line slices to ground every claim, "
         "resolve or explicitly list remaining unknowns in unverified_claims, and raise confidence only after verification. "
-        "Claims about not-yet-written artifacts are ignored by the gate — remove them from unverified_claims.\n\n"
+        "Claims about not-yet-written artifacts are ignored by the gate - remove them from unverified_claims.\n\n"
     )
 
 
@@ -602,7 +624,7 @@ def _extract_context_requests(turn: dict[str, Any]) -> str:
 
     Scans summary first (protocol location), falls back to reasoning. Only tokens
     that look like real workspace paths (known extension, optional :range or
-    :symbol) are kept — narrative words are dropped so the broker neither wastes
+    :symbol) are kept - narrative words are dropped so the broker neither wastes
     hints nor emits false 'not yet delivered' warnings.
     """
     fields = [str(turn.get("summary") or "")]
@@ -682,7 +704,7 @@ def _outline_single_file(workspace: Path, target: str) -> str:
                 if isinstance(t, ast.Name) and t.id.isupper():
                     syms.append(f"{t.id}@L{node.lineno}")
     n_lines = text.count("\n") + 1
-    return f"{base} ({n_lines}L) [outline only — sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "")
+    return f"{base} ({n_lines}L) [outline only - sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "")
 
 
 def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000, goal_keywords: list[str] | None = None) -> str:
@@ -752,7 +774,7 @@ def _maybe_prefetch_goal_context(
     Round 1 of every debate used to burn a full need_context hop because the
     packet started empty. This resolves goal keywords to candidate workspace
     files (filename/path match), slices their heads, and stores them as shared
-    slices — charged against the same context budget, at most once per debate.
+    slices - charged against the same context budget, at most once per debate.
     Also builds the deterministic repo map (free, local AST) so first-pass
     proposals reference real files instead of guessing.
     """
@@ -1045,11 +1067,17 @@ def step_debate(
                 session_key, holder, ttl_sec=cfg.step_lease_ttl_sec, base_dir=base_dir
             )
             prompt = (
-                build_debate_prompt(board, chosen)
-                + f"\n\n[Local Context Broker | hop {ctx_hops}/{int(cfg.context_max_hops)} | sanitized]\n"
+                f"[Local Context Broker hop {ctx_hops}/{int(cfg.context_max_hops)} "
+                f"| plan_hash={str(board.get('plan_hash') or 'n/a')}]\n"
+                "Your earlier turns and the previously delivered slices are already in this chat - do NOT restate or re-request them.\n"
+                "Newly delivered slices:\n"
                 + ctx_block
-                + "\n\nThe requested slices are above. Emit your final substantive DebateTurn JSON "
-                "(propose/revise/counter/accept) grounded in this evidence; do not re-request slices already provided."
+                + "\n"
+                + _phase_move_hint(board)
+                + "\nReply with your substantive DebateTurn JSON now (compact: summary <=300 chars, reasoning <=2, "
+                "evidence refs only for what these slices prove); only emit another need_context if a listed target above was NOT delivered. "
+                'Shape: {"schema":"fb.debate.turn.v1","actor":"web_relay","stance":"propose|revise|counter|accept",'
+                '"plan_hash":"...","summary":"...","reasoning":[],"evidence":[],"responses":[],"confidence":0.0}'
             )
             result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
         if not getattr(result, "ok", False) or not getattr(result, "turn", None):

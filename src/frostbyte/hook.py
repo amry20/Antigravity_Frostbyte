@@ -143,6 +143,41 @@ _INTERACTIVE_FLAG_RE = re.compile(
 )
 
 
+def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
+    """Gate sid: prefer the payload session id; when native tool payloads omit it
+    (u18 leak), fall back to the single active gate-closed board and log the
+    payload shape for a future exact mapping."""
+    if sid:
+        return sid
+    try:
+        from . import collab_blackboard as _cb
+
+        cdir = _cb.resolve_collab_dir()
+        cands: list[str] = []
+        for bf in sorted(cdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
+            bb = _cb.load_blackboard(bf.stem, base_dir=cdir)
+            if not bb or str(bb.get("session_key") or "") != bf.stem:
+                continue
+            live = (
+                str(bb.get("debate_status") or "").strip().lower() in _cb.DEBATE_ACTIVE_STATUSES
+                or bool(bb.get("plan_debate_log"))
+            )
+            if live and not _cb.is_plan_approved(bb) and not bb.get("escalation_flag"):
+                cands.append(bf.stem)
+        eff = cands[0] if len(cands) == 1 else ""
+        diag = cdir.parent / "hook_diag.jsonl"
+        if not diag.exists() or time.time() - diag.stat().st_mtime > 60.0:
+            with diag.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "tool": tool_name,
+                    "keys": sorted(str(k) for k in (payload or {}).keys())[:20],
+                }, ensure_ascii=False) + "\n")
+        return eff
+    except Exception:
+        return ""
+
+
 def _valid_session_id(payload: dict[str, Any]) -> str:
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
     return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
@@ -610,13 +645,13 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 "reason": (
                     f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
                     f"(helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
-                    "STAY AUTONOMOUS: do NOT ask the user to reply/continue and do NOT idle — while the gate is closed keep "
+                    "STAY AUTONOMOUS: do NOT ask the user to reply/continue and do NOT idle - while the gate is closed keep "
                     "working read-only (verify cited lines, run tests) and submit your plan-vote below; file edits unlock "
                     "automatically once plan_consensus=approved. "
                     "Verify plan feasibility against the local repo, then run exactly one: "
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}` "
                     "(only if helper=agree, reviewer=agree, and the plan is sound; reasoning must be your own non-empty analysis and "
-                    "--confidence your calibrated certainty >=0.85 — a bare agree is rejected as incomplete while a debate is active) or "
+                    "--confidence your calibrated certainty >=0.85 - a bare agree is rejected as incomplete while a debate is active) or "
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round. "
                     "If the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds: "
                     "verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
@@ -702,7 +737,7 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         except OSError:
             shown = False
         if shown:
-            packet_sec = "\n(Full debate packet unchanged since the last [FrostByte Debate Packet] message — refer to it; `frostbyte plan-debate-log` re-prints it.)"
+            packet_sec = "\n(Full debate packet unchanged since the last [FrostByte Debate Packet] message - refer to it; `frostbyte plan-debate-log` re-prints it.)"
         else:
             try:
                 marker.parent.mkdir(parents=True, exist_ok=True)
@@ -721,7 +756,7 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
             "Do NOT edit files until all three parties agree on this exact plan_hash. Stay autonomous: while the gate is closed, "
-            "keep verifying read-only and submit your vote below — do NOT ask the user to reply or wait. Verify the plan against the local repo, then run exactly one:\n"
+            "keep verifying read-only and submit your vote below - do NOT ask the user to reply or wait. Verify the plan against the local repo, then run exactly one:\n"
             f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}{response_args}{cc_arg}` "
             "(accept requires non-empty --reasoning with your own analysis, --confidence >=0.85 after verifying claims against the repo, "
             f"plus --response-to for every open blocker/major objection{cc_note}, or it is rejected/held)\n"
@@ -768,7 +803,7 @@ def _maybe_redispatch_gate_hold(
             return False
         gate = str(board.get("debate_status") or "")
         # Idle deadline fuse: a gate-held session with no running step is only
-        # evaluated here — past the budget deadline, dispatching more provider
+        # evaluated here - past the budget deadline, dispatching more provider
         # turns would only burn budget. Fuse the debate (fail-closed) instead.
         if collab_blackboard.apply_debate_deadline_if_expired(board):
             collab_blackboard.update_blackboard(
@@ -789,7 +824,7 @@ def _maybe_redispatch_gate_hold(
                 model="",
                 text=(
                     "[FrostByte Quality Gate] Pre-execution debate stopped: budget deadline exceeded "
-                    "before the quality gate was met. Plan NOT approved — write-lock stays closed. "
+                    "before the quality gate was met. Plan NOT approved - write-lock stays closed. "
                     "Fix the remaining unverified claims/grounding, then start a new plan."
                 ),
                 ttl_sec=300.0,
@@ -1180,7 +1215,7 @@ def _check_consecutive_tool_and_diff_circuit(
             pass
 
     # While the pre-execution gate is CLOSED a zero-diff is the DESIGNED state
-    # (writes are denied until consensus) — the no-diff breaker must not fire
+    # (writes are denied until consensus) - the no-diff breaker must not fire
     # and must not push the model toward "report the blocker to the user".
     gate_closed_now = False
     if board_for_guard is not None:
@@ -1945,7 +1980,7 @@ def process_hook_payload(
 
     if is_mcp and tool_name == "fb_apply_edits":
         if not args.get("dry_run"):
-            lock_decision = _check_collab_write_lock(sid)
+            lock_decision = _check_collab_write_lock(_resolve_gate_sid(payload, sid, tool_name))
             if lock_decision is not None:
                 return lock_decision
             edited_paths: list[str] = []
@@ -2160,7 +2195,10 @@ def process_hook_payload(
         return {"decision": "allow"}
 
     if tool_name in _WRITE_TOOL_NAMES:
-        lock_decision = _check_collab_write_lock(sid)
+        # u18 leak root cause: native write payloads may omit the conversation
+        # id, leaving sid empty -> the gate used to skip entirely.
+        eff_sid = _resolve_gate_sid(payload, sid, tool_name)
+        lock_decision = _check_collab_write_lock(eff_sid)
         if lock_decision is not None:
             return lock_decision
         target_path = str(
@@ -3062,7 +3100,7 @@ def handle_pre_invocation(
             except OSError:
                 _shown = False
             if _shown:
-                packet_txt = "(Execution brief unchanged since the last [FrostByte Execution Brief] message — refer to it.)"
+                packet_txt = "(Execution brief unchanged since the last [FrostByte Execution Brief] message - refer to it.)"
             else:
                 try:
                     _mk.parent.mkdir(parents=True, exist_ok=True)
@@ -3084,18 +3122,18 @@ def handle_pre_invocation(
                 "You are the Main IDE actor (executor + challenger) in the Thinking Engineers debate. The full debate "
                 "log is available via `python -m frostbyte.cli plan-debate-log --sid " + rid + "` (pull it only if this brief is not enough).\n"
                 "Verify claims against the local repo/tests before answering. Do NOT edit files until plan_consensus=approved. "
-                "Stay autonomous: do NOT ask the user to reply/continue — verify read-only and cast your plan-vote now; edits unlock automatically on approval.\n"
+                "Stay autonomous: do NOT ask the user to reply/continue - verify read-only and cast your plan-vote now; edits unlock automatically on approval.\n"
                 f"{packet_txt}\n"
                 "Respond with your stance via CLI:\n"
                 f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags} {cc_flags}` "
                 "(--reasoning must be your own non-empty analysis of the plan; --confidence is your calibrated certainty and must be >=0.85 "
-                "after verifying claims against the repo — the quality gate keeps the debate running while any actor is below threshold; "
+                "after verifying claims against the repo - the quality gate keeps the debate running while any actor is below threshold; "
                 "accept also requires --response-to for every open blocker/major objection and --contract-confirmed for EVERY contract name "
                 "listed in the brief; a bare agree is rejected as incomplete and the gate stays locked)\n"
                 f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
                 "(cite file:line or test results; your counter triggers the next Web Relay round)\n"
                 "- stalled blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "
-                "do NOT loop revision rounds — verify it yourself and respond with --response-to, or explicitly accept the risk via "
+                "do NOT loop revision rounds - verify it yourself and respond with --response-to, or explicitly accept the risk via "
                 "`python -m frostbyte.cli plan-vote --sid " + rid + " --vote agree --json '{...DebateTurn...}'` with "
                 "responses[].disposition='accepted_risk' and a rationale (accepted_risk closes the objection; a bare agree does not).\n"
             )
@@ -3491,10 +3529,10 @@ def handle_pre_invocation(
         if bool(decision.get("addressed_to_all_three")):
             debate_ctx = collab_blackboard.format_plan_debate_log(prev_board)
             tri_role_note = (
-                "\n\n[Tri-Role Roundtable — Independent Voice Separation]\n"
+                "\n\n[Tri-Role Roundtable - Independent Voice Separation]\n"
                 "- The user is addressing ALL THREE roles separately (Helper, Senior Reviewer/Web Relay, Main IDE Executor).\n"
-                "- Answer ONLY as `[2. Senior Reviewer — Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
-                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections—Helper and Main IDE will critique and verify locally, and may send 1-2 short cross-critique replies back to you before final consensus."
+                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
+                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections-Helper and Main IDE will critique and verify locally, and may send 1-2 short cross-critique replies back to you before final consensus."
                 + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
 
@@ -3591,9 +3629,9 @@ def handle_pre_invocation(
             is_all_three = bool(decision.get("addressed_to_all_three"))
             helper_note = str(decision.get("helper_note") or "").strip()
             helper_block = (
-                f"[1. Helper — gemini-3.5-flash-lite]\n{helper_note}"
+                f"[1. Helper - gemini-3.5-flash-lite]\n{helper_note}"
                 if helper_note
-                else "[1. Helper — gemini-3.5-flash-lite]\n(Helper routed this prompt to Tri-Role Roundtable.)"
+                else "[1. Helper - gemini-3.5-flash-lite]\n(Helper routed this prompt to Tri-Role Roundtable.)"
             )
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
@@ -3606,9 +3644,9 @@ def handle_pre_invocation(
                     msg = (
                         f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
                         "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
-                        "1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim from below (do NOT rewrite or summarize Helper's own words):\n"
+                        "1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim from below (do NOT rewrite or summarize Helper's own words):\n"
                         f"{helper_block}\n\n"
-                        f"2) Present `[2. Senior Reviewer — Web Relay ({m_badge})]` cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
+                        f"2) Present `[2. Senior Reviewer - Web Relay ({m_badge})]` cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
                         f"{debate_hint}"
                         "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests if needed. "
@@ -3663,8 +3701,8 @@ def handle_pre_invocation(
                     msg = (
                         f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                         "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
-                        f"1) Present `[1. Helper — gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
-                        f"2) Gather `[2. Senior Reviewer — Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer — Web Relay]` and NOT write Helper's or Main IDE's part).\n"
+                        f"1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
+                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]` and NOT write Helper's or Main IDE's part).\n"
                         "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests; if there is a gap or disagreement, run at most 1-2 short cross-critique replies via `fb-web-relay` before writing `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 else:
@@ -3685,7 +3723,7 @@ def handle_pre_invocation(
                 f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                 "ROUTING POLICY: Check whether this prompt strictly requires local workspace files, terminal, hardware, or repo tools. "
                 "If YES, handle it directly with local tools. "
-                "If NO (general Q&A, architecture advice, or reasoning without local tools), do NOT answer from your own memory — "
+                "If NO (general Q&A, architecture advice, or reasoning without local tools), do NOT answer from your own memory - "
                 f"delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) via `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`) and begin your final reply with `[Gemini Web Relay · {target_model}]`."
             )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}

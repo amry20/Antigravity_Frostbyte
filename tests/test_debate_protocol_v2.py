@@ -152,5 +152,120 @@ class SyncRelayChatTests(unittest.TestCase):
         self.assertIs(out, board)
 
 
+class HopPromptCompactTests(unittest.TestCase):
+    def test_hop_prompt_is_compact(self) -> None:
+        from frostbyte.debate_providers import DebateTurnResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "collab"
+            cdir.mkdir()
+            ws = root / "ws"
+            src = ws / "src" / "frostbyte"
+            src.mkdir(parents=True)
+            (src / "ledger.py").write_text("def write():\n    return 1\n\n\ndef read():\n    return 2\n", encoding="utf-8")
+            sid = "hopcompact"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "rangkum ledger",
+                    "workspace_cwd": str(ws),
+                    "plan_consensus": "none",
+                    "debate_status": "idle",
+                },
+                base_dir=cdir,
+            )
+            prompts: list[str] = []
+
+            class FakeWeb:
+                name = "web_relay"
+                relay_id = ""
+                relay_dir = None
+
+                def run_turn(self, prompt, *, actor="", packet=None):
+                    prompts.append(prompt)
+                    if len(prompts) == 1:
+                        return DebateTurnResult(
+                            ok=True,
+                            provider="web_relay",
+                            turn={
+                                "schema": "fb.debate.turn.v1",
+                                "actor": "web_relay",
+                                "stance": "need_context",
+                                "plan_hash": "",
+                                "summary": "NEEDS_CONTEXT: src/frostbyte/ledger.py:1-10",
+                                "reasoning": ["butuh"],
+                                "confidence": 0.4,
+                            },
+                        )
+                    return DebateTurnResult(
+                        ok=True,
+                        provider="web_relay",
+                        turn={
+                            "schema": "fb.debate.turn.v1",
+                            "actor": "web_relay",
+                            "stance": "propose",
+                            "plan_hash": "hop-v1",
+                            "summary": "plan",
+                            "reasoning": ["r"],
+                            "confidence": 0.9,
+                        },
+                    )
+
+            board0 = cb.load_blackboard(sid, base_dir=cdir)
+            board0 = debate_engine._maybe_prefetch_goal_context(sid, board0, debate_engine.DebateConfig(), base_dir=cdir)
+            cb.update_blackboard(sid, {"debate_ctx_marker": {}}, base_dir=cdir)
+            debate_engine.step_debate(
+                sid,
+                providers={"web_relay": FakeWeb()},
+                config=debate_engine.DebateConfig(),
+                base_dir=cdir,
+            )
+            self.assertGreaterEqual(len(prompts), 2)
+            hop = prompts[1]
+            self.assertIn("Local Context Broker hop", hop)
+            self.assertNotIn("Repo Map (module", hop)  # full prompt NOT re-sent
+            self.assertLess(len(hop), 6000)
+            self.assertIn("fb.debate.turn.v1", hop)  # minimal schema present
+
+
+class RoleImpersonationTests(unittest.TestCase):
+    def test_cli_rejects_reviewer_vote_without_marker(self) -> None:
+        import subprocess
+        import sys
+
+        r = subprocess.run(
+            [sys.executable, "-m", "frostbyte.cli", "plan-vote", "--sid", "nope12345", "--vote", "agree", "--role", "reviewer"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("only the executor", r.stderr)
+
+    def test_relay_turns_without_propose_degrade(self) -> None:
+        log = [
+            {"role": "reviewer", "stance": "need_context", "note": "hop1"},
+            {"role": "reviewer", "stance": "need_context", "note": "hop2"},
+            {"role": "reviewer", "stance": "need_context", "note": "hop3"},
+            {"role": "reviewer", "stance": "counter", "note": "still no plan"},
+        ]
+        self.assertTrue(debate_engine._relay_degraded(log))
+        log2 = log[:3] + [{"role": "reviewer", "stance": "propose", "note": "plan"}]
+        self.assertFalse(debate_engine._relay_degraded(log2))
+
+    def test_role_stays_proposer_until_proposal_exists(self) -> None:
+        board = {
+            "goal_summary": "g",
+            "plan_consensus": "negotiating",
+            "plan_debate_log": [
+                {"role": "reviewer", "stance": "need_context", "note": "hop", "ts": "2026-12-16T15:00:00Z"},
+            ],
+        }
+        p = debate_engine.build_debate_prompt(board, "web_relay")
+        self.assertIn("PROPOSER", p)
+        self.assertNotIn("Web Relay CHALLENGER", p)
+
+
 if __name__ == "__main__":
     unittest.main()

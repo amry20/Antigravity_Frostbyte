@@ -118,7 +118,7 @@ class SensitiveOutlineTests(unittest.TestCase):
             root = Path(td)
             self._ws(root)
             out = debate_engine._outline_single_file(root, "src/frostbyte/state_store.py:1-20")
-            self.assertIn("outline only — sensitive module", out)
+            self.assertIn("outline only - sensitive module", out)
             self.assertIn("load_cookie@L4", out)
             self.assertNotIn("raw-cookie-value", out)
             self.assertNotIn("aaaabbbbcccc", out)
@@ -198,7 +198,7 @@ class SensitiveOutlineTests(unittest.TestCase):
             )
             self.assertTrue(len(prompts) >= 2, "hop lanjutan harus terjadi")
             follow = prompts[1]
-            self.assertIn("outline only — sensitive module", follow)
+            self.assertIn("outline only - sensitive module", follow)
             self.assertNotIn("raw-cookie-value", follow)
             self.assertIn("run()", follow)  # file normal tetap terkirim isinya
 

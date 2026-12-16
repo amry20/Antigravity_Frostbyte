@@ -128,7 +128,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote = sub.add_parser("plan-vote", help="Record pre-execution 3-party plan consensus vote")
     p_plan_vote.add_argument("--sid", required=True, help="Collab blackboard session key")
     p_plan_vote.add_argument("--vote", required=True, choices=["agree", "object"], help="Vote value")
-    p_plan_vote.add_argument("--role", default="executor", choices=["executor", "helper", "reviewer"], help="Voter role")
+    p_plan_vote.add_argument("--role", default="executor", choices=["executor", "helper", "reviewer"], help="Voter role (helper/reviewer require the supervisor env marker)")
     p_plan_vote.add_argument("--reason", default="", help="Objection or approval note")
     p_plan_vote.add_argument("--plan-hash", default="", help="Optional plan hash to bind vote")
     p_plan_vote.add_argument("--stance", default="", help="DebateTurn stance (propose|revise|accept|counter|reject|need_context|verify|abstain)")
@@ -787,6 +787,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         kw: dict[str, Any] = {}
+        if args.role in ("helper", "reviewer") and (os.environ.get("FROSTBYTE_INTERNAL_VOTE") or "").strip() != "1":
+            sys.stderr.write(
+                "plan-vote: only the executor may vote via CLI. Helper/Reviewer votes are cast by the "
+                "debate engine from their own turns - forging them breaks the 3-party gate.\n"
+            )
+            return 2
         if args.role == "helper":
             kw["helper_vote"] = args.vote
         elif args.role == "reviewer":
