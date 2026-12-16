@@ -316,7 +316,7 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         role_line += (
         " If a local file slice is truly required, emit stance='need_context' with "
         "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary — several requests per turn are allowed; "
-        "the local broker sends bounded, secret-redacted slices and you continue in the same turn. "
+        "the local broker sends bounded, sanitized slices and you continue in the same turn. "
         "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); "
         "to locate usages of a key/constant without knowing its definition, request "
         "`NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). "
@@ -500,6 +500,51 @@ def _goal_keywords(goal: str) -> list[str]:
     return out[:6]
 
 
+# Auth/relay-adjacent modules: their raw bodies are heavy in credential/session
+# vocabulary that trips provider content-safety filters on BOTH sides (relay
+# context and Main IDE echoes). Structure (symbols/constants) is safe and almost
+# always sufficient for planning; bodies stay local. Disable via
+# FROSTBYTE_DEBATE_SENSITIVE_OUTLINE=0.
+_SENSITIVE_OUTLINE_RE = re.compile(r"(web_relay_[a-z]+|state_store|quota_auth|mitm_auth)", re.I)
+
+
+def _sensitive_outline_enabled() -> bool:
+    return (os.environ.get("FROSTBYTE_DEBATE_SENSITIVE_OUTLINE") or "1").strip() != "0"
+
+
+def _outline_single_file(workspace: Path, target: str) -> str:
+    """AST symbol outline for one file (names + line numbers, no bodies)."""
+    import ast
+
+    base = re.split(r"(?<![\d-]):", str(target or "").strip(), maxsplit=1)[0].strip()
+    if not base:
+        return f"{target}: (empty target)"
+    try:
+        p = (workspace / base.replace("\\", "/")).resolve()
+        p.relative_to(workspace)
+    except (ValueError, OSError):
+        return f"{base}: (path outside workspace)"
+    if not p.is_file():
+        return f"{base}: (not found)"
+    try:
+        text = p.read_bytes()[:260_000].decode("utf-8", errors="replace")
+        tree = ast.parse(text)
+    except (OSError, SyntaxError, ValueError):
+        return f"{base}: (unparseable)"
+    syms: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            syms.append(f"def {node.name}@L{node.lineno}")
+        elif isinstance(node, ast.ClassDef):
+            syms.append(f"class {node.name}@L{node.lineno}")
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id.isupper():
+                    syms.append(f"{t.id}@L{node.lineno}")
+    n_lines = text.count("\n") + 1
+    return f"{base} ({n_lines}L) [outline only — sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "")
+
+
 def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000, goal_keywords: list[str] | None = None) -> str:
     """Deterministic module -> top-level symbols outline, built once per debate.
 
@@ -620,7 +665,11 @@ def _maybe_prefetch_goal_context(
         for _score, cand in scored[:2]:
             try:
                 rel = cand.relative_to(workspace).as_posix()
-                label, snippet = smart_router._slice_file_by_spec(cand, rel, "", 2200, root=workspace)
+                if _sensitive_outline_enabled() and _SENSITIVE_OUTLINE_RE.search(rel):
+                    label = rel
+                    snippet = _outline_single_file(workspace, rel)
+                else:
+                    label, snippet = smart_router._slice_file_by_spec(cand, rel, "", 2200, root=workspace)
             except OSError:
                 continue
             if not str(snippet or "").strip():
@@ -737,20 +786,31 @@ def step_debate(
                 break
             from . import smart_router
 
-            ctx_block, files_added, eff_hints, _ = smart_router.resolve_needs_context_with_helper(
-                req_text,
-                None,
-                cwd=workspace,
-                purpose="plan",
-                seen_ctx=seen_ctx,
-                max_files=max(1, min(3, int(cfg.context_max_slices) - used_slices)),
-                max_file_bytes=8192,
-                max_total_bytes=max(512, min(12288, int(cfg.context_max_chars) - used_chars)),
-            )
-            seen_ctx.update(eff_hints)
-            seen_ctx.update(files_added)
-            if not ctx_block:
+            # Sensitive-module policy: auth/relay files return structure only.
+            _lines = [ln.strip() for ln in str(req_text or "").splitlines() if ln.strip()]
+            sens_lines = [ln for ln in _lines if _sensitive_outline_enabled() and _SENSITIVE_OUTLINE_RE.search(ln)] if _lines else []
+            norm_lines = [ln for ln in _lines if ln not in sens_lines]
+            outline_parts: list[str] = []
+            for ln in sens_lines[:3]:
+                outline_parts.append(_outline_single_file(workspace, ln.replace("NEEDS_CONTEXT:", "").strip()))
+            ctx_block, files_added, eff_hints = "", [], []
+            if norm_lines:
+                ctx_block, files_added, eff_hints, _ = smart_router.resolve_needs_context_with_helper(
+                    "\n".join(norm_lines),
+                    None,
+                    cwd=workspace,
+                    purpose="plan",
+                    seen_ctx=seen_ctx,
+                    max_files=max(1, min(3, int(cfg.context_max_slices) - used_slices)),
+                    max_file_bytes=8192,
+                    max_total_bytes=max(512, min(12288, int(cfg.context_max_chars) - used_chars)),
+                )
+                seen_ctx.update(eff_hints)
+                seen_ctx.update(files_added)
+            combined = "\n".join(x for x in (("\n".join(outline_parts) if outline_parts else ""), str(ctx_block or "")) if x)
+            if not combined:
                 break
+            ctx_block = combined
             # Record the request turn for transcript transparency, then continue
             # the same actor with the slices appended.
             board = collab_blackboard.record_debate_turn(session_key, req_turn, base_dir=base_dir)
@@ -778,7 +838,7 @@ def step_debate(
             )
             prompt = (
                 build_debate_prompt(board, chosen)
-                + f"\n\n[Local Context Broker | hop {ctx_hops}/{int(cfg.context_max_hops)} | secrets redacted]\n"
+                + f"\n\n[Local Context Broker | hop {ctx_hops}/{int(cfg.context_max_hops)} | sanitized]\n"
                 + ctx_block
                 + "\n\nThe requested slices are above. Emit your final substantive DebateTurn JSON "
                 "(propose/revise/counter/accept) grounded in this evidence; do not re-request slices already provided."

@@ -1224,6 +1224,36 @@ def effective_deadline_at(board: dict[str, Any], *, now: float | None = None) ->
     return deadline
 
 
+DEBATE_TERMINAL_STATUSES = (
+    "converged",
+    "fused",
+    "deadlocked",
+    "no_progress",
+    "budget_exhausted",
+    "escalated",
+    "idle",
+)
+
+
+def debate_needs_redispatch(board: dict[str, Any]) -> bool:
+    """Unanimous votes but convergence still unmet — wake the debate regardless
+    of the current status label (u15: an abstain turn reset `low_confidence` to
+    `running`, killing the old status-based redispatch trigger)."""
+    if not isinstance(board, dict):
+        return False
+    st = str(board.get("debate_status") or "").strip().lower()
+    if st in DEBATE_TERMINAL_STATUSES:
+        return False
+    for r in ("helper", "reviewer", "executor"):
+        if str(board.get(f"{r}_plan_vote") or "").strip().lower() != "agree":
+            return False
+    probe = dict(board)
+    try:
+        return compute_debate_convergence(probe) != "converged"
+    except Exception:
+        return False
+
+
 def apply_debate_deadline_if_expired(board: dict[str, Any], *, now: float | None = None) -> bool:
     """Fuse an idle-but-held debate once its budget deadline passes (fail-closed).
 
@@ -1766,7 +1796,10 @@ def record_debate_turn(
         elif stance in ("counter", "reject"):
             b["debate_status"] = "running"
             b["debate_waiting_for"] = "web_relay" if actor != "web_relay" else "helper"
-        elif stance == "accept":
+        elif stance == "accept" or str(b.get("debate_status") or "") in DEBATE_QUALITY_GATE_REASONS:
+            # Keep (or refresh) the hold reason while the gate is unmet — a later
+            # abstain/need_context turn must NOT downgrade it to "running", which
+            # silently kills the hook's redispatch trigger (u15 stall).
             b["debate_status"] = conv if conv in DEBATE_QUALITY_GATE_REASONS else "running"
             b["debate_waiting_for"] = ""
         elif b.get("debate_status") in ("idle", ""):
@@ -1921,7 +1954,7 @@ def format_debate_packet(board: dict[str, Any]) -> str:
         lines.append(f"Verification: commands={ver.get('commands') or []} expected={ver.get('expected') or []}")
     shared = [s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict) and str(s.get("content") or "").strip()]
     if shared:
-        lines.append("Shared slices (ground truth fetched by any actor, secrets redacted — verify against these, do not re-request):")
+        lines.append("Shared slices (ground truth fetched by any actor, sanitized — verify against these, do not re-request):")
         for s in shared:
             ref = str(s.get("ref") or "")[:120]
             content = str(s.get("content") or "")[:700]

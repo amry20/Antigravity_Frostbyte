@@ -3057,7 +3057,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     "- Otherwise provide your grounded final answer directly."
                 )
             followup_prompt = (
-                f"Requested local context ({reader_tag}, secrets redacted):\n\n"
+                f"Requested local context ({reader_tag}, sanitized):\n\n"
                 + ctx_block
                 + proto_tail
             )
@@ -3773,7 +3773,7 @@ def auto_resolve_direct_needs_context_task(
 
         reader_tag = DEFAULT_HELPER_CONTEXT_MODEL if resolved_by_helper else "Helper"
         followup_prompt = (
-            f"Here is the local read-only context read by {reader_tag} (secrets redacted):\n\n"
+            f"Here is the local read-only context read by {reader_tag} (sanitized):\n\n"
             + ctx_block
             + "\n\n[FrostByte 3-Engineer Protocol]\n"
             "- Do NOT re-ask for files already sent in this workspace chat history.\n"

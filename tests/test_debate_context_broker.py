@@ -207,7 +207,7 @@ class SchedulerAndPromptTests(BrokerTestBase):
         prompt = debate_engine.build_debate_prompt(board, "web_relay")
         self.assertIn("need_context", prompt)
         self.assertIn("NEEDS_CONTEXT: path/file.py:start-end", prompt)
-        self.assertIn("secret-redacted", prompt)
+        self.assertIn("sanitized slices", prompt)
         helper_prompt = debate_engine.build_debate_prompt(board, "helper")
         self.assertNotIn("Local Context Broker", helper_prompt)
 

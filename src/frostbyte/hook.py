@@ -3004,8 +3004,7 @@ def handle_pre_invocation(
         if (
             route == "tools"
             and isinstance(_debate_board, dict)
-            and str(_debate_board.get("debate_status") or "").strip().lower()
-            in collab_blackboard.DEBATE_QUALITY_GATE_REASONS
+            and collab_blackboard.debate_needs_redispatch(_debate_board)
         ):
             # Gate held approval after unanimous votes: re-dispatch a targeted
             # verification turn now (throttled) instead of stalling until the
