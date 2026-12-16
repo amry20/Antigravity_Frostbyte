@@ -180,7 +180,11 @@ class DebateLoopChallengerTests(unittest.TestCase):
                 _turn("web_relay", "accept", proposed_changes=[], verification={}),
             ]
         )
-        helper = _FakeProvider([_turn("helper", "accept", proposed_changes=[], verification={})])
+        helper = _FakeProvider([_turn(
+            "helper", "accept", proposed_changes=[],
+            verification={"commands": ["python -m pytest -q"], "expected": ["pass"]},
+            evidence=[{"kind": "file", "ref": "src/frostbyte/web_relay_store.py:330", "claim": "uses file_flock", "verified": True}],
+        )])
         board = debate_engine.run_debate_loop(
             self.sid,
             providers={"web_relay": wr, "helper": helper},

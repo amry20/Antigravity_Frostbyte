@@ -1071,6 +1071,15 @@ def validate_debate_turn(
                 cname = str(c.get("name") if isinstance(c, dict) else c).strip()
                 if cname and cname not in confirmed:
                     errors.append(f"accept_contract_unconfirmed:{cname[:48]}")
+        # Helper is the local challenger: an accept must show it actually engaged
+        # (raised a concern, cited verified evidence, answered an objection, or
+        # ran verification) - otherwise it is a rubber stamp, not a challenge.
+        if actor == "helper":
+            has_ground = bool(objections) or bool(turn.get("responses")) or any(
+                isinstance(e, dict) and str(e.get("ref") or "").strip() for e in evidence
+            ) or bool((turn.get("verification") or {}).get("commands") or (turn.get("verification") or {}).get("expected"))
+            if not has_ground:
+                errors.append("helper_accept_needs_grounding")
     for resp in turn.get("responses") or []:
         if isinstance(resp, dict):
             disp = str(resp.get("disposition") or "").strip().lower()
