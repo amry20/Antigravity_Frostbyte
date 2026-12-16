@@ -308,6 +308,35 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_rrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_grep = sub.add_parser(
+        "guard-report",
+        help="Summarize per-session circuit-breaker guard state (read-only)",
+    )
+    p_grep.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_grep.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum sessions to display (default: 20; aggregations scan all sessions)",
+    )
+    p_grep.add_argument(
+        "--max-no-diff-turns",
+        type=int,
+        default=None,
+        help="Override max_no_diff_turns breaker threshold (default: config guard_max_no_diff_turns)",
+    )
+    p_grep.add_argument(
+        "--stale-seconds",
+        type=int,
+        default=None,
+        help="Override guard session stale TTL in seconds (default: config guard_session_ttl_seconds)",
+    )
+    p_grep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1105,6 +1134,32 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_route_report(report) + "\n")
         return 0
+
+    if args.subcommand == "guard-report":
+        from .guard_report import build_guard_report, format_guard_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        if args.max_no_diff_turns is not None and int(args.max_no_diff_turns) < 0:
+            sys.stderr.write("error: --max-no-diff-turns must be >= 0\n")
+            return 2
+        if args.stale_seconds is not None and int(args.stale_seconds) < 0:
+            sys.stderr.write("error: --stale-seconds must be >= 0\n")
+            return 2
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_guard_report(
+            data_dir=ddir_override,
+            cfg=cfg,
+            limit=int(args.limit),
+            max_no_diff_turns=args.max_no_diff_turns,
+            stale_seconds=args.stale_seconds,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_guard_report(report) + "\n")
+        return int(report.get("exit_code", 0))
 
     return 1
 

@@ -1302,7 +1302,37 @@ def record_debate_turn(
                 n += 1
             return f"obj-{n:03d}"
 
+        def _claim_key(raw: Any) -> str:
+            return re.sub(r"\s+", " ", str(raw or "").strip().lower())[:400]
+
+        _sev_rank = {"minor": 0, "major": 1, "blocker": 2}
         for ob in norm.get("objections") or []:
+            # Content dedup: the same still-open claim raised again (by any actor)
+            # merges into the original objection instead of minting a twin entry.
+            key = _claim_key(ob.get("claim"))
+            twin = None
+            if len(key) >= 24:
+                twin = next(
+                    (
+                        o
+                        for o in obs
+                        if _claim_key(o.get("claim")) == key
+                        and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+                    ),
+                    None,
+                )
+            if twin is not None:
+                others = [str(x) for x in (twin.get("also_raised_by") or []) if str(x)]
+                if actor and actor != str(twin.get("raised_by") or "") and actor not in others:
+                    others.append(actor)
+                if others:
+                    twin["also_raised_by"] = others
+                new_sev = str(ob.get("severity") or "").strip().lower()
+                if _sev_rank.get(new_sev, -1) > _sev_rank.get(str(twin.get("severity") or "major"), 1):
+                    twin["severity"] = new_sev
+                if not str(twin.get("requested_change") or "") and str(ob.get("requested_change") or ""):
+                    twin["requested_change"] = str(ob.get("requested_change"))[:DEBATE_MAX_FIELD_CHARS]
+                continue
             oid = str(ob.get("id") or "").strip()
             if not oid:
                 oid = _next_free_obj_id()
@@ -1841,6 +1871,7 @@ def try_claim_post_fix_review(
             return False
 
         merged["last_review_at"] = now
+        merged["review_round"] = int(merged.get("review_round") or 0) + 1
         merged["last_review_diff_hash"] = dhash
         merged["consensus"] = "pending"
         merged["approved_diff_hash"] = ""
