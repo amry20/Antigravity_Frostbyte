@@ -32,6 +32,23 @@ class RepoMapTests(unittest.TestCase):
             self.assertIn("Store@", m)
             self.assertIn("load@", m)
 
+    def test_goal_files_survive_truncation(self) -> None:
+        # u12 live bug: alphabetical truncation dropped goal modules (g_* / t_*)
+        # behind the char cap. Goal-ranked entries must appear even when the
+        # map is truncated.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src" / "frostbyte"
+            src.mkdir(parents=True)
+            filler = "def a():\n    pass\n\n\nclass B:\n    def c(self):\n        return 1\n"
+            for i in range(12):
+                (src / f"a{i:02d}_filler_module_with_a_long_name.py").write_text(filler, encoding="utf-8")
+            (src / "tail_condenser.py").write_text(filler, encoding="utf-8")
+            m = debate_engine.build_repo_map(root, max_chars=400, goal_keywords=["tail", "condenser"])
+            self.assertIn("tail_condenser.py", m)
+            self.assertIn("truncated", m)
+            self.assertNotIn("a09_filler", m)
+
     def test_prefetch_seeds_repo_map(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -963,6 +963,21 @@ def start_web_relay_keepalive_thread(
                         email = str(res.get("account_email") or "").strip()
                         who = f" ({email})" if email else ""
                         _emit(f"[ok] Web Relay session active via {method}{who}")
+                    # Cookie-valid is NOT sufficient: relay turns stream through a LIVE
+                    # CDP browser. If nobody answers /json/version on the port (browser
+                    # window closed / killed / squatted by a non-DevTools listener),
+                    # take the same path as the dashboard "Login via Browser (CDP)"
+                    # button: launch the relay-profile browser (no interaction needed
+                    # while the profile session is valid).
+                    if auto_cdp_login:
+                        try:
+                            if not probe_cdp_endpoint().get("reachable"):
+                                _emit("[warn] CDP port dark despite valid cookie; launching relay browser (browser-login path).")
+                                launch = start_browser_login(if_idle=True, base_dir=base_dir)
+                                if isinstance(launch, dict) and str(launch.get("status") or "") in ("failed", "error"):
+                                    _emit(f"[warn] Relay browser launch failed: {launch.get('error') or launch}")
+                        except Exception as exc:
+                            _emit(f"[warn] Relay browser autolaunch error: {exc}")
                 elif method == "cdp_interactive":
                     _emit("[info] Gemini Web session expired; opened CDP browser login window.")
                 elif first_run and method == "no_browser":

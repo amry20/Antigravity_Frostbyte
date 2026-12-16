@@ -500,28 +500,25 @@ def _goal_keywords(goal: str) -> list[str]:
     return out[:6]
 
 
-def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000) -> str:
+def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000, goal_keywords: list[str] | None = None) -> str:
     """Deterministic module -> top-level symbols outline, built once per debate.
 
     Gives remote actors (Web Relay has no filesystem) the repo structure for
     free: first-pass proposals hit real files instead of burning need_context
-    hops on guesses. AST parse, no LLM, capped output.
+    hops on guesses. AST parse, no LLM, capped output. Goal-matching files are
+    ranked FIRST (reverse-alphabet fallback would truncate them out of the cap).
     """
     import ast
 
     if not workspace.is_dir():
         return ""
-    lines: list[str] = []
-    total = 0
-    count = 0
+    kws = [str(k).lower() for k in (goal_keywords or []) if str(k).strip()]
+    entries: list[tuple[int, str, str]] = []
     try:
         files = sorted(workspace.glob("src/**/*.py"))
     except OSError:
         return ""
     for p in files:
-        if count >= max_files:
-            lines.append(f"... ({len(files) - count} more modules)")
-            break
         try:
             rel = p.relative_to(workspace).as_posix()
         except ValueError:
@@ -543,12 +540,22 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
                         syms.append(f"{tgt.id}@L{node.lineno}")
         n_lines = text.count("\n") + 1
         entry = f"{rel} ({n_lines}L): " + ", ".join(syms[:14]) + (" ..." if len(syms) > 14 else "")
+        rel_l = rel.lower()
+        boost = sum(2 if kw in p.name.lower() else (1 if kw in rel_l else 0) for kw in kws)
+        entries.append((boost, rel, entry))
+    # Goal-relevant modules first; ties and the remainder keep alphabetical order.
+    entries.sort(key=lambda x: (-x[0], x[1]))
+    lines: list[str] = []
+    total = 0
+    for i, (boost, _rel, entry) in enumerate(entries):
+        if len(lines) >= max_files:
+            lines.append(f"... ({len(entries) - len(lines)} more modules)")
+            break
         if total + len(entry) > max_chars:
             lines.append("... (map truncated)")
             break
         lines.append(entry)
         total += len(entry) + 1
-        count += 1
     return "\n".join(lines)
 
 
@@ -573,9 +580,10 @@ def _maybe_prefetch_goal_context(
         workspace = Path(ws_raw)
         if not workspace.is_dir():
             return board
+        kws = _goal_keywords(str(board.get("goal_summary") or board.get("primary_goal") or ""))
         patch: dict[str, Any] = {}
         if not str(board.get("debate_repo_map") or "").strip():
-            repo_map = build_repo_map(workspace)
+            repo_map = build_repo_map(workspace, goal_keywords=kws)
             if repo_map:
                 patch["debate_repo_map"] = repo_map
         ctx_budget = dict(board.get("debate_context_budget") or {})
@@ -583,7 +591,6 @@ def _maybe_prefetch_goal_context(
             if patch:
                 board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
             return board
-        kws = _goal_keywords(str(board.get("goal_summary") or board.get("primary_goal") or ""))
         if not kws:
             if patch:
                 board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
