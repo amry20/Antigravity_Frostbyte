@@ -4,6 +4,7 @@ skipping the lock check entirely."""
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +39,7 @@ class GateSidFallbackTests(unittest.TestCase):
             cdir = Path(td) / "collab"
             cdir.mkdir()
             _board(cdir, "solo1234")
-            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
                 got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
             self.assertEqual(got, "solo1234")
 
@@ -48,7 +49,7 @@ class GateSidFallbackTests(unittest.TestCase):
             cdir.mkdir()
             _board(cdir, "board111")
             _board(cdir, "board222")
-            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
                 got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
             self.assertEqual(got, "")
 
@@ -65,7 +66,7 @@ class GateSidFallbackTests(unittest.TestCase):
                 reviewer_plan_vote="agree",
                 executor_plan_vote="agree",
             )
-            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
                 got = hook._resolve_gate_sid({"tool": "x"}, "", "write_file")
             self.assertEqual(got, "")
 
@@ -76,7 +77,7 @@ class GateSidFallbackTests(unittest.TestCase):
             cdir = root / "collab"
             cdir.mkdir()
             _board(cdir, "denyfall")
-            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir), patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
                 res = hook._check_collab_write_lock(hook._resolve_gate_sid({}, "", "write_file"))
             self.assertIsNotNone(res)
             self.assertEqual(res.get("decision"), "deny")

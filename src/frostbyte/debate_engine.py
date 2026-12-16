@@ -130,8 +130,19 @@ def select_next_actor(
     choice = _select_next_actor_raw(board, available_actors=available_actors)
     if choice == "web_relay":
         helper_avail = available_actors is None or ("helper" in available_actors)
-        if helper_avail and _relay_degraded(list(board.get("plan_debate_log") or [])):
-            return "helper"
+        log = list(board.get("plan_debate_log") or [])
+        degraded = str(board.get("debate_preflight") or "") == "failed" or _relay_degraded(log)
+        if helper_avail and degraded:
+            # u21 fix: hand the floor to Helper ONCE (to author the plan); after
+            # Helper has spoken, a degraded relay's turns go to Main instead of
+            # ping-ponging the same actor in a loop.
+            helper_spoke = any(
+                isinstance(x, dict)
+                and str(x.get("role") or x.get("actor") or "").strip().lower() == "helper"
+                and str(x.get("stance") or "") in ("propose", "revise", "accept")
+                for x in log
+            )
+            return "main" if helper_spoke else "helper"
     return choice
 
 
@@ -1014,6 +1025,48 @@ def _maybe_prefetch_goal_context(
         return board
 
 
+def _relay_preflight(
+    session_key: str, board: dict[str, Any], providers: dict[str, Any], *, base_dir: Path | str | None = None
+) -> dict[str, Any]:
+    """Cheap 15s PING before the first REAL relay turn of a debate (user idea,
+    post-u21): a throttled Gemini account answers even fresh chats with canned
+    errors - better to learn that for 1 small call than to burn a 13k prompt +
+    retries. Marked once per debate; failure degrades the relay up front."""
+    if str(board.get("debate_preflight") or ""):
+        return board
+    prov = providers.get("web_relay") if isinstance(providers, dict) else None
+    rid = str(getattr(prov, "relay_id", "") or "").strip()
+    if not rid:
+        return collab_blackboard.update_blackboard(session_key, {"debate_preflight": "skipped"}, base_dir=base_dir)
+    ok = False
+    try:
+        from . import web_relay_client
+
+        res = web_relay_client.stream_gemini_turn(
+            prompt="Reply with exactly one word: PONG",
+            relay_id=rid,
+            model="fast",
+            effort="low",
+            timeout=15,
+            purpose="preflight",
+            base_dir=getattr(prov, "relay_dir", None),
+        )
+        text = str((res or {}).get("text") or (res or {}).get("display_text") or "") if isinstance(res, dict) else ""
+        ok = bool(text) and "pong" in text.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(text)
+    except Exception:
+        ok = False
+    patch: dict[str, Any] = {"debate_preflight": "ok" if ok else "failed"}
+    if not ok:
+        patch["debate_relay_degraded"] = True
+    try:
+        budget = dict(board.get("debate_budget") or {})
+        budget["provider_calls"] = int(budget.get("provider_calls") or 0) + 1
+        patch["debate_budget"] = budget
+    except (TypeError, ValueError):
+        pass
+    return collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
+
+
 def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
     """Protocol v2 transport hygiene: track the relay conversation generation
     and start every NEW debate on a fresh chat. Aged conversations are the
@@ -1113,6 +1166,12 @@ def step_debate(
         # Zero-hop grounding before round 1: seed shared slices from the goal.
         board = _maybe_prefetch_goal_context(session_key, board, cfg, base_dir=base_dir)
         board = _sync_relay_chat(session_key, board, providers, base_dir=base_dir)
+        if "web_relay" in providers and str(board.get("debate_preflight") or "") == "" and not any(
+            isinstance(x, dict)
+            and str(x.get("role") or x.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
+            for x in (board.get("plan_debate_log") or [])
+        ):
+            board = _relay_preflight(session_key, board, providers, base_dir=base_dir)
 
         chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
         if chosen == "helper" and _relay_degraded(list(board.get("plan_debate_log") or [])):

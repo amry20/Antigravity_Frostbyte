@@ -149,6 +149,8 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
     payload shape for a future exact mapping."""
     if sid:
         return sid
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return ""
     try:
         from . import collab_blackboard as _cb
 
@@ -165,16 +167,17 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
             if live and not _cb.is_plan_approved(bb) and not bb.get("escalation_flag"):
                 cands.append(bf.stem)
         eff = cands[0] if len(cands) == 1 else ""
-        diag = cdir.parent / "hook_diag.jsonl"
-        if not diag.exists() or time.time() - diag.stat().st_mtime > 60.0:
-            _tc = (payload or {}).get("toolCall") if isinstance((payload or {}).get("toolCall"), dict) else {}
-            with diag.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "tool": tool_name,
-                    "keys": sorted(str(k) for k in (payload or {}).keys())[:20],
-                    "tc_keys": sorted(str(k) for k in _tc.keys())[:20],
-                }, ensure_ascii=False) + "\n")
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            diag = cdir.parent / "hook_diag.jsonl"
+            if not diag.exists() or time.time() - diag.stat().st_mtime > 60.0:
+                _tc = (payload or {}).get("toolCall") if isinstance((payload or {}).get("toolCall"), dict) else {}
+                with diag.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "tool": tool_name,
+                        "keys": sorted(str(k) for k in (payload or {}).keys())[:20],
+                        "tc_keys": sorted(str(k) for k in _tc.keys())[:20],
+                    }, ensure_ascii=False) + "\n")
         return eff
     except Exception:
         return ""
