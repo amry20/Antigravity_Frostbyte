@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ class DebateConfig:
     no_progress_window: int = 5
     max_steps: int = 12
     provider_failure_fuse: int = 3
+    step_lease_ttl_sec: float = 240.0
 
 
 def debate_config_from_env() -> DebateConfig:
@@ -44,6 +46,7 @@ def debate_config_from_env() -> DebateConfig:
         budget_chars=_i("FROSTBYTE_DEBATE_BUDGET_CHARS", 400000),
         budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 40),
         no_progress_window=_i("FROSTBYTE_DEBATE_NO_PROGRESS_WINDOW", 5),
+        step_lease_ttl_sec=_f("FROSTBYTE_DEBATE_STEP_LEASE_TTL", 240.0),
     )
 
 
@@ -238,6 +241,7 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
         '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],"confidence":0.8}.\n'
         "Every substantive turn (propose/revise/counter/reject/accept) MUST include at least 5 concrete what_if_risks scenarios (edge cases, failures, timeouts, concurrency, or regressions).\n"
+        '"plan_hash" must be a short stable plan ID (e.g. "collab-report-v1"), kept identical across turns about the same plan; never use placeholders like "n/a".\n'
         "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
         "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
@@ -352,46 +356,57 @@ def step_debate(
     collab_blackboard.update_blackboard(session_key, {"debate_budget": budget}, base_dir=base_dir)
     board["debate_budget"] = budget
 
-    fuse = check_debate_fuses(board, cfg)
-    if fuse:
-        return collab_blackboard.update_blackboard(
-            session_key,
-            {"debate_status": fuse, "debate_outcome_reason": fuse},
-            base_dir=base_dir,
-        )
+    # Mutual exclusion: concurrent jobs (initial plan dispatch + renegotiation)
+    # must not schedule duplicate provider turns for the same session.
+    holder = uuid.uuid4().hex
+    if not collab_blackboard.try_acquire_debate_step_lease(
+        session_key, holder, ttl_sec=cfg.step_lease_ttl_sec, base_dir=base_dir
+    ):
+        board["debate_step_skipped"] = "lease_held"
+        return board
+    try:
+        fuse = check_debate_fuses(board, cfg)
+        if fuse:
+            return collab_blackboard.update_blackboard(
+                session_key,
+                {"debate_status": fuse, "debate_outcome_reason": fuse},
+                base_dir=base_dir,
+            )
 
-    chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
-    if chosen == "main":
-        return collab_blackboard.update_blackboard(
-            session_key,
-            {"debate_status": "waiting_main", "debate_waiting_for": "main"},
-            base_dir=base_dir,
-        )
-    provider = providers.get(chosen)
-    if provider is None:
-        return collab_blackboard.update_blackboard(
-            session_key,
-            {"debate_last_error": f"no_provider:{chosen}", "debate_status": "waiting_provider", "debate_waiting_for": chosen},
-            base_dir=base_dir,
-        )
-    prompt = build_debate_prompt(board, chosen)
-    result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
-    if not getattr(result, "ok", False) or not getattr(result, "turn", None):
-        err = str(getattr(result, "error", "") or "provider_error")
-        turn = _abstain_turn(board, chosen, err)
-    else:
-        turn = result.turn
-        if not turn.get("plan_hash"):
-            turn["plan_hash"] = str(board.get("plan_hash") or "")
-    board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
-    fuse = check_debate_fuses(board, cfg)
-    if fuse:
-        board = collab_blackboard.update_blackboard(
-            session_key,
-            {"debate_status": fuse, "debate_outcome_reason": fuse},
-            base_dir=base_dir,
-        )
-    return board
+        chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
+        if chosen == "main":
+            return collab_blackboard.update_blackboard(
+                session_key,
+                {"debate_status": "waiting_main", "debate_waiting_for": "main"},
+                base_dir=base_dir,
+            )
+        provider = providers.get(chosen)
+        if provider is None:
+            return collab_blackboard.update_blackboard(
+                session_key,
+                {"debate_last_error": f"no_provider:{chosen}", "debate_status": "waiting_provider", "debate_waiting_for": chosen},
+                base_dir=base_dir,
+            )
+        prompt = build_debate_prompt(board, chosen)
+        result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+        if not getattr(result, "ok", False) or not getattr(result, "turn", None):
+            err = str(getattr(result, "error", "") or "provider_error")
+            turn = _abstain_turn(board, chosen, err)
+        else:
+            turn = result.turn
+            if not turn.get("plan_hash"):
+                turn["plan_hash"] = str(board.get("plan_hash") or "")
+        board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
+        fuse = check_debate_fuses(board, cfg)
+        if fuse:
+            board = collab_blackboard.update_blackboard(
+                session_key,
+                {"debate_status": fuse, "debate_outcome_reason": fuse},
+                base_dir=base_dir,
+            )
+        return board
+    finally:
+        collab_blackboard.release_debate_step_lease(session_key, holder, base_dir=base_dir)
 
 
 def run_debate_loop(
@@ -408,6 +423,9 @@ def run_debate_loop(
     board = collab_blackboard.load_blackboard(session_key, base_dir=base_dir)
     for _ in range(steps):
         board = step_debate(session_key, providers=providers, config=cfg, base_dir=base_dir)
+        if str(board.get("debate_step_skipped") or "") == "lease_held":
+            # Another process owns the debate for this session; do not spin.
+            break
         status = str(board.get("debate_status") or "")
         if status in ("converged", "waiting_main", "deadlocked", "no_progress", "budget_exhausted", "escalated"):
             break

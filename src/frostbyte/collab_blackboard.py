@@ -303,6 +303,57 @@ def update_blackboard(
         return merged
 
 
+def try_acquire_debate_step_lease(
+    session_key: str,
+    holder: str,
+    *,
+    ttl_sec: float = 240.0,
+    base_dir: Path | str | None = None,
+) -> bool:
+    """Atomically claim the debate-step lease for this session (under board lock).
+
+    Prevents concurrent run_debate_loop instances (e.g. initial plan dispatch +
+    executor-objection renegotiation) from scheduling duplicate provider turns.
+    A lease held by another holder blocks acquisition until it expires; the same
+    holder may renew. Expired leases are reclaimable so a crashed worker does not
+    wedge the session.
+    """
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    now = time.time()
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        lease = merged.get("debate_step_lease") if isinstance(merged.get("debate_step_lease"), dict) else {}
+        try:
+            expires = float(lease.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        if expires > now and str(lease.get("holder") or "") != str(holder):
+            return False
+        merged["debate_step_lease"] = {"holder": str(holder), "expires_at": now + max(5.0, float(ttl_sec))}
+        merged["updated_at"] = now
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return True
+
+
+def release_debate_step_lease(session_key: str, holder: str, *, base_dir: Path | str | None = None) -> None:
+    """Release the debate-step lease iff it is still held by `holder`."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        lease = merged.get("debate_step_lease") if isinstance(merged.get("debate_step_lease"), dict) else {}
+        if str(lease.get("holder") or "") != str(holder):
+            return
+        merged["debate_step_lease"] = {}
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+
+
 def append_recent_turn(
     session_key: str,
     *,
@@ -736,6 +787,17 @@ def _normalize_debate_actor(raw: Any) -> str:
     """Map role-echo aliases (e.g. 'web_relay_proposer', 'reviewer') to canonical actors."""
     a = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     return _DEBATE_ACTOR_ALIASES.get(a, a)
+
+
+_DEBATE_PLAN_HASH_PLACEHOLDERS = frozenset({"", "n/a", "na", "none", "null", "unknown", "tbd", "...", "-", "?"})
+
+
+def _normalize_plan_hash(raw: Any) -> str:
+    """Treat placeholder plan hashes ('n/a', 'none', ...) as missing."""
+    h = str(raw or "").strip()
+    if h.lower() in _DEBATE_PLAN_HASH_PLACEHOLDERS:
+        return ""
+    return h[:128]
 
 
 def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
@@ -1183,6 +1245,18 @@ def record_debate_turn(
         update_blackboard(sid, {"debate_last_error": "turn_oversize"}, base_dir=base_dir)
         return load_blackboard(sid, base_dir=base_dir)
     norm = normalize_debate_turn(raw)
+    # Placeholder plan hashes ("n/a") disable plan-change vote resets; derive a
+    # deterministic content-based ID for propose/revise turns that lack a real one.
+    norm["plan_hash"] = _normalize_plan_hash(norm.get("plan_hash"))
+    if not norm["plan_hash"] and norm["stance"] in ("propose", "revise"):
+        import hashlib
+
+        basis = json.dumps(
+            {"summary": norm.get("summary") or "", "changes": norm.get("proposed_changes") or []},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        norm["plan_hash"] = "plan-" + hashlib.sha256(basis.encode("utf-8", errors="replace")).hexdigest()[:10]
     cdir = resolve_collab_dir(base_dir)
     bpath, lpath = _board_paths(sid, cdir)
     tpath = _debate_transcript_path(sid, base_dir)
@@ -1222,24 +1296,36 @@ def record_debate_turn(
                     o["response_rationale"] = str(resp.get("rationale") or "")[:DEBATE_MAX_FIELD_CHARS]
                     o["resolved_by"] = actor
         # Add new objections with auto IDs.
+        def _next_free_obj_id() -> str:
+            n = len(obs) + 1
+            while any(str(o.get("id") or "") == f"obj-{n:03d}" for o in obs):
+                n += 1
+            return f"obj-{n:03d}"
+
         for ob in norm.get("objections") or []:
             oid = str(ob.get("id") or "").strip()
             if not oid:
-                oid = f"obj-{len(obs) + 1:03d}"
+                oid = _next_free_obj_id()
                 ob["id"] = oid
-            if any(str(o.get("id") or "") == oid for o in obs):
-                for o in obs:
-                    if str(o.get("id") or "") == oid:
-                        o.update(
-                            {
-                                "severity": ob.get("severity") or o.get("severity") or "major",
-                                "claim": ob.get("claim") or o.get("claim") or "",
-                                "evidence_ref": ob.get("evidence_ref") or o.get("evidence_ref") or "",
-                                "requested_change": ob.get("requested_change") or o.get("requested_change") or "",
-                                "status": o.get("status") or "open",
-                                "raised_by": actor,
-                            }
-                        )
+            existing = next((o for o in obs if str(o.get("id") or "") == oid), None)
+            if existing is not None and str(existing.get("raised_by") or "").strip().lower() != actor:
+                # A different actor reusing an existing ID is raising a NEW claim;
+                # allocate a fresh ID instead of overwriting the original objection
+                # (which would silently drop its severity/authorship).
+                oid = _next_free_obj_id()
+                ob["id"] = oid
+                existing = None
+            if existing is not None:
+                existing.update(
+                    {
+                        "severity": ob.get("severity") or existing.get("severity") or "major",
+                        "claim": ob.get("claim") or existing.get("claim") or "",
+                        "evidence_ref": ob.get("evidence_ref") or existing.get("evidence_ref") or "",
+                        "requested_change": ob.get("requested_change") or existing.get("requested_change") or "",
+                        "status": existing.get("status") or "open",
+                        "raised_by": actor,
+                    }
+                )
             else:
                 obs.append(
                     {
@@ -1256,7 +1342,7 @@ def record_debate_turn(
         # Apply plan_hash / votes mapped from stance.
         plan_hash = norm.get("plan_hash") or ""
         if plan_hash:
-            old_h = str(b.get("plan_hash") or "").strip()
+            old_h = _normalize_plan_hash(b.get("plan_hash"))
             if old_h and old_h != plan_hash:
                 b["helper_plan_vote"] = "pending"
                 b["reviewer_plan_vote"] = "pending"
