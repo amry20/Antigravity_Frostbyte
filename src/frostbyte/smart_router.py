@@ -2574,6 +2574,22 @@ def has_open_debate_blockers(board: dict[str, Any] | None) -> bool:
     return False
 
 
+def is_post_fix_review_running(board: dict[str, Any] | None) -> bool:
+    """True when the session board shows a Stage-2 post-fix review job currently running.
+
+    Advisory mid-task checks must yield the persistent relay to it (skip, not queue).
+    """
+    if not isinstance(board, dict):
+        return False
+    pwt = board.get("pending_web_task")
+    if not isinstance(pwt, dict):
+        return False
+    return (
+        str(pwt.get("purpose") or "").strip() == "post_fix_review"
+        and str(pwt.get("status") or "").strip() == "running"
+    )
+
+
 def pack_collab_brief(
     *,
     session_key: str,
@@ -2824,6 +2840,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             timeout=timeout_s,
             collab_managed=bool(job.get("collab_managed", False)),
             base_dir=relay_dir,
+            purpose=purpose,
         )
         task_id = str(task.get("task_id") or "")
     root_task_id = task_id
@@ -2992,6 +3009,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 parent_response_id=resp_id,
                 timeout=timeout_s,
                 base_dir=relay_dir,
+                purpose=purpose,
             )
             task_id_next = str(t_next.get("task_id") or "")
             collab_blackboard.set_pending_web_task(
@@ -3181,6 +3199,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                         parent_response_id=resp_id,
                         timeout=timeout_s,
                         base_dir=relay_dir,
+                        purpose=purpose,
                     )
                     t_rev_id = str(t_rev.get("task_id") or "")
                     if t_rev_id:

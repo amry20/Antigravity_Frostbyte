@@ -1334,6 +1334,7 @@ def create_task(
     collab_managed: bool = False,
     account_id: str | None = None,
     base_dir: Path | str | None = None,
+    purpose: str = "",
 ) -> dict[str, Any]:
     tid = validate_task_id(task_id) if task_id else new_task_id()
     tpath, lpath = _task_paths(tid, base_dir)
@@ -1367,6 +1368,7 @@ def create_task(
         "timed_out": False,
         "cancelled": False,
         "elapsed": 0.0,
+        "purpose": str(purpose or ""),
     }
     with file_flock(lpath):
         _write_json_unlocked(tpath, record)

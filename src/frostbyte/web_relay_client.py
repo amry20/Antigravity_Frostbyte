@@ -2141,6 +2141,14 @@ def _acquire_thread_rlock(lock: threading.RLock, *, timeout_sec: float, label: s
         lock.release()
 
 
+_RELAY_LOCK_DEFAULT_WAIT = 25.0
+# Stage-2 post-fix review outranks advisory mid-checks that share the same
+# persistent relay: it may block much longer for the turn lock and retries
+# once before surfacing relay_lock_busy.
+_RELAY_LOCK_PRIORITY_WAIT_SEC = {"post_fix_review": 75.0}
+_RELAY_LOCK_PRIORITY_RETRIES = {"post_fix_review": 1}
+
+
 def _get_relay_lock(relay_id: str, base_dir: Path | str | None, *, timeout_sec: float = 120.0) -> Any:
     rid = str(relay_id or "").strip()
     if not rid:
@@ -2228,6 +2236,7 @@ def stream_gemini_turn(
     max_turns: int | None = None,
     max_chars: int | None = None,
     cdp_max_uses: int | None = None,
+    purpose: str = "",
     _allow_canned_fallback: bool = True,
     _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
@@ -2251,40 +2260,58 @@ def stream_gemini_turn(
             max_uses=cdp_max_uses,
             timeout=timeout,
         )
-    rem_for_lock = max(1.0, deadline - time.monotonic())
-    lock_wait = min(25.0, max(5.0, float(timeout) * 0.35), rem_for_lock)
-    try:
-        with _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait):
-            return _stream_gemini_turn_unlocked(
-                prompt=prompt,
-                state=state,
-                cookie_str=cookie_str,
-                model=model,
-                mode_id=mode_id,
-                effort=effort,
-                conversation_id=conversation_id,
-                parent_request_id=parent_request_id,
-                parent_response_id=parent_response_id,
-                relay_id=relay_id,
-                dm=dm,
-                timeout=timeout,
-                allow_unauth=allow_unauth,
-                on_frame=on_frame,
-                cancel_event=cancel_event,
-                account_id=account_id,
-                base_dir=base_dir,
-                workspace_path=workspace_path,
-                max_turns=max_turns,
-                max_chars=max_chars,
-                cdp_max_uses=cdp_max_uses,
-                _allow_canned_fallback=_allow_canned_fallback,
-                _force_cdp_check=_force_cdp_check,
-                _pre_cdp_checked=should_precheck_cdp,
-                _allow_cdp_recovery=should_precheck_cdp,
-                _deadline=deadline,
-            )
-    except TimeoutError as exc:
-        raise TimeoutError(f"relay_lock_busy:{relay_id}:waited_{int(lock_wait)}s ({exc})") from exc
+    prio_key = str(purpose or "").strip()
+    prio_wait = _RELAY_LOCK_PRIORITY_WAIT_SEC.get(prio_key)
+    lock_retries = int(_RELAY_LOCK_PRIORITY_RETRIES.get(prio_key, 0)) if prio_wait else 0
+    lock_wait = 0.0
+    for attempt in range(1 + lock_retries):
+        rem_for_lock = max(1.0, deadline - time.monotonic())
+        if prio_wait:
+            lock_wait = min(float(prio_wait), rem_for_lock)
+        else:
+            lock_wait = min(_RELAY_LOCK_DEFAULT_WAIT, max(5.0, float(timeout) * 0.35), rem_for_lock)
+        entered = False
+        try:
+            lock_ctx = _get_relay_lock(relay_id, base_dir, timeout_sec=lock_wait)
+            try:
+                lock_ctx.__enter__()
+                entered = True
+                return _stream_gemini_turn_unlocked(
+                    prompt=prompt,
+                    state=state,
+                    cookie_str=cookie_str,
+                    model=model,
+                    mode_id=mode_id,
+                    effort=effort,
+                    conversation_id=conversation_id,
+                    parent_request_id=parent_request_id,
+                    parent_response_id=parent_response_id,
+                    relay_id=relay_id,
+                    dm=dm,
+                    timeout=timeout,
+                    allow_unauth=allow_unauth,
+                    on_frame=on_frame,
+                    cancel_event=cancel_event,
+                    account_id=account_id,
+                    base_dir=base_dir,
+                    workspace_path=workspace_path,
+                    max_turns=max_turns,
+                    max_chars=max_chars,
+                    cdp_max_uses=cdp_max_uses,
+                    _allow_canned_fallback=_allow_canned_fallback,
+                    _force_cdp_check=_force_cdp_check,
+                    _pre_cdp_checked=should_precheck_cdp,
+                    _allow_cdp_recovery=should_precheck_cdp,
+                    _deadline=deadline,
+                )
+            finally:
+                if entered:
+                    lock_ctx.__exit__(None, None, None)
+        except TimeoutError as exc:
+            if not entered and attempt < lock_retries and (deadline - time.monotonic()) > 6.0:
+                time.sleep(2.0)
+                continue
+            raise TimeoutError(f"relay_lock_busy:{relay_id}:waited_{int(lock_wait)}s ({exc})") from exc
 
 
 def _stream_gemini_turn_unlocked(
@@ -3000,6 +3027,7 @@ def _execute_task_worker(
     account_id: str | None = None,
     base_dir: Path | str | None,
     cancel_event: threading.Event | None = None,
+    purpose: str = "",
 ) -> None:
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
@@ -3058,6 +3086,7 @@ def _execute_task_worker(
             cancel_event=own_cancel,
             account_id=eff_acct,
             base_dir=base_dir,
+            purpose=purpose,
         )
         if own_cancel.is_set() and str(res.get("status") or "") in ("cancelled", "failed", "timed_out"):
             with _ACTIVE_TASK_CONTROLS_LOCK:
@@ -3166,6 +3195,7 @@ def start_background_turn(
     collab_managed: bool = False,
     account_id: str | None = None,
     base_dir: Path | str | None = None,
+    purpose: str = "",
 ) -> dict[str, Any]:
     """Create a persistent task record and spawn a background worker thread."""
     eff_acct = (
@@ -3208,6 +3238,7 @@ def start_background_turn(
         collab_managed=collab_managed,
         account_id=eff_acct,
         base_dir=base_dir,
+        purpose=purpose,
     )
     tid = task["task_id"]
     cancel_event = threading.Event()
@@ -3231,6 +3262,7 @@ def start_background_turn(
             "account_id": eff_acct,
             "base_dir": base_dir,
             "cancel_event": cancel_event,
+            "purpose": str(purpose or ""),
         },
         name=f"fb-web-{tid}",
         daemon=True,

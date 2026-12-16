@@ -2228,6 +2228,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         timeout=max(20, min(600, int(job.get("timeout") or (240 if str(job.get("model") or "").strip().lower() == "pro" else 120)))),
                         collab_managed=True,
                         base_dir=eff_rdir,
+                        purpose=eff_purpose,
                     )
                     task_id = str(task.get("task_id") or "")
                     job["task_id"] = task_id

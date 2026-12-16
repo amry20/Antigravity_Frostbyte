@@ -289,6 +289,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_erep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_rrep = sub.add_parser(
+        "route-report",
+        help="Summarize Web Relay auto-routing decisions, models, outcomes, and deduplication (read-only)",
+    )
+    p_rrep.add_argument(
+        "--relay-dir",
+        "--web-relay-dir",
+        dest="relay_dir",
+        default=None,
+        help="Override Web Relay persistence directory (default: %LOCALAPPDATA%\\frostbyte\\web_relay)",
+    )
+    p_rrep.add_argument(
+        "--limit",
+        type=int,
+        default=15,
+        help="Maximum recent entries to display (default: 15; aggregations scan all entries)",
+    )
+    p_rrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1071,6 +1090,20 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_epoch_report(report) + "\n")
+        return 0
+
+    if args.subcommand == "route-report":
+        from .route_report import build_route_report, format_route_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        rdir_override: Path | None = Path(args.relay_dir).expanduser() if args.relay_dir else None
+        report = build_route_report(rdir_override, limit=int(args.limit))
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_route_report(report) + "\n")
         return 0
 
     return 1

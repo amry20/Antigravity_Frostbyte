@@ -789,7 +789,25 @@ class MitmPipeline:
                             daemon=True,
                         )
                         t_hlp.start()
-                    if diff_changed and (diff_block or diff_files):
+                    if diff_changed and (diff_block or diff_files) and smart_router.is_post_fix_review_running(board):
+                        # Stage-2 review owns the persistent relay right now; the advisory
+                        # relay mid-check would only queue behind its turn lock. Skip it —
+                        # the Helper-native mid-check above still ran.
+                        try:
+                            web_relay_store.append_auto_route_log(
+                                {
+                                    "conversation_id": sid,
+                                    "route": "mid_task_check",
+                                    "reason": "skipped_post_fix_review_running",
+                                    "model": "fast",
+                                    "injected": False,
+                                    "outcome": "skipped",
+                                },
+                                base_dir=relay_dir,
+                            )
+                        except Exception:
+                            pass
+                    elif diff_changed and (diff_block or diff_files):
                         mid_prompt = smart_router.build_mid_task_check_prompt(
                             diff_block,
                             last_user_text=str(board.get("goal_summary") or ""),
