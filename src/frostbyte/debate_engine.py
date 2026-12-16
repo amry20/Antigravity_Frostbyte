@@ -114,6 +114,32 @@ def select_next_actor(
     # Open blocker/major objections -> route to the actor that needs to respond/revise.
     open_blockers = _open_blockers(board)
     if open_blockers:
+        # Capability-aware routing: the remote Reviewer cannot read local files,
+        # so blockers demanding local verification get stuck in 'partially_resolved'
+        # revise loops. After 2 stalled attempts hand the floor to Helper (native
+        # repo access); if Helper also stalls, Main arbitrates (resolve locally or
+        # explicitly accept the risk).
+        open_ids = {str(o.get("id") or "") for o in open_blockers}
+
+        def _stalled_partials(role: str) -> int:
+            n = 0
+            for item in log:
+                if not isinstance(item, dict) or str(item.get("role") or "").strip().lower() != role:
+                    continue
+                for resp in item.get("responses") or []:
+                    if (
+                        isinstance(resp, dict)
+                        and str(resp.get("objection_id") or "") in open_ids
+                        and str(resp.get("disposition") or "").strip().lower() == "partially_resolved"
+                    ):
+                        n += 1
+                        break
+            return n
+
+        if _stalled_partials("reviewer") >= 2:
+            if helper_avail and _stalled_partials("helper") < 2:
+                return "helper"
+            return "main"
         raised_by = str(open_blockers[-1].get("raised_by") or "").strip().lower()
         if raised_by == "web_relay":
             if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
@@ -229,6 +255,12 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
             "open objection ID, and either accept (with responses for every open objection) or counter/revise."
         ),
     }.get(actor, "You are a debate actor.")
+    if actor == "helper" and _open_blockers(board):
+        role_line += (
+            " Open blocker/major objections are waiting on LOCAL verification the remote Reviewer cannot perform: "
+            "read the cited file:line slices yourself and respond to EVERY open objection ID "
+            "(disposition='resolved' with verified evidence, or 'disputed' with counter-evidence)."
+        )
     return (
         f"{role_line}\n"
         "Reply ONLY with one JSON object matching schema fb.debate.turn.v1. "
@@ -329,7 +361,13 @@ def check_debate_fuses(
     # Repetition fuse: the same actor repeating the same stance for `window`
     # consecutive turns is a loop even when note text/confidence jitter keeps
     # the progress signature changing (e.g. endless helper 'verify' turns).
-    tail = [x for x in (board.get("plan_debate_log") or [])[-window:] if isinstance(x, dict)]
+    # Pure vote entries (empty stance, e.g. legacy executor plan-vote) are
+    # excluded so interleaved Main votes cannot mask a provider-turn loop.
+    tail = [
+        x
+        for x in (board.get("plan_debate_log") or [])
+        if isinstance(x, dict) and str(x.get("stance") or "").strip()
+    ][-window:]
     if len(tail) >= window:
         keys = {
             (str(x.get("role") or x.get("actor") or "").strip().lower(), str(x.get("stance") or "").strip().lower())

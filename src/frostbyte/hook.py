@@ -601,7 +601,10 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}` "
                     "(only if helper=agree, reviewer=agree, and the plan is sound; reasoning must be your own non-empty analysis and "
                     "--confidence your calibrated certainty >=0.85 — a bare agree is rejected as incomplete while a debate is active) or "
-                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round."
+                    f"`python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round. "
+                    "If the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds: "
+                    "verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
+                    "with responses[].disposition='accepted_risk' and a rationale."
                 ),
             }
         pt = board.get("pending_web_task")
@@ -681,6 +684,9 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             "(accept requires non-empty --reasoning with your own analysis, --confidence >=0.85 after verifying claims against the repo, "
             "plus --response-to for every open blocker/major objection, or it is rejected as incomplete)\n"
             f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
+            "- If the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds: "
+            "verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
+            "with responses[].disposition='accepted_risk' and a rationale.\n"
             "Never vote agree merely to open the write lock."
         )
     except Exception:
@@ -2887,6 +2893,10 @@ def handle_pre_invocation(
                 "accept also requires --response-to for every open blocker/major objection; a bare agree is rejected as incomplete and the gate stays locked)\n"
                 f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
                 "(cite file:line or test results; your counter triggers the next Web Relay round)\n"
+                "- stalled blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "
+                "do NOT loop revision rounds — verify it yourself and respond with --response-to, or explicitly accept the risk via "
+                "`python -m frostbyte.cli plan-vote --sid " + rid + " --vote agree --json '{...DebateTurn...}'` with "
+                "responses[].disposition='accepted_risk' and a rationale (accepted_risk closes the objection; a bare agree does not).\n"
             )
             _log_route(
                 route,
