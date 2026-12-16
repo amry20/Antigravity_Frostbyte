@@ -748,6 +748,7 @@ class BrowserLoginManager:
                                         self._proc = None
                                         self._port = 0
                                 _close_cdp_browser(port, proc)
+                                _write_cdp_state(0, "", base_dir)
                                 return
 
                 cancel_ev.wait(1.5)
@@ -765,6 +766,7 @@ class BrowserLoginManager:
                         self._proc = None
                         self._port = 0
                 _close_cdp_browser(port, proc)
+                _write_cdp_state(0, "", base_dir)
         except Exception as exc:
             with self._lock:
                 if self._cancel_event is cancel_ev and self._state.get("active"):
@@ -1001,22 +1003,21 @@ def start_web_relay_keepalive_thread(
                         email = str(res.get("account_email") or "").strip()
                         who = f" ({email})" if email else ""
                         _emit(f"[ok] Web Relay session active via {method}{who}")
-                    # Cookie-valid is NOT sufficient: relay turns stream through a LIVE
-                    # CDP browser. If nobody answers /json/version on the port (browser
-                    # window closed / killed / squatted by a non-DevTools listener),
-                    # take the same path as the dashboard "Login via Browser (CDP)"
-                    # button: launch the relay-profile browser (no interaction needed
-                    # while the profile session is valid).
+                    # The relay transport is pure HTTP (batchexecute) and needs NO
+                    # live browser; the login flow intentionally CLOSES its browser
+                    # after capturing cookies. So do not treat a dead CDP port as a
+                    # fault (that caused launch/close churn). Refresh via the browser
+                    # only when the stored cookie is actually stale.
                     if auto_cdp_login:
                         try:
-                            live_port = get_active_cdp_port(base_dir)
-                            if not live_port and not probe_cdp_endpoint().get("reachable"):
-                                _emit("[warn] CDP port dark despite valid cookie; launching relay browser (browser-login path).")
+                            ck_age = time.time() - web_relay_store.cookie_file_path(base_dir).stat().st_mtime
+                            if ck_age > max(300.0, float(os.environ.get("FROSTBYTE_CDP_COOKIE_MAX_AGE_SEC", "1200"))):
+                                _emit(f"[info] Relay cookie stale ({int(ck_age)}s); refreshing via CDP browser.")
                                 launch = start_browser_login(if_idle=True, base_dir=base_dir)
                                 if isinstance(launch, dict) and str(launch.get("status") or "") in ("failed", "error"):
-                                    _emit(f"[warn] Relay browser launch failed: {launch.get('error') or launch}")
+                                    _emit(f"[warn] Relay browser refresh launch failed: {launch.get('error') or launch}")
                         except Exception as exc:
-                            _emit(f"[warn] Relay browser autolaunch error: {exc}")
+                            _emit(f"[warn] Relay browser refresh error: {exc}")
                 elif method == "cdp_interactive":
                     _emit("[info] Gemini Web session expired; opened CDP browser login window.")
                 elif first_run and method == "no_browser":
