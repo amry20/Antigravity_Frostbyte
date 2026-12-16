@@ -351,3 +351,79 @@ def test_stalled_stream_without_answer_is_retried(
     assert res["ok"] is True
     assert res["summary"]["display_text"] == "Recovered from stall"
     assert len(calls) == 2
+
+
+def test_auth_headers_build_sapisidhash() -> None:
+    import hashlib
+    import re as _re
+    import time as _time
+
+    headers = web_relay_client._auth_headers(
+        "__Secure-1PSID=x; SAPISID=abc123", authuser="0", origin="https://gemini.google.com"
+    )
+    assert len(headers) == 1
+    assert headers[0].startswith("Authorization: SAPISIDHASH ")
+    token = headers[0].split(" ", 2)[2]
+    ts, _, digest = token.partition("_")
+    assert _re.fullmatch(r"\d{10}", ts)
+    expected = hashlib.sha1(f"{ts} abc123 https://gemini.google.com".encode("utf-8")).hexdigest()
+    assert digest == expected
+    assert _time.time() - int(ts) < 60
+
+    # Secondary login slot adds X-Goog-AuthUser; the default slot does not.
+    slot2 = web_relay_client._auth_headers("SAPISID=abc123", authuser="2", origin="https://gemini.google.com")
+    assert any(h == "X-Goog-AuthUser: 2" for h in slot2)
+    assert any(h.startswith("Authorization: SAPISIDHASH") for h in slot2)
+
+
+def test_stream_generate_request_sends_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=deadbeefcafe", base_dir=tmp_path)
+    web_relay_store.save_state(
+        {
+            "logged_in": True,
+            "bl": "boq_1",
+            "f_sid": "sid_1",
+            "snlm0e": "at_1",
+            "authuser": "0",
+            "account_locale": "en",
+            "rpc_prefix": "/_/BardChatUi",
+            "available_models": [{"id": "m_auto", "name": "Auto", "mode_category": "MODE_CATEGORY_AUTO"}],
+        },
+        base_dir=tmp_path,
+    )
+    seen: list[list[str]] = []
+
+    def _fake_sg(*, url: str, headers: list[str], body: str, **kwargs: Any):
+        seen.append(headers)
+        return "200", "ok", [{"text": "authorized answer"}], False, "", False
+
+    monkeypatch.setattr(web_relay_client, "_stream_generate_http_callback", _fake_sg)
+    monkeypatch.setattr(web_relay_client, "summarize_graphql_items", _summary_from)
+
+    res = web_relay_client.stream_gemini_turn(prompt="hello", model="auto", base_dir=tmp_path)
+    assert res["ok"] is True
+    auth = [h for h in seen[0] if h.lower().startswith("authorization:")]
+    assert auth and auth[0].startswith("Authorization: SAPISIDHASH ")
+
+
+def test_summarize_keeps_the_longest_frame_text() -> None:
+    def _frame(text: str) -> dict[str, Any]:
+        return {
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "conversationId": "c1",
+                    "turn": {
+                        "response": {
+                            "selectedResponseId": "r1",
+                            "modelResponses": [{"responseId": "r1", "markdownResponse": text}],
+                        }
+                    },
+                }
+            }
+        }
+
+    summary = web_relay_client.summarize_graphql_items(
+        [_frame("this is the complete and longer answer"), _frame("brief")]
+    )
+    assert summary["text"] == "this is the complete and longer answer"

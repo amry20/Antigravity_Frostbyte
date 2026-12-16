@@ -323,6 +323,26 @@ def compute_sapisidhash(cookies: dict[str, str], origin: str = "") -> str:
     return " ".join(parts)
 
 
+def _auth_headers(cookie_str: str, authuser: str = "", origin: str = "") -> list[str]:
+    """Google same-origin auth headers for the StreamGenerate/batchexecute XHR.
+
+    The web UI authenticates these calls with an ``Authorization: SAPISIDHASH``
+    header derived from the SAPISID cookie (plus ``X-Goog-AuthUser`` for a
+    secondary login slot). Sending it makes the relay request look like the
+    browser's own XHR instead of an unauthenticated cookie replay.
+    """
+    out: list[str] = []
+    cookies = cookie_to_dict(cookie_str or "")
+    if cookies:
+        auth = compute_sapisidhash(cookies, origin or _get_origin())
+        if auth:
+            out.append(f"Authorization: {auth}")
+    au = str(authuser or "").strip()
+    if au.isdigit() and au != "0":
+        out.append(f"X-Goog-AuthUser: {au}")
+    return out
+
+
 def encode_varint(n: int) -> bytes:
     if n < 0:
         n &= (1 << 64) - 1
@@ -531,6 +551,7 @@ def call_batchexecute(
     snlm0e: str = "",
     rpc_prefix: str = DEFAULT_RPC_PREFIX,
     source_path: str = "/app",
+    authuser: str = "",
     timeout: int = 25,
 ) -> tuple[str, list[Any]]:
     ep = build_rpc_endpoints(rpc_prefix)["batchexecute_url"]
@@ -559,6 +580,7 @@ def call_batchexecute(
     ]
     if cookie_str:
         headers.append(f"Cookie: {cookie_str}")
+    headers.extend(_auth_headers(cookie_str, authuser))
     status, _, raw_resp = run_curl_request(
         url=url,
         method="POST",
@@ -1513,7 +1535,9 @@ def summarize_graphql_items(items: list[dict[str, Any]]) -> dict[str, Any]:
         for s in snap["status_updates"]:
             if s not in summary["status_updates"]:
                 summary["status_updates"].append(s)
-        if snap["text"]:
+        if snap["text"] and len(snap["text"]) > len(summary["text"]):
+            # Frames carry cumulative candidate snapshots; the longest one is the
+            # most complete answer (a trailing short status frame must not win).
             summary["text"] = snap["text"]
         for err in snap["errors"]:
             if err not in summary["errors"]:
@@ -2799,6 +2823,7 @@ def _stream_gemini_turn_unlocked(
             ]
             if eff_cookie:
                 hdrs.append(f"Cookie: {eff_cookie}")
+            hdrs.extend(_auth_headers(eff_cookie, str(local_state.get("authuser") or "")))
             return hdrs
 
         gql_cap = min(_rem_timeout(), max(10, min(18, int(timeout) // 4)))
@@ -2914,6 +2939,7 @@ def _stream_gemini_turn_unlocked(
             ]
             if eff_cookie:
                 sg_hdrs.append(f"Cookie: {eff_cookie}")
+            sg_hdrs.extend(_auth_headers(eff_cookie, str(st_cur.get("authuser") or "")))
             if mode_id_val:
                 hdr_val = build_stream_model_header(
                     model_id=mode_id_val,
