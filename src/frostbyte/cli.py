@@ -244,6 +244,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rdoc.add_argument("--stale-lock-seconds", type=float, default=180.0, help="Seconds before a held lock is marked stale (default: 180.0)")
     p_rdoc.add_argument("--stale-task-seconds", type=float, default=900.0, help="Seconds before an orphaned running task is flagged (default: 900.0)")
 
+    p_crep = sub.add_parser("collab-report", help="Summarize health of recent collaboration sessions (read-only)")
+    p_crep.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to show (default: 10)")
+    p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_crep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+
     return parser
 
 
@@ -978,6 +983,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_relay_doctor_report(report) + "\n")
         return int(report.get("exit_code", 1))
+
+    if args.subcommand == "collab-report":
+        from .collab_report import build_collab_report, format_collab_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        cdir: Path | None = Path(args.collab_dir).expanduser() if args.collab_dir else None
+        report = build_collab_report(base_dir=cdir, limit=int(args.limit))
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_collab_report(report) + "\n")
+        return 0
 
     return 1
 
