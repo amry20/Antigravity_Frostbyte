@@ -269,12 +269,17 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
     debate_ctx = collab_blackboard.format_plan_debate_log(board)
     packet = collab_blackboard.format_debate_packet(board)
+    repo_map = str(board.get("debate_repo_map") or "").strip()
     if actor == "web_relay":
         open_blockers = _open_blockers(board)
         if not log and str(board.get("plan_consensus") or "none") in ("none", ""):
             web_role_line = (
                 "You are the Web Relay PROPOSER. Produce a concrete initial plan with proposed_changes, "
-                "assumptions, trade-offs, and verification.commands/expected using stance='propose'."
+                "assumptions, trade-offs, and verification.commands/expected using stance='propose'. "
+                "Grounded-first: locate the relevant modules in the Repo Map below; if a core claim concerns a file "
+                "you have not seen a slice of yet, spend need_context reads on it BEFORE proposing (budget is limited "
+                "but this is exactly what it is for). Every core claim must cite file:line evidence you actually saw; "
+                "anything else goes in unverified_claims — never assert schema/field/file facts from memory."
             )
         elif open_blockers:
             web_role_line = (
@@ -344,7 +349,8 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
-        f"Current Plan:\n{plan_text}\n\n"
+        + (f"\nRepo Map (module -> top-level symbols; cite these real paths, do not invent files):\n{repo_map}\n" if repo_map else "")
+        + f"\nCurrent Plan:\n{plan_text}\n\n"
         f"{packet}\n\n"
         f"{_debate_quality_feedback(board)}"
         f"Recent Debate Log:\n{debate_ctx}\n"
@@ -494,21 +500,72 @@ def _goal_keywords(goal: str) -> list[str]:
     return out[:6]
 
 
+def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000) -> str:
+    """Deterministic module -> top-level symbols outline, built once per debate.
+
+    Gives remote actors (Web Relay has no filesystem) the repo structure for
+    free: first-pass proposals hit real files instead of burning need_context
+    hops on guesses. AST parse, no LLM, capped output.
+    """
+    import ast
+
+    if not workspace.is_dir():
+        return ""
+    lines: list[str] = []
+    total = 0
+    count = 0
+    try:
+        files = sorted(workspace.glob("src/**/*.py"))
+    except OSError:
+        return ""
+    for p in files:
+        if count >= max_files:
+            lines.append(f"... ({len(files) - count} more modules)")
+            break
+        try:
+            rel = p.relative_to(workspace).as_posix()
+        except ValueError:
+            continue
+        try:
+            text = p.read_bytes()[:260_000].decode("utf-8", errors="replace")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        syms: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                syms.append(f"{node.name}@L{node.lineno}")
+            elif isinstance(node, ast.ClassDef):
+                syms.append(f"{node.name}@L{node.lineno}")
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id.isupper():
+                        syms.append(f"{tgt.id}@L{node.lineno}")
+        n_lines = text.count("\n") + 1
+        entry = f"{rel} ({n_lines}L): " + ", ".join(syms[:14]) + (" ..." if len(syms) > 14 else "")
+        if total + len(entry) > max_chars:
+            lines.append("... (map truncated)")
+            break
+        lines.append(entry)
+        total += len(entry) + 1
+        count += 1
+    return "\n".join(lines)
+
+
 def _maybe_prefetch_goal_context(
     session_key: str, board: dict[str, Any], cfg: "DebateConfig", *, base_dir: Path | str | None = None
 ) -> dict[str, Any]:
-    """Zero-hop grounding: seed the first proposal with 1-2 goal-derived slices.
+    """Zero-hop grounding: seed the first proposal with a repo map + goal slices.
 
     Round 1 of every debate used to burn a full need_context hop because the
     packet started empty. This resolves goal keywords to candidate workspace
     files (filename/path match), slices their heads, and stores them as shared
     slices — charged against the same context budget, at most once per debate.
+    Also builds the deterministic repo map (free, local AST) so first-pass
+    proposals reference real files instead of guessing.
     """
     try:
         if board.get("plan_debate_log"):
-            return board
-        ctx_budget = dict(board.get("debate_context_budget") or {})
-        if int(ctx_budget.get("slices_used") or 0) > 0:
             return board
         ws_raw = str(board.get("workspace_cwd") or "").strip()
         if not ws_raw:
@@ -516,8 +573,20 @@ def _maybe_prefetch_goal_context(
         workspace = Path(ws_raw)
         if not workspace.is_dir():
             return board
+        patch: dict[str, Any] = {}
+        if not str(board.get("debate_repo_map") or "").strip():
+            repo_map = build_repo_map(workspace)
+            if repo_map:
+                patch["debate_repo_map"] = repo_map
+        ctx_budget = dict(board.get("debate_context_budget") or {})
+        if int(ctx_budget.get("slices_used") or 0) > 0:
+            if patch:
+                board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
+            return board
         kws = _goal_keywords(str(board.get("goal_summary") or board.get("primary_goal") or ""))
         if not kws:
+            if patch:
+                board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
             return board
         from . import smart_router
 
@@ -552,19 +621,20 @@ def _maybe_prefetch_goal_context(
             shared.append({"ref": label, "content": str(snippet)[:900]})
             fetched += 1
         if not fetched:
+            if patch:
+                board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
             return board
         ctx_budget["slices_used"] = int(ctx_budget.get("slices_used") or 0) + fetched
         ctx_budget["chars_used"] = int(ctx_budget.get("chars_used") or 0) + sum(
             len(str(s.get("content") or "")) for s in shared[-fetched:]
         )
-        board = collab_blackboard.update_blackboard(
-            session_key,
+        patch.update(
             {
                 "debate_context_budget": ctx_budget,
                 "debate_shared_slices": shared[-6:],
-            },
-            base_dir=base_dir,
+            }
         )
+        board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
         return board
     except Exception:
         return board
@@ -722,9 +792,59 @@ def step_debate(
                 {"debate_status": fuse, "debate_outcome_reason": fuse},
                 base_dir=base_dir,
             )
+        if (
+            str(board.get("debate_status") or "") in ("converged", "waiting_main")
+            and not str(board.get("debate_main_memo") or "").strip()
+        ):
+            board = _generate_main_memo(session_key, board, base_dir=base_dir)
         return board
     finally:
         collab_blackboard.release_debate_step_lease(session_key, holder, base_dir=base_dir)
+
+
+def _generate_main_memo(session_key: str, board: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """One cheap native Helper call: crystallize the debate into a handoff memo.
+
+    Content-only (never rules): the memo + focus hint are advisory text rendered
+    into the Main IDE execution brief. Any failure silently skips the memo.
+    """
+    try:
+        from . import smart_router, state_store
+
+        try:
+            mitm_dir = state_store.resolve_mitm_dir()
+        except Exception:
+            mitm_dir = None
+        if mitm_dir is None:
+            return board
+        brief = collab_blackboard.format_execution_brief(board, max_chars=1400)
+        log_txt = collab_blackboard.format_plan_debate_log(board, max_entries=6)
+        prompt = (
+            "You are the Helper writing a handoff for the Main IDE executor who did NOT follow this debate.\n"
+            f"Execution brief:\n{brief}\n\nRecent debate log:\n{log_txt}\n\n"
+            'Reply ONLY JSON {"memo":"<=320 chars: key design decisions and traps already closed by the debate",'
+            '"focus":"<=140 chars: the single most likely weak point the executor should challenge or watch during implementation, or none"}.'
+        )
+        res = smart_router.call_helper_llm_json(
+            prompt,
+            mitm_dir=mitm_dir,
+            timeout_sec=8.0,
+            helper_model=getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
+            max_tokens=512,
+            response_schema=None,
+        )
+        if not isinstance(res, dict):
+            return board
+        memo = str(res.get("memo") or "").strip()[:400]
+        focus = str(res.get("focus") or "").strip()[:180]
+        if not memo:
+            return board
+        patch: dict[str, Any] = {"debate_main_memo": memo}
+        if focus and focus.lower() != "none":
+            patch["debate_main_focus"] = focus
+        return collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
+    except Exception:
+        return board
 
 
 def run_debate_loop(

@@ -1738,6 +1738,77 @@ def load_debate_transcript(session_key: str, *, base_dir: Path | str | None = No
     return turns[-max(1, int(limit)):]
 
 
+def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> str:
+    """Compact crystallized decision for the Main IDE — replaces the full packet push.
+
+    Contains only what an executor+challenger needs: goal, pinned contract, target
+    files, verification commands, top risks, open objection IDs, vote status.
+    The full debate log stays pullable (`frostbyte.cli plan-debate-log`).
+    """
+    if not isinstance(board, dict):
+        return ""
+    lines: list[str] = []
+    goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
+    if goal:
+        lines.append(f"Goal: {goal[:160]}")
+    contract = [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    if contract:
+        lines.append("Contract (MUST match):")
+        for c in contract[:8]:
+            cname = str(c.get("name") or "").strip()[:48]
+            cval = str(c.get("value") or c.get("detail") or "").strip()[:80]
+            lines.append(f"- {cname}" + (f" = {cval}" if cval else ""))
+    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+    plan_entry: dict[str, Any] | None = None
+    for item in reversed(log):
+        if str(item.get("stance") or "") in ("propose", "revise"):
+            plan_entry = item
+            break
+    if plan_entry:
+        files = []
+        for pc in (plan_entry.get("proposed_changes") or [])[:8]:
+            if isinstance(pc, dict) and str(pc.get("file") or "").strip():
+                files.append(str(pc.get("file")).strip())
+        if files:
+            lines.append("Files: " + ", ".join(dict.fromkeys(files))[:220])
+        risks = []
+        for w in (plan_entry.get("what_if_risks") or [])[:6]:
+            if not isinstance(w, dict):
+                continue
+            sc = str(w.get("scenario") or "").strip()[:70]
+            mg = str(w.get("mitigation") or "").strip()[:60]
+            if sc:
+                risks.append(sc + (f" -> {mg}" if mg else ""))
+        if risks:
+            lines.append("Top risks: " + " | ".join(risks[:3]))
+    ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
+    cmds = [str(c).strip() for c in (ver.get("commands") or [])[:3] if str(c).strip()]
+    if cmds:
+        lines.append("Verify: " + " && ".join(cmds)[:200])
+    open_ids = [
+        str(o.get("id") or "")
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("severity") or "") in ("blocker", "major")
+        and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
+    ]
+    if open_ids:
+        lines.append(f"OPEN objections to answer: {', '.join(open_ids)}")
+    ph = str(board.get("plan_hash") or "")
+    hv = str(board.get("helper_plan_vote") or "pending")
+    rv = str(board.get("reviewer_plan_vote") or "pending")
+    ev = str(board.get("executor_plan_vote") or "pending")
+    lines.append(f"Votes: helper={hv} reviewer={rv} executor={ev} plan_hash={ph or 'n/a'}")
+    memo = str(board.get("debate_main_memo") or "").strip()
+    if memo:
+        lines.append("Helper memo: " + memo[:400])
+    focus = str(board.get("debate_main_focus") or "").strip()
+    if focus:
+        lines.append("Challenge focus: " + focus[:160])
+    out = "\n".join(lines)
+    return out[:max_chars]
+
+
 def format_debate_packet(board: dict[str, Any]) -> str:
     """Format the full Debate Packet shown to Main IDE: plan hash, open objections, evidence, budget."""
     if not isinstance(board, dict):

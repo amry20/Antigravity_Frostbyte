@@ -870,9 +870,11 @@ class AuditAnomalyFixTests(unittest.TestCase):
                     relay_base_dir=rdir,
                 )
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("FrostByte Debate Packet", msg)
+        self.assertIn("FrostByte Execution Brief", msg)
         self.assertIn("Main IDE Turn", msg)
         self.assertIn("--response-to obj-001", msg)
+        self.assertIn("OPEN objections to answer: obj-001", msg)
+        self.assertIn("plan-debate-log", msg)
 
     def test_new_plan_hash_supersedes_old_objections_and_allows_consensus(self) -> None:
         from frostbyte import collab_blackboard

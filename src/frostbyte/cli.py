@@ -138,6 +138,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote.add_argument("--confidence", type=float, default=None, help="Calibrated certainty 0.0-1.0 (>=0.85 required to converge while a debate is active)")
     p_plan_vote.add_argument("--json", dest="json_payload", default="", help="Raw DebateTurn JSON payload")
 
+    p_pdl = sub.add_parser("plan-debate-log", help="Print the full debate log + execution brief for a session (pull channel)")
+    p_pdl.add_argument("--sid", required=True, help="Collab blackboard session key")
+    p_pdl.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
+
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -699,6 +703,31 @@ def main(argv: list[str] | None = None) -> int:
         from .batch_tools import session_snapshot
 
         sys.stdout.write(session_snapshot(args.root) + "\n")
+        return 0
+
+    if args.subcommand == "plan-debate-log":
+        from . import collab_blackboard
+
+        b = collab_blackboard.load_blackboard(args.sid)
+        if getattr(args, "json_out", False):
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "session_key": b.get("session_key"),
+                        "plan_hash": b.get("plan_hash"),
+                        "debate_status": b.get("debate_status"),
+                        "plan_consensus": b.get("plan_consensus"),
+                        "brief": collab_blackboard.format_execution_brief(b),
+                        "log": b.get("plan_debate_log") or [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(collab_blackboard.format_execution_brief(b) + "\n\n")
+            sys.stdout.write(collab_blackboard.format_plan_debate_log(b, max_entries=50) + "\n")
         return 0
 
     if args.subcommand == "plan-vote":

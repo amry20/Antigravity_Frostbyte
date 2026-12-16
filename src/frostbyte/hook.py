@@ -668,6 +668,27 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         hash_arg = f" --plan-hash {ph}" if ph else ""
         packet_txt = collab_blackboard.format_debate_packet(board)
         packet_sec = f"\n{packet_txt}" if packet_txt else ""
+        # Anti-flood: the full packet is pushed only when its content changed.
+        # Repeated tool calls in the same negotiation state get a compact line
+        # pointing back to the last packet instead of re-injecting ~2k chars.
+        import hashlib
+
+        pkt_hash = hashlib.sha1(packet_txt.encode("utf-8", errors="replace")).hexdigest()[:12]
+        shown = False
+        try:
+            marker = Path(cdir) if cdir else collab_blackboard.resolve_collab_dir(None)
+            marker = marker / f"gate_shown_{sid}.hash"
+            shown = marker.exists() and marker.read_text(encoding="utf-8").strip() == pkt_hash
+        except OSError:
+            shown = False
+        if shown:
+            packet_sec = "\n(Full debate packet unchanged since the last [FrostByte Debate Packet] message — refer to it; `frostbyte plan-debate-log` re-prints it.)"
+        else:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(pkt_hash, encoding="utf-8")
+            except OSError:
+                pass
         open_ids = [
             str(o.get("id") or "")
             for o in (board.get("plan_open_objections") or [])
@@ -2992,7 +3013,23 @@ def handle_pre_invocation(
             and isinstance(_debate_board, dict)
             and str(_debate_board.get("debate_status") or "").strip().lower() == "waiting_main"
         ):
-            packet_txt = collab_blackboard.format_debate_packet(_debate_board)
+            packet_txt = collab_blackboard.format_execution_brief(_debate_board)
+            import hashlib as _hl
+
+            _pkt_h = _hl.sha1(packet_txt.encode("utf-8", errors="replace")).hexdigest()[:12]
+            try:
+                _mk = (Path(cdir) if cdir else collab_blackboard.resolve_collab_dir(None)) / f"brief_shown_{rid}.hash"
+                _shown = _mk.exists() and _mk.read_text(encoding="utf-8").strip() == _pkt_h
+            except OSError:
+                _shown = False
+            if _shown:
+                packet_txt = "(Execution brief unchanged since the last [FrostByte Execution Brief] message — refer to it.)"
+            else:
+                try:
+                    _mk.parent.mkdir(parents=True, exist_ok=True)
+                    _mk.write_text(_pkt_h, encoding="utf-8")
+                except OSError:
+                    pass
             open_ids = [
                 str(o.get("id") or "")
                 for o in (_debate_board.get("plan_open_objections") or [])
@@ -3002,7 +3039,9 @@ def handle_pre_invocation(
             ]
             resp_flags = " ".join(f"--response-to {oid}" for oid in open_ids if oid)
             msg = (
-                f"[FrostByte Debate Packet | Main IDE Turn | fb_sid={rid}]\n"
+                f"[FrostByte Execution Brief | Main IDE Turn | fb_sid={rid}]\n"
+                "You are the Main IDE actor (executor + challenger) in the Thinking Engineers debate. The full debate "
+                "log is available via `python -m frostbyte.cli plan-debate-log --sid " + rid + "` (pull it only if this brief is not enough).\n"
                 "You are the Main IDE actor in the Thinking Engineers debate. Verify claims against the local repo/tests "
                 "before answering. Do NOT edit files until plan_consensus=approved.\n"
                 f"{packet_txt}\n"
