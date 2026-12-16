@@ -292,8 +292,107 @@ def _select_next_actor_raw(
     return "main"
 
 
+def _phase_move_hint(board: dict[str, Any]) -> str:
+    """Debate Protocol v2: explicit move guidance derived from board state.
+    The arbiter stays deterministic; this only tells the actor which MOVE of
+    the conversation this turn is, and how short it must be."""
+    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+    has_plan = any(str(x.get("stance") or "") in ("propose", "revise") for x in log)
+    open_obs = [
+        o
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+    ]
+    if not has_plan:
+        return (
+            "PHASE=SKETCH: keep it short — summary <=400 chars, <=3 proposed_changes, contract entries "
+            "only for decisions already made, what_if_risks >=5 ONE-LINERS. Do NOT write the full artifact yet."
+        )
+    if open_obs:
+        ids = ", ".join(str(o.get("id") or "") for o in open_obs[:4])
+        return (
+            f"PHASE=QA: open objections [{ids}]. Address AT MOST ONE this turn (one response, fully) or raise "
+            "the single most important new objection. summary <=200 chars; do NOT restate the plan."
+        )
+    if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
+        return (
+            "PHASE=CRYSTALLIZE: no open objections — emit the FINAL full plan artifact: complete contract[], "
+            "proposed_changes, verification.commands, what_if_risks >=5 with trigger/impact/mitigation."
+        )
+    return (
+        "PHASE=SIGN-OFF: pin nothing new; accept with contract_confirmed listing EVERY pinned name; "
+        "reasoning <=2 short bullets."
+    )
+
+
+def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any]) -> str:
+    """Compact continuation turn for the persistent relay chat: only what is
+    NEW since the last delivered turn (log entries by ts, slices by ref) plus a
+    3-line schema reminder — replaces re-sending 30k+ chars every turn."""
+    last_ts = str(marker.get("last_ts") or "")
+    seen_refs = {str(r) for r in (marker.get("refs") or [])}
+    lines = [
+        f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or 'n/a')} | fb_sid={str(board.get('session_key') or '')}]",
+        "Earlier context is already in this chat — do NOT restate it and do NOT re-request slices listed as delivered.",
+    ]
+    new_entries = [
+        x
+        for x in (board.get("plan_debate_log") or [])
+        if isinstance(x, dict) and str(x.get("ts") or "") > last_ts
+    ][-6:]
+    if new_entries:
+        lines.append("New since your last turn:")
+        for it in new_entries:
+            role = str(it.get("role") or it.get("actor") or "?")
+            st = str(it.get("stance") or "vote")
+            note = str(it.get("note") or "").strip().replace("\n", " ")[:180]
+            extra = ""
+            if it.get("objections"):
+                extra += f" (raises: {', '.join(str(o.get('id')) for o in it['objections'] if isinstance(o, dict))})"
+            if it.get("responses"):
+                extra += f" (answers: {', '.join(str(r.get('objection_id')) for r in it['responses'] if isinstance(r, dict))})"
+            lines.append(f"- {role} {st}: {note}{extra}")
+    else:
+        lines.append("New since your last turn: (none — you are being re-asked; answer the pending item above.)")
+    new_slices = [
+        s
+        for s in (board.get("debate_shared_slices") or [])
+        if isinstance(s, dict) and str(s.get("ref") or "") not in seen_refs
+    ][-3:]
+    if new_slices:
+        lines.append("New slices delivered locally (ground truth):")
+        for s in new_slices:
+            lines.append(f"--- {s.get('ref')}\n{str(s.get('content') or '')[:600]}")
+    open_ids = [
+        str(o.get("id") or "")
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict)
+        and str(o.get("severity") or "") in ("blocker", "major")
+        and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+    ]
+    lines.append(_phase_move_hint(board))
+    lines.append(
+        f'REply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
+        "reasoning<=2, evidence<=3, responses per objection ID; keep every field short). "
+        + (f"Every open blocker/major needs a response before accept: {', '.join(open_ids)}" if open_ids else "")
+    )
+    return "\n".join(lines)
+
+
 def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
     """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
+    # Protocol v2: the relay chat is persistent — once the full context was
+    # delivered for the CURRENT conversation generation, later turns ship only
+    # the delta (short prompts => short generations => no timeouts).
+    if actor == "web_relay":
+        marker = board.get("debate_ctx_marker")
+        if (
+            isinstance(marker, dict)
+            and int(marker.get("gen") or -1) == int(board.get("debate_relay_gen") or 0)
+            and str(marker.get("last_ts") or "")
+        ):
+            return _build_delta_prompt(board, actor, marker)
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     plan_text = ""
     log = board.get("plan_debate_log") or []
@@ -393,6 +492,7 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         + f"\nCurrent Plan:\n{plan_text}\n\n"
         f"{packet}\n\n"
         f"{_debate_quality_feedback(board)}"
+        f"{_phase_move_hint(board)}\n"
         f"Recent Debate Log:\n{debate_ctx}\n"
     )
 
@@ -736,6 +836,69 @@ def _maybe_prefetch_goal_context(
         return board
 
 
+def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """Protocol v2 transport hygiene: track the relay conversation generation
+    and start every NEW debate on a fresh chat. Aged conversations are the
+    main cause of slow/timed-out relay turns (user's manual chats are fast
+    precisely because they are new)."""
+    prov = providers.get("web_relay") if isinstance(providers, dict) else None
+    rid = str(getattr(prov, "relay_id", "") or "").strip()
+    if not rid:
+        return board
+    try:
+        from . import web_relay_store
+
+        rdir = getattr(prov, "relay_dir", None)
+        rel = web_relay_store.load_relay(rid, rdir)
+        gen = int(rel.get("generation") or 0)
+    except Exception:
+        return board
+    patch: dict[str, Any] = {}
+    prev_gen = int(board.get("debate_relay_gen") or -1)
+    if gen != prev_gen:
+        patch["debate_relay_gen"] = gen
+        patch["debate_ctx_marker"] = {}  # new conversation: delta history invalid
+    relay_has_turn = any(
+        isinstance(x, dict) and str(x.get("role") or x.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
+        for x in (board.get("plan_debate_log") or [])
+    )
+    if not relay_has_turn and int(board.get("debate_start_gen") or -1) != gen:
+        patch["debate_start_gen"] = gen
+        try:
+            goal_txt = str(board.get("goal_summary") or board.get("primary_goal") or "")[:1200]
+            rel2 = web_relay_store.rotate_relay_session(
+                rid,
+                summary=f"[fb-debate {session_key}] A new pre-execution plan debate starts now (fresh chat by design). Goal: {goal_txt}",
+                reason="debate_start",
+                base_dir=rdir,
+            )
+            if isinstance(rel2, dict):
+                patch["debate_relay_gen"] = int(rel2.get("generation") or gen)
+        except Exception:
+            pass
+    if patch:
+        board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
+    return board
+
+
+def _mark_relay_ctx(session_key: str, board: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """Record what the relay chat now contains (ts + delivered slice refs) so
+    the next turn can ship a delta instead of the whole world."""
+    try:
+        log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+        last_ts = str(log[-1].get("ts") or "") if log else ""
+        if not last_ts:
+            return board
+        refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:8]
+        return collab_blackboard.update_blackboard(
+            session_key,
+            {"debate_ctx_marker": {"gen": int(board.get("debate_relay_gen") or 0), "last_ts": last_ts, "refs": refs}},
+            base_dir=base_dir,
+        )
+    except Exception:
+        return board
+
+
 def step_debate(
     session_key: str,
     *,
@@ -771,6 +934,7 @@ def step_debate(
 
         # Zero-hop grounding before round 1: seed shared slices from the goal.
         board = _maybe_prefetch_goal_context(session_key, board, cfg, base_dir=base_dir)
+        board = _sync_relay_chat(session_key, board, providers, base_dir=base_dir)
 
         chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
         if chosen == "helper" and _relay_degraded(list(board.get("plan_debate_log") or [])):
@@ -896,6 +1060,10 @@ def step_debate(
             if not turn.get("plan_hash"):
                 turn["plan_hash"] = str(board.get("plan_hash") or "")
         board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
+        if chosen == "web_relay" and getattr(result, "ok", False) and getattr(result, "turn", None):
+            # The relay chat now contains everything up to this turn: arm the
+            # delta mode for the next relay turn (Protocol v2).
+            board = _mark_relay_ctx(session_key, board, base_dir=base_dir)
         fuse = check_debate_fuses(board, cfg)
         if fuse:
             board = collab_blackboard.update_blackboard(

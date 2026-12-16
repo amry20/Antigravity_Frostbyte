@@ -610,6 +610,9 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 "reason": (
                     f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
                     f"(helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
+                    "STAY AUTONOMOUS: do NOT ask the user to reply/continue and do NOT idle — while the gate is closed keep "
+                    "working read-only (verify cited lines, run tests) and submit your plan-vote below; file edits unlock "
+                    "automatically once plan_consensus=approved. "
                     "Verify plan feasibility against the local repo, then run exactly one: "
                     f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}` "
                     "(only if helper=agree, reviewer=agree, and the plan is sound; reasoning must be your own non-empty analysis and "
@@ -646,10 +649,11 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 return None
         return {
             "decision": "deny",
-            "reason": (
-                "Blocked file mutation while Senior Reviewer (Web Relay) task is still in progress / awaiting NEEDS_CONTEXT. "
-                "Wait for FIX_PLAN or Helper context handoff first."
-            ),
+                "reason": (
+                    "Blocked file mutation while Senior Reviewer (Web Relay) task is still in progress / awaiting NEEDS_CONTEXT. "
+                    "STAY AUTONOMOUS: keep doing read-only verification and prepare your plan-vote; do NOT ask the user to reply. "
+                    "Wait for FIX_PLAN or Helper context handoff first."
+                ),
         }
     except Exception:
         return None
@@ -716,7 +720,8 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         return (
             f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
-            "Do NOT edit files until all three parties agree on this exact plan_hash. Verify the plan against the local repo, then run exactly one:\n"
+            "Do NOT edit files until all three parties agree on this exact plan_hash. Stay autonomous: while the gate is closed, "
+            "keep verifying read-only and submit your vote below — do NOT ask the user to reply or wait. Verify the plan against the local repo, then run exactly one:\n"
             f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}{response_args}{cc_arg}` "
             "(accept requires non-empty --reasoning with your own analysis, --confidence >=0.85 after verifying claims against the repo, "
             f"plus --response-to for every open blocker/major objection{cc_note}, or it is rejected/held)\n"
@@ -1174,10 +1179,29 @@ def _check_consecutive_tool_and_diff_circuit(
         except Exception:
             pass
 
+    # While the pre-execution gate is CLOSED a zero-diff is the DESIGNED state
+    # (writes are denied until consensus) — the no-diff breaker must not fire
+    # and must not push the model toward "report the blocker to the user".
+    gate_closed_now = False
+    if board_for_guard is not None:
+        try:
+            from . import collab_blackboard as _cb
+
+            _live_g = (
+                str(board_for_guard.get("debate_status") or "").strip().lower()
+                in _cb.DEBATE_ACTIVE_STATUSES
+                or bool(board_for_guard.get("plan_debate_log"))
+            )
+            gate_closed_now = _live_g and not _cb.is_plan_approved(board_for_guard)
+        except Exception:
+            gate_closed_now = False
+
     if is_write_tool or replayed_step or ws_path is None:
         state["no_diff_tool_turns"] = 0
         if diff_hash:
             state["last_diff_hash"] = diff_hash
+    elif gate_closed_now:
+        state["no_diff_tool_turns"] = 0
     elif not is_circuit_exempt:
         prev_hash = str(state.get("last_diff_hash") or "")
         if diff_hash and diff_hash != prev_hash:
@@ -3059,7 +3083,8 @@ def handle_pre_invocation(
                 f"[FrostByte Execution Brief | Main IDE Turn | fb_sid={rid}]\n"
                 "You are the Main IDE actor (executor + challenger) in the Thinking Engineers debate. The full debate "
                 "log is available via `python -m frostbyte.cli plan-debate-log --sid " + rid + "` (pull it only if this brief is not enough).\n"
-                "Verify claims against the local repo/tests before answering. Do NOT edit files until plan_consensus=approved.\n"
+                "Verify claims against the local repo/tests before answering. Do NOT edit files until plan_consensus=approved. "
+                "Stay autonomous: do NOT ask the user to reply/continue — verify read-only and cast your plan-vote now; edits unlock automatically on approval.\n"
                 f"{packet_txt}\n"
                 "Respond with your stance via CLI:\n"
                 f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags} {cc_flags}` "
