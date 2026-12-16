@@ -2931,17 +2931,17 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             base_dir=collab_dir,
         )
         if purpose == "hybrid_pack":
-            # hybrid_pack is Q&A/roundtable analysis, not a pre-execution write-lock gate.
+            # hybrid_pack is Q&A/roundtable analysis, not a pre-execution write-lock
+            # gate. Clear ONLY the gating fields (consensus + approved_plan_hash) so
+            # it never blocks Main's writes; PRESERVE the recorded *_plan_vote and
+            # plan_hash as the debate's output (the write gate reads
+            # approved_plan_hash, not the raw votes).
             if not (str(final_board.get("plan_hash") or "").strip() and int(final_board.get("plan_negotiation_round") or 0) > 0):
                 final_board = collab_blackboard.update_blackboard(
                     session_key,
                     {
                         "plan_consensus": "none",
                         "plan_negotiation_round": 0,
-                        "helper_plan_vote": "pending",
-                        "reviewer_plan_vote": "pending",
-                        "executor_plan_vote": "pending",
-                        "plan_hash": "",
                         "approved_plan_hash": "",
                     },
                     base_dir=collab_dir,

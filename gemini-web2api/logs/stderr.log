@@ -70,3 +70,15 @@
 2026/12/17 03:25:31 Discovered 3 account models (capacity=2)
 2026/12/17 03:25:31 Discovered 3 account models via otAQ7b
 2026/12/17 03:25:31 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:30:48 Discovered 3 account models (capacity=2)
+2026/12/17 03:30:48 Discovered 3 account models via otAQ7b
+2026/12/17 03:30:48 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:31:03 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:31:15 127.0.0.1 POST /v1/chat/completions -> 200 (11759ms)
+2026/12/17 03:31:49 127.0.0.1 POST /v1/chat/completions -> 200 (31580ms)
+2026/12/17 03:31:49 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:32:08 127.0.0.1 POST /v1/chat/completions -> 200 (18156ms)
+2026/12/17 03:32:09 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:32:47 127.0.0.1 POST /v1/chat/completions -> 200 (35097ms)
+2026/12/17 03:32:52 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 03:33:07 127.0.0.1 POST /v1/chat/completions -> 200 (15248ms)
