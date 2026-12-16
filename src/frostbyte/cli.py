@@ -342,6 +342,28 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_grep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_eaudit = sub.add_parser(
+        "edit-audit",
+        help="Summarize per-session hook tool activity (reads, edits, read-dedup collisions, consecutive failures) (read-only)",
+    )
+    p_eaudit.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_eaudit.add_argument(
+        "--session",
+        default=None,
+        help="Inspect a single session ID (default: summarize recent sessions)",
+    )
+    p_eaudit.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Maximum recent sessions to display (default: 10)",
+    )
+    p_eaudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     p_crep = sub.add_parser(
         "codex-report",
         help="Summarize persisted Codex chain state (read-only)",
@@ -1283,6 +1305,35 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_guard_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "edit-audit":
+        from .edit_audit_report import (
+            build_edit_audit_report,
+            format_edit_audit_report,
+            validate_session_query,
+        )
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        validated_session: str | None = None
+        if args.session is not None:
+            validated_session = validate_session_query(args.session)
+            if validated_session is None:
+                sys.stderr.write("error: --session must be a safe non-empty session ID\n")
+                return 2
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_edit_audit_report(
+            data_dir=ddir_override,
+            cfg=cfg,
+            session=validated_session,
+            limit=int(args.limit),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_edit_audit_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "codex-report":

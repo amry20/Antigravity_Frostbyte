@@ -82,5 +82,19 @@ class GateSidFallbackTests(unittest.TestCase):
             self.assertEqual(res.get("decision"), "deny")
 
 
+class NestedToolCallSidTests(unittest.TestCase):
+    def test_sid_from_nested_toolcall(self) -> None:
+        # u19 live shape: top-level keys are only hookEventName + toolCall
+        payload = {"hookEventName": "PreToolUse", "toolCall": {"sessionId": "b0aced28-fffa-48f5", "name": "write_file"}}
+        self.assertEqual(hook._valid_session_id(payload), "b0aced28-fffa-48f5")
+
+    def test_top_level_still_wins(self) -> None:
+        payload = {"conversationId": "top-level-id-1", "toolCall": {"sessionId": "nested-id-2222"}}
+        self.assertEqual(hook._valid_session_id(payload), "top-level-id-1")
+
+    def test_invalid_shape_empty(self) -> None:
+        self.assertEqual(hook._valid_session_id({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file"}}), "")
+
+
 if __name__ == "__main__":
     unittest.main()

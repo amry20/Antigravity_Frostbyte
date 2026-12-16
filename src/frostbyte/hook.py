@@ -167,11 +167,13 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
         eff = cands[0] if len(cands) == 1 else ""
         diag = cdir.parent / "hook_diag.jsonl"
         if not diag.exists() or time.time() - diag.stat().st_mtime > 60.0:
+            _tc = (payload or {}).get("toolCall") if isinstance((payload or {}).get("toolCall"), dict) else {}
             with diag.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "tool": tool_name,
                     "keys": sorted(str(k) for k in (payload or {}).keys())[:20],
+                    "tc_keys": sorted(str(k) for k in _tc.keys())[:20],
                 }, ensure_ascii=False) + "\n")
         return eff
     except Exception:
@@ -180,6 +182,14 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
 
 def _valid_session_id(payload: dict[str, Any]) -> str:
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+    if not conv_id:
+        # u19 diag: native PreToolUse payloads carry ids INSIDE toolCall only
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict):
+            conv_id = str(
+                tc.get("sessionId") or tc.get("session_id") or tc.get("conversationId")
+                or tc.get("conversation_id") or tc.get("chatId") or tc.get("chat_id") or ""
+            ).strip()
     return conv_id if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", conv_id) else ""
 
 
