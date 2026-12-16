@@ -355,7 +355,14 @@ def _check_cdp(*, cdp_port: int | None, timeout_sec: float) -> dict[str, Any]:
             except ValueError:
                 port = DEFAULT_CDP_PORT
         else:
-            port = DEFAULT_CDP_PORT
+            # Prefer the relay's ACTUAL live port (launcher uses ephemeral ports);
+            # 9222 is only a fallback probe target.
+            try:
+                from . import web_relay_cdp
+
+                port = int(web_relay_cdp.get_active_cdp_port() or DEFAULT_CDP_PORT)
+            except Exception:
+                port = DEFAULT_CDP_PORT
 
     probe = probe_cdp_endpoint(port=port, timeout_sec=timeout_sec)
     browser_bin = find_cdp_browser()

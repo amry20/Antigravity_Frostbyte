@@ -84,7 +84,43 @@ def _open_blockers(board: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _relay_degraded(log: list[Any]) -> bool:
+    """True when the remote Reviewer failed >=2 consecutive turns with provider
+    errors (timeout/lock/abort). A throttled or dead Gemini Web must not keep
+    burning the debate budget — the floor moves to local actors instead."""
+    streak = 0
+    for item in reversed(log):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or item.get("actor") or "").strip().lower()
+        if role not in ("reviewer", "web_relay"):
+            continue
+        stance = str(item.get("stance") or "").strip().lower()
+        note = str(item.get("note") or "")
+        if stance == "abstain" and (
+            note.startswith("provider_error") or note.startswith("relay_lock_busy")
+        ):
+            streak += 1
+        else:
+            break
+    return streak >= 2
+
+
 def select_next_actor(
+    board: dict[str, Any],
+    *,
+    available_actors: set[str] | None = None,
+) -> str:
+    """Pick the next actor; degrade to local actors while the relay is failing."""
+    choice = _select_next_actor_raw(board, available_actors=available_actors)
+    if choice == "web_relay":
+        helper_avail = available_actors is None or ("helper" in available_actors)
+        if helper_avail and _relay_degraded(list(board.get("plan_debate_log") or [])):
+            return "helper"
+    return choice
+
+
+def _select_next_actor_raw(
     board: dict[str, Any],
     *,
     available_actors: set[str] | None = None,
@@ -737,6 +773,10 @@ def step_debate(
         board = _maybe_prefetch_goal_context(session_key, board, cfg, base_dir=base_dir)
 
         chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
+        if chosen == "helper" and _relay_degraded(list(board.get("plan_debate_log") or [])):
+            collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": True}, base_dir=base_dir)
+        elif chosen == "web_relay" and board.get("debate_relay_degraded"):
+            collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": False}, base_dir=base_dir)
         if chosen == "main":
             return collab_blackboard.update_blackboard(
                 session_key,

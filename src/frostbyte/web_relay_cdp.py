@@ -181,6 +181,43 @@ def find_cdp_browser() -> tuple[str, Path] | None:
     return None
 
 
+def _cdp_state_file(base_dir: Path | str | None = None) -> Path:
+    from . import web_relay_store
+
+    return web_relay_store.resolve_web_relay_dir(base_dir) / "cdp_state.json"
+
+
+def _write_cdp_state(port: int, account_id: str, base_dir: Path | str | None = None) -> None:
+    """Persist the LIVE relay CDP port cross-process (launcher uses an ephemeral
+    port; probing a hardcoded 9222 would then always lie)."""
+    try:
+        p = _cdp_state_file(base_dir)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"port": int(port), "account_id": str(account_id or ""), "updated_at": time.time()}),
+            encoding="utf-8",
+        )
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def get_active_cdp_port(base_dir: Path | str | None = None, *, probe_timeout: float = 1.2) -> int:
+    """Return the relay browser's real, currently-serving CDP port, else 0.
+    Never trusts the file blindly — verifies /json/version on the recorded port."""
+    try:
+        raw = json.loads(_cdp_state_file(base_dir).read_text(encoding="utf-8"))
+        port = int(raw.get("port") or 0)
+    except (OSError, ValueError, TypeError):
+        return 0
+    if port <= 0:
+        return 0
+    if probe_cdp_endpoint(port, timeout_sec=probe_timeout).get("reachable"):
+        return port
+    return 0
+
+
 def _allocate_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -612,6 +649,7 @@ class BrowserLoginManager:
                 "started_at": time.time(),
                 "finished_at": 0.0,
             }
+        _write_cdp_state(port, eff_acct, base_dir)
 
         worker = threading.Thread(
             target=self._poll_loop,
@@ -971,7 +1009,8 @@ def start_web_relay_keepalive_thread(
                     # while the profile session is valid).
                     if auto_cdp_login:
                         try:
-                            if not probe_cdp_endpoint().get("reachable"):
+                            live_port = get_active_cdp_port(base_dir)
+                            if not live_port and not probe_cdp_endpoint().get("reachable"):
                                 _emit("[warn] CDP port dark despite valid cookie; launching relay browser (browser-login path).")
                                 launch = start_browser_login(if_idle=True, base_dir=base_dir)
                                 if isinstance(launch, dict) and str(launch.get("status") or "") in ("failed", "error"):
