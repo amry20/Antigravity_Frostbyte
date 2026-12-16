@@ -64,3 +64,6 @@
 2026/12/17 02:59:40 127.0.0.1 POST /v1/chat/completions -> 200 (15527ms)
 2026/12/17 03:10:23 127.0.0.1 POST /v1/chat/completions -> 200 (14736ms)
 2026/12/17 03:10:42 127.0.0.1 POST /v1/chat/completions -> 200 (18893ms)
+2026/12/17 03:11:50 Discovered 3 account models (capacity=2)
+2026/12/17 03:11:50 Discovered 3 account models via otAQ7b
+2026/12/17 03:11:50 127.0.0.1 GET / -> 200 (0ms)

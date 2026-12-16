@@ -1423,8 +1423,15 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
     for sl in board.get("debate_shared_slices") or []:
         if isinstance(sl, dict):
             ref = str(sl.get("ref") or "").replace("\\", "/").strip("/")
-            if ref:
-                shared_files.add(ref.split(":")[0].strip())
+            if not ref:
+                continue
+            # A sensitive module delivered as OUTLINE ONLY is NOT verifiable
+            # ground truth: the actor saw symbol names, not bodies. Treating it as
+            # shared lets confidence be raised to the threshold on code nobody
+            # actually read. Exclude it so such claims still block the gate.
+            if "outline only" in str(sl.get("content") or "").lower():
+                continue
+            shared_files.add(ref.split(":")[0].strip())
     for actor in ("helper", "web_relay", "main"):
         claims = unv.get(actor)
         if isinstance(claims, list) and any(
@@ -1524,6 +1531,50 @@ def _effective_plan_vote(board: dict[str, Any], role: str) -> str:
     if st in ("counter", "reject"):
         return "object"
     return v or "pending"
+
+
+def sync_plan_votes_from_stances(
+    session_key: str, *, base_dir: Path | str | None = None
+) -> dict[str, Any]:
+    """Materialize ``*_plan_vote`` (and ``plan_hash``) from the authoritative stances.
+
+    The recorded turn stances are the source of truth: an actor's
+    ``accept``/``propose``/``revise`` turn IS its affirmative vote. A stray
+    ``record_plan_vote``/park write can leave the cached ``*_plan_vote`` at
+    ``pending`` with an empty ``plan_hash`` even though the JSONL transcript and
+    ``debate_actor_stance`` show agreement. This re-derives the display fields so
+    the board reflects reality instead of only the convergence logic. It only
+    upgrades ``pending`` -> ``agree``/``object`` from a backing stance; it never
+    downgrades an explicit vote.
+    """
+    sid = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sid, base_dir)
+    with file_flock(lpath):
+        b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
+        stances = b.get("debate_actor_stance") if isinstance(b.get("debate_actor_stance"), dict) else {}
+        changed = False
+        for role, actor in (("reviewer", "web_relay"), ("helper", "helper"), ("executor", "main")):
+            cur = str(b.get(f"{role}_plan_vote") or "").strip().lower()
+            if cur and cur != "pending":
+                continue
+            st = str(stances.get(actor) or "").strip().lower()
+            if st in ("accept", "propose", "revise"):
+                b[f"{role}_plan_vote"] = "agree"
+                changed = True
+            elif st in ("counter", "reject"):
+                b[f"{role}_plan_vote"] = "object"
+                changed = True
+        if not str(b.get("plan_hash") or "").strip():
+            for item in reversed(b.get("plan_debate_log") or []):
+                if isinstance(item, dict) and str(item.get("plan_hash") or "").strip():
+                    b["plan_hash"] = str(item["plan_hash"]).strip()
+                    changed = True
+                    break
+        if changed:
+            b["updated_at"] = time.time()
+            b["updated_at_iso"] = _utc_now_iso()
+            _write_json_unlocked(bpath, b)
+        return b
 
 
 def compute_debate_convergence(board: dict[str, Any]) -> str:

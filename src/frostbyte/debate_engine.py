@@ -262,7 +262,9 @@ def _select_next_actor_raw(
     if str(board.get("reviewer_plan_vote") or "").strip().lower() == "object":
         return "web_relay"
     # One independent CHALLENGER turn after each Web Relay proposal/revision,
-    # before helper fact-check or Main sign-off (design §5.1 step 2).
+    # before helper fact-check or Main sign-off (design §5.1 step 2). Web Relay
+    # first red-teams its OWN proposal (adds objections/what_if_risks), then
+    # accepts; helper/main engage afterward. This self-challenger step is intended.
     last_entry = log[-1] if log else None
     if (
         isinstance(last_entry, dict)
@@ -783,7 +785,13 @@ def _outline_single_file(workspace: Path, target: str) -> str:
                 if isinstance(t, ast.Name) and t.id.isupper():
                     syms.append(f"{t.id}@L{node.lineno}")
     n_lines = text.count("\n") + 1
-    return f"{base} ({n_lines}L) [outline only - sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "")
+    hint = (
+        "\n(bodies hidden: sensitive module. Do NOT re-request this file. To ground your claim, "
+        "request an ACCESSIBLE file that exercises it - e.g. a test like "
+        "`NEEDS_CONTEXT: tests/test_<module>.py:start-end` that asserts the schema/behavior, or a "
+        "non-sensitive caller. Outline symbols above are real line anchors.)"
+    )
+    return f"{base} ({n_lines}L) [outline only - sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "") + hint
 
 
 def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000, goal_keywords: list[str] | None = None) -> str:
@@ -1218,7 +1226,7 @@ def step_debate(
                 if (prev_status == "waiting_main" and board.get("waiting_main_since"))
                 else time.time()
             )
-            return collab_blackboard.update_blackboard(
+            collab_blackboard.update_blackboard(
                 session_key,
                 {
                     "debate_status": "waiting_main",
@@ -1227,6 +1235,7 @@ def step_debate(
                 },
                 base_dir=base_dir,
             )
+            return collab_blackboard.sync_plan_votes_from_stances(session_key, base_dir=base_dir)
         provider = providers.get(chosen)
         if provider is None:
             return collab_blackboard.update_blackboard(
@@ -1390,6 +1399,7 @@ def step_debate(
             and not str(board.get("debate_main_memo") or "").strip()
         ):
             board = _generate_main_memo(session_key, board, base_dir=base_dir)
+        board = collab_blackboard.sync_plan_votes_from_stances(session_key, base_dir=base_dir)
         return board
     finally:
         collab_blackboard.release_debate_step_lease(session_key, holder, base_dir=base_dir)
