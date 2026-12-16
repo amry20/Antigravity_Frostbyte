@@ -666,6 +666,9 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         object_note = str(board.get("plan_objection_note") or "").strip()
         note_sec = f" Latest objection: {object_note[:240]}" if object_note else ""
         hash_arg = f" --plan-hash {ph}" if ph else ""
+        cc_names = [str(c.get("name") if isinstance(c, dict) else c).strip() for c in (board.get("debate_agreed_contract") or [])]
+        cc_arg = "".join(f" --contract-confirmed {n}" for n in cc_names[:10] if n)
+        cc_note = " and repeat --contract-confirmed for EVERY pinned contract name (accept without full contract confirmation keeps convergence held)" if cc_names and any(cc_names) else ""
         packet_txt = collab_blackboard.format_debate_packet(board)
         packet_sec = f"\n{packet_txt}" if packet_txt else ""
         # Anti-flood: the full packet is pushed only when its content changed.
@@ -701,9 +704,9 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
             "Do NOT edit files until all three parties agree on this exact plan_hash. Verify the plan against the local repo, then run exactly one:\n"
-            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}{response_args}` "
+            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}{response_args}{cc_arg}` "
             "(accept requires non-empty --reasoning with your own analysis, --confidence >=0.85 after verifying claims against the repo, "
-            "plus --response-to for every open blocker/major objection, or it is rejected as incomplete)\n"
+            f"plus --response-to for every open blocker/major objection{cc_note}, or it is rejected/held)\n"
             f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
             "- If the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds: "
             "verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
@@ -3038,18 +3041,20 @@ def handle_pre_invocation(
                 and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
             ]
             resp_flags = " ".join(f"--response-to {oid}" for oid in open_ids if oid)
+            _cc_names = [str(c.get("name") if isinstance(c, dict) else c).strip() for c in (_debate_board.get("debate_agreed_contract") or [])]
+            cc_flags = " ".join(f"--contract-confirmed {n}" for n in _cc_names[:10] if n)
             msg = (
                 f"[FrostByte Execution Brief | Main IDE Turn | fb_sid={rid}]\n"
                 "You are the Main IDE actor (executor + challenger) in the Thinking Engineers debate. The full debate "
                 "log is available via `python -m frostbyte.cli plan-debate-log --sid " + rid + "` (pull it only if this brief is not enough).\n"
-                "You are the Main IDE actor in the Thinking Engineers debate. Verify claims against the local repo/tests "
-                "before answering. Do NOT edit files until plan_consensus=approved.\n"
+                "Verify claims against the local repo/tests before answering. Do NOT edit files until plan_consensus=approved.\n"
                 f"{packet_txt}\n"
                 "Respond with your stance via CLI:\n"
-                f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags}` "
+                f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags} {cc_flags}` "
                 "(--reasoning must be your own non-empty analysis of the plan; --confidence is your calibrated certainty and must be >=0.85 "
                 "after verifying claims against the repo — the quality gate keeps the debate running while any actor is below threshold; "
-                "accept also requires --response-to for every open blocker/major objection; a bare agree is rejected as incomplete and the gate stays locked)\n"
+                "accept also requires --response-to for every open blocker/major objection and --contract-confirmed for EVERY contract name "
+                "listed in the brief; a bare agree is rejected as incomplete and the gate stays locked)\n"
                 f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
                 "(cite file:line or test results; your counter triggers the next Web Relay round)\n"
                 "- stalled blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "

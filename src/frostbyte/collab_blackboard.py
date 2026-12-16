@@ -503,6 +503,7 @@ def record_plan_vote(
     responses: list[dict[str, Any]] | None = None,
     response_to: list[str] | None = None,
     confidence: float | None = None,
+    contract_confirmed: list[str] | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically record pre-execution plan votes, append debate log, and recompute `plan_consensus`."""
@@ -655,6 +656,14 @@ def record_plan_vote(
                     if len(debate_log) > 12:
                         debate_log = debate_log[-12:]
         b["plan_debate_log"] = debate_log
+        cc = [str(x).strip() for x in (contract_confirmed or []) if str(x).strip()]
+        if cc:
+            actor_key = _ROLE_TO_ACTOR.get(str(actor_role or "").strip().lower(), str(actor_role or "").strip().lower())
+            sign = dict(b.get("debate_contract_signoffs") or {})
+            merged = [str(x) for x in (sign.get(actor_key) or [])]
+            merged.extend(n for n in cc if n not in merged)
+            sign[actor_key] = merged[:24]
+            b["debate_contract_signoffs"] = sign
         if (
             b.get("helper_plan_vote") == "agree"
             and b.get("reviewer_plan_vote") == "agree"
@@ -683,6 +692,7 @@ def record_plan_vote(
             stances = dict(b.get("debate_actor_stance") or {})
             stances[_ROLE_TO_ACTOR[eff_role]] = eff_stance_pre
             b["debate_actor_stance"] = stances
+        settle_debate_wait(b)
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         return b
@@ -1159,6 +1169,61 @@ def debate_claim_blocks_gate(claim: Any, workspace: Path | None, shared_files: f
     return True
 
 
+def settle_debate_wait(b: dict[str, Any], *, now: float | None = None) -> None:
+    """Freeze the fuse clock while the debate waits on Main IDE (mutates budget).
+
+    Main's response time is human/IDE latency and consumes zero provider
+    budget, so it must not burn the debate deadline. Entering `waiting_main`
+    stamps budget.waiting_since; leaving it credits the elapsed wait back onto
+    deadline_at. Cheap and idempotent.
+    """
+    now = time.time() if now is None else now
+    budget = b.get("debate_budget") if isinstance(b.get("debate_budget"), dict) else None
+    if budget is None:
+        return
+    st = str(b.get("debate_status") or "").strip().lower()
+    ws = budget.get("waiting_since")
+    if st == "waiting_main":
+        if not ws:
+            budget["waiting_since"] = now
+    elif ws:
+        try:
+            paused = now - float(ws)
+        except (TypeError, ValueError):
+            paused = 0.0
+        if paused > 0:
+            try:
+                base = float(budget.get("deadline_at") or 0.0)
+            except (TypeError, ValueError):
+                base = 0.0
+            if base > 0:
+                # Only extend a real deadline; never invent one (legacy boards
+                # without budget deadlines must stay unfusable by this path).
+                budget["deadline_at"] = base + paused
+        budget["waiting_since"] = None
+
+
+def effective_deadline_at(board: dict[str, Any], *, now: float | None = None) -> float:
+    """Deadline adjusted for LIVE waiting_main pause (uncommitted portion)."""
+    now = time.time() if now is None else now
+    budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
+    try:
+        deadline = float(budget.get("deadline_at") or 0.0)
+    except (TypeError, ValueError):
+        deadline = 0.0
+    if deadline <= 0:
+        # No real deadline configured: never fabricate one from the pause credit.
+        return 0.0
+    if str(board.get("debate_status") or "").strip().lower() == "waiting_main" and budget.get("waiting_since"):
+        try:
+            live = now - float(budget.get("waiting_since"))
+            if live > 0:
+                deadline += live
+        except (TypeError, ValueError):
+            pass
+    return deadline
+
+
 def apply_debate_deadline_if_expired(board: dict[str, Any], *, now: float | None = None) -> bool:
     """Fuse an idle-but-held debate once its budget deadline passes (fail-closed).
 
@@ -1171,11 +1236,8 @@ def apply_debate_deadline_if_expired(board: dict[str, Any], *, now: float | None
         return False
     if str(board.get("debate_status") or "").strip().lower() not in DEBATE_ACTIVE_STATUSES:
         return False
-    budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
-    try:
-        deadline = float(budget.get("deadline_at") or 0.0)
-    except (TypeError, ValueError):
-        deadline = 0.0
+    settle_debate_wait(board, now=now)
+    deadline = effective_deadline_at(board, now=now)
     if not deadline or now <= deadline:
         return False
     board["debate_status"] = "fused"
@@ -1710,6 +1772,7 @@ def record_debate_turn(
         elif b.get("debate_status") in ("idle", ""):
             b["debate_status"] = "running"
         b["debate_last_error"] = ""
+        settle_debate_wait(b)
         b["updated_at"] = time.time()
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)

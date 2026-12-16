@@ -405,7 +405,7 @@ def check_debate_fuses(
     """Return a fuse status token if a stop condition is met, else None."""
     now = time.time() if now is None else now
     budget = board.get("debate_budget") if isinstance(board.get("debate_budget"), dict) else {}
-    deadline = float(budget.get("deadline_at") or 0.0)
+    deadline = collab_blackboard.effective_deadline_at(board, now=now)
     if deadline and now > deadline:
         return "budget_exhausted"
     if int(budget.get("provider_calls") or 0) > int(config.budget_calls):
@@ -841,16 +841,28 @@ def _generate_main_memo(session_key: str, board: dict[str, Any], *, base_dir: Pa
             response_schema=None,
         )
         if not isinstance(res, dict):
+            try:
+                collab_blackboard.update_blackboard(session_key, {"debate_memo_error": "helper_no_json"}, base_dir=base_dir)
+            except Exception:
+                pass
             return board
         memo = str(res.get("memo") or "").strip()[:400]
         focus = str(res.get("focus") or "").strip()[:180]
         if not memo:
+            try:
+                collab_blackboard.update_blackboard(session_key, {"debate_memo_error": "helper_empty_memo"}, base_dir=base_dir)
+            except Exception:
+                pass
             return board
-        patch: dict[str, Any] = {"debate_main_memo": memo}
+        patch: dict[str, Any] = {"debate_main_memo": memo, "debate_memo_error": ""}
         if focus and focus.lower() != "none":
             patch["debate_main_focus"] = focus
         return collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
-    except Exception:
+    except Exception as exc:
+        try:
+            collab_blackboard.update_blackboard(session_key, {"debate_memo_error": type(exc).__name__[:60]}, base_dir=base_dir)
+        except Exception:
+            pass
         return board
 
 

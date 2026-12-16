@@ -136,6 +136,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote.add_argument("--reasoning", action="append", default=[], help="Reasoning bullet (repeatable)")
     p_plan_vote.add_argument("--response-to", action="append", default=[], help="Objection ID being responded to (repeatable)")
     p_plan_vote.add_argument("--confidence", type=float, default=None, help="Calibrated certainty 0.0-1.0 (>=0.85 required to converge while a debate is active)")
+    p_plan_vote.add_argument("--contract-confirmed", dest="contract_confirmed", action="append", default=[], help="Pinned contract name being signed off (repeatable; accept must confirm ALL contract items)")
     p_plan_vote.add_argument("--json", dest="json_payload", default="", help="Raw DebateTurn JSON payload")
 
     p_pdl = sub.add_parser("plan-debate-log", help="Print the full debate log + execution brief for a session (pull channel)")
@@ -794,6 +795,9 @@ def main(argv: list[str] | None = None) -> int:
         kw["actor_role"] = args.role
         if getattr(args, "confidence", None) is not None:
             kw["confidence"] = args.confidence
+        cc_list = [str(x).strip() for x in (getattr(args, "contract_confirmed", None) or []) if str(x).strip()]
+        if cc_list:
+            kw["contract_confirmed"] = cc_list
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
         reneg_relay_id = ""
