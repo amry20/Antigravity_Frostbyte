@@ -652,7 +652,8 @@ class MitmPipeline:
                 w_state.get("auto_route_policy"),
                 auto_route_enabled=w_state.get("auto_route"),
             )
-            if not w_state.get("logged_in") or policy not in ("smart", "aggressive"):
+            from . import web_relay_client as _wrc
+            if not _wrc.relay_ready_for_dispatch(w_state, relay_dir) or policy not in ("smart", "aggressive"):
                 return
 
             board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)

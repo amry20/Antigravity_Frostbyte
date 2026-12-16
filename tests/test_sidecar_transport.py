@@ -62,7 +62,7 @@ def test_sidecar_turn_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     calls: list[dict[str, Any]] = []
 
-    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
+    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
         calls.append({"url": url, "api_key": api_key, "payload": payload})
         return 200, _body("Sidecar answer")
 
@@ -88,7 +88,7 @@ def test_sidecar_turn_retries_canned_then_succeeds(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "3")
     n = {"i": 0}
 
-    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
+    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
         n["i"] += 1
         if n["i"] == 1:
             return 200, _body("I seem to be encountering an error. Can I try something else for you?")
@@ -109,7 +109,7 @@ def test_sidecar_turn_http_error_fails(tmp_path: Path, monkeypatch: pytest.Monke
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
     monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
 
-    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
+    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
         return 502, json.dumps({"error": {"message": "upstream error"}})
 
     monkeypatch.setattr(web_relay_client, "_sidecar_post", _fake_post)
@@ -129,7 +129,7 @@ def test_stream_gemini_turn_routes_to_sidecar(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(web_relay_client, "_sidecar_reachable", lambda *a, **k: True)
     web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
 
-    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
+    def _fake_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
         return 200, _body("routed via sidecar")
 
     monkeypatch.setattr(web_relay_client, "_sidecar_post", _fake_post)
@@ -217,6 +217,18 @@ def test_relay_transport_mode_default(monkeypatch: pytest.MonkeyPatch) -> None:
     assert web_relay_client._relay_transport_mode() == "sidecar"
     monkeypatch.setenv("FROSTBYTE_RELAY_TRANSPORT", "http")
     assert web_relay_client._relay_transport_mode() == "http"
+
+
+def test_relay_ready_for_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
+    assert web_relay_client.relay_ready_for_dispatch({"logged_in": True}, tmp_path) is True
+    monkeypatch.setattr(web_relay_client, "_relay_transport_mode", lambda: "sidecar")
+    monkeypatch.setattr(web_relay_client, "_sidecar_reachable", lambda *a, **k: True)
+    assert web_relay_client.relay_ready_for_dispatch({"logged_in": False}, tmp_path) is True
+    monkeypatch.setattr(web_relay_client, "_sidecar_reachable", lambda *a, **k: False)
+    assert web_relay_client.relay_ready_for_dispatch({"logged_in": False}, tmp_path) is False
+    monkeypatch.setattr(web_relay_client, "_relay_transport_mode", lambda: "auto")
+    assert web_relay_client.relay_ready_for_dispatch({"logged_in": False}, tmp_path) is False
 
 
 def test_sidecar_falls_back_to_legacy_when_unreachable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

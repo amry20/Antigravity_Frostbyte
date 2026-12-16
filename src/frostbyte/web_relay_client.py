@@ -2598,6 +2598,26 @@ def _sidecar_reachable(base_dir: Path | str | None = None, account_id: str | Non
     return ok
 
 
+def relay_ready_for_dispatch(state: dict[str, Any] | None = None, base_dir: Path | str | None = None) -> bool:
+    """Whether the Web Relay can serve a turn right now.
+
+    Legacy transports need FrostByte's logged-in snlm0e session. The sidecar
+    authenticates directly from cookie.txt, so a reachable sidecar plus a
+    non-empty cookie is sufficient even when the in-process session flag is
+    stale (for example right after a restart, before the first sync_session).
+    """
+    st = state if isinstance(state, dict) else {}
+    if st.get("logged_in"):
+        return True
+    if _relay_transport_mode() == "sidecar" and _sidecar_reachable(base_dir, st.get("account_id")):
+        try:
+            cookie = web_relay_store.load_cookie(base_dir=base_dir, account_id=st.get("account_id"))
+            return bool((cookie or "").strip())
+        except Exception:
+            return False
+    return False
+
+
 def _sidecar_conf(base_dir: Path | str | None = None, account_id: str | None = None) -> tuple[str, str, str]:
     """Resolve (base_url, api_key, default_model) from state, then env, then defaults."""
     st: dict[str, Any] = {}
@@ -2631,8 +2651,13 @@ def _sidecar_think_suffix(effort: str | None) -> str:
     return ""
 
 
-def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
-    """POST to the sidecar directly (bypass any inherited HTTP proxy / mitm)."""
+def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
+    """POST to the sidecar directly (bypass any inherited HTTP proxy / mitm).
+
+    A stable ``X-Session-Id`` makes the sidecar keep ONE Gemini conversation
+    across turns (its auto key is derived from the first message, so without it
+    every turn starts a brand-new chat and the relay loses continuity).
+    """
     import urllib.error
     import urllib.request
 
@@ -2641,6 +2666,8 @@ def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int)
     req.add_header("Content-Type", "application/json")
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
+    if session_id:
+        req.add_header("X-Session-Id", session_id[:128])
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=max(5, int(timeout))) as resp:
@@ -2653,6 +2680,24 @@ def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int)
         return int(exc.code), body
     except Exception as exc:  # URLError, timeout, etc.
         return 0, f"{type(exc).__name__}: {exc}"
+
+
+def _sidecar_session_id(relay_id: str, base_dir: Path | str | None, account_id: str | None) -> str:
+    """Stable sidecar session key: same chat within a debate, fresh across debates.
+
+    Ties to the relay generation, which ``_sync_relay_chat`` bumps at debate_start
+    (rotate_relay_session), so each new debate gets a new Gemini chat while turns
+    inside one debate keep accumulating in the same conversation.
+    """
+    rid = str(relay_id or "").strip()
+    if not rid:
+        return ""
+    try:
+        rel = web_relay_store.load_relay(rid, base_dir, account_id=account_id)
+        gen = int(rel.get("generation") or 0)
+        return f"{rid}:{gen}"
+    except Exception:
+        return rid
 
 
 def _stream_gemini_turn_sidecar(
@@ -2676,6 +2721,7 @@ def _stream_gemini_turn_sidecar(
         else web_relay_store.get_active_account_id(base_dir)
     )
     url, key, default_model = _sidecar_conf(base_dir, eff_acct)
+    session_id = _sidecar_session_id(relay_id, base_dir, eff_acct)
     side_model = _map_model_to_sidecar(model, mode_id, default_model)
     suffix = _sidecar_think_suffix(effort)
     if suffix and "@think=" not in side_model:
@@ -2703,7 +2749,7 @@ def _stream_gemini_turn_sidecar(
             "user": relay_id or "frostbyte-relay",
         }
         rem = max(5, int(deadline - time.monotonic()))
-        st, body = _sidecar_post(f"{url}/v1/chat/completions", key, payload, timeout=rem)
+        st, body = _sidecar_post(f"{url}/v1/chat/completions", key, payload, timeout=rem, session_id=session_id)
         _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
         http_status = str(st)
         if st == 200:

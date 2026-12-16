@@ -1061,8 +1061,9 @@ def _relay_preflight(
 
         # Transport host: make sure the relay browser exists so the PING (and
         # every later relay call) runs in a real browser context (u22 fix).
+        # The sidecar and plain-HTTP transports need no browser at all.
         try:
-            if (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "auto").strip().lower() != "http":
+            if web_relay_client._relay_transport_mode() not in ("http", "sidecar"):
                 web_relay_cdp.ensure_relay_browser(getattr(prov, "relay_dir", None))
         except Exception:
             pass
@@ -1076,7 +1077,14 @@ def _relay_preflight(
             purpose="preflight",
             base_dir=getattr(prov, "relay_dir", None),
         )
-        text = str((res or {}).get("text") or (res or {}).get("display_text") or "") if isinstance(res, dict) else ""
+        summ = (res or {}).get("summary") if isinstance(res, dict) else None
+        text = str(
+            (res or {}).get("display_text")
+            or (res or {}).get("text")
+            or (summ or {}).get("display_text")
+            or (summ or {}).get("text")
+            or ""
+        ) if isinstance(res, dict) else ""
         ok = bool(text) and "pong" in text.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(text)
     except Exception:
         ok = False
@@ -1349,10 +1357,13 @@ def step_debate(
                 + ctx_block
                 + "\n"
                 + _phase_move_hint(board)
-                + "\nReply with your substantive DebateTurn JSON now (compact: summary <=300 chars, reasoning <=2, "
-                "evidence refs only for what these slices prove); only emit another need_context if a listed target above was NOT delivered. "
+                + "\nReply with your substantive DebateTurn JSON now. For stance propose/revise you MUST include at "
+                "least one reasoning item AND a verification object (commands+expected), otherwise the turn is rejected. "
+                "Keep it compact: summary <=300 chars, reasoning 1-2 items, evidence refs only for what these slices prove; "
+                "only emit another need_context if a listed target above was NOT delivered. "
                 'Shape: {"schema":"fb.debate.turn.v1","actor":"web_relay","stance":"propose|revise|counter|accept",'
-                '"plan_hash":"...","summary":"...","reasoning":[],"evidence":[],"responses":[],"confidence":0.0}'
+                '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[],"responses":[],'
+                '"verification":{"commands":["python -m pytest -q"],"expected":["..."]},"confidence":0.0}'
             )
             result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
         if not getattr(result, "ok", False) or not getattr(result, "turn", None):

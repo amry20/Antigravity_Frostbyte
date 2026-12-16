@@ -2736,6 +2736,8 @@ def handle_pre_invocation(
             return {}
 
         state = web_relay_store.load_state(base_dir=rdir)
+        from . import web_relay_client as _wrc
+        _relay_ready = _wrc.relay_ready_for_dispatch(state, rdir)
         policy = smart_router.normalize_route_policy(
             state.get("auto_route_policy"),
             auto_route_enabled=state.get("auto_route"),
@@ -2786,7 +2788,7 @@ def handle_pre_invocation(
             # in background while verification/tests continue so review arrives before final summary.
             if (
                 allow_bg
-                and state.get("logged_in")
+                and _relay_ready
                 and policy in ("smart", "aggressive")
                 and (str(board.get("last_route") or "") == "tools" or bool(board.get("requires_post_review")))
                 and bool(board.get("requires_post_review"))
@@ -2897,7 +2899,7 @@ def handle_pre_invocation(
         model_pref = str(state.get("auto_route_model") or "auto").strip() or "auto"
         if not prompt:
             return {}
-        if not state.get("logged_in"):
+        if not _relay_ready:
             _log_route("skip", "not_logged_in", model_pref, False, inv_num)
             return {}
 
@@ -3376,7 +3378,7 @@ def handle_pre_invocation(
                 route,
                 reason,
                 target_model,
-                bool(allow_bg and state.get("logged_in") and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id)),
+                bool(allow_bg and _relay_ready and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id)),
                 inv_num,
                 router_source=router_src,
                 router_model=router_mdl,
@@ -3386,7 +3388,7 @@ def handle_pre_invocation(
                 outcome=("tools_with_prespin" if decision.get("plan_prespin") and allow_bg else ("tools_collab" if decision.get("requires_post_review") and allow_bg else "tools_kept")),
                 router_ms=router_ms,
             )
-            if allow_bg and state.get("logged_in") and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id):
+            if allow_bg and _relay_ready and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id):
                 prev_is_meta = prev_route == "web_relay" and any(
                     k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "web_relay_client", "smart_router", "hook.py")
                 )

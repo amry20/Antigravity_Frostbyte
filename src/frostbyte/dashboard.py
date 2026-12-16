@@ -1578,7 +1578,7 @@ def _collect_office_state(
         helper_bubble = "Standby · Ready"
 
     # 3. Web Relay (real login, account, quota, task telemetry)
-    logged_in = bool(state.get("logged_in"))
+    logged_in = web_relay_client.relay_ready_for_dispatch(state, rdir)
     running_tasks = [t for t in tasks if isinstance(t, dict) and t.get("status") == "running"]
     latest_task = running_tasks[0] if running_tasks else (tasks[0] if tasks else {})
     task_ts_iso = str(latest_task.get("updated_at") or latest_task.get("created_at") or "")
