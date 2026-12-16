@@ -122,6 +122,17 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "consensus": "none",
         "executor_verified": False,
         "reviewer_signoff": "pending",
+        # Expansion Loop (Ronde B): post-delivery value ratchet, budget ISOLATED
+        # from the pre-execution debate fuse.
+        "expansion_state": "idle",
+        "expansion_due": False,
+        "expansion_round": 0,
+        "expansion_no_value_streak": 0,
+        "expansion_queue": [],
+        "expansion_active": None,
+        "expansion_history": [],
+        "expansion_report": "",
+        "expansion_budget": {"calls": 0, "chars": 0},
         "helper_signoff": "pending",
         "approved_diff_hash": "",
         "review_round": 0,
@@ -2237,6 +2248,12 @@ def set_consensus_state(
         merged["consensus"] = val
         if val == "approved":
             merged["approved_diff_hash"] = str(approved_diff_hash or "")[:64]
+            # Stage-2 LGTM on an approved plan => the delivery is done: arm the
+            # expansion review once (Ronde B). Re-approvals of later diffs do
+            # not re-arm while a cycle is running or finished.
+            if str(cur.get("expansion_state") or "idle") in ("", "idle", "proposed") and not cur.get("expansion_report"):
+                merged["expansion_due"] = True
+                merged["expansion_state"] = "armed"
         elif val in ("pending", "rejected", "disputed", "none", "error"):
             merged["approved_diff_hash"] = ""
         if signoff_note:
@@ -2260,6 +2277,173 @@ def set_consensus_state(
         merged["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, merged)
         return merged
+
+
+EXPANSION_ENABLED_DEFAULT = "1"
+
+
+def expansion_enabled() -> bool:
+    return (os.environ.get("FROSTBYTE_EXPANSION_ENABLED") or EXPANSION_ENABLED_DEFAULT).strip() != "0"
+
+
+def expansion_limits() -> dict[str, int]:
+    def _i(name: str, dflt: int) -> int:
+        try:
+            return max(1, int(os.environ.get(name) or dflt))
+        except (TypeError, ValueError):
+            return dflt
+
+    return {
+        "max_rounds": _i("FROSTBYTE_EXPANSION_MAX_ROUNDS", 3),
+        "max_calls": _i("FROSTBYTE_EXPANSION_MAX_CALLS", 12),
+        "max_chars": _i("FROSTBYTE_EXPANSION_MAX_CHARS", 120000),
+    }
+
+
+def _expansion_stop_reason(board: dict[str, Any]) -> str:
+    lim = expansion_limits()
+    budget = board.get("expansion_budget") if isinstance(board.get("expansion_budget"), dict) else {}
+    if int(board.get("expansion_round") or 0) >= int(lim["max_rounds"]):
+        return "max_rounds"
+    if int(budget.get("calls") or 0) >= int(lim["max_calls"]):
+        return "expansion_budget_calls"
+    if int(budget.get("chars") or 0) >= int(lim["max_chars"]):
+        return "expansion_budget_chars"
+    if int(board.get("expansion_no_value_streak") or 0) >= 2:
+        return "nothing_above_value"
+    return ""
+
+
+def _expansion_build_report(board: dict[str, Any], reason: str) -> str:
+    hist = [h for h in (board.get("expansion_history") or []) if isinstance(h, dict)]
+    done = [h for h in hist if str(h.get("status") or "") == "done"]
+    deferred = [
+        p for p in (board.get("expansion_queue") or [])
+        if isinstance(p, dict) and str(p.get("status") or "") == "deferred"
+    ]
+    parts = [f"Expansion loop finished ({reason})."]
+    if done:
+        parts.append("Delivered: " + "; ".join(str(d.get("title") or "")[:80] for d in done))
+    if deferred:
+        parts.append(
+            "Deferred (too large for auto-run - ask the agents to execute any of these): "
+            + "; ".join(f"{d.get('title')} [{', '.join(str(f) for f in (d.get('files') or [])[:3])}]" for d in deferred[:4])
+        )
+    if not done and not deferred:
+        parts.append("The engineers found no additional value beyond the delivered plan.")
+    return " ".join(parts)[:900]
+
+
+def finalize_expansion(session_key: str, reason: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        merged["expansion_state"] = "done"
+        merged["expansion_due"] = False
+        merged["expansion_active"] = None
+        merged["expansion_report"] = _expansion_build_report(merged, reason)
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def record_expansion_proposals(
+    session_key: str,
+    payload: dict[str, Any],
+    *,
+    response_chars: int = 0,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Ingest one expansion-review answer: {proposals:[{title,why,files,size}],
+    nothing_above_value}. Deterministic filtering: small = <=2 files under
+    src/ or tests/; everything else is DEFERRED for user approval. Dedupes
+    against history; enforces stop rules. Never touches the debate budget."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        budget = dict(merged.get("expansion_budget") or {})
+        budget["calls"] = int(budget.get("calls") or 0) + 1
+        budget["chars"] = int(budget.get("chars") or 0) + max(0, int(response_chars))
+        merged["expansion_budget"] = budget
+        merged["expansion_round"] = int(merged.get("expansion_round") or 0) + 1
+
+        raw_props = payload.get("proposals") if isinstance(payload, dict) else None
+        known = {
+            str(h.get("title") or "").strip().lower()
+            for h in (merged.get("expansion_history") or []) if isinstance(h, dict)
+        }
+        known |= {
+            str(q.get("title") or "").strip().lower()
+            for q in (merged.get("expansion_queue") or []) if isinstance(q, dict)
+        }
+        _act = merged.get("expansion_active")
+        if isinstance(_act, dict):
+            known.add(str(_act.get("title") or "").strip().lower())
+        added = 0
+        queue = [q for q in (merged.get("expansion_queue") or []) if isinstance(q, dict)]
+        for p in (raw_props if isinstance(raw_props, list) else []):
+            if not isinstance(p, dict):
+                continue
+            title = str(p.get("title") or "").strip()[:120]
+            if not title or title.lower() in known:
+                continue
+            files = [str(f).strip().replace("\\", "/")[:140] for f in (p.get("files") or []) if str(f).strip()][:4]
+            small = len(files) <= 2 and all(f.startswith(("src/", "tests/")) for f in files)
+            queue.append({
+                "title": title,
+                "why": str(p.get("why") or "").strip()[:240],
+                "files": files,
+                "status": "approved" if small else "deferred",
+            })
+            known.add(title.lower())
+            added += 1
+        merged["expansion_queue"] = queue[:8]
+        nothing = bool(isinstance(payload, dict) and payload.get("nothing_above_value"))
+        merged["expansion_no_value_streak"] = (
+            int(merged.get("expansion_no_value_streak") or 0) + 1 if (nothing or added == 0) else 0
+        )
+        merged["expansion_due"] = False
+        stop = _expansion_stop_reason(merged)
+        if stop:
+            merged["expansion_state"] = "done"
+            merged["expansion_active"] = None
+            merged["expansion_report"] = _expansion_build_report(merged, stop)
+        elif any(q.get("status") == "approved" for q in queue):
+            merged["expansion_state"] = "queued"
+        else:
+            merged["expansion_state"] = "done"
+            merged["expansion_report"] = _expansion_build_report(merged, "queue_empty")
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def pop_next_expansion(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any] | None:
+    """Atomically move the first approved queue item into expansion_active."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        queue = [q for q in (merged.get("expansion_queue") or []) if isinstance(q, dict)]
+        nxt = next((q for q in queue if str(q.get("status") or "") == "approved"), None)
+        if nxt is None:
+            merged["expansion_state"] = "done"
+            merged["expansion_report"] = merged.get("expansion_report") or _expansion_build_report(merged, "queue_empty")
+            _write_json_unlocked(bpath, merged)
+            return None
+        queue = [q for q in queue if q is not nxt]
+        merged["expansion_queue"] = queue
+        merged["expansion_active"] = {"title": nxt.get("title"), "why": nxt.get("why"), "files": nxt.get("files") or []}
+        merged["expansion_state"] = "proposed"
+        _write_json_unlocked(bpath, merged)
+        return nxt
 
 
 def try_claim_post_fix_review(

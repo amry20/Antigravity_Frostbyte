@@ -386,6 +386,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
         and str(o.get("severity") or "") in ("blocker", "major")
         and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
     ]
+    lines.append(_board_state_line(board))
     lines.append(_phase_move_hint(board))
     lines.append(
         f'REply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
@@ -481,6 +482,12 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); "
         "to locate usages of a key/constant without knowing its definition, request "
         "`NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). "
+        "Structured primitives are also available as single lines: "
+        "`NEEDS_CONTEXT: GIT:WORKSPACE` (status+diff+untracked contents in one shot), "
+        "`NEEDS_CONTEXT: GLOB:tests/*_report.py` (file search incl. tests/), "
+        "`NEEDS_CONTEXT: LEDGER:TAIL` (last local hook/command log entries when something is blocked), "
+        "`NEEDS_CONTEXT: BOARD:STATE` (contract + sign-off + delivered-slice positions of every actor). "
+        "Prefer these over guessing file names or re-reading ranges you already received. "
         "Slices already fetched by any actor appear in the Debate Packet under 'Shared slices' - verify against them "
         "instead of re-requesting. The read budget is limited - never re-request slices already provided."
         )
@@ -618,6 +625,40 @@ _CONTEXT_TARGET_RE = re.compile(
     r"(?::GREP:[^\s:]+|:\d+(?:-\d+)?|:[A-Za-z_][\w.]*)?"
 )
 
+# Broker primitives v2 (relay request): structured read-only targets beyond raw
+# line ranges. All are LOCAL, cheap, and charged to the same context budget.
+_SPECIAL_TARGET_RE = re.compile(
+    r"(?im)^\s*(?:NEEDS_CONTEXT:\s*)?(GLOB:[^\s]+|GIT:WORKSPACE|LEDGER:TAIL|BOARD:STATE|PYTEST:[^\s]+)\s*$"
+)
+
+
+def _board_state_line(board: dict[str, Any]) -> str:
+    """Compact 'where the debate stands' summary for the persistent relay:
+    pinned contract, per-actor sign-offs, delivered slice refs, votes."""
+    contract = [
+        str(c.get("name") or "").strip()
+        for c in (board.get("debate_agreed_contract") or [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ]
+    sign = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+    parts = []
+    if contract:
+        parts.append(
+            "contract[" + ", ".join(contract[:8]) + "] signoffs: "
+            + "/".join(
+                f"{a}={'Y' if len([x for x in (sign.get(a) or [])]) >= len(contract) else len(sign.get(a) or [])}"
+                for a in ("web_relay", "helper", "main")
+            )
+        )
+    refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:6]
+    if refs:
+        parts.append("delivered slices: " + ", ".join(r.rsplit(":", 1)[0].split("/")[-1] + (":" if ":" in r else "") for r in refs))
+    votes = "/".join(
+        f"{r[:1]}={str(board.get(f'{r}_plan_vote') or 'pending')[:3]}" for r in ("helper", "reviewer", "executor")
+    )
+    parts.append(f"votes {votes}")
+    return "Board state: " + " | ".join(parts) if parts else ""
+
 
 def _extract_context_requests(turn: dict[str, Any]) -> str:
     """Path-validated NEEDS_CONTEXT targets from a need_context turn.
@@ -633,6 +674,16 @@ def _extract_context_requests(turn: dict[str, Any]) -> str:
     for text in fields:
         if not text.strip():
             continue
+        for m in _SPECIAL_TARGET_RE.finditer(text):
+            raw = m.group(1).strip()
+            key, _, val = raw.partition(":")
+            key = key.upper()
+            if key in ("GLOB", "PYTEST"):
+                norm = f"{key}:{val}"
+            else:
+                norm = f"{key}:{val.upper()}"
+            if norm not in targets:
+                targets.append(norm)
         for m in _CONTEXT_TARGET_RE.finditer(text):
             tok = m.group(0).strip().rstrip(".,;:")
             if tok and tok not in targets:
@@ -722,7 +773,7 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
     kws = [str(k).lower() for k in (goal_keywords or []) if str(k).strip()]
     entries: list[tuple[int, str, str]] = []
     try:
-        files = sorted(workspace.glob("src/**/*.py"))
+        files = sorted(workspace.glob("src/**/*.py")) + sorted(workspace.glob("tests/**/*.py"))
     except OSError:
         return ""
     for p in files:
@@ -766,6 +817,109 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
     return "\n".join(lines)
 
 
+def _fulfill_special_target(
+    session_key: str,
+    board: dict[str, Any],
+    workspace: Path,
+    token: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> str | None:
+    """Serve structured broker primitives locally (read-only; PYTEST gated by
+    env + whitelist). Returns None when the token is not a special target."""
+    key, _, val = token.partition(":")
+    key = key.upper()
+    if key == "BOARD":
+        return _board_state_line(board) or "Board state: (empty)"
+    if key == "GLOB":
+        import fnmatch
+
+        pat = val or "*"
+        hits: list[str] = []
+        for sub in ("src", "tests"):
+            root = workspace / sub
+            if not root.is_dir():
+                continue
+            for p in root.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(workspace).as_posix()
+                if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel.split("/")[-1], pat):
+                    hits.append(rel)
+                if len(hits) >= 120:
+                    break
+        return "GLOB " + pat + " -> " + (", ".join(hits[:120]) if hits else "(no matches)")
+    if key == "GIT":
+        try:
+            from . import smart_router
+
+            block, _files = smart_router.pack_git_diff_context(
+                cwd=workspace, max_bytes=12288, include_last_commit=False
+            )
+            from . import smart_router as _sr
+
+            scrubbed, _ = _sr.scrub_secrets(str(block or ""))
+            return "GIT workspace (status+diff+untracked heads):\n" + (scrubbed[:12288] or "(clean)")
+        except Exception as exc:
+            return f"GIT workspace: (unavailable: {type(exc).__name__})"
+    if key == "LEDGER":
+        lines: list[str] = []
+        from . import smart_router
+
+        for name in ("ledger.jsonl", "hook_diag.jsonl"):
+            fp = Path(base_dir).parent / name if base_dir else None
+            if fp is None or not fp.is_file():
+                fp = workspace / name
+            try:
+                if not fp.is_file():
+                    from . import state_store
+
+                    fp = state_store.resolve_mitm_dir().parent / name
+            except Exception:
+                continue
+            try:
+                tail = [ln for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-8:]
+            except OSError:
+                tail = []
+            for ln in tail:
+                scrubbed, _ = smart_router.scrub_secrets(ln[:240])
+                lines.append(f"[{name}] {scrubbed}")
+        return "LEDGER tails (local hook/command log, sanitized):\n" + ("\n".join(lines[-16:]) or "(no entries)")
+    if key == "PYTEST":
+        if (os.environ.get("FROSTBYTE_BROKER_PYTEST") or "").strip() != "1":
+            return "PYTEST: disabled by policy (set FROSTBYTE_BROKER_PYTEST=1 to allow scoped test runs)."
+        runs = int(board.get("debate_pytest_runs") or 0)
+        if runs >= 2:
+            return "PYTEST: per-debate quota (2) exhausted - ask the local actors to run it."
+        rel = (val or "").replace("\\", "/").lstrip("./")
+        import re as _re
+
+        if not _re.fullmatch(r"tests/test_[a-z0-9_]+\.py", rel.lower()) or not (workspace / rel).is_file():
+            return f"PYTEST: rejected ({rel}) - only existing tests/test_*.py are allowed."
+        try:
+            import subprocess
+            import sys
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", rel, "-q", "--no-header", "-x"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.returncode != 0 else "")).strip()
+            try:
+                collab_blackboard.update_blackboard(session_key, {"debate_pytest_runs": runs + 1}, base_dir=base_dir)
+            except Exception:
+                pass
+            return f"PYTEST {rel} exit={proc.returncode}\n" + out[-2000:]
+        except subprocess.TimeoutExpired:
+            return f"PYTEST {rel}: timed out (20s)"
+        except Exception as exc:
+            return f"PYTEST {rel}: (error {type(exc).__name__})"
+    return None
+
+
 def _maybe_prefetch_goal_context(
     session_key: str, board: dict[str, Any], cfg: "DebateConfig", *, base_dir: Path | str | None = None
 ) -> dict[str, Any]:
@@ -807,7 +961,9 @@ def _maybe_prefetch_goal_context(
         scored: list[tuple[float, Path]] = []
         scanned = 0
         candidates: list[tuple[str, str, Path]] = []
-        for p in workspace.glob("src/**/*.py"):
+        import itertools
+
+        for p in itertools.chain(workspace.glob("src/**/*.py"), workspace.glob("tests/**/*.py")):
             scanned += 1
             if scanned > 800:
                 break
@@ -1018,6 +1174,17 @@ def step_debate(
 
             # Sensitive-module policy: auth/relay files return structure only.
             _lines = [ln.strip() for ln in str(req_text or "").splitlines() if ln.strip()]
+            special_blocks: list[str] = []
+            file_lines: list[str] = []
+            for ln in _lines:
+                _tgt = ln.replace("NEEDS_CONTEXT:", "").strip()
+                if re.match(r"(?i)^(GLOB|GIT|LEDGER|BOARD|PYTEST):", _tgt):
+                    blk = _fulfill_special_target(session_key, board, workspace, _tgt, base_dir=base_dir)
+                    if blk:
+                        special_blocks.append(blk)
+                else:
+                    file_lines.append(ln)
+            _lines = file_lines
             sens_lines = [ln for ln in _lines if _sensitive_outline_enabled() and _SENSITIVE_OUTLINE_RE.search(ln)] if _lines else []
             norm_lines = [ln for ln in _lines if ln not in sens_lines]
             outline_parts: list[str] = []
@@ -1037,7 +1204,21 @@ def step_debate(
                 )
                 seen_ctx.update(eff_hints)
                 seen_ctx.update(files_added)
-            combined = "\n".join(x for x in (("\n".join(outline_parts) if outline_parts else ""), str(ctx_block or "")) if x)
+            combined = "\n".join(
+                x
+                for x in (
+                    ("\n".join(special_blocks) if special_blocks else ""),
+                    ("\n".join(outline_parts) if outline_parts else ""),
+                    str(ctx_block or ""),
+                )
+                if x
+            )
+            # Hard per-hop cap: the legacy branch may raise its own minimum to
+            # ~24KB; the debate context budget must hold (u19: one hop shipped
+            # 21.9k chars, blowing the 24k per-debate cap in a single delivery).
+            _hop_cap = min(12288, max(512, int(cfg.context_max_chars) - used_chars))
+            if len(combined) > _hop_cap:
+                combined = combined[:_hop_cap] + "\n[truncated - request a narrower range if needed]"
             if not combined:
                 break
             ctx_block = combined

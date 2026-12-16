@@ -3098,6 +3098,27 @@ def handle_pre_invocation(
         if (
             route == "tools"
             and isinstance(_debate_board, dict)
+            and bool(_debate_board.get("expansion_due"))
+            and str(_debate_board.get("expansion_state") or "") in ("armed", "idle", "")
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            # Ronde B trigger: plan was delivered AND Stage-2 LGTM'd -> ask the
+            # Reviewer for adjacent value (job claims the board atomically).
+            try:
+                smart_router.trigger_collab_job_async({
+                    "session_key": rid,
+                    "purpose": "expansion",
+                    "prompt": "expansion review",
+                    "relay_id": target_rid or rid,
+                    "collab_dir": str(cdir) if cdir else None,
+                    "relay_dir": str(rdir) if rdir else None,
+                    "cwd": str(ws_cwd) if ws_cwd else None,
+                })
+            except Exception:
+                pass
+        if (
+            route == "tools"
+            and isinstance(_debate_board, dict)
             and str(_debate_board.get("debate_status") or "").strip().lower() == "waiting_main"
         ):
             packet_txt = collab_blackboard.format_execution_brief(_debate_board)

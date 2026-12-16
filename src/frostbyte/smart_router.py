@@ -2319,14 +2319,20 @@ def build_mid_task_check_prompt(
     last_user_text: str = "",
     changed_files: list[str] | None = None,
     tools_turn_count: int = 0,
+    sanctioned_scope: str = "",
 ) -> str:
     """Build ultra-short mid-task peer check prompt during active tool loop."""
     scrubbed_q, _ = scrub_secrets((last_user_text or "")[:320])
     scrubbed_diff, _ = scrub_secrets((diff_text or "")[:3072])
     files_str = ", ".join(str(f) for f in (changed_files or [])[:6]) or "(no working-tree diff yet)"
+    scope_line = (
+        f"Sanctioned scope (expansion loop, NOT drift): {sanctioned_scope[:160]}\n"
+        if sanctioned_scope else ""
+    )
     return (
         f"[Mid-Task Check | turn={int(tools_turn_count)}]\n"
         f"Goal: {scrubbed_q or '(active tools task)'}\n"
+        f"{scope_line}"
         f"Delta Files: {files_str}\n"
         "Reply `ON_TRACK: <file/check>` (<= 20 words, no speech) or `WATCH_OUT:` (1-2 concrete risks).\n\n"
         f"{scrubbed_diff}"
@@ -2784,6 +2790,96 @@ def _wait_until_terminal(
     return last
 
 
+def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str, relay_dir: Path | None) -> dict[str, Any]:
+    """Ronde B: after a delivered+LGTM'd plan, ask the Reviewer for adjacent
+    high-value improvements. Small ones (<=2 files under src/tests) queue for
+    autonomous execution with their own budget; large ones are DEFERRED into
+    the final report for the user. Never touches the debate fuse budget."""
+    from . import web_relay_client
+
+    board = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+    if not collab_blackboard.expansion_enabled():
+        return {"ok": True, "skipped": "disabled"}
+    state = str(board.get("expansion_state") or "")
+    if not board.get("expansion_due") or state in ("done", "reviewing"):
+        return {"ok": True, "skipped": f"state:{state or 'idle'}"}
+    board = collab_blackboard.update_blackboard(
+        session_key, {"expansion_state": "reviewing", "expansion_due": False}, base_dir=collab_dir
+    )
+    goal = str(board.get("goal_summary") or board.get("primary_goal") or "")[:600]
+    contract = ", ".join(
+        str(c.get("name")) for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict)
+    )[:300]
+    files = ", ".join(str(f).replace("\\", "/").rsplit("/", 1)[-1] for f in (board.get("modified_files") or [])[:8])
+    prompt = (
+        "FrostByte EXPANSION REVIEW (post-delivery). The approved plan was implemented and Stage-2 review said LGTM. "
+        f"Original goal: {goal}\n"
+        f"Pinned contract: {contract or 'n/a'}\n"
+        f"Files delivered: {files or 'n/a'}\n\n"
+        "As the Senior Reviewer, propose AT MOST 3 adjacent improvements the user did NOT ask for but will very "
+        "likely need within days: operational gaps, missing wiring/registration, consistency with sibling modules, "
+        "obvious robustness holes you saw in the delivered code. NO unrelated new features, no refactors for taste. "
+        "Each proposal: title (<=8 words), why (<=2 sentences), files (exact repo paths, <=2). "
+        'If genuinely nothing adds value beyond what was delivered, set nothing_above_value true. '
+        'Reply ONLY JSON: {"proposals":[{"title":"...","why":"...","files":["src/..."]}],"nothing_above_value":false}'
+    )
+    text = ""
+    try:
+        res = web_relay_client.stream_gemini_turn(
+            prompt=prompt,
+            relay_id=relay_id,
+            model="fast",
+            effort="low",
+            timeout=90,
+            purpose="expansion",
+            base_dir=relay_dir,
+        )
+        if isinstance(res, dict):
+            text = str(res.get("text") or res.get("display_text") or "")
+    except Exception as exc:
+        board2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+        budget = dict(board2.get("expansion_budget") or {})
+        budget["calls"] = int(budget.get("calls") or 0) + 1
+        collab_blackboard.update_blackboard(
+            session_key,
+            {"expansion_budget": budget, "expansion_state": "idle", "expansion_due": False, "expansion_last_error": type(exc).__name__},
+            base_dir=collab_dir,
+        )
+        return {"ok": False, "error": f"expansion_relay:{type(exc).__name__}"}
+    parsed: dict[str, Any] = {}
+    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                parsed = obj
+        except (json.JSONDecodeError, ValueError):
+            parsed = {}
+    board_after = collab_blackboard.record_expansion_proposals(
+        session_key, parsed, response_chars=len(text or ""), base_dir=collab_dir
+    )
+    item = None
+    if str(board_after.get("expansion_state") or "") == "queued":
+        item = collab_blackboard.pop_next_expansion(session_key, base_dir=collab_dir)
+    if isinstance(item, dict) and str(item.get("title") or "").strip():
+        advisory = (
+            "[FrostByte Expansion] Implement this adjacent improvement now (autonomous, small): "
+            f"{item['title']} - {item.get('why') or ''} "
+            f"(files: {', '.join(item.get('files') or []) or 'choose minimal'}). "
+            "Follow existing contract conventions, add/adjust regression tests, do not touch unrelated files. "
+            "After it is reviewed-LGTM the loop may run one more round."
+        )
+        collab_blackboard.add_advisory_note(
+            session_key, source="reviewer", purpose="expansion", model="fast", text=advisory[:700], base_dir=collab_dir
+        )
+    report = str(board_after.get("expansion_report") or "")
+    if str(board_after.get("expansion_state") or "") == "done" and report:
+        collab_blackboard.add_advisory_note(
+            session_key, source="reviewer", purpose="expansion", model="fast", text=report[:700], base_dir=collab_dir
+        )
+    return {"ok": True, "proposals": len(parsed.get("proposals") or []) if isinstance(parsed.get("proposals"), list) else 0, "active": bool(item)}
+
+
 def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     """Execute a background collaboration job: dispatch Web Relay + multi-hop Loop A + update Blackboard."""
     session_key = collab_blackboard.validate_session_key(str(job.get("session_key") or "default"))
@@ -2805,6 +2901,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         relay_id = build_collab_relay_id(relay_id, workspace_cwd=cwd)
 
     from . import debate_engine, debate_providers
+
+    if purpose == "expansion":
+        return _run_expansion_job(session_key, collab_dir, relay_id, relay_dir)
 
     debate_flag = job.get("debate_enabled")
     use_debate = debate_engine.debate_enabled() if debate_flag is None else bool(debate_flag)

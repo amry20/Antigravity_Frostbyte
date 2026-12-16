@@ -813,6 +813,10 @@ class MitmPipeline:
                             last_user_text=str(board.get("goal_summary") or ""),
                             changed_files=diff_files,
                             tools_turn_count=tools_turns,
+                            sanctioned_scope=(
+                                f"{(board.get('expansion_active') or {}).get('title') or ''} "
+                                f"{', '.join((board.get('expansion_active') or {}).get('files') or [])}"
+                            ).strip() if isinstance(board.get("expansion_active"), dict) else "",
                         )
                         mid_model, mid_effort = web_relay_store.clamp_web_model_and_effort("fast", "low", w_state)
                         smart_router.trigger_collab_job_thread(
