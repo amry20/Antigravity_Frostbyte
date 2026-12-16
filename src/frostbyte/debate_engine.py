@@ -30,6 +30,7 @@ class DebateConfig:
     context_max_hops: int = 3
     context_max_chars: int = 24000
     context_max_slices: int = 6
+    main_grace_sec: float = 240.0
 
 
 def debate_config_from_env() -> DebateConfig:
@@ -54,6 +55,7 @@ def debate_config_from_env() -> DebateConfig:
         context_max_hops=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_HOPS", 3),
         context_max_chars=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_CHARS", 24000),
         context_max_slices=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_SLICES", 6),
+        main_grace_sec=_f("FROSTBYTE_DEBATE_MAIN_GRACE_SEC", 240.0),
     )
 
 
@@ -592,6 +594,21 @@ def check_debate_fuses(
         return "budget_exhausted"
     if int(budget.get("chars_used") or 0) > int(config.budget_chars):
         return "budget_exhausted"
+
+    # waiting_main watchdog: the global fuse deadline is PAUSED while waiting for
+    # Main, so without this bound a debate that parks for a Main tool call that
+    # never arrives (Main answered in prose) freezes indefinitely. After a bounded
+    # grace with no movement, resolve to a terminal status so the loop stops and
+    # the gate can release instead of hanging to the 600s fuse.
+    if str(board.get("debate_status") or "") == "waiting_main":
+        grace = float(getattr(config, "main_grace_sec", 0.0) or 0.0)
+        since_raw = board.get("waiting_main_since")
+        if grace > 0 and since_raw:
+            try:
+                if now - float(since_raw) > grace:
+                    return "no_progress"
+            except (TypeError, ValueError):
+                pass
 
     recent = board.get("plan_debate_log") or []
     fails = 0
@@ -1187,9 +1204,19 @@ def step_debate(
         elif chosen == "web_relay" and board.get("debate_relay_degraded"):
             collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": False}, base_dir=base_dir)
         if chosen == "main":
+            prev_status = str(board.get("debate_status") or "")
+            park_since = (
+                board.get("waiting_main_since")
+                if (prev_status == "waiting_main" and board.get("waiting_main_since"))
+                else time.time()
+            )
             return collab_blackboard.update_blackboard(
                 session_key,
-                {"debate_status": "waiting_main", "debate_waiting_for": "main"},
+                {
+                    "debate_status": "waiting_main",
+                    "debate_waiting_for": "main",
+                    "waiting_main_since": park_since,
+                },
                 base_dir=base_dir,
             )
         provider = providers.get(chosen)

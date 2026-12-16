@@ -291,6 +291,8 @@ def run_supervisor(
     ui_server: ThreadingHTTPServer | None = None
     ui_thread: Thread | None = None
     ctrl_handler_ref = None
+    sidecar_thread: Thread | None = None
+    sidecar_state: dict = {}
 
     def _request_stop(*_args: object) -> None:
         stop_event.set()
@@ -338,6 +340,18 @@ def run_supervisor(
         _terminate_proc(mitm_proc)
         if kill_ide_on_exit:
             _terminate_proc(ide_proc)
+        if sidecar_thread is not None:
+            try:
+                stop_event.set()
+                sidecar_thread.join(timeout=6.0)
+            except Exception:
+                pass
+            try:
+                from . import sidecar_manager
+
+                sidecar_manager.stop_process(sidecar_state.get("proc"))
+            except Exception:
+                pass
         if ui_server is not None:
             try:
                 ui_server.shutdown()
@@ -459,6 +473,51 @@ def run_supervisor(
                 )
             except Exception as exc:
                 print(f"[warn] Web Relay keepalive failed to start: {exc}", flush=True)
+
+        # 2b. Sidecar relay transport (gemini-web2api exe) when enabled.
+        try:
+            from . import sidecar_manager, web_relay_store
+
+            if sidecar_manager.enabled():
+                relay_dir_sc = (
+                    None
+                    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
+                    else (config.data_dir / "web_relay")
+                )
+                try:
+                    cookie_file = str(relay_dir_sc / "cookie.txt") if relay_dir_sc else str(web_relay_store.resolve_web_relay_dir() / "cookie.txt")
+                except Exception:
+                    cookie_file = ""
+                sc_port = sidecar_manager.sidecar_port()
+                sidecar_thread, sidecar_state = sidecar_manager.start_sidecar_supervisor(
+                    stop_event=stop_event,
+                    cookie_file=cookie_file,
+                    port=sc_port,
+                    on_log=lambda m: print(m, flush=True),
+                    on_spawn=(lambda p: assign_process_to_job(job_handle, p)) if job_handle else None,
+                )
+                for _ in range(24):
+                    if sidecar_state.get("api_key") or stop_event.is_set():
+                        break
+                    stop_event.wait(0.5)
+                if sidecar_state.get("api_key"):
+                    try:
+                        web_relay_store.update_state(
+                            {
+                                "sidecar_url": f"http://127.0.0.1:{sc_port}",
+                                "sidecar_api_key": str(sidecar_state.get("api_key") or ""),
+                                "sidecar_port": sc_port,
+                                "sidecar_default_model": sidecar_manager.DEFAULT_MODEL,
+                            },
+                            base_dir=relay_dir_sc,
+                        )
+                    except Exception:
+                        pass
+                    print(f"[ok] Web Relay sidecar transport active on http://127.0.0.1:{sc_port}", flush=True)
+                else:
+                    print("[warn] sidecar did not report a key; sidecar transport may not connect.", flush=True)
+        except Exception as exc:
+            print(f"[warn] Web Relay sidecar supervisor failed to start: {exc}", flush=True)
 
         # 3. Optionally launch Antigravity IDE (detached unless kill_ide_on_exit is set)
         if launch_ide:

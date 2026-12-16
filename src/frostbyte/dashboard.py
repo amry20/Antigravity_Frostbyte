@@ -1419,6 +1419,13 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
         "relays": relays,
         "group_chat": _collect_web_relay_group_chat(rdir, cdir),
         "browser_login": web_relay_cdp.get_browser_login_status(),
+        "relay_transport": web_relay_client._relay_transport_mode(),
+        "sidecar": {
+            "enabled": web_relay_client._relay_transport_mode() == "sidecar",
+            "url": str(state.get("sidecar_url") or ""),
+            "port": int(state.get("sidecar_port") or 0),
+            "default_model": str(state.get("sidecar_default_model") or ""),
+        },
     }
 
 
@@ -2195,7 +2202,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 from . import debate_engine
 
                 debate_plan_job = (
-                    eff_purpose == "plan"
+                    eff_purpose in ("plan", "hybrid_pack")
                     and not task_id
                     and (
                         job.get("debate_enabled") is True

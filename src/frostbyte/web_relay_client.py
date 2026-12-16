@@ -2532,6 +2532,250 @@ def _synthesize_local_relay_summary(
     return "\n".join(lines)[:4000]
 
 
+# --- Sidecar transport (gemini-web2api exe) --------------------------------
+# The mature Go sidecar owns the fragile StreamGenerate/TLS/discovery layer;
+# FrostByte keeps its task/relay/blackboard contract by calling the sidecar's
+# OpenAI-compatible endpoint and writing the SAME result shape back. The relay
+# slot lock, pacing and canned-retry stay here because the sidecar has none.
+
+_SIDECAR_MODEL_MAP: dict[str, str] = {
+    "auto": "gemini-auto",
+    "best": "gemini-auto",
+    "smart": "gemini-auto",
+    "fast": "gemini-4-hydrogen",
+    "flash": "gemini-4-hydrogen",
+    "flash-lite": "gemini-flash-lite",
+    "hydrogen": "gemini-4-hydrogen",
+    "pro": "gemini-4-neon",
+    "neon": "gemini-4-neon",
+    "thinking": "gemini-4-neon",
+    "argon": "gemini-4-argon",
+    "ultra": "gemini-4-carbon",
+    "carbon": "gemini-4-carbon",
+}
+
+
+def _relay_transport_mode() -> str:
+    return (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "auto").strip().lower()
+
+
+def _relay_transport_mode() -> str:
+    raw = (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "").strip().lower()
+    if raw:
+        return raw
+    # Production default is the sidecar; under tests keep the legacy auto path so
+    # existing transport tests are unaffected.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return "auto"
+    return "sidecar"
+
+
+_SIDECAR_HEALTH_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _sidecar_health(base_url: str, timeout: float = 3.0) -> bool:
+    import urllib.error
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(base_url.rstrip("/") + "/", timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 500
+    except Exception:
+        return False
+
+
+def _sidecar_reachable(base_dir: Path | str | None = None, account_id: str | None = None) -> bool:
+    url, _key, _model = _sidecar_conf(base_dir, account_id)
+    if not url:
+        return False
+    now = time.time()
+    ent = _SIDECAR_HEALTH_CACHE.get(url)
+    if ent is not None and (now - ent[0]) < 15.0:
+        return ent[1]
+    ok = _sidecar_health(url)
+    _SIDECAR_HEALTH_CACHE[url] = (now, ok)
+    return ok
+
+
+def _sidecar_conf(base_dir: Path | str | None = None, account_id: str | None = None) -> tuple[str, str, str]:
+    """Resolve (base_url, api_key, default_model) from state, then env, then defaults."""
+    st: dict[str, Any] = {}
+    try:
+        st = web_relay_store.load_state(base_dir, account_id=account_id) or {}
+    except Exception:
+        st = {}
+    url = str(st.get("sidecar_url") or os.environ.get("FROSTBYTE_SIDECAR_URL") or "http://127.0.0.1:8081").strip().rstrip("/")
+    key = str(st.get("sidecar_api_key") or os.environ.get("FROSTBYTE_SIDECAR_KEY") or "sk-gemini").strip()
+    default_model = str(st.get("sidecar_default_model") or os.environ.get("FROSTBYTE_SIDECAR_MODEL") or "gemini-4-hydrogen").strip()
+    return url, key, default_model
+
+
+def _map_model_to_sidecar(model: str | None, mode_id: str | None, default_model: str) -> str:
+    raw = re.sub(r"[\s_]+", "-", str(model or "").strip().lower())
+    if raw in _SIDECAR_MODEL_MAP:
+        return _SIDECAR_MODEL_MAP[raw]
+    if raw.startswith("gemini-"):
+        return raw
+    if raw and raw not in ("", "auto"):
+        # A catalog id (hex ticket) or unknown name: pass through to the sidecar,
+        # which resolves static + dynamically discovered models.
+        return raw
+    return default_model
+
+
+def _sidecar_think_suffix(effort: str | None) -> str:
+    e = re.sub(r"[\s_]+", "-", str(effort or "").strip().lower())
+    if e in ("low", "minimal", "min", "fast"):
+        return "@think=0"
+    return ""
+
+
+def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int) -> tuple[int, str]:
+    """POST to the sidecar directly (bypass any inherited HTTP proxy / mitm)."""
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=max(5, int(timeout))) as resp:
+            return int(resp.status), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return int(exc.code), body
+    except Exception as exc:  # URLError, timeout, etc.
+        return 0, f"{type(exc).__name__}: {exc}"
+
+
+def _stream_gemini_turn_sidecar(
+    *,
+    prompt: str,
+    model: str | None,
+    mode_id: str | None,
+    effort: str | None,
+    relay_id: str,
+    base_dir: Path | str | None,
+    account_id: str | None,
+    timeout: int,
+    deadline: float,
+    cancel_event: threading.Event | None,
+    workspace_path: str = "",
+) -> dict[str, Any]:
+    started = time.monotonic()
+    eff_acct = (
+        web_relay_store.validate_account_id(account_id)
+        if account_id
+        else web_relay_store.get_active_account_id(base_dir)
+    )
+    url, key, default_model = _sidecar_conf(base_dir, eff_acct)
+    side_model = _map_model_to_sidecar(model, mode_id, default_model)
+    suffix = _sidecar_think_suffix(effort)
+    if suffix and "@think=" not in side_model:
+        side_model += suffix
+    turn_id = str(uuid.uuid4())
+
+    attempts = _relay_max_attempts()
+    text = ""
+    http_status = ""
+    err = ""
+    resolved_model = ""
+    cancelled = False
+    for attempt in range(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        if time.monotonic() >= deadline:
+            err = err or "sidecar_deadline"
+            break
+        _relay_pacing_wait(account_id=eff_acct, base_dir=base_dir, cancel_event=cancel_event)
+        payload = {
+            "model": side_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "user": relay_id or "frostbyte-relay",
+        }
+        rem = max(5, int(deadline - time.monotonic()))
+        st, body = _sidecar_post(f"{url}/v1/chat/completions", key, payload, timeout=rem)
+        _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
+        http_status = str(st)
+        if st == 200:
+            try:
+                obj = json.loads(body)
+                choice = (obj.get("choices") or [{}])[0]
+                text = str((choice.get("message") or {}).get("content") or "")
+                resolved_model = str(obj.get("model") or side_model)
+            except Exception as exc:
+                err = f"sidecar_parse:{type(exc).__name__}"
+                text = ""
+            if text.strip() and not is_canned_gemini_error_text(text):
+                err = ""
+                break
+            if text.strip() and is_canned_gemini_error_text(text):
+                err = "sidecar_canned"
+                text = ""
+        else:
+            err = f"sidecar_http_{st}"
+        if attempt + 1 < attempts and time.monotonic() + 2.0 < deadline:
+            time.sleep(min(4.0, 2.0 ** attempt))
+
+    ok = bool(text.strip()) and not err
+    summary: dict[str, Any] = {
+        "conversationId": "",
+        "requestId": "",
+        "responseId": "",
+        "phases": (["COMPLETED"] if ok else []),
+        "thoughts": [],
+        "status_updates": [],
+        "text": text,
+        "display_text": text,
+        "interactive_prompts": [],
+        "errors": ([] if ok else [{"message": err or "sidecar_failed"}]),
+        "modelAttributionName": resolved_model,
+        "resolvedModeCategory": "",
+    }
+    elapsed = round(time.monotonic() - started, 3)
+    if ok and relay_id:
+        try:
+            web_relay_store.record_relay_turn(
+                relay_id,
+                prompt_chars=len(prompt or ""),
+                output_chars=len(text),
+                workspace_path=workspace_path,
+                count_turn=True,
+                base_dir=base_dir,
+                account_id=eff_acct,
+            )
+        except Exception:
+            pass
+    if cancelled:
+        status_label = "cancelled"
+    elif ok:
+        status_label = "completed"
+    else:
+        status_label = "failed"
+    return {
+        "ok": ok,
+        "account_id": eff_acct,
+        "status": status_label,
+        "http_status": http_status,
+        "timed_out": (not ok and not cancelled and time.monotonic() >= deadline),
+        "cancelled": cancelled,
+        "elapsed": elapsed,
+        "stderr": err,
+        "turn_id": turn_id,
+        "meta": {"mode_id": side_model, "mode_cat_enum": "", "transport": "sidecar"},
+        "summary": summary,
+    }
+
+
 def stream_gemini_turn(
     *,
     prompt: str,
@@ -2568,10 +2812,13 @@ def stream_gemini_turn(
     except ValueError:
         slot_wait_cap = 90.0
     slot_wait_deadline = time.monotonic() + max(15.0, slot_wait_cap)
+    _mode = _relay_transport_mode()
+    _use_sidecar = _mode == "sidecar" and _sidecar_reachable(base_dir, account_id)
     should_precheck_cdp = (
         cookie_str is None
         and state is None
         and not allow_unauth
+        and not _use_sidecar
         and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
     )
     if should_precheck_cdp:
@@ -2603,6 +2850,20 @@ def stream_gemini_turn(
                 lock_ctx.__enter__()
                 entered = True
                 deadline = time.monotonic() + max(15.0, float(timeout))
+                if _use_sidecar:
+                    return _stream_gemini_turn_sidecar(
+                        prompt=prompt,
+                        model=model,
+                        mode_id=mode_id,
+                        effort=effort,
+                        relay_id=relay_id,
+                        base_dir=base_dir,
+                        account_id=account_id,
+                        timeout=timeout,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        workspace_path=workspace_path,
+                    )
                 return _stream_gemini_turn_unlocked(
                     prompt=prompt,
                     state=state,

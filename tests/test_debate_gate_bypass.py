@@ -359,3 +359,45 @@ class DashboardDebateDispatchTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["task_id"], "task_000011112222")
         sbt.assert_called_once()
+
+    def test_hybrid_pack_debate_job_skips_raw_task(self) -> None:
+        # hybrid_pack also routes to the debate loop (run_collab_job); pre-creating
+        # a raw task would orphan it and leave the relay's NEEDS_CONTEXT unanswered.
+        with (
+            patch.object(web_relay_client, "start_background_turn") as sbt,
+            patch.object(smart_router, "trigger_collab_job_thread") as tcj,
+        ):
+            body = self._dispatch(
+                {
+                    "session_key": "dash-debate-hp",
+                    "purpose": "hybrid_pack",
+                    "debate_enabled": True,
+                    "prompt": "review this",
+                    "collab_dir": str(self.tp / "collab"),
+                    "relay_dir": str(self.tp / "web_relay"),
+                }
+            )
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["task_id"], "prespin_pending")
+        self.assertTrue(body.get("debate_managed"))
+        sbt.assert_not_called()
+        tcj.assert_called_once()
+
+    def test_hybrid_pack_debate_disabled_keeps_legacy_precreation(self) -> None:
+        with (
+            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_hhp0001"}) as sbt,
+            patch.object(smart_router, "trigger_collab_job_thread"),
+        ):
+            body = self._dispatch(
+                {
+                    "session_key": "dash-debate-hp2",
+                    "purpose": "hybrid_pack",
+                    "debate_enabled": False,
+                    "prompt": "review this",
+                    "collab_dir": str(self.tp / "collab"),
+                    "relay_dir": str(self.tp / "web_relay"),
+                }
+            )
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["task_id"], "task_hhp0001")
+        sbt.assert_called_once()

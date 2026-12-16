@@ -635,6 +635,23 @@ def _check_tasks(
     }
 
 
+def _check_sidecar(*, port: int, timeout_sec: float) -> dict[str, Any]:
+    """Report sidecar (gemini-web2api) reachability when the sidecar transport is enabled."""
+    try:
+        from . import sidecar_manager
+
+        healthy = sidecar_manager.health(port, timeout=timeout_sec)
+    except Exception as exc:
+        return {
+            "name": "sidecar",
+            "severity": "warn",
+            "detail": f"sidecar check failed: {type(exc).__name__}: {exc}",
+        }
+    if healthy:
+        return {"name": "sidecar", "severity": "ok", "detail": f"sidecar healthy on http://127.0.0.1:{port}"}
+    return {"name": "sidecar", "severity": "warn", "detail": f"sidecar not responding on http://127.0.0.1:{port}"}
+
+
 def build_relay_doctor_report(
     base_dir: Path | str | None = None,
     *,
@@ -670,6 +687,15 @@ def build_relay_doctor_report(
     )
 
     checks = [acct_check, cookie_check, cdp_check, locks_check, tasks_check]
+    try:
+        from . import sidecar_manager
+
+        if sidecar_manager.enabled():
+            checks.append(
+                _check_sidecar(port=sidecar_manager.sidecar_port(), timeout_sec=max(0.5, float(cdp_timeout_sec)))
+            )
+    except Exception:
+        pass
     overall = _worst_severity(*(c["severity"] for c in checks))
     exit_code = EXIT_CODE_BY_SEVERITY.get(overall, 1)
 
