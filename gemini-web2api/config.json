@@ -8,7 +8,9 @@
   "auth_user": "0",
   "xsrf_token": null,
   "default_model": "gemini-4-hydrogen",
-  "api_keys": ["sk-gemini"],
+  "api_keys": [
+    "FDJcv9pKYA1iOAzzuMkjGjMjoZHdJ65q"
+  ],
   "cookie_file": "C:/Users/prisw/AppData/Local/frostbyte/web_relay/cookie.txt",
   "proxy": null,
   "log_requests": true,
@@ -17,7 +19,7 @@
   "session_enabled": true,
   "max_context_tokens": 1000000,
   "session_rollover_ratio": 0.85,
-  "compress_threshold_ratio": 0.60,
+  "compress_threshold_ratio": 0.6,
   "keep_recent_messages": 6,
   "session_ttl_sec": 3600,
   "max_sessions": 1024

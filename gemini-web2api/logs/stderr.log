@@ -8,3 +8,9 @@
 2026/12/17 01:21:22 127.0.0.1 GET / -> 200 (0ms)
 2026/12/17 01:21:29 127.0.0.1 POST /v1/chat/completions -> 200 (7185ms)
 2026/12/17 01:23:54 127.0.0.1 POST /v1/chat/completions -> 200 (9513ms)
+2026/12/17 02:21:22 BL auto-update failed (non-fatal): BL pattern not found in response
+2026/12/17 02:21:22 Discovered 1 account models (capacity=1)
+2026/12/17 02:21:22 Discovered 1 account models via otAQ7b
+2026/12/17 02:21:22 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 02:22:20 127.0.0.1 GET /v1/models -> 401 (0ms)
+2026/12/17 02:22:54 127.0.0.1 GET /v1/models -> 200 (0ms)
