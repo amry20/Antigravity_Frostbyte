@@ -8,6 +8,7 @@ hook/CLI (`debate_status=waiting_main`), never executed here.
 from __future__ import annotations
 
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -279,10 +280,11 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         )
     if actor == "web_relay":
         role_line += (
-            " If a local file slice is truly required, emit stance='need_context' with "
-            "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary; the local broker sends bounded, "
-            "secret-redacted slices and you continue in the same turn. The read budget is limited — "
-            "never re-request slices already provided."
+        " If a local file slice is truly required, emit stance='need_context' with "
+        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary; the local broker sends bounded, "
+        "secret-redacted slices and you continue in the same turn. Prefer explicit path:start-end ranges "
+        "(symbol lookups follow re-export chains but may cost an extra hop). The read budget is limited — "
+        "never re-request slices already provided."
         )
     return (
         f"{role_line}\n"
@@ -401,6 +403,35 @@ def check_debate_fuses(
     return None
 
 
+_CONTEXT_TARGET_RE = re.compile(
+    r"[\w][\w./\-]*\.(?:py|json|md|txt|toml|ya?ml|go|rs|ts|tsx|js|c|h|cpp|sh|ps1|sql)"
+    r"(?::\d+(?:-\d+)?|:[A-Za-z_][\w.]*)?"
+)
+
+
+def _extract_context_requests(turn: dict[str, Any]) -> str:
+    """Path-validated NEEDS_CONTEXT targets from a need_context turn.
+
+    Scans summary first (protocol location), falls back to reasoning. Only tokens
+    that look like real workspace paths (known extension, optional :range or
+    :symbol) are kept — narrative words are dropped so the broker neither wastes
+    hints nor emits false 'not yet delivered' warnings.
+    """
+    fields = [str(turn.get("summary") or "")]
+    fields += [str(r) for r in (turn.get("reasoning") or [])]
+    targets: list[str] = []
+    for text in fields:
+        if not text.strip():
+            continue
+        for m in _CONTEXT_TARGET_RE.finditer(text):
+            tok = m.group(0).strip().rstrip(".,;:")
+            if tok and tok not in targets:
+                targets.append(tok)
+        if targets:
+            break  # requests belong in the first field that carries them
+    return "\n".join(f"NEEDS_CONTEXT: {t}" for t in targets[:6])
+
+
 def step_debate(
     session_key: str,
     *,
@@ -467,9 +498,9 @@ def step_debate(
             and ctx_hops < max(0, int(cfg.context_max_hops))
         ):
             req_turn = result.turn
-            req_text = " ".join(
-                [str(req_turn.get("summary") or "")] + [str(r) for r in (req_turn.get("reasoning") or [])]
-            )
+            req_text = _extract_context_requests(req_turn)
+            if not req_text:
+                break  # no path-validated target: record + let scheduler route to Helper
             req_sig = " ".join(req_text.split()).lower()[:400]
             if req_sig in seen_reqs:
                 break  # identical re-request: no new context to deliver

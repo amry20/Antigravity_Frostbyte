@@ -644,8 +644,86 @@ def _compact_symbol_outline(target: Path, full_text: str, max_chars: int = 420) 
     return out
 
 
-def _slice_file_by_spec(target: Path, rel_posix: str, spec: str, max_bytes: int) -> tuple[str, str]:
-    """Extract whole-prefix, line-range (`10-50`), or AST/regex symbol slice bounded to `max_bytes`."""
+def _py_symbol_span(full_text: str, spec: str) -> tuple[int, int] | None:
+    """AST span for `Class.member` or leaf symbol definitions in Python source."""
+    try:
+        tree = ast.parse(full_text)
+    except SyntaxError:
+        return None
+    found: tuple[int, int] | None = None
+    parts = [p for p in spec.split(".") if p]
+    if len(parts) == 2:
+        cls_name, mem_name = parts
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == mem_name:
+                        found = (int(child.lineno), int(getattr(child, "end_lineno", None) or (child.lineno + 80)))
+                        break
+            if found is not None:
+                break
+    if found is None:
+        leaf = parts[-1] if parts else spec
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == leaf:
+                found = (int(node.lineno), int(getattr(node, "end_lineno", None) or (node.lineno + 80)))
+                break
+    return found
+
+
+def _regex_symbol_span(lines: list[str], leaf: str) -> tuple[int, int] | None:
+    """Keyword-based symbol span fallback (non-AST languages / odd Python layouts)."""
+    sym_re = re.compile(rf"^\s*(?:async\s+def|def|class|function|fn|func)\s+{re.escape(leaf)}\b")
+    for idx_ln, ln_txt in enumerate(lines, start=1):
+        if sym_re.search(ln_txt):
+            return (idx_ln, idx_ln + 80)
+    return None
+
+
+def _reexport_candidate_paths(full_text: str, target: Path, leaf: str, root: Path) -> list[Path]:
+    """Workspace files that this Python module re-exports `leaf` from (incl. star imports)."""
+    try:
+        tree = ast.parse(full_text)
+    except SyntaxError:
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.module is None:
+            continue
+        names = {str(a.name) for a in node.names}
+        if "*" not in names and leaf not in names:
+            continue
+        sub = str(node.module).replace(".", "/")
+        up = target.parent
+        for _ in range(max(0, int(node.level or 0) - 1)):
+            up = up.parent
+        cands: list[Path] = []
+        if int(node.level or 0) > 0:
+            cands.append(up / f"{sub}.py")
+        else:
+            cands.extend([root / f"{sub}.py", root / "src" / f"{sub}.py"])
+        for c in cands:
+            try:
+                rc = c.resolve()
+                rc.relative_to(root)
+            except (ValueError, OSError):
+                continue
+            if rc.is_file() and rc not in seen:
+                seen.add(rc)
+                out.append(rc)
+    return out[:4]
+
+
+def _slice_file_by_spec(
+    target: Path, rel_posix: str, spec: str, max_bytes: int, *, root: Path | None = None
+) -> tuple[str, str]:
+    """Extract whole-prefix, line-range (`10-50`), or AST/regex symbol slice bounded to `max_bytes`.
+
+    Symbol lookups follow Python re-export chains (up to 3 hops, workspace-scoped)
+    so a symbol imported (or star-imported) into this module resolves to its
+    DEFINITION file instead of burning an extra NEEDS_CONTEXT hop.
+    """
     raw_bytes = target.read_bytes()
     cap = max(256, int(max_bytes))
     if not spec:
@@ -676,42 +754,60 @@ def _slice_file_by_spec(target: Path, rel_posix: str, spec: str, max_bytes: int)
             start_ln = max(1, a - 20)
             end_ln = min(len(lines), a + 40)
     else:
+        leaf = spec.split(".")[-1]
         found_span: tuple[int, int] | None = None
         if target.suffix.lower() == ".py":
-            try:
-                tree = ast.parse(full_text)
-                parts = [p for p in spec.split(".") if p]
-                if len(parts) == 2:
-                    cls_name, mem_name = parts
-                    for node in ast.walk(tree):
-                        if isinstance(node, ast.ClassDef) and node.name == cls_name:
-                            for child in node.body:
-                                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == mem_name:
-                                    found_span = (int(child.lineno), int(getattr(child, "end_lineno", None) or (child.lineno + 80)))
-                                    break
-                        if found_span is not None:
-                            break
-                if found_span is None:
-                    leaf = parts[-1] if parts else spec
-                    for node in ast.walk(tree):
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == leaf:
-                            found_span = (int(node.lineno), int(getattr(node, "end_lineno", None) or (node.lineno + 80)))
-                            break
-            except SyntaxError:
-                found_span = None
+            found_span = _py_symbol_span(full_text, spec)
         if found_span is None:
-            leaf = spec.split(".")[-1]
-            sym_re = re.compile(rf"^\s*(?:async\s+def|def|class|function|fn|func)\s+{re.escape(leaf)}\b")
-            for idx_ln, ln_txt in enumerate(lines, start=1):
-                if sym_re.search(ln_txt):
-                    found_span = (idx_ln, min(len(lines), idx_ln + 80))
-                    break
+            found_span = _regex_symbol_span(lines, leaf)
         if found_span is not None:
             start_ln = max(1, found_span[0])
             end_ln = min(len(lines), found_span[1])
         else:
-            raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
-            return rel_posix, raw_text + f"\n... [symbol '{spec}' not found; use NEEDS_CONTEXT: {rel_posix}:start-end]"
+            # BFS through re-export chains (star imports included): a module may
+            # re-export the symbol from several files; the definition can be in
+            # any of them. Bounded to 3 levels, workspace-scoped, cycle-safe.
+            visited = {target.resolve()}
+            frontier: list[tuple[Path, str]] = [(target, full_text)]
+            last_cands: list[str] = []
+            depth = 0
+            while frontier and depth < 3 and found_span is None:
+                nxt: list[tuple[Path, str]] = []
+                for f, ftext in frontier:
+                    if f.suffix.lower() != ".py" or root is None:
+                        continue
+                    cands = [c for c in _reexport_candidate_paths(ftext, f, leaf, root) if c not in visited]
+                    names: list[str] = []
+                    for c in cands:
+                        visited.add(c)
+                        try:
+                            ct = c.read_bytes()[: min(c.stat().st_size, 512_000)].decode("utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        try:
+                            names.append(c.relative_to(root).as_posix())
+                        except ValueError:
+                            names.append(c.name)
+                        span = _py_symbol_span(ct, spec) or _regex_symbol_span(ct.splitlines(), leaf)
+                        if span is not None:
+                            found_span = span
+                            rel_posix = names[-1]
+                            lines = ct.splitlines()
+                            break
+                        nxt.append((c, ct))
+                    if names:
+                        last_cands = names
+                    if found_span is not None:
+                        break
+                frontier = nxt
+                depth += 1
+            if found_span is not None:
+                start_ln = max(1, found_span[0])
+                end_ln = min(len(lines), found_span[1])
+            else:
+                raw_text = raw_bytes[:cap].decode("utf-8", errors="replace")
+                hint = ", ".join(last_cands[:3]) if last_cands else rel_posix
+                return rel_posix, raw_text + f"\n... [symbol '{spec}' not found; check {hint}; use NEEDS_CONTEXT: path:start-end]"
 
     out_lines: list[str] = []
     used = 0
@@ -802,7 +898,7 @@ def pack_local_context(
             continue
         rel_posix = target.relative_to(root).as_posix()
         try:
-            header_label, snippet = _slice_file_by_spec(target, rel_posix, spec, per_cap)
+            header_label, snippet = _slice_file_by_spec(target, rel_posix, spec, per_cap, root=root)
         except OSError:
             continue
         cleaned, kinds = scrub_secrets(snippet)
@@ -2245,6 +2341,27 @@ def pack_git_diff_context(
                 diff_txt = ((df_cached.stdout or "") + "\n" + diff_txt).strip()
         else:
             diff_txt = df.stdout or ""
+        # Untracked new files are invisible to `git diff`; collect them first so
+        # a purely-new-file change still produces a reviewable packet.
+        _CODE_EXTS_U = (
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".c", ".h", ".cpp", ".java", ".sql", ".sh", ".ps1",
+        )
+        untracked_names: list[str] = []
+        for ln in (st.stdout or "").splitlines():
+            if not ln.startswith("?? "):
+                continue
+            rel_u = ln[3:].strip().strip('"').replace("\\", "/").rstrip("/")
+            if not rel_u or rel_u.endswith("/") or not rel_u.lower().endswith(_CODE_EXTS_U):
+                continue
+            if has_sensitive_file_hint(rel_u):
+                continue
+            try:
+                if not (repo_root / rel_u).is_file():
+                    continue
+            except OSError:
+                continue
+            if rel_u not in untracked_names:
+                untracked_names.append(rel_u)
         if not diff_txt.strip() and include_last_commit:
             diff_range = ["HEAD~1..HEAD"]
             df_head = subprocess.run(
@@ -2255,7 +2372,7 @@ def pack_git_diff_context(
             )
             diff_txt = df_head.stdout or ""
             diff_src = "HEAD~1..HEAD"
-        if not diff_txt.strip():
+        if not diff_txt.strip() and not untracked_names:
             return "", []
         stat_proc = subprocess.run(
             ["git", "-C", str(repo_root), "diff", *diff_range, "--stat", *pathspec],
@@ -2323,7 +2440,49 @@ def pack_git_diff_context(
     if stat_txt:
         header_parts.append(f"### Diff Stat\n{stat_txt}")
     header_block, _ = scrub_secrets("\n\n".join(header_parts))
-    diff_budget = max(800, max_bytes - len(header_block) - 120)
+
+    untracked_section = ""
+    if untracked_names:
+        u_files = untracked_names[:4]
+        u_budget = max(1200, min(4096, max_bytes // 3))
+        per_u = max(400, (u_budget - 120) // len(u_files))
+        parts_u: list[str] = []
+        used_u = 0
+        for rel_u in u_files:
+            try:
+                text_u = (repo_root / rel_u).read_bytes()[: 64_000].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            outline_u = _compact_symbol_outline(repo_root / rel_u, text_u, max_chars=220)
+            lines_u = text_u.splitlines()
+            kept_u: list[str] = []
+            k_len_u = 0
+            for u_ln in lines_u:
+                if k_len_u + len(u_ln) + 1 > per_u:
+                    break
+                kept_u.append(u_ln)
+                k_len_u += len(u_ln) + 1
+            omitted_u = max(0, len(lines_u) - len(kept_u))
+            tail_u = (
+                f"\n... [{rel_u}: {omitted_u} more lines; use NEEDS_CONTEXT: {rel_u}:{len(kept_u) + 1}-{len(lines_u)}]"
+                if omitted_u
+                else ""
+            )
+            entry_u = f"#### New file: {rel_u}" + (f"\n{outline_u}" if outline_u else "") + f"\n```\n" + "\n".join(kept_u) + tail_u + "\n```"
+            entry_u, _ = scrub_secrets(entry_u)
+            if used_u + len(entry_u) + 2 > u_budget:
+                break
+            parts_u.append(entry_u)
+            used_u += len(entry_u) + 2
+        if parts_u:
+            untracked_section = "### New files (untracked — invisible to git diff)\n" + "\n\n".join(parts_u)
+            if len(untracked_names) > len(u_files):
+                untracked_section += f"\n... [{len(untracked_names) - len(u_files)} more untracked files not expanded]"
+            for rel_u in untracked_names:
+                if rel_u not in changed_files:
+                    changed_files.append(rel_u)
+
+    diff_budget = max(800, max_bytes - len(header_block) - 120 - (len(untracked_section) + 60 if untracked_section else 0))
 
     rendered_diffs: list[str] = []
     omitted_files: list[str] = []
@@ -2375,6 +2534,8 @@ def pack_git_diff_context(
         diff_section = f"### Diff\n```diff\n{cleaned_all}\n```"
 
     final_block = f"{header_block}\n\n{diff_section}"
+    if untracked_section:
+        final_block += "\n\n" + untracked_section
     if len(final_block) > max_bytes:
         final_block = final_block[: max(256, max_bytes - 20)].rstrip() + "\n... [diff truncated]\n```"
     return final_block, changed_files[:8]

@@ -272,6 +272,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_lrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_erep = sub.add_parser(
+        "epoch-report",
+        help="Summarize persisted MITM epoch, compaction, savings, and frozen-prefix state (read-only)",
+    )
+    p_erep.add_argument(
+        "--mitm-dir",
+        default=None,
+        help="Override MITM persistence directory (default: %LOCALAPPDATA%\\frostbyte\\mitm)",
+    )
+    p_erep.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum conversations to display (default: 20)",
+    )
+    p_erep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1040,6 +1057,20 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_ledger_report(report) + "\n")
+        return 0
+
+    if args.subcommand == "epoch-report":
+        from .epoch_report import build_epoch_report, format_epoch_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        mdir_override: Path | None = Path(args.mitm_dir).expanduser() if args.mitm_dir else None
+        report = build_epoch_report(mdir_override, limit=int(args.limit))
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_epoch_report(report) + "\n")
         return 0
 
     return 1
