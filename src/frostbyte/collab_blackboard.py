@@ -521,6 +521,7 @@ def record_plan_vote(
                 b["approved_plan_hash"] = ""
                 b["plan_objection_note"] = ""
                 b["debate_last_error"] = ""
+                b["debate_contract_signoffs"] = {}
                 obs_prev = b.get("plan_open_objections")
                 if isinstance(obs_prev, list):
                     for o in obs_prev:
@@ -716,6 +717,20 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
                 f"  · evidence[{str(ev.get('kind') or 'ref')}]: {str(ev.get('ref') or '')[:400]}"
                 f" — {str(ev.get('claim') or '')[:400]}"
             )
+        for ch in item.get("proposed_changes") or []:
+            if not isinstance(ch, dict):
+                continue
+            lines.append(
+                f"  · change: {str(ch.get('file') or '')[:200]}:{str(ch.get('symbol') or '')[:80]}"
+                f" — {str(ch.get('change') or '')[:240]} (verify: {str(ch.get('verify') or '')[:120]})"
+            )
+        for resp in item.get("responses") or []:
+            if not isinstance(resp, dict):
+                continue
+            lines.append(
+                f"  · response {str(resp.get('objection_id') or '')[:40]}: {str(resp.get('disposition') or '')}"
+                f" — {str(resp.get('rationale') or '')[:240]}"
+            )
         for wi in item.get("what_if_risks") or []:
             if isinstance(wi, dict):
                 scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
@@ -831,6 +846,7 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
                 "claim": str(ob.get("claim") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
                 "evidence_ref": ev_ref[:DEBATE_MAX_FIELD_CHARS],
                 "requested_change": str(ob.get("requested_change") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+                "target_actor": _normalize_debate_actor(ob.get("target_actor") or ob.get("target_to")),
             }
         )
     responses: list[dict[str, Any]] = []
@@ -863,6 +879,24 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "expected": _debate_str_list(ver.get("expected")),
         "evidence": _debate_str_list(ver.get("evidence")),
     }
+    # Execution contract pinning: explicit flag/file/exit-code/JSON-key specs the
+    # plan commits to; every actor's accept must confirm them by name.
+    contract: list[dict[str, Any]] = []
+    for c in src.get("contract") or src.get("agreed_contract") or []:
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name") or c.get("item") or "").strip()[:200]
+        if not cname:
+            continue
+        contract.append(
+            {
+                "name": cname,
+                "type": str(c.get("type") or "spec").strip().lower()[:24],
+                "value": str(c.get("value") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+            }
+        )
+    contract_confirmed = _debate_str_list(src.get("contract_confirmed"))[:12]
+    retracted_claims = _debate_str_list(src.get("retracted_claims"))[:6]
     try:
         confidence = float(src.get("confidence"))
     except (TypeError, ValueError):
@@ -912,10 +946,18 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "verification": verification,
         "confidence": max(0.0, min(1.0, confidence)),
         "unverified_claims": _debate_str_list(src.get("unverified_claims"))[:12],
+        "contract": contract[:12],
+        "contract_confirmed": contract_confirmed,
+        "retracted_claims": retracted_claims,
     }
 
 
-def validate_debate_turn(turn: dict[str, Any], *, open_objections: list[dict[str, Any]] | None = None) -> list[str]:
+def validate_debate_turn(
+    turn: dict[str, Any],
+    *,
+    open_objections: list[dict[str, Any]] | None = None,
+    agreed_contract: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Fail-closed validation of a normalized DebateTurn; returns list of error codes."""
     errors: list[str] = []
     if not isinstance(turn, dict):
@@ -1000,6 +1042,14 @@ def validate_debate_turn(turn: dict[str, Any], *, open_objections: list[dict[str
                 errors.append("bad_disposition")
             if actor == "main" and not str(resp.get("rationale") or "").strip():
                 errors.append("response_rationale_empty")
+        # Contract pinning: an accept is only valid after the actor confirms
+        # every pinned contract item (flags, files, exit codes, JSON keys).
+        if agreed_contract:
+            confirmed = {str(x).strip() for x in (turn.get("contract_confirmed") or [])}
+            for c in agreed_contract:
+                cname = str(c.get("name") if isinstance(c, dict) else c).strip()
+                if cname and cname not in confirmed:
+                    errors.append(f"accept_contract_unconfirmed:{cname[:48]}")
     for resp in turn.get("responses") or []:
         if isinstance(resp, dict):
             disp = str(resp.get("disposition") or "").strip().lower()
@@ -1289,6 +1339,61 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
     return "ok"
 
 
+def _actor_provider_error_streak(board: dict[str, Any], role: str) -> int:
+    """Trailing abstain+provider_error log entries for one actor (other actors' interleaved entries ignored)."""
+    n = 0
+    for item in reversed(board.get("plan_debate_log") or []):
+        if not isinstance(item, dict) or str(item.get("role") or "").strip().lower() != role:
+            continue
+        if str(item.get("stance") or "") == "abstain" and "provider_error" in str(item.get("note") or ""):
+            n += 1
+        else:
+            break
+    return n
+
+
+def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
+    """2-of-3 quorum escape for one actor stuck in repeated provider errors.
+
+    Strict conditions: the unavailable actor is helper or web_relay (Main's
+    accept is always required for the write-lock); Main AND the remaining
+    provider both hold agree votes with confidence >= threshold; the remaining
+    provider carries no unverified claims; grounded ratio >= threshold.
+    """
+    min_conf, min_ground = _debate_thresholds()
+    quality = board.get("debate_quality") if isinstance(board.get("debate_quality"), dict) else {}
+    try:
+        gr = float(quality.get("grounded_ratio"))
+    except (TypeError, ValueError):
+        gr = 0.0
+    if gr < min_ground:
+        return None
+    confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+    unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+
+    def _solid(role: str, actor: str) -> bool:
+        if str(board.get(f"{role}_plan_vote") or "").strip().lower() != "agree":
+            return False
+        try:
+            if float(confs.get(actor)) < min_conf:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    provider_roles = (("helper", "helper"), ("reviewer", "web_relay"))
+    for role, actor in provider_roles:
+        if _actor_provider_error_streak(board, role) < 2:
+            continue
+        other_role, other_actor = provider_roles[1] if role == "helper" else provider_roles[0]
+        if _solid("executor", "main") and _solid(other_role, other_actor):
+            other_claims = unv.get(other_actor) or []
+            if isinstance(other_claims, list) and any(str(c).strip() for c in other_claims):
+                continue
+            return {"actor": actor, "reason": "provider_error_streak"}
+    return None
+
+
 def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
@@ -1309,6 +1414,18 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     )
     if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree:
         return "main_not_accepted"
+    # Contract pinning: every actor must have confirmed every pinned contract
+    # item before convergence is legal. Checked before vote-pending so the most
+    # actionable reason surfaces (sign-offs are collected via accept turns).
+    contract = [
+        c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ]
+    if contract:
+        signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+        for a in ("helper", "web_relay", "main"):
+            confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
+            if any(str(c.get("name") or "").strip() not in confirmed for c in contract):
+                return "contract_unconfirmed"
     if not votes_agree:
         return "votes_pending"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
@@ -1316,6 +1433,10 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         return "no_verification"
     gate = compute_debate_quality_gate(board)
     if gate != "ok":
+        quorum = _degraded_quorum_check(board)
+        if quorum:
+            board["debate_degraded_quorum"] = quorum
+            return "converged"
         return gate
     return "converged"
 
@@ -1357,7 +1478,10 @@ def record_debate_turn(
     with file_flock(lpath):
         b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
         open_obs = b.get("plan_open_objections") if isinstance(b.get("plan_open_objections"), list) else []
-        errors = validate_debate_turn(norm, open_objections=open_obs)
+        prev_contract = [
+            c for c in (b.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
+        ]
+        errors = validate_debate_turn(norm, open_objections=open_obs, agreed_contract=prev_contract)
         if errors:
             b["debate_last_error"] = ",".join(errors)
             b["updated_at"] = time.time()
@@ -1480,6 +1604,10 @@ def record_debate_turn(
                 if other != role:
                     b[f"{other}_plan_vote"] = "pending"
             b["approved_plan_hash"] = ""
+            # Execution contract pinning: the (re)proposal defines the contract;
+            # a revised plan resets all signoffs.
+            b["debate_agreed_contract"] = list(norm.get("contract") or [])
+            b["debate_contract_signoffs"] = {}
             if norm.get("verification"):
                 b["debate_verification"] = norm["verification"]
         elif stance == "accept":
@@ -1502,7 +1630,22 @@ def record_debate_turn(
             for c in (norm.get("unverified_claims") or [])
             if str(c).strip()
         ][:12]
+        # Retraction: the actor explicitly withdraws its own stale claims when
+        # new evidence invalidates them (objection queue moves on without
+        # carrying outdated assumptions).
+        retr = [str(x).strip().lower() for x in (norm.get("retracted_claims") or []) if str(x).strip()]
+        if retr:
+            kept = [
+                c
+                for c in unv[actor]
+                if not any(r in str(c).lower() or str(c).lower() in r for r in retr)
+            ]
+            unv[actor] = kept
         b["debate_unverified_claims"] = unv
+        if norm.get("contract_confirmed"):
+            signoffs = dict(b.get("debate_contract_signoffs") or {})
+            signoffs[actor] = [str(x)[:200] for x in norm["contract_confirmed"]]
+            b["debate_contract_signoffs"] = signoffs
         quality = compute_debate_quality(b, norm)
         b["debate_quality"] = quality
         # Update progress signature + budget.
@@ -1530,6 +1673,9 @@ def record_debate_turn(
             "what_if_risks": norm.get("what_if_risks") or [],
             "objections": norm.get("objections") or [],
             "responses": norm.get("responses") or [],
+            "proposed_changes": norm.get("proposed_changes") or [],
+            "contract_confirmed": norm.get("contract_confirmed") or [],
+            "retracted_claims": norm.get("retracted_claims") or [],
             "plan_hash": str(b.get("plan_hash") or ""),
             "confidence": float(norm.get("confidence") or 0.0),
             "quality": quality,
@@ -1618,8 +1764,24 @@ def format_debate_packet(board: dict[str, Any]) -> str:
             lines.append(
                 f"- {o.get('id')} [{o.get('severity')}] {st}: {o.get('claim')}"
                 + (f" (evidence: {o.get('evidence_ref')})" if o.get("evidence_ref") else "")
+                + (f" (target: {o.get('target_actor')})" if o.get("target_actor") else "")
                 + (f" -> {o.get('requested_change')}" if o.get("requested_change") else "")
             )
+    contract = [
+        c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ]
+    if contract:
+        signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+        lines.append("Agreed contract (every actor's accept MUST confirm ALL items via contract_confirmed):")
+        for c in contract:
+            lines.append(f"- [{c.get('type')}] {c.get('name')} = {c.get('value')}")
+        lines.append(f"Contract signoffs so far: {signoffs or {}}")
+    dq = board.get("debate_degraded_quorum") if isinstance(board.get("debate_degraded_quorum"), dict) else None
+    if dq:
+        lines.append(
+            f"DEGRADED QUORUM RISK: actor {dq.get('actor')} unavailable ({dq.get('reason')}); "
+            "consensus reached by 2-of-3 (Main + one provider) with grounded evidence."
+        )
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if ver.get("commands") or ver.get("expected"):
         lines.append(f"Verification: commands={ver.get('commands') or []} expected={ver.get('expected') or []}")

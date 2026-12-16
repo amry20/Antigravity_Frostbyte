@@ -239,6 +239,11 @@ class StaleReviewerRevoteTests(unittest.TestCase):
         board = cb.load_blackboard(self.sid, base_dir=self.cdir)
         self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
         board["reviewer_plan_vote"] = "agree"
+        # votes now all agree, but reviewer's own stance is still a stale
+        # `counter` -> fast-track re-poll routes to web_relay (feature #4),
+        # not back to Main.
+        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        board["debate_actor_stance"]["web_relay"] = "accept"
         self.assertEqual(debate_engine.select_next_actor(board), "main")
 
     def test_reneg_job_revotes_and_approves_without_orphan_task(self) -> None:

@@ -147,12 +147,41 @@ def select_next_actor(
             if helper_avail and _stalled_partials("helper") < 2:
                 return "helper"
             return "main"
+        # Targeted objection: the author explicitly aimed it at one actor — that
+        # actor answers directly instead of the generic raised_by routing.
+        tgt = str(open_blockers[-1].get("target_actor") or "").strip().lower()
+        if tgt in ("helper", "web_relay", "main"):
+            if tgt == "helper" and not helper_avail:
+                pass
+            else:
+                return tgt
         raised_by = str(open_blockers[-1].get("raised_by") or "").strip().lower()
         if raised_by == "web_relay":
             if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
                 return "helper"
             return "main"
         return "web_relay"
+    # Fast-track re-poll: all blocker/major objections resolved and every vote
+    # already agrees — give the floor to the actor that has not updated its own
+    # stance/confidence yet (e.g. still `counter` or confidence < threshold) so
+    # consensus is not held by one actor's stale state. This preempts stale
+    # re-vote / challenger scheduling on a settled board.
+    if votes_agree_now:
+        confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+        min_conf = collab_blackboard._debate_thresholds()[0]
+
+        def _conf(a: str) -> float:
+            try:
+                return float(confs.get(a))
+            except (TypeError, ValueError):
+                return 0.0
+
+        weak = [a for a in ("web_relay", "helper", "main") if str(stances.get(a) or "").strip().lower() not in ("accept",) or _conf(a) < min_conf]
+        if weak:
+            if "helper" in weak and not helper_avail:
+                weak = [a for a in weak if a != "helper"]
+            if weak:
+                return min(weak, key=_conf)
     # Unfulfilled need_context from the remote Reviewer (read budget exhausted
     # or unresolvable path): local verification belongs to Helper, not another
     # remote round.
@@ -296,14 +325,19 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
         '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
         '"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
-        '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"..."}],'
+        '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|web_relay"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
-        '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],"confidence":0.8}.\n'
+        '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],'
+        '"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"--limit","value":"prefix scan only"}],'
+        '"contract_confirmed":["--limit","exit_code"],"retracted_claims":["stale claim text"],"confidence":0.8}.\n'
         "what_if_risks minimum: the initial propose needs >= 5 concrete scenarios (edge cases, failures, timeouts, concurrency, regressions); "
         "revise/counter/accept/reject turns need >= 1 NEW delta risk specific to that round's findings "
         "— do not copy-paste the same five generic scenarios every turn.\n"
         '"plan_hash" must be a short stable plan ID (e.g. "collab-report-v1"), kept identical across turns about the same plan; never use placeholders like "n/a".\n'
+        "Contract pinning: propose/revise must pin every explicit execution contract in contract[] — CLI flags (name=value), file names, exit codes, JSON output keys. "
+        "Every actor's accept must list ALL pinned contract names in contract_confirmed (accept without full confirmation is rejected). "
+        "Aim objections at the responsible actor with target_actor when known, and retract your own outdated claims via retracted_claims when new evidence invalidates them.\n"
         "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
         "unverified_claims may only list things verifiable BEFORE execution (schemas, contracts, existing files); "
         "work that is not yet written/implemented/executed is execution-phase verification — never list it there (the gate ignores it). "
