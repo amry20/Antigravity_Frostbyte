@@ -1504,6 +1504,28 @@ def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+_ROLE_TO_ACTOR = {"reviewer": "web_relay", "helper": "helper", "executor": "main"}
+
+
+def _effective_plan_vote(board: dict[str, Any], role: str) -> str:
+    """Vote for a role from the stored field, else derived from that actor's stance.
+
+    An ``accept``/``propose``/``revise`` turn IS the actor's affirmative vote. The
+    cached ``*_plan_vote`` can be reset by a later plan-vote action; the recorded
+    stance is authoritative, so derive from it to keep convergence correct.
+    """
+    v = str(board.get(f"{role}_plan_vote") or "").strip().lower()
+    if v in ("agree", "object"):
+        return v
+    actor = _ROLE_TO_ACTOR.get(role, "")
+    st = str((board.get("debate_actor_stance") or {}).get(actor) or "").strip().lower()
+    if st in ("accept", "propose", "revise"):
+        return "agree"
+    if st in ("counter", "reject"):
+        return "object"
+    return v or "pending"
+
+
 def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
@@ -1519,7 +1541,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         return "open_objections"
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     votes_agree = all(
-        str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree"
+        _effective_plan_vote(board, r) == "agree"
         for r in ("helper", "reviewer", "executor")
     )
     if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree:
@@ -1544,7 +1566,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
                 return "contract_unconfirmed"
     if not votes_agree:
         remaining_agree = all(
-            str(board.get(f"{r}_plan_vote") or "").strip().lower() == "agree" for r in ("helper", "executor")
+            _effective_plan_vote(board, r) == "agree" for r in ("helper", "executor")
         )
         if not (quorum_pre and waived == {"web_relay"} and remaining_agree):
             return "votes_pending"

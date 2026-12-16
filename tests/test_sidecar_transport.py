@@ -55,7 +55,10 @@ def test_map_model_and_think_suffix() -> None:
     assert web_relay_client._map_model_to_sidecar("", None, "gemini-default") == "gemini-default"
     assert web_relay_client._map_model_to_sidecar("gemini-3.6-flash", None, "x") == "gemini-3.6-flash"
     assert web_relay_client._sidecar_think_suffix("low") == "@think=0"
-    assert web_relay_client._sidecar_think_suffix("high") == ""
+    assert web_relay_client._sidecar_think_suffix("high") == "@think=4"
+    assert web_relay_client._sidecar_think_suffix("medium") == "@think=4"
+    assert web_relay_client._sidecar_think_suffix("auto") == ""
+    assert web_relay_client._sidecar_think_suffix(None, "thinking") == "@think=4"
 
 
 def test_sidecar_turn_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,7 +81,7 @@ def test_sidecar_turn_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert res["meta"]["transport"] == "sidecar"
     assert calls[0]["url"].endswith("/v1/chat/completions")
     assert calls[0]["api_key"] == "sk-gemini"
-    assert calls[0]["payload"]["model"] == "gemini-4-hydrogen"
+    assert calls[0]["payload"]["model"] == "gemini-4-hydrogen@think=4"
     assert calls[0]["payload"]["user"] == "ws1"
     assert calls[0]["payload"]["stream"] is False
 

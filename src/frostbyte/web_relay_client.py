@@ -2644,9 +2644,20 @@ def _map_model_to_sidecar(model: str | None, mode_id: str | None, default_model:
     return default_model
 
 
-def _sidecar_think_suffix(effort: str | None) -> str:
+def _sidecar_think_suffix(effort: str | None, model: str | None = None) -> str:
+    """Map FrostByte effort/model tier to the sidecar's ``@think=N`` (inner[17]).
+
+    The sidecar parses ``@think=N`` off the model string (models.go Resolve) and
+    it is the only way the chosen thinking level reaches the wire; relying on the
+    model's built-in default silently ignores the user's selection.
+    """
     e = re.sub(r"[\s_]+", "-", str(effort or "").strip().lower())
-    if e in ("low", "minimal", "min", "fast"):
+    m = re.sub(r"[\s_]+", "-", str(model or "").strip().lower())
+    if m in ("thinking", "pro-thinking", "4-hydrogen-thinking", "ultra") or e in (
+        "medium", "med", "high", "extended", "max", "xhigh", "deep-think"
+    ):
+        return "@think=4"
+    if e in ("low", "minimal", "min"):
         return "@think=0"
     return ""
 
@@ -2723,7 +2734,7 @@ def _stream_gemini_turn_sidecar(
     url, key, default_model = _sidecar_conf(base_dir, eff_acct)
     session_id = _sidecar_session_id(relay_id, base_dir, eff_acct)
     side_model = _map_model_to_sidecar(model, mode_id, default_model)
-    suffix = _sidecar_think_suffix(effort)
+    suffix = _sidecar_think_suffix(effort, model)
     if suffix and "@think=" not in side_model:
         side_model += suffix
     turn_id = str(uuid.uuid4())
