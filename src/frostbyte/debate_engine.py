@@ -267,7 +267,11 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
             break
     if not plan_text and isinstance(board.get("last_audit_plan"), dict):
         plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
-    debate_ctx = collab_blackboard.format_plan_debate_log(board)
+    # Remote actor prompts stay lean: fewer history entries (the persistent
+    # relay chat already remembers earlier turns) to cut generation latency.
+    debate_ctx = collab_blackboard.format_plan_debate_log(
+        board, max_entries=6 if actor == "web_relay" else 12
+    )
     packet = collab_blackboard.format_debate_packet(board)
     repo_map = str(board.get("debate_repo_map") or "").strip()
     if actor == "web_relay":

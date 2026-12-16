@@ -1606,7 +1606,7 @@ def test_mcp_fb_web_chat_and_status_auto_resolve_needs_context_via_helper(
 def test_relay_max_turns_raised_and_mid_task_check_does_not_burn_turn_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert web_relay_store.DEFAULT_RELAY_MAX_TURNS >= 200
+    assert web_relay_store.DEFAULT_RELAY_MAX_TURNS >= 100
     web_relay_store.save_cookie("__Secure-1PSID=abc; SAPISID=xyz", base_dir=tmp_path)
     web_relay_store.save_state(
         {"logged_in": True, "snlm0e": "tok", "f_sid": "1", "bl": "boq_1", "gql_sub_unavailable": True},
@@ -2149,7 +2149,8 @@ def test_stream_gemini_turn_uses_shared_deadline_for_canned_fallback(
 
 
 def test_default_relay_char_budget_forces_rotation() -> None:
-    assert web_relay_store.DEFAULT_RELAY_MAX_CHARS == 450_000
+    # proactive rotation budget (u12/u15: latency degrades long before 450k)
+    assert web_relay_store.DEFAULT_RELAY_MAX_CHARS == 280_000
     need, reason = web_relay_store.should_rotate_relay(
         {
             "conversation_id": "c_big",

@@ -551,7 +551,15 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
             return None
         if bool(board.get("escalation_flag")):
             return None
-        if (plan_round >= 1 or plan_cons != "none") and not collab_blackboard.is_plan_approved(board):
+        # A debate is LIVE once its status is active or any turn is recorded:
+        # the pre-plan grace window and failed/expired-task releases must NOT
+        # open the write-lock mid-debate (u13/u14/u15b leaks).
+        debate_live = (
+            str(board.get("debate_status") or "").strip().lower()
+            in collab_blackboard.DEBATE_ACTIVE_STATUSES
+            or bool(board.get("plan_debate_log"))
+        )
+        if (plan_round >= 1 or plan_cons != "none" or debate_live) and not collab_blackboard.is_plan_approved(board):
             hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
             rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
             ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
@@ -559,7 +567,8 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 pt_chk = board.get("pending_web_task")
                 if not isinstance(pt_chk, dict) or not pt_chk:
                     if (
-                        not str(board.get("plan_hash") or "").strip()
+                        not debate_live
+                        and not str(board.get("plan_hash") or "").strip()
                         and not str(board.get("plan_objection_note") or "").strip()
                         and not (board.get("plan_open_objections") or [])
                     ):
@@ -583,7 +592,11 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                         except Exception:
                             pt_failed = False
                     if pt_expired or pt_failed:
-                        return None
+                        # Task died mid-debate: keep the lock closed (the gate-hold
+                        # redispatch machinery re-dispatches); releasing here let
+                        # Main write files while the reviewer never finished (u15b).
+                        if not debate_live:
+                            return None
             pending_roles = [
                 r
                 for r in ("helper", "reviewer", "executor")
@@ -3766,6 +3779,70 @@ def handle_post_invocation(
         conv_id = _extract_conversation_id(data)
         state_path = _post_invocation_state_path(cfg)
         state = _load_post_invocation_state(state_path)
+
+        # Gate-violation net (runs before stall logic): if the pre-execution
+        # debate is live, the plan is NOT approved, and the workspace has dirty
+        # files, some mutation path bypassed the PreToolUse deny (unknown tool
+        # name / manual edit). Warn loudly, record on the board; never auto-
+        # revert (must not destroy user data). Throttled per 60s via board.
+        try:
+            if conv_id and conv_id != "default":
+                from . import collab_blackboard
+
+                cdir_v = collab_blackboard.resolve_collab_dir()
+                bpath_v, _ = collab_blackboard._board_paths(conv_id, cdir_v)
+                if bpath_v.is_file():
+                    board_v = collab_blackboard.load_blackboard(conv_id, base_dir=cdir_v)
+                    live_v = (
+                        str(board_v.get("debate_status") or "").strip().lower()
+                        in collab_blackboard.DEBATE_ACTIVE_STATUSES
+                        or bool(board_v.get("plan_debate_log"))
+                    )
+                    if (
+                        live_v
+                        and not collab_blackboard.is_plan_approved(board_v)
+                        and not board_v.get("escalation_flag")
+                        and time.time() - float(board_v.get("gate_violation_warned_at") or 0.0) > 60.0
+                    ):
+                        ws_v = str(board_v.get("workspace_cwd") or "").strip()
+                        if ws_v and Path(ws_v).is_dir():
+                            import subprocess as _sp
+
+                            out_v = _sp.run(
+                                ["git", "status", "--porcelain"],
+                                cwd=ws_v,
+                                capture_output=True,
+                                text=True,
+                                timeout=4,
+                            )
+                            dirty_v = [ln for ln in (out_v.stdout or "").splitlines() if ln.strip()]
+                            if dirty_v:
+                                collab_blackboard.update_blackboard(
+                                    conv_id,
+                                    {
+                                        "gate_violation_warned_at": time.time(),
+                                        "gate_violation_files": [str(d)[:120] for d in dirty_v[:12]],
+                                    },
+                                    base_dir=cdir_v,
+                                )
+                                return {
+                                    "injectSteps": [
+                                        {
+                                            "systemMessage": {
+                                                "systemMessage": (
+                                                    "[FrostByte Gate Violation] Unsanctioned file mutations detected while the "
+                                                    f"pre-execution plan gate is CLOSED ({len(dirty_v)} dirty files: "
+                                                    + ", ".join(str(d)[3:].strip() for d in dirty_v[:5])
+                                                    + "). These edits are NOT approved work: revert them "
+                                                    "(`git restore <file>`; move brand-new files aside) or ask the user to approve an "
+                                                    "escalation, then wait for plan_consensus=approved before implementing."
+                                                )
+                                            }
+                                        }
+                                    ]
+                                }
+        except Exception:
+            pass
 
         stop_reason = str(
             data.get("stopReason") or data.get("finishReason") or data.get("terminationReason") or ""

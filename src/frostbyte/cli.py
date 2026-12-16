@@ -399,6 +399,34 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cacherep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_snaprep = sub.add_parser(
+        "snapshot-report",
+        help="Summarize persisted repo-map snapshots, age, size, entries/diff, and staleness (read-only)",
+    )
+    p_snaprep.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (uses <data-dir>/maps when --map-dir is omitted)",
+    )
+    p_snaprep.add_argument(
+        "--map-dir",
+        default=None,
+        help="Override repo-map snapshot directory (default: config map_dir)",
+    )
+    p_snaprep.add_argument(
+        "--id",
+        dest="snapshot_id",
+        default=None,
+        help="Inspect a single snapshot by ID (or unique ID prefix / map_hash)",
+    )
+    p_snaprep.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum snapshots to display (default: 20; aggregations scan all snapshots)",
+    )
+    p_snaprep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     return parser
 
 
@@ -1295,6 +1323,30 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_cache_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "snapshot-report":
+        from .snapshot_report import build_snapshot_report, format_snapshot_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        if args.snapshot_id is not None and not str(args.snapshot_id).strip():
+            sys.stderr.write("error: --id must be non-empty\n")
+            return 2
+        mdir_override: Path | None = Path(args.map_dir).expanduser() if args.map_dir else None
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_snapshot_report(
+            mdir_override,
+            data_dir=ddir_override,
+            cfg=cfg,
+            snapshot_id=args.snapshot_id,
+            limit=int(args.limit),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_snapshot_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     return 1

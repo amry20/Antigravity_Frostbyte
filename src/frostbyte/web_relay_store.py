@@ -33,8 +33,11 @@ ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_TASK_TTL_SECONDS = 86_400
 DEFAULT_ORPHAN_TASK_AGE_SECONDS = 900.0
-DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "240") or 240))
-DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "450000") or 450000))
+# Generation latency on Gemini Web degrades well BEFORE the hard 450k context
+# cap (u12/u15 timeouts). Rotate proactively at softer budgets; handover summary
+# is local/free, so earlier rotation costs nothing but keeps every turn fast.
+DEFAULT_RELAY_MAX_TURNS = max(4, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_TURNS", "120") or 120))
+DEFAULT_RELAY_MAX_CHARS = max(20_000, int(os.environ.get("FROSTBYTE_WEB_RELAY_MAX_CHARS", "280000") or 280000))
 DEFAULT_CDP_REFRESH_MAX_USES = max(1, int(os.environ.get("FROSTBYTE_WEB_RELAY_CDP_MAX_USES", "1") or 1))
 _GLOBAL_STATE_KEYS = (
     "auto_route",
