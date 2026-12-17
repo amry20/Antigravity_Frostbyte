@@ -7,6 +7,8 @@ hook/CLI (`debate_status=waiting_main`), never executed here.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import time
@@ -430,21 +432,191 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
     )
 
 
+def _item_digest(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _open_objections_map(board: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
+    out: dict[str, tuple[dict[str, Any], str]] = {}
+    for o in board.get("plan_open_objections") or []:
+        if not isinstance(o, dict):
+            continue
+        oid = str(o.get("id") or "").strip()
+        if not oid:
+            continue
+        st = str(o.get("status") or "open").strip()
+        if st in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES:
+            continue
+        dg = _item_digest(
+            {
+                "status": st,
+                "severity": str(o.get("severity") or "").strip(),
+                "claim": str(o.get("claim") or "").strip(),
+                "target": str(o.get("target") or "").strip(),
+                "requested_change": str(o.get("requested_change") or "").strip(),
+            }
+        )
+        out[oid] = (o, dg)
+    return out
+
+
+def _resolved_objection_ids(board: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for o in board.get("plan_open_objections") or []:
+        if not isinstance(o, dict):
+            continue
+        oid = str(o.get("id") or "").strip()
+        if not oid:
+            continue
+        st = str(o.get("status") or "open").strip()
+        if st in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES:
+            ids.append(oid)
+    return sorted(set(ids))
+
+
+def _contract_map(board: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
+    out: dict[str, tuple[dict[str, Any], str]] = {}
+    for c in board.get("debate_agreed_contract") or []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        dg = _item_digest(
+            {
+                "type": str(c.get("type") or "").strip(),
+                "value": str(c.get("value") or "").strip(),
+                "target": str(c.get("target") or "").strip(),
+                "check": str(c.get("check") or "").strip(),
+            }
+        )
+        out[name] = (c, dg)
+    return out
+
+
+def _context_fingerprint(board: dict[str, Any]) -> dict[str, Any]:
+    """Build a deterministic fingerprint of the board state delivered to the relay."""
+    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+    last_ts = str(log[-1].get("ts") or "") if log else ""
+    refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:8]
+    open_fp = {oid: dg for oid, (_, dg) in sorted(_open_objections_map(board).items())}
+    resolved_ids = _resolved_objection_ids(board)
+    contract_fp = {cname: dg for cname, (_, dg) in sorted(_contract_map(board).items())}
+    core = {
+        "plan_hash": str(board.get("plan_hash") or "").strip(),
+        "open_objections": open_fp,
+        "resolved_ids": resolved_ids,
+        "contract": contract_fp,
+        "refs": refs,
+        "log_len": len(log),
+        "last_ts": last_ts,
+    }
+    return {
+        "v": 2,
+        "gen": int(board.get("debate_relay_gen") or 0),
+        "sidecar_sid": str(board.get("debate_sidecar_session_id") or "").strip(),
+        "gemini_cid": str(board.get("debate_gemini_cid") or "").strip(),
+        **core,
+        "fp": _item_digest(core),
+    }
+
+
+def _should_send_delta(board: dict[str, Any], marker: Any) -> tuple[bool, str]:
+    """Check whether delta mode is valid; otherwise return (False, fallback_reason)."""
+    if not isinstance(marker, dict):
+        return False, "no_marker"
+    last_ts = str(marker.get("last_ts") or "")
+    log_len = int(marker.get("log_len") or 0)
+    if not last_ts and log_len <= 0:
+        return False, "no_marker"
+    if int(marker.get("gen") or -1) != int(board.get("debate_relay_gen") or 0):
+        return False, "gen_changed"
+    cur_sid = str(board.get("debate_sidecar_session_id") or "").strip()
+    prev_sid = str(marker.get("sidecar_sid") or "").strip()
+    if (cur_sid or prev_sid) and cur_sid != prev_sid:
+        return False, "sidecar_session_changed"
+    cur_cid = str(board.get("debate_gemini_cid") or "").strip()
+    prev_cid = str(marker.get("gemini_cid") or "").strip()
+    if cur_cid and prev_cid and cur_cid != prev_cid:
+        return False, "gemini_cid_changed"
+    if bool(board.get("debate_relay_fresh_chat")):
+        return False, "sidecar_fresh_chat"
+    return True, ""
+
+
+def build_context_delta(board: dict[str, Any], marker: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically compute only the new/changed slices since ``marker``."""
+    last_ts = str(marker.get("last_ts") or "")
+    marker_log_len = int(marker.get("log_len") or 0)
+    seen_refs = {str(r) for r in (marker.get("refs") or [])}
+    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+    if last_ts:
+        new_entries = [x for x in log if str(x.get("ts") or "") > last_ts][-6:]
+    elif marker_log_len > 0:
+        new_entries = log[marker_log_len:][-6:]
+    else:
+        new_entries = []
+
+    new_slices = [
+        s
+        for s in (board.get("debate_shared_slices") or [])
+        if isinstance(s, dict) and str(s.get("ref") or "") not in seen_refs
+    ][-3:]
+
+    open_map = _open_objections_map(board)
+    prev_open_raw = marker.get("open_objections")
+    prev_open = prev_open_raw if isinstance(prev_open_raw, dict) else {}
+    new_objections = [o for oid, (o, dg) in sorted(open_map.items()) if prev_open.get(oid) != dg]
+
+    resolved_ids = _resolved_objection_ids(board)
+    prev_resolved = {str(x) for x in (marker.get("resolved_ids") or [])}
+    newly_resolved_ids = [oid for oid in resolved_ids if oid not in prev_resolved]
+
+    contract_map = _contract_map(board)
+    prev_contract_raw = marker.get("contract")
+    prev_contract = prev_contract_raw if isinstance(prev_contract_raw, dict) else {}
+    revised_contract = [c for cname, (c, dg) in sorted(contract_map.items()) if prev_contract.get(cname) != dg]
+
+    # Stale-delta guard: never silently drop a pinned contract item or an open objection.
+    emitted_open_ids = {str(o.get("id") or "").strip() for o in new_objections}
+    emitted_contract_names = {str(c.get("name") or "").strip() for c in revised_contract}
+    guard_ok = True
+    if (prev_open_raw is not None and not isinstance(prev_open_raw, dict)) or (
+        prev_contract_raw is not None and not isinstance(prev_contract_raw, dict)
+    ):
+        guard_ok = False
+    for oid, (_, dg) in open_map.items():
+        if prev_open.get(oid) != dg and oid not in emitted_open_ids:
+            guard_ok = False
+            break
+    if guard_ok:
+        for cname, (_, dg) in contract_map.items():
+            if prev_contract.get(cname) != dg and cname not in emitted_contract_names:
+                guard_ok = False
+                break
+
+    return {
+        "new_entries": new_entries,
+        "new_slices": new_slices,
+        "new_objections": new_objections,
+        "newly_resolved_ids": newly_resolved_ids,
+        "revised_contract": revised_contract,
+        "pinned_contract_names": sorted(contract_map.keys()),
+        "guard_ok": guard_ok,
+    }
+
+
 def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any]) -> str:
     """Compact continuation turn for the persistent relay chat: only what is
-    NEW since the last delivered turn (log entries by ts, slices by ref) plus a
-    3-line schema reminder - replaces re-sending 30k+ chars every turn."""
-    last_ts = str(marker.get("last_ts") or "")
-    seen_refs = {str(r) for r in (marker.get("refs") or [])}
+    NEW since the last delivered turn (log entries, slices, objections,
+    resolved ids, revised contract lines) plus a 3-line schema reminder."""
+    delta = build_context_delta(board, marker)
     lines = [
         f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or 'n/a')} | fb_sid={str(board.get('session_key') or '')}]",
         "Earlier context is already in this chat - do NOT restate it and do NOT re-request slices listed as delivered.",
     ]
-    new_entries = [
-        x
-        for x in (board.get("plan_debate_log") or [])
-        if isinstance(x, dict) and str(x.get("ts") or "") > last_ts
-    ][-6:]
+    new_entries = delta["new_entries"]
     if new_entries:
         lines.append("New since your last turn:")
         for it in new_entries:
@@ -459,11 +631,25 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
             lines.append(f"- {role} {st}: {note}{extra}")
     else:
         lines.append("New since your last turn: (none - you are being re-asked; answer the pending item above.)")
-    new_slices = [
-        s
-        for s in (board.get("debate_shared_slices") or [])
-        if isinstance(s, dict) and str(s.get("ref") or "") not in seen_refs
-    ][-3:]
+    if delta["new_objections"]:
+        lines.append("New/updated open objections:")
+        for o in delta["new_objections"][:6]:
+            oid = str(o.get("id") or "")
+            sev = str(o.get("severity") or "major")
+            claim = str(o.get("claim") or "").strip().replace("\n", " ")[:160]
+            lines.append(f"- {oid} [{sev}]: {claim}")
+    if delta["newly_resolved_ids"]:
+        lines.append(f"Resolved objection IDs: {', '.join(delta['newly_resolved_ids'])}")
+    if delta["revised_contract"]:
+        lines.append("New/revised pinned contract items:")
+        for c in delta["revised_contract"][:8]:
+            cname = str(c.get("name") or "").strip()
+            ctype = str(c.get("type") or "spec").strip()
+            cval = str(c.get("value") or "").strip().replace("\n", " ")[:140]
+            lines.append(f"- [{ctype}] {cname} = {cval}")
+    elif delta["pinned_contract_names"]:
+        lines.append(f"Pinned contract (must confirm all on accept): {', '.join(delta['pinned_contract_names'])}")
+    new_slices = delta["new_slices"]
     if new_slices:
         lines.append("New slices delivered locally (ground truth):")
         for s in new_slices:
@@ -485,19 +671,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     return "\n".join(lines)
 
 
-def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
-    """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
-    # Protocol v2: the relay chat is persistent - once the full context was
-    # delivered for the CURRENT conversation generation, later turns ship only
-    # the delta (short prompts => short generations => no timeouts).
-    if actor == "web_relay":
-        marker = board.get("debate_ctx_marker")
-        if (
-            isinstance(marker, dict)
-            and int(marker.get("gen") or -1) == int(board.get("debate_relay_gen") or 0)
-            and str(marker.get("last_ts") or "")
-        ):
-            return _build_delta_prompt(board, actor, marker)
+def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     plan_text = ""
     log = board.get("plan_debate_log") or []
@@ -613,6 +787,49 @@ def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
         f"{_phase_move_hint(board)}\n"
         f"Recent Debate Log:\n{debate_ctx}\n"
     )
+
+
+def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
+    """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
+    # Protocol v2: the relay chat is persistent - once the full context was
+    # delivered for the CURRENT conversation/session, later turns ship only
+    # the delta (short prompts => short generations => no timeouts).
+    if actor == "web_relay":
+        marker = board.get("debate_ctx_marker")
+        ok_delta, _ = _should_send_delta(board, marker)
+        if ok_delta and isinstance(marker, dict):
+            delta = build_context_delta(board, marker)
+            if delta.get("guard_ok"):
+                return _build_delta_prompt(board, actor, marker)
+    return _build_full_debate_prompt(board, actor)
+
+
+def measure_delta_savings(board: dict[str, Any], actor: str = "web_relay") -> dict[str, Any]:
+    """Pure, bounded chars-per-turn comparison between actual prompt and full resend."""
+    prompt = build_debate_prompt(board, actor)
+    full_prompt = _build_full_debate_prompt(board, actor)
+    if actor == "web_relay":
+        marker = board.get("debate_ctx_marker")
+        ok_delta, reason = _should_send_delta(board, marker)
+        if ok_delta and isinstance(marker, dict):
+            if not build_context_delta(board, marker).get("guard_ok"):
+                ok_delta, reason = False, "stale_guard"
+        mode = "delta" if ok_delta else "full"
+    else:
+        mode = "full"
+        reason = "non_relay_actor"
+    p_len = len(prompt)
+    f_len = len(full_prompt)
+    saved = max(0, f_len - p_len)
+    pct = round((saved / f_len) * 100.0, 1) if f_len > 0 else 0.0
+    return {
+        "mode": mode,
+        "fallback_reason": reason,
+        "prompt_chars": p_len,
+        "full_prompt_chars": f_len,
+        "saved_chars": saved,
+        "saving_pct": pct,
+    }
 
 
 def _debate_quality_feedback(board: dict[str, Any]) -> str:
@@ -1258,17 +1475,15 @@ def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[st
 
 
 def _mark_relay_ctx(session_key: str, board: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
-    """Record what the relay chat now contains (ts + delivered slice refs) so
-    the next turn can ship a delta instead of the whole world."""
+    """Record a deterministic context fingerprint of what the relay chat now
+    contains so the next turn can ship a delta instead of the whole world."""
     try:
-        log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
-        last_ts = str(log[-1].get("ts") or "") if log else ""
-        if not last_ts:
+        fp = _context_fingerprint(board)
+        if not fp.get("last_ts") and int(fp.get("log_len") or 0) <= 0:
             return board
-        refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:8]
         return collab_blackboard.update_blackboard(
             session_key,
-            {"debate_ctx_marker": {"gen": int(board.get("debate_relay_gen") or 0), "last_ts": last_ts, "refs": refs}},
+            {"debate_ctx_marker": fp, "debate_relay_fresh_chat": False},
             base_dir=base_dir,
         )
     except Exception:
@@ -1387,6 +1602,35 @@ def step_debate(
                 base_dir=base_dir,
             )
         prompt = build_debate_prompt(board, chosen)
+        if chosen == "web_relay":
+            try:
+                m_snap = measure_delta_savings(board, chosen)
+                prev_m = dict(board.get("debate_delta_metrics") or {})
+                turns = int(prev_m.get("turns") or 0) + 1
+                delta_turns = int(prev_m.get("delta_turns") or 0) + (1 if m_snap["mode"] == "delta" else 0)
+                full_turns = int(prev_m.get("full_turns") or 0) + (1 if m_snap["mode"] == "full" else 0)
+                tot_sent = int(prev_m.get("total_sent_chars") or 0) + int(m_snap["prompt_chars"])
+                tot_full = int(prev_m.get("total_full_equiv_chars") or 0) + int(m_snap["full_prompt_chars"])
+                saved = max(0, tot_full - tot_sent)
+                board = collab_blackboard.update_blackboard(
+                    session_key,
+                    {
+                        "debate_delta_metrics": {
+                            "turns": turns,
+                            "delta_turns": delta_turns,
+                            "full_turns": full_turns,
+                            "total_sent_chars": tot_sent,
+                            "total_full_equiv_chars": tot_full,
+                            "avg_chars_before": round(tot_full / turns, 1),
+                            "avg_chars_after": round(tot_sent / turns, 1),
+                            "saved_chars": saved,
+                            "saving_pct": round((saved / tot_full) * 100.0, 1) if tot_full > 0 else 0.0,
+                        }
+                    },
+                    base_dir=base_dir,
+                )
+            except Exception:
+                pass
         result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
         # Local context broker: fulfill web_relay need_context requests with
         # bounded, secret-redacted workspace slices (reuses the legacy
@@ -1552,9 +1796,24 @@ def step_debate(
                 turn["plan_hash"] = str(board.get("plan_hash") or "")
         board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
         if chosen == "web_relay" and getattr(result, "ok", False) and getattr(result, "turn", None):
-            # The relay chat now contains everything up to this turn: arm the
-            # delta mode for the next relay turn (Protocol v2).
-            board = _mark_relay_ctx(session_key, board, base_dir=base_dir)
+            smeta = getattr(result, "session_meta", None) or {}
+            new_cid = str(smeta.get("gemini_cid") or "").strip()
+            prev_cid = str(board.get("debate_gemini_cid") or "").strip()
+            fresh_chat = bool(smeta.get("rollover")) or (bool(prev_cid) and bool(new_cid) and new_cid != prev_cid)
+            if new_cid and new_cid != prev_cid:
+                board = collab_blackboard.update_blackboard(
+                    session_key, {"debate_gemini_cid": new_cid}, base_dir=base_dir
+                )
+            if fresh_chat:
+                board = collab_blackboard.update_blackboard(
+                    session_key,
+                    {"debate_ctx_marker": {}, "debate_relay_fresh_chat": True},
+                    base_dir=base_dir,
+                )
+            else:
+                # The relay chat now contains everything up to this turn: arm the
+                # delta mode for the next relay turn (Protocol v2).
+                board = _mark_relay_ctx(session_key, board, base_dir=base_dir)
         fuse = check_debate_fuses(board, cfg)
         if fuse:
             board = collab_blackboard.update_blackboard(

@@ -22,6 +22,7 @@ class DebateTurnResult:
     turn: dict[str, Any] | None = None
     error: str = ""
     latency_ms: int = 0
+    session_meta: dict[str, Any] | None = None
 
 
 class DebateProvider:
@@ -239,7 +240,14 @@ class WebRelayDebateProvider(DebateProvider):
                 last_error = "web_relay_canned_error"
                 continue
             latency_ms = int((time.monotonic() - t0) * 1000)
-            return _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
+            parsed_res = _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
+            parsed_res.session_meta = {
+                "sidecar_session_id": str(done.get("sidecar_session_id") or sidecar_session_id or ""),
+                "gemini_cid": str(done.get("conversation_id") or ""),
+                "rollover": bool(done.get("sidecar_rollover")),
+                "compressed": bool(done.get("sidecar_compressed")),
+            }
+            return parsed_res
 
         return DebateTurnResult(
             ok=False,

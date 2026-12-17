@@ -2697,12 +2697,15 @@ def _sidecar_think_suffix(effort: str | None, model: str | None = None) -> str:
     return ""
 
 
-def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
+def _sidecar_post_with_headers(
+    url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = ""
+) -> tuple[int, str, dict[str, str]]:
     """POST to the sidecar directly (bypass any inherited HTTP proxy / mitm).
 
     A stable ``X-Session-Id`` makes the sidecar keep ONE Gemini conversation
     across turns (its auto key is derived from the first message, so without it
     every turn starts a brand-new chat and the relay loses continuity).
+    Returns ``(status, body, lowercased_headers)``.
     """
     import urllib.error
     import urllib.request
@@ -2717,15 +2720,29 @@ def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int,
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=max(5, int(timeout))) as resp:
-            return int(resp.status), resp.read().decode("utf-8", "replace")
+            hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return int(resp.status), resp.read().decode("utf-8", "replace"), hdrs
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read().decode("utf-8", "replace")
         except Exception:
             body = ""
-        return int(exc.code), body
+        try:
+            hdrs = {str(k).lower(): str(v) for k, v in exc.headers.items()} if exc.headers else {}
+        except Exception:
+            hdrs = {}
+        return int(exc.code), body, hdrs
     except Exception as exc:  # URLError, timeout, etc.
-        return 0, f"{type(exc).__name__}: {exc}"
+        return 0, f"{type(exc).__name__}: {exc}", {}
+
+
+def _sidecar_post(url: str, api_key: str, payload: dict[str, Any], timeout: int, session_id: str = "") -> tuple[int, str]:
+    """POST to the sidecar directly, returning ``(status, body)``."""
+    st, body, _ = _sidecar_post_with_headers(url, api_key, payload, timeout, session_id=session_id)
+    return st, body
+
+
+_ORIG_SIDECAR_POST = _sidecar_post
 
 
 def _sidecar_session_id(relay_id: str, base_dir: Path | str | None, account_id: str | None) -> str:
@@ -2780,6 +2797,9 @@ def _stream_gemini_turn_sidecar(
     http_status = ""
     err = ""
     resolved_model = ""
+    gemini_cid = ""
+    sidecar_rollover = False
+    sidecar_compressed = False
     cancelled = False
     sidecar_unreachable = False
     _auth_recovered = False
@@ -2798,11 +2818,25 @@ def _stream_gemini_turn_sidecar(
             "user": relay_id or "frostbyte-relay",
         }
         rem = max(5, int(deadline - time.monotonic()))
-        st, body = _sidecar_post(f"{url}/v1/chat/completions", key, payload, timeout=rem, session_id=session_id)
+        if _sidecar_post is _ORIG_SIDECAR_POST:
+            st, body, resp_headers = _sidecar_post_with_headers(
+                f"{url}/v1/chat/completions", key, payload, timeout=rem, session_id=session_id
+            )
+        else:
+            st, body = _sidecar_post(
+                f"{url}/v1/chat/completions", key, payload, timeout=rem, session_id=session_id
+            )
+            resp_headers = {}
         _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
         http_status = str(st)
         if st == 200:
             sidecar_unreachable = False
+            if resp_headers:
+                gemini_cid = str(resp_headers.get("x-gemini-session-id") or "").strip() or gemini_cid
+                if str(resp_headers.get("x-gemini-session-rollover") or "").strip().lower() in ("1", "true", "yes"):
+                    sidecar_rollover = True
+                if str(resp_headers.get("x-gemini-context-compressed") or "").strip().lower() in ("1", "true", "yes"):
+                    sidecar_compressed = True
             try:
                 obj = json.loads(body)
                 choice = (obj.get("choices") or [{}])[0]
@@ -2839,7 +2873,7 @@ def _stream_gemini_turn_sidecar(
 
     ok = bool(text.strip()) and not err
     summary: dict[str, Any] = {
-        "conversationId": "",
+        "conversationId": gemini_cid,
         "requestId": "",
         "responseId": "",
         "phases": (["COMPLETED"] if ok else []),
@@ -2887,6 +2921,10 @@ def _stream_gemini_turn_sidecar(
             "mode_cat_enum": "",
             "transport": "sidecar",
             "sidecar_unreachable": (not ok and sidecar_unreachable),
+            "session_id": session_id,
+            "gemini_cid": gemini_cid,
+            "sidecar_rollover": sidecar_rollover,
+            "sidecar_compressed": sidecar_compressed,
         },
         "summary": summary,
     }
@@ -4021,6 +4059,9 @@ def _execute_task_worker(
                 "interactive_prompts": summary.get("interactive_prompts") or [],
                 "errors": errs_list,
                 "quota_status": usage_snap.get("quota_status", "ok"),
+                "sidecar_session_id": str(res["meta"].get("session_id") or session_id or ""),
+                "sidecar_rollover": bool(res["meta"].get("sidecar_rollover")),
+                "sidecar_compressed": bool(res["meta"].get("sidecar_compressed")),
             },
             base_dir=base_dir,
         )
