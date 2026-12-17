@@ -2871,6 +2871,24 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
     board_after = collab_blackboard.record_expansion_proposals(
         session_key, parsed, response_chars=len(text or ""), base_dir=collab_dir
     )
+    # Surface the ideas as a visible discussion (the user wants to SEE the engines
+    # propose & weigh adjacent ideas, not just silently queue them).
+    _props = [p for p in (parsed.get("proposals") or []) if isinstance(p, dict) and str(p.get("title") or "").strip()]
+    if _props:
+        _lines = "; ".join(
+            f"\"{str(p.get('title')).strip()}\" -> {str(p.get('why') or '').strip()[:90]} "
+            f"(files: {', '.join(str(x) for x in (p.get('files') or [])[:2]) or 'TBD'})"
+            for p in _props[:3]
+        )
+        collab_blackboard.add_advisory_note(
+            session_key, source="reviewer", purpose="expansion", model="fast",
+            text=(
+                "[FrostByte Expansion - discuss] Beyond the delivered task, the Reviewer sees these adjacent ideas "
+                f"worth considering: {_lines}. For each, decide: BUILD now (small, queued), DEFER (flag for the user), "
+                "or reject with a one-line reason. Then implement the worthwhile small ones autonomously."
+            )[:760],
+            base_dir=collab_dir,
+        )
     item = None
     if str(board_after.get("expansion_state") or "") == "queued":
         item = collab_blackboard.pop_next_expansion(session_key, base_dir=collab_dir)

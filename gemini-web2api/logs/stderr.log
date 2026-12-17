@@ -258,3 +258,10 @@
 2026/12/17 13:55:06 Discovered 3 account models (capacity=2)
 2026/12/17 13:55:06 Discovered 3 account models via otAQ7b
 2026/12/17 13:55:06 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 13:58:03 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 14:14:26 BL auto-updated: boq_gemini-web-uiserver_20261216.01_p0 -> boq_gemini-web-uiserver_20261216.07_p0
+2026/12/17 14:14:26 Discovered 3 account models (capacity=2)
+2026/12/17 14:14:26 Discovered 3 account models via otAQ7b
+2026/12/17 14:14:26 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 14:15:00 127.0.0.1 GET / -> 200 (0ms)
+2026/12/17 14:15:08 127.0.0.1 POST /v1/chat/completions -> 200 (3642ms)

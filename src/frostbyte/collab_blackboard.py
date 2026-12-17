@@ -2374,12 +2374,15 @@ def set_consensus_state(
         merged["consensus"] = val
         if val == "approved":
             merged["approved_diff_hash"] = str(approved_diff_hash or "")[:64]
-            # Stage-2 LGTM on an approved plan => the delivery is done: arm the
-            # expansion review once (Ronde B). Re-approvals of later diffs do
-            # not re-arm while a cycle is running or finished.
-            if str(cur.get("expansion_state") or "idle") in ("", "idle", "proposed") and not cur.get("expansion_report"):
-                merged["expansion_due"] = True
-                merged["expansion_state"] = "armed"
+        # Stage-2 delivery signal => arm the expansion review once (Ronde B). The
+        # reviewer saying LGTM is the reliable "task done" moment; the strict
+        # tri-consensus "approved" can stall (helper/executor sign-off lag), which
+        # is why expansion must NOT wait only on val=="approved". Re-approvals of
+        # later diffs do not re-arm while a cycle is running or finished.
+        reviewer_ok = str(reviewer_signoff or "").strip().lower() == "approved"
+        if (val == "approved" or reviewer_ok) and str(cur.get("expansion_state") or "idle") in ("", "idle", "proposed") and not cur.get("expansion_report"):
+            merged["expansion_due"] = True
+            merged["expansion_state"] = "armed"
         elif val in ("pending", "rejected", "disputed", "none", "error"):
             merged["approved_diff_hash"] = ""
         if signoff_note:
