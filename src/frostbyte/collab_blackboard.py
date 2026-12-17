@@ -2091,11 +2091,23 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
             plan_entry = item
             break
     if plan_entry:
-        files = []
-        for pc in (plan_entry.get("proposed_changes") or [])[:8]:
-            if isinstance(pc, dict) and str(pc.get("file") or "").strip():
-                files.append(str(pc.get("file")).strip())
-        if files:
+        steps: list[str] = []
+        files: list[str] = []
+        for pc in (plan_entry.get("proposed_changes") or [])[:6]:
+            if not isinstance(pc, dict):
+                continue
+            fpath = str(pc.get("file") or "").strip()
+            sym = str(pc.get("symbol") or "").strip()[:48]
+            chg = " ".join(str(pc.get("change") or "").split())[:140]
+            if fpath:
+                files.append(fpath)
+            if fpath and (sym or chg):
+                loc = f"{fpath}:{sym}" if sym else fpath
+                steps.append(f"- {loc}" + (f" — {chg}" if chg else ""))
+        if steps:
+            lines.append("Steps (execute directly; design settled by Web Relay):")
+            lines.extend(steps)
+        elif files:
             lines.append("Files: " + ", ".join(dict.fromkeys(files))[:220])
         risks = []
         for w in (plan_entry.get("what_if_risks") or [])[:6]:
@@ -2967,7 +2979,7 @@ def record_telemetry_signal(
         stuck_reason = ""
         if err_streak >= 2:
             stuck_reason = f"tool_error_streak={err_streak}"
-        elif th_streak >= 3:
+        elif th_streak >= 2:
             stuck_reason = f"high_thoughts_streak={th_streak}"
 
         last_consult = float(merged.get("last_consult_at") or 0.0)

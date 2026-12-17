@@ -135,6 +135,16 @@ class ExecutionBriefTests(unittest.TestCase):
         self.assertIn("helper=agree", b)
         self.assertIn("Helper memo:", b)
         self.assertIn("Challenge focus:", b)
+        self.assertIn("Steps (execute directly; design settled by Web Relay):", b)
+
+    def test_high_thoughts_offload_triggers_at_two(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            r1 = cb.record_telemetry_signal("s_th", turn_kind="reasoning", high_thoughts=True, base_dir=cdir)
+            self.assertFalse(r1["can_consult"])
+            r2 = cb.record_telemetry_signal("s_th", turn_kind="reasoning", high_thoughts=True, base_dir=cdir)
+            self.assertTrue(r2["can_consult"])
+            self.assertEqual(r2["stuck_reason"], "high_thoughts_streak=2")
 
     def test_brief_goal_truncated_and_capped(self) -> None:
         b = cb.format_execution_brief(self._board(), max_chars=600)

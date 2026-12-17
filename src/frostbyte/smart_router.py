@@ -4176,7 +4176,10 @@ def build_stuck_consult_prompt(
                 f"finish={ev.get('finish_reason','-')} thoughts={ev.get('thoughts_tokens',0)} "
                 f"out={ev.get('candidates_tokens',0)} err_status={ev.get('status_code',200)}"
             )
-    lines.append("Give 2-3 concise root-cause hypotheses and the single cheapest decisive diagnostic check next.")
+    lines.append(
+        "Give 2-3 concise root-cause hypotheses and the single concrete next patch or cheapest diagnostic check "
+        "so the Main IDE executor can act directly without extra thinking."
+    )
     return "\n".join(lines)[:3000]
 
 

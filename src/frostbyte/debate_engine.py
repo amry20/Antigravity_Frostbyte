@@ -1853,8 +1853,8 @@ def _generate_main_memo(session_key: str, board: dict[str, Any], *, base_dir: Pa
         prompt = (
             "You are the Helper writing a handoff for the Main IDE executor who did NOT follow this debate.\n"
             f"Execution brief:\n{brief}\n\nRecent debate log:\n{log_txt}\n\n"
-            'Reply ONLY JSON {"memo":"<=320 chars: key design decisions and traps already closed by the debate",'
-            '"focus":"<=140 chars: the single most likely weak point the executor should challenge or watch during implementation, or none"}.'
+            'Reply ONLY JSON {"memo":"<=320 chars: key design decisions already settled by Web Relay so the executor can apply directly without re-thinking",'
+            '"focus":"<=140 chars: the single most likely weak point the executor should watch during implementation, or none"}.'
         )
         res = smart_router.call_helper_llm_json(
             prompt,
