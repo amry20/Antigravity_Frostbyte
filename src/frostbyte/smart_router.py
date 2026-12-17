@@ -1760,7 +1760,7 @@ def classify_prompt_hybrid(
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
             "- `addressed_to_all_three`: true if user addresses ALL three roles / the whole 3-engineer team ('kalian semua', 'kalian bertiga', '3 engineer', '3-party', 'tektokan', 'diskusi tim', 'all three of you', or asking how the 3 engineers discuss/collaborate together). When true and `mutates_or_executes=false`, pick `route='hybrid_pack'` (if workspace files/docs are mentioned) or `route='web_relay'` — NEVER `helper_direct`.\n"
             "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) ONLY when the user asks a trivial 1-on-1 question directly to YOU (Helper/router alone) with NO repo file/doc references and NO 3-engineer discussion/critique needed. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
-            "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine first-person answer/validation using concrete facts (`consensus_state`, `last_test_summary`, `file:line`) — NO normative speech/pidato ('saya memastikan...', 'kami berkomitmen...'). Surface 1-2 lateral hunches or design tensions before converging on your sharpest recommendation. Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
+            "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine scouting sparks based ONLY on workspace metadata & session state (do NOT narrate fake file reads like 'I am opening...' or 'sedang membaca...'). Give 1 crisp `[root]` angle on Prompt A + 1-2 lateral `[branch-1: ...]` / `[branch-2: ...]` questions or adjacent hunches for Senior Reviewer and Main IDE to ground and riff on (NO normative speech/pidato). Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
             "<<<USER_PROMPT>>>\n"
@@ -2703,14 +2703,29 @@ def pack_collab_brief(
     prev_route: str = "",
 ) -> str:
     """Build a compact (<2.2 KB), secret-free collaboration brief so Web Relay acts as Senior Reviewer."""
+    is_tri_role_qa = bool(
+        decision
+        and decision.get("addressed_to_all_three")
+        and str(decision.get("route") or "").strip().lower() != "tools"
+    )
     lines = [
         "[FrostByte 3-Engineer Mini Team | Your Role: Senior Reviewer & Architect (Read-Only)]",
         f"Team roles: Helper ({DEFAULT_HELPER_CONTEXT_MODEL}) = Dispatcher/File Reader | You (Web Relay) = Senior Reviewer/Reasoner | Main IDE Model = Executor/Verifier.",
         "History & Context Rules: Leverage existing workspace chat history first; do NOT re-ask for files already sent unless changed. "
         "If an unread local file, line range, or symbol is truly needed, reply ONLY with `NEEDS_CONTEXT: path/file.py:symbol_or_start-end` (Helper will read and send it).",
-        "Directive Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.",
-        "DebateTurn: reply as one JSON matching fb.debate.turn.v1 (actor, stance, reasoning[], evidence[], objections[], responses[], verification).",
     ]
+    if is_tri_role_qa:
+        lines.append(
+            "Roundtable Mode (Natural Root-Branching): Write in candid peer-engineer prose (no JSON wrapper or forced FIX_PLAN unless actual edits are needed). "
+            "Use lightweight inline anchors (`[root]`, `[branch-1: angle]`, `[branch-1a: ...]`) so ideas can branch like roots beyond Prompt A, prune weak tangents, and graft 1-2 keepers."
+        )
+    else:
+        lines.extend(
+            [
+                "Directive Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.",
+                "DebateTurn: reply as one JSON matching fb.debate.turn.v1 (actor, stance, reasoning[], evidence[], objections[], responses[], verification).",
+            ]
+        )
     if decision:
         lines.append(
             f"Current turn decision: route={decision.get('route')} web_model={decision.get('web_model')} "
@@ -3145,11 +3160,9 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         )
         if purpose == "hybrid_pack":
             # hybrid_pack is Q&A/roundtable analysis, not a pre-execution write-lock
-            # gate. Clear ONLY the gating fields (consensus + approved_plan_hash) so
-            # it never blocks Main's writes; PRESERVE the recorded *_plan_vote and
-            # plan_hash as the debate's output (the write gate reads
-            # approved_plan_hash, not the raw votes).
-            if not (str(final_board.get("plan_hash") or "").strip() and int(final_board.get("plan_negotiation_round") or 0) > 0):
+            # gate. Clear gating fields whenever consensus != 'approved' so
+            # roundtable/low_confidence never deadlocks Main's writes.
+            if str(final_board.get("plan_consensus") or "").strip().lower() != "approved":
                 final_board = collab_blackboard.update_blackboard(
                     session_key,
                     {

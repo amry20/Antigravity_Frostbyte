@@ -1498,6 +1498,174 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             self.assertEqual(len(seen_dispatch), 1)
             self.assertIn(note, seen_dispatch[0]["prompt"])
 
+    def test_pack_collab_brief_uses_natural_roundtable_for_tri_role_qa(self) -> None:
+        from frostbyte import smart_router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tri_brief = smart_router.pack_collab_brief(
+                session_key="sess-tri-brief",
+                decision={"route": "hybrid_pack", "addressed_to_all_three": True, "web_model": "fast"},
+                collab_dir=base / "collab",
+            )
+            self.assertIn("Roundtable Mode (Natural Root-Branching)", tri_brief)
+            self.assertNotIn("fb.debate.turn.v1", tri_brief)
+            self.assertNotIn("ALWAYS end with `NEEDS_LOCAL_TOOLS:", tri_brief)
+
+            normal_brief = smart_router.pack_collab_brief(
+                session_key="sess-normal-brief",
+                decision={"route": "web_relay", "addressed_to_all_three": False, "web_model": "pro"},
+                collab_dir=base / "collab",
+            )
+            self.assertIn("fb.debate.turn.v1", normal_brief)
+            self.assertIn("ALWAYS end with `NEEDS_LOCAL_TOOLS:", normal_brief)
+
+    def test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "web_relay",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "addressed_to_all_three": True,
+                "requires_post_review": False,
+                "helper_note": "[root] Check prompt framing.",
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with (
+                patch.dict(os.environ, env_no_pytest, clear=True),
+                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
+                patch.object(
+                    hook,
+                    "_try_dashboard_collab_dispatch",
+                    return_value={
+                        "ok": True,
+                        "task_id": "task_done_fix",
+                        "status": "completed",
+                        "text": "Good idea [branch-1].\nNEEDS_LOCAL_TOOLS: patch hook\nFIX_PLAN: hook.py",
+                        "model_display": "gemini-4-hydrogen",
+                    },
+                ),
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": "sess-tri-fixplan",
+                        "prompt": "Kalian bertiga bahas ide ini",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mode=tri_role_qa", msg)
+            self.assertIn("[1. Helper - gemini-3.5-flash-lite]", msg)
+            self.assertIn("[3. Main IDE Executor]", msg)
+            self.assertIn("NEEDS_LOCAL_TOOLS", msg)
+
+    def test_write_gate_reports_low_confidence_instead_of_plan_hash_mismatch(self) -> None:
+        from frostbyte import collab_blackboard, hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "sess-low-conf-diag"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "plan_hash": "h-strict",
+                    "plan_negotiation_round": 1,
+                    "plan_consensus": "negotiating",
+                    "helper_plan_vote": "agree",
+                    "reviewer_plan_vote": "agree",
+                    "executor_plan_vote": "agree",
+                    "debate_status": "low_confidence",
+                    "debate_actor_confidence": {"web_relay": 0.82, "helper": 0.92, "main": 0.92},
+                    "debate_quality": {"grounded_ratio": 1.0},
+                    "debate_agreed_contract": [{"name": "c1"}],
+                    "debate_contract_signoffs": {"helper": ["c1"], "web_relay": ["c1"], "main": ["c1"]},
+                },
+                base_dir=cdir,
+            )
+            with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir):
+                denial = hook._check_collab_write_lock(sid)
+            self.assertIsNotNone(denial)
+            reason = str(denial.get("reason") or "")
+            self.assertIn("low_confidence", reason)
+            self.assertIn("web_relay=0.82<0.85", reason)
+            self.assertNotIn("plan_hash mismatch", reason)
+
+    def test_plan_vote_agree_redispatches_bounded_when_low_confidence(self) -> None:
+        from frostbyte import cli, collab_blackboard, smart_router, web_relay_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            mdir = base / "mitm"
+            sid = "sess-agree-wake"
+            board = collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "workspace_cwd": str(base),
+                    "plan_hash": "h-wake",
+                    "plan_negotiation_round": 1,
+                    "plan_consensus": "negotiating",
+                    "helper_plan_vote": "agree",
+                    "reviewer_plan_vote": "agree",
+                    "executor_plan_vote": "agree",
+                    "debate_status": "low_confidence",
+                    "debate_actor_confidence": {"web_relay": 0.82, "helper": 0.92, "main": 0.92},
+                    "debate_quality": {"grounded_ratio": 1.0},
+                    "debate_agreed_contract": [{"name": "c1"}],
+                    "debate_contract_signoffs": {"helper": ["c1"], "web_relay": ["c1"], "main": ["c1"]},
+                },
+                base_dir=cdir,
+            )
+            dispatched: list[dict] = []
+
+            def _fake_trigger(job, **_kw):
+                dispatched.append(dict(job))
+                return True
+
+            with (
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
+                patch.object(smart_router, "trigger_collab_job_async", side_effect=_fake_trigger),
+            ):
+                d1, g1, a1 = cli._maybe_redispatch_after_agree(sid, board, max_retries=2)
+                b2 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                d2, g2, a2 = cli._maybe_redispatch_after_agree(sid, b2, max_retries=2)
+                b3 = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+                d3, g3, a3 = cli._maybe_redispatch_after_agree(sid, b3, max_retries=2)
+            self.assertTrue(d1)
+            self.assertTrue(d2)
+            self.assertFalse(d3)
+            self.assertEqual(g1, "low_confidence")
+            self.assertEqual(a1, "web_relay")
+            self.assertEqual(len(dispatched), 2)
+            self.assertEqual(collab_blackboard.compute_debate_quality_gate(b3), "low_confidence")
+
 
 if __name__ == "__main__":
     unittest.main()

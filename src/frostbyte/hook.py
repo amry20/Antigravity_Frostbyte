@@ -692,6 +692,22 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                                 _unsigned.append(_r)
                         if _unsigned:
                             roles_txt = "contract sign-off missing from: " + ", ".join(_unsigned)
+                    if roles_txt == "plan_hash mismatch":
+                        _qgate = collab_blackboard.compute_debate_quality_gate(board)
+                        if _qgate == "low_confidence":
+                            _min_c, _ = collab_blackboard._debate_thresholds()
+                            _confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+                            _low = []
+                            for _a in ("web_relay", "helper", "main"):
+                                try:
+                                    _cv = float(_confs.get(_a))
+                                except (TypeError, ValueError):
+                                    _cv = 0.0
+                                if _cv < _min_c:
+                                    _low.append(f"{_a}={_cv:.2f}<{_min_c:.2f}")
+                            roles_txt = f"quality gate low_confidence ({', '.join(_low) or 'below threshold'})"
+                        elif _qgate != "ok":
+                            roles_txt = f"quality gate {_qgate}"
                 except Exception:
                     pass
             ph = str(board.get("plan_hash") or "").strip()
@@ -3628,9 +3644,9 @@ def handle_pre_invocation(
             helper_opening = " ".join(str(decision.get("helper_note") or "").split())[:1200]
             tri_role_note = (
                 "\n\n[Tri-Role Roundtable - Independent Voice Separation]\n"
-                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` in natural peer-engineer prose (Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections).\n"
-                "- Think divergent -> convergent like a whiteboard session: react honestly to Helper's take, surface 1-2 concrete trade-offs, tensions, or adjacent leverage if the design points there, prune weak branches, and converge on the sharpest path.\n"
-                "- Main IDE will verify locally and may send 1-2 short cross-critique replies before final consensus."
+                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` in candid peer-engineer prose (Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`).\n"
+                "- Riff like peers at a whiteboard: build on Helper's `[root]` / `[branch-*]` sparks, sprout 1-2 lateral branches (`[branch-1a: ...]`) if adjacent leverage or failure modes appear, prune weak noise, and converge on what's worth building.\n"
+                "- Main IDE will verify locally and may run 1-2 short cross-critique replies before final consensus."
                 + (f"\n- Helper's opening take:\n  {helper_opening}" if helper_opening else "")
                 + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
@@ -3735,11 +3751,19 @@ def handle_pre_invocation(
             if pre_answer_text:
                 m_badge = pre_model_disp or target_model
                 needs_exec = ("NEEDS_LOCAL_TOOLS:" in pre_answer_text) or ("FIX_PLAN:" in pre_answer_text.upper())
-                if is_all_three and not needs_exec:
+                if is_all_three:
                     debate_tail = collab_blackboard.format_plan_debate_log(
                         collab_blackboard.load_blackboard(rid, base_dir=cdir)
                     )
                     debate_hint = f"\nShared Debate Log:\n{debate_tail}\n" if debate_tail else ""
+                    exec_addon = ""
+                    if needs_exec:
+                        plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
+                        exec_addon = (
+                            "\n"
+                            + (f"{plan_gate_hint}\n" if plan_gate_hint else "")
+                            + "- Note: Web Relay also included concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` steps above; verify and apply them after `[3. Main IDE Executor]` & `[4. Konsensus Diskusi 3-Engineer]`."
+                        )
                     msg = (
                         f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
                         "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
@@ -3749,8 +3773,9 @@ def handle_pre_invocation(
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
                         f"{debate_hint}"
                         "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests if needed. "
-                        "Think like curious peers at a whiteboard ('Yes, and...' / 'What if we branch from X?'): do NOT stop at Prompt A if the code reveals adjacent leverage, hidden root causes, or better UX/architecture branches. "
+                        "Think like curious peers at a whiteboard ('Yes, and...' / `[branch-*]`): do NOT stop at Prompt A if the code reveals adjacent leverage, hidden root causes, or better UX/architecture branches — prune weak tangents and graft the strongest 1-2 branches back into `[root]`. "
                         f"If you find a factual gap, tradeoff, or a promising new branch worth riffing on, send a natural follow-up to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can build on it before you distill the strongest branches into `[4. Konsensus Diskusi 3-Engineer]`."
+                        f"{exec_addon}"
                     )
                 elif needs_exec:
                     plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)

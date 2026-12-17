@@ -432,7 +432,8 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         )
     return (
         "PHASE=SIGN-OFF: plan looks solid—confirm all pinned contract_confirmed names without adding new "
-        "pins, and add at most 1-2 short reasoning bullets on why you're confident."
+        "pins, include numeric confidence (>=0.85 only if verified against inspected file:line evidence) and "
+        "structured evidence[] refs, and add at most 1-2 short reasoning bullets on why you're confident."
     )
 
 

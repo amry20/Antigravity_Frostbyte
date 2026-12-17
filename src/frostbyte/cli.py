@@ -640,6 +640,83 @@ def _force_utf8_stdio() -> None:
                 pass
 
 
+def _maybe_redispatch_after_agree(
+    sid: str,
+    board: dict[str, Any],
+    *,
+    max_retries: int = 2,
+) -> tuple[bool, str, str]:
+    """Wake the debate when unanimous agree still fails strict quality gates.
+
+    Returns (dispatched, gate, next_actor). Keeps min_conf=0.85 and all blockers
+    intact, bounding retries per plan_hash so it never loops endlessly.
+    """
+    from . import collab_blackboard, debate_engine, smart_router, state_store, web_relay_store
+
+    gate = collab_blackboard.compute_debate_quality_gate(board)
+    if not collab_blackboard.debate_needs_redispatch(board):
+        return (False, gate, "")
+    if collab_blackboard.apply_debate_deadline_if_expired(board):
+        collab_blackboard.update_blackboard(
+            sid,
+            {
+                "debate_status": board.get("debate_status"),
+                "debate_outcome_reason": board.get("debate_outcome_reason"),
+                "debate_waiting_for": "",
+                "plan_consensus": "rejected",
+                "approved_plan_hash": "",
+            },
+        )
+        return (False, "fused", "")
+    next_actor = debate_engine.select_next_actor(board)
+    if next_actor not in ("web_relay", "helper"):
+        return (False, gate, next_actor)
+    cur_hash = str(board.get("plan_hash") or "").strip()
+    retry_map = dict(board.get("gate_hold_redispatch_counts") or {})
+    retry_key = f"{cur_hash}:{next_actor}"
+    used = int(retry_map.get(retry_key) or 0)
+    if used >= max_retries:
+        return (False, gate, next_actor)
+
+    ws_raw = str(board.get("workspace_cwd") or "").strip()
+    ws_cwd = Path(ws_raw) if ws_raw else Path.cwd()
+    rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=ws_cwd)
+    reneg_model, reneg_effort = smart_router.pick_smart_web_model(
+        f"quality gate {gate}",
+        preferred_model="auto",
+        state=web_relay_store.load_state(),
+        purpose="plan",
+    )
+    job = {
+        "session_key": sid,
+        "purpose": "plan",
+        "debate_enabled": True,
+        "prompt": (
+            f"[Quality Gate Hold: {gate} | Next Actor: {next_actor}]\n"
+            "All roles agreed, but strict quality thresholds are not yet met. "
+            "Do NOT simply bump confidence: inspect/request the missing file:line evidence "
+            "to resolve open unverified_claims or ground your verification before raising confidence >= 0.85."
+        ),
+        "model": reneg_model,
+        "effort": reneg_effort,
+        "relay_id": rid_ws,
+        "max_hops": 4,
+        "max_hops_cap": 6,
+        "dynamic_max_hops": True,
+        "max_loop_seconds": 150,
+        "timeout": 90,
+        "collab_dir": str(collab_blackboard.resolve_collab_dir()),
+        "relay_dir": str(web_relay_store.resolve_web_relay_dir()),
+        "mitm_dir": str(state_store.resolve_mitm_dir()),
+        "cwd": str(ws_cwd),
+    }
+    dispatched = bool(smart_router.trigger_collab_job_async(job, allow_subprocess=True))
+    if dispatched:
+        retry_map[retry_key] = used + 1
+        collab_blackboard.update_blackboard(sid, {"gate_hold_redispatch_counts": retry_map})
+    return (dispatched, gate, next_actor)
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = _build_parser()
@@ -1043,6 +1120,18 @@ def main(argv: list[str] | None = None) -> int:
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
         reneg_relay_id = ""
+        quality_gate = collab_blackboard.compute_debate_quality_gate(b)
+        next_actor = ""
+        if args.vote == "agree" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                renegotiated, quality_gate, next_actor = _maybe_redispatch_after_agree(args.sid, b)
+                if renegotiated:
+                    ws_raw = str(b.get("workspace_cwd") or "").strip()
+                    reneg_relay_id = smart_router.build_collab_relay_id(
+                        args.sid, workspace_cwd=(Path(ws_raw) if ws_raw else Path.cwd())
+                    )
+            except Exception:
+                pass
         if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 from . import debate_engine
@@ -1107,6 +1196,8 @@ def main(argv: list[str] | None = None) -> int:
                     "plan_debate_log": list(b.get("plan_debate_log") or [])[-5:],
                     "renegotiated": renegotiated,
                     "reneg_relay_id": reneg_relay_id,
+                    "quality_gate": quality_gate,
+                    "next_actor": next_actor,
                 },
                 ensure_ascii=False,
             )
