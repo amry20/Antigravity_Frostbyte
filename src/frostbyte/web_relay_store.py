@@ -1481,12 +1481,19 @@ def _is_pid_alive(pid: int) -> bool:
 
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            ERROR_ACCESS_DENIED = 5
+            # use_last_error=True is required for ctypes.get_last_error() to be
+            # meaningful; with the default windll the value is unreliable and a
+            # live-but-denied process could be misjudged as dead.
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
             if not handle:
-                # ERROR_ACCESS_DENIED (5) means the process exists.
-                return ctypes.get_last_error() == 5
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
             try:
+                kernel32.GetExitCodeProcess.restype = ctypes.c_int
+                kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
                 code = ctypes.c_ulong(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                     return int(code.value) == STILL_ACTIVE
@@ -1535,19 +1542,21 @@ def _has_recoverable_task_result(data: dict[str, Any]) -> bool:
         return False
     if data.get("errors"):
         return False
-    low = txt.lower()
-    if any(
-        marker in low
-        for marker in (
-            "i'm unable to help",
-            "something went wrong",
-            "there was an error",
-            "too many requests",
-            "rate limit",
+    # Use the precise whole-answer canned detector (lazy import to avoid the
+    # module-level cycle) so a legitimate answer that merely MENTIONS e.g.
+    # "rate limit" is still recovered, not wrongly discarded.
+    try:
+        from . import web_relay_client
+
+        if web_relay_client.is_canned_gemini_error_text(txt):
+            return False
+        return True
+    except Exception:
+        low = txt.lower()
+        return not any(
+            marker in low
+            for marker in ("something went wrong", "there was an error", "too many requests", "i'm unable to help")
         )
-    ):
-        return False
-    return True
 
 
 def _iter_task_entries(tdir: Path) -> list[tuple[str, Path, float]]:
