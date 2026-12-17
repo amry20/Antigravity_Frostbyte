@@ -1092,15 +1092,27 @@ def _relay_preflight(
         except Exception:
             pass
 
-        res = web_relay_client.stream_gemini_turn(
-            prompt="Reply with exactly one word: PONG",
-            relay_id=rid,
-            model="fast",
-            effort="low",
-            timeout=15,
-            purpose="preflight",
-            base_dir=getattr(prov, "relay_dir", None),
-        )
+        res = None
+        for _attempt in range(2):
+            res = web_relay_client.stream_gemini_turn(
+                prompt="Reply with exactly one word: PONG",
+                relay_id=rid,
+                model="fast",
+                effort="low",
+                timeout=30,
+                purpose="preflight",
+                base_dir=getattr(prov, "relay_dir", None),
+            )
+            summ0 = (res or {}).get("summary") if isinstance(res, dict) else None
+            txt0 = str(
+                (res or {}).get("display_text")
+                or (res or {}).get("text")
+                or (summ0 or {}).get("display_text")
+                or (summ0 or {}).get("text")
+                or ""
+            ) if isinstance(res, dict) else ""
+            if txt0 and "pong" in txt0.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(txt0):
+                break
         summ = (res or {}).get("summary") if isinstance(res, dict) else None
         text = str(
             (res or {}).get("display_text")

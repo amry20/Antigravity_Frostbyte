@@ -97,3 +97,21 @@ gemini-web2api 1.4.1
   Impersonate: none (stdlib)
   Temporary:   no
 
+gemini-web2api 1.4.1
+  Listening:   http://127.0.0.1:8081
+  Base URL:    http://localhost:8081/v1
+  Models:      gemini-4-argon, hydrogen, gemini-3.7-flash, gemini-3.5-flash, gemini-3.5-flash-thinking, gemini-4-neon, gemini-3.6-flash, gemini-auto, gemini-4, gemini-4-hydrogen, carbon, neon, gemini-3.1-pro, gemini-flash-lite, gemini-3.1-pro-enhanced, argon, gemini-4-carbon, gemini-3.8-flash, gemini-3.5-flash-thinking-lite
+  Cookie:      yes (C:/Users/prisw/AppData/Local/frostbyte/web_relay/cookie.txt)
+  Proxy:       system env
+  Impersonate: none (stdlib)
+  Temporary:   no
+
+gemini-web2api 1.4.1
+  Listening:   http://127.0.0.1:8081
+  Base URL:    http://localhost:8081/v1
+  Models:      gemini-4-argon, argon, hydrogen, gemini-4-carbon, carbon, gemini-3.8-flash, gemini-3.5-flash-thinking, gemini-auto, neon, gemini-3.7-flash, gemini-3.1-pro, gemini-3.5-flash-thinking-lite, gemini-3.1-pro-enhanced, gemini-4, gemini-4-hydrogen, gemini-flash-lite, gemini-4-neon, gemini-3.6-flash, gemini-3.5-flash
+  Cookie:      yes (C:/Users/prisw/AppData/Local/frostbyte/web_relay/cookie.txt)
+  Proxy:       system env
+  Impersonate: none (stdlib)
+  Temporary:   no
+

@@ -1647,8 +1647,9 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         board["debate_degraded_quorum"] = quorum_pre
     # Adversarial-depth gate (production): a plan nobody objected to is a rubber
     # stamp, not a debate. Require >=1 objection raised (the open-blocker check above
-    # guarantees it was resolved) before converging, unless a degraded relay was waived.
-    if _require_challenge() and not waived and int(board.get("debate_objections_raised") or 0) < 1:
+    # guarantees it was resolved) before converging. This applies even when the relay
+    # is degraded/waived - helper and main are local and can always raise the objection.
+    if _require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
         return "no_challenge"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if not (ver.get("commands") or ver.get("expected")):
