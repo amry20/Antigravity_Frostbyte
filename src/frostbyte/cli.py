@@ -315,6 +315,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_saudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_saudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory")
 
+    p_versions = sub.add_parser("versions", help="List recorded plan versions for a collaboration session")
+    p_versions.add_argument("--sid", default="default", help="Session key (default: default)")
+    p_versions.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    p_versions.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/)")
+    p_versions.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+
+    p_rollback = sub.add_parser("rollback", help="Revert tracked files to a prior approved plan version using git")
+    p_rollback.add_argument("target", help="Target plan_hash or 'last' for the most recent version")
+    p_rollback.add_argument("--sid", default="default", help="Session key (default: default)")
+    p_rollback.add_argument("--cwd", default=None, help="Git repository working directory override")
+    p_rollback.add_argument("--goal", default="", help="Expected goal summary/text for cross-goal guard")
+    p_rollback.add_argument("--force", action="store_true", help="Allow rollback even if working tree has uncommitted changes")
+    p_rollback.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    p_rollback.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/)")
+    p_rollback.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+
     p_lrep = sub.add_parser(
         "ledger-report",
         help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
@@ -1770,6 +1786,68 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_snapshot_report(report) + "\n")
         return int(report.get("exit_code", 0))
+
+    if args.subcommand == "versions":
+        from . import plan_versions
+
+        cdir_v: Path | None = (
+            Path(args.collab_dir).expanduser()
+            if args.collab_dir
+            else (Path(args.data_dir).expanduser() / "collab" if args.data_dir else None)
+        )
+        vers = plan_versions.list_plan_versions(args.sid, base_dir=cdir_v)
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps(
+                    {"ok": True, "session_key": args.sid, "count": len(vers), "versions": vers},
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
+        else:
+            if not vers:
+                sys.stdout.write(f"No plan versions recorded for session '{args.sid}'.\n")
+            else:
+                for v in vers:
+                    files_str = ", ".join(v.get("files") or []) or "(none)"
+                    sys.stdout.write(
+                        f"{v.get('plan_hash')}  [{v.get('status')}]  "
+                        f"head={str(v.get('delivered_head') or v.get('baseline_head') or '-')[:10]}  "
+                        f"files={files_str}\n"
+                    )
+        return 0
+
+    if args.subcommand == "rollback":
+        from . import plan_versions
+
+        cdir_r: Path | None = (
+            Path(args.collab_dir).expanduser()
+            if args.collab_dir
+            else (Path(args.data_dir).expanduser() / "collab" if args.data_dir else None)
+        )
+        res = plan_versions.rollback_plan_version(
+            args.sid,
+            args.target,
+            cwd=args.cwd,
+            expected_goal=args.goal,
+            force=bool(args.force),
+            base_dir=cdir_r,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            if res.get("ok"):
+                sys.stdout.write(
+                    f"Rolled back session '{res.get('session_key')}' to {res.get('plan_hash')} "
+                    f"(ref={str(res.get('target_ref') or '')[:10]}, "
+                    f"reverted={len(res.get('reverted_files') or [])}, "
+                    f"removed={len(res.get('removed_files') or [])}).\n"
+                )
+            else:
+                sys.stderr.write(f"rollback error [{res.get('rollback_status')}]: {res.get('error')}\n")
+        return 0 if res.get("ok") else 1
 
     return 1
 

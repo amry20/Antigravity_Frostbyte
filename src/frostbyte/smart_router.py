@@ -2889,7 +2889,8 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         parsed: dict[str, Any] = {}
         _exp_err = ""
         got_reply = False
-        for _exp_attempt in range(3):
+        _exp_attempts = max(3, min(6, int(os.environ.get("FROSTBYTE_EXPANSION_ATTEMPTS", "5"))))
+        for _exp_attempt in range(_exp_attempts):
             try:
                 res = web_relay_client.stream_gemini_turn(
                     prompt=prompt,
@@ -2923,14 +2924,19 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                 # still active must RETRY with backoff, not abort the whole cycle.
                 _exp_err = f"{type(exc).__name__}: {str(exc)[:110]}"
                 parsed = {}
-            if _exp_attempt < 2:
-                time.sleep(5)
-                prompt = (
-                    prompt
-                    + "\n\nReconsider carefully against the checklist. Name at least ONE concrete adjacent "
-                    "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
-                    "test). Keep nothing_above_value=true only if truly none exists."
-                )
+            if _exp_attempt < _exp_attempts - 1:
+                # Patient, escalating backoff to ride out intermittent sidecar 401 flapping
+                # (empty replies). Fast-failing 401s cost no tokens - only wall time - so extra
+                # attempts are cheap; cap total wait so a fully-down relay still gives up.
+                time.sleep(min(20, 5 + 4 * _exp_attempt))
+                if got_reply:
+                    # The relay DID answer but reported nothing -> nudge it to reconsider.
+                    prompt = (
+                        prompt
+                        + "\n\nReconsider carefully against the checklist. Name at least ONE concrete adjacent "
+                        "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
+                        "test). Keep nothing_above_value=true only if truly none exists."
+                    )
         if not parsed.get("proposals") and not _exp_err and not got_reply:
             # The relay answered every attempt with empty/unparseable text (e.g. a sidecar
             # blip that still returned HTTP 200, or an auth hiccup). That is INCONCLUSIVE,
@@ -2938,7 +2944,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             # as "nothing worth doing". Leave a distinct report + last_error for observability.
             _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             _bud = dict(_b2.get("expansion_budget") or {})
-            _bud["calls"] = int(_bud.get("calls") or 0) + 3
+            _bud["calls"] = int(_bud.get("calls") or 0) + _exp_attempts
             collab_blackboard.update_blackboard(
                 session_key,
                 {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,
@@ -2956,7 +2962,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             # explains expansion instead of looking silently empty.
             _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             _bud = dict(_b2.get("expansion_budget") or {})
-            _bud["calls"] = int(_bud.get("calls") or 0) + 3
+            _bud["calls"] = int(_bud.get("calls") or 0) + _exp_attempts
             collab_blackboard.update_blackboard(
                 session_key,
                 {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,
@@ -3702,6 +3708,18 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                         helper_summary=hlp_note,
                         base_dir=collab_dir,
                     )
+                    try:
+                        from . import plan_versions
+
+                        latest_b = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+                        plan_versions.record_delivered_plan_version(
+                            latest_b,
+                            diff_hash=rev_diff_hash,
+                            cwd=cwd,
+                            base_dir=collab_dir,
+                        )
+                    except Exception:
+                        pass
                     exe_icon = "✅" if exec_ok else "❌"
                     rev_icon = "✅"
                     hlp_icon = "✅" if hlp_sign == "approved" else "❌"

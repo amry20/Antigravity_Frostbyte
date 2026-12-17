@@ -708,6 +708,13 @@ def record_plan_vote(
         settle_debate_wait(b)
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
+        if b.get("plan_consensus") == "approved" and str(b.get("approved_plan_hash") or "").strip():
+            try:
+                from . import plan_versions
+
+                plan_versions.record_approved_plan_version(b, base_dir=cdir)
+            except Exception:
+                pass
         return b
 
 
@@ -2025,6 +2032,13 @@ def record_debate_turn(
         b["updated_at"] = time.time()
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
+        if b.get("plan_consensus") == "approved" and str(b.get("approved_plan_hash") or "").strip():
+            try:
+                from . import plan_versions
+
+                plan_versions.record_approved_plan_version(b, base_dir=cdir)
+            except Exception:
+                pass
         return b
 
 
@@ -2484,6 +2498,17 @@ def set_consensus_state(
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, merged)
+        if val == "approved" or reviewer_ok:
+            try:
+                from . import plan_versions
+
+                plan_versions.record_delivered_plan_version(
+                    merged,
+                    diff_hash=str(merged.get("approved_diff_hash") or approved_diff_hash or ""),
+                    base_dir=base_dir,
+                )
+            except Exception:
+                pass
         return merged
 
 
