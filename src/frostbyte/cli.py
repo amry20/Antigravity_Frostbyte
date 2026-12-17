@@ -376,6 +376,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_grep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_hstats = sub.add_parser(
+        "hook-stats",
+        help="Summarize hook layer effectiveness: routes, gates, advisories, expansion, and condensation (read-only)",
+    )
+    p_hstats.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_hstats.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum recent route entries and issues to display (default: 20)",
+    )
+    p_hstats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     p_eaudit = sub.add_parser(
         "edit-audit",
         help="Summarize per-session hook tool activity (reads, edits, read-dedup collisions, consecutive failures) (read-only)",
@@ -1452,6 +1469,24 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_guard_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "hook-stats":
+        from .hook_stats_report import build_hook_stats_report, format_hook_stats_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_hook_stats_report(
+            data_dir=ddir_override,
+            cfg=cfg,
+            limit=int(args.limit),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_hook_stats_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "edit-audit":

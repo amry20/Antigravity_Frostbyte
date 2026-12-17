@@ -3948,6 +3948,55 @@ def handle_post_invocation(
         except Exception:
             pass
 
+        # Expansion follow-through: if an adjacent idea was queued & popped (active) and
+        # the agent is finishing a turn WITHOUT having built it, nudge it to implement now
+        # (bounded per item) so queued ideas actually get executed autonomously.
+        try:
+            if conv_id and conv_id != "default" and not os.environ.get("PYTEST_CURRENT_TEST"):
+                import hashlib as _hl2
+
+                from . import collab_blackboard as _cbbc
+
+                _cdirc = _cbbc.resolve_collab_dir()
+                _bpc, _ = _cbbc._board_paths(conv_id, _cdirc)
+                if _bpc.is_file():
+                    _cbbc.advance_active_expansion_if_built(conv_id, base_dir=_cdirc)
+                    _b3 = _cbbc.load_blackboard(conv_id, base_dir=_cdirc)
+                    _act = _b3.get("expansion_active")
+                    if (
+                        isinstance(_act, dict)
+                        and str(_act.get("title") or "").strip()
+                        and not _cbbc._expansion_stop_reason(_b3)
+                    ):
+                        _tkey = f"expansion_build:{conv_id}:{_hl2.sha1(str(_act.get('title')).encode()).hexdigest()[:10]}"
+                        if int(state.get(_tkey, 0) or 0) < 2:
+                            state[_tkey] = int(state.get(_tkey, 0) or 0) + 1
+                            _save_post_invocation_state(state_path, state)
+                            _files = ", ".join(str(f) for f in (_act.get("files") or [])[:3]) or "choose minimal"
+                            return {
+                                "terminationBehavior": "force_continue",
+                                "injectSteps": [
+                                    {
+                                        "userMessage": {
+                                            "items": [
+                                                {
+                                                    "text": (
+                                                        "[FrostByte Expansion - build now] Implement the queued adjacent "
+                                                        f"improvement \"{str(_act.get('title'))[:80]}\" "
+                                                        f"({str(_act.get('why') or '')[:160]}) across: {_files}. "
+                                                        "Follow existing contract conventions, add/adjust regression "
+                                                        "tests, run python -m pytest -q, then install-plugin --no-mcp "
+                                                        "and doctor. Do not ask the user; proceed autonomously."
+                                                    )
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ],
+                            }
+        except Exception:
+            pass
+
         # Gate-violation net (runs before stall logic): if the pre-execution
         # debate is live, the plan is NOT approved, and the workspace has dirty
         # files, some mutation path bypassed the PreToolUse deny (unknown tool

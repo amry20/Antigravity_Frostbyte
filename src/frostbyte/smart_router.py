@@ -2887,49 +2887,78 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         except Exception:
             pass
         parsed: dict[str, Any] = {}
+        _exp_err = ""
         for _exp_attempt in range(2):
-            res = web_relay_client.stream_gemini_turn(
-                prompt=prompt,
-                relay_id=relay_id,
-                model=exp_model,
-                effort=exp_effort,
-                timeout=120,
-                purpose="expansion",
-                base_dir=relay_dir,
-            )
-            if isinstance(res, dict):
-                _summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
-                text = str(
-                    _summ.get("text") or _summ.get("display_text")
-                    or res.get("text") or res.get("display_text") or ""
+            try:
+                res = web_relay_client.stream_gemini_turn(
+                    prompt=prompt,
+                    relay_id=relay_id,
+                    model=exp_model,
+                    effort=exp_effort,
+                    timeout=120,
+                    purpose="expansion",
+                    base_dir=relay_dir,
                 )
-            m = re.search(r"\{.*\}", text or "", re.DOTALL)
-            parsed = {}
-            if m:
-                try:
-                    obj = json.loads(m.group(0))
-                    if isinstance(obj, dict):
-                        parsed = obj
-                except (json.JSONDecodeError, ValueError):
-                    parsed = {}
-            if parsed.get("proposals"):
-                break
+                if isinstance(res, dict):
+                    _summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+                    text = str(
+                        _summ.get("text") or _summ.get("display_text")
+                        or res.get("text") or res.get("display_text") or ""
+                    )
+                m = re.search(r"\{.*\}", text or "", re.DOTALL)
+                parsed = {}
+                if m:
+                    try:
+                        obj = json.loads(m.group(0))
+                        if isinstance(obj, dict):
+                            parsed = obj
+                    except (json.JSONDecodeError, ValueError):
+                        parsed = {}
+                if parsed.get("proposals"):
+                    break
+            except Exception as exc:
+                # A transient relay failure (e.g. RuntimeError while the agent is still
+                # active) must RETRY, not abort the whole expansion cycle.
+                _exp_err = type(exc).__name__
+                parsed = {}
             if _exp_attempt == 0:
-                # The relay is non-deterministic and sometimes bails "nothing_above_value"
-                # on the first ask; one forceful retry usually surfaces real adjacent ideas.
+                # Non-deterministic bail ("nothing_above_value") or a transient error ->
+                # one forceful retry usually surfaces real adjacent ideas.
                 prompt = (
                     prompt
                     + "\n\nReconsider carefully against the checklist. Name at least ONE concrete adjacent "
                     "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
                     "test). Keep nothing_above_value=true only if truly none exists."
                 )
+        if _exp_err and not parsed.get("proposals"):
+            # Both attempts errored: ALWAYS leave a report so the end-of-task summary
+            # explains expansion instead of looking silently empty.
+            _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+            _bud = dict(_b2.get("expansion_budget") or {})
+            _bud["calls"] = int(_bud.get("calls") or 0) + 2
+            collab_blackboard.update_blackboard(
+                session_key,
+                {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,
+                 "expansion_last_error": _exp_err,
+                 "expansion_report": (
+                     f"Expansion review could not complete this cycle (relay error: {_exp_err}); "
+                     "no additional ideas gathered. Re-run once the relay recovers."
+                 )},
+                base_dir=collab_dir,
+            )
+            return {"ok": False, "error": f"expansion_relay:{_exp_err}"}
     except Exception as exc:
         board2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
         budget = dict(board2.get("expansion_budget") or {})
         budget["calls"] = int(budget.get("calls") or 0) + 1
+        _rep = (
+            f"Expansion review aborted unexpectedly ({type(exc).__name__}); no additional ideas gathered "
+            "this cycle. Re-run once the relay recovers."
+        )
         collab_blackboard.update_blackboard(
             session_key,
-            {"expansion_budget": budget, "expansion_state": "idle", "expansion_due": False, "expansion_last_error": type(exc).__name__},
+            {"expansion_budget": budget, "expansion_state": "done", "expansion_due": False,
+             "expansion_last_error": type(exc).__name__, "expansion_report": _rep},
             base_dir=collab_dir,
         )
         return {"ok": False, "error": f"expansion_relay:{type(exc).__name__}"}
@@ -2940,6 +2969,14 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
     # propose & weigh adjacent ideas, not just silently queue them).
     _props = [p for p in (parsed.get("proposals") or []) if isinstance(p, dict) and str(p.get("title") or "").strip()]
     if _props:
+        # Always leave an interim report so the end-of-task summary lists the ideas and
+        # their status even if the agent stops before building them.
+        try:
+            _bnow = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+            _interim = collab_blackboard._expansion_build_report(_bnow, "proposed")
+            collab_blackboard.update_blackboard(session_key, {"expansion_report": _interim}, base_dir=collab_dir)
+        except Exception:
+            pass
         _lines = "; ".join(
             f"\"{str(p.get('title')).strip()}\" -> {str(p.get('why') or '').strip()[:90]} "
             f"(files: {', '.join(str(x) for x in (p.get('files') or [])[:2]) or 'TBD'})"

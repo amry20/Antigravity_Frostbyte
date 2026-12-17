@@ -2467,17 +2467,72 @@ def _expansion_build_report(board: dict[str, Any], reason: str) -> str:
         p for p in (board.get("expansion_queue") or [])
         if isinstance(p, dict) and str(p.get("status") or "") == "deferred"
     ]
+    # Ideas that were proposed & queued but NOT yet built (the agent stopped before
+    # executing them) - without this the report falsely says "no additional value".
+    _done_titles = {str(d.get("title") or "").strip().lower() for d in done}
+    pending = [
+        q for q in (board.get("expansion_queue") or [])
+        if isinstance(q, dict) and str(q.get("status") or "") != "deferred"
+        and str(q.get("title") or "").strip().lower() not in _done_titles
+    ]
     parts = [f"Expansion loop finished ({reason})."]
     if done:
         parts.append("Delivered: " + "; ".join(str(d.get("title") or "")[:80] for d in done))
+    if pending:
+        parts.append(
+            "Queued but NOT yet executed (the agent must continue, or ask it to build these): "
+            + "; ".join(
+                f"{q.get('title')} [{', '.join(str(f) for f in (q.get('files') or [])[:2])}]"
+                for q in pending[:4]
+            )
+        )
     if deferred:
         parts.append(
             "Deferred (too large for auto-run - ask the agents to execute any of these): "
             + "; ".join(f"{d.get('title')} [{', '.join(str(f) for f in (d.get('files') or [])[:3])}]" for d in deferred[:4])
         )
-    if not done and not deferred:
+    if not done and not deferred and not pending:
         parts.append("The engineers found no additional value beyond the delivered plan.")
     return " ".join(parts)[:900]
+
+
+def advance_active_expansion_if_built(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """Close the loop: when the agent has actually touched the files of the active
+    expansion item (they show up in modified_files), move it to history as done so the
+    queue can advance. Bounded by _expansion_stop_reason on the next round."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        act = merged.get("expansion_active")
+        if not isinstance(act, dict) or not str(act.get("title") or "").strip():
+            return merged
+        modified = {str(x).replace("\\", "/").lower() for x in (merged.get("modified_files") or [])}
+        act_files = [str(f).replace("\\", "/").lower() for f in (act.get("files") or [])]
+        built = bool(act_files) and any(any(m.endswith(af) or af in m for m in modified) for af in act_files)
+        if not built:
+            return merged
+        hist = [h for h in (merged.get("expansion_history") or []) if isinstance(h, dict)]
+        hist.append({"title": str(act.get("title") or "")[:120], "why": str(act.get("why") or "")[:240],
+                     "files": [str(f) for f in (act.get("files") or [])][:4], "status": "done",
+                     "completed_at": time.time()})
+        merged["expansion_history"] = hist[-24:]
+        merged["expansion_active"] = None
+        # Advance: queue the next approved item if budget allows, else finish with a report.
+        if _expansion_stop_reason(merged):
+            merged["expansion_state"] = "done"
+            merged["expansion_report"] = _expansion_build_report(merged, _expansion_stop_reason(merged))
+        elif any(str(q.get("status") or "") == "approved" for q in (merged.get("expansion_queue") or [])):
+            merged["expansion_state"] = "queued"
+            merged["expansion_due"] = True
+        else:
+            merged["expansion_state"] = "done"
+            merged["expansion_report"] = _expansion_build_report(merged, "queue_empty")
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
 
 
 def finalize_expansion(session_key: str, reason: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
