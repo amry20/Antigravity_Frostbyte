@@ -700,17 +700,21 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
 def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     plan_text = ""
+    plan_from_recent_log = False
     log = board.get("plan_debate_log") or []
-    for item in reversed(log):
+    max_log_entries = 6 if actor == "web_relay" else 12
+    for idx in range(len(log) - 1, -1, -1):
+        item = log[idx]
         if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
             plan_text = str(item.get("note") or "")
+            plan_from_recent_log = idx >= max(0, len(log) - max_log_entries)
             break
     if not plan_text and isinstance(board.get("last_audit_plan"), dict):
         plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
     # Remote actor prompts stay lean: fewer history entries (the persistent
     # relay chat already remembers earlier turns) to cut generation latency.
     debate_ctx = collab_blackboard.format_plan_debate_log(
-        board, max_entries=6 if actor == "web_relay" else 12
+        board, max_entries=max_log_entries
     )
     packet = collab_blackboard.format_debate_packet(board)
     repo_map = str(board.get("debate_repo_map") or "").strip()
@@ -808,8 +812,8 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
         + (f"\nRepo Map (module -> top-level symbols; cite these real paths, do not invent files):\n{repo_map}\n" if repo_map else "")
-        + f"\nCurrent Plan:\n{plan_text}\n\n"
-        f"{packet}\n\n"
+        + (f"\nCurrent Plan:\n{plan_text}\n" if (plan_text and not (plan_from_recent_log and debate_ctx and plan_text in debate_ctx)) else "")
+        + f"\n{packet}\n\n"
         f"{_debate_quality_feedback(board)}"
         f"{_phase_move_hint(board)}\n"
         f"Recent Debate Log:\n{debate_ctx}\n"

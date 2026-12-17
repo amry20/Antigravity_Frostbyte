@@ -2239,19 +2239,17 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
     return out[:max_chars]
 
 
-def format_debate_packet(board: dict[str, Any]) -> str:
-    """Format the full Debate Packet shown to Main IDE: plan hash, open objections, evidence, budget."""
+def format_debate_packet(board: dict[str, Any], *, compact: bool = False) -> str:
+    """Format the Debate Packet shown to Main IDE: plan hash, open objections, evidence, budget."""
     if not isinstance(board, dict):
         return ""
     lines: list[str] = []
     ph = str(board.get("plan_hash") or "")
     status = str(board.get("debate_status") or "idle")
     waiting = str(board.get("debate_waiting_for") or "")
-    lines.append(
-        f"[FrostByte Debate Packet | plan_hash={ph or 'n/a'} | status={status}"
-        + (f" | waiting_for={waiting}" if waiting else "")
-        + "]"
-    )
+    # Keep header + static goal/contract/verification in a byte-stable prefix;
+    # mutable counters (status, waiting_for, signoffs, votes, budget) live in the suffix.
+    lines.append(f"[FrostByte Debate Packet | plan_hash={ph or 'n/a'}]")
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     if goal:
         lines.append(f"Goal: {goal}")
@@ -2262,21 +2260,28 @@ def format_debate_packet(board: dict[str, Any]) -> str:
         lines.append("Objections:")
         for o in obs:
             st = str(o.get("status") or "open")
-            lines.append(
-                f"- {o.get('id')} [{o.get('severity')}] {st}: {o.get('claim')}"
-                + (f" (evidence: {o.get('evidence_ref')})" if o.get("evidence_ref") else "")
-                + (f" (target: {o.get('target_actor')})" if o.get("target_actor") else "")
-                + (f" -> {o.get('requested_change')}" if o.get("requested_change") else "")
-            )
+            if st.strip().lower() in DEBATE_CLOSED_OBJECTION_STATUSES:
+                rb = str(o.get("resolved_by") or "").strip()
+                lines.append(
+                    f"- {o.get('id')} [{o.get('severity')}] {st}"
+                    + (f" (by {rb})" if rb else "")
+                )
+            else:
+                lines.append(
+                    f"- {o.get('id')} [{o.get('severity')}] {st}: {o.get('claim')}"
+                    + (f" (evidence: {o.get('evidence_ref')})" if o.get("evidence_ref") else "")
+                    + (f" (target: {o.get('target_actor')})" if o.get("target_actor") else "")
+                    + (f" -> {o.get('requested_change')}" if o.get("requested_change") else "")
+                )
     contract = [
         c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
     ]
+    signoffs: dict[str, Any] = {}
     if contract:
         signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
         lines.append("Agreed contract (every actor's accept MUST confirm ALL items via contract_confirmed):")
-        for c in contract:
+        for c in sorted(contract, key=lambda x: (str(x.get("type") or ""), str(x.get("name") or ""))):
             lines.append(f"- [{c.get('type')}] {c.get('name')} = {c.get('value')}")
-        lines.append(f"Contract signoffs so far: {signoffs or {}}")
     dq = board.get("debate_degraded_quorum") if isinstance(board.get("debate_degraded_quorum"), dict) else None
     if dq:
         lines.append(
@@ -2291,20 +2296,68 @@ def format_debate_packet(board: dict[str, Any]) -> str:
         if isinstance(br, dict) and (str(br.get("idea") or "").strip() or str(br.get("angle") or "").strip())
     ]
     if idea_branches:
-        lines.append("Idea branches (root-anchored):")
-        for br in idea_branches[-8:]:
-            lines.append(
-                f"- {br.get('id') or '?'} <- {br.get('parent_id') or 'root'}"
-                + (f" [{br.get('angle')}]" if br.get("angle") else "")
-                + f" ({br.get('status') or 'open'}): {str(br.get('idea') or '')[:200]}"
-            )
+        shown_branches = [
+            br for br in idea_branches
+            if not compact or str(br.get("status") or "open").strip().lower() != "pruned"
+        ][-(4 if compact else 8):]
+        if shown_branches:
+            lines.append("Idea branches (root-anchored):")
+            for br in shown_branches:
+                lines.append(
+                    f"- {br.get('id') or '?'} <- {br.get('parent_id') or 'root'}"
+                    + (f" [{br.get('angle')}]" if br.get("angle") else "")
+                    + f" ({br.get('status') or 'open'}): {str(br.get('idea') or '')[:(100 if compact else 200)]}"
+                )
     shared = [s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict) and str(s.get("content") or "").strip()]
     if shared:
-        lines.append("Shared slices (ground truth fetched by any actor, sanitized — verify against these, do not re-request):")
-        for s in shared:
-            ref = str(s.get("ref") or "")[:120]
-            content = str(s.get("content") or "")[:700]
-            lines.append(f"--- {ref}\n{content}")
+        if compact:
+            refs = [str(s.get("ref") or "")[:80] for s in shared[-4:] if str(s.get("ref") or "").strip()]
+            lines.append(f"Shared slices ({len(shared)}): {', '.join(refs)}")
+        else:
+            import hashlib
+
+            def _norm_file(ref_txt: str) -> str:
+                return str(ref_txt or "").replace("\\", "/").lstrip("./").split(":")[0].strip().lower()
+
+            active_files: set[str] = set()
+            for o in obs:
+                if str(o.get("status") or "open").strip().lower() not in DEBATE_CLOSED_OBJECTION_STATUSES:
+                    nf = _norm_file(str(o.get("evidence_ref") or ""))
+                    if nf:
+                        active_files.add(nf)
+            unv_map = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+            for claims in unv_map.values():
+                if isinstance(claims, list):
+                    for c in claims:
+                        for tok in str(c or "").split():
+                            if "/" in tok or "\\" in tok or ".py" in tok:
+                                nf = _norm_file(tok.strip(".,;:()[]\"'"))
+                                if nf:
+                                    active_files.add(nf)
+            for item in reversed(board.get("plan_debate_log") or []):
+                if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
+                    for ch in item.get("proposed_changes") or []:
+                        if isinstance(ch, dict):
+                            nf = _norm_file(str(ch.get("file") or ""))
+                            if nf:
+                                active_files.add(nf)
+                    break
+
+            keep_recent_from = max(0, len(shared) - 4)
+            lines.append("Shared slices (ground truth fetched by any actor, sanitized — verify against these, do not re-request):")
+            for idx, s in enumerate(shared):
+                ref = str(s.get("ref") or "")[:120]
+                content = str(s.get("content") or "")
+                nf = _norm_file(ref)
+                if idx >= keep_recent_from or (nf and nf in active_files):
+                    lines.append(f"--- {ref}\n{content[:700]}")
+                else:
+                    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:8]
+                    lines.append(f"--- {ref} [sha256:{digest} | {len(content)} chars; compact handle - request via NEEDS_CONTEXT if needed]")
+    # Dynamic suffix (mutable per-turn state placed last to preserve prefix cache)
+    lines.append(f"Status: {status}" + (f" | waiting_for={waiting}" if waiting else ""))
+    if contract:
+        lines.append(f"Contract signoffs so far: { {k: signoffs[k] for k in sorted(signoffs)} if signoffs else {} }")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     if stances:
         lines.append(

@@ -1807,6 +1807,112 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             self.assertIn("RuntimeError: boom", payload.get("redispatch_error") or "")
             self.assertTrue(payload.get("convergence"))
 
+    def test_format_debate_packet_collapses_closed_objections_but_keeps_open_verbatim(self) -> None:
+        from frostbyte import collab_blackboard as cb
+
+        board = {
+            "plan_hash": "opt-a-v1",
+            "debate_status": "negotiating",
+            "plan_open_objections": [
+                {
+                    "id": "obj-closed",
+                    "severity": "major",
+                    "status": "resolved",
+                    "claim": "CLOSED_CLAIM_SHOULD_NOT_REPEAT",
+                    "requested_change": "CLOSED_CHANGE_SHOULD_NOT_REPEAT",
+                    "resolved_by": "helper",
+                },
+                {
+                    "id": "obj-open",
+                    "severity": "blocker",
+                    "status": "open",
+                    "claim": "OPEN_CLAIM_MUST_STAY",
+                    "requested_change": "OPEN_CHANGE_MUST_STAY",
+                },
+            ],
+        }
+        pkt = cb.format_debate_packet(board)
+        self.assertIn("obj-closed [major] resolved (by helper)", pkt)
+        self.assertNotIn("CLOSED_CLAIM_SHOULD_NOT_REPEAT", pkt)
+        self.assertIn("obj-open [blocker] open: OPEN_CLAIM_MUST_STAY", pkt)
+        self.assertIn("OPEN_CHANGE_MUST_STAY", pkt)
+
+    def test_full_debate_prompt_omits_duplicate_plan_text_when_in_recent_log(self) -> None:
+        from frostbyte import debate_engine
+
+        unique_plan = "UNIQUE_PLAN_BODY_9911"
+        board = {
+            "session_key": "sess-dedup-plan",
+            "goal_summary": "test",
+            "plan_hash": "opt-b-v1",
+            "plan_debate_log": [
+                {"round": 0, "role": "reviewer", "stance": "propose", "vote": "agree", "note": unique_plan}
+            ],
+        }
+        prompt = debate_engine._build_full_debate_prompt(board, "helper")
+        self.assertEqual(prompt.count(unique_plan), 1)
+        self.assertNotIn("\nCurrent Plan:\n", prompt)
+
+        fallback_board = {
+            "session_key": "sess-fallback-plan",
+            "goal_summary": "test",
+            "plan_hash": "opt-b-v2",
+            "last_audit_plan": {"text": "FALLBACK_PLAN_BODY_8822"},
+            "plan_debate_log": [],
+        }
+        fb_prompt = debate_engine._build_full_debate_prompt(fallback_board, "helper")
+        self.assertIn("Current Plan:\nFALLBACK_PLAN_BODY_8822", fb_prompt)
+
+    def test_format_debate_packet_compacts_old_unreferenced_slices_and_keeps_byte_stable_prefix(self) -> None:
+        from frostbyte import collab_blackboard as cb
+
+        slices = [
+            {"ref": f"src/old_{i}.py:1-10", "content": f"OLD_CONTENT_{i}_" + ("x" * 120)}
+            for i in range(6)
+        ]
+        # Mark old_1.py as referenced by an open objection -> must stay expanded!
+        board_t1 = {
+            "plan_hash": "opt-c-v1",
+            "goal_summary": "Keep cache prefix stable",
+            "debate_status": "negotiating",
+            "debate_waiting_for": "helper",
+            "debate_agreed_contract": [
+                {"type": "spec", "name": "b_item", "value": "2"},
+                {"type": "flag", "name": "a_item", "value": "1"},
+            ],
+            "debate_contract_signoffs": {"web_relay": ["a_item"]},
+            "plan_open_objections": [
+                {"id": "obj-1", "severity": "major", "status": "open", "claim": "check old_1", "evidence_ref": "src/old_1.py:3"}
+            ],
+            "debate_shared_slices": slices,
+            "debate_budget": {"provider_calls": 1, "chars_used": 500},
+        }
+        pkt1 = cb.format_debate_packet(board_t1)
+        # old_0 is unreferenced and outside last 4 -> compacted with sha256 handle
+        self.assertIn("src/old_0.py:1-10 [sha256:", pkt1)
+        self.assertNotIn("OLD_CONTENT_0_", pkt1)
+        # old_1 is referenced by open objection -> kept in full
+        self.assertIn("OLD_CONTENT_1_", pkt1)
+        # old_2..old_5 are last 4 -> kept in full
+        for idx in (2, 3, 4, 5):
+            self.assertIn(f"OLD_CONTENT_{idx}_", pkt1)
+
+        # Mutate only dynamic counters (status, waiting_for, signoffs, budget) -> prefix before "Status:" must be byte-identical!
+        board_t2 = dict(board_t1)
+        board_t2["debate_status"] = "waiting_main"
+        board_t2["debate_waiting_for"] = "main"
+        board_t2["debate_contract_signoffs"] = {"web_relay": ["a_item", "b_item"], "helper": ["a_item", "b_item"]}
+        board_t2["debate_budget"] = {"provider_calls": 3, "chars_used": 1800}
+        pkt2 = cb.format_debate_packet(board_t2)
+
+        prefix1 = pkt1.split("\nStatus: ", 1)[0]
+        prefix2 = pkt2.split("\nStatus: ", 1)[0]
+        self.assertEqual(prefix1, prefix2)
+
+        compact_pkt = cb.format_debate_packet(board_t2, compact=True)
+        self.assertIn("Shared slices (6):", compact_pkt)
+        self.assertNotIn("OLD_CONTENT_5_", compact_pkt)
+
 
 if __name__ == "__main__":
     unittest.main()

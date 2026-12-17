@@ -3177,7 +3177,20 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             task_id=str(job.get("task_id") or ""),
             base_dir=collab_dir,
         )
-        packet_txt = collab_blackboard.format_debate_packet(final_board)
+        has_open_blocker = any(
+            isinstance(o, dict)
+            and str(o.get("severity") or "") in ("blocker", "major")
+            and str(o.get("status") or "open").strip().lower() not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
+            for o in (final_board.get("plan_open_objections") or [])
+        )
+        is_settled = (
+            not has_open_blocker
+            and (
+                str(final_board.get("plan_consensus") or "").strip().lower() == "approved"
+                or str(final_board.get("debate_status") or "").strip().lower() == "converged"
+            )
+        )
+        packet_txt = collab_blackboard.format_debate_packet(final_board, compact=is_settled)
         if packet_txt:
             collab_blackboard.add_advisory_note(
                 session_key,
