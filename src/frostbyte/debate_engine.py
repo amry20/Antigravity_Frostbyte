@@ -918,6 +918,9 @@ def check_debate_fuses(
         return "budget_exhausted"
     if int(budget.get("chars_used") or 0) > int(config.budget_chars):
         return "budget_exhausted"
+    gov = board.get("cost_governor") if isinstance(board.get("cost_governor"), dict) else {}
+    if str(gov.get("status") or "").strip().lower() in ("exhausted", "budget_exhausted"):
+        return "budget_exhausted"
 
     # waiting_main watchdog: the global fuse deadline is PAUSED while waiting for
     # Main, so without this bound a debate that parks for a Main tool call that
@@ -1399,6 +1402,9 @@ def _relay_preflight(
     if not rid:
         return collab_blackboard.update_blackboard(session_key, {"debate_preflight": "skipped"}, base_dir=base_dir)
     ok = False
+    from .cost_governor import CostGovernor
+
+    gov = CostGovernor(session_key, collab_dir=base_dir)
     try:
         from . import web_relay_client, web_relay_cdp
 
@@ -1412,25 +1418,59 @@ def _relay_preflight(
             pass
 
         res = None
+        ping_prompt = "Reply with exactly one word: PONG"
         for _attempt in range(3):
-            res = web_relay_client.stream_gemini_turn(
-                prompt="Reply with exactly one word: PONG",
-                relay_id=rid,
+            dec = gov.check_and_reserve(
+                "debate",
+                estimated_prompt_chars=len(ping_prompt),
                 model="fast",
-                effort="low",
-                timeout=40,
-                purpose="preflight",
-                base_dir=getattr(prov, "relay_dir", None),
             )
-            summ0 = (res or {}).get("summary") if isinstance(res, dict) else None
-            txt0 = str(
-                (res or {}).get("display_text")
-                or (res or {}).get("text")
-                or (summ0 or {}).get("display_text")
-                or (summ0 or {}).get("text")
-                or ""
-            ) if isinstance(res, dict) else ""
-            if txt0 and "pong" in txt0.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(txt0):
+            if not dec.allowed:
+                return collab_blackboard.update_blackboard(
+                    session_key,
+                    {
+                        "debate_preflight": "budget_exhausted",
+                        "debate_relay_degraded": True,
+                        "debate_status": "budget_exhausted",
+                        "debate_outcome_reason": f"cost_governor:{dec.reason}",
+                    },
+                    base_dir=base_dir,
+                )
+            res_ok = False
+            res_chars = 0
+            sent_m = "fast"
+            try:
+                res = web_relay_client.stream_gemini_turn(
+                    prompt=ping_prompt,
+                    relay_id=rid,
+                    model="fast",
+                    effort="low",
+                    timeout=40,
+                    purpose="preflight",
+                    base_dir=getattr(prov, "relay_dir", None),
+                )
+                summ0 = (res or {}).get("summary") if isinstance(res, dict) else None
+                txt0 = str(
+                    (res or {}).get("display_text")
+                    or (res or {}).get("text")
+                    or (summ0 or {}).get("display_text")
+                    or (summ0 or {}).get("text")
+                    or ""
+                ) if isinstance(res, dict) else ""
+                res_chars = len(txt0)
+                if isinstance(res, dict):
+                    sent_m = str(res.get("sent_model") or (summ0 or {}).get("sent_model") or "fast")
+                res_ok = bool(txt0) and "pong" in txt0.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(txt0)
+            finally:
+                gov.commit(
+                    dec.reservation_id,
+                    phase="debate",
+                    prompt_chars=len(ping_prompt),
+                    response_chars=res_chars,
+                    model=sent_m,
+                    ok=res_ok,
+                )
+            if res_ok:
                 break
             # A single transient sidecar restart (reload/crash) must NOT permanently degrade the
             # whole debate - back off briefly and re-probe before giving up.
@@ -1666,7 +1706,41 @@ def step_debate(
                 )
             except Exception:
                 pass
-        result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+        from .cost_governor import CostGovernor
+
+        gov = CostGovernor(session_key, collab_dir=base_dir)
+        turn_model = str(getattr(provider, "web_model", "") or getattr(provider, "name", "") or chosen)
+        dec_turn = gov.check_and_reserve(
+            "debate",
+            estimated_prompt_chars=len(prompt),
+            model=turn_model,
+        )
+        if not dec_turn.allowed:
+            return collab_blackboard.update_blackboard(
+                session_key,
+                {
+                    "debate_status": "budget_exhausted",
+                    "debate_outcome_reason": f"cost_governor:{dec_turn.reason}",
+                    "debate_waiting_for": "",
+                    "plan_consensus": "rejected",
+                    "approved_plan_hash": "",
+                },
+                base_dir=base_dir,
+            )
+        try:
+            result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+        finally:
+            _smeta0 = getattr(locals().get("result", None), "session_meta", None) or {}
+            _t0 = getattr(locals().get("result", None), "turn", None)
+            _rc0 = len(json.dumps(_t0, ensure_ascii=False)) if isinstance(_t0, dict) else 0
+            gov.commit(
+                dec_turn.reservation_id,
+                phase="debate",
+                prompt_chars=len(prompt),
+                response_chars=_rc0,
+                model=str(_smeta0.get("sent_model") or turn_model),
+                ok=bool(getattr(locals().get("result", None), "ok", False)),
+            )
         # Local context broker: fulfill web_relay need_context requests with
         # bounded, secret-redacted workspace slices (reuses the legacy
         # NEEDS_CONTEXT machinery), within a per-debate read budget. When the
@@ -1821,7 +1895,27 @@ def step_debate(
                 '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[],"responses":[],'
                 '"verification":{"commands":["python -m pytest -q"],"expected":["..."]},"confidence":0.0}'
             )
-            result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+            dec_hop = gov.check_and_reserve(
+                "debate",
+                estimated_prompt_chars=len(prompt),
+                model=turn_model,
+            )
+            if not dec_hop.allowed:
+                break
+            try:
+                result = provider.run_turn(prompt, actor=chosen, packet={"session_key": session_key, "board": board})
+            finally:
+                _smeta_h = getattr(locals().get("result", None), "session_meta", None) or {}
+                _th = getattr(locals().get("result", None), "turn", None)
+                _rch = len(json.dumps(_th, ensure_ascii=False)) if isinstance(_th, dict) else 0
+                gov.commit(
+                    dec_hop.reservation_id,
+                    phase="debate",
+                    prompt_chars=len(prompt),
+                    response_chars=_rch,
+                    model=str(_smeta_h.get("sent_model") or turn_model),
+                    ok=bool(getattr(locals().get("result", None), "ok", False)),
+                )
         if not getattr(result, "ok", False) or not getattr(result, "turn", None):
             err = str(getattr(result, "error", "") or "provider_error")
             turn = _abstain_turn(board, chosen, err)
@@ -1890,14 +1984,32 @@ def _generate_main_memo(session_key: str, board: dict[str, Any], *, base_dir: Pa
             'Reply ONLY JSON {"memo":"<=320 chars: key design decisions already settled by Web Relay so the executor can apply directly without re-thinking",'
             '"focus":"<=140 chars: the single most likely weak point the executor should watch during implementation, or none"}.'
         )
-        res = smart_router.call_helper_llm_json(
-            prompt,
-            mitm_dir=mitm_dir,
-            timeout_sec=8.0,
-            helper_model=getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
-            max_tokens=512,
-            response_schema=None,
-        )
+        from .cost_governor import CostGovernor
+
+        memo_model = getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite")
+        gov = CostGovernor(session_key, collab_dir=base_dir)
+        dec_memo = gov.check_and_reserve("debate", estimated_prompt_chars=len(prompt), model=memo_model)
+        if not dec_memo.allowed:
+            return board
+        try:
+            res = smart_router.call_helper_llm_json(
+                prompt,
+                mitm_dir=mitm_dir,
+                timeout_sec=8.0,
+                helper_model=memo_model,
+                max_tokens=512,
+                response_schema=None,
+            )
+        finally:
+            _rcm = len(json.dumps(locals().get("res", None), ensure_ascii=False)) if isinstance(locals().get("res", None), dict) else 0
+            gov.commit(
+                dec_memo.reservation_id,
+                phase="debate",
+                prompt_chars=len(prompt),
+                response_chars=_rcm,
+                model=memo_model,
+                ok=isinstance(locals().get("res", None), dict),
+            )
         if not isinstance(res, dict):
             try:
                 collab_blackboard.update_blackboard(session_key, {"debate_memo_error": "helper_no_json"}, base_dir=base_dir)

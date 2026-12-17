@@ -91,12 +91,17 @@ def run_exploration_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     round_pause: float = 2.0,
     critique: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    orchestrate: Callable[[str, list[dict[str, Any]]], str] | None = None,
+    governor: Any = None,
 ) -> dict[str, Any]:
     """Loop generating ideas until the stop file appears or max_rounds is reached.
 
     ``call_relay(prompt) -> str`` returns the raw reply text ("" on failure/empty).
-    Returns a summary dict {rounds, added, empty_rounds, stopped_by, ideas}.
+    Returns a summary dict {rounds, added, empty_rounds, stopped_by, ideas, budget}.
     """
+    from .cost_governor import CostGovernor
+
+    gov = governor if governor is not None else CostGovernor(session_key, collab_dir=collab_dir)
     stop = Path(stop_path) if stop_path else stop_file_path(session_key, collab_dir)
     board = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
     known = _load_known_titles(board)
@@ -110,13 +115,38 @@ def run_exploration_loop(
         if stop.exists():
             stopped_by = "stop_file"
             break
+        # Helper-orchestrated focus: the idle flash-lite model decides what to explore NEXT given
+        # the goal + ideas already collected (falls back to the static focus when not provided or on
+        # error). This makes Helper the "brain" sequencing the ideation, not just a critic.
+        round_focus = focus
+        if orchestrate is not None:
+            try:
+                _rf = str(orchestrate(goal, ideas) or "").strip()
+                if _rf:
+                    round_focus = _rf
+            except Exception:
+                round_focus = focus
+        prompt = build_exploration_prompt(goal, sorted(known), round_focus)
+        dec = gov.check_and_reserve("exploration", estimated_prompt_chars=len(prompt))
+        if not dec.allowed:
+            stopped_by = "budget_exhausted"
+            break
         rounds += 1
-        prompt = build_exploration_prompt(goal, sorted(known), focus)
         text = ""
+        call_ok = False
         try:
             text = str(call_relay(prompt) or "")
+            call_ok = bool(text.strip())
         except Exception:
             text = ""
+        finally:
+            gov.commit(
+                dec.reservation_id,
+                phase="exploration",
+                prompt_chars=len(prompt),
+                response_chars=len(text),
+                ok=call_ok,
+            )
         obj = _extract_json_object(text)
         proposals = (obj or {}).get("proposals") if isinstance(obj, dict) else None
         if isinstance(proposals, list):
@@ -147,6 +177,16 @@ def run_exploration_loop(
                 ideas.append(c)
                 known.add(_norm_title(c["title"]))
                 added += 1
+            # Feed accepted ideas into the expansion queue so the EXISTING hook "build now"
+            # force-continue makes Main actually IMPLEMENT them (not just list them). Dedup +
+            # small/deferred classification are handled by record_expansion_proposals itself.
+            if candidates:
+                try:
+                    collab_blackboard.record_expansion_proposals(
+                        session_key, {"proposals": candidates}, base_dir=collab_dir,
+                    )
+                except Exception:
+                    pass
             # persist incrementally so a crash/stop does not lose collected ideas
             collab_blackboard.update_blackboard(
                 session_key, {"exploration_ideas": ideas, "exploration_status": "running",
@@ -167,4 +207,4 @@ def run_exploration_loop(
         base_dir=collab_dir,
     )
     return {"rounds": rounds, "added": added, "empty_rounds": empty_rounds,
-            "stopped_by": stopped_by, "total_ideas": len(ideas)}
+            "stopped_by": stopped_by, "total_ideas": len(ideas), "budget": gov.snapshot()}

@@ -2916,7 +2916,22 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         # (and failing) new-chat creation each time.
         _exp_session_id = f"exp:{session_key}:{int(time.time())}"
         _last_exp_session_id = _exp_session_id
+        from .cost_governor import CostGovernor
+
+        exp_gov = CostGovernor(session_key, collab_dir=collab_dir)
+        _exp_budget_exhausted = False
         for _exp_attempt in range(_exp_attempts):
+            dec_exp = exp_gov.check_and_reserve(
+                "expansion",
+                estimated_prompt_chars=len(prompt),
+                model=exp_model,
+            )
+            if not dec_exp.allowed:
+                _exp_budget_exhausted = True
+                break
+            _attempt_raw = ""
+            _attempt_model = exp_model
+            _attempt_ok = False
             try:
                 res = web_relay_client.stream_gemini_turn(
                     prompt=prompt,
@@ -2934,9 +2949,11 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                         _summ.get("text") or _summ.get("display_text")
                         or res.get("text") or res.get("display_text") or ""
                     )
+                    _attempt_model = str(res.get("sent_model") or _summ.get("sent_model") or exp_model)
                 else:
                     text = ""
-                _last_raw_text = text or ""
+                _attempt_raw = text or ""
+                _last_raw_text = _attempt_raw
                 _stripped = _last_raw_text.strip()
                 parsed = {}
                 if not _stripped:
@@ -2976,6 +2993,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                         got_reply = True
                         parsed = _obj
                         _parse_error_kind = ""
+                        _attempt_ok = True
                     else:
                         _parse_error_kind = "invalid_schema"
                 if parsed.get("proposals"):
@@ -2985,6 +3003,15 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                 # still active must RETRY with backoff, not abort the whole cycle.
                 _exp_err = f"{type(exc).__name__}: {str(exc)[:110]}"
                 parsed = {}
+            finally:
+                exp_gov.commit(
+                    dec_exp.reservation_id,
+                    phase="expansion",
+                    prompt_chars=len(prompt),
+                    response_chars=len(_attempt_raw),
+                    model=_attempt_model,
+                    ok=_attempt_ok,
+                )
             if _exp_attempt < _exp_attempts - 1:
                 # Patient, escalating backoff to ride out intermittent sidecar 401 flapping
                 # (empty replies). Fast-failing 401s cost no tokens - only wall time - so extra
@@ -2998,6 +3025,18 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                         "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
                         "test). Keep nothing_above_value=true only if truly none exists."
                     )
+        if _exp_budget_exhausted and not parsed.get("proposals"):
+            collab_blackboard.update_blackboard(
+                session_key,
+                {
+                    "expansion_state": "budget_exhausted",
+                    "expansion_due": False,
+                    "expansion_last_error": "budget_exhausted",
+                    "expansion_report": "Expansion review stopped by CostGovernor (budget_exhausted).",
+                },
+                base_dir=collab_dir,
+            )
+            return {"ok": False, "error": "budget_exhausted", "status": "budget_exhausted"}
         if not parsed.get("proposals") and not _exp_err and not got_reply:
             # The relay answered every attempt with empty/unparseable text (e.g. a sidecar
             # blip that still returned HTTP 200, or an auth hiccup). That is INCONCLUSIVE,
@@ -3232,7 +3271,37 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     hints = [str(x) for x in (job.get("hints") or []) if str(x).strip()]
     task_id = str(job.get("task_id") or "").strip()
 
+    from .cost_governor import CostGovernor
+
+    collab_gov = CostGovernor(session_key, collab_dir=collab_dir)
+    gov_phase = "stage2_review" if purpose == "post_fix_review" else "collab"
+    initial_res_id = ""
     if not task_id:
+        dec_init = collab_gov.check_and_reserve(
+            gov_phase,
+            estimated_prompt_chars=len(prompt),
+            model=model,
+        )
+        if not dec_init.allowed:
+            collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
+            collab_blackboard.add_advisory_note(
+                session_key,
+                source="web_relay",
+                purpose=purpose,
+                model=model,
+                task_id="",
+                text=f"CostGovernor hard-stop ({dec_init.reason}): skipped {gov_phase} dispatch.",
+                ttl_sec=300.0,
+                base_dir=collab_dir,
+            )
+            return {
+                "ok": False,
+                "session_key": session_key,
+                "purpose": purpose,
+                "status": "budget_exhausted",
+                "error": dec_init.reason,
+            }
+        initial_res_id = dec_init.reservation_id
         task = web_relay_client.start_background_turn(
             prompt=prompt,
             model=model,
@@ -3270,11 +3339,31 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
     try:
         final_task = _wait_until_terminal(task_id, timeout_s=timeout_s, base_dir=relay_dir)
         if not isinstance(final_task, dict):
+            if initial_res_id:
+                collab_gov.commit(
+                    initial_res_id,
+                    phase=gov_phase,
+                    prompt_chars=len(prompt),
+                    response_chars=0,
+                    model=model,
+                    ok=False,
+                )
+                initial_res_id = ""
             collab_blackboard.clear_pending_web_task(session_key, base_dir=collab_dir)
             return {"ok": False, "task_id": task_id, "status": "missing"}
 
         status = str(final_task.get("status") or "")
         text = str(final_task.get("display_text") or final_task.get("text") or "").strip()
+        if initial_res_id:
+            collab_gov.commit(
+                initial_res_id,
+                phase=gov_phase,
+                prompt_chars=len(prompt),
+                response_chars=len(text),
+                model=str(final_task.get("sent_model") or final_task.get("model") or model),
+                ok=(status == "completed"),
+            )
+            initial_res_id = ""
         if status == "running":
             try:
                 web_relay_client.cancel_task(
@@ -3405,6 +3494,13 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 + ctx_block
                 + proto_tail
             )
+            dec_hop = collab_gov.check_and_reserve(
+                gov_phase,
+                estimated_prompt_chars=len(followup_prompt),
+                model=model,
+            )
+            if not dec_hop.allowed:
+                break
             hops_used += 1
             t_next = web_relay_client.start_background_turn(
                 prompt=followup_prompt,
@@ -3432,6 +3528,22 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 base_dir=collab_dir,
             )
             t_next_done = _wait_until_terminal(task_id_next, timeout_s=timeout_s, base_dir=relay_dir)
+            _hop_txt = (
+                str(t_next_done.get("display_text") or t_next_done.get("text") or "").strip()
+                if isinstance(t_next_done, dict)
+                else ""
+            )
+            _hop_status = str(t_next_done.get("status") or "") if isinstance(t_next_done, dict) else "missing"
+            collab_gov.commit(
+                dec_hop.reservation_id,
+                phase=gov_phase,
+                prompt_chars=len(followup_prompt),
+                response_chars=len(_hop_txt),
+                model=str((t_next_done or {}).get("sent_model") or (t_next_done or {}).get("model") or model)
+                if isinstance(t_next_done, dict)
+                else model,
+                ok=(_hop_status == "completed"),
+            )
             if isinstance(t_next_done, dict) and str(t_next_done.get("status") or "") == "completed":
                 final_task = t_next_done
                 status = "completed"

@@ -1902,6 +1902,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     },
                 )
                 return
+            if path == "/api/collab/budget":
+                from . import budget_report
+
+                cdir = _collab_base_dir(config)
+                rep = budget_report.build_budget_report(base_dir=cdir, limit=20)
+                self._send_json(HTTPStatus.OK, {"ok": True, **rep})
+                return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
         def _read_json_body(self, *, max_bytes: int = 65536) -> dict[str, Any] | None:

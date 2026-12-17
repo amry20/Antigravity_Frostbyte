@@ -1059,34 +1059,84 @@ def main(argv: list[str] | None = None) -> int:
                 "and genuinely useful; DROP vague, duplicate, cosmetic, or taste-based ones. "
                 'Reply ONLY JSON: {"keep":["<exact title>", ...]}.\n\n' + listing
             )
+            from .cost_governor import CostGovernor
+
+            _cg = CostGovernor(sid, collab_dir=bdir)
             keep = None
             try:
                 from . import smart_router as _sr
                 from .state_store import resolve_mitm_dir as _rmd
                 mitm = _rmd()
-                res = _sr.call_helper_llm_json(cprompt, mitm_dir=mitm, max_tokens=512)
-                if isinstance(res, dict) and isinstance(res.get("keep"), list):
-                    keep = set(str(x).strip().lower() for x in res["keep"])
+                _d_help = _cg.check_and_reserve("exploration", estimated_prompt_chars=len(cprompt), model="helper")
+                if _d_help.allowed:
+                    res = None
+                    try:
+                        res = _sr.call_helper_llm_json(cprompt, mitm_dir=mitm, max_tokens=512)
+                    finally:
+                        _cg.commit(
+                            _d_help.reservation_id,
+                            phase="exploration",
+                            prompt_chars=len(cprompt),
+                            response_chars=len(json.dumps(res, ensure_ascii=False)) if isinstance(res, dict) else 0,
+                            model="helper",
+                            ok=isinstance(res, dict),
+                        )
+                    if isinstance(res, dict) and isinstance(res.get("keep"), list):
+                        keep = set(str(x).strip().lower() for x in res["keep"])
             except Exception:
                 keep = None
             if keep is None:  # Helper unavailable -> ask the relay
-                txt = _call_relay(cprompt)
-                m = _re.search(r"\{.*\}", txt or "", _re.DOTALL)
-                if m:
+                _d_rel = _cg.check_and_reserve("exploration", estimated_prompt_chars=len(cprompt), model=exp_model)
+                if _d_rel.allowed:
+                    txt = ""
                     try:
-                        keep = set(str(x).strip().lower() for x in (json.loads(m.group(0)).get("keep") or []))
-                    except Exception:
-                        keep = None
+                        txt = _call_relay(cprompt)
+                    finally:
+                        _cg.commit(
+                            _d_rel.reservation_id,
+                            phase="exploration",
+                            prompt_chars=len(cprompt),
+                            response_chars=len(txt),
+                            model=exp_model,
+                            ok=bool(txt.strip()),
+                        )
+                    m = _re.search(r"\{.*\}", txt or "", _re.DOTALL)
+                    if m:
+                        try:
+                            keep = set(str(x).strip().lower() for x in (json.loads(m.group(0)).get("keep") or []))
+                        except Exception:
+                            keep = None
             if keep is None:
                 return cands  # fail-open: never silently drop everything
             kept = [c for c in cands if str(c.get("title") or "").strip().lower() in keep]
             return kept or cands
+
+        def _orchestrate(_goal: str, collected: list) -> str:
+            # Helper (gemini-3.5-flash-lite) is the orchestrator: given the goal + ideas collected
+            # so far, it picks the NEXT focus / under-explored angle for this round. Empty -> static.
+            have = ", ".join(sorted({str(c.get("title") or "")[:40] for c in collected})[:20]) or "(none yet)"
+            op = (
+                f"Goal: {(_goal or 'improve this system')[:400]}\nIdeas already collected: {have[:800]}\n"
+                "In ONE short sentence, name the next under-explored angle to ideate on for token "
+                "efficiency / reliability / test coverage of the FrostByte debate+relay pipeline. "
+                "Avoid the collected ones. Reply ONLY JSON: {\"focus\":\"...\"}"
+            )
+            try:
+                from . import smart_router as _sr
+                from .state_store import resolve_mitm_dir as _rmd
+                res = _sr.call_helper_llm_json(op, mitm_dir=_rmd(), max_tokens=128)
+                if isinstance(res, dict):
+                    return str(res.get("focus") or "").strip()[:200]
+            except Exception:
+                pass
+            return ""
 
         try:
             summary = exploration.run_exploration_loop(
                 sid, collab_dir=bdir, goal=goal, call_relay=_call_relay,
                 max_rounds=args.max_rounds, focus=args.focus or "",
                 critique=(_critique if getattr(args, "critique", True) else None),
+                orchestrate=_orchestrate,
             )
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
             return 0

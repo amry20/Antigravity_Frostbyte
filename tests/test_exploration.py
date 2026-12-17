@@ -96,6 +96,31 @@ def test_exploration_critique_fail_open_on_error(tmp_path: Path) -> None:
     assert res["added"] == 1  # fail-open: idea kept despite critique error
 
 
+def test_exploration_orchestrate_focuses_and_feeds_queue(tmp_path: Path) -> None:
+    cdir = _seed(tmp_path, "exp-6")
+    r1 = {"proposals": [{"title": "Grounded idea", "why": "real", "files": ["src/frostbyte/a.py"]}]}
+    seen_focus = []
+
+    def _relay(prompt: str) -> str:
+        seen_focus.append(prompt)
+        return json.dumps(r1)
+
+    def _orchestrate(_goal, collected):
+        return "focus on relay retries"
+
+    res = exploration.run_exploration_loop(
+        "exp-6", collab_dir=cdir, goal="g", call_relay=_relay,
+        orchestrate=_orchestrate, max_rounds=1, sleep_fn=lambda _s: None, round_pause=0,
+    )
+    assert res["added"] == 1
+    # orchestrator's focus reached the prompt
+    assert "focus on relay retries" in seen_focus[0]
+    # accepted idea was fed to the expansion queue (so "build now" can implement it)
+    board = collab_blackboard.load_blackboard("exp-6", base_dir=cdir)
+    qtitles = [str(q.get("title") or "") for q in (board.get("expansion_queue") or []) if isinstance(q, dict)]
+    assert "Grounded idea" in qtitles
+
+
 def test_exploration_is_resilient_to_empty_rounds(tmp_path: Path) -> None:
     cdir = _seed(tmp_path, "exp-3")
     good = {"proposals": [{"title": "Real idea", "why": "w", "files": ["src/frostbyte/c.py"]}]}

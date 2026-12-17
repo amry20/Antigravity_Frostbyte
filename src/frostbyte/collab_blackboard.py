@@ -133,6 +133,7 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "expansion_history": [],
         "expansion_report": "",
         "expansion_budget": {"calls": 0, "chars": 0},
+        "cost_governor": {},
         "helper_signoff": "pending",
         "approved_diff_hash": "",
         "review_round": 0,

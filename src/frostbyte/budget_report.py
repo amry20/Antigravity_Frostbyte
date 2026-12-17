@@ -225,6 +225,30 @@ def _summarize_budget_session(
         if debate_status == "budget_exhausted":
             fuse_reasons.append("status=budget_exhausted")
 
+    raw_gov = board.get("cost_governor") if isinstance(board, dict) else None
+    gov_snapshot: dict[str, Any] | None = None
+    if isinstance(raw_gov, dict) and raw_gov.get("initialized"):
+        gov_calls = max(0, _safe_int(raw_gov.get("calls_used"), 0))
+        gov_chars = max(0, _safe_int(raw_gov.get("chars_used"), 0))
+        gov_calls_lim = max(1, _safe_int(raw_gov.get("calls_limit"), FUSE_CALLS_THRESHOLD))
+        gov_chars_lim = max(1, _safe_int(raw_gov.get("chars_limit"), FUSE_CHARS_THRESHOLD))
+        gov_status = str(raw_gov.get("status") or "healthy").strip().lower()
+        gov_snapshot = {
+            "calls_used": gov_calls,
+            "calls_limit": gov_calls_lim,
+            "calls_remaining": max(0, gov_calls_lim - gov_calls),
+            "chars_used": gov_chars,
+            "chars_limit": gov_chars_lim,
+            "chars_remaining": max(0, gov_chars_lim - gov_chars),
+            "status": gov_status,
+            "exit_code": _safe_int(raw_gov.get("exit_code"), EXIT_HEALTHY),
+            "exhausted_reason": str(raw_gov.get("exhausted_reason") or ""),
+            "phases": dict(raw_gov.get("phases") or {}),
+            "models": dict(raw_gov.get("models") or {}),
+        }
+        if gov_status in ("exhausted", "budget_exhausted") and "cost_governor_exhausted" not in fuse_reasons:
+            fuse_reasons.append("cost_governor_exhausted")
+
     fuse_hit = len(fuse_reasons) > 0
 
     degraded_reasons: list[str] = []
@@ -302,6 +326,7 @@ def _summarize_budget_session(
         "transcript_error": transcript["read_error"],
         "debate_outcome_reason": outcome_reason,
         "debate_last_error": last_error,
+        "cost_governor": gov_snapshot,
     }
     return sort_ts, entry
 
