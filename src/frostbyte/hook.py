@@ -3750,7 +3750,8 @@ def handle_pre_invocation(
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
                         f"{debate_hint}"
                         "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests if needed. "
-                        f"If you find a factual gap, contradiction, or unresolved tradeoff, send a concise counter-argument to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can respond before you summarize `[4. Konsensus Diskusi 3-Engineer]`."
+                        "Think like curious peers at a whiteboard ('Yes, and...' / 'What if we branch from X?'): do NOT stop at Prompt A if the code reveals adjacent leverage, hidden root causes, or better UX/architecture branches. "
+                        f"If you find a factual gap, tradeoff, or a promising new branch worth riffing on, send a natural follow-up to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can build on it before you distill the strongest branches into `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 elif needs_exec:
                     plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
@@ -3802,8 +3803,8 @@ def handle_pre_invocation(
                         f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                         "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
                         f"1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
-                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]` and NOT write Helper's or Main IDE's part).\n"
-                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests; if there is a gap or disagreement, run at most 1-2 short cross-critique replies via `fb-web-relay` before writing `[4. Konsensus Diskusi 3-Engineer]`."
+                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]`, speak naturally like a peer engineer, and branch out from Prompt A into adjacent angles if relevant — do NOT write Helper's or Main IDE's part).\n"
+                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests; use 'Yes, and...' / 'What if...' to grow promising branches beyond Prompt A, and run 1-2 natural cross-critique exchanges via `fb-web-relay` before distilling `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 else:
                     msg = (

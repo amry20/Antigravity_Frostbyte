@@ -395,23 +395,25 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
     ]
     if not has_plan:
         return (
-            "PHASE=SKETCH: sketch the core idea concisely (summary <=400 chars, <=3 proposed_changes, "
-            "contract entries only for settled decisions) and note 5 real failure modes/what_if_risks "
-            "tied to the actual code paths. Do NOT write the full artifact yet."
+            "PHASE=SKETCH: sketch the core idea naturally (keep summary concise, <=3 initial proposed_changes, "
+            "contract entries only for settled decisions) and sprout 2-3 optional root-anchored `branches[]` "
+            "(id, parent_id='root', angle, idea, status='open') exploring adjacent angles beyond the immediate prompt "
+            "(e.g., UX/workflow, failure recovery, observability, or unexpected leverage), plus 5 real failure modes/"
+            "what_if_risks tied to the actual code paths. Do NOT write the full artifact yet."
         )
     if open_obs:
         ids = ", ".join(str(o.get("id") or "") for o in open_obs[:4])
         return (
-            f"PHASE=QA: open objections [{ids}]. Address AT MOST ONE thread this turn with concrete evidence, "
-            "or raise a sharper follow-up if something still feels off. Keep it conversational "
-            "(summary <=200 chars; no need to restate the plan)."
+            f"PHASE=QA: open objections [{ids}]. Talk like peers at a whiteboard ('Yes, and...' / 'What if we branch from X?'): "
+            "address AT MOST ONE open thread this turn with concrete evidence, build on or prune open `branches[]`, or raise a sharper "
+            "follow-up if something still feels off."
         )
     if collab_blackboard._require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
         return (
             "PHASE=CHALLENGE: no critique or stress-test yet. Before the team locks this in, pressure-test "
-            "the weakest link: check for an unstated assumption, edge case, concurrency/state pitfall, or "
-            "simpler alternative grounded in file:line evidence, and raise a concrete objection "
-            "(minor|major|blocker) with a mitigation so the plan gets stronger."
+            "the weakest link or sprout a lateral branch in `branches[]` (`parent_id='root'` or an existing branch id): "
+            "check for an unstated assumption, edge case, concurrency/state pitfall, or simpler alternative grounded in "
+            "file:line evidence, and raise a concrete objection (minor|major|blocker) with a mitigation."
         )
     if (
         collab_blackboard._require_evolution()
@@ -419,13 +421,14 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         and int(board.get("debate_revise_count") or 0) < 1
     ):
         return (
-            "PHASE=EVOLVE: good catch on the critique—fold the agreed fix or mitigation into a `revise` "
-            "turn (updated contract/proposed_changes/what_if_risks) so everyone works off one updated plan."
+            "PHASE=EVOLVE: good catch on the critique—fold the agreed fix into a `revise` turn, graft the strongest "
+            "`branches[]` (`status='grafted'`) into `proposed_changes`, and mark tangents `status='pruned'` so everyone "
+            "works off one sharpened plan."
         )
     if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
         return (
-            "PHASE=CRYSTALLIZE: threads are settled—crystallize the final plan: complete contract[], "
-            "proposed_changes, verification.commands, and concrete what_if_risks (>=5) with trigger/impact/mitigation."
+            "PHASE=CRYSTALLIZE: threads are settled—crystallize the final plan: distill grafted branches into "
+            "complete contract[], proposed_changes, verification.commands, and concrete what_if_risks (>=5) with trigger/impact/mitigation."
         )
     return (
         "PHASE=SIGN-OFF: plan looks solid—confirm all pinned contract_confirmed names without adding new "
@@ -629,6 +632,8 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
                 extra += f" (raises: {', '.join(str(o.get('id')) for o in it['objections'] if isinstance(o, dict))})"
             if it.get("responses"):
                 extra += f" (answers: {', '.join(str(r.get('objection_id')) for r in it['responses'] if isinstance(r, dict))})"
+            if it.get("branches"):
+                extra += f" (branches: {', '.join(str(b.get('id') or '?') + ':' + str(b.get('status') or 'open') for b in it['branches'] if isinstance(b, dict))})"
             lines.append(f"- {role} {st}: {note}{extra}")
     else:
         lines.append("New since your last turn: (none - following up on the open thread above; share your take or next move.)")
@@ -666,7 +671,8 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     lines.append(_phase_move_hint(board))
     lines.append(
         f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
-        "reasoning<=2, evidence<=3, responses per objection ID; keep every field concise and natural). "
+        "reasoning<=2, evidence<=3, responses per objection ID, optional branches[] for root-anchored sub-ideas; "
+        "keep every field natural and concise). "
         + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
     )
     return "\n".join(lines)
@@ -765,6 +771,7 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|web_relay"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
+        '"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],'
         '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],'
         '"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"--limit","value":"prefix scan only"}],'
         '"contract_confirmed":["--limit","exit_code"],"retracted_claims":["stale claim text"],"confidence":0.8}.\n'

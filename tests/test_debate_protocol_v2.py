@@ -285,5 +285,80 @@ class RoleImpersonationTests(unittest.TestCase):
         self.assertNotIn("Web Relay CHALLENGER", p)
 
 
+class RootAnchoredBranchesTests(unittest.TestCase):
+    def test_branches_normalize_record_update_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "branch-tree-test"
+            turn1 = {
+                "schema": "fb.debate.turn.v1",
+                "actor": "web_relay",
+                "stance": "propose",
+                "plan_hash": "branch-v1",
+                "summary": "Core plan with root-anchored exploration.",
+                "reasoning": ["Explore adjacent angles before locking."],
+                "evidence": [{"kind": "file", "ref": "src/frostbyte/debate_engine.py:384", "claim": "phase hints", "verified": True}],
+                "proposed_changes": [{"file": "src/frostbyte/debate_engine.py", "symbol": "_phase_move_hint", "change": "invite branching", "verify": "pytest"}],
+                "verification": {"commands": ["pytest"], "expected": ["pass"]},
+                "what_if_risks": [f"risk-{i}" for i in range(5)],
+                "branches": [
+                    {"id": "br-1", "parent_id": "root", "angle": "ux", "idea": "Natural peer tone", "status": "open"},
+                    {"id": "br-2", "parent_id": "br-1", "angle": "obs", "idea": "Tombstone pruned branches", "status": "open"},
+                ],
+                "confidence": 0.78,
+            }
+            cb.record_debate_turn(sid, turn1, base_dir=cdir)
+            turn2 = {
+                "schema": "fb.debate.turn.v1",
+                "actor": "helper",
+                "stance": "accept",
+                "plan_hash": "branch-v1",
+                "summary": "Graft br-1 and prune br-2.",
+                "reasoning": ["Verified locally."],
+                "evidence": [{"kind": "file", "ref": "src/frostbyte/debate_engine.py:384", "claim": "verified", "verified": True}],
+                "what_if_risks": ["delta-risk"],
+                "branches": [
+                    {"id": "br-1", "parent_id": "root", "angle": "ux", "idea": "Natural peer tone", "status": "grafted"},
+                    {"id": "br-2", "parent_id": "br-1", "angle": "obs", "idea": "Tombstone pruned branches", "status": "pruned"},
+                ],
+                "confidence": 0.92,
+            }
+            b = cb.record_debate_turn(sid, turn2, base_dir=cdir)
+            branches = b.get("debate_idea_branches") or []
+            self.assertEqual(len(branches), 2)
+            self.assertEqual(branches[0]["status"], "grafted")
+            self.assertEqual(branches[1]["status"], "pruned")
+
+            pkt = cb.format_debate_packet(b)
+            self.assertIn("Idea branches (root-anchored):", pkt)
+            self.assertIn("br-1 <- root [ux] (grafted)", pkt)
+            self.assertIn("br-2 <- br-1 [obs] (pruned)", pkt)
+
+            log_txt = cb.format_plan_debate_log(b)
+            self.assertIn("branch br-1 <- root [ux] (grafted)", log_txt)
+
+            full_prompt = debate_engine._build_full_debate_prompt(b, "web_relay")
+            self.assertIn("branches", full_prompt)
+
+    def test_open_threads_alias_and_invalid_status_clamped_to_open(self) -> None:
+        norm = cb.normalize_debate_turn(
+            {
+                "schema": "fb.debate.turn.v1",
+                "actor": "helper",
+                "stance": "accept",
+                "plan_hash": "alias-v1",
+                "summary": "ok",
+                "open_threads": [
+                    {"id": "th-1", "topic": "dx", "note": "Alias test", "status": "bogus_status"},
+                    "Plain string branch",
+                ],
+            }
+        )
+        self.assertEqual(len(norm["branches"]), 2)
+        self.assertEqual(norm["branches"][0]["status"], "open")
+        self.assertEqual(norm["branches"][0]["angle"], "dx")
+        self.assertEqual(norm["branches"][1]["parent_id"], "root")
+
+
 if __name__ == "__main__":
     unittest.main()

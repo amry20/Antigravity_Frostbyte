@@ -137,6 +137,17 @@ class ExecutionBriefTests(unittest.TestCase):
         self.assertIn("Challenge focus:", b)
         self.assertIn("Steps (execute directly; design settled by Web Relay):", b)
 
+    def test_brief_files_fallback_when_no_symbol_or_change(self) -> None:
+        board = {
+            "goal_summary": "g",
+            "plan_debate_log": [
+                {"role": "reviewer", "stance": "propose", "proposed_changes": [{"file": "src/a.py"}, {"file": "src/b.py"}]}
+            ],
+        }
+        b = cb.format_execution_brief(board)
+        self.assertIn("Files: src/a.py, src/b.py", b)
+        self.assertNotIn("Steps (execute directly", b)
+
     def test_high_thoughts_offload_triggers_at_two(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cdir = Path(td)

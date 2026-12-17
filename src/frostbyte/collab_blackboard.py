@@ -769,6 +769,27 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
                 f"  · response {str(resp.get('objection_id') or '')[:40]}: {str(resp.get('disposition') or '')}"
                 f" — {str(resp.get('rationale') or '')[:240]}"
             )
+        for br in (item.get("branches") or [])[:6]:
+            if not isinstance(br, dict):
+                continue
+            bid = str(br.get("id") or "").strip()[:40]
+            bpar = str(br.get("parent_id") or "root").strip()[:40]
+            bang = str(br.get("angle") or "").strip()[:80]
+            bstat = str(br.get("status") or "open").strip().lower()[:24]
+            bidea = str(br.get("idea") or "").strip()[: (80 if bstat == "pruned" else 240)]
+            if bid or bidea:
+                if bstat == "pruned":
+                    lines.append(
+                        f"  · branch {bid or '?'} (pruned)"
+                        + (f" [{bang}]" if bang else "")
+                        + (f": {bidea}" if bidea else "")
+                    )
+                else:
+                    lines.append(
+                        f"  · branch {bid or '?'} <- {bpar}"
+                        + (f" [{bang}]" if bang else "")
+                        + f" ({bstat}): {bidea}"
+                    )
         for wi in item.get("what_if_risks") or []:
             if isinstance(wi, dict):
                 scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
@@ -975,6 +996,32 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
                             "mitigation": mit,
                         }
                     )
+    branches: list[dict[str, str]] = []
+    raw_branches = src.get("branches") if isinstance(src.get("branches"), list) else src.get("open_threads")
+    if isinstance(raw_branches, list):
+        for idx, br in enumerate(raw_branches[:8], start=1):
+            if isinstance(br, str):
+                bidea = br.strip()[:400]
+                if bidea:
+                    branches.append(
+                        {"id": f"br-{idx}", "parent_id": "root", "angle": "", "idea": bidea, "status": "open"}
+                    )
+            elif isinstance(br, dict):
+                bidea = str(br.get("idea") or br.get("note") or br.get("summary") or "").strip()[:400]
+                bang = str(br.get("angle") or br.get("topic") or "").strip()[:120]
+                if bidea or bang:
+                    bstat = str(br.get("status") or "open").strip().lower()[:24]
+                    if bstat not in ("open", "grafted", "pruned"):
+                        bstat = "open"
+                    branches.append(
+                        {
+                            "id": str(br.get("id") or f"br-{idx}").strip()[:40],
+                            "parent_id": str(br.get("parent_id") or "root").strip()[:40],
+                            "angle": bang,
+                            "idea": bidea,
+                            "status": bstat,
+                        }
+                    )
     return {
         "schema": str(src.get("schema") or DEBATE_TURN_SCHEMA).strip(),
         "round": max(0, rnd),
@@ -990,6 +1037,7 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "objections": objections,
         "responses": responses,
         "proposed_changes": proposed_changes,
+        "branches": branches,
         "verification": verification,
         "confidence": max(0.0, min(1.0, confidence)),
         "unverified_claims": _debate_str_list(src.get("unverified_claims"))[:12],
@@ -1977,6 +2025,29 @@ def record_debate_turn(
         # Ledger entry (backward-compatible + structured fields).
         log = [dict(x) for x in (b.get("plan_debate_log") or []) if isinstance(x, dict)]
         vote_val = str(b.get(f"{role}_plan_vote") or "pending")
+        turn_branches = norm.get("branches") or []
+        if turn_branches:
+            existing_branches = [
+                dict(x) for x in (b.get("debate_idea_branches") or []) if isinstance(x, dict)
+            ]
+            by_id = {str(x.get("id") or ""): i for i, x in enumerate(existing_branches) if str(x.get("id") or "")}
+            for br in turn_branches:
+                if not isinstance(br, dict):
+                    continue
+                bid = str(br.get("id") or "").strip()
+                item_br = {**br, "author": actor}
+                if bid and bid in by_id:
+                    idx = by_id[bid]
+                    if not item_br.get("idea"):
+                        item_br["idea"] = existing_branches[idx].get("idea") or ""
+                    if not item_br.get("angle"):
+                        item_br["angle"] = existing_branches[idx].get("angle") or ""
+                    existing_branches[idx] = item_br
+                else:
+                    if bid:
+                        by_id[bid] = len(existing_branches)
+                    existing_branches.append(item_br)
+            b["debate_idea_branches"] = existing_branches[-12:]
         entry = {
             "round": int(b.get("plan_negotiation_round") or 0),
             "role": role,
@@ -1989,6 +2060,7 @@ def record_debate_turn(
             "objections": norm.get("objections") or [],
             "responses": norm.get("responses") or [],
             "proposed_changes": norm.get("proposed_changes") or [],
+            "branches": turn_branches,
             "contract_confirmed": norm.get("contract_confirmed") or [],
             "retracted_claims": norm.get("retracted_claims") or [],
             "plan_hash": str(b.get("plan_hash") or ""),
@@ -2093,7 +2165,7 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
     if plan_entry:
         steps: list[str] = []
         files: list[str] = []
-        for pc in (plan_entry.get("proposed_changes") or [])[:6]:
+        for pc in (plan_entry.get("proposed_changes") or [])[:8]:
             if not isinstance(pc, dict):
                 continue
             fpath = str(pc.get("file") or "").strip()
@@ -2194,6 +2266,18 @@ def format_debate_packet(board: dict[str, Any]) -> str:
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if ver.get("commands") or ver.get("expected"):
         lines.append(f"Verification: commands={ver.get('commands') or []} expected={ver.get('expected') or []}")
+    idea_branches = [
+        br for br in (board.get("debate_idea_branches") or [])
+        if isinstance(br, dict) and (str(br.get("idea") or "").strip() or str(br.get("angle") or "").strip())
+    ]
+    if idea_branches:
+        lines.append("Idea branches (root-anchored):")
+        for br in idea_branches[-8:]:
+            lines.append(
+                f"- {br.get('id') or '?'} <- {br.get('parent_id') or 'root'}"
+                + (f" [{br.get('angle')}]" if br.get("angle") else "")
+                + f" ({br.get('status') or 'open'}): {str(br.get('idea') or '')[:200]}"
+            )
     shared = [s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict) and str(s.get("content") or "").strip()]
     if shared:
         lines.append("Shared slices (ground truth fetched by any actor, sanitized — verify against these, do not re-request):")
