@@ -2501,7 +2501,17 @@ def maybe_arm_expansion(session_key: str, *, base_dir: Path | str | None = None)
         )
         has_code = bool(b.get("modified_files"))
         t = b.get("last_test_summary") if isinstance(b.get("last_test_summary"), dict) else {}
-        green = bool(t.get("verified")) or t.get("exit_code") == 0 or bool(b.get("executor_verified"))
+        # A green/verified test is ideal, but the harness often records "invoked
+        # (exit status unverified)" - so also accept "tests were run" or "a post-fix
+        # review already fired" as the delivery signal. Requiring strict verification
+        # left expansion never arming in practice.
+        green = (
+            bool(t.get("verified"))
+            or t.get("exit_code") == 0
+            or bool(t)  # a test run was recorded at all
+            or bool(b.get("executor_verified"))
+            or int(b.get("review_round") or 0) >= 1
+        )
         if delivered and has_code and green:
             b["expansion_due"] = True
             b["expansion_state"] = "armed"

@@ -3115,6 +3115,16 @@ def handle_pre_invocation(
             _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         except Exception:
             _debate_board = None
+        # Reliable expansion arming at the most frequent hook point (every tools
+        # call). post_invocation has early-returns that can skip its arming, so arm
+        # here too; the dispatch block just below reads expansion_due from the board.
+        if route == "tools" and isinstance(_debate_board, dict) and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                _reb = collab_blackboard.maybe_arm_expansion(rid, base_dir=cdir)
+                if isinstance(_reb, dict):
+                    _debate_board = _reb
+            except Exception:
+                pass
         if (
             route == "tools"
             and isinstance(_debate_board, dict)

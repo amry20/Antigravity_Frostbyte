@@ -2830,25 +2830,45 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         f"Pinned contract: {contract or 'n/a'}\n"
         f"Files delivered: {files or 'n/a'}\n\n"
         "As the Senior Reviewer, propose AT MOST 3 adjacent improvements the user did NOT ask for but will very "
-        "likely need within days: operational gaps, missing wiring/registration, consistency with sibling modules, "
-        "obvious robustness holes you saw in the delivered code. NO unrelated new features, no refactors for taste. "
+        "likely need within days. Before concluding there is nothing, ACTIVELY check: cross-module consistency "
+        "(flags/exit codes/conventions vs sibling commands), missing wiring/registration, hardcoded values that "
+        "should read config/env, and missing regression tests for the delivered code. NO unrelated new features, "
+        "no refactors for taste. "
         "Each proposal: title (<=8 words), why (<=2 sentences), files (exact repo paths, <=2). "
-        'If genuinely nothing adds value beyond what was delivered, set nothing_above_value true. '
+        'Set nothing_above_value true ONLY if, after that checklist, genuinely nothing adds value. '
         'Reply ONLY JSON: {"proposals":[{"title":"...","why":"...","files":["src/..."]}],"nothing_above_value":false}'
     )
     text = ""
     try:
+        # Expansion needs REAL creative/consistency thinking; effort="low" made the
+        # relay lazily answer "nothing_above_value" even when good adjacent ideas
+        # exist. Honor the operator's configured MAX model/effort (same as the debate).
+        exp_model, exp_effort = "fast", "high"
+        try:
+            stx = web_relay_store.load_state()
+            mx_m = str(stx.get("max_web_model") or "").strip()
+            mx_e = str(stx.get("max_web_effort") or "").strip()
+            if mx_m or mx_e:
+                exp_model, exp_effort = web_relay_store.clamp_web_model_and_effort(
+                    mx_m or exp_model, mx_e or exp_effort, stx
+                )
+        except Exception:
+            pass
         res = web_relay_client.stream_gemini_turn(
             prompt=prompt,
             relay_id=relay_id,
-            model="fast",
-            effort="low",
-            timeout=90,
+            model=exp_model,
+            effort=exp_effort,
+            timeout=120,
             purpose="expansion",
             base_dir=relay_dir,
         )
         if isinstance(res, dict):
-            text = str(res.get("text") or res.get("display_text") or "")
+            _summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+            text = str(
+                _summ.get("text") or _summ.get("display_text")
+                or res.get("text") or res.get("display_text") or ""
+            )
     except Exception as exc:
         board2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
         budget = dict(board2.get("expansion_budget") or {})

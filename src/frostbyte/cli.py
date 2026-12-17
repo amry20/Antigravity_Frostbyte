@@ -267,6 +267,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_crep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
 
+    p_brep = sub.add_parser("budget-report", help="Summarize provider budget usage across debate sessions (read-only)")
+    p_brep.add_argument("--session", default=None, help="Show detailed budget breakdown for a single session ID")
+    p_brep.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to show (default: 10)")
+    p_brep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_brep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+
     p_lrep = sub.add_parser(
         "ledger-report",
         help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
@@ -1279,6 +1285,30 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_collab_report(report) + "\n")
         return 0
+
+    if args.subcommand == "budget-report":
+        from .budget_report import build_budget_report, format_budget_report, validate_session_arg
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        validated_session: str | None = None
+        if args.session is not None:
+            validated_session = validate_session_arg(args.session)
+            if validated_session is None:
+                sys.stderr.write("error: --session must be a safe non-empty session ID\n")
+                return 2
+        cdir_b: Path | None = Path(args.collab_dir).expanduser() if args.collab_dir else None
+        report = build_budget_report(
+            base_dir=cdir_b,
+            limit=int(args.limit),
+            session=validated_session,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_budget_report(report) + "\n")
+        return int(report.get("exit_code", 0))
 
     if args.subcommand == "ledger-report":
         from .ledger_report import build_ledger_report, format_ledger_report
