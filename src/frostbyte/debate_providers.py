@@ -268,10 +268,16 @@ def build_default_providers(
         st = web_relay_store.load_state()
         max_m = str(st.get("max_web_model") or "").strip()
         max_e = str(st.get("max_web_effort") or "").strip()
-        if max_m or max_e:
-            web_model, web_effort = web_relay_store.clamp_web_model_and_effort(
-                max_m or web_model, max_e or web_effort, st
-            )
+        # The quality-critical debate aims at the operator's configured MAX model/effort
+        # when set; otherwise it starts from the floor default. clamp_web_model_and_effort
+        # ALWAYS runs (not only when a MAX exists) so a min-only config (min_web_model /
+        # min_web_effort, e.g. "medium") is actually honored instead of the turn silently
+        # staying at "low".
+        target_model = max_m or web_model
+        target_effort = max_e or web_effort
+        web_model, web_effort = web_relay_store.clamp_web_model_and_effort(
+            target_model, target_effort, st
+        )
     except Exception:
         pass
     return {

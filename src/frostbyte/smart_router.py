@@ -2888,6 +2888,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             pass
         parsed: dict[str, Any] = {}
         _exp_err = ""
+        got_reply = False
         for _exp_attempt in range(3):
             try:
                 res = web_relay_client.stream_gemini_turn(
@@ -2908,6 +2909,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                 m = re.search(r"\{.*\}", text or "", re.DOTALL)
                 parsed = {}
                 if m:
+                    got_reply = True
                     try:
                         obj = json.loads(m.group(0))
                         if isinstance(obj, dict):
@@ -2929,6 +2931,26 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                     "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
                     "test). Keep nothing_above_value=true only if truly none exists."
                 )
+        if not parsed.get("proposals") and not _exp_err and not got_reply:
+            # The relay answered every attempt with empty/unparseable text (e.g. a sidecar
+            # blip that still returned HTTP 200, or an auth hiccup). That is INCONCLUSIVE,
+            # NOT a genuine judgement that nothing adds value - so "0 ideas" never masquerades
+            # as "nothing worth doing". Leave a distinct report + last_error for observability.
+            _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+            _bud = dict(_b2.get("expansion_budget") or {})
+            _bud["calls"] = int(_bud.get("calls") or 0) + 3
+            collab_blackboard.update_blackboard(
+                session_key,
+                {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,
+                 "expansion_last_error": "empty_reply",
+                 "expansion_report": (
+                     "Expansion review was INCONCLUSIVE: the relay returned empty/unparseable replies "
+                     "(no JSON) on all attempts. This is NOT a judgement that nothing adds value - "
+                     "re-run expansion once the relay is healthy."
+                 )},
+                base_dir=collab_dir,
+            )
+            return {"ok": False, "error": "expansion_empty_reply"}
         if _exp_err and not parsed.get("proposals"):
             # Both attempts errored: ALWAYS leave a report so the end-of-task summary
             # explains expansion instead of looking silently empty.
@@ -3264,7 +3286,13 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             cid = str(final_task.get("conversation_id") or "")
             req_id = str(final_task.get("request_id") or "")
             resp_id = str(final_task.get("response_id") or "")
-            if not (cid and req_id and resp_id):
+            # CDP/HTTP continuation chains via the batchexecute conversation/request/response
+            # ids. The sidecar transport keeps continuity through relay_id (X-Session-Id) and
+            # leaves those ids empty, so requiring them silently disables the review context
+            # broker under sidecar (a NEEDS_CONTEXT reply then goes unanswered). Allow the hop
+            # when sidecar is active and a relay_id exists.
+            _sidecar_active = web_relay_client._relay_transport_mode() == "sidecar"
+            if not (cid and req_id and resp_id) and not (_sidecar_active and relay_id):
                 break
             reader_tag = DEFAULT_HELPER_CONTEXT_MODEL if resolved_by_helper else "Helper"
             if purpose == "post_fix_review":

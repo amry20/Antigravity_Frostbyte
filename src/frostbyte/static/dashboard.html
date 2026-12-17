@@ -2456,6 +2456,22 @@
           <button id="btn-wr-save-auto-route" type="button" class="btn" onclick="saveWebRelayAutoRoute()">Save Auto-Route</button>
         </div>
 
+        <div id="wr-relay-health-panel" class="cfg-field" style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2, rgba(255,255,255,0.02))">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <label class="cfg-label" style="margin:0">Relay Health (Read-Only)</label>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span id="wr-rh-transport" class="pill">-</span>
+              <span id="wr-rh-sidecar" class="pill">sidecar: uncached</span>
+              <span id="wr-rh-login" class="pill">logged_in: -</span>
+              <button id="btn-wr-refresh-health" type="button" class="btn" onclick="refreshWebRelay()">Refresh</button>
+            </div>
+          </div>
+          <div id="wr-rh-expansion" class="status-text" style="margin-bottom:6px">Expansion: idle</div>
+          <div id="wr-rh-gates" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="status-text">Debate gates: none</span>
+          </div>
+        </div>
+
         <hr class="cfg-divider" />
 
         <div class="cfg-field">
@@ -4946,6 +4962,49 @@ function renderWebRelay(d) {
   if (cbSumEl && d.collab && typeof d.collab === 'object') {
     const cb = d.collab;
     cbSumEl.textContent = `Blackboard: ${cb.active_boards || 0} active · ${cb.pending_tasks || 0} pending · ${cb.unconsumed_advisories || 0} advisories · ${cb.total_consults || 0} consults`;
+  }
+
+  const rh = d.relay_health;
+  if (rh && typeof rh === 'object') {
+    const trEl = document.getElementById('wr-rh-transport');
+    const scEl = document.getElementById('wr-rh-sidecar');
+    const lgEl = document.getElementById('wr-rh-login');
+    const expEl = document.getElementById('wr-rh-expansion');
+    const gatesEl = document.getElementById('wr-rh-gates');
+    if (trEl) {
+      trEl.className = 'pill';
+      trEl.textContent = `mode: ${rh.transport_mode || 'unknown'}`;
+    }
+    if (scEl) {
+      const sc = rh.sidecar || {};
+      const reach = sc.reachable === true ? 'ok' : (sc.reachable === false ? 'down' : 'uncached');
+      const ageTxt = sc.cache_age_sec !== null && sc.cache_age_sec !== undefined ? `${sc.cache_age_sec}s` : 'n/a';
+      scEl.className = `pill ${sc.reachable === true ? 'green' : (sc.reachable === false ? 'red' : 'amber')}`;
+      scEl.textContent = `sidecar: ${reach} (age ${ageTxt})`;
+    }
+    if (lgEl) {
+      const rl = rh.relay || {};
+      lgEl.className = `pill ${rl.logged_in ? 'green' : 'amber'}`;
+      lgEl.textContent = `logged_in: ${rl.logged_in ? 'yes' : 'no'}`;
+    }
+    if (expEl) {
+      const ex = rh.last_expansion || {};
+      const rsn = ex.reason ? ` — ${ex.reason}` : '';
+      expEl.textContent = `Last expansion: ${ex.outcome || 'none'}${rsn}`;
+    }
+    if (gatesEl) {
+      const gates = Array.isArray(rh.debate_gates) ? rh.debate_gates : [];
+      if (!gates.length) {
+        gatesEl.innerHTML = '<span class="status-text">Debate gates: none</span>';
+      } else {
+        gatesEl.innerHTML = '<span class="status-text">Debate gates:</span> ' + gates.map((g) => {
+          const gVal = String(g.gate || 'unknown');
+          const cls = gVal === 'converged' ? 'green' : (gVal === 'no_challenge' || gVal === 'no_evolution' || gVal === 'contract_unconfirmed' ? 'amber' : '');
+          const sidShort = String(g.session_key || '').slice(0, 8);
+          return `<span class="pill ${cls}" title="${esc(g.session_key || '')}">${esc(sidShort ? sidShort + ':' : '')}${esc(gVal)}</span>`;
+        }).join('');
+      }
+    }
   }
 
   const bl = d.browser_login || {};

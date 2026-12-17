@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, collab_blackboard, smart_router, web_relay_cdp, web_relay_client, web_relay_store
+from . import __version__, collab_blackboard, relay_health, smart_router, web_relay_cdp, web_relay_client, web_relay_store
 from .codex_chain_compactor import CHAIN_STATE_FILENAME as CODEX_CHAIN_STATE_FILENAME
 from .config import Config
 from .context_store import ContextStore
@@ -1426,6 +1426,11 @@ def _collect_web_relay_status(config: Config) -> dict[str, Any]:
             "port": int(state.get("sidecar_port") or 0),
             "default_model": str(state.get("sidecar_default_model") or ""),
         },
+        "relay_health": relay_health.get_relay_health_status(
+            relay_dir=rdir,
+            collab_dir=cdir,
+            data_dir=config.data_dir,
+        ),
     }
 
 
