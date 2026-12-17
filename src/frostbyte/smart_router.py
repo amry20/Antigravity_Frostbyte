@@ -1760,7 +1760,7 @@ def classify_prompt_hybrid(
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
             "- `addressed_to_all_three`: true if user addresses ALL three roles / the whole 3-engineer team ('kalian semua', 'kalian bertiga', '3 engineer', '3-party', 'tektokan', 'diskusi tim', 'all three of you', or asking how the 3 engineers discuss/collaborate together). When true and `mutates_or_executes=false`, pick `route='hybrid_pack'` (if workspace files/docs are mentioned) or `route='web_relay'` — NEVER `helper_direct`.\n"
             "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) ONLY when the user asks a trivial 1-on-1 question directly to YOU (Helper/router alone) with NO repo file/doc references and NO 3-engineer discussion/critique needed. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
-            "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine first-person answer/validation using concrete facts (`consensus_state`, `last_test_summary`, `file:line`) — NO normative speech/pidato ('saya memastikan...', 'kami berkomitmen...'). Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
+            "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine first-person answer/validation using concrete facts (`consensus_state`, `last_test_summary`, `file:line`) — NO normative speech/pidato ('saya memastikan...', 'kami berkomitmen...'). Surface 1-2 lateral hunches or design tensions before converging on your sharpest recommendation. Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
             "<<<USER_PROMPT>>>\n"
@@ -1789,7 +1789,7 @@ def classify_prompt_hybrid(
                 h_runtime = bool(helper_res.get("needs_runtime_brief"))
                 h_meta = bool(helper_res.get("meta_orchestrator_audit"))
                 h_all_three = bool(helper_res.get("addressed_to_all_three")) or bool(_ALL_THREE_TEAM_RE.search(text))
-                h_helper_note = str(helper_res.get("helper_note") or "").strip()[: (1200 if h_route == "helper_direct" else 420)]
+                h_helper_note = str(helper_res.get("helper_note") or "").strip()[: (1200 if (h_route == "helper_direct" or h_all_three) else 420)]
                 if h_route == "helper_direct" and (
                     not h_helper_note
                     or h_all_three

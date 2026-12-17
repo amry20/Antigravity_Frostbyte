@@ -3625,13 +3625,12 @@ def handle_pre_invocation(
         tri_role_note = ""
         if bool(decision.get("addressed_to_all_three")):
             debate_ctx = collab_blackboard.format_plan_debate_log(prev_board)
-            helper_opening = " ".join(str(decision.get("helper_note") or "").split())[:500]
+            helper_opening = " ".join(str(decision.get("helper_note") or "").split())[:1200]
             tri_role_note = (
                 "\n\n[Tri-Role Roundtable - Independent Voice Separation]\n"
-                "- The user is addressing ALL THREE roles separately (Helper, Senior Reviewer/Web Relay, Main IDE Executor).\n"
-                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
-                "- Build on, refine, or push back on Helper's opening take below where you see a deeper trade-off or simpler design—don't just repeat it.\n"
-                "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections-Helper and Main IDE will critique and verify locally, and may send 1-2 short cross-critique replies back to you before final consensus."
+                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` in natural peer-engineer prose (Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections).\n"
+                "- Think divergent -> convergent like a whiteboard session: react honestly to Helper's take, surface 1-2 concrete trade-offs, tensions, or adjacent leverage if the design points there, prune weak branches, and converge on the sharpest path.\n"
+                "- Main IDE will verify locally and may send 1-2 short cross-critique replies before final consensus."
                 + (f"\n- Helper's opening take:\n  {helper_opening}" if helper_opening else "")
                 + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
@@ -3783,7 +3782,7 @@ def handle_pre_invocation(
                         f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
                     )
             else:
-                if pre_task_id:
+                if pre_task_id and pre_task_id != "prespin_pending":
                     task_instr = (
                         f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
                         f"Call `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=25)` directly "
@@ -3803,8 +3802,8 @@ def handle_pre_invocation(
                         f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
                         "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
                         f"1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
-                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]`, speak naturally like a peer engineer, and branch out from Prompt A into adjacent angles if relevant — do NOT write Helper's or Main IDE's part).\n"
-                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests; use 'Yes, and...' / 'What if...' to grow promising branches beyond Prompt A, and run 1-2 natural cross-critique exchanges via `fb-web-relay` before distilling `[4. Konsensus Diskusi 3-Engineer]`."
+                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]` as a candid peer engineer exploring divergent angles/tensions before converging — do NOT write Helper's or Main IDE's part).\n"
+                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests: think like a peer at a whiteboard (divergent -> convergent), follow root causes or adjacent leverage outside Prompt A if code evidence points there, prune weak branches, and run 1-2 candid cross-critique exchanges via `fb-web-relay` before distilling `[4. Konsensus Diskusi 3-Engineer]`."
                     )
                 else:
                     msg = (

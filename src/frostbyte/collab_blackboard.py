@@ -1137,14 +1137,18 @@ def validate_debate_turn(
                 errors.append("bad_disposition")
             if actor == "main" and not str(resp.get("rationale") or "").strip():
                 errors.append("response_rationale_empty")
-        # Contract pinning: an accept is only valid after the actor confirms
-        # every pinned contract item (flags, files, exit codes, JSON keys).
+        # Contract pinning: an actor that ENUMERATES confirmations must cover every pinned item.
+        # A BARE accept (no contract_confirmed list at all) is allowed - the reducer auto-confirms
+        # the full pinned contract, so an actor who agrees can never be stranded by a missing
+        # sign-off (the write-gate deadlock that forced a manual unlock).
         if agreed_contract:
-            confirmed = {str(x).strip() for x in (turn.get("contract_confirmed") or [])}
-            for c in agreed_contract:
-                cname = str(c.get("name") if isinstance(c, dict) else c).strip()
-                if cname and cname not in confirmed:
-                    errors.append(f"accept_contract_unconfirmed:{cname[:48]}")
+            raw_cc = [str(x).strip() for x in (turn.get("contract_confirmed") or []) if str(x).strip()]
+            if raw_cc:
+                confirmed = set(raw_cc)
+                for c in agreed_contract:
+                    cname = str(c.get("name") if isinstance(c, dict) else c).strip()
+                    if cname and cname not in confirmed:
+                        errors.append(f"accept_contract_unconfirmed:{cname[:48]}")
         # Helper is the local challenger: an accept must show it actually engaged
         # (raised a concern, cited verified evidence, answered an objection, or
         # ran verification) - otherwise it is a rubber stamp, not a challenge.
@@ -2000,9 +2004,20 @@ def record_debate_turn(
             ]
             unv[actor] = kept
         b["debate_unverified_claims"] = unv
-        if norm.get("contract_confirmed"):
+        _confirmed = norm.get("contract_confirmed") or []
+        if not _confirmed and str(stance or "").strip().lower() == "accept":
+            # An accept IS agreement to the currently-pinned plan contract. Auto-confirm the pinned
+            # names so a bare accept (vote agree WITHOUT an explicit contract_confirmed list) cannot
+            # strand the write-gate: the actor agreed but never signed, had no further turn to sign,
+            # and the gate deadlocked asking the user to manually unlock. Agreeing to the plan ==
+            # confirming its contract. An explicit contract_confirmed list still takes precedence.
+            _confirmed = [
+                str(c.get("name")) for c in (b.get("debate_agreed_contract") or [])
+                if isinstance(c, dict) and str(c.get("name") or "").strip()
+            ]
+        if _confirmed:
             signoffs = dict(b.get("debate_contract_signoffs") or {})
-            signoffs[actor] = [str(x)[:200] for x in norm["contract_confirmed"]]
+            signoffs[actor] = [str(x)[:200] for x in _confirmed]
             b["debate_contract_signoffs"] = signoffs
         quality = compute_debate_quality(b, norm)
         b["debate_quality"] = quality

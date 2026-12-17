@@ -1367,5 +1367,137 @@ class TestWebRelayProviderRecovery(unittest.TestCase):
         m_cancel.assert_called_once()
 
 
+class TriRoleNaturalFlowTests(unittest.TestCase):
+    def test_prespin_pending_does_not_leak_to_fb_web_status_instruction(self) -> None:
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_dec = {
+                "route": "web_relay",
+                "web_model": "fast",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "addressed_to_all_three": True,
+                "requires_post_review": False,
+                "helper_note": "Short helper note.",
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with (
+                patch.dict(os.environ, env_no_pytest, clear=True),
+                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
+                patch.object(
+                    hook,
+                    "_try_dashboard_collab_dispatch",
+                    return_value={"ok": True, "task_id": "prespin_pending", "status": "running", "debate_managed": True},
+                ),
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": "sess-prespin-guard",
+                        "prompt": "Kalian bertiga diskusikan opsi desain ini",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("prespin_pending", msg)
+            self.assertNotIn("fb_web_status(task_id=\"prespin_pending\"", msg)
+            self.assertIn("fb-web-relay", msg)
+
+    def test_helper_note_allows_1200_chars_for_addressed_to_all_three(self) -> None:
+        import os
+
+        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte.config import Config
+
+        long_note = " ".join(f"branch{i}" for i in range(180))  # > 1200 chars
+        self.assertGreater(len(long_note), 1200)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            rdir = base / "relay"
+            mdir = base / "mitm"
+            web_relay_store.update_state(
+                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                base_dir=rdir,
+            )
+            fake_resp = {
+                "route": "web_relay",
+                "mutates_or_executes": False,
+                "needs_project_overview": False,
+                "needs_local_context": False,
+                "needs_git_diff": False,
+                "needs_runtime_brief": False,
+                "meta_orchestrator_audit": False,
+                "addressed_to_all_three": True,
+                "target_hints": [],
+                "web_model": "fast",
+                "plan_prespin": False,
+                "requires_post_review": False,
+                "helper_note": long_note,
+                "reason": "tri-role discussion",
+            }
+            with patch.object(smart_router, "call_helper_llm_json", return_value=fake_resp):
+                dec = smart_router.classify_prompt_hybrid(
+                    "Kalian bertiga bahas ide ini",
+                    workspace_cwd=base,
+                    mitm_dir=mdir,
+                    web_state={"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
+                )
+            note = str(dec.get("helper_note") or "")
+            self.assertGreater(len(note), 1000)
+            self.assertLessEqual(len(note), 1200)
+
+            seen_dispatch: list[dict] = []
+
+            def fake_dispatch(payload, **kw):
+                seen_dispatch.append(payload if isinstance(payload, dict) else {"prompt": payload, **kw})
+                return None
+
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            with (
+                patch.dict(os.environ, env_no_pytest, clear=True),
+                patch.object(Config, "from_env", return_value=Config(data_dir=base / "data")),
+                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=dec),
+                patch.object(hook, "_try_dashboard_collab_dispatch", side_effect=fake_dispatch),
+            ):
+                hook.handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "sess-helper-1200",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                        "lastUserInput": "Kalian bertiga bahas ide ini",
+                    },
+                    config=None,
+                )
+            self.assertEqual(len(seen_dispatch), 1)
+            self.assertIn(note, seen_dispatch[0]["prompt"])
+
+
 if __name__ == "__main__":
     unittest.main()

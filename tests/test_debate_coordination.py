@@ -84,13 +84,18 @@ class ContractPinningTests(unittest.TestCase):
         log_txt = cb.format_plan_debate_log(b)
         self.assertIn("change: a.py:f", log_txt)
 
-    def test_accept_without_confirmation_rejected(self) -> None:
+    def test_bare_accept_auto_signs_but_partial_list_rejected(self) -> None:
+        # A BARE accept (no contract_confirmed) is auto-signed against the pinned contract, so an
+        # actor who agrees cannot strand the write-gate (the "agreed but never signed" deadlock that
+        # forced a manual unlock). An explicit but INCOMPLETE list is still rejected (rigor kept).
         cb.record_debate_turn(self.sid, _turn("web_relay", "propose", contract=CONTRACT), base_dir=self.cdir)
         res = cb.record_debate_turn(self.sid, _turn("helper", "accept"), base_dir=self.cdir)
-        # fail-closed: the accept turn is rejected by the validator (never applied)
-        self.assertIn("accept_contract_unconfirmed", str(res.get("debate_last_error") or ""))
+        self.assertNotIn("accept_contract_unconfirmed", str(res.get("debate_last_error") or ""))
         b = cb.load_blackboard(self.sid, base_dir=self.cdir)
-        self.assertNotEqual(b.get("helper_plan_vote"), "agree")
+        self.assertEqual(b.get("helper_plan_vote"), "agree")
+        self.assertEqual(sorted((b.get("debate_contract_signoffs") or {}).get("helper") or []), ["--limit", "exit_code"])
+        res2 = cb.record_debate_turn(self.sid, _turn("main", "accept", contract_confirmed=["--limit"]), base_dir=self.cdir)
+        self.assertIn("accept_contract_unconfirmed", str(res2.get("debate_last_error") or ""))
 
     def test_accept_with_confirmation_valid_and_converges_after_signoffs(self) -> None:
         cb.record_debate_turn(self.sid, _turn("web_relay", "propose", contract=CONTRACT), base_dir=self.cdir)
