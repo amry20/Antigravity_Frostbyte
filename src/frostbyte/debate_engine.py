@@ -855,17 +855,27 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
         entries.append((boost, rel, entry))
     # Goal-relevant modules first; ties and the remainder keep alphabetical order.
     entries.sort(key=lambda x: (-x[0], x[1]))
+    matched_count = sum(1 for boost, _rel, _entry in entries if boost > 0)
+    cap_unrelated = matched_count >= 3
+    unrelated_count = 0
+    unrelated_chars = 0
     lines: list[str] = []
     total = 0
     for i, (boost, _rel, entry) in enumerate(entries):
         if len(lines) >= max_files:
             lines.append(f"... ({len(entries) - len(lines)} more modules)")
             break
+        if cap_unrelated and boost == 0 and (unrelated_count >= 12 or unrelated_chars + len(entry) > 1500):
+            lines.append(f"... ({len(entries) - len(lines)} more modules; use NEEDS_CONTEXT: GLOB:... if needed)")
+            break
         if total + len(entry) > max_chars:
             lines.append("... (map truncated)")
             break
         lines.append(entry)
         total += len(entry) + 1
+        if boost == 0:
+            unrelated_count += 1
+            unrelated_chars += len(entry) + 1
     return "\n".join(lines)
 
 

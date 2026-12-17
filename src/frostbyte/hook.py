@@ -3913,6 +3913,41 @@ def handle_post_invocation(
         state_path = _post_invocation_state_path(cfg)
         state = _load_post_invocation_state(state_path)
 
+        # Reliable expansion arming+dispatch at the EARLIEST post-invocation point,
+        # before the premature-stall early-returns, so a delivered task always gets its
+        # expansion cycle even if the agent stops without another tool call. Idempotent
+        # per round via a state guard; the job itself claims the board atomically.
+        try:
+            if conv_id and conv_id != "default" and not os.environ.get("PYTEST_CURRENT_TEST"):
+                from . import collab_blackboard as _cbb0
+
+                _cdir0 = _cbb0.resolve_collab_dir()
+                _bp0, _ = _cbb0._board_paths(conv_id, _cdir0)
+                if _bp0.is_file():
+                    _ab = _cbb0.maybe_arm_expansion(conv_id, base_dir=_cdir0)
+                    if isinstance(_ab, dict) and _ab.get("expansion_due") and str(_ab.get("expansion_state") or "") == "armed":
+                        _ek = f"expansion_dispatched:{conv_id}:{int(_ab.get('expansion_round') or 0)}"
+                        if not state.get(_ek):
+                            from . import smart_router as _sr0, web_relay_store as _wrs0
+
+                            try:
+                                _rd0 = _wrs0.resolve_web_relay_dir()
+                            except Exception:
+                                _rd0 = None
+                            _sr0.trigger_collab_job_async({
+                                "session_key": conv_id,
+                                "purpose": "expansion",
+                                "prompt": "expansion review",
+                                "relay_id": str(_ab.get("workspace_relay_id") or conv_id),
+                                "collab_dir": str(_cdir0),
+                                "relay_dir": str(_rd0) if _rd0 else None,
+                                "cwd": str(_ab.get("workspace_cwd") or "") or None,
+                            })
+                            state[_ek] = 1
+                            _save_post_invocation_state(state_path, state)
+        except Exception:
+            pass
+
         # Gate-violation net (runs before stall logic): if the pre-execution
         # debate is live, the plan is NOT approved, and the workspace has dirty
         # files, some mutation path bypassed the PreToolUse deny (unknown tool

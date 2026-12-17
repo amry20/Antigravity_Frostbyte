@@ -716,6 +716,7 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
     if not isinstance(raw, list) or not raw:
         return ""
     lines: list[str] = []
+    seen_what_if: set[str] = set()
     for item in raw[-max(1, int(max_entries)):]:
         if not isinstance(item, dict):
             continue
@@ -758,9 +759,18 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
                 scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
                 mit = str(wi.get("mitigation") or "").strip()
                 if scen:
+                    key = " ".join(scen.lower().split())[:120]
+                    if key in seen_what_if:
+                        continue
+                    seen_what_if.add(key)
                     lines.append(f"  · what_if: {scen[:300]}" + (f" -> {mit[:200]}" if mit else ""))
             elif isinstance(wi, str) and wi.strip():
-                lines.append(f"  · what_if: {wi.strip()[:300]}")
+                s_wi = wi.strip()
+                key = " ".join(s_wi.lower().split())[:120]
+                if key in seen_what_if:
+                    continue
+                seen_what_if.add(key)
+                lines.append(f"  · what_if: {s_wi[:300]}")
     return "\n".join(lines)
 
 

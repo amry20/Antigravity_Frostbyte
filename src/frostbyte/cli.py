@@ -273,6 +273,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_brep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_brep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
 
+    p_taudit = sub.add_parser("token-audit", help="Audit token/char consumption across collab boards and Web Relay logs (read-only)")
+    p_taudit.add_argument("--session", default=None, help="Filter audit to a single session ID")
+    p_taudit.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to scan (default: 10)")
+    p_taudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_taudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/ and web_relay/)")
+    p_taudit.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+    p_taudit.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
+
     p_lrep = sub.add_parser(
         "ledger-report",
         help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
@@ -1308,6 +1316,34 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_budget_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "token-audit":
+        from .token_audit import build_token_audit_report, format_token_audit_report, validate_session_arg
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        validated_session_t: str | None = None
+        if args.session is not None:
+            validated_session_t = validate_session_arg(args.session)
+            if validated_session_t is None:
+                sys.stderr.write("error: --session must be a safe non-empty session ID\n")
+                return 2
+        ddir_t: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        cdir_t: Path | None = Path(args.collab_dir).expanduser() if args.collab_dir else None
+        rdir_t: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
+        report = build_token_audit_report(
+            collab_dir=cdir_t,
+            relay_dir=rdir_t,
+            data_dir=ddir_t if (ddir_t is not None or (cdir_t is None and rdir_t is None)) else None,
+            limit=int(args.limit),
+            session=validated_session_t,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_token_audit_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "ledger-report":
