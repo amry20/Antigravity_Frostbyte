@@ -2893,9 +2893,15 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         _last_raw_text = ""
         _last_exp_session_id = ""
         _exp_attempts = max(3, min(6, int(os.environ.get("FROSTBYTE_EXPANSION_ATTEMPTS", "5"))))
+        # ONE stable expansion session id, computed ONCE before the loop and reused by every attempt.
+        # Minting a FRESH X-Session-Id per attempt (uuid+attempt) forced gemini-web2api to create a
+        # brand-new Gemini chat on every try, which intermittently returns an empty/error body
+        # ("I seem to be encountering an error") -> the raw_len=0 expansion failure. A stable id is
+        # created once and reused, so retries ride on the established chat instead of re-triggering
+        # (and failing) new-chat creation each time.
+        _exp_session_id = f"exp:{session_key}:{int(time.time())}"
+        _last_exp_session_id = _exp_session_id
         for _exp_attempt in range(_exp_attempts):
-            _exp_session_id = f"exp:{session_key}:{int(time.time())}:{_exp_attempt}:{uuid.uuid4().hex[:8]}"
-            _last_exp_session_id = _exp_session_id
             try:
                 res = web_relay_client.stream_gemini_turn(
                     prompt=prompt,

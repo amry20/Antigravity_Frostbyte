@@ -24,7 +24,7 @@ def _arm_board(tmp_path: Path, session_key: str = "sess-exp") -> Path:
     return collab_dir
 
 
-def test_expansion_uses_isolated_session_id_and_strips_json_fences(
+def test_expansion_uses_stable_session_id_and_strips_json_fences(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     collab_dir = _arm_board(tmp_path, "sess-iso")
@@ -54,6 +54,8 @@ def test_expansion_uses_isolated_session_id_and_strips_json_fences(
     assert res["proposals"] == 1
     assert len(seen_calls) == 1
     sid = str(seen_calls[0].get("session_id") or "")
+    # Expansion keeps an "exp:"-prefixed session but must NOT mint a fresh id per attempt (new-chat
+    # creation per attempt intermittently returns an empty/error body -> raw_len=0). One stable id.
     assert sid.startswith("exp:sess-iso:")
     assert seen_calls[0].get("purpose") == "expansion"
 
@@ -91,7 +93,7 @@ def test_expansion_classifies_parse_errors_and_persists_raw_observability(
     )
     assert res == {"ok": False, "error": f"expansion_{expected_kind}"}
     assert len(seen_sids) == 3
-    assert len(set(seen_sids)) == 3  # fresh isolated session_id per attempt
+    assert len(set(seen_sids)) == 1  # reuse the SAME established session across attempts (not fresh per attempt)
 
     board = collab_blackboard.load_blackboard(f"sess-{expected_kind}", base_dir=collab_dir)
     assert board.get("expansion_last_error") == expected_kind
