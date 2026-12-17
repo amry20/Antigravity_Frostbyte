@@ -674,7 +674,26 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                 for r in ("helper", "reviewer", "executor")
                 if str(board.get(f"{r}_plan_vote") or "pending").strip().lower() != "agree"
             ]
-            roles_txt = ", ".join(pending_roles) if pending_roles else "plan_hash mismatch"
+            if pending_roles:
+                roles_txt = ", ".join(pending_roles)
+            else:
+                # All votes agree but not approved -> name the real convergence blocker
+                # (e.g. an actor that agreed but never signed off the contract) so Main
+                # casts --contract-confirmed instead of asking the user to open the gate.
+                roles_txt = "plan_hash mismatch"
+                try:
+                    _cn = [str(c.get("name") or "").strip() for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]
+                    if _cn:
+                        _so = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+                        _unsigned = []
+                        for _a, _r in (("helper", "helper"), ("web_relay", "reviewer"), ("main", "executor")):
+                            _conf = {str(x).strip() for x in (_so.get(_a) or [])}
+                            if any(n not in _conf for n in _cn):
+                                _unsigned.append(_r)
+                        if _unsigned:
+                            roles_txt = "contract sign-off missing from: " + ", ".join(_unsigned)
+                except Exception:
+                    pass
             ph = str(board.get("plan_hash") or "").strip()
             hash_arg = f" --plan-hash {ph}" if ph else ""
             return {

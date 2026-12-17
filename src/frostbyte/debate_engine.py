@@ -317,6 +317,24 @@ def _select_next_actor_raw(
                     return 0.0
 
             return min(("web_relay", "helper", "main"), key=_conf)
+        # Contract sign-off gap: votes agree but an actor has NOT confirmed every
+        # pinned contract item -> convergence holds on contract_unconfirmed. Route to
+        # the unsigned actor so it accepts with contract_confirmed. Fixes the deadlock
+        # where the debate waited on the wrong actor (waiting_for=main) while HELPER
+        # never signed off, so Main hit the write-lock and asked the user to open it.
+        contract_names = [
+            str(c.get("name") or "").strip()
+            for c in (board.get("debate_agreed_contract") or [])
+            if isinstance(c, dict) and str(c.get("name") or "").strip()
+        ]
+        if contract_names:
+            signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+            for a in ("helper", "web_relay", "main"):
+                if a == "helper" and not helper_avail:
+                    continue
+                confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
+                if any(cn not in confirmed for cn in contract_names):
+                    return a
     # Adversarial-depth routing (production): everyone agreed but nobody ever
     # objected -> rubber stamp. Convergence gate holds on no_challenge; send the
     # floor back to a challenger to raise at least one grounded objection first.
