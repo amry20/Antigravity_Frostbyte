@@ -20,7 +20,7 @@ from . import collab_blackboard
 
 @dataclass
 class DebateConfig:
-    timeout_sec: float = 600.0
+    timeout_sec: float = 900.0
     budget_chars: int = 400000
     budget_calls: int = 40
     no_progress_window: int = 5
@@ -47,7 +47,7 @@ def debate_config_from_env() -> DebateConfig:
             return default
 
     return DebateConfig(
-        timeout_sec=_f("FROSTBYTE_DEBATE_TIMEOUT_SEC", 600.0),
+        timeout_sec=_f("FROSTBYTE_DEBATE_TIMEOUT_SEC", 900.0),
         budget_chars=_i("FROSTBYTE_DEBATE_BUDGET_CHARS", 400000),
         budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 40),
         no_progress_window=_i("FROSTBYTE_DEBATE_NO_PROGRESS_WINDOW", 5),
@@ -70,6 +70,7 @@ def init_debate_budget(board: dict[str, Any], config: DebateConfig, *, now: floa
         budget["started_at"] = now
     if not budget.get("deadline_at"):
         budget["deadline_at"] = now + max(1.0, float(config.timeout_sec))
+    budget["timeout_sec"] = float(config.timeout_sec)
     budget.setdefault("chars_used", 0)
     budget.setdefault("provider_calls", 0)
     budget.setdefault("tokens_est", 0)

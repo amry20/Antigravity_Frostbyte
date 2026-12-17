@@ -1895,6 +1895,7 @@ def record_debate_turn(
         quality = compute_debate_quality(b, norm)
         b["debate_quality"] = quality
         # Update progress signature + budget.
+        prev_sig = str(b.get("debate_progress") or "")
         sig = _debate_signature(b)
         b["debate_progress"] = sig
         hist = [str(x) for x in (b.get("debate_progress_history") or []) if str(x).strip()]
@@ -1904,6 +1905,15 @@ def record_debate_turn(
         budget["provider_calls"] = int(budget.get("provider_calls") or 0) + 1
         chars = len(raw_blob)
         budget["chars_used"] = int(budget.get("chars_used") or 0) + chars
+        # Dynamic fuse: extend the deadline while the debate makes GENUINE progress
+        # (new objection, resolution, revision, sign-off -> signature changed) instead
+        # of a fixed wall-clock that kills deep-but-productive debates. A stalled/looping
+        # debate does NOT change the signature, so its deadline keeps approaching and
+        # the no_progress fuse + cost caps (calls/chars) still bound it.
+        if sig and prev_sig and sig != prev_sig and budget.get("deadline_at"):
+            _tmo = float(budget.get("timeout_sec") or 900.0)
+            budget["deadline_at"] = time.time() + _tmo
+            budget["extended_at"] = time.time()
         b["debate_budget"] = budget
         # Ledger entry (backward-compatible + structured fields).
         log = [dict(x) for x in (b.get("plan_debate_log") or []) if isinstance(x, dict)]
