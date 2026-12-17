@@ -8,3 +8,4 @@ dist/
 build/
 .rtk2/
 gemini-web2api/logs/
+gemini-web2api/config.json

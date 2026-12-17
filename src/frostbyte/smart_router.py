@@ -2118,11 +2118,14 @@ def parse_review_verdict(text: str) -> str:
     raw = str(text or "").strip()
     if not raw or _is_truncation_complaint_without_bug(raw):
         return ""
-    up = raw.lstrip().upper()
-    if up.startswith("LGTM"):
-        return "approved"
-    if up.startswith("FIX_NEEDED"):
-        return "rejected"
+    # Tolerate markdown/preamble decoration (**LGTM**, > FIX_NEEDED:, bullet/emoji) so a
+    # clear verdict is never mis-read as ambiguous (which stalled consensus at pending).
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), raw)
+    for candidate in (raw.lstrip("*_#> \t-•").upper(), first_line.lstrip("*_#> \t-•").upper()):
+        if candidate.startswith("LGTM"):
+            return "approved"
+        if candidate.startswith("FIX_NEEDED"):
+            return "rejected"
     return ""
 
 
@@ -2339,6 +2342,23 @@ def build_mid_task_check_prompt(
     )
 
 
+def _is_review_noise_path(rel: str) -> bool:
+    """Runtime/regenerated artifacts that are NOT part of any task and must not
+    appear in the Stage-2 review diff - the reviewer kept rejecting green work
+    because it saw `gemini-web2api/config.json` key rotation and `*.log` churn
+    in the working tree as 'unrelated changes'."""
+    r = str(rel or "").replace("\\", "/").lstrip("./").lower()
+    if not r:
+        return False
+    if r.startswith("gemini-web2api/"):
+        return True
+    if r.endswith(".log") or r.endswith(".lock") or r.endswith(".pyc"):
+        return True
+    if "__pycache__/" in r or ".pytest_cache/" in r or "node_modules/" in r:
+        return True
+    return False
+
+
 def pack_git_diff_context(
     cwd: Path | None = None,
     *,
@@ -2422,7 +2442,7 @@ def pack_git_diff_context(
             rel_u = ln[3:].strip().strip('"').replace("\\", "/").rstrip("/")
             if not rel_u or rel_u.endswith("/") or not rel_u.lower().endswith(_CODE_EXTS_U):
                 continue
-            if has_sensitive_file_hint(rel_u):
+            if has_sensitive_file_hint(rel_u) or _is_review_noise_path(rel_u):
                 continue
             try:
                 if not (repo_root / rel_u).is_file():
@@ -2450,6 +2470,10 @@ def pack_git_diff_context(
             timeout=1.0,
         )
         stat_txt = (stat_proc.stdout or "").strip()
+        stat_txt = "\n".join(
+            ln for ln in stat_txt.splitlines()
+            if ln.strip() and not _is_review_noise_path(ln.split("|", 1)[0].strip())
+        )
     except (OSError, subprocess.TimeoutExpired):
         return "", []
 
@@ -2459,7 +2483,7 @@ def pack_git_diff_context(
     cur_lines: list[str] = []
     for ln in diff_txt.splitlines():
         if ln.startswith("diff --git "):
-            if cur_lines and cur_file and not has_sensitive_file_hint(cur_file):
+            if cur_lines and cur_file and not has_sensitive_file_hint(cur_file) and not _is_review_noise_path(cur_file):
                 file_chunks.append((cur_file, "\n".join(cur_lines)))
             m_fp = re.search(r"\s+b/(.+)$", ln)
             cur_file = m_fp.group(1).strip() if m_fp else ""
@@ -2468,7 +2492,7 @@ def pack_git_diff_context(
             if ln.startswith("+++ b/") and not cur_file:
                 cur_file = ln[6:].strip()
             cur_lines.append(ln)
-    if cur_lines and cur_file and not has_sensitive_file_hint(cur_file):
+    if cur_lines and cur_file and not has_sensitive_file_hint(cur_file) and not _is_review_noise_path(cur_file):
         file_chunks.append((cur_file, "\n".join(cur_lines)))
 
     if file_chunks:
@@ -2505,7 +2529,15 @@ def pack_git_diff_context(
                 if fp and not has_sensitive_file_hint(fp) and fp not in changed_files:
                     changed_files.append(fp)
 
-    header_parts = [f"### Git Status ({diff_src})\n{(st.stdout or '').strip()}"]
+    def _status_path(ln: str) -> str:
+        # git status --porcelain: "XY path" or "R  old -> new"; path starts at col 3.
+        body = ln[3:] if len(ln) > 3 else ln
+        if " -> " in body:
+            body = body.split(" -> ", 1)[1]
+        return body.strip().strip('"')
+
+    _status_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip() and not _is_review_noise_path(_status_path(ln))]
+    header_parts = [f"### Git Status ({diff_src})\n" + "\n".join(_status_lines)]
     if stat_txt:
         header_parts.append(f"### Diff Stat\n{stat_txt}")
     header_block, _ = scrub_secrets("\n\n".join(header_parts))
