@@ -150,6 +150,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--workspace-cwd", dest="workspace_cwd", default="", help="Optional workspace path for quality gate grounding")
     p_replay.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable JSON output")
 
+    p_explore = sub.add_parser("explore", help="Continuous Ideation Engine: keep generating NEW quality-gated ideas until a stop file appears (does not stop on converge/fuse)")
+    p_explore.add_argument("sid", help="Session key (board goal_summary is the ideation seed)")
+    p_explore.add_argument("--max-rounds", dest="max_rounds", type=int, default=1000, help="Hard round cap (default 1000; real stop is the stop file)")
+    p_explore.add_argument("--focus", default="", help="Optional focus hint for this exploration run")
+    p_explore.add_argument("--no-critique", dest="critique", action="store_false", default=True, help="Disable the per-idea adversarial critique gate (on by default)")
+    p_explore.add_argument("--background", dest="background", action="store_true", help="Run detached in the background (non-blocking); stop with `frostbyte stop <sid>`")
+    p_explore.add_argument("--base-dir", dest="base_dir", default="", help="Optional collab base directory override")
+
+    p_stop = sub.add_parser("stop", help="Signal a running explore/CIE loop to stop (writes <sid>.stop)")
+    p_stop.add_argument("sid", help="Session key to stop")
+    p_stop.add_argument("--base-dir", dest="base_dir", default="", help="Optional collab base directory override")
+
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -978,6 +990,117 @@ def main(argv: list[str] | None = None) -> int:
         from .batch_tools import session_snapshot
 
         sys.stdout.write(session_snapshot(args.root) + "\n")
+        return 0
+
+    if args.subcommand == "explore":
+        from . import exploration
+        from . import collab_blackboard as _cb
+        from . import web_relay_client as _wrc
+        from . import web_relay_store as _ws
+
+        bdir = args.base_dir or None
+        sid = args.sid
+
+        if getattr(args, "background", False):
+            # Re-invoke this command detached (without --background) so the loop runs autonomously
+            # in the background; the user stops it via `frostbyte stop <sid>` (stop file).
+            import subprocess
+            child = [sys.executable, "-m", "frostbyte.cli", "explore", sid,
+                     "--max-rounds", str(args.max_rounds)]
+            if args.focus:
+                child += ["--focus", args.focus]
+            if bdir:
+                child += ["--base-dir", str(bdir)]
+            if not getattr(args, "critique", True):
+                child += ["--no-critique"]
+            log_dir = _cb.resolve_collab_dir(bdir)
+            log_path = log_dir / f"explore-{sid}.log"
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            with open(log_path, "ab") as lf:
+                proc = subprocess.Popen(child, stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
+                                        creationflags=flags, close_fds=True)
+            _cb.update_blackboard(sid, {"exploration_status": "running", "exploration_pid": proc.pid}, base_dir=bdir)
+            sys.stdout.write(json.dumps({"started": True, "pid": proc.pid, "log": str(log_path),
+                                         "stop_with": f"frostbyte stop {sid}"}, ensure_ascii=False) + "\n")
+            return 0
+
+        board = _cb.load_blackboard(sid, base_dir=bdir)
+        goal = str(board.get("goal_summary") or board.get("primary_goal") or "")
+        # relay_id must match RELAY_ID_RE (^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$) - no ':' allowed.
+        import re as _re
+        relay_id = ("explore-" + _re.sub(r"[^A-Za-z0-9._-]", "-", str(sid)))[:64]
+        try:
+            st = _ws.load_state()
+            exp_model, exp_effort = _ws.clamp_web_model_and_effort(
+                str(st.get("max_web_model") or "fast") or "fast",
+                str(st.get("max_web_effort") or "high") or "high",
+                st,
+            )
+        except Exception:
+            exp_model, exp_effort = "fast", "high"
+
+        def _call_relay(prompt: str) -> str:
+            res = _wrc.stream_gemini_turn(
+                prompt=prompt, relay_id=relay_id, model=exp_model, effort=exp_effort,
+                timeout=180, purpose="expansion", base_dir=None,
+            )
+            summ = (res or {}).get("summary") if isinstance(res, dict) else {}
+            return str((summ or {}).get("text") or (res or {}).get("text") or "")
+
+        def _critique(_goal: str, cands: list) -> list:
+            # Adversarial per-idea gate run by the LOCAL Helper (cheap, offline-ish) first; falls
+            # back to the Web Relay if Helper is unavailable; fail-open (keep all) if both fail.
+            listing = "\n".join(f"- {c.get('title')}: {c.get('why')}" for c in cands)
+            cprompt = (
+                "You are a strict Senior Engineer reviewing candidate improvements for a Python "
+                "multi-agent debate system. KEEP only ideas that are concrete, grounded in real code, "
+                "and genuinely useful; DROP vague, duplicate, cosmetic, or taste-based ones. "
+                'Reply ONLY JSON: {"keep":["<exact title>", ...]}.\n\n' + listing
+            )
+            keep = None
+            try:
+                from . import smart_router as _sr
+                from .state_store import resolve_mitm_dir as _rmd
+                mitm = _rmd()
+                res = _sr.call_helper_llm_json(cprompt, mitm_dir=mitm, max_tokens=512)
+                if isinstance(res, dict) and isinstance(res.get("keep"), list):
+                    keep = set(str(x).strip().lower() for x in res["keep"])
+            except Exception:
+                keep = None
+            if keep is None:  # Helper unavailable -> ask the relay
+                txt = _call_relay(cprompt)
+                m = _re.search(r"\{.*\}", txt or "", _re.DOTALL)
+                if m:
+                    try:
+                        keep = set(str(x).strip().lower() for x in (json.loads(m.group(0)).get("keep") or []))
+                    except Exception:
+                        keep = None
+            if keep is None:
+                return cands  # fail-open: never silently drop everything
+            kept = [c for c in cands if str(c.get("title") or "").strip().lower() in keep]
+            return kept or cands
+
+        try:
+            summary = exploration.run_exploration_loop(
+                sid, collab_dir=bdir, goal=goal, call_relay=_call_relay,
+                max_rounds=args.max_rounds, focus=args.focus or "",
+                critique=(_critique if getattr(args, "critique", True) else None),
+            )
+            sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"explore: {exc}\n")
+            return 2
+
+    if args.subcommand == "stop":
+        from . import exploration
+
+        bdir = args.base_dir or None
+        p = exploration.stop_file_path(args.sid, bdir)
+        p.write_text("stop\n", encoding="utf-8")
+        sys.stdout.write(f"wrote stop signal: {p}\n")
         return 0
 
     if args.subcommand == "replay":
