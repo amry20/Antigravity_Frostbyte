@@ -708,6 +708,12 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
                             roles_txt = f"quality gate low_confidence ({', '.join(_low) or 'below threshold'})"
                         elif _qgate != "ok":
                             roles_txt = f"quality gate {_qgate}"
+                        else:
+                            _conv = collab_blackboard.compute_debate_convergence(dict(board))
+                            if _conv == "open_objections":
+                                roles_txt = "open blocker/major objections"
+                            elif _conv not in ("converged", "idle", "votes_pending"):
+                                roles_txt = f"convergence gate {_conv}"
                 except Exception:
                     pass
             ph = str(board.get("plan_hash") or "").strip()

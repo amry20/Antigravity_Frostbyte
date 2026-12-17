@@ -2723,7 +2723,7 @@ def pack_collab_brief(
         lines.extend(
             [
                 "Directive Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.",
-                "DebateTurn: reply as one JSON matching fb.debate.turn.v1 (actor, stance, reasoning[], evidence[], objections[], responses[], verification).",
+                "DebateTurn: when in a debate turn, reply ONLY with one JSON matching fb.debate.turn.v1 (actor, stance, plan_hash [never 'n/a'], reasoning[], evidence[], what_if_risks[], objections[], responses[], verification, contract[], contract_confirmed[], unverified_claims[], confidence >= 0.85 only when grounded).",
             ]
         )
     if decision:

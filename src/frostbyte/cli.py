@@ -1121,7 +1121,9 @@ def main(argv: list[str] | None = None) -> int:
         renegotiated = False
         reneg_relay_id = ""
         quality_gate = collab_blackboard.compute_debate_quality_gate(b)
+        convergence = collab_blackboard.compute_debate_convergence(dict(b))
         next_actor = ""
+        redispatch_error = ""
         if args.vote == "agree" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 renegotiated, quality_gate, next_actor = _maybe_redispatch_after_agree(args.sid, b)
@@ -1130,8 +1132,8 @@ def main(argv: list[str] | None = None) -> int:
                     reneg_relay_id = smart_router.build_collab_relay_id(
                         args.sid, workspace_cwd=(Path(ws_raw) if ws_raw else Path.cwd())
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                redispatch_error = f"{type(exc).__name__}: {exc}"[:240]
         if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 from . import debate_engine
@@ -1197,7 +1199,9 @@ def main(argv: list[str] | None = None) -> int:
                     "renegotiated": renegotiated,
                     "reneg_relay_id": reneg_relay_id,
                     "quality_gate": quality_gate,
+                    "convergence": convergence,
                     "next_actor": next_actor,
+                    "redispatch_error": redispatch_error,
                 },
                 ensure_ascii=False,
             )

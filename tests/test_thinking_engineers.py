@@ -1666,6 +1666,147 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             self.assertEqual(len(dispatched), 2)
             self.assertEqual(collab_blackboard.compute_debate_quality_gate(b3), "low_confidence")
 
+    def test_select_next_actor_unverified_claims_skips_nonblocking_claim(self) -> None:
+        from frostbyte import debate_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "src").mkdir()
+            (ws / "src" / "shared.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "src" / "missing_secret.py").write_text("secret = 1\n", encoding="utf-8")
+            board = {
+                "workspace_cwd": str(ws),
+                "plan_hash": "h-unv",
+                "plan_consensus": "negotiating",
+                "helper_plan_vote": "agree",
+                "reviewer_plan_vote": "agree",
+                "executor_plan_vote": "agree",
+                "debate_actor_stance": {"web_relay": "accept", "helper": "accept", "main": "accept"},
+                "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92, "main": 0.92},
+                "debate_shared_slices": [{"ref": "src/shared.py:1-1", "content": "x = 1"}],
+                "debate_unverified_claims": {
+                    "web_relay": ["src/shared.py:1 is already shared"],
+                    "helper": ["src/missing_secret.py:99 needs verification"],
+                },
+                "plan_debate_log": [
+                    {"role": "web_relay", "stance": "propose", "note": "p"},
+                    {"role": "helper", "stance": "accept", "note": "ok"},
+                ],
+            }
+            self.assertEqual(debate_engine.select_next_actor(board), "helper")
+
+    def test_delta_prompt_and_pack_collab_brief_preserve_gate_constraints(self) -> None:
+        from frostbyte import debate_engine, smart_router
+
+        board = {
+            "session_key": "sess-delta-cons",
+            "plan_hash": "",
+            "plan_negotiation_round": 2,
+            "debate_actor_confidence": {"web_relay": 0.78, "helper": 0.92, "main": 0.92},
+            "debate_agreed_contract": [{"name": "pytest", "type": "exit_code", "value": "0"}],
+            "plan_debate_log": [{"role": "helper", "stance": "accept", "note": "ok"}],
+            "debate_shared_slices": [],
+            "plan_open_objections": [],
+        }
+        marker = {"log_len": 0, "slice_refs": [], "objection_sigs": [], "contract_items": [], "closed_objection_ids": []}
+        dp = debate_engine._build_delta_prompt(board, "web_relay", marker)
+        self.assertNotIn("plan_hash=n/a", dp)
+        self.assertIn("contract_confirmed", dp)
+        self.assertIn("what_if_risks", dp)
+        self.assertIn("confidence>=0.85", dp)
+        self.assertIn("low_confidence", dp)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brief = smart_router.pack_collab_brief(
+                session_key="sess-brief-cons",
+                decision={"route": "web_relay", "addressed_to_all_three": False},
+                collab_dir=Path(tmp),
+            )
+        self.assertIn("what_if_risks[]", brief)
+        self.assertIn("contract_confirmed[]", brief)
+        self.assertIn("confidence >= 0.85", brief)
+
+    def test_write_gate_reports_convergence_gate_instead_of_plan_hash_mismatch(self) -> None:
+        from frostbyte import collab_blackboard, hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "sess-conv-diag"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "plan_hash": "h-nochall",
+                    "plan_negotiation_round": 1,
+                    "plan_consensus": "negotiating",
+                    "helper_plan_vote": "agree",
+                    "reviewer_plan_vote": "agree",
+                    "executor_plan_vote": "agree",
+                    "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92, "main": 0.92},
+                    "debate_quality": {"grounded_ratio": 1.0},
+                    "debate_verification": {},
+                },
+                base_dir=cdir,
+            )
+            with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir):
+                denial = hook._check_collab_write_lock(sid)
+            self.assertIsNotNone(denial)
+            reason = str(denial.get("reason") or "")
+            self.assertIn("convergence gate no_verification", reason)
+            self.assertNotIn("plan_hash mismatch", reason)
+
+    def test_plan_vote_agree_surfaces_redispatch_error_and_convergence(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from frostbyte import cli, collab_blackboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "collab"
+            sid = "sess-redispatch-err"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "plan_hash": "h-err",
+                    "plan_negotiation_round": 1,
+                    "plan_consensus": "negotiating",
+                    "helper_plan_vote": "agree",
+                    "reviewer_plan_vote": "agree",
+                    "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92},
+                    "debate_quality": {"grounded_ratio": 1.0},
+                },
+                base_dir=cdir,
+            )
+            buf = io.StringIO()
+            env_clean = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            with (
+                patch.dict(os.environ, env_clean, clear=True),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(cli, "_maybe_redispatch_after_agree", side_effect=RuntimeError("boom")),
+                redirect_stdout(buf),
+            ):
+                rc = cli.main(
+                    [
+                        "plan-vote",
+                        "--sid",
+                        sid,
+                        "--vote",
+                        "agree",
+                        "--stance",
+                        "accept",
+                        "--reasoning",
+                        "verified",
+                        "--confidence",
+                        "0.92",
+                        "--plan-hash",
+                        "h-err",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue().strip())
+            self.assertIn("RuntimeError: boom", payload.get("redispatch_error") or "")
+            self.assertTrue(payload.get("convergence"))
+
 
 if __name__ == "__main__":
     unittest.main()

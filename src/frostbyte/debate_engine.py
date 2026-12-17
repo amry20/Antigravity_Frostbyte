@@ -313,9 +313,23 @@ def _select_next_actor_raw(
             return "helper" if helper_avail else "web_relay"
         if gate == "unverified_claims":
             unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
+            ws_raw = str(board.get("workspace_cwd") or "").strip()
+            workspace = Path(ws_raw) if ws_raw and Path(ws_raw).is_dir() else None
+            shared_files = {
+                str(sl.get("ref") or "").replace("\\", "/").strip("/").split(":")[0].strip()
+                for sl in (board.get("debate_shared_slices") or [])
+                if isinstance(sl, dict)
+                and str(sl.get("ref") or "").strip()
+                and "outline only" not in str(sl.get("content") or "").lower()
+            }
             for a in ("web_relay", "helper", "main"):
+                if a == "helper" and not helper_avail:
+                    continue
                 claims = unv.get(a)
-                if isinstance(claims, list) and any(str(c).strip() for c in claims):
+                if isinstance(claims, list) and any(
+                    str(c).strip() and collab_blackboard.debate_claim_blocks_gate(c, workspace, shared_files)
+                    for c in claims
+                ):
                     return a
         if gate == "low_confidence":
             confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
@@ -618,7 +632,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     resolved ids, revised contract lines) plus a 3-line schema reminder."""
     delta = build_context_delta(board, marker)
     lines = [
-        f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or 'n/a')} | fb_sid={str(board.get('session_key') or '')}]",
+        f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or '(unset)')} | fb_sid={str(board.get('session_key') or '')}]",
         "Earlier context is already in this chat - do NOT restate it and do NOT re-request slices listed as delivered.",
     ]
     new_entries = delta["new_entries"]
@@ -654,8 +668,8 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
             ctype = str(c.get("type") or "spec").strip()
             cval = str(c.get("value") or "").strip().replace("\n", " ")[:140]
             lines.append(f"- [{ctype}] {cname} = {cval}")
-    elif delta["pinned_contract_names"]:
-        lines.append(f"Pinned contract (must confirm all on accept): {', '.join(delta['pinned_contract_names'])}")
+    if delta["pinned_contract_names"]:
+        lines.append(f"Pinned contract (must confirm all in contract_confirmed on accept): {', '.join(delta['pinned_contract_names'])}")
     new_slices = delta["new_slices"]
     if new_slices:
         lines.append("New slices delivered locally (ground truth):")
@@ -669,11 +683,15 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
         and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
     ]
     lines.append(_board_state_line(board))
+    qfb = _debate_quality_feedback(board).strip()
+    if qfb:
+        lines.append(qfb)
     lines.append(_phase_move_hint(board))
     lines.append(
-        f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
-        "reasoning<=2, evidence<=3, responses per objection ID, optional branches[] for root-anchored sub-ideas; "
-        "keep every field natural and concise). "
+        f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash [never "n/a"], summary, '
+        "reasoning<=2, evidence<=3 [verified:true only for seen file:line slices], what_if_risks>=1 new delta risk, "
+        "responses per objection ID, confidence>=0.85 only when grounded [else <0.85 + unverified_claims[]], "
+        "optional branches[] for root-anchored sub-ideas; keep every field natural and concise). "
         + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
     )
     return "\n".join(lines)
