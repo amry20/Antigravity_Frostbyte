@@ -138,14 +138,22 @@ def select_next_actor(
         if helper_avail and degraded:
             # u21 fix: hand the floor to Helper ONCE (to author the plan); after
             # Helper has spoken, a degraded relay's turns go to Main instead of
-            # ping-ponging the same actor in a loop.
+            # ping-ponging the same actor in a loop. If Main has already accepted,
+            # route back to Helper for any remaining local action (challenge/revise/signoff).
             helper_spoke = any(
                 isinstance(x, dict)
                 and str(x.get("role") or x.get("actor") or "").strip().lower() == "helper"
                 and str(x.get("stance") or "") in ("propose", "revise", "accept")
                 for x in log
             )
-            return "main" if helper_spoke else "helper"
+            stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+            main_done = (
+                str(board.get("executor_plan_vote") or "").strip().lower() == "agree"
+                or str(stances.get("main") or "").strip().lower() == "accept"
+            )
+            if helper_spoke and not main_done:
+                return "main"
+            return "helper"
     return choice
 
 
@@ -241,7 +249,7 @@ def _select_next_actor_raw(
             except (TypeError, ValueError):
                 return 0.0
 
-        weak = [a for a in ("web_relay", "helper", "main") if str(stances.get(a) or "").strip().lower() not in ("accept",) or _conf(a) < min_conf]
+        weak = [a for a in ("web_relay", "helper", "main") if str(stances.get(a) or "").strip().lower() not in ("accept", "propose", "revise") or _conf(a) < min_conf]
         if weak:
             if "helper" in weak and not helper_avail:
                 weak = [a for a in weak if a != "helper"]
@@ -267,12 +275,12 @@ def _select_next_actor_raw(
     # first red-teams its OWN proposal (adds objections/what_if_risks), then
     # accepts; helper/main engage afterward. This self-challenger step is intended.
     last_entry = log[-1] if log else None
-    if (
-        isinstance(last_entry, dict)
-        and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer")
-        and str(last_entry.get("stance") or "").strip().lower() in ("propose", "revise")
-    ):
-        return "web_relay"
+    if isinstance(last_entry, dict) and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer"):
+        last_stance = str(last_entry.get("stance") or "").strip().lower()
+        if last_stance == "propose" or (
+            last_stance == "revise" and int(board.get("debate_objections_raised") or 0) < 1
+        ):
+            return "web_relay"
     # If a non-web_relay actor proposed/revised last, give web_relay a CHALLENGER turn before helper/main.
     last_proposer = ""
     for item in reversed(log):

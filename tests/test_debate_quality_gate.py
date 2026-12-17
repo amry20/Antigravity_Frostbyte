@@ -260,3 +260,25 @@ class QualityRoutingTests(unittest.TestCase):
         self.assertIn("Calibrate confidence honestly", prompt)
         self.assertIn("Quality gate NOT met", prompt)
         self.assertIn("x.py:1-99", prompt)
+
+    def test_revise_after_objection_routes_to_unsigned_helper_not_self_challenger(self) -> None:
+        # Regression from live transcript 78e7e755-b49: web_relay revised after obj-001,
+        # all votes agreed, but helper was missing from debate_contract_signoffs.
+        b = self._board(
+            plan_debate_log=[{"actor": "web_relay", "role": "reviewer", "stance": "revise", "note": "revised"}],
+            debate_actor_stance={"web_relay": "revise", "helper": "accept", "main": "accept"},
+            debate_objections_raised=1,
+            debate_revise_count=1,
+            debate_agreed_contract=[{"type": "file", "name": "a.py", "value": "x"}],
+            debate_contract_signoffs={"web_relay": ["a.py"], "main": ["a.py"]},
+        )
+        self.assertEqual(debate_engine.select_next_actor(b), "helper")
+
+    def test_degraded_relay_routes_to_helper_after_main_accepts(self) -> None:
+        b = self._board(
+            debate_preflight="failed",
+            plan_debate_log=[{"actor": "helper", "role": "helper", "stance": "accept", "note": "ok"}],
+            debate_agreed_contract=[{"type": "file", "name": "a.py", "value": "x"}],
+            debate_contract_signoffs={"main": ["a.py"]},
+        )
+        self.assertEqual(debate_engine.select_next_actor(b), "helper")

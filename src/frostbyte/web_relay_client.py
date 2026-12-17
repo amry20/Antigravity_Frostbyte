@@ -2605,6 +2605,30 @@ def _sidecar_reachable(base_dir: Path | str | None = None, account_id: str | Non
     return ok
 
 
+def _clear_sidecar_health_cache(base_dir: Path | str | None = None, account_id: str | None = None) -> None:
+    """Drop the cached sidecar health so the next _sidecar_reachable re-probes instead of
+    trusting a stale (often transiently-false) result inside the 15s window. Distinct from
+    _invalidate_sidecar_health (which caches False and routes to legacy) - here we want a
+    fresh re-probe of the sidecar, not a downgrade."""
+    url, _key, _model = _sidecar_conf(base_dir, account_id)
+    if url:
+        _SIDECAR_HEALTH_CACHE.pop(url, None)
+
+
+def _cdp_http_path_viable(base_dir: Path | str | None = None, account_id: str | None = None) -> bool:
+    """Whether the legacy CDP/HTTP transport can actually authenticate.
+
+    That path needs the /app page's SNlM0e/oPEP7c session; when the relay is known
+    logged-out, falling back there only wastes the turn with a spurious 'not logged in'
+    (the exact failure that killed expansion when the sidecar blipped). Unknown state is
+    treated as viable so the legacy fallback still works when the browser IS logged in."""
+    try:
+        st = web_relay_store.load_state(base_dir, account_id=account_id) or {}
+    except Exception:
+        st = {}
+    return st.get("logged_in") is not False
+
+
 def relay_ready_for_dispatch(state: dict[str, Any] | None = None, base_dir: Path | str | None = None) -> bool:
     """Whether the Web Relay can serve a turn right now.
 
@@ -2949,26 +2973,35 @@ def stream_gemini_turn(
                         and bool((sidecar_res.get("meta") or {}).get("sidecar_unreachable"))
                         and time.monotonic() < deadline
                     ):
-                        # Sidecar died inside the 15s health-cache window: fall back
-                        # to the legacy CDP/HTTP transport within this same turn.
-                        fallback_cdp = (
-                            cookie_str is None
-                            and state is None
-                            and not allow_unauth
-                            and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
-                        )
-                        if fallback_cdp:
-                            eff_acct_fb = (
-                                web_relay_store.validate_account_id(account_id)
-                                if account_id
-                                else web_relay_store.get_active_account_id(base_dir)
+                        # Sidecar died inside the 15s health-cache window. Only downgrade to
+                        # the legacy CDP/HTTP transport when that path can actually authenticate.
+                        # In a sidecar-primary setup the exported cookie often lacks SNlM0e/oPEP7c,
+                        # so a blind fallback returns a spurious 'not logged in' and wastes the
+                        # turn (this is what killed expansion). When CDP/HTTP is not viable, drop
+                        # the stale health cache and return the sidecar error so the caller re-probes
+                        # and retries the sidecar (which auto-recovers) instead.
+                        if _cdp_http_path_viable(base_dir, account_id):
+                            fallback_cdp = (
+                                cookie_str is None
+                                and state is None
+                                and not allow_unauth
+                                and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
                             )
-                            _maybe_precheck_cdp_with_backoff(
-                                account_id=eff_acct_fb,
-                                base_dir=base_dir,
-                                max_uses=cdp_max_uses,
-                                timeout=max(5, int(deadline - time.monotonic())),
-                            )
+                            if fallback_cdp:
+                                eff_acct_fb = (
+                                    web_relay_store.validate_account_id(account_id)
+                                    if account_id
+                                    else web_relay_store.get_active_account_id(base_dir)
+                                )
+                                _maybe_precheck_cdp_with_backoff(
+                                    account_id=eff_acct_fb,
+                                    base_dir=base_dir,
+                                    max_uses=cdp_max_uses,
+                                    timeout=max(5, int(deadline - time.monotonic())),
+                                )
+                        else:
+                            _clear_sidecar_health_cache(base_dir, account_id)
+                            return sidecar_res
                     else:
                         return sidecar_res
                 return _stream_gemini_turn_unlocked(
