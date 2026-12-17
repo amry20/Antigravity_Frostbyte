@@ -3625,11 +3625,14 @@ def handle_pre_invocation(
         tri_role_note = ""
         if bool(decision.get("addressed_to_all_three")):
             debate_ctx = collab_blackboard.format_plan_debate_log(prev_board)
+            helper_opening = " ".join(str(decision.get("helper_note") or "").split())[:500]
             tri_role_note = (
                 "\n\n[Tri-Role Roundtable - Independent Voice Separation]\n"
                 "- The user is addressing ALL THREE roles separately (Helper, Senior Reviewer/Web Relay, Main IDE Executor).\n"
                 "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` from your own Senior Reviewer / Architect perspective.\n"
+                "- Build on, refine, or push back on Helper's opening take below where you see a deeper trade-off or simpler design—don't just repeat it.\n"
                 "- Do NOT write `[1. Helper]` or `[3. Main IDE Executor]` sections-Helper and Main IDE will critique and verify locally, and may send 1-2 short cross-critique replies back to you before final consensus."
+                + (f"\n- Helper's opening take:\n  {helper_opening}" if helper_opening else "")
                 + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
 

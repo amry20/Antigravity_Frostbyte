@@ -4311,8 +4311,9 @@ def build_web_relay_debate_prompt(
     return (
         f"You are the Senior Reviewer ({role_label}) in FrostByte's Thinking Engineers roundtable.\n"
         f"{DEBATE_TURN_PROTOCOL}\n"
-        "Do not reply with a terse LGTM/vote; always include reasoning, evidence, assumptions/trade-offs, "
-        "and (when countering/rejecting) concrete objections with requested_change.\n\n"
+        "Collaborate like a peer engineer: share why a design choice holds up (or where a simpler/safer "
+        "trade-off exists), ground claims in evidence, and raise concrete objections with requested_change "
+        "only when something genuinely needs fixing.\n\n"
         f"User Goal:\n{goal}\n\n"
         f"Current Plan:\n{plan_text}\n\n"
         f"{packet}\n\n"

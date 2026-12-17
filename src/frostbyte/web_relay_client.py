@@ -2789,6 +2789,7 @@ def _stream_gemini_turn_sidecar(
     cancel_event: threading.Event | None,
     workspace_path: str = "",
     session_id: str = "",
+    purpose: str = "",
 ) -> dict[str, Any]:
     started = time.monotonic()
     eff_acct = (
@@ -2927,17 +2928,22 @@ def _stream_gemini_turn_sidecar(
                             base_dir=base_dir,
                         )
                         break
-                    try:
-                        from . import sidecar_manager
+                    # Expansion must NOT trigger a sidecar reload: a restart is a micro-outage
+                    # that fails the OTHER concurrent turns (and expansion has no other turn to
+                    # recover for). Expansion only re-harvests the active session (above) and
+                    # relies on its patient retry loop to ride out a transient 401 window.
+                    if str(purpose or "").strip().lower() != "expansion":
+                        try:
+                            from . import sidecar_manager
 
-                        parsed_port = urllib.parse.urlparse(url).port
-                        sidecar_manager.reload_sidecar(
-                            port=parsed_port,
-                            timeout=min(10.0, max(2.0, deadline - time.monotonic())),
-                        )
-                        _clear_sidecar_health_cache(base_dir, eff_acct)
-                    except Exception:
-                        pass
+                            parsed_port = urllib.parse.urlparse(url).port
+                            sidecar_manager.reload_sidecar(
+                                port=parsed_port,
+                                timeout=min(10.0, max(2.0, deadline - time.monotonic())),
+                            )
+                            _clear_sidecar_health_cache(base_dir, eff_acct)
+                        except Exception:
+                            pass
                     if attempt + 1 >= max_iters:
                         max_iters += 1
                 else:
@@ -3130,6 +3136,7 @@ def stream_gemini_turn(
                         cancel_event=cancel_event,
                         workspace_path=workspace_path,
                         session_id=session_id,
+                        purpose=purpose,
                     )
                     if (
                         not sidecar_res.get("ok")

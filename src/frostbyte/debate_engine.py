@@ -395,21 +395,23 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
     ]
     if not has_plan:
         return (
-            "PHASE=SKETCH: keep it short - summary <=400 chars, <=3 proposed_changes, contract entries "
-            "only for decisions already made, what_if_risks >=5 ONE-LINERS. Do NOT write the full artifact yet."
+            "PHASE=SKETCH: sketch the core idea concisely (summary <=400 chars, <=3 proposed_changes, "
+            "contract entries only for settled decisions) and note 5 real failure modes/what_if_risks "
+            "tied to the actual code paths. Do NOT write the full artifact yet."
         )
     if open_obs:
         ids = ", ".join(str(o.get("id") or "") for o in open_obs[:4])
         return (
-            f"PHASE=QA: open objections [{ids}]. Address AT MOST ONE this turn (one response, fully) or raise "
-            "the single most important new objection. summary <=200 chars; do NOT restate the plan."
+            f"PHASE=QA: open objections [{ids}]. Address AT MOST ONE thread this turn with concrete evidence, "
+            "or raise a sharper follow-up if something still feels off. Keep it conversational "
+            "(summary <=200 chars; no need to restate the plan)."
         )
     if collab_blackboard._require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
         return (
-            "PHASE=CHALLENGE: NO objection has been raised yet, so this debate cannot converge. You MUST raise "
-            "at least ONE concrete, grounded objection (severity minor|major|blocker with an evidence file:line, "
-            "or a specific what-if risk + mitigation) targeting the weakest part of the plan. Do NOT accept with "
-            "zero critique - the gate rejects a rubber stamp."
+            "PHASE=CHALLENGE: no critique or stress-test yet. Before the team locks this in, pressure-test "
+            "the weakest link: check for an unstated assumption, edge case, concurrency/state pitfall, or "
+            "simpler alternative grounded in file:line evidence, and raise a concrete objection "
+            "(minor|major|blocker) with a mitigation so the plan gets stronger."
         )
     if (
         collab_blackboard._require_evolution()
@@ -417,18 +419,17 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         and int(board.get("debate_revise_count") or 0) < 1
     ):
         return (
-            "PHASE=EVOLVE: objections were raised but the plan has NOT been revised. Emit a `revise` turn that "
-            "folds the resolved critique into the plan (updated contract/proposed_changes/what_if_risks), not a "
-            "bare accept - the gate blocks convergence until the plan actually evolves."
+            "PHASE=EVOLVE: good catch on the critique—fold the agreed fix or mitigation into a `revise` "
+            "turn (updated contract/proposed_changes/what_if_risks) so everyone works off one updated plan."
         )
     if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
         return (
-            "PHASE=CRYSTALLIZE: no open objections - emit the FINAL full plan artifact: complete contract[], "
-            "proposed_changes, verification.commands, what_if_risks >=5 with trigger/impact/mitigation."
+            "PHASE=CRYSTALLIZE: threads are settled—crystallize the final plan: complete contract[], "
+            "proposed_changes, verification.commands, and concrete what_if_risks (>=5) with trigger/impact/mitigation."
         )
     return (
-        "PHASE=SIGN-OFF: pin nothing new; accept with contract_confirmed listing EVERY pinned name; "
-        "reasoning <=2 short bullets."
+        "PHASE=SIGN-OFF: plan looks solid—confirm all pinned contract_confirmed names without adding new "
+        "pins, and add at most 1-2 short reasoning bullets on why you're confident."
     )
 
 
@@ -630,7 +631,7 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
                 extra += f" (answers: {', '.join(str(r.get('objection_id')) for r in it['responses'] if isinstance(r, dict))})"
             lines.append(f"- {role} {st}: {note}{extra}")
     else:
-        lines.append("New since your last turn: (none - you are being re-asked; answer the pending item above.)")
+        lines.append("New since your last turn: (none - following up on the open thread above; share your take or next move.)")
     if delta["new_objections"]:
         lines.append("New/updated open objections:")
         for o in delta["new_objections"][:6]:
@@ -664,9 +665,9 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     lines.append(_board_state_line(board))
     lines.append(_phase_move_hint(board))
     lines.append(
-        f'REply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
-        "reasoning<=2, evidence<=3, responses per objection ID; keep every field short). "
-        + (f"Every open blocker/major needs a response before accept: {', '.join(open_ids)}" if open_ids else "")
+        f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash, summary, '
+        "reasoning<=2, evidence<=3, responses per objection ID; keep every field concise and natural). "
+        + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
     )
     return "\n".join(lines)
 

@@ -3644,6 +3644,7 @@ class TestSmartCollab(unittest.TestCase):
             self.assertTrue(seen_dispatch)
             self.assertIn("Tri-Role Roundtable - Independent Voice Separation", seen_dispatch[0]["prompt"])
             self.assertIn("Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`", seen_dispatch[0]["prompt"])
+            self.assertIn("Helper's opening take:", seen_dispatch[0]["prompt"])
 
             # 4) reap_orphaned_running_tasks marks zombie running tasks as failed while keeping completed ones
             t_run = web_relay_store.create_task(prompt="p1", base_dir=rdir)

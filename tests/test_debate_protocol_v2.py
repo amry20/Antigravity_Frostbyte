@@ -36,6 +36,24 @@ class PhaseHintTests(unittest.TestCase):
         board["debate_agreed_contract"] = [{"name": "--limit"}]
         self.assertIn("PHASE=SIGN-OFF", debate_engine._phase_move_hint(board))
 
+    def test_challenge_and_evolve_hints_are_natural(self) -> None:
+        import os
+        from unittest import mock
+
+        board = {"plan_debate_log": [{"role": "reviewer", "stance": "propose", "note": "p"}], "plan_open_objections": []}
+        with mock.patch.dict(
+            os.environ,
+            {"FROSTBYTE_DEBATE_REQUIRE_CHALLENGE": "1", "FROSTBYTE_DEBATE_REQUIRE_REVISE": "1"},
+        ):
+            ch = debate_engine._phase_move_hint(board)
+            self.assertIn("PHASE=CHALLENGE", ch)
+            self.assertNotIn("rubber stamp", ch)
+            self.assertNotIn("You MUST raise", ch)
+            board["debate_objections_raised"] = 1
+            ev = debate_engine._phase_move_hint(board)
+            self.assertIn("PHASE=EVOLVE", ev)
+            self.assertNotIn("gate blocks convergence", ev)
+
 
 class PromptModeTests(unittest.TestCase):
     def _board(self, **over) -> dict:
