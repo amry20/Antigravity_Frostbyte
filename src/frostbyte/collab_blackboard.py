@@ -1858,25 +1858,51 @@ def record_debate_turn(
         )
         # Apply plan_hash / votes mapped from stance.
         plan_hash = norm.get("plan_hash") or ""
+        stance = norm["stance"]
+        new_contract = list(norm.get("contract") or [])
+        old_contract = list(b.get("debate_agreed_contract") or [])
+
+        def _pin_names(cl: list) -> frozenset:
+            return frozenset(
+                str(c.get("name") or "").strip()
+                for c in cl
+                if isinstance(c, dict) and str(c.get("name") or "").strip()
+            )
+
+        # Preserve other actors' sign-offs/votes across a REVISE when the pinned
+        # contract-name SET is unchanged (content refinement only). Resetting every
+        # sign-off on any plan_hash change caused a re-sign storm that stalls convergence
+        # when the driver stops before the other actors re-confirm identical names.
+        # Contract integrity is kept: any added/removed/renamed pin still forces a reset.
+        keep_signoffs = (
+            stance == "revise"
+            and bool(new_contract)
+            and _pin_names(new_contract) == _pin_names(old_contract)
+        )
         if plan_hash:
             old_h = _normalize_plan_hash(b.get("plan_hash"))
-            if old_h and old_h != plan_hash:
+            if old_h and old_h != plan_hash and not keep_signoffs:
                 b["helper_plan_vote"] = "pending"
                 b["reviewer_plan_vote"] = "pending"
                 b["executor_plan_vote"] = "pending"
                 b["approved_plan_hash"] = ""
             b["plan_hash"] = plan_hash
-        stance = norm["stance"]
         if stance in ("propose", "revise"):
             b[f"{role}_plan_vote"] = "agree"
             for other in ("helper", "reviewer", "executor"):
                 if other != role:
-                    b[f"{other}_plan_vote"] = "pending"
+                    if keep_signoffs:
+                        # keep actors that already agreed on the identical contract
+                        if str(b.get(f"{other}_plan_vote") or "").lower() != "agree":
+                            b[f"{other}_plan_vote"] = "pending"
+                    else:
+                        b[f"{other}_plan_vote"] = "pending"
             b["approved_plan_hash"] = ""
-            # Execution contract pinning: the (re)proposal defines the contract;
-            # a revised plan resets all signoffs.
-            b["debate_agreed_contract"] = list(norm.get("contract") or [])
-            b["debate_contract_signoffs"] = {}
+            # Execution contract pinning: the (re)proposal defines the contract.
+            b["debate_agreed_contract"] = new_contract
+            if not keep_signoffs:
+                # a revised plan that changed the contract resets all signoffs.
+                b["debate_contract_signoffs"] = {}
             if norm.get("verification"):
                 b["debate_verification"] = norm["verification"]
         elif stance == "accept":
