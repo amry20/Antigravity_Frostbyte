@@ -288,6 +288,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_crep2.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/)")
     p_crep2.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
 
+    p_saudit = sub.add_parser(
+        "savings-audit",
+        help="Audit condensation savings and Web Relay prompt footprint from persisted data dir (read-only)",
+    )
+    p_saudit.add_argument("--limit", type=int, default=10, help="Maximum sessions/commands to show (default: 10)")
+    p_saudit.add_argument(
+        "--category",
+        choices=("condenser", "relay", "all"),
+        default="all",
+        help="Audit category: condenser, relay, or all (default: all)",
+    )
+    p_saudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_saudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory")
+
     p_lrep = sub.add_parser(
         "ledger-report",
         help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
@@ -1394,6 +1408,24 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_cost_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "savings-audit":
+        from .savings_audit import build_savings_audit, format_savings_audit
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        ddir_sa: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_savings_audit(
+            data_dir=ddir_sa,
+            limit=int(args.limit),
+            category=str(args.category),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_savings_audit(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "ledger-report":

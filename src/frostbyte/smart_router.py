@@ -2888,7 +2888,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             pass
         parsed: dict[str, Any] = {}
         _exp_err = ""
-        for _exp_attempt in range(2):
+        for _exp_attempt in range(3):
             try:
                 res = web_relay_client.stream_gemini_turn(
                     prompt=prompt,
@@ -2917,13 +2917,12 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                 if parsed.get("proposals"):
                     break
             except Exception as exc:
-                # A transient relay failure (e.g. RuntimeError while the agent is still
-                # active) must RETRY, not abort the whole expansion cycle.
-                _exp_err = type(exc).__name__
+                # Transient relay contention (curl/page-load/lock) while the agent is
+                # still active must RETRY with backoff, not abort the whole cycle.
+                _exp_err = f"{type(exc).__name__}: {str(exc)[:110]}"
                 parsed = {}
-            if _exp_attempt == 0:
-                # Non-deterministic bail ("nothing_above_value") or a transient error ->
-                # one forceful retry usually surfaces real adjacent ideas.
+            if _exp_attempt < 2:
+                time.sleep(5)
                 prompt = (
                     prompt
                     + "\n\nReconsider carefully against the checklist. Name at least ONE concrete adjacent "
@@ -2935,7 +2934,7 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             # explains expansion instead of looking silently empty.
             _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             _bud = dict(_b2.get("expansion_budget") or {})
-            _bud["calls"] = int(_bud.get("calls") or 0) + 2
+            _bud["calls"] = int(_bud.get("calls") or 0) + 3
             collab_blackboard.update_blackboard(
                 session_key,
                 {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,

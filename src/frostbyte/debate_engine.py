@@ -1052,12 +1052,12 @@ def _maybe_prefetch_goal_context(
                     label = rel
                     snippet = _outline_single_file(workspace, rel)
                 else:
-                    label, snippet = smart_router._slice_file_by_spec(cand, rel, "", 2200, root=workspace)
+                    label, snippet = smart_router._slice_file_by_spec(cand, rel, "", 1200, root=workspace)
             except OSError:
                 continue
             if not str(snippet or "").strip():
                 continue
-            shared.append({"ref": label, "content": str(snippet)[:900]})
+            shared.append({"ref": label, "content": str(snippet)[:600]})
             fetched += 1
         if not fetched:
             if patch:
@@ -1379,7 +1379,7 @@ def step_debate(
                 or rem_slices <= 0
             ):
                 break
-            hop_cap = min(12288, rem_chars)
+            hop_cap = min(4096, rem_chars)
             from . import smart_router
 
             # Sensitive-module policy: auth/relay files return structure only.
@@ -1409,7 +1409,7 @@ def step_debate(
                     purpose="plan",
                     seen_ctx=seen_ctx,
                     max_files=max(1, min(3, rem_slices)),
-                    max_file_bytes=min(8192, hop_cap),
+                    max_file_bytes=min(3072, hop_cap),
                     max_total_bytes=hop_cap,
                 )
                 seen_ctx.update(eff_hints)
@@ -1454,7 +1454,7 @@ def step_debate(
                 s for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)
             ]
             first_ref = str(req_text.splitlines()[0].replace("NEEDS_CONTEXT:", "").strip())[:120]
-            shared.append({"ref": first_ref, "content": str(ctx_block)[:900]})
+            shared.append({"ref": first_ref, "content": str(ctx_block)[:600]})
             board = collab_blackboard.update_blackboard(
                 session_key,
                 {

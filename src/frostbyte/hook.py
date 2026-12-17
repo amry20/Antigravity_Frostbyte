@@ -3142,19 +3142,27 @@ def handle_pre_invocation(
             and not os.environ.get("PYTEST_CURRENT_TEST")
         ):
             # Ronde B trigger: plan was delivered AND Stage-2 LGTM'd -> ask the
-            # Reviewer for adjacent value (job claims the board atomically).
+            # Reviewer for adjacent value (job claims the board atomically). Skip
+            # dispatch while the persistent relay is busy (agent still using it for
+            # review/consult) - firing into contention caused transient RuntimeErrors;
+            # leaving it armed lets a later, idle tool-call dispatch it cleanly.
             try:
-                smart_router.trigger_collab_job_async({
-                    "session_key": rid,
-                    "purpose": "expansion",
-                    "prompt": "expansion review",
-                    "relay_id": target_rid or rid,
-                    "collab_dir": str(cdir) if cdir else None,
-                    "relay_dir": str(rdir) if rdir else None,
-                    "cwd": str(ws_cwd) if ws_cwd else None,
-                })
+                _exp_busy = web_relay_store.relay_turn_lock_busy(target_rid or rid, rdir)
             except Exception:
-                pass
+                _exp_busy = False
+            if not _exp_busy:
+                try:
+                    smart_router.trigger_collab_job_async({
+                        "session_key": rid,
+                        "purpose": "expansion",
+                        "prompt": "expansion review",
+                        "relay_id": target_rid or rid,
+                        "collab_dir": str(cdir) if cdir else None,
+                        "relay_dir": str(rdir) if rdir else None,
+                        "cwd": str(ws_cwd) if ws_cwd else None,
+                    })
+                except Exception:
+                    pass
         if (
             route == "tools"
             and isinstance(_debate_board, dict)
@@ -3934,17 +3942,23 @@ def handle_post_invocation(
                                 _rd0 = _wrs0.resolve_web_relay_dir()
                             except Exception:
                                 _rd0 = None
-                            _sr0.trigger_collab_job_async({
-                                "session_key": conv_id,
-                                "purpose": "expansion",
-                                "prompt": "expansion review",
-                                "relay_id": str(_ab.get("workspace_relay_id") or conv_id),
-                                "collab_dir": str(_cdir0),
-                                "relay_dir": str(_rd0) if _rd0 else None,
-                                "cwd": str(_ab.get("workspace_cwd") or "") or None,
-                            })
-                            state[_ek] = 1
-                            _save_post_invocation_state(state_path, state)
+                            _rid0 = str(_ab.get("workspace_relay_id") or conv_id)
+                            try:
+                                _busy0 = _wrs0.relay_turn_lock_busy(_rid0, _rd0)
+                            except Exception:
+                                _busy0 = False
+                            if not _busy0:
+                                _sr0.trigger_collab_job_async({
+                                    "session_key": conv_id,
+                                    "purpose": "expansion",
+                                    "prompt": "expansion review",
+                                    "relay_id": _rid0,
+                                    "collab_dir": str(_cdir0),
+                                    "relay_dir": str(_rd0) if _rd0 else None,
+                                    "cwd": str(_ab.get("workspace_cwd") or "") or None,
+                                })
+                                state[_ek] = 1
+                                _save_post_invocation_state(state_path, state)
         except Exception:
             pass
 
