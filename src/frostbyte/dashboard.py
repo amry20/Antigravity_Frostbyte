@@ -1223,7 +1223,14 @@ def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) ->
         if len(body) > 4000:
             body = body[:4000] + "\n... [truncated]"
         ts_str = str(t.get("updated_at") or t.get("created_at") or "")
-        badge_model = model_disp or (f"{model} · {effort}" if effort else model)
+        # Prefer the exact wire model string (includes resolved @think=N) so the panel shows
+        # the ACTUAL reasoning depth FrostByte requested, not just the alias tier.
+        sent_model = str(t.get("sent_model") or "").strip()
+        badge_model = (
+            (f"{sent_model} · {effort}" if (sent_model and effort) else sent_model)
+            or model_disp
+            or (f"{model} · {effort}" if effort else model)
+        )
         messages.append({
             "id": f"task:{tid}",
             "ts": _ts_epoch(ts_str),

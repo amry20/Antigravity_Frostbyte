@@ -186,7 +186,20 @@ def start_sidecar_supervisor(
     """
     log = on_log or (lambda m: None)
     port = int(port if port is not None else sidecar_port())
-    state: dict[str, Any] = {"proc": None, "port": port, "api_key": "", "ready": False, "restarts": 0}
+    state: dict[str, Any] = {
+        "proc": None,
+        "port": port,
+        "api_key": "",
+        "ready": False,
+        "restarts": 0,
+        "reload_requested": False,
+    }
+    with _ACTIVE_SUPERVISORS_LOCK:
+        _ACTIVE_SUPERVISORS[port] = {
+            "state": state,
+            "stop_event": stop_event,
+            "reload_timestamps": [],
+        }
 
     def _loop() -> None:
         proc = None
@@ -213,8 +226,10 @@ def start_sidecar_supervisor(
         while not stop_event.is_set():
             if proc.poll() is not None:
                 state["ready"] = False
-                log(f"[warn] sidecar exited (code {proc.returncode}); restarting")
-                stop_event.wait(restart_cooldown)
+                is_reload = bool(state.pop("reload_requested", False))
+                log(f"[warn] sidecar exited (code {proc.returncode}); {'reloading' if is_reload else 'restarting'}")
+                if not is_reload:
+                    stop_event.wait(restart_cooldown)
                 if stop_event.is_set():
                     break
                 try:
@@ -237,7 +252,62 @@ def start_sidecar_supervisor(
                 stop_event.wait(2.0)
         stop_process(proc)
         state["ready"] = False
+        with _ACTIVE_SUPERVISORS_LOCK:
+            ent = _ACTIVE_SUPERVISORS.get(port)
+            if ent is not None and ent.get("state") is state:
+                _ACTIVE_SUPERVISORS.pop(port, None)
 
     th = threading.Thread(target=_loop, name="fb-sidecar", daemon=True)
     th.start()
     return th, state
+
+
+_ACTIVE_SUPERVISORS_LOCK = threading.Lock()
+_ACTIVE_SUPERVISORS: dict[int, dict[str, Any]] = {}
+
+
+def reload_sidecar(
+    port: int | None = None,
+    *,
+    timeout: float = 12.0,
+    cooldown_sec: float = 60.0,
+    max_reloads_per_window: int = 2,
+    window_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Bounded sidecar reload so gemini-web2api re-reads cookie.txt after 401/403 recovery.
+
+    Stops the supervised sidecar process (triggering an immediate supervisor restart)
+    subject to cooldown + sliding-window caps so a wedged session cannot cause an
+    unbounded restart storm.
+    """
+    eff_port = int(port if port is not None else sidecar_port())
+    now = time.monotonic()
+    with _ACTIVE_SUPERVISORS_LOCK:
+        ent = _ACTIVE_SUPERVISORS.get(eff_port)
+        if not ent:
+            return {"reloaded": False, "healthy": False, "reason": "no_active_supervisor"}
+        st = ent["state"]
+        stop_ev = ent["stop_event"]
+        if stop_ev.is_set():
+            return {"reloaded": False, "healthy": False, "reason": "supervisor_stopping"}
+        recent = [ts for ts in ent.get("reload_timestamps", []) if (now - ts) < max(1.0, float(window_sec))]
+        if recent and (now - recent[-1]) < max(0.0, float(cooldown_sec)):
+            ent["reload_timestamps"] = recent
+            return {"reloaded": False, "healthy": False, "reason": "reload_cooldown"}
+        if len(recent) >= max(1, int(max_reloads_per_window)):
+            ent["reload_timestamps"] = recent
+            return {"reloaded": False, "healthy": False, "reason": "reload_window_cap"}
+        recent.append(now)
+        ent["reload_timestamps"] = recent
+        proc = st.get("proc")
+        st["reload_requested"] = True
+        st["ready"] = False
+    stop_process(proc, grace=3.0)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    healthy = False
+    while time.monotonic() < deadline and not stop_ev.is_set():
+        if st.get("ready") and health(eff_port, timeout=1.5):
+            healthy = True
+            break
+        time.sleep(0.25)
+    return {"reloaded": True, "healthy": healthy, "reason": "ok" if healthy else "reload_health_timeout"}

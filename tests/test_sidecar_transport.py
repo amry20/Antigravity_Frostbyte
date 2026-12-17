@@ -378,3 +378,186 @@ def test_sidecar_503_breaks_immediately_and_falls_back_same_turn(
     assert fallback_calls["n"] == 1
     assert web_relay_client._SIDECAR_HEALTH_CACHE["http://127.0.0.1:8081"][1] is False
 
+
+def test_dead_session_health_gating_no_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dead/auth-unhealthy account is gated out before dispatch; never fails over to another account."""
+    monkeypatch.setenv("FROSTBYTE_RELAY_TRANSPORT", "sidecar")
+    monkeypatch.setattr(web_relay_client, "_sidecar_reachable", lambda *a, **k: True)
+    web_relay_store.create_or_update_account("acct_dead", label="Dead", activate=True, base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=dead", base_dir=tmp_path, account_id="acct_dead")
+    web_relay_store.create_or_update_account("acct_live", label="Live", activate=False, base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=live", base_dir=tmp_path, account_id="acct_live")
+    web_relay_store.mark_account_auth_health("acct_dead", healthy=False, reason="sidecar_http_401_persisted", base_dir=tmp_path)
+
+    st_dead = web_relay_store.load_state(base_dir=tmp_path, account_id="acct_dead")
+    assert web_relay_client.relay_ready_for_dispatch(st_dead, tmp_path) is False
+    accts = {a["account_id"]: a for a in web_relay_store.list_accounts(base_dir=tmp_path)}
+    assert accts["acct_dead"]["auth_healthy"] is False
+    assert "401" in accts["acct_dead"]["auth_invalid_reason"]
+    assert accts["acct_live"]["auth_healthy"] is True
+
+    post_calls = {"n": 0}
+
+    def _spy_post(*_a: Any, **_k: Any) -> tuple[int, str]:
+        post_calls["n"] += 1
+        return 200, _body("should not run")
+
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", _spy_post)
+    res = web_relay_client.stream_gemini_turn(prompt="hi", relay_id="ws_gate", base_dir=tmp_path, timeout=20)
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["account_id"] == "acct_dead"
+    assert res["stderr"] == "account_auth_unhealthy:acct_dead"
+    assert res["meta"]["auth_gated"] is True
+    assert post_calls["n"] == 0
+
+    # Re-saving a fresh cookie clears auth_healthy=False for that account.
+    web_relay_store.save_cookie("__Secure-1PSID=fresh", base_dir=tmp_path, account_id="acct_dead")
+    assert web_relay_store.is_account_auth_healthy(base_dir=tmp_path, account_id="acct_dead") is True
+    st_refreshed = web_relay_store.load_state(base_dir=tmp_path, account_id="acct_dead")
+    assert web_relay_client.relay_ready_for_dispatch(st_refreshed, tmp_path) is True
+
+
+def test_sidecar_401_recovery_syncs_and_reloads_once_single_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On 401, re-harvest active account via sync_session + bounded reload_sidecar, then retry once."""
+    from frostbyte import sidecar_manager as sm
+
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "2")
+    web_relay_store.create_or_update_account("acct_a", label="A", activate=True, base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=old", base_dir=tmp_path, account_id="acct_a")
+    web_relay_store.create_or_update_account("acct_b", label="B", activate=False, base_dir=tmp_path)
+    web_relay_store.save_cookie("__Secure-1PSID=b", base_dir=tmp_path, account_id="acct_b")
+
+    events: list[str] = []
+
+    def _fake_sync(*, account_id: str | None = None, base_dir: Any = None, **_k: Any) -> dict[str, Any]:
+        events.append(f"sync:{account_id}")
+        assert account_id == "acct_a"
+        return {"logged_in": True, "auth_healthy": True}
+
+    def _fake_reload(*, port: int | None = None, timeout: float = 12.0, **_k: Any) -> dict[str, Any]:
+        events.append(f"reload:{port}")
+        return {"reloaded": True, "healthy": True, "reason": "ok"}
+
+    post_n = {"i": 0}
+
+    def _fake_post(*_a: Any, **_k: Any) -> tuple[int, str]:
+        post_n["i"] += 1
+        events.append(f"post:{post_n['i']}")
+        if post_n["i"] == 1:
+            return 401, "unauthorized"
+        return 200, _body("recovered reply")
+
+    monkeypatch.setattr(web_relay_client, "sync_session", _fake_sync)
+    monkeypatch.setattr(sm, "reload_sidecar", _fake_reload)
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", _fake_post)
+
+    res = web_relay_client._stream_gemini_turn_sidecar(
+        prompt="hi", model="fast", mode_id=None, effort=None, relay_id="ws_401_ok",
+        base_dir=tmp_path, account_id=None, timeout=60, deadline=time.monotonic() + 60,
+        cancel_event=None, workspace_path=str(tmp_path),
+    )
+    assert res["ok"] is True
+    assert res["account_id"] == "acct_a"
+    assert res["summary"]["display_text"] == "recovered reply"
+    assert events == ["post:1", "sync:acct_a", "reload:8081", "post:2"]
+
+
+def test_sidecar_401_persisted_marks_unhealthy_and_stops_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If 401 persists after 1 recovery+reload, mark account unhealthy and stop (no infinite retry)."""
+    from frostbyte import sidecar_manager as sm
+
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "5")
+    web_relay_store.save_cookie("__Secure-1PSID=stale", base_dir=tmp_path)
+    sync_calls = {"n": 0}
+    reload_calls = {"n": 0}
+    post_calls = {"n": 0}
+
+    monkeypatch.setattr(web_relay_client, "sync_session", lambda **_k: (sync_calls.__setitem__("n", sync_calls["n"] + 1) or {"logged_in": True}))
+    monkeypatch.setattr(sm, "reload_sidecar", lambda **_k: (reload_calls.__setitem__("n", reload_calls["n"] + 1) or {"reloaded": True, "healthy": True}))
+
+    def _always_401(*_a: Any, **_k: Any) -> tuple[int, str]:
+        post_calls["n"] += 1
+        return 401, "unauthorized"
+
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", _always_401)
+    res = web_relay_client._stream_gemini_turn_sidecar(
+        prompt="hi", model="fast", mode_id=None, effort=None, relay_id="ws_401_fail",
+        base_dir=tmp_path, account_id=None, timeout=60, deadline=time.monotonic() + 60,
+        cancel_event=None, workspace_path=str(tmp_path),
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["stderr"] == "sidecar_http_401"
+    assert sync_calls["n"] == 1
+    assert reload_calls["n"] == 1
+    assert post_calls["n"] == 2
+    assert web_relay_store.is_account_auth_healthy(base_dir=tmp_path) is False
+
+
+def test_sidecar_empty_200_reply_surfaces_explicit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 200 with empty content must never report success or empty error."""
+    monkeypatch.setenv("FROSTBYTE_WEB_MAX_RETRIES", "1")
+    web_relay_store.save_cookie("__Secure-1PSID=ok", base_dir=tmp_path)
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", lambda *_a, **_k: (200, _body("   ")))
+    res = web_relay_client._stream_gemini_turn_sidecar(
+        prompt="hi", model="fast", mode_id=None, effort=None, relay_id="ws_empty",
+        base_dir=tmp_path, account_id=None, timeout=60, deadline=time.monotonic() + 60,
+        cancel_event=None, workspace_path=str(tmp_path),
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["stderr"] == "sidecar_empty_reply"
+    assert res["summary"]["errors"] == [{"message": "sidecar_empty_reply"}]
+
+
+def test_reload_sidecar_bounds_and_supervisor_fast_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """reload_sidecar enforces no_active_supervisor, cooldown, window cap, and health timeout."""
+    import threading
+    from frostbyte import sidecar_manager as sm
+
+    with sm._ACTIVE_SUPERVISORS_LOCK:
+        sm._ACTIVE_SUPERVISORS.clear()
+
+    assert sm.reload_sidecar(port=18081)["reason"] == "no_active_supervisor"
+
+    stop_ev = threading.Event()
+    fake_proc = _FakeProc(port=18081)
+    st: dict[str, Any] = {"proc": fake_proc, "port": 18081, "ready": True, "reload_requested": False}
+    with sm._ACTIVE_SUPERVISORS_LOCK:
+        sm._ACTIVE_SUPERVISORS[18081] = {"state": st, "stop_event": stop_ev, "reload_timestamps": []}
+
+    monkeypatch.setattr(sm, "health", lambda *_a, **_k: False)
+    r1 = sm.reload_sidecar(port=18081, timeout=0.05, cooldown_sec=60.0, max_reloads_per_window=2)
+    assert r1["reloaded"] is True
+    assert r1["healthy"] is False
+    assert r1["reason"] == "reload_health_timeout"
+    assert fake_proc.terminated is True
+    assert st["reload_requested"] is True
+
+    r_cd = sm.reload_sidecar(port=18081, timeout=0.05, cooldown_sec=60.0, max_reloads_per_window=2)
+    assert r_cd == {"reloaded": False, "healthy": False, "reason": "reload_cooldown"}
+
+    def _healthy_after_restart(*_a: Any, **_k: Any) -> bool:
+        st["ready"] = True
+        return True
+
+    monkeypatch.setattr(sm, "health", _healthy_after_restart)
+    # Simulate supervisor setting ready=True as soon as health() is polled.
+    import threading as _th
+    _th.Timer(0.02, lambda: st.__setitem__("ready", True)).start()
+    r2 = sm.reload_sidecar(port=18081, timeout=0.3, cooldown_sec=0.0, max_reloads_per_window=2)
+    assert r2 == {"reloaded": True, "healthy": True, "reason": "ok"}
+
+    r_cap = sm.reload_sidecar(port=18081, timeout=0.05, cooldown_sec=0.0, max_reloads_per_window=2)
+    assert r_cap == {"reloaded": False, "healthy": False, "reason": "reload_window_cap"}
+
+    with sm._ACTIVE_SUPERVISORS_LOCK:
+        sm._ACTIVE_SUPERVISORS.clear()
+

@@ -842,6 +842,10 @@ def sync_session(
         if account_id
         else web_relay_store.get_active_account_id(base_dir)
     )
+    # NOTE: sync_session is the auth-RECOVERY primitive (the sidecar/CDP 401 handlers call it
+    # precisely when an account is unhealthy). It must NOT self-gate on account health, or it
+    # could never re-harvest a stale session. Health-gating belongs on turn DISPATCH
+    # (_stream_gemini_turn_sidecar / provider), which already checks is_account_auth_healthy.
     eff_cookie = (
         cookie_str if cookie_str is not None else web_relay_store.load_cookie(base_dir, account_id=eff_acct)
     ).strip()
@@ -879,6 +883,9 @@ def sync_session(
         web_relay_store.update_state(
             {
                 "logged_in": False,
+                "auth_healthy": False,
+                "auth_invalid_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "auth_invalid_reason": err_msg,
                 "snlm0e": "",
                 "graphql_xsrf": "",
                 "last_error": err_msg,
@@ -911,6 +918,9 @@ def sync_session(
         "origin": _get_origin(),
         "effective_url": eff_url,
         "logged_in": logged_in,
+        "auth_healthy": True,
+        "auth_invalid_at": "",
+        "auth_invalid_reason": "",
         "account_id": eff_acct,
         "authuser": str(authuser or prev.get("authuser") or "0").strip() or "0",
         "account_email": str(wiz.get("oPEP7c") or ""),
@@ -2638,6 +2648,8 @@ def relay_ready_for_dispatch(state: dict[str, Any] | None = None, base_dir: Path
     stale (for example right after a restart, before the first sync_session).
     """
     st = state if isinstance(state, dict) else {}
+    if not web_relay_store.is_account_auth_healthy(st, base_dir=base_dir, account_id=st.get("account_id")):
+        return False
     if st.get("logged_in"):
         return True
     if _relay_transport_mode() == "sidecar" and _sidecar_reachable(base_dir, st.get("account_id")):
@@ -2784,6 +2796,43 @@ def _stream_gemini_turn_sidecar(
         if account_id
         else web_relay_store.get_active_account_id(base_dir)
     )
+    if not web_relay_store.is_account_auth_healthy(base_dir=base_dir, account_id=eff_acct):
+        return {
+            "ok": False,
+            "account_id": eff_acct,
+            "status": "failed",
+            "http_status": "401",
+            "timed_out": False,
+            "cancelled": False,
+            "elapsed": round(time.monotonic() - started, 3),
+            "stderr": f"account_auth_unhealthy:{eff_acct}",
+            "turn_id": str(uuid.uuid4()),
+            "meta": {
+                "mode_id": _map_model_to_sidecar(model, mode_id, "gemini-4-hydrogen"),
+                "mode_cat_enum": "",
+                "transport": "sidecar",
+                "sidecar_unreachable": False,
+                "auth_gated": True,
+                "session_id": str(session_id or "").strip(),
+                "gemini_cid": "",
+                "sidecar_rollover": False,
+                "sidecar_compressed": False,
+            },
+            "summary": {
+                "conversationId": "",
+                "requestId": "",
+                "responseId": "",
+                "phases": [],
+                "thoughts": [],
+                "status_updates": [],
+                "text": "",
+                "display_text": "",
+                "interactive_prompts": [],
+                "errors": [{"message": f"account_auth_unhealthy:{eff_acct}"}],
+                "modelAttributionName": "",
+                "resolvedModeCategory": "",
+            },
+        }
     url, key, default_model = _sidecar_conf(base_dir, eff_acct)
     session_id = str(session_id or "").strip() or _sidecar_session_id(relay_id, base_dir, eff_acct)
     side_model = _map_model_to_sidecar(model, mode_id, default_model)
@@ -2803,7 +2852,9 @@ def _stream_gemini_turn_sidecar(
     cancelled = False
     sidecar_unreachable = False
     _auth_recovered = False
-    for attempt in range(attempts):
+    attempt = 0
+    max_iters = attempts
+    while attempt < max_iters:
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
@@ -2851,25 +2902,57 @@ def _stream_gemini_turn_sidecar(
             if text.strip() and is_canned_gemini_error_text(text):
                 err = "sidecar_canned"
                 text = ""
+            elif not text.strip() and not err:
+                err = "sidecar_empty_reply"
         else:
             err = f"sidecar_http_{st}"
             if st == 0 or st in (502, 503, 504):
                 sidecar_unreachable = True
                 _invalidate_sidecar_health(url)
                 break
-            if st in (401, 403) and not _auth_recovered:
-                # Sidecar 401/403 = its upstream Gemini session/cookie is stale, and the
-                # sidecar only self-heals on 400/405, NOT on 401. Without recovery the turn
-                # dies on auth expiry (this is what silently killed expansion). Re-harvest the
-                # session from the logged-in page (same sync_session the CDP path uses on 401)
-                # to refresh the cookie, then let the retry loop re-POST. Best-effort, once.
-                _auth_recovered = True
-                try:
-                    sync_session(account_id=eff_acct, base_dir=base_dir)
-                except Exception:
-                    pass
-        if attempt + 1 < attempts and time.monotonic() + 2.0 < deadline:
-            time.sleep(min(4.0, 2.0 ** attempt))
+            if st in (401, 403):
+                if not _auth_recovered and time.monotonic() + 2.0 < deadline:
+                    # Sidecar 401/403 = its upstream Gemini session/cookie is stale, and the
+                    # sidecar only self-heals on 400/405, NOT on 401. Re-harvest the ACTIVE
+                    # account's session (strictly no account failover), then do a bounded
+                    # sidecar reload so gemini-web2api re-reads cookie.txt before 1 retry.
+                    _auth_recovered = True
+                    try:
+                        sync_session(account_id=eff_acct, base_dir=base_dir)
+                    except Exception as exc:
+                        web_relay_store.mark_account_auth_health(
+                            eff_acct,
+                            healthy=False,
+                            reason=f"sidecar_http_{st}:{type(exc).__name__}",
+                            base_dir=base_dir,
+                        )
+                        break
+                    try:
+                        from . import sidecar_manager
+
+                        parsed_port = urllib.parse.urlparse(url).port
+                        sidecar_manager.reload_sidecar(
+                            port=parsed_port,
+                            timeout=min(10.0, max(2.0, deadline - time.monotonic())),
+                        )
+                        _clear_sidecar_health_cache(base_dir, eff_acct)
+                    except Exception:
+                        pass
+                    if attempt + 1 >= max_iters:
+                        max_iters += 1
+                else:
+                    # Recovery already attempted this turn (or no budget left): mark the
+                    # active account auth-unhealthy and stop immediately (no failover).
+                    web_relay_store.mark_account_auth_health(
+                        eff_acct,
+                        healthy=False,
+                        reason=f"sidecar_http_{st}_persisted",
+                        base_dir=base_dir,
+                    )
+                    break
+        attempt += 1
+        if attempt < max_iters and time.monotonic() + 2.0 < deadline:
+            time.sleep(min(4.0, 2.0 ** (attempt - 1)))
 
     ok = bool(text.strip()) and not err
     summary: dict[str, Any] = {
@@ -2968,6 +3051,33 @@ def stream_gemini_turn(
         slot_wait_cap = 90.0
     slot_wait_deadline = time.monotonic() + max(15.0, slot_wait_cap)
     _mode = _relay_transport_mode()
+    if cookie_str is None and not allow_unauth:
+        eff_acct_gate = (
+            web_relay_store.validate_account_id(account_id)
+            if account_id
+            else web_relay_store.get_active_account_id(base_dir)
+        )
+        st_gate = state if isinstance(state, dict) else web_relay_store.load_state(base_dir, account_id=eff_acct_gate)
+        if not web_relay_store.is_account_auth_healthy(st_gate, base_dir=base_dir, account_id=eff_acct_gate):
+            return {
+                "ok": False,
+                "account_id": eff_acct_gate,
+                "status": "failed",
+                "http_status": "401",
+                "timed_out": False,
+                "cancelled": False,
+                "elapsed": 0.0,
+                "stderr": f"account_auth_unhealthy:{eff_acct_gate}",
+                "turn_id": "",
+                "meta": {"transport": _mode, "auth_gated": True},
+                "summary": {
+                    "conversationId": "", "requestId": "", "responseId": "",
+                    "phases": [], "thoughts": [], "status_updates": [],
+                    "text": "", "display_text": "", "interactive_prompts": [],
+                    "errors": [{"message": f"account_auth_unhealthy:{eff_acct_gate}"}],
+                    "modelAttributionName": "", "resolvedModeCategory": "",
+                },
+            }
     _use_sidecar = _mode == "sidecar" and _sidecar_reachable(base_dir, account_id)
     should_precheck_cdp = (
         cookie_str is None
@@ -3152,6 +3262,43 @@ def _stream_gemini_turn_unlocked(
         if account_id
         else web_relay_store.get_active_account_id(base_dir)
     )
+    if not web_relay_store.is_account_auth_healthy(base_dir=base_dir, account_id=eff_acct):
+        return {
+            "ok": False,
+            "account_id": eff_acct,
+            "status": "failed",
+            "http_status": "401",
+            "timed_out": False,
+            "cancelled": False,
+            "elapsed": round(time.monotonic() - started, 3),
+            "stderr": f"account_auth_unhealthy:{eff_acct}",
+            "turn_id": str(uuid.uuid4()),
+            "meta": {
+                "mode_id": _map_model_to_sidecar(model, mode_id, "gemini-4-hydrogen"),
+                "mode_cat_enum": "",
+                "transport": "sidecar",
+                "sidecar_unreachable": False,
+                "auth_gated": True,
+                "session_id": str(session_id or "").strip(),
+                "gemini_cid": "",
+                "sidecar_rollover": False,
+                "sidecar_compressed": False,
+            },
+            "summary": {
+                "conversationId": "",
+                "requestId": "",
+                "responseId": "",
+                "phases": [],
+                "thoughts": [],
+                "status_updates": [],
+                "text": "",
+                "display_text": "",
+                "interactive_prompts": [],
+                "errors": [{"message": f"account_auth_unhealthy:{eff_acct}"}],
+                "modelAttributionName": "",
+                "resolvedModeCategory": "",
+            },
+        }
     should_check_cdp = (
         cookie_str is None
         and state is None
@@ -3958,6 +4105,43 @@ def _execute_task_worker(
         if account_id
         else web_relay_store.get_active_account_id(base_dir)
     )
+    if not web_relay_store.is_account_auth_healthy(base_dir=base_dir, account_id=eff_acct):
+        return {
+            "ok": False,
+            "account_id": eff_acct,
+            "status": "failed",
+            "http_status": "401",
+            "timed_out": False,
+            "cancelled": False,
+            "elapsed": round(time.monotonic() - started, 3),
+            "stderr": f"account_auth_unhealthy:{eff_acct}",
+            "turn_id": str(uuid.uuid4()),
+            "meta": {
+                "mode_id": _map_model_to_sidecar(model, mode_id, "gemini-4-hydrogen"),
+                "mode_cat_enum": "",
+                "transport": "sidecar",
+                "sidecar_unreachable": False,
+                "auth_gated": True,
+                "session_id": str(session_id or "").strip(),
+                "gemini_cid": "",
+                "sidecar_rollover": False,
+                "sidecar_compressed": False,
+            },
+            "summary": {
+                "conversationId": "",
+                "requestId": "",
+                "responseId": "",
+                "phases": [],
+                "thoughts": [],
+                "status_updates": [],
+                "text": "",
+                "display_text": "",
+                "interactive_prompts": [],
+                "errors": [{"message": f"account_auth_unhealthy:{eff_acct}"}],
+                "modelAttributionName": "",
+                "resolvedModeCategory": "",
+            },
+        }
     acc_thoughts: list[str] = []
     acc_status: list[str] = []
     acc_phases: list[str] = []
@@ -4062,6 +4246,11 @@ def _execute_task_worker(
                 "sidecar_session_id": str(res["meta"].get("session_id") or session_id or ""),
                 "sidecar_rollover": bool(res["meta"].get("sidecar_rollover")),
                 "sidecar_compressed": bool(res["meta"].get("sidecar_compressed")),
+                # Exact wire model string FrostByte sent (includes the resolved ``@think=N``
+                # depth) so the dashboard/task shows the ACTUAL reasoning level requested -
+                # the Gemini browser "Thinking level" toggle does not reflect batchexecute
+                # requests, so this field is the ground-truth signal.
+                "sent_model": str(res["meta"].get("mode_id") or ""),
             },
             base_dir=base_dir,
         )
@@ -4132,6 +4321,43 @@ def start_background_turn(
         if account_id
         else web_relay_store.get_active_account_id(base_dir)
     )
+    if not web_relay_store.is_account_auth_healthy(base_dir=base_dir, account_id=eff_acct):
+        return {
+            "ok": False,
+            "account_id": eff_acct,
+            "status": "failed",
+            "http_status": "401",
+            "timed_out": False,
+            "cancelled": False,
+            "elapsed": round(time.monotonic() - started, 3),
+            "stderr": f"account_auth_unhealthy:{eff_acct}",
+            "turn_id": str(uuid.uuid4()),
+            "meta": {
+                "mode_id": _map_model_to_sidecar(model, mode_id, "gemini-4-hydrogen"),
+                "mode_cat_enum": "",
+                "transport": "sidecar",
+                "sidecar_unreachable": False,
+                "auth_gated": True,
+                "session_id": str(session_id or "").strip(),
+                "gemini_cid": "",
+                "sidecar_rollover": False,
+                "sidecar_compressed": False,
+            },
+            "summary": {
+                "conversationId": "",
+                "requestId": "",
+                "responseId": "",
+                "phases": [],
+                "thoughts": [],
+                "status_updates": [],
+                "text": "",
+                "display_text": "",
+                "interactive_prompts": [],
+                "errors": [{"message": f"account_auth_unhealthy:{eff_acct}"}],
+                "modelAttributionName": "",
+                "resolvedModeCategory": "",
+            },
+        }
     raw_model_norm = re.sub(r"[\s_]+", "-", str(model or "").strip().lower())
     if raw_model_norm in ("hydrogen-low", "4-hydrogen-low") and not (effort or "").strip():
         effort = "low"

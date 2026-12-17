@@ -809,6 +809,8 @@ def list_accounts(base_dir: Path | str | None = None) -> list[dict[str, Any]]:
             "account_email": str(st.get("account_email") or ""),
             "authuser": str((rec or {}).get("authuser") or st.get("authuser") or "0"),
             "logged_in": bool(st.get("logged_in")),
+            "auth_healthy": bool(st.get("auth_healthy", True)),
+            "auth_invalid_reason": str(st.get("auth_invalid_reason") or ""),
             "has_cookie": bool(ck),
             "models_count": len(st.get("available_models") or []),
             "synced_at": str(st.get("synced_at") or ""),
@@ -855,6 +857,14 @@ def save_cookie(cookie_str: str, base_dir: Path | str | None = None, *, account_
             _write_json_unlocked(mpath, meta)
         cpath = account_dir_path(aid, base_dir) / "cookie.txt"
         _atomic_write_text(cpath, cookie_str.strip() + "\n")
+        spath = account_dir_path(aid, base_dir) / "state.json"
+        if spath.is_file():
+            cur_st = _read_json_unlocked(spath)
+            if cur_st.get("auth_healthy") is False or cur_st.get("auth_invalid_reason"):
+                cur_st["auth_healthy"] = True
+                cur_st["auth_invalid_at"] = ""
+                cur_st["auth_invalid_reason"] = ""
+                _write_json_unlocked(spath, cur_st)
         if aid == str(meta.get("active_account_id") or DEFAULT_ACCOUNT_ID):
             _sync_root_mirrors_unlocked(meta, base_dir)
     return cpath
@@ -951,6 +961,49 @@ def update_state(updates: dict[str, Any], base_dir: Path | str | None = None, *,
         if aid == str(meta.get("active_account_id") or DEFAULT_ACCOUNT_ID):
             _sync_root_mirrors_unlocked(meta, base_dir)
         return {**cur, **g_cfg}
+
+
+def is_account_auth_healthy(
+    state: dict[str, Any] | None = None,
+    *,
+    base_dir: Path | str | None = None,
+    account_id: str | None = None,
+) -> bool:
+    """Return False when the account has been explicitly marked auth-unhealthy (401/403/logged-out).
+
+    Unknown/unset ``auth_healthy`` (e.g. legacy state files or right after restart) returns True
+    so sidecar/cookie-based dispatch still works until an auth failure is observed.
+    """
+    st = state if isinstance(state, dict) else load_state(base_dir=base_dir, account_id=account_id)
+    if not isinstance(st, dict):
+        return True
+    return st.get("auth_healthy") is not False
+
+
+def mark_account_auth_health(
+    account_id: str | None = None,
+    *,
+    healthy: bool,
+    reason: str = "",
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist per-account auth health so dead sessions are gated out without account failover."""
+    if healthy:
+        updates: dict[str, Any] = {
+            "auth_healthy": True,
+            "auth_invalid_at": "",
+            "auth_invalid_reason": "",
+        }
+    else:
+        msg = str(reason or "auth_unhealthy")[:200]
+        updates = {
+            "auth_healthy": False,
+            "auth_invalid_at": _utc_now_iso(),
+            "auth_invalid_reason": msg,
+            "logged_in": False,
+            "last_error": msg,
+        }
+    return update_state(updates, base_dir=base_dir, account_id=account_id)
 
 
 def _relay_paths(relay_id: str, base_dir: Path | str | None = None) -> tuple[Path, Path]:
