@@ -3995,6 +3995,43 @@ def handle_post_invocation(
                 if conv_id and bpath.is_file():
                     board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
                     cons_entry = collab_blackboard.compute_tri_consensus(board)
+                    # Reliable expansion trigger: once the task is delivered (plan
+                    # approved + code written + green/verified test), arm the idea
+                    # expansion loop even if the Stage-2 reviewer LGTM stalls, then
+                    # dispatch the expansion job here too (so it runs even when the
+                    # agent stops without another tool call). Guarded per round.
+                    try:
+                        _armed = collab_blackboard.maybe_arm_expansion(conv_id, base_dir=cdir)
+                        if (
+                            isinstance(_armed, dict)
+                            and _armed.get("expansion_due")
+                            and str(_armed.get("expansion_state") or "") == "armed"
+                            and not os.environ.get("PYTEST_CURRENT_TEST")
+                        ):
+                            _rnd = int(_armed.get("expansion_round") or 0)
+                            _ekey = f"expansion_dispatched:{conv_id}:{_rnd}"
+                            if not state.get(_ekey):
+                                from . import smart_router, web_relay_store
+
+                                _rid = str(_armed.get("workspace_relay_id") or conv_id)
+                                _ws = str(_armed.get("workspace_cwd") or "")
+                                try:
+                                    _rdir = web_relay_store.resolve_web_relay_dir()
+                                except Exception:
+                                    _rdir = None
+                                smart_router.trigger_collab_job_async({
+                                    "session_key": conv_id,
+                                    "purpose": "expansion",
+                                    "prompt": "expansion review",
+                                    "relay_id": _rid,
+                                    "collab_dir": str(cdir) if cdir else None,
+                                    "relay_dir": str(_rdir) if _rdir else None,
+                                    "cwd": _ws or None,
+                                })
+                                state[_ekey] = 1
+                                _save_post_invocation_state(state_path, state)
+                    except Exception:
+                        pass
                     if (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and (
                         bool(board.get("requires_post_review"))
                         or (bool(board.get("modified_files")) and cons_entry != "approved")

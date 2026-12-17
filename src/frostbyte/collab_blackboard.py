@@ -2479,6 +2479,38 @@ def finalize_expansion(session_key: str, reason: str, *, base_dir: Path | str | 
         return merged
 
 
+def maybe_arm_expansion(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """Arm the expansion review on a reliable DELIVERY signal, not only the fragile
+    tri-consensus 'approved'. Fires when the task is genuinely done: plan approved /
+    debate converged + code was written + a green/verified test was recorded. This is
+    the '1 prompt -> keep developing ideas' trigger the reviewer loop was missing.
+    Idempotent: never re-arms while a cycle is running or a report exists."""
+    sk = validate_session_key(session_key)
+    if not expansion_enabled():
+        return load_blackboard(sk, base_dir=base_dir)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        b = {**_empty_board(sk), **_read_json_unlocked(bpath), "session_key": sk}
+        if str(b.get("expansion_state") or "idle") not in ("", "idle"):
+            return b
+        if b.get("expansion_due") or b.get("expansion_report"):
+            return b
+        delivered = (
+            str(b.get("plan_consensus") or "") == "approved"
+            or str(b.get("debate_status") or "") == "converged"
+        )
+        has_code = bool(b.get("modified_files"))
+        t = b.get("last_test_summary") if isinstance(b.get("last_test_summary"), dict) else {}
+        green = bool(t.get("verified")) or t.get("exit_code") == 0 or bool(b.get("executor_verified"))
+        if delivered and has_code and green:
+            b["expansion_due"] = True
+            b["expansion_state"] = "armed"
+            b["updated_at"] = time.time()
+            b["updated_at_iso"] = _utc_now_iso()
+            _write_json_unlocked(bpath, b)
+        return b
+
+
 def record_expansion_proposals(
     session_key: str,
     payload: dict[str, Any],

@@ -7,3 +7,4 @@ __pycache__/
 dist/
 build/
 .rtk2/
+gemini-web2api/logs/

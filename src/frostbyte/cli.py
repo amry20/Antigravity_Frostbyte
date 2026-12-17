@@ -377,6 +377,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_eaudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_drep = sub.add_parser(
+        "dedupe-report",
+        help="Summarize hook read-dedup collisions and consecutive failures per session (read-only)",
+    )
+    p_drep.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_drep.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum sessions to display (default: 20; aggregations scan all sessions)",
+    )
+    p_drep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     p_crep = sub.add_parser(
         "codex-report",
         help="Summarize persisted Codex chain state (read-only)",
@@ -1365,6 +1382,24 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_edit_audit_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "dedupe-report":
+        from .dedupe_report import build_dedupe_report, format_dedupe_report
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_dedupe_report(
+            data_dir=ddir_override,
+            cfg=cfg,
+            limit=int(args.limit),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_dedupe_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "codex-report":
