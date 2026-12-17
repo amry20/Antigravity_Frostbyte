@@ -829,6 +829,28 @@ class BrowserLoginManager:
             else web_relay_store.get_active_account_id(base_dir)
         )
         profile_dir = web_relay_store.resolve_account_browser_profile(eff_acct, base_dir=base_dir)
+
+        # An explicit interactive login must own the profile so the user gets a
+        # window they can actually type into. If a headless transport/keepalive
+        # browser is already bound to this profile, Chromium's single-instance
+        # handoff makes our freshly-launched process forward the URL and exit
+        # immediately - no visible window, and the poll loop used to report the
+        # bogus "Browser window closed before Gemini login completed". Free the
+        # profile first. Background cookie refreshes (if_idle=True) are left
+        # untouched so the transport host is not churned.
+        if not if_idle:
+            try:
+                stale = _recover_live_browser_port(profile_dir, base_dir)
+            except Exception:
+                stale = 0
+            if stale:
+                try:
+                    _close_cdp_browser(int(stale), None)
+                    _write_cdp_state(0, "", base_dir)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+
         port = _allocate_loopback_port()
 
         target_url = GEMINI_LOGIN_URL
@@ -877,7 +899,7 @@ class BrowserLoginManager:
 
         worker = threading.Thread(
             target=self._poll_loop,
-            args=(proc, port, authuser, float(timeout_seconds), base_dir, cancel_ev, eff_acct),
+            args=(proc, port, authuser, float(timeout_seconds), base_dir, cancel_ev, eff_acct, profile_dir),
             daemon=True,
         )
         with self._lock:
@@ -894,23 +916,61 @@ class BrowserLoginManager:
         base_dir: Path | str | None,
         cancel_ev: threading.Event,
         account_id: str | None = None,
+        profile_dir: Path | str | None = None,
     ) -> None:
         deadline = time.monotonic() + max(10.0, timeout_seconds)
         last_cookie_sig = ""
         last_verify_ts = 0.0
+        proc_dead_since = 0.0
+        adopted = False
         try:
             while not cancel_ev.is_set() and time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    with self._lock:
-                        if self._cancel_event is cancel_ev and self._state.get("active"):
-                            self._state.update({
-                                "status": "error",
-                                "active": False,
-                                "error": "Browser window closed before Gemini login completed.",
-                                "message": "Browser closed before login finished.",
-                                "finished_at": time.time(),
-                            })
-                    return
+                if (not adopted) and proc.poll() is not None:
+                    # Brave/Chrome single-instance handoff: a browser already owns
+                    # this profile, so the freshly-launched process forwards the URL
+                    # and exits immediately. Before declaring the user closed the
+                    # window, adopt the already-running relay browser's live port -
+                    # it is the one that holds the Gemini cookies.
+                    if profile_dir is not None:
+                        try:
+                            live = _recover_live_browser_port(Path(profile_dir), base_dir)
+                        except Exception:
+                            live = 0
+                        if live and int(live) != int(port):
+                            port = int(live)
+                            adopted = True
+                            with self._lock:
+                                if self._cancel_event is cancel_ev and self._state.get("active"):
+                                    self._port = port
+                                    self._state.update({
+                                        "port": port,
+                                        "message": (
+                                            "Reusing the relay browser already running for this "
+                                            "profile; waiting for Gemini to load..."
+                                        ),
+                                    })
+                            try:
+                                _write_cdp_state(port, account_id, base_dir)
+                            except Exception:
+                                pass
+                            continue
+                    # No live browser to adopt: give the handoff a brief grace so
+                    # recovery above wins the race, then report the real close.
+                    if proc_dead_since == 0.0:
+                        proc_dead_since = time.monotonic()
+                        cancel_ev.wait(0.6)
+                        continue
+                    if time.monotonic() - proc_dead_since >= 3.0:
+                        with self._lock:
+                            if self._cancel_event is cancel_ev and self._state.get("active"):
+                                self._state.update({
+                                    "status": "error",
+                                    "active": False,
+                                    "error": "Browser window closed before Gemini login completed.",
+                                    "message": "Browser closed before login finished.",
+                                    "finished_at": time.time(),
+                                })
+                        return
 
                 try:
                     page_urls, cookie_str = inspect_cdp_port(port)
