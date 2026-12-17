@@ -143,6 +143,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pdl.add_argument("--sid", required=True, help="Collab blackboard session key")
     p_pdl.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
 
+    p_replay = sub.add_parser("replay", help="Deterministically replay a debate transcript offline (zero LLM calls) and optionally diff two sessions")
+    p_replay.add_argument("sid", help="Session key or path to .jsonl debate transcript")
+    p_replay.add_argument("--diff", dest="diff_sid", default="", help="Second session key or .jsonl path to diff against")
+    p_replay.add_argument("--base-dir", dest="base_dir", default="", help="Optional collab base directory override")
+    p_replay.add_argument("--workspace-cwd", dest="workspace_cwd", default="", help="Optional workspace path for quality gate grounding")
+    p_replay.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable JSON output")
+
     p_ui = sub.add_parser("ui", help="Launch local web UI dashboard for live monitoring")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -879,6 +886,45 @@ def main(argv: list[str] | None = None) -> int:
 
         sys.stdout.write(session_snapshot(args.root) + "\n")
         return 0
+
+    if args.subcommand == "replay":
+        from . import debate_replay
+
+        bdir = args.base_dir or None
+        try:
+            sig_a = debate_replay.replay_session(
+                args.sid,
+                base_dir=bdir,
+                workspace_cwd=args.workspace_cwd or "",
+            )
+            if args.diff_sid:
+                sig_b = debate_replay.replay_session(
+                    args.diff_sid,
+                    base_dir=bdir,
+                    workspace_cwd=args.workspace_cwd or "",
+                )
+                diff = debate_replay.diff_arc_signatures(sig_a, sig_b)
+                if getattr(args, "json_out", False):
+                    sys.stdout.write(
+                        json.dumps(
+                            {"left": sig_a, "right": sig_b, "diff": diff},
+                            sort_keys=True,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                else:
+                    sys.stdout.write(debate_replay.format_arc_diff_text(diff) + "\n")
+                return 0
+            if getattr(args, "json_out", False):
+                sys.stdout.write(debate_replay.format_arc_signature_json(sig_a) + "\n")
+            else:
+                sys.stdout.write(debate_replay.format_arc_signature_text(sig_a) + "\n")
+            return 0
+        except (FileNotFoundError, ValueError) as exc:
+            sys.stderr.write(f"replay: {exc}\n")
+            return 2
 
     if args.subcommand == "plan-debate-log":
         from . import collab_blackboard

@@ -2678,18 +2678,22 @@ def _map_model_to_sidecar(model: str | None, mode_id: str | None, default_model:
 def _sidecar_think_suffix(effort: str | None, model: str | None = None) -> str:
     """Map FrostByte effort/model tier to the sidecar's ``@think=N`` (inner[17]).
 
-    The sidecar parses ``@think=N`` off the model string (models.go Resolve) and
-    it is the only way the chosen thinking level reaches the wire; relying on the
-    model's built-in default silently ignores the user's selection.
+    The sidecar scale is INVERTED vs intuition (gemini-web2api README: "Thinking Depth
+    ... 0=deepest, 4=shallowest"): ``@think=0`` = High (deepest reasoning), ``@think=2`` =
+    Medium, ``@think=4`` = Low (shallowest, the standard-model default). A previous mapping
+    returned ``@think=4`` for effort=high, which silently requested the SHALLOWEST thinking
+    and flipped the Gemini web UI's Thinking toggle to Low even when the operator chose High.
     """
     e = re.sub(r"[\s_]+", "-", str(effort or "").strip().lower())
     m = re.sub(r"[\s_]+", "-", str(model or "").strip().lower())
     if m in ("thinking", "pro-thinking", "4-hydrogen-thinking", "ultra") or e in (
-        "medium", "med", "high", "extended", "max", "xhigh", "deep-think"
+        "high", "extended", "max", "xhigh", "deep-think"
     ):
-        return "@think=4"
-    if e in ("low", "minimal", "min"):
         return "@think=0"
+    if e in ("medium", "med"):
+        return "@think=2"
+    if e in ("low", "minimal", "min"):
+        return "@think=4"
     return ""
 
 
@@ -2778,6 +2782,7 @@ def _stream_gemini_turn_sidecar(
     resolved_model = ""
     cancelled = False
     sidecar_unreachable = False
+    _auth_recovered = False
     for attempt in range(attempts):
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
@@ -2818,6 +2823,17 @@ def _stream_gemini_turn_sidecar(
                 sidecar_unreachable = True
                 _invalidate_sidecar_health(url)
                 break
+            if st in (401, 403) and not _auth_recovered:
+                # Sidecar 401/403 = its upstream Gemini session/cookie is stale, and the
+                # sidecar only self-heals on 400/405, NOT on 401. Without recovery the turn
+                # dies on auth expiry (this is what silently killed expansion). Re-harvest the
+                # session from the logged-in page (same sync_session the CDP path uses on 401)
+                # to refresh the cookie, then let the retry loop re-POST. Best-effort, once.
+                _auth_recovered = True
+                try:
+                    sync_session(account_id=eff_acct, base_dir=base_dir)
+                except Exception:
+                    pass
         if attempt + 1 < attempts and time.monotonic() + 2.0 < deadline:
             time.sleep(min(4.0, 2.0 ** attempt))
 
