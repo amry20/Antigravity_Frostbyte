@@ -2889,12 +2889,18 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         parsed: dict[str, Any] = {}
         _exp_err = ""
         got_reply = False
+        _parse_error_kind = "no_text"
+        _last_raw_text = ""
+        _last_exp_session_id = ""
         _exp_attempts = max(3, min(6, int(os.environ.get("FROSTBYTE_EXPANSION_ATTEMPTS", "5"))))
         for _exp_attempt in range(_exp_attempts):
+            _exp_session_id = f"exp:{session_key}:{int(time.time())}:{_exp_attempt}:{uuid.uuid4().hex[:8]}"
+            _last_exp_session_id = _exp_session_id
             try:
                 res = web_relay_client.stream_gemini_turn(
                     prompt=prompt,
                     relay_id=relay_id,
+                    session_id=_exp_session_id,
                     model=exp_model,
                     effort=exp_effort,
                     timeout=120,
@@ -2907,16 +2913,50 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                         _summ.get("text") or _summ.get("display_text")
                         or res.get("text") or res.get("display_text") or ""
                     )
-                m = re.search(r"\{.*\}", text or "", re.DOTALL)
+                else:
+                    text = ""
+                _last_raw_text = text or ""
+                _stripped = _last_raw_text.strip()
                 parsed = {}
-                if m:
-                    got_reply = True
+                if not _stripped:
+                    _parse_error_kind = "no_text"
+                else:
+                    _clean = _stripped
+                    if _clean.startswith("```"):
+                        _clean = re.sub(r"^```(?:json)?\s*", "", _clean, flags=re.IGNORECASE)
+                        _clean = re.sub(r"\s*```$", "", _clean).strip()
+                    _candidate = _clean
+                    _m = re.search(r"\{.*\}", _clean, re.DOTALL)
+                    if not _clean.startswith("{") and _m:
+                        _candidate = _m.group(0)
+                    _obj: Any = None
+                    _decode_err: Exception | None = None
                     try:
-                        obj = json.loads(m.group(0))
-                        if isinstance(obj, dict):
-                            parsed = obj
-                    except (json.JSONDecodeError, ValueError):
-                        parsed = {}
+                        _obj = json.loads(_candidate)
+                    except (json.JSONDecodeError, ValueError) as _jerr:
+                        _decode_err = _jerr
+                        if _m and _candidate != _m.group(0):
+                            try:
+                                _obj = json.loads(_m.group(0))
+                                _decode_err = None
+                            except (json.JSONDecodeError, ValueError) as _jerr2:
+                                _decode_err = _jerr2
+                    if _decode_err is not None:
+                        _pos = getattr(_decode_err, "pos", None)
+                        _looks_truncated = (
+                            (_clean.startswith("{") and "}" not in _clean)
+                            or (isinstance(_pos, int) and _pos >= max(0, len(_candidate) - 2))
+                        )
+                        _parse_error_kind = "truncated" if _looks_truncated else "non_json"
+                    elif isinstance(_obj, dict) and (
+                        isinstance(_obj.get("proposals"), list)
+                        or _obj.get("nothing_above_value") is True
+                    ):
+                        got_reply = True
+                        parsed = _obj
+                        _parse_error_kind = ""
+                    else:
+                        _parse_error_kind = "invalid_schema"
                 if parsed.get("proposals"):
                     break
             except Exception as exc:
@@ -2942,21 +2982,28 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             # blip that still returned HTTP 200, or an auth hiccup). That is INCONCLUSIVE,
             # NOT a genuine judgement that nothing adds value - so "0 ideas" never masquerades
             # as "nothing worth doing". Leave a distinct report + last_error for observability.
+            _raw_head = _last_raw_text[:240]
+            _raw_len = len(_last_raw_text)
             _b2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
             _bud = dict(_b2.get("expansion_budget") or {})
             _bud["calls"] = int(_bud.get("calls") or 0) + _exp_attempts
             collab_blackboard.update_blackboard(
                 session_key,
                 {"expansion_budget": _bud, "expansion_state": "done", "expansion_due": False,
-                 "expansion_last_error": "empty_reply",
+                 "expansion_last_error": _parse_error_kind,
+                 "expansion_parse_error_kind": _parse_error_kind,
+                 "expansion_raw_head": _raw_head,
+                 "expansion_raw_len": _raw_len,
+                 "expansion_session_id": _last_exp_session_id,
                  "expansion_report": (
-                     "Expansion review was INCONCLUSIVE: the relay returned empty/unparseable replies "
-                     "(no JSON) on all attempts. This is NOT a judgement that nothing adds value - "
-                     "re-run expansion once the relay is healthy."
+                     f"Expansion review was INCONCLUSIVE ({_parse_error_kind}; raw_len={_raw_len}; "
+                     f"session_id={_last_exp_session_id}): "
+                     + (f"raw_head={_raw_head!r}" if _raw_head else "empty text")
+                     + ". This is NOT a judgement that nothing adds value - re-run expansion once the relay is healthy."
                  )},
                 base_dir=collab_dir,
             )
-            return {"ok": False, "error": "expansion_empty_reply"}
+            return {"ok": False, "error": f"expansion_{_parse_error_kind}"}
         if _exp_err and not parsed.get("proposals"):
             # Both attempts errored: ALWAYS leave a report so the end-of-task summary
             # explains expansion instead of looking silently empty.
