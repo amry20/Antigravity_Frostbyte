@@ -67,8 +67,10 @@ class DebateSchemaTests(unittest.TestCase):
         self.assertIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_4))
         turn_5 = cb.normalize_debate_turn(_turn(stance="propose", what_if_risks=["r1", "r2", "r3", "r4", "r5"]))
         self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_5))
-        # later rounds need >= 1 NEW delta risk (no more copy-pasted five)
-        for stance in ("revise", "counter", "accept"):
+        # later rounds need >= 1 NEW delta risk (no more copy-pasted five). An ACCEPT is a sign-off
+        # of the already-vetted plan and must NOT be forced to re-supply risks (that rejected
+        # reviewer sign-off turns and deadlocked the debate).
+        for stance in ("revise", "counter"):
             kw = {"stance": stance}
             if stance == "counter":
                 kw["objections"] = [
@@ -80,7 +82,8 @@ class DebateSchemaTests(unittest.TestCase):
             self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn_one))
 
     def test_abstain_and_verify_do_not_require_what_if_risks(self) -> None:
-        for stance in ("abstain", "verify", "need_context"):
+        # accept (contract sign-off) joins the no-risks-required group: a bare sign-off must validate.
+        for stance in ("abstain", "verify", "need_context", "accept"):
             turn = cb.normalize_debate_turn(_turn(stance=stance, what_if_risks=[]))
             self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn))
 

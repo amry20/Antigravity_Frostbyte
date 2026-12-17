@@ -1159,7 +1159,12 @@ def validate_debate_turn(
             disp = str(resp.get("disposition") or "").strip().lower()
             if disp and disp not in DEBATE_DISPOSITIONS:
                 errors.append("bad_disposition")
-    if stance in ("propose", "revise", "counter", "reject", "accept"):
+    # what_if_risks belongs to the PROPOSAL surface (propose/revise carry it; counter/reject add a
+    # delta risk for their finding). An ACCEPT is a sign-off of the already-vetted plan and must NOT
+    # be required to re-supply risks - doing so rejected reviewer sign-off turns with
+    # "what_if_risks_insufficient" and deadlocked the debate (Main cannot sign for the reviewer, and
+    # a validation rejection is not a provider error, so the 2-of-3 quorum never fired).
+    if stance in ("propose", "revise", "counter", "reject"):
         raw_wi = turn.get("what_if_risks")
         if raw_wi is None or not isinstance(raw_wi, list):
             errors.append("what_if_risks_insufficient" if raw_wi is None else "bad_what_if_risks")
