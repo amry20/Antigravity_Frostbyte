@@ -810,7 +810,7 @@ def _outline_single_file(workspace: Path, target: str) -> str:
     return f"{base} ({n_lines}L) [outline only - sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "") + hint
 
 
-def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 6000, goal_keywords: list[str] | None = None) -> str:
+def build_repo_map(workspace: Path, *, max_files: int = 50, max_chars: int = 2800, goal_keywords: list[str] | None = None) -> str:
     """Deterministic module -> top-level symbols outline, built once per debate.
 
     Gives remote actors (Web Relay has no filesystem) the repo structure for
@@ -838,20 +838,23 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
             tree = ast.parse(text)
         except (OSError, SyntaxError, ValueError):
             continue
-        syms: list[str] = []
+        pub_syms: list[str] = []
+        priv_syms: list[str] = []
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                syms.append(f"{node.name}@L{node.lineno}")
-            elif isinstance(node, ast.ClassDef):
-                syms.append(f"{node.name}@L{node.lineno}")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                (priv_syms if node.name.startswith("_") else pub_syms).append(f"{node.name}@L{node.lineno}")
             elif isinstance(node, ast.Assign):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name) and tgt.id.isupper():
-                        syms.append(f"{tgt.id}@L{node.lineno}")
+                        (priv_syms if tgt.id.startswith("_") else pub_syms).append(f"{tgt.id}@L{node.lineno}")
+        syms = pub_syms if pub_syms else priv_syms
         n_lines = text.count("\n") + 1
-        entry = f"{rel} ({n_lines}L): " + ", ".join(syms[:14]) + (" ..." if len(syms) > 14 else "")
         rel_l = rel.lower()
         boost = sum(2 if kw in p.name.lower() else (1 if kw in rel_l else 0) for kw in kws)
+        sym_cap = 6 if (not rel.startswith("tests/") or boost > 0) else 2
+        shown = syms[:sym_cap]
+        sym_str = ", ".join(shown) + (" ..." if len(syms) > sym_cap else "")
+        entry = f"{rel} ({n_lines}L)" + (f": {sym_str}" if sym_str else "")
         entries.append((boost, rel, entry))
     # Goal-relevant modules first; ties and the remainder keep alphabetical order.
     entries.sort(key=lambda x: (-x[0], x[1]))
@@ -865,7 +868,7 @@ def build_repo_map(workspace: Path, *, max_files: int = 90, max_chars: int = 600
         if len(lines) >= max_files:
             lines.append(f"... ({len(entries) - len(lines)} more modules)")
             break
-        if cap_unrelated and boost == 0 and (unrelated_count >= 12 or unrelated_chars + len(entry) > 1500):
+        if cap_unrelated and boost == 0 and (unrelated_count >= 8 or unrelated_chars + len(entry) > 700):
             lines.append(f"... ({len(entries) - len(lines)} more modules; use NEEDS_CONTEXT: GLOB:... if needed)")
             break
         if total + len(entry) > max_chars:

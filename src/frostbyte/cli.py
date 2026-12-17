@@ -281,6 +281,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_taudit.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
     p_taudit.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
 
+    p_crep2 = sub.add_parser("cost-report", help="Summarize provider usage and prompt-part breakdown across collab boards (read-only)")
+    p_crep2.add_argument("--session", default=None, help="Filter report to a single session ID")
+    p_crep2.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to show (default: 10)")
+    p_crep2.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_crep2.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/)")
+    p_crep2.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
+
     p_lrep = sub.add_parser(
         "ledger-report",
         help="Stream-summarize condensation ledger entries, savings, categories, and time range (read-only)",
@@ -1344,6 +1351,32 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_token_audit_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "cost-report":
+        from .cost_report import build_cost_report, format_cost_report, validate_session_arg
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        validated_session_c: str | None = None
+        if args.session is not None:
+            validated_session_c = validate_session_arg(args.session)
+            if validated_session_c is None:
+                sys.stderr.write("error: --session must be a safe non-empty session ID\n")
+                return 2
+        ddir_c: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
+        cdir_c: Path | None = Path(args.collab_dir).expanduser() if args.collab_dir else None
+        report = build_cost_report(
+            collab_dir=cdir_c,
+            data_dir=ddir_c if (ddir_c is not None or cdir_c is None) else None,
+            limit=int(args.limit),
+            session=validated_session_c,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_cost_report(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "ledger-report":

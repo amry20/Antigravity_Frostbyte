@@ -2886,21 +2886,43 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                 )
         except Exception:
             pass
-        res = web_relay_client.stream_gemini_turn(
-            prompt=prompt,
-            relay_id=relay_id,
-            model=exp_model,
-            effort=exp_effort,
-            timeout=120,
-            purpose="expansion",
-            base_dir=relay_dir,
-        )
-        if isinstance(res, dict):
-            _summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
-            text = str(
-                _summ.get("text") or _summ.get("display_text")
-                or res.get("text") or res.get("display_text") or ""
+        parsed: dict[str, Any] = {}
+        for _exp_attempt in range(2):
+            res = web_relay_client.stream_gemini_turn(
+                prompt=prompt,
+                relay_id=relay_id,
+                model=exp_model,
+                effort=exp_effort,
+                timeout=120,
+                purpose="expansion",
+                base_dir=relay_dir,
             )
+            if isinstance(res, dict):
+                _summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+                text = str(
+                    _summ.get("text") or _summ.get("display_text")
+                    or res.get("text") or res.get("display_text") or ""
+                )
+            m = re.search(r"\{.*\}", text or "", re.DOTALL)
+            parsed = {}
+            if m:
+                try:
+                    obj = json.loads(m.group(0))
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except (json.JSONDecodeError, ValueError):
+                    parsed = {}
+            if parsed.get("proposals"):
+                break
+            if _exp_attempt == 0:
+                # The relay is non-deterministic and sometimes bails "nothing_above_value"
+                # on the first ask; one forceful retry usually surfaces real adjacent ideas.
+                prompt = (
+                    prompt
+                    + "\n\nReconsider carefully against the checklist. Name at least ONE concrete adjacent "
+                    "improvement (cross-module consistency, missing wiring, hardcoded-vs-config, or a missing "
+                    "test). Keep nothing_above_value=true only if truly none exists."
+                )
     except Exception as exc:
         board2 = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
         budget = dict(board2.get("expansion_budget") or {})
@@ -2911,15 +2933,6 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
             base_dir=collab_dir,
         )
         return {"ok": False, "error": f"expansion_relay:{type(exc).__name__}"}
-    parsed: dict[str, Any] = {}
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict):
-                parsed = obj
-        except (json.JSONDecodeError, ValueError):
-            parsed = {}
     board_after = collab_blackboard.record_expansion_proposals(
         session_key, parsed, response_chars=len(text or ""), base_dir=collab_dir
     )

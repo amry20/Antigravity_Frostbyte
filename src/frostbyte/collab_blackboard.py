@@ -717,6 +717,7 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
         return ""
     lines: list[str] = []
     seen_what_if: set[str] = set()
+    seen_evidence: set[str] = set()
     for item in raw[-max(1, int(max_entries)):]:
         if not isinstance(item, dict):
             continue
@@ -736,9 +737,15 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
         for ev in item.get("evidence") or []:
             if not isinstance(ev, dict):
                 continue
+            ev_ref = str(ev.get("ref") or "").strip()[:400]
+            ev_claim = str(ev.get("claim") or "").strip()[:400]
+            ev_key = f"{' '.join(ev_ref.lower().split())}|{' '.join(ev_claim.lower().split())[:120]}"
+            if ev_key in seen_evidence:
+                continue
+            seen_evidence.add(ev_key)
             lines.append(
-                f"  · evidence[{str(ev.get('kind') or 'ref')}]: {str(ev.get('ref') or '')[:400]}"
-                f" — {str(ev.get('claim') or '')[:400]}"
+                f"  · evidence[{str(ev.get('kind') or 'ref')}]: {ev_ref}"
+                f" — {ev_claim}"
             )
         for ch in item.get("proposed_changes") or []:
             if not isinstance(ch, dict):
