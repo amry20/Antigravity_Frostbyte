@@ -64,6 +64,8 @@ class StreamLockPriorityTests(unittest.TestCase):
         sleep.assert_called_once()
 
     def test_default_purpose_does_not_retry(self) -> None:
+        # Advisory purposes (mid_task_check) must SKIP gracefully on lock-busy,
+        # not raise relay_lock_busy (which polluted the failure count + breaker).
         lock = patch.object(
             web_relay_client,
             "_get_relay_lock",
@@ -71,9 +73,9 @@ class StreamLockPriorityTests(unittest.TestCase):
         )
         stream = patch.object(web_relay_client, "_stream_gemini_turn_unlocked", return_value=_completed_stream())
         with lock as lg, stream:
-            with self.assertRaises(TimeoutError) as ctx:
-                web_relay_client.stream_gemini_turn(prompt="check", relay_id="ws_test", timeout=45, purpose="mid_task_check")
-        self.assertIn("relay_lock_busy:ws_test", str(ctx.exception))
+            res = web_relay_client.stream_gemini_turn(prompt="check", relay_id="ws_test", timeout=45, purpose="mid_task_check")
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("relay_lock_busy:ws_test", res["stderr"])
         self.assertEqual(lg.call_count, 1)
 
     def test_stream_timeout_is_not_retried_but_keeps_busy_wrapper(self) -> None:

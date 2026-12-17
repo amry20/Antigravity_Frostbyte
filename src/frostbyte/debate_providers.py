@@ -162,6 +162,12 @@ class WebRelayDebateProvider(DebateProvider):
         relay_id = self.relay_id
         if not relay_id and isinstance(packet, dict):
             relay_id = str(packet.get("relay_id") or packet.get("session_key") or "").strip()
+        pkt_board = packet.get("board") if isinstance(packet, dict) and isinstance(packet.get("board"), dict) else {}
+        sidecar_session_id = str(
+            (packet or {}).get("debate_sidecar_session_id")
+            or pkt_board.get("debate_sidecar_session_id")
+            or ""
+        ).strip()
 
         max_attempts = 1 + self.max_retries
         deadline = t0 + max(15.0, float(self.timeout_sec))
@@ -197,6 +203,7 @@ class WebRelayDebateProvider(DebateProvider):
                     relay_id=relay_id,
                     timeout=attempt_timeout,
                     base_dir=relay_dir,
+                    session_id=sidecar_session_id,
                 )
                 task_id = str(task.get("task_id") or "")
                 if not task_id:

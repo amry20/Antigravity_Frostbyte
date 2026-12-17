@@ -1136,6 +1136,7 @@ def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[st
     )
     if not relay_has_turn and int(board.get("debate_start_gen") or -1) != gen:
         patch["debate_start_gen"] = gen
+        eff_gen = gen
         try:
             goal_txt = str(board.get("goal_summary") or board.get("primary_goal") or "")[:1200]
             rel2 = web_relay_store.rotate_relay_session(
@@ -1145,9 +1146,13 @@ def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[st
                 base_dir=rdir,
             )
             if isinstance(rel2, dict):
-                patch["debate_relay_gen"] = int(rel2.get("generation") or gen)
+                eff_gen = int(rel2.get("generation") or gen)
+                patch["debate_relay_gen"] = eff_gen
         except Exception:
             pass
+        patch["debate_sidecar_session_id"] = f"{rid}:{eff_gen}"
+    elif not str(board.get("debate_sidecar_session_id") or "").strip():
+        patch["debate_sidecar_session_id"] = f"{rid}:{gen}"
     if patch:
         board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
     return board

@@ -218,7 +218,14 @@ def start_sidecar_supervisor(
                 if stop_event.is_set():
                     break
                 try:
-                    proc = start_process(sidecar_dir=sidecar_dir, port=port, cookie_file=cookie_file, default_model=default_model, on_spawn=on_spawn)
+                    proc = start_process(
+                        sidecar_dir=sidecar_dir,
+                        port=port,
+                        api_key=state.get("api_key") or None,
+                        cookie_file=cookie_file,
+                        default_model=default_model,
+                        on_spawn=on_spawn,
+                    )
                     state["proc"] = proc
                     state["api_key"] = getattr(proc, "_fb_sidecar_api_key", "")
                     state["restarts"] = int(state["restarts"]) + 1

@@ -2778,6 +2778,7 @@ def _wait_until_terminal(
     """Poll wait_for_task in <=25s chunks past curl max-time grace (timeout_s + 22s)."""
     deadline = time.monotonic() + max(5.0, float(timeout_s) + 22.0)
     last: dict[str, Any] | None = None
+    none_retries = 0
     with web_relay_client.raw_worker_polling():
         while True:
             rem = deadline - time.monotonic()
@@ -2785,8 +2786,19 @@ def _wait_until_terminal(
                 break
             chunk = min(25.0, rem)
             last = web_relay_client.wait_for_task(task_id, wait_seconds=chunk, base_dir=base_dir)
-            if last is None or str(last.get("status") or "") != "running":
+            if last is None:
+                if none_retries < 2 and time.monotonic() < deadline:
+                    none_retries += 1
+                    time.sleep(0.05)
+                    continue
+                return None
+            none_retries = 0
+            st = str(last.get("status") or "")
+            if st and st != "running":
                 return last
+            if not st and time.monotonic() < deadline:
+                time.sleep(0.05)
+                continue
     return last
 
 

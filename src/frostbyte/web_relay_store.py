@@ -381,12 +381,24 @@ def _atomic_write_text(path: Path, content: str) -> None:
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         if sys.platform != "win32":
             try:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt >= 7:
+                    raise
+                time.sleep(min(0.05, 0.005 * (attempt + 1)))
         if sys.platform != "win32":
             try:
                 os.chmod(path, 0o600)
@@ -401,13 +413,19 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 def _read_json_unlocked(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return {}
+    for attempt in range(3):
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            return raw if isinstance(raw, dict) else {}
+        except (PermissionError, json.JSONDecodeError, UnicodeDecodeError):
+            if attempt >= 2:
+                return {}
+            time.sleep(0.015)
+        except OSError:
+            return {}
+    return {}
 
 
 def _write_json_unlocked(path: Path, data: dict[str, Any]) -> None:
@@ -950,6 +968,27 @@ def relay_turn_lock(
         yield
 
 
+def relay_turn_lock_busy(relay_id: str, base_dir: Path | str | None = None) -> bool:
+    """Best-effort non-blocking probe: is a turn currently holding this relay's lock?
+
+    Used to skip advisory turns (mid_task_check) when the single persistent relay
+    is busy with a (slow) sidecar debate turn, instead of queueing and then timing
+    out. A brief acquire+release when free; returns True if it cannot get it.
+    """
+    try:
+        rid = validate_relay_id(relay_id)
+    except Exception:
+        return False
+    turn_lock_path = relays_dir_path(base_dir) / f".{rid}.turn.lock"
+    try:
+        with file_flock(turn_lock_path, timeout_sec=0.2):
+            return False
+    except TimeoutError:
+        return True
+    except Exception:
+        return False
+
+
 def _apply_acct_coords_view(out: dict[str, Any], coords: dict[str, Any], eff_acct: str) -> dict[str, Any]:
     out["account_id"] = eff_acct
     out["conversation_id"] = str(coords.get("conversation_id") or "")
@@ -1346,6 +1385,7 @@ def create_task(
     record: dict[str, Any] = {
         "task_id": tid,
         "status": "running",
+        "owner_pid": os.getpid(),
         "account_id": eff_acct,
         "collab_managed": bool(collab_managed),
         "collab_done": not bool(collab_managed),
@@ -1430,6 +1470,86 @@ def _has_live_task_thread(task_id: str) -> bool:
     return any(t.is_alive() and t.name == expected for t in threading.enumerate())
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                # ERROR_ACCESS_DENIED (5) means the process exists.
+                return ctypes.get_last_error() == 5
+            try:
+                code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_live_task_owner(
+    task_id: str,
+    data: dict[str, Any] | None,
+    *,
+    age_sec: float = 0.0,
+) -> bool:
+    if _has_live_task_thread(task_id):
+        return True
+    if not isinstance(data, dict):
+        return False
+    try:
+        owner_pid = int(data.get("owner_pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if owner_pid <= 0 or owner_pid == os.getpid():
+        return False
+    if age_sec >= DEFAULT_ORPHAN_TASK_AGE_SECONDS:
+        return False
+    return _is_pid_alive(owner_pid)
+
+
+def _has_recoverable_task_result(data: dict[str, Any]) -> bool:
+    if data.get("cancelled") or data.get("timed_out"):
+        return False
+    txt = str(data.get("display_text") or data.get("text") or "").strip()
+    if not txt:
+        return False
+    if data.get("errors"):
+        return False
+    low = txt.lower()
+    if any(
+        marker in low
+        for marker in (
+            "i'm unable to help",
+            "something went wrong",
+            "there was an error",
+            "too many requests",
+            "rate limit",
+        )
+    ):
+        return False
+    return True
+
+
 def _iter_task_entries(tdir: Path) -> list[tuple[str, Path, float]]:
     entries: list[tuple[str, Path, float]] = []
     try:
@@ -1489,6 +1609,7 @@ def reap_orphaned_running_tasks(
         seen_terminal = dict(_TERMINAL_REAP_SEEN.get(tdir) or {})
     new_terminal: dict[str, float] = {}
     for tid, tpath, mtime in _iter_task_entries(tdir):
+        age_sec = max(0.0, now - mtime)
         if _has_live_task_thread(tid):
             continue
         if seen_terminal.get(tid) == mtime:
@@ -1500,17 +1621,29 @@ def reap_orphaned_running_tasks(
             if not peek or peek.get("status") != "running":
                 new_terminal[tid] = mtime
                 continue
+            if _has_live_task_owner(tid, peek, age_sec=age_sec):
+                continue
             lpath = tdir / f".{tid}.lock"
             with file_flock(lpath):
                 data = _read_json_unlocked(tpath)
                 if not data or data.get("status") != "running":
                     new_terminal[tid] = mtime
                     continue
+                if _has_live_task_owner(tid, data, age_sec=age_sec):
+                    continue
                 now_iso = _utc_now_iso()
-                data["status"] = "failed"
-                data["error"] = reason
-                if not data.get("errors"):
-                    data["errors"] = [{"message": reason}]
+                if _has_recoverable_task_result(data):
+                    data["status"] = "completed"
+                    phases = list(data.get("phases") or [])
+                    if "COMPLETED" not in phases:
+                        phases.append("COMPLETED")
+                    data["phases"] = phases
+                    data["recovered_from_orphan"] = True
+                else:
+                    data["status"] = "failed"
+                    data["error"] = reason
+                    if not data.get("errors"):
+                        data["errors"] = [{"message": reason}]
                 data["updated_at"] = now_iso
                 data["updated_at_iso"] = now_iso
                 _write_json_unlocked(tpath, data)

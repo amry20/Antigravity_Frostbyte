@@ -2461,6 +2461,11 @@ def _acquire_thread_rlock(lock: threading.RLock, *, timeout_sec: float, label: s
 
 
 _RELAY_LOCK_DEFAULT_WAIT = 25.0
+# Advisory relay turns: they are optional cross-checks, so if the single
+# persistent relay is busy (e.g. a slow sidecar debate turn holds the lock) they
+# must SKIP rather than fail - otherwise they pollute the failure count and trip
+# the relay-degraded breaker on contention that is not a real relay fault.
+_ADVISORY_RELAY_PURPOSES = {"mid_task_check", "consult"}
 # Stage-2 post-fix review outranks advisory mid-checks that share the same
 # persistent relay: it may block much longer for the turn lock and retries
 # once before surfacing relay_lock_busy.
@@ -2583,6 +2588,12 @@ def _sidecar_health(base_url: str, timeout: float = 3.0) -> bool:
             return 200 <= int(resp.status) < 500
     except Exception:
         return False
+
+
+def _invalidate_sidecar_health(base_url: str) -> None:
+    url = str(base_url or "").strip().rstrip("/")
+    if url:
+        _SIDECAR_HEALTH_CACHE[url] = (time.time(), False)
 
 
 def _sidecar_reachable(base_dir: Path | str | None = None, account_id: str | None = None) -> bool:
@@ -2724,6 +2735,7 @@ def _stream_gemini_turn_sidecar(
     deadline: float,
     cancel_event: threading.Event | None,
     workspace_path: str = "",
+    session_id: str = "",
 ) -> dict[str, Any]:
     started = time.monotonic()
     eff_acct = (
@@ -2732,7 +2744,7 @@ def _stream_gemini_turn_sidecar(
         else web_relay_store.get_active_account_id(base_dir)
     )
     url, key, default_model = _sidecar_conf(base_dir, eff_acct)
-    session_id = _sidecar_session_id(relay_id, base_dir, eff_acct)
+    session_id = str(session_id or "").strip() or _sidecar_session_id(relay_id, base_dir, eff_acct)
     side_model = _map_model_to_sidecar(model, mode_id, default_model)
     suffix = _sidecar_think_suffix(effort, model)
     if suffix and "@think=" not in side_model:
@@ -2745,6 +2757,7 @@ def _stream_gemini_turn_sidecar(
     err = ""
     resolved_model = ""
     cancelled = False
+    sidecar_unreachable = False
     for attempt in range(attempts):
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
@@ -2764,6 +2777,7 @@ def _stream_gemini_turn_sidecar(
         _relay_note_request_end(account_id=eff_acct, base_dir=base_dir)
         http_status = str(st)
         if st == 200:
+            sidecar_unreachable = False
             try:
                 obj = json.loads(body)
                 choice = (obj.get("choices") or [{}])[0]
@@ -2780,6 +2794,11 @@ def _stream_gemini_turn_sidecar(
                 text = ""
         else:
             err = f"sidecar_http_{st}"
+            if st == 0 or st in (502, 503, 504):
+                sidecar_unreachable = True
+                _invalidate_sidecar_health(url)
+                if st == 0:
+                    break
         if attempt + 1 < attempts and time.monotonic() + 2.0 < deadline:
             time.sleep(min(4.0, 2.0 ** attempt))
 
@@ -2828,7 +2847,12 @@ def _stream_gemini_turn_sidecar(
         "elapsed": elapsed,
         "stderr": err,
         "turn_id": turn_id,
-        "meta": {"mode_id": side_model, "mode_cat_enum": "", "transport": "sidecar"},
+        "meta": {
+            "mode_id": side_model,
+            "mode_cat_enum": "",
+            "transport": "sidecar",
+            "sidecar_unreachable": (not ok and sidecar_unreachable),
+        },
         "summary": summary,
     }
 
@@ -2857,6 +2881,7 @@ def stream_gemini_turn(
     max_chars: int | None = None,
     cdp_max_uses: int | None = None,
     purpose: str = "",
+    session_id: str = "",
     _allow_canned_fallback: bool = True,
     _force_cdp_check: bool = False,
 ) -> dict[str, Any]:
@@ -2908,7 +2933,7 @@ def stream_gemini_turn(
                 entered = True
                 deadline = time.monotonic() + max(15.0, float(timeout))
                 if _use_sidecar:
-                    return _stream_gemini_turn_sidecar(
+                    sidecar_res = _stream_gemini_turn_sidecar(
                         prompt=prompt,
                         model=model,
                         mode_id=mode_id,
@@ -2920,7 +2945,19 @@ def stream_gemini_turn(
                         deadline=deadline,
                         cancel_event=cancel_event,
                         workspace_path=workspace_path,
+                        session_id=session_id,
                     )
+                    if (
+                        not sidecar_res.get("ok")
+                        and not sidecar_res.get("cancelled")
+                        and bool((sidecar_res.get("meta") or {}).get("sidecar_unreachable"))
+                        and time.monotonic() < deadline
+                    ):
+                        # Sidecar died inside the 15s health-cache window: fall back
+                        # to the legacy CDP/HTTP transport within this same turn.
+                        pass
+                    else:
+                        return sidecar_res
                 return _stream_gemini_turn_unlocked(
                     prompt=prompt,
                     state=state,
@@ -2956,6 +2993,26 @@ def stream_gemini_turn(
             if not entered and attempt < lock_retries and (slot_wait_deadline - time.monotonic()) > 6.0:
                 time.sleep(2.0)
                 continue
+            if str(purpose or "").strip().lower() in _ADVISORY_RELAY_PURPOSES:
+                return {
+                    "ok": False,
+                    "account_id": account_id,
+                    "status": "skipped",
+                    "http_status": "",
+                    "timed_out": False,
+                    "cancelled": False,
+                    "elapsed": 0.0,
+                    "stderr": f"relay_lock_busy:{relay_id}:advisory_skip",
+                    "turn_id": "",
+                    "meta": {"transport": "advisory_skip"},
+                    "summary": {
+                        "conversationId": "", "requestId": "", "responseId": "",
+                        "phases": [], "thoughts": [], "status_updates": [],
+                        "text": "", "display_text": "", "interactive_prompts": [],
+                        "errors": [], "modelAttributionName": "", "resolvedModeCategory": "",
+                        "skipped": "relay_lock_busy",
+                    },
+                }
             raise TimeoutError(f"relay_lock_busy:{relay_id}:waited_{int(lock_wait)}s ({exc})") from exc
 
 
@@ -3794,6 +3851,7 @@ def _execute_task_worker(
     base_dir: Path | str | None,
     cancel_event: threading.Event | None = None,
     purpose: str = "",
+    session_id: str = "",
 ) -> None:
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
@@ -3853,6 +3911,7 @@ def _execute_task_worker(
             account_id=eff_acct,
             base_dir=base_dir,
             purpose=purpose,
+            session_id=session_id,
         )
         if own_cancel.is_set() and str(res.get("status") or "") in ("cancelled", "failed", "timed_out"):
             with _ACTIVE_TASK_CONTROLS_LOCK:
@@ -3962,6 +4021,7 @@ def start_background_turn(
     account_id: str | None = None,
     base_dir: Path | str | None = None,
     purpose: str = "",
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Create a persistent task record and spawn a background worker thread."""
     eff_acct = (
@@ -4029,6 +4089,7 @@ def start_background_turn(
             "base_dir": base_dir,
             "cancel_event": cancel_event,
             "purpose": str(purpose or ""),
+            "session_id": str(session_id or ""),
         },
         name=f"fb-web-{tid}",
         daemon=True,
@@ -4081,10 +4142,20 @@ def wait_for_task(
     """Poll a task record up to ``wait_seconds`` until it leaves ``running``."""
     raw_mode = bool(getattr(_RAW_WORKER_POLL, "active", False))
     deadline = time.monotonic() + max(0.0, min(float(wait_seconds), 60.0))
+    none_retries = 0
     while True:
         task = web_relay_store.load_task(task_id, base_dir=base_dir)
         if task is None:
+            try:
+                tpath = web_relay_store.tasks_dir_path(base_dir) / f"{web_relay_store.validate_task_id(task_id)}.json"
+                if tpath.is_file() and none_retries < 3 and time.monotonic() < deadline:
+                    none_retries += 1
+                    time.sleep(0.05)
+                    continue
+            except Exception:
+                pass
             return None
+        none_retries = 0
         task_status = str(task.get("status") or "")
         still_collab = (
             (not raw_mode)
@@ -4092,7 +4163,7 @@ def wait_for_task(
             and not bool(task.get("collab_done"))
             and task_status in ("running", "completed")
         )
-        if task_status != "running" and not still_collab:
+        if task_status and task_status != "running" and not still_collab:
             return task
         if time.monotonic() >= deadline:
             if still_collab and task_status != "running":

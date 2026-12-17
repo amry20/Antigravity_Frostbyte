@@ -2677,3 +2677,82 @@ def test_wait_for_task_collab_managed_terminal_failure_and_relay_lock_isolation(
     except OSError:
         pass
     assert len(closed_fds) == 1
+
+
+def test_reap_orphaned_preserves_live_owner_pid_and_recovers_completed_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symptom 1: never kill a task owned by another live PID, and recover valid text if owner died."""
+    t_live = web_relay_store.create_task(prompt="live", base_dir=tmp_path)
+    t_done_txt = web_relay_store.create_task(prompt="answered", base_dir=tmp_path)
+    t_empty = web_relay_store.create_task(prompt="empty", base_dir=tmp_path)
+
+    # Simulate another live process owning t_live
+    web_relay_store.update_task(t_live["task_id"], {"owner_pid": 999991}, base_dir=tmp_path)
+    # Simulate dead owner process for t_done_txt that already flushed Gemini's answer
+    web_relay_store.update_task(
+        t_done_txt["task_id"],
+        {"owner_pid": 999992, "display_text": "Gemini answered cleanly", "text": "Gemini answered cleanly"},
+        base_dir=tmp_path,
+    )
+    # Simulate dead owner process for t_empty with no answer
+    web_relay_store.update_task(t_empty["task_id"], {"owner_pid": 999993}, base_dir=tmp_path)
+
+    monkeypatch.setattr(web_relay_store, "_is_pid_alive", lambda pid: int(pid) == 999991)
+
+    reaped = web_relay_store.reap_orphaned_running_tasks(max_age_seconds=0.0, base_dir=tmp_path)
+    assert reaped == 2
+
+    live_rec = web_relay_store.load_task(t_live["task_id"], base_dir=tmp_path)
+    assert live_rec is not None and live_rec["status"] == "running"
+
+    rec_done = web_relay_store.load_task(t_done_txt["task_id"], base_dir=tmp_path)
+    assert rec_done is not None
+    assert rec_done["status"] == "completed"
+    assert rec_done["display_text"] == "Gemini answered cleanly"
+    assert rec_done.get("recovered_from_orphan") is True
+
+    rec_empty = web_relay_store.load_task(t_empty["task_id"], base_dir=tmp_path)
+    assert rec_empty is not None and rec_empty["status"] == "failed"
+
+
+def test_atomic_write_and_wait_until_terminal_tolerate_transient_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symptom 4: atomic replace retries PermissionError, and _wait_until_terminal survives transient partial JSON."""
+    from frostbyte import smart_router
+
+    target = tmp_path / "atomic.json"
+    orig_replace = web_relay_store.os.replace
+    replace_calls = {"n": 0}
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        replace_calls["n"] += 1
+        if replace_calls["n"] <= 2:
+            raise PermissionError("WinError 32 sharing violation")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(web_relay_store.os, "replace", _flaky_replace)
+    web_relay_store._atomic_write_text(target, '{"ok": true}\n')
+    assert replace_calls["n"] == 3
+    assert web_relay_store._read_json_unlocked(target) == {"ok": True}
+
+    # Transient None from load_task while task file exists on disk must not abort _wait_until_terminal
+    t = web_relay_store.create_task(prompt="poll", base_dir=tmp_path)
+    tid = t["task_id"]
+    orig_load = web_relay_store.load_task
+    load_calls = {"n": 0}
+
+    def _flaky_load(task_id: str, base_dir: Path | str | None = None) -> dict[str, Any] | None:
+        load_calls["n"] += 1
+        if load_calls["n"] == 1:
+            return None  # simulates transient half-written/locked read
+        if load_calls["n"] == 2:
+            return {"task_id": task_id, "status": "completed", "display_text": "final answer"}
+        return orig_load(task_id, base_dir=base_dir)
+
+    monkeypatch.setattr(web_relay_store, "load_task", _flaky_load)
+    res = smart_router._wait_until_terminal(tid, timeout_s=5, base_dir=tmp_path)
+    assert res is not None
+    assert res["status"] == "completed"
+    assert res["display_text"] == "final answer"

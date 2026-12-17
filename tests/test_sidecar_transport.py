@@ -254,3 +254,90 @@ def test_sidecar_falls_back_to_legacy_when_unreachable(tmp_path: Path, monkeypat
     assert called["n"] == 0  # sidecar not used when unreachable
     assert res["meta"]["transport"] == "legacy"
 
+
+def test_sidecar_death_in_health_cache_falls_back_in_same_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symptom 2: if sidecar dies inside 15s health-cache window, invalidate cache and fall back to CDP/HTTP in same turn."""
+    import time
+
+    monkeypatch.setenv("FROSTBYTE_RELAY_TRANSPORT", "sidecar")
+    web_relay_store.save_state({"logged_in": True, "sidecar_url": "http://127.0.0.1:8081"}, base_dir=tmp_path)
+    web_relay_client._SIDECAR_HEALTH_CACHE["http://127.0.0.1:8081"] = (time.time(), True)
+
+    post_calls = {"n": 0}
+    fallback_calls = {"n": 0}
+
+    def _dead_post(*_a: Any, **_k: Any) -> tuple[int, str]:
+        post_calls["n"] += 1
+        return 0, "URLError: [WinError 10061] Connection refused"
+
+    def _fallback_turn(**_k: Any) -> dict[str, Any]:
+        fallback_calls["n"] += 1
+        return {
+            "ok": True,
+            "status": "completed",
+            "meta": {"transport": "legacy"},
+            "summary": {"text": "fallback ok", "display_text": "fallback ok"},
+        }
+
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", _dead_post)
+    monkeypatch.setattr(web_relay_client, "_stream_gemini_turn_unlocked", _fallback_turn)
+
+    res = web_relay_client.stream_gemini_turn(prompt="hi", model="fast", relay_id="ws_fb", base_dir=tmp_path, timeout=20)
+    assert post_calls["n"] == 1
+    assert fallback_calls["n"] == 1
+    assert res["ok"] is True
+    assert res["meta"]["transport"] == "legacy"
+    # Health cache must now be invalidated to False
+    assert web_relay_client._SIDECAR_HEALTH_CACHE["http://127.0.0.1:8081"][1] is False
+
+
+def test_debate_pins_sidecar_session_id_across_mid_debate_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symptom 3: X-Session-Id stays pinned to debate_sidecar_session_id even if generation bumps mid-debate."""
+    from types import SimpleNamespace
+    from frostbyte import collab_blackboard, debate_engine, debate_providers
+
+    rdir = tmp_path / "wr"
+    cdir = tmp_path / "collab"
+    rdir.mkdir()
+    cdir.mkdir()
+    rid = "ws_debate_pin"
+    sid = "sess_debate_pin"
+    web_relay_store.save_relay(rid, {"conversation_id": "c_old", "generation": 2}, base_dir=rdir)
+    board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+    providers = {"web_relay": SimpleNamespace(relay_id=rid, relay_dir=rdir)}
+
+    board = debate_engine._sync_relay_chat(sid, board, providers, base_dir=cdir)
+    pinned = board.get("debate_sidecar_session_id")
+    assert pinned == f"{rid}:3"
+
+    # Simulate mid-debate rotation bumping generation to 4
+    web_relay_store.rotate_relay_session(rid, summary="mid-arc rotation", reason="turn_limit", base_dir=rdir)
+    board["plan_debate_log"] = [{"role": "reviewer", "stance": "propose"}]
+    board2 = debate_engine._sync_relay_chat(sid, board, providers, base_dir=cdir)
+    assert board2.get("debate_sidecar_session_id") == pinned
+
+    captured: list[str] = []
+
+    def _fake_start_bg(**kw: Any) -> dict[str, Any]:
+        captured.append(str(kw.get("session_id") or ""))
+        return {"task_id": "task_12345678"}
+
+    monkeypatch.setattr(web_relay_client, "start_background_turn", _fake_start_bg)
+    from frostbyte import smart_router
+
+    monkeypatch.setattr(
+        smart_router,
+        "_wait_until_terminal",
+        lambda *_a, **_k: {
+            "status": "completed",
+            "display_text": '{"schema":"fb.debate.turn.v1","actor":"web_relay","stance":"accept","summary":"ok","confidence":0.9}',
+        },
+    )
+    prov = debate_providers.WebRelayDebateProvider(relay_id=rid, relay_dir=rdir)
+    prov.run_turn("hello", actor="web_relay", packet={"session_key": sid, "board": board2})
+    assert captured == [pinned]
+
