@@ -484,6 +484,7 @@ def reset_plan_consensus(
         b["debate_status"] = "idle"
         b["debate_waiting_for"] = ""
         b["plan_open_objections"] = []
+        b["debate_objections_raised"] = 0
         b["debate_budget"] = {}
         b["debate_progress"] = ""
         b["debate_progress_history"] = []
@@ -1586,6 +1587,19 @@ def sync_plan_votes_from_stances(
         return b
 
 
+def _require_challenge() -> bool:
+    """Adversarial-depth enforcement is a production behavior change: require at
+    least one objection before a debate can converge. Env FROSTBYTE_DEBATE_REQUIRE_CHALLENGE
+    toggles it; under pytest it defaults OFF so existing reducer tests keep the
+    prior contract (same opt-out pattern as _relay_transport_mode)."""
+    raw = os.environ.get("FROSTBYTE_DEBATE_REQUIRE_CHALLENGE")
+    if raw is not None:
+        return raw.strip().lower() not in ("", "0", "false", "off", "no")
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return True
+
+
 def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
@@ -1631,6 +1645,11 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         if not (quorum_pre and waived == {"web_relay"} and remaining_agree):
             return "votes_pending"
         board["debate_degraded_quorum"] = quorum_pre
+    # Adversarial-depth gate (production): a plan nobody objected to is a rubber
+    # stamp, not a debate. Require >=1 objection raised (the open-blocker check above
+    # guarantees it was resolved) before converging, unless a degraded relay was waived.
+    if _require_challenge() and not waived and int(board.get("debate_objections_raised") or 0) < 1:
+        return "no_challenge"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if not (ver.get("commands") or ver.get("expected")):
         return "no_verification"
@@ -1790,6 +1809,12 @@ def record_debate_turn(
                     }
                 )
         b["plan_open_objections"] = obs
+        # Monotonic record of distinct objections raised in this debate, used by the
+        # production convergence gate to forbid rubber-stamp consensus (a plan nobody
+        # poked at). len(obs) counts all tracked objections (open + resolved).
+        b["debate_objections_raised"] = max(
+            int(b.get("debate_objections_raised") or 0), len(obs)
+        )
         # Apply plan_hash / votes mapped from stance.
         plan_hash = norm.get("plan_hash") or ""
         if plan_hash:

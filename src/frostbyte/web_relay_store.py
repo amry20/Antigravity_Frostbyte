@@ -668,6 +668,7 @@ def summarize_account_usage(
     return {
         "total_requests": int(usage.get("total_requests") or 0),
         "completed_requests": int(usage.get("completed_requests") or 0),
+        "skipped_requests": int(usage.get("skipped_requests") or 0),
         "failed_requests": int(usage.get("failed_requests") or 0),
         "rate_limited_count": int(usage.get("rate_limited_count") or 0),
         "input_chars": int(usage.get("input_chars") or 0),
@@ -741,6 +742,8 @@ def record_web_relay_usage(
         usage["completed_requests"] = int(usage.get("completed_requests") or 0) + 1
         if not is_rl:
             usage["rate_limited_until"] = 0.0
+    elif status == "skipped":
+        usage["skipped_requests"] = int(usage.get("skipped_requests") or 0) + 1
     else:
         usage["failed_requests"] = int(usage.get("failed_requests") or 0) + 1
     if is_rl:
@@ -762,7 +765,9 @@ def record_web_relay_usage(
     by_model = dict(usage.get("by_model") or {})
     mb = dict(by_model.get(m_bucket) or {})
     mb["requests"] = int(mb.get("requests") or 0) + 1
-    if status not in ("completed", "requires_input"):
+    if status == "skipped":
+        mb["skipped"] = int(mb.get("skipped") or 0) + 1
+    elif status not in ("completed", "requires_input"):
         mb["failed"] = int(mb.get("failed") or 0) + 1
     mb["est_tokens"] = int(mb.get("est_tokens") or 0) + est_in + est_out
     by_model[m_bucket] = mb

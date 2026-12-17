@@ -258,6 +258,22 @@ def build_default_providers(
     web_effort: str = "low",
     helper_timeout_sec: float | None = None,
 ) -> dict[str, DebateProvider]:
+    # The pre-execution debate is the quality-critical path, so honor the operator's
+    # configured MAX model/effort (set in the web UI) instead of the hardcoded floor.
+    # clamp_web_model_and_effort normalizes aliases (e.g. hydrogen-thinking -> fast/high)
+    # and maps to a real sidecar model, so this cannot produce an unknown model name.
+    try:
+        from . import web_relay_store
+
+        st = web_relay_store.load_state()
+        max_m = str(st.get("max_web_model") or "").strip()
+        max_e = str(st.get("max_web_effort") or "").strip()
+        if max_m or max_e:
+            web_model, web_effort = web_relay_store.clamp_web_model_and_effort(
+                max_m or web_model, max_e or web_effort, st
+            )
+    except Exception:
+        pass
     return {
         "web_relay": WebRelayDebateProvider(
             relay_dir=relay_dir, relay_id=relay_id, model=web_model, effort=web_effort

@@ -2561,10 +2561,6 @@ _SIDECAR_MODEL_MAP: dict[str, str] = {
 
 
 def _relay_transport_mode() -> str:
-    return (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "auto").strip().lower()
-
-
-def _relay_transport_mode() -> str:
     raw = (os.environ.get("FROSTBYTE_RELAY_TRANSPORT") or "").strip().lower()
     if raw:
         return raw

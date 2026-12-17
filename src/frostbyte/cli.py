@@ -249,6 +249,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rdoc.add_argument("--stale-lock-seconds", type=float, default=180.0, help="Seconds before a held lock is marked stale (default: 180.0)")
     p_rdoc.add_argument("--stale-task-seconds", type=float, default=900.0, help="Seconds before an orphaned running task is flagged (default: 900.0)")
 
+    p_raudit = sub.add_parser("relay-audit", help="Audit Web Relay tasks, skips vs failures, and usage (read-only)")
+    p_raudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    p_raudit.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
+    p_raudit.add_argument("--limit", type=int, default=200, help="Max recent tasks to scan (0 = all, default: 200)")
+    p_raudit.add_argument("--recent", type=int, default=10, help="Max recent skipped/failed/orphaned items to show (default: 10)")
+    p_raudit.add_argument(
+        "--stale-seconds",
+        type=float,
+        default=1800.0,
+        help="Age threshold in seconds for flagging running tasks/locks as stale (default: 1800.0)",
+    )
+    p_raudit.add_argument("--strict", action="store_true", help="Exit with code 1 if real failures or orphaned running tasks exist")
+
     p_crep = sub.add_parser("collab-report", help="Summarize health of recent collaboration sessions (read-only)")
     p_crep.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to show (default: 10)")
     p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
@@ -1217,6 +1230,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_relay_doctor_report(report) + "\n")
         return int(report.get("exit_code", 1))
+
+    if args.subcommand == "relay-audit":
+        from .relay_audit import build_relay_audit_report, format_relay_audit_report
+
+        rdir_audit: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
+        report = build_relay_audit_report(
+            base_dir=rdir_audit,
+            data_dir=cfg.data_dir,
+            limit=max(0, int(args.limit)),
+            recent=max(0, int(args.recent)),
+            stale_seconds=max(1.0, float(args.stale_seconds)),
+            strict=bool(args.strict),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_relay_audit_report(report) + "\n")
+        return int(report.get("exit_code", 0))
 
     if args.subcommand == "collab-report":
         from .collab_report import build_collab_report, format_collab_report

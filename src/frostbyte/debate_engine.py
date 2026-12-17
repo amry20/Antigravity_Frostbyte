@@ -316,6 +316,15 @@ def _select_next_actor_raw(
                     return 0.0
 
             return min(("web_relay", "helper", "main"), key=_conf)
+    # Adversarial-depth routing (production): everyone agreed but nobody ever
+    # objected -> rubber stamp. Convergence gate holds on no_challenge; send the
+    # floor back to a challenger to raise at least one grounded objection first.
+    if (
+        votes_agree
+        and collab_blackboard._require_challenge()
+        and int(board.get("debate_objections_raised") or 0) < 1
+    ):
+        return "web_relay"
     # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
@@ -344,6 +353,13 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         return (
             f"PHASE=QA: open objections [{ids}]. Address AT MOST ONE this turn (one response, fully) or raise "
             "the single most important new objection. summary <=200 chars; do NOT restate the plan."
+        )
+    if collab_blackboard._require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
+        return (
+            "PHASE=CHALLENGE: NO objection has been raised yet, so this debate cannot converge. You MUST raise "
+            "at least ONE concrete, grounded objection (severity minor|major|blocker with an evidence file:line, "
+            "or a specific what-if risk + mitigation) targeting the weakest part of the plan. Do NOT accept with "
+            "zero critique - the gate rejects a rubber stamp."
         )
     if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
         return (
