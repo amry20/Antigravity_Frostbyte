@@ -2940,6 +2940,12 @@ def _stream_gemini_turn_sidecar(
                             sidecar_manager.reload_sidecar(
                                 port=parsed_port,
                                 timeout=min(10.0, max(2.0, deadline - time.monotonic())),
+                                # Conservative: a reload restarts the sidecar (brief outage) that can
+                                # fail OTHER concurrent turns and the NEXT session's preflight. Fire at
+                                # most rarely so it is a last-resort recovery, not a routine blip.
+                                cooldown_sec=180.0,
+                                max_reloads_per_window=1,
+                                window_sec=600.0,
                             )
                             _clear_sidecar_health_cache(base_dir, eff_acct)
                         except Exception:

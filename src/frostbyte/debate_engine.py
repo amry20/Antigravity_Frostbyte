@@ -1389,13 +1389,13 @@ def _relay_preflight(
             pass
 
         res = None
-        for _attempt in range(2):
+        for _attempt in range(3):
             res = web_relay_client.stream_gemini_turn(
                 prompt="Reply with exactly one word: PONG",
                 relay_id=rid,
                 model="fast",
                 effort="low",
-                timeout=30,
+                timeout=40,
                 purpose="preflight",
                 base_dir=getattr(prov, "relay_dir", None),
             )
@@ -1409,6 +1409,10 @@ def _relay_preflight(
             ) if isinstance(res, dict) else ""
             if txt0 and "pong" in txt0.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(txt0):
                 break
+            # A single transient sidecar restart (reload/crash) must NOT permanently degrade the
+            # whole debate - back off briefly and re-probe before giving up.
+            if _attempt < 2:
+                time.sleep(4)
         summ = (res or {}).get("summary") if isinstance(res, dict) else None
         text = str(
             (res or {}).get("display_text")
