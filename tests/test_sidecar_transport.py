@@ -341,3 +341,40 @@ def test_debate_pins_sidecar_session_id_across_mid_debate_rotation(
     prov.run_turn("hello", actor="web_relay", packet={"session_key": sid, "board": board2})
     assert captured == [pinned]
 
+
+def test_sidecar_503_breaks_immediately_and_falls_back_same_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """502/503/504 from dead/unhealthy sidecar invalidates cache and falls back in 1 attempt (no retry sleep)."""
+    import time
+
+    monkeypatch.setenv("FROSTBYTE_RELAY_TRANSPORT", "sidecar")
+    web_relay_store.save_state({"logged_in": True, "sidecar_url": "http://127.0.0.1:8081"}, base_dir=tmp_path)
+    web_relay_client._SIDECAR_HEALTH_CACHE["http://127.0.0.1:8081"] = (time.time(), True)
+
+    post_calls = {"n": 0}
+    fallback_calls = {"n": 0}
+
+    def _unhealthy_post(*_a: Any, **_k: Any) -> tuple[int, str]:
+        post_calls["n"] += 1
+        return 503, "Service Unavailable"
+
+    def _fallback_turn(**_k: Any) -> dict[str, Any]:
+        fallback_calls["n"] += 1
+        return {
+            "ok": True,
+            "status": "completed",
+            "meta": {"transport": "legacy"},
+            "summary": {"text": "fallback ok", "display_text": "fallback ok"},
+        }
+
+    monkeypatch.setattr(web_relay_client, "_sidecar_post", _unhealthy_post)
+    monkeypatch.setattr(web_relay_client, "_stream_gemini_turn_unlocked", _fallback_turn)
+
+    res = web_relay_client.stream_gemini_turn(prompt="hi", timeout=30, base_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["meta"]["transport"] == "legacy"
+    assert post_calls["n"] == 1
+    assert fallback_calls["n"] == 1
+    assert web_relay_client._SIDECAR_HEALTH_CACHE["http://127.0.0.1:8081"][1] is False
+

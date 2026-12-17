@@ -2785,13 +2785,14 @@ def _wait_until_terminal(
             if rem <= 0.0:
                 break
             chunk = min(25.0, rem)
-            last = web_relay_client.wait_for_task(task_id, wait_seconds=chunk, base_dir=base_dir)
-            if last is None:
-                if none_retries < 2 and time.monotonic() < deadline:
+            res = web_relay_client.wait_for_task(task_id, wait_seconds=chunk, base_dir=base_dir)
+            if res is None:
+                if none_retries < 5 and time.monotonic() < deadline:
                     none_retries += 1
                     time.sleep(0.05)
                     continue
                 return None
+            last = res
             none_retries = 0
             st = str(last.get("status") or "")
             if st and st != "running":

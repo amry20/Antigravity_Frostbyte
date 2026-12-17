@@ -2793,8 +2793,7 @@ def _stream_gemini_turn_sidecar(
             if st == 0 or st in (502, 503, 504):
                 sidecar_unreachable = True
                 _invalidate_sidecar_health(url)
-                if st == 0:
-                    break
+                break
         if attempt + 1 < attempts and time.monotonic() + 2.0 < deadline:
             time.sleep(min(4.0, 2.0 ** attempt))
 
@@ -2928,6 +2927,7 @@ def stream_gemini_turn(
                 lock_ctx.__enter__()
                 entered = True
                 deadline = time.monotonic() + max(15.0, float(timeout))
+                fallback_cdp = should_precheck_cdp
                 if _use_sidecar:
                     sidecar_res = _stream_gemini_turn_sidecar(
                         prompt=prompt,
@@ -2951,7 +2951,24 @@ def stream_gemini_turn(
                     ):
                         # Sidecar died inside the 15s health-cache window: fall back
                         # to the legacy CDP/HTTP transport within this same turn.
-                        pass
+                        fallback_cdp = (
+                            cookie_str is None
+                            and state is None
+                            and not allow_unauth
+                            and (not os.environ.get("PYTEST_CURRENT_TEST") or _force_cdp_check)
+                        )
+                        if fallback_cdp:
+                            eff_acct_fb = (
+                                web_relay_store.validate_account_id(account_id)
+                                if account_id
+                                else web_relay_store.get_active_account_id(base_dir)
+                            )
+                            _maybe_precheck_cdp_with_backoff(
+                                account_id=eff_acct_fb,
+                                base_dir=base_dir,
+                                max_uses=cdp_max_uses,
+                                timeout=max(5, int(deadline - time.monotonic())),
+                            )
                     else:
                         return sidecar_res
                 return _stream_gemini_turn_unlocked(
@@ -2978,8 +2995,8 @@ def stream_gemini_turn(
                     cdp_max_uses=cdp_max_uses,
                     _allow_canned_fallback=_allow_canned_fallback,
                     _force_cdp_check=_force_cdp_check,
-                    _pre_cdp_checked=should_precheck_cdp,
-                    _allow_cdp_recovery=should_precheck_cdp,
+                    _pre_cdp_checked=fallback_cdp,
+                    _allow_cdp_recovery=fallback_cdp,
                     _deadline=deadline,
                 )
             finally:
@@ -4139,17 +4156,33 @@ def wait_for_task(
     raw_mode = bool(getattr(_RAW_WORKER_POLL, "active", False))
     deadline = time.monotonic() + max(0.0, min(float(wait_seconds), 60.0))
     none_retries = 0
+    tpath: Path | None = None
+    try:
+        tpath = web_relay_store.tasks_dir_path(base_dir) / f"{web_relay_store.validate_task_id(task_id)}.json"
+    except Exception:
+        tpath = None
+    last_stat: tuple[int, int] | None = None
+    last_task: dict[str, Any] | None = None
     while True:
-        task = web_relay_store.load_task(task_id, base_dir=base_dir)
-        if task is None:
+        cur_stat: tuple[int, int] | None = None
+        if tpath is not None:
             try:
-                tpath = web_relay_store.tasks_dir_path(base_dir) / f"{web_relay_store.validate_task_id(task_id)}.json"
-                if tpath.is_file() and none_retries < 3 and time.monotonic() < deadline:
-                    none_retries += 1
-                    time.sleep(0.05)
-                    continue
-            except Exception:
-                pass
+                st = tpath.stat()
+                cur_stat = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                cur_stat = None
+        if last_task is not None and cur_stat is not None and cur_stat == last_stat:
+            task = last_task
+        else:
+            task = web_relay_store.load_task(task_id, base_dir=base_dir)
+            if task is not None:
+                last_stat = cur_stat
+                last_task = task
+        if task is None:
+            if tpath is not None and tpath.is_file() and none_retries < 10 and time.monotonic() < deadline:
+                none_retries += 1
+                time.sleep(0.05)
+                continue
             return None
         none_retries = 0
         task_status = str(task.get("status") or "")

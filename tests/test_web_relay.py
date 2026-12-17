@@ -2756,3 +2756,41 @@ def test_atomic_write_and_wait_until_terminal_tolerate_transient_errors(
     assert res is not None
     assert res["status"] == "completed"
     assert res["display_text"] == "final answer"
+
+
+def test_wait_for_task_skips_redundant_reads_and_survives_partial_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Target 3: unchanged stat skips redundant load_task; >3 half-written JSON reads do not abort."""
+    from frostbyte import smart_router
+
+    t = web_relay_store.create_task(prompt="stat-cache", base_dir=tmp_path)
+    tid = t["task_id"]
+    orig_load = web_relay_store.load_task
+    load_calls = {"n": 0}
+
+    def _counting_load(task_id: str, base_dir: Path | str | None = None) -> dict[str, Any] | None:
+        load_calls["n"] += 1
+        return orig_load(task_id, base_dir=base_dir)
+
+    monkeypatch.setattr(web_relay_store, "load_task", _counting_load)
+    polled = web_relay_client.wait_for_task(tid, wait_seconds=0.45, base_dir=tmp_path)
+    assert polled is not None and polled["status"] == "running"
+    assert load_calls["n"] == 1
+
+    # Simulate 5 consecutive half-written JSON reads before completion
+    tpath = web_relay_store.tasks_dir_path(tmp_path) / f"{tid}.json"
+    tpath.write_text('{"task_id":', encoding="utf-8")
+    partial_calls = {"n": 0}
+
+    def _partial_then_done(task_id: str, base_dir: Path | str | None = None) -> dict[str, Any] | None:
+        partial_calls["n"] += 1
+        if partial_calls["n"] <= 5:
+            return None
+        return {"task_id": task_id, "status": "completed", "display_text": "ok"}
+
+    monkeypatch.setattr(web_relay_store, "load_task", _partial_then_done)
+    res = smart_router._wait_until_terminal(tid, timeout_s=5, base_dir=tmp_path)
+    assert res is not None
+    assert res["status"] == "completed"
+    assert res["display_text"] == "ok"

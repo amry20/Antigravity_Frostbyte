@@ -1204,6 +1204,45 @@ def _mark_relay_ctx(session_key: str, board: dict[str, Any], *, base_dir: Path |
         return board
 
 
+_SLICE_RANGE_RE = re.compile(r"^(.+?):[lL]?(\d+)\s*-\s*[lL]?(\d+)$")
+
+
+def _parse_slice_range(ref: str) -> tuple[str, int, int] | None:
+    s = str(ref or "").replace("\\", "/").strip()
+    m = _SLICE_RANGE_RE.match(s)
+    if not m:
+        return None
+    try:
+        a, b = int(m.group(2)), int(m.group(3))
+    except ValueError:
+        return None
+    if a <= 0 or b < a:
+        return None
+    return m.group(1).strip().lstrip("./"), a, b
+
+
+def _norm_slice_ref(ref: str) -> str:
+    return str(ref or "").replace("\\", "/").strip().lstrip("./")
+
+
+def _range_covered(req_ref: str, delivered_refs: list[str]) -> bool:
+    req_norm = _norm_slice_ref(req_ref)
+    if not req_norm:
+        return False
+    req_rng = _parse_slice_range(req_norm)
+    for d in delivered_refs:
+        d_norm = _norm_slice_ref(d)
+        if not d_norm:
+            continue
+        if req_norm == d_norm:
+            return True
+        if req_rng is not None:
+            d_rng = _parse_slice_range(d_norm)
+            if d_rng is not None and d_rng[0] == req_rng[0] and d_rng[1] <= req_rng[1] and req_rng[2] <= d_rng[2]:
+                return True
+    return False
+
+
 def step_debate(
     session_key: str,
     *,
@@ -1285,7 +1324,18 @@ def step_debate(
         # is recorded as-is and the scheduler routes local verification to
         # Helper (capability-aware fallback).
         ctx_hops = 0
-        seen_ctx: set[str] = set()
+        ctx_budget_init = dict(board.get("debate_context_budget") or {})
+        delivered_refs: list[str] = []
+        for _r in list(ctx_budget_init.get("delivered_refs") or []):
+            _rs = _norm_slice_ref(str(_r or ""))
+            if _rs and _rs not in delivered_refs:
+                delivered_refs.append(_rs)
+        for _sl in list(board.get("debate_shared_slices") or []):
+            if isinstance(_sl, dict):
+                _rs = _norm_slice_ref(str(_sl.get("ref") or ""))
+                if _rs and _rs not in delivered_refs:
+                    delivered_refs.append(_rs)
+        seen_ctx: set[str] = set(delivered_refs)
         seen_reqs: set[str] = set()
         while (
             chosen == "web_relay"
@@ -1307,13 +1357,16 @@ def step_debate(
             ctx_budget = dict(board.get("debate_context_budget") or {})
             used_chars = int(ctx_budget.get("chars_used") or 0)
             used_slices = int(ctx_budget.get("slices_used") or 0)
+            rem_chars = int(cfg.context_max_chars) - used_chars
+            rem_slices = int(cfg.context_max_slices) - used_slices
             if (
                 workspace is None
                 or not workspace.is_dir()
-                or used_chars >= int(cfg.context_max_chars)
-                or used_slices >= int(cfg.context_max_slices)
+                or rem_chars <= 0
+                or rem_slices <= 0
             ):
                 break
+            hop_cap = min(12288, rem_chars)
             from . import smart_router
 
             # Sensitive-module policy: auth/relay files return structure only.
@@ -1326,7 +1379,7 @@ def step_debate(
                     blk = _fulfill_special_target(session_key, board, workspace, _tgt, base_dir=base_dir)
                     if blk:
                         special_blocks.append(blk)
-                else:
+                elif not _range_covered(_tgt, delivered_refs):
                     file_lines.append(ln)
             _lines = file_lines
             sens_lines = [ln for ln in _lines if _sensitive_outline_enabled() and _SENSITIVE_OUTLINE_RE.search(ln)] if _lines else []
@@ -1342,9 +1395,9 @@ def step_debate(
                     cwd=workspace,
                     purpose="plan",
                     seen_ctx=seen_ctx,
-                    max_files=max(1, min(3, int(cfg.context_max_slices) - used_slices)),
-                    max_file_bytes=8192,
-                    max_total_bytes=max(512, min(12288, int(cfg.context_max_chars) - used_chars)),
+                    max_files=max(1, min(3, rem_slices)),
+                    max_file_bytes=min(8192, hop_cap),
+                    max_total_bytes=hop_cap,
                 )
                 seen_ctx.update(eff_hints)
                 seen_ctx.update(files_added)
@@ -1357,12 +1410,14 @@ def step_debate(
                 )
                 if x
             )
-            # Hard per-hop cap: the legacy branch may raise its own minimum to
-            # ~24KB; the debate context budget must hold (u19: one hop shipped
-            # 21.9k chars, blowing the 24k per-debate cap in a single delivery).
-            _hop_cap = min(12288, max(512, int(cfg.context_max_chars) - used_chars))
-            if len(combined) > _hop_cap:
-                combined = combined[:_hop_cap] + "\n[truncated - request a narrower range if needed]"
+            # Hard per-hop cap: strictly respect remaining per-debate budget
+            # including any truncation notice so a single hop never overshoots.
+            if len(combined) > hop_cap:
+                trunc_note = "\n[truncated - request a narrower range if needed]"
+                if hop_cap > len(trunc_note):
+                    combined = combined[: hop_cap - len(trunc_note)] + trunc_note
+                else:
+                    combined = combined[:hop_cap]
             if not combined:
                 break
             ctx_block = combined
@@ -1371,6 +1426,15 @@ def step_debate(
             board = collab_blackboard.record_debate_turn(session_key, req_turn, base_dir=base_dir)
             ctx_budget["chars_used"] = used_chars + len(ctx_block)
             ctx_budget["slices_used"] = used_slices + max(1, len(files_added))
+            for _dr in [*eff_hints, *files_added]:
+                _drs = _norm_slice_ref(str(_dr or ""))
+                if _drs and _drs not in delivered_refs:
+                    delivered_refs.append(_drs)
+            first_ref = str(req_text.splitlines()[0].replace("NEEDS_CONTEXT:", "").strip())[:120]
+            _frs = _norm_slice_ref(first_ref)
+            if _frs and _frs not in delivered_refs and not re.match(r"(?i)^(GLOB|GIT|LEDGER|BOARD|PYTEST):", _frs):
+                delivered_refs.append(_frs)
+            ctx_budget["delivered_refs"] = delivered_refs[-48:]
             # Shared ground truth: every actor's Debate Packet now carries the
             # fetched slices, so others verify instead of re-requesting.
             shared = [

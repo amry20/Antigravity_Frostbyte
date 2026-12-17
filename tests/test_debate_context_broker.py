@@ -180,6 +180,35 @@ class BrokerBudgetTests(BrokerTestBase):
         # need_context recorded; no infinite ping-pong.
         self.assertEqual(prov.calls, 2)
 
+    def test_hard_cap_per_hop_respects_remaining_budget_strictly(self) -> None:
+        (self.ws / "big.py").write_text(
+            "\n".join(f"line_{i:03d}_" + ("x" * 40) for i in range(60)),
+            encoding="utf-8",
+        )
+        cb.update_blackboard(
+            self.sid,
+            {"debate_context_budget": {"chars_used": 950, "slices_used": 0}},
+            base_dir=self.cdir,
+        )
+        cfg = debate_engine.DebateConfig(context_max_chars=1200, context_max_slices=6, context_max_hops=3)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: big.py:1-50"), _turn("web_relay", "propose")])
+        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, config=cfg, base_dir=self.cdir)
+        budget = board.get("debate_context_budget") or {}
+        self.assertLessEqual(int(budget.get("chars_used") or 0), 1200)
+        self.assertEqual(prov.calls, 2)
+
+    def test_cross_turn_subrange_dedup_preserves_shared_grounding(self) -> None:
+        prov1 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-20"), _turn("web_relay", "propose")])
+        board1 = debate_engine.step_debate(self.sid, providers={"web_relay": prov1}, base_dir=self.cdir)
+        self.assertEqual(prov1.calls, 2)
+        self.assertTrue(board1.get("debate_shared_slices"))
+        # Next step_debate call requesting a sub-range a.py:5-15 must not refetch.
+        prov2 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:5-15"), _turn("web_relay", "accept")])
+        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov2}, base_dir=self.cdir)
+        self.assertEqual(prov2.calls, 1)
+        refs = [s.get("ref") for s in (board2.get("debate_shared_slices") or []) if isinstance(s, dict)]
+        self.assertIn("a.py:1-20", refs)
+
 
 class SchedulerAndPromptTests(BrokerTestBase):
     def test_need_context_last_entry_routes_helper_or_main(self) -> None:
