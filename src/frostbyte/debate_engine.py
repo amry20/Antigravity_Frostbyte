@@ -344,6 +344,27 @@ def _select_next_actor_raw(
         and int(board.get("debate_objections_raised") or 0) < 1
     ):
         return "web_relay"
+    # Evolution routing (production): objections raised but the plan was never REVISED
+    # -> convergence holds on no_evolution. Send the floor back to the last PROPOSER to
+    # fold the critique into a revised plan, so the debate actually develops ideas.
+    if (
+        votes_agree
+        and collab_blackboard._require_evolution()
+        and int(board.get("debate_objections_raised") or 0) >= 1
+        and int(board.get("debate_revise_count") or 0) < 1
+    ):
+        _last_prop = ""
+        for item in reversed(board.get("plan_debate_log") or []):
+            if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
+                _last_prop = str(item.get("actor") or item.get("role") or "").strip().lower()
+                if _last_prop == "reviewer":
+                    _last_prop = "web_relay"
+                break
+        if _last_prop in ("web_relay", "helper", "main"):
+            if _last_prop == "helper" and not helper_avail:
+                return "web_relay"
+            return _last_prop
+        return "web_relay"
     # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
@@ -379,6 +400,16 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
             "at least ONE concrete, grounded objection (severity minor|major|blocker with an evidence file:line, "
             "or a specific what-if risk + mitigation) targeting the weakest part of the plan. Do NOT accept with "
             "zero critique - the gate rejects a rubber stamp."
+        )
+    if (
+        collab_blackboard._require_evolution()
+        and int(board.get("debate_objections_raised") or 0) >= 1
+        and int(board.get("debate_revise_count") or 0) < 1
+    ):
+        return (
+            "PHASE=EVOLVE: objections were raised but the plan has NOT been revised. Emit a `revise` turn that "
+            "folds the resolved critique into the plan (updated contract/proposed_changes/what_if_risks), not a "
+            "bare accept - the gate blocks convergence until the plan actually evolves."
         )
     if not [c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]:
         return (

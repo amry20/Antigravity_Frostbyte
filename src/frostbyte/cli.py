@@ -503,6 +503,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cacherep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    p_cacheaudit = sub.add_parser(
+        "cache-audit",
+        help="Audit persisted Layer-1 CommandCache entries, savings, TTL status, and categories (read-only)",
+    )
+    p_cacheaudit.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override FrostByte data directory (default: config data_dir)",
+    )
+    p_cacheaudit.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum categories/entries to include (default: 20)",
+    )
+    p_cacheaudit.add_argument(
+        "--category",
+        default=None,
+        help="Filter entries/categories by command category (e.g. git, search, filesystem, read, lookup, version, other)",
+    )
+    p_cacheaudit.add_argument(
+        "--ttl",
+        "--ttl-seconds",
+        dest="ttl_seconds",
+        type=int,
+        default=None,
+        help="Override cache TTL in seconds (default: config cache_ttl_seconds)",
+    )
+    p_cacheaudit.add_argument(
+        "--stale-threshold",
+        type=int,
+        default=0,
+        help="Maximum expired entries allowed before exiting with code 1 (default: 0)",
+    )
+    p_cacheaudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+
     p_snaprep = sub.add_parser(
         "snapshot-report",
         help="Summarize persisted repo-map snapshots, age, size, entries/diff, and staleness (read-only)",
@@ -1612,6 +1648,36 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_cache_report(report) + "\n")
+        return int(report.get("exit_code", 0))
+
+    if args.subcommand == "cache-audit":
+        from .cache_audit import build_cache_audit, format_cache_audit
+
+        if int(args.limit) <= 0:
+            sys.stderr.write("error: --limit must be >= 1\n")
+            return 2
+        if args.ttl_seconds is not None and int(args.ttl_seconds) < 0:
+            sys.stderr.write("error: --ttl must be >= 0\n")
+            return 2
+        if int(args.stale_threshold) < 0:
+            sys.stderr.write("error: --stale-threshold must be >= 0\n")
+            return 2
+        if args.category is not None and not str(args.category).strip():
+            sys.stderr.write("error: --category must be non-empty\n")
+            return 2
+        ddir_override = Path(args.data_dir).expanduser() if args.data_dir else None
+        report = build_cache_audit(
+            data_dir=ddir_override,
+            cfg=cfg,
+            limit=int(args.limit),
+            category=args.category,
+            ttl_seconds=int(args.ttl_seconds) if args.ttl_seconds is not None else None,
+            stale_threshold=int(args.stale_threshold),
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        else:
+            sys.stdout.write(format_cache_audit(report) + "\n")
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "snapshot-report":

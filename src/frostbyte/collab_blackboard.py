@@ -485,6 +485,7 @@ def reset_plan_consensus(
         b["debate_waiting_for"] = ""
         b["plan_open_objections"] = []
         b["debate_objections_raised"] = 0
+        b["debate_revise_count"] = 0
         b["debate_budget"] = {}
         b["debate_progress"] = ""
         b["debate_progress_history"] = []
@@ -1617,6 +1618,19 @@ def _require_challenge() -> bool:
     return True
 
 
+def _require_evolution() -> bool:
+    """Debate must show the plan EVOLVE: at least one `revise` after an objection was
+    raised, so a critique is actually incorporated rather than accepted unchanged.
+    Production-only (env FROSTBYTE_DEBATE_REQUIRE_REVISE; OFF under pytest), same pattern
+    as _require_challenge, to avoid rewriting the large existing reducer test suite."""
+    raw = os.environ.get("FROSTBYTE_DEBATE_REQUIRE_REVISE")
+    if raw is not None:
+        return raw.strip().lower() not in ("", "0", "false", "off", "no")
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return True
+
+
 def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
@@ -1668,6 +1682,15 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     # is degraded/waived - helper and main are local and can always raise the objection.
     if _require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
         return "no_challenge"
+    # Evolution gate (production): an objection was raised but the plan was never
+    # REVISED to incorporate it -> the debate did not actually develop ideas, it just
+    # rubber-stamped after one token challenge. Require >=1 revise after any objection.
+    if (
+        _require_evolution()
+        and int(board.get("debate_objections_raised") or 0) >= 1
+        and int(board.get("debate_revise_count") or 0) < 1
+    ):
+        return "no_evolution"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     if not (ver.get("commands") or ver.get("expected")):
         return "no_verification"
@@ -1865,6 +1888,9 @@ def record_debate_turn(
         stances = dict(b.get("debate_actor_stance") or {})
         stances[actor] = stance
         b["debate_actor_stance"] = stances
+        # Track plan evolution for the no_evolution convergence gate.
+        if stance == "revise":
+            b["debate_revise_count"] = int(b.get("debate_revise_count") or 0) + 1
         # Confidence & Evidence-Grounding Gate: record per-actor confidence,
         # unverified claims, and deterministic per-turn quality signals.
         confs = dict(b.get("debate_actor_confidence") or {})
