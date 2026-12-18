@@ -172,6 +172,14 @@ def select_next_actor(
 ) -> str:
     """Pick the next actor; degrade to local actors while the relay is failing."""
     choice = _select_next_actor_raw(board, available_actors=available_actors)
+    if (
+        choice == "web_relay"
+        and collab_blackboard.plan_author(board) == "main"
+        and int(board.get("debate_challenge_rounds") or 0) >= collab_blackboard.max_challenge_rounds()
+    ):
+        # Bounded challenger: its window/budget is spent; the executor proceeds
+        # with the dissent recorded instead of looping remote rounds forever.
+        return "main"
     if choice == "web_relay":
         helper_avail = available_actors is None or ("helper" in available_actors)
         log = list(board.get("plan_debate_log") or [])
@@ -214,9 +222,10 @@ def _select_next_actor_raw(
     plan_cons = str(board.get("plan_consensus") or "none")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     helper_avail = available_actors is None or ("helper" in available_actors)
-    # No proposal yet → Web Relay proposer.
+    # No plan of record → the Main IDE proposes. It is the only actor with live
+    # workspace truth; remote/helper actors may only challenge what it authored.
     if not log and plan_cons in ("none", ""):
-        return "web_relay"
+        return "main"
     # No propose/revise ever recorded and no real plan_hash → still waiting for
     # the proposer. Never let helper/main spin on verification without a plan
     # (e.g. when earlier proposer turns were rejected by validation). Skipped for
@@ -237,7 +246,7 @@ def _select_next_actor_raw(
         and not votes_agree_now
         and str(board.get("plan_hash") or "").strip() in ("", "n/a")
     ):
-        return "web_relay"
+        return "main"
     # Open blocker/major objections -> route to the actor that needs to respond/revise.
     open_blockers = _open_blockers(board)
     if open_blockers:
@@ -788,10 +797,24 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     repo_map = str(board.get("debate_repo_map") or "").strip()
     if actor == "web_relay":
         open_blockers = _open_blockers(board)
+        executor_owns_plan = collab_blackboard.plan_author(board) == "main"
         has_proposal = any(
             isinstance(x, dict) and str(x.get("stance") or "") in ("propose", "revise") for x in log
         )
-        if not has_proposal:
+        if executor_owns_plan:
+            # Flow inversion: the executor authored the plan. The remote actor is a
+            # BOUNDED CHALLENGER - it may object, ask for slices, or accept; it never
+            # rewrites the plan of record (its proposals are advisory suggestions).
+            web_role_line = (
+                "You are the Web Relay CHALLENGER. The Main IDE (executor) authored the plan of record and has full "
+                "repo access; you do NOT. Attack it: find a concrete failure mode, unstated assumption, or missing test "
+                "and raise it via objections[] with evidence_ref file:line you actually saw, or emit stance='accept' if "
+                "it holds. Do NOT emit proposed_changes as a replacement plan - if you believe something must change, put "
+                "it in requested_change on an objection. Every blocker/major MUST name the change (requested_change) and "
+                "a falsifiable check where possible; a runtime claim the executor cannot prove stays open until it runs "
+                "something or explicitly accepts the risk. 'counter'/'reject' with no grounded objection is noise."
+            )
+        elif not has_proposal:
             # Role must not flip while the actor is still gathering context:
             # until a proposal EXISTS on the board this turn is PROPOSER work
             # (u18: need_context hops were being answered with a CHALLENGER

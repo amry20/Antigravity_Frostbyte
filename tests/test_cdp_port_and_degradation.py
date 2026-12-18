@@ -199,7 +199,7 @@ class RelayPreflightTests(unittest.TestCase):
             "plan_consensus": "none",
             "debate_preflight": "failed",
         }
-        self.assertEqual(debate_engine.select_next_actor(board), "helper")
+        self.assertEqual(debate_engine.select_next_actor(board), "main")
         board["plan_debate_log"] = [{"role": "helper", "stance": "propose", "note": "p"}]
         self.assertEqual(debate_engine.select_next_actor(board), "main")
 

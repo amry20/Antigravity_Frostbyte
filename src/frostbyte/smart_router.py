@@ -2290,6 +2290,10 @@ def run_mid_task_helper_check(
         model=DEFAULT_HELPER_ROUTER_MODEL,
         text=adv_txt,
         ttl_sec=180.0,
+        # Pull-only: the mid-task flash-lite verdict is stored on the board with the
+        # same content and TTL, but the hook never injects it into the executor's
+        # context. The agent reads it on demand: `frostbyte advisory --sid <sid>`.
+        pull_only=True,
         base_dir=collab_dir,
     )
     collab_blackboard.update_blackboard(

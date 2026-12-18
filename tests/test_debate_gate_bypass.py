@@ -172,7 +172,7 @@ class DebateLoopChallengerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_loop_runs_propose_challenger_helper_before_waiting_main(self) -> None:
+    def test_loop_parks_waiting_main_until_executor_proposes(self) -> None:
         cb.update_blackboard(self.sid, {"goal_summary": "test goal"}, base_dir=self.cdir)
         wr = _FakeProvider(
             [
@@ -191,11 +191,13 @@ class DebateLoopChallengerTests(unittest.TestCase):
             base_dir=self.cdir,
         )
         self.assertEqual(board["debate_status"], "waiting_main")
-        self.assertEqual(wr.calls, 2, "Web Relay must get proposer AND challenger turns")
-        self.assertEqual(helper.calls, 1)
+        # Flow inversion: no remote actor authors the plan. The loop parks on the
+        # executor and burns zero provider calls until it proposes.
+        self.assertEqual(wr.calls, 0, "Web Relay must not author the plan of record")
+        self.assertEqual(helper.calls, 0)
         tpath = self.cdir / "debate" / f"{self.sid}.jsonl"
-        lines = [ln for ln in tpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 3)
+        lines = [ln for ln in tpath.read_text(encoding="utf-8").splitlines() if ln.strip()] if tpath.exists() else []
+        self.assertEqual(len(lines), 0)
 
 
 class StaleReviewerRevoteTests(unittest.TestCase):

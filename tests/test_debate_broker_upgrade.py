@@ -203,6 +203,7 @@ class SharedSlicesTests(unittest.TestCase):
         res = debate_engine.step_debate(
             self.sid,
             providers={"web_relay": fake},
+            actor="web_relay",
             base_dir=self.cdir,
         )
         b2 = cb.load_blackboard(self.sid, base_dir=self.cdir)

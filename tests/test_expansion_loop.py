@@ -141,6 +141,135 @@ class ProposalFilterTests(unittest.TestCase):
             self.assertEqual(b3["expansion_state"], "done")
             self.assertIn("Deferred", b3["expansion_report"])
 
+    def test_count_round_false_does_not_consume_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "prop6"
+            self._board(cdir, sid)
+            b = cb.record_expansion_proposals(
+                sid, {"proposals": [{"title": "CIE idea", "why": "w", "files": ["src/a.py"]}]},
+                base_dir=cdir, count_round=False,
+            )
+            # queued for build, but the one-shot expansion budget is untouched
+            self.assertEqual(b["expansion_state"], "queued")
+            self.assertEqual(int(b.get("expansion_round") or 0), 0)
+            self.assertEqual(int((b.get("expansion_budget") or {}).get("calls") or 0), 0)
+            self.assertEqual([q["title"] for q in b["expansion_queue"]], ["CIE idea"])
+
+    def test_drain_pops_queued_items_serially(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "prop7"
+            cb.update_blackboard(
+                sid,
+                {
+                    "expansion_state": "queued",
+                    "expansion_queue": [
+                        {"title": "one", "why": "", "files": ["src/a.py"], "status": "approved"},
+                        {"title": "two", "why": "", "files": ["src/b.py"], "status": "approved"},
+                    ],
+                },
+                base_dir=cdir,
+            )
+            b = cb.drain_next_expansion_to_active(sid, base_dir=cdir)
+            self.assertEqual(b["expansion_active"]["title"], "one")  # first approved promoted
+            self.assertEqual(b["expansion_state"], "proposed")
+            # clear active (as if built) then drain again -> second item
+            cb.update_blackboard(sid, {"expansion_active": None, "expansion_state": "queued"}, base_dir=cdir)
+            b2 = cb.drain_next_expansion_to_active(sid, base_dir=cdir)
+            self.assertEqual(b2["expansion_active"]["title"], "two")
+            # no approved left -> drain is a no-op, active stays 'two'
+            b3 = cb.drain_next_expansion_to_active(sid, base_dir=cdir)
+            self.assertEqual(b3["expansion_active"]["title"], "two")
+
+    def test_drain_respects_existing_active_and_stop_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "prop8"
+            # active already set -> drain must not steal the slot
+            cb.update_blackboard(
+                sid,
+                {
+                    "expansion_state": "proposed",
+                    "expansion_active": {"title": "current", "why": "", "files": ["src/c.py"]},
+                    "expansion_queue": [{"title": "next", "why": "", "files": ["src/d.py"], "status": "approved"}],
+                },
+                base_dir=cdir,
+            )
+            b = cb.drain_next_expansion_to_active(sid, base_dir=cdir)
+            self.assertEqual(b["expansion_active"]["title"], "current")
+            # stop reason (round >= max_rounds) -> drain is blocked even with no active
+            cb.update_blackboard(
+                sid,
+                {
+                    "expansion_state": "queued",
+                    "expansion_active": None,
+                    "expansion_round": 99,
+                    "expansion_queue": [{"title": "after", "why": "", "files": ["src/e.py"], "status": "approved"}],
+                },
+                base_dir=cdir,
+            )
+            b2 = cb.drain_next_expansion_to_active(sid, base_dir=cdir)
+            self.assertIsNone(b2.get("expansion_active"))
+
+
+class CieBuildTriggerTests(unittest.TestCase):
+    def test_next_cie_build_note_requires_pending_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "cie1"
+            cb.update_blackboard(
+                sid,
+                {"expansion_state": "queued", "expansion_queue": [{"title": "x", "why": "", "files": ["src/a.py"], "status": "approved"}]},
+                base_dir=cdir,
+            )
+            # cie_build_pending not set -> no injection (never pre-empts the normal arm)
+            self.assertEqual(cb.next_cie_build_note(sid, base_dir=cdir), "")
+
+    def test_next_cie_build_note_drains_and_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "cie2"
+            cb.update_blackboard(
+                sid,
+                {
+                    "cie_build_pending": True,
+                    "expansion_state": "queued",
+                    "expansion_queue": [{"title": "Wire retry guard", "why": "hardening", "files": ["src/frostbyte/a.py"], "status": "approved"}],
+                },
+                base_dir=cdir,
+            )
+            note = cb.next_cie_build_note(sid, base_dir=cdir)
+            self.assertIn("FrostByte CIE - build now", note)
+            self.assertIn("Wire retry guard", note)
+            b = cb.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b["expansion_active"]["title"], "Wire retry guard")  # promoted to active
+
+    def test_next_cie_build_note_self_clears_when_queue_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "cie3"
+            cb.update_blackboard(sid, {"cie_build_pending": True, "expansion_state": "queued", "expansion_queue": []}, base_dir=cdir)
+            self.assertEqual(cb.next_cie_build_note(sid, base_dir=cdir), "")
+            self.assertFalse(cb.load_blackboard(sid, base_dir=cdir).get("cie_build_pending"))
+
+    def test_next_cie_build_note_honors_stop_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "cie4"
+            cb.update_blackboard(
+                sid,
+                {
+                    "cie_build_pending": True,
+                    "expansion_state": "queued",
+                    "expansion_round": 99,
+                    "expansion_queue": [{"title": "late", "why": "", "files": ["src/a.py"], "status": "approved"}],
+                },
+                base_dir=cdir,
+            )
+            self.assertEqual(cb.next_cie_build_note(sid, base_dir=cdir), "")
+            self.assertFalse(cb.load_blackboard(sid, base_dir=cdir).get("cie_build_pending"))
+
 
 class MidCheckScopeTests(unittest.TestCase):
     def test_sanctioned_scope_line_present(self) -> None:
@@ -215,7 +344,7 @@ class HopCapTests(unittest.TestCase):
             board0 = cb.load_blackboard(sid, base_dir=cdir)
             board0 = de._maybe_prefetch_goal_context(sid, board0, de.DebateConfig(), base_dir=cdir)
             cb.update_blackboard(sid, {"debate_ctx_marker": {}}, base_dir=cdir)
-            de.step_debate(sid, providers={"web_relay": FakeWeb()}, config=de.DebateConfig(), base_dir=cdir)
+            de.step_debate(sid, providers={"web_relay": FakeWeb()}, config=de.DebateConfig(), actor="web_relay", base_dir=cdir)
             self.assertGreaterEqual(len(prompts), 2)
             self.assertLessEqual(len(prompts[1]), 13500)  # hop cap + header/shape
             self.assertIn("truncated", prompts[1])

@@ -80,6 +80,18 @@ class BrokerTestBase(unittest.TestCase):
             {"goal_summary": "test goal", "workspace_cwd": str(self.ws)},
             base_dir=self.cdir,
         )
+        # Flow inversion: the executor authors the plan of record first, then remote
+        # actors run as challengers (these tests exercise the relay's broker turns).
+        cb.record_plan_vote(
+            self.sid,
+            executor_vote="agree",
+            actor_role="executor",
+            stance="propose",
+            plan_hash="seed-plan",
+            debate_note="seed: executor plan",
+            reasoning=["seed plan"],
+            base_dir=self.cdir,
+        )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -105,7 +117,8 @@ class BrokerFulfillmentTests(BrokerTestBase):
         budget = board.get("debate_context_budget") or {}
         self.assertGreater(int(budget.get("chars_used") or 0), 0)
         self.assertGreaterEqual(int(budget.get("slices_used") or 0), 1)
-        self.assertEqual(board.get("plan_hash"), "h1")
+        # A challenger proposal must NOT hijack the executor's plan of record.
+        self.assertEqual(board.get("plan_hash"), "seed-plan")
 
     def test_secrets_redacted_before_relay(self) -> None:
         (self.ws / "a.py").write_text(

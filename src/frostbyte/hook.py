@@ -603,8 +603,74 @@ def _count_consecutive_cmd_failures(
     return consecutive
 
 
+def _sync_verification_execution(sid: str, cdir: Any, board: dict[str, Any]) -> None:
+    """Promote the plan's verification command from *declared* to *executed*.
+
+    Reads the local command ledger for a successful run of the plan's --verify
+    command in this session and records it on the board. Quality floor: an
+    executor-authored plan may not converge on text alone, and this is the only
+    place that can see execution evidence without asking the model to self-report.
+    """
+    try:
+        from . import collab_blackboard
+
+        ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
+        cmds = [str(c).strip() for c in (ver.get("commands") or []) if str(c).strip()]
+        if not cmds or ver.get("executed_at"):
+            return
+        if collab_blackboard.plan_author(board) != "main":
+            return
+        now = time.time()
+        if now - float(ver.get("probe_at") or 0.0) < 10.0:
+            return
+        lpath = Config.from_env().ledger_path
+        hits = 0
+        match: dict[str, Any] | None = None
+        if lpath.is_file():
+            try:
+                lines = lpath.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
+            except OSError:
+                lines = []
+            for ln in reversed(lines):
+                try:
+                    ent = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if str(ent.get("session_id") or "") != sid:
+                    continue
+                try:
+                    if int(ent.get("exit_code")) != 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                cmd_norm = " ".join(str(ent.get("cmd") or "").split()).lower()
+                if not cmd_norm:
+                    continue
+                if any(
+                    " ".join(c.split()).lower() in cmd_norm or cmd_norm in " ".join(c.split()).lower()
+                    for c in cmds
+                ):
+                    match = ent
+                    break
+                hits += 1
+        patch = dict(ver)
+        patch["probe_at"] = now
+        if match is not None:
+            patch["executed_at"] = str(match.get("ts") or "")
+            patch["executed_exit_code"] = 0
+            patch["executed_cmd"] = str(match.get("cmd") or "")[:300]
+        collab_blackboard.update_blackboard(sid, {"debate_verification": patch}, base_dir=cdir)
+    except Exception:
+        pass
+
+
 def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
-    """Block file mutations while Senior Reviewer (Web Relay) task is actively running / awaiting NEEDS_CONTEXT."""
+    """Block file mutations while the pre-execution gate is closed.
+
+Authority model: the executor authors the plan and challengers only hold the gate
+inside a bounded dissent window. This lock therefore never waits on remote
+liveness - a silent/degraded relay cannot freeze the writer.
+"""
     if not sid or sid == "default":
         return None
     try:
@@ -615,11 +681,26 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         if not bpath.is_file():
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        _sync_verification_execution(sid, cdir, board)
+        board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
         plan_cons = collab_blackboard.compute_plan_consensus(board)
         plan_round = int(board.get("plan_negotiation_round") or 0)
         if plan_cons == "approved":
             # Approved pre-execution plan opens the write-lock. A still-running read-only
             # Web Relay audit/QA task must not re-block the executor from applying the fix.
+            # Bind the approval to this exact plan the first time we see it, so later
+            # challenger dissent is post-approval review instead of a re-freeze
+            # (a time-based approval - challenger window expired - has no write path).
+            _ph = str(board.get("plan_hash") or "").strip()
+            if _ph and str(board.get("plan_approved_hash") or "").strip() != _ph:
+                try:
+                    collab_blackboard.update_blackboard(
+                        sid,
+                        {"approved_plan_hash": _ph, "plan_approved_hash": _ph},
+                        base_dir=cdir,
+                    )
+                except Exception:
+                    pass
             return None
         if bool(board.get("escalation_flag")):
             return None
@@ -721,8 +802,8 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
             return {
                 "decision": "deny",
                 "reason": (
-                    f"Blocked file mutation while 3-party pre-execution plan consensus is '{plan_cons}' "
-                    f"(helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
+                    f"Blocked file mutation while the pre-execution gate is '{plan_cons}' "
+                    f"(plan_author={collab_blackboard.plan_author(board) or 'none'}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}; awaiting agree from: {roles_txt}). "
                     "STAY AUTONOMOUS: do NOT ask the user to reply/continue and do NOT idle - while the gate is closed keep "
                     "working read-only (verify cited lines, run tests) and submit your plan-vote below; file edits unlock "
                     "automatically once plan_consensus=approved. "
@@ -763,9 +844,10 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
         return {
             "decision": "deny",
                 "reason": (
-                    "Blocked file mutation while Senior Reviewer (Web Relay) task is still in progress / awaiting NEEDS_CONTEXT. "
-                    "STAY AUTONOMOUS: keep doing read-only verification and prepare your plan-vote; do NOT ask the user to reply. "
-                    "Wait for FIX_PLAN or Helper context handoff first."
+                    "Blocked file mutation while the pre-execution gate is closed. "
+                    "STAY AUTONOMOUS: keep doing read-only verification and cast your plan-vote; do NOT ask the user to reply. "
+                    "If you have not authored a plan yet, propose one (--stance propose) - then edits unlock on your plan "
+                    "once the challenger window closes; silence never blocks you."
                 ),
         }
     except Exception:
@@ -786,12 +868,22 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
         ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
         ph = str(board.get("plan_hash") or plan_hash or "").strip()
-        if cons == "none" and round_n == 0:
+        plan_author = collab_blackboard.plan_author(board)
+        has_exec_plan = bool(collab_blackboard.executor_plan_entry(board))
+        rounds = int(board.get("debate_challenge_rounds") or 0)
+        max_rounds = collab_blackboard.max_challenge_rounds()
+        board_status = str(board.get("debate_status") or "").strip().lower()
+        if cons == "none" and round_n == 0 and not has_exec_plan and board_status in ("", "idle"):
             return ""
         if collab_blackboard.is_plan_approved(board):
+            auth_note = (
+                " (executor-authored plan; challenger window closed - recorded dissent is advisory)"
+                if plan_author == "main" and not (hv == rv == "agree")
+                else ""
+            )
             return (
-                f"Pre-Execution 3-Party Gate: APPROVED (helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}). "
-                "Apply the approved plan and run its verification command."
+                f"Pre-Execution Gate: APPROVED{auth_note} (helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}). "
+                "Write lock is OPEN: apply your plan and run its verification command."
             )
         object_note = str(board.get("plan_objection_note") or "").strip()
         note_sec = f" Latest objection: {object_note[:240]}" if object_note else ""
@@ -830,18 +922,36 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
         ]
         response_args = "".join(f" --response-to {oid}" for oid in open_ids if oid)
+        propose_sec = ""
+        if not has_exec_plan:
+            propose_sec = (
+                "\nSTEP 1 - YOU ARE THE AUTHOR: no plan of record exists. Write the plan yourself "
+                "(you are the only actor with live workspace truth) and register it:\n"
+                f"`python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance propose --reason \"<the concrete change: files, symbols, mechanism>\" "
+                "--reasoning \"<why this is correct, cite file:line you verified>\" "
+                "--verify \"<exact command that proves it, e.g. python -m pytest -q>\" "
+                "--confidence 0.9" + hash_arg + "`\n"
+                "Then STOP editing and let challengers object; the write lock opens on your plan once their window closes.\n"
+            )
         return (
-            f"Pre-Execution 3-Party Gate: ACTIVE / NOT approved (consensus={cons}, helper={hv}, reviewer={rv}, executor={ev}, plan_hash={ph or 'n/a'}).{note_sec}"
+            f"Pre-Execution Gate: ACTIVE (plan_author={plan_author or 'none'}, helper={hv}, reviewer={rv}, executor={ev}, "
+            f"challenger_rounds={rounds}/{max_rounds}, consensus={cons}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
-            "Do NOT edit files until all three parties agree on this exact plan_hash. Stay autonomous: while the gate is closed, "
-            "keep verifying read-only and submit your vote below - do NOT ask the user to reply or wait. Verify the plan against the local repo, then run exactly one:\n"
-            f"- Only if helper=agree, reviewer=agree, and the plan is technically sound: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9{hash_arg}{response_args}{cc_arg}` "
-            "(accept requires non-empty --reasoning with your own analysis, --confidence >=0.85 after verifying claims against the repo, "
-            f"plus --response-to for every open blocker/major objection{cc_note}, or it is rejected/held)\n"
-            f"- If Helper/Reviewer is pending or objecting, or the plan is infeasible: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --reason \"...\"{hash_arg}` to trigger a Reviewer revision round.\n"
-            "- If the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds: "
-            "verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
-            "with responses[].disposition='accepted_risk' and a rationale.\n"
+            "Do NOT edit files until this gate approves. Stay autonomous: verify read-only and submit your vote - "
+            f"do NOT ask the user to reply or wait.{propose_sec}"
+            "\nSTEP 2 - RESPOND TO CHALLENGERS (once your plan exists): run exactly one of:\n"
+            f"- Accept your plan after folding or rejecting the dissent: `python -m frostbyte.cli plan-vote --sid {sid} --vote agree --stance accept "
+            "--reasoning \"...\" --confidence 0.9" + hash_arg + response_args + cc_arg + "` "
+            "(non-empty --reasoning required; --response-to for every open blocker/major objection; "
+            "a bare agree with an unanswered objection stays held; for a RUNTIME claim use the --json path below "
+            "with execution evidence instead of a bare --response-to)\n"
+            f"- Reject/rewrite your plan: `python -m frostbyte.cli plan-vote --sid {sid} --vote object --stance counter --reason \"...\"" + hash_arg + "`\n"
+            "- A runtime blocker can only be closed with EXECUTION evidence: respond via `--json '{...DebateTurn...}'` "
+            "with responses[].disposition='resolved' AND evidence[].kind='test' or 'runtime_log' (you run the command). "
+            "Reading a file does not close it (it stays partially_resolved). If it truly cannot be proven locally, "
+            "close it explicitly with disposition='accepted_risk' + rationale - that is surfaced in the brief, not hidden.\n"
+            "- Challengers cannot freeze you: their objections only hold inside the dissent window; silence, "
+            "a degraded relay, or an exhausted challenge budget never blocks your writes.\n"
             "Never vote agree merely to open the write lock."
         )
     except Exception:
@@ -2373,7 +2483,8 @@ def _build_session_tool_reminder(cfg: Config) -> str:
     return (
         f"[FrostByte Tool Policy] Discover: {discover}. "
         "Read: frostbyte read <path> (--outline|--symbol|--start --end) or bounded read_file. "
-        "Write: edit_file or frostbyte edit (avoid full-file write_file overwrite)."
+        "Write: edit_file or frostbyte edit (avoid full-file write_file overwrite). "
+        "Pull-only advisories: frostbyte advisory --sid <sid> (mid-task helper notes; never pushed)."
     )
 
 
@@ -2702,6 +2813,16 @@ def handle_pre_invocation(
         is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         allow_bg = (not is_pytest) and (relay_base_dir is None)
 
+        # Heartbeat: stamp the agent's board with the last real turn time so the CIE wake
+        # supervisor only launches a headless build worker when the agent is genuinely idle.
+        if not is_pytest and rid and rid != "default" and cdir is not None:
+            try:
+                _hb_path, _ = collab_blackboard._board_paths(rid, cdir)
+                if _hb_path.is_file():
+                    collab_blackboard.update_blackboard(rid, {"last_agent_activity": time.time()}, base_dir=cdir)
+            except Exception:
+                pass
+
         t_path = data.get("transcriptPath") or data.get("transcript_path")
         if not t_path and allow_bg and rid and rid != "default":
             cand_tr = Path.home() / ".gemini" / "antigravity" / "brain" / rid / ".system_generated" / "logs" / "transcript.jsonl"
@@ -2831,6 +2952,13 @@ def handle_pre_invocation(
                     "Web Relay could not complete with local context. Proceed directly with local workspace tools."
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": esc_msg}}]}
+            # CIE build tree ready -> surface it at the START of the turn (before any tool-call)
+            # so the queued idea tree gets implemented immediately rather than after the turn.
+            # Not spawn-gated (it only drains the board + injects a message, like an advisory).
+            if board.get("cie_build_pending"):
+                _cie_note = collab_blackboard.next_cie_build_note(rid, base_dir=cdir)
+                if _cie_note:
+                    return {"injectSteps": [{"systemMessage": {"systemMessage": _cie_note}}]}
             note = collab_blackboard.pop_next_advisory_note(rid, base_dir=cdir)
             if note:
                 adv_msg = (
@@ -3250,25 +3378,39 @@ def handle_pre_invocation(
             resp_flags = " ".join(f"--response-to {oid}" for oid in open_ids if oid)
             _cc_names = [str(c.get("name") if isinstance(c, dict) else c).strip() for c in (_debate_board.get("debate_agreed_contract") or [])]
             cc_flags = " ".join(f"--contract-confirmed {n}" for n in _cc_names[:10] if n)
+            _has_plan = bool(collab_blackboard.executor_plan_entry(_debate_board))
+            _propose_line = (
+                ""
+                if _has_plan
+                else (
+                    f"- AUTHOR the plan first (no plan of record yet): `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance propose "
+                    "--reason \"<concrete change: files, symbols, mechanism>\" --reasoning \"<why, cite file:line you verified>\" "
+                    "--verify \"<exact command that proves it>\" --confidence 0.9` - you own the plan; "
+                    "challengers may only object inside a bounded window.\n"
+                )
+            )
             msg = (
                 f"[FrostByte Execution Brief | Main IDE Turn | fb_sid={rid}]\n"
-                "You are the Main IDE actor (executor + challenger) in the Thinking Engineers debate. The full debate "
+                "You are the Main IDE actor: AUTHOR of the plan and executor. The full debate "
                 "log is available via `python -m frostbyte.cli plan-debate-log --sid " + rid + "` (pull it only if this brief is not enough).\n"
-                "Verify claims against the local repo/tests before answering. Do NOT edit files until plan_consensus=approved. "
-                "Stay autonomous: do NOT ask the user to reply/continue - verify read-only and cast your plan-vote now; edits unlock automatically on approval.\n"
+                "Verify claims against the local repo/tests before answering. Do NOT edit files until the gate approves. "
+                "Stay autonomous: do NOT ask the user to reply/continue - verify read-only and cast your plan-vote now; edits unlock automatically.\n"
                 f"{packet_txt}\n"
                 "Respond with your stance via CLI:\n"
-                f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags} {cc_flags}` "
+                + _propose_line
+                + f"- accept: `python -m frostbyte.cli plan-vote --sid {rid} --vote agree --stance accept --reasoning \"...\" --confidence 0.9 {resp_flags} {cc_flags}` "
                 "(--reasoning must be your own non-empty analysis of the plan; --confidence is your calibrated certainty and must be >=0.85 "
                 "after verifying claims against the repo - the quality gate keeps the debate running while any actor is below threshold; "
                 "accept also requires --response-to for every open blocker/major objection and --contract-confirmed for EVERY contract name "
                 "listed in the brief; a bare agree is rejected as incomplete and the gate stays locked)\n"
                 f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
-                "(cite file:line or test results; your counter triggers the next Web Relay round)\n"
-                "- stalled blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "
+                "(cite file:line or test results)\n"
+                "- lingering blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "
                 "do NOT loop revision rounds - verify it yourself and respond with --response-to, or explicitly accept the risk via "
                 "`python -m frostbyte.cli plan-vote --sid " + rid + " --vote agree --json '{...DebateTurn...}'` with "
                 "responses[].disposition='accepted_risk' and a rationale (accepted_risk closes the objection; a bare agree does not).\n"
+                "- silence never blocks you: a challenger holds the gate only inside its dissent window; after that your plan stands "
+                "with the dissent recorded.\n"
             )
             _log_route(
                 route,
@@ -3801,7 +3943,7 @@ def handle_pre_invocation(
                     plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
                     plan_gate_sec = f"{plan_gate_hint}\n\n" if plan_gate_hint else ""
                     exec_lead = (
-                        "Respect the Pre-Execution 3-Party Gate above before editing; once approved, execute"
+                        "Respect the Pre-Execution Gate above before editing; once approved, execute"
                         if plan_gate_sec
                         else "Execute"
                     )
@@ -4042,6 +4184,10 @@ def handle_post_invocation(
                 _bpc, _ = _cbbc._board_paths(conv_id, _cdirc)
                 if _bpc.is_file():
                     _cbbc.advance_active_expansion_if_built(conv_id, base_dir=_cdirc)
+                    # Serial drain: if the just-built item cleared expansion_active but more
+                    # approved ideas remain queued (e.g. a CIE tree), promote the next one now so
+                    # the build nudge below executes it too - instead of stalling at state='queued'.
+                    _cbbc.drain_next_expansion_to_active(conv_id, base_dir=_cdirc)
                     _b3 = _cbbc.load_blackboard(conv_id, base_dir=_cdirc)
                     _act = _b3.get("expansion_active")
                     if (

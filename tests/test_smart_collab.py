@@ -294,6 +294,40 @@ class TestSmartCollab(unittest.TestCase):
             )
             self.assertEqual(out2, {})
 
+    def test_pre_invocation_injects_cie_build_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cfg = Config(data_dir=tp)
+            relay_dir = tp / "web_relay"
+            collab_dir = tp / "collab"
+            web_relay_store.update_state({"logged_in": True, "auto_route": True}, base_dir=relay_dir)
+            collab_blackboard.update_blackboard(
+                "conv-cie-1",
+                {
+                    "goal_summary": "g",
+                    "cie_build_pending": True,
+                    "expansion_state": "queued",
+                    "expansion_queue": [
+                        {"title": "Clamp relay concurrency", "why": "guard", "files": ["src/frostbyte/a.py"], "status": "approved"},
+                    ],
+                },
+                base_dir=collab_dir,
+            )
+            out = handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-cie-1",
+                    "invocationNum": 1,
+                    "lastUserInput": "lanjut",
+                },
+                config=cfg,
+            )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("FrostByte CIE - build now", msg)
+            self.assertIn("Clamp relay concurrency", msg)
+            b = collab_blackboard.load_blackboard("conv-cie-1", base_dir=collab_dir)
+            self.assertEqual(b["expansion_active"]["title"], "Clamp relay concurrency")
+
     def test_loop_a_autonomous_grounding_max_hops(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp)
@@ -1746,10 +1780,14 @@ class TestSmartCollab(unittest.TestCase):
                     relay_dir=relay_dir,
                 )
             self.assertEqual(hlp_mid["status"], "ON_TRACK")
-            hlp_note = collab_blackboard.pop_next_advisory_note("sess-mid-hlp", base_dir=collab_dir)
-            self.assertIsNotNone(hlp_note)
+            # Pull-only: the flash-lite mid-task verdict is stored, never pushed.
+            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-mid-hlp", base_dir=collab_dir))
+            hlp_notes = collab_blackboard.pull_advisory_notes("sess-mid-hlp", purpose="mid_task_check", base_dir=collab_dir)
+            self.assertEqual(len(hlp_notes), 1)
+            hlp_note = hlp_notes[0]
             self.assertIn("Mid-Check · Helper", hlp_note["text"])
             self.assertEqual(hlp_note["source"], "helper")
+            self.assertEqual(float(hlp_note["ttl_sec"]), 180.0)
 
             # 7) MITM watchdog triggers mid_task_check after 3 routine_tool turns on unified fb_sid
             collab_blackboard.record_telemetry_signal("conv-unified-1", turn_kind="routine_tool", base_dir=collab_dir)
@@ -4160,7 +4198,7 @@ class TestSmartCollab(unittest.TestCase):
                     config=cfg,
                 )
                 self.assertEqual(d_edit["decision"], "deny")
-                self.assertIn("NEEDS_CONTEXT", d_edit["reason"])
+                self.assertIn("pre-execution gate is closed", d_edit["reason"])
 
                 d_mcp = hook.process_hook_payload(
                     {
@@ -4668,8 +4706,17 @@ class TestSmartCollab(unittest.TestCase):
                     sid, reviewer_vote="agree", helper_vote="agree", executor_vote="agree", plan_hash=h1, base_dir=cdir
                 )
                 self.assertTrue(collab_blackboard.is_plan_approved(b4, plan_hash=h1))
-                b5 = collab_blackboard.record_plan_vote(
+                # A challenger may object, but it cannot rewrite the plan of record: the
+                # executor's hash and approval survive a reviewer-supplied hash.
+                b5_chal = collab_blackboard.record_plan_vote(
                     sid, reviewer_vote="agree", plan_hash=h2, negotiation_round=1, base_dir=cdir
+                )
+                self.assertEqual(b5_chal["plan_hash"], h1)
+                self.assertTrue(collab_blackboard.is_plan_approved(b5_chal, plan_hash=h1))
+
+                # Changing the plan hash is the executor's move and invalidates approval.
+                b5 = collab_blackboard.record_plan_vote(
+                    sid, executor_vote="agree", plan_hash=h2, negotiation_round=1, base_dir=cdir
                 )
                 self.assertEqual(b5["plan_consensus"], "negotiating")
                 self.assertFalse(collab_blackboard.is_plan_approved(b5, plan_hash=h2))
@@ -4806,7 +4853,7 @@ class TestSmartCollab(unittest.TestCase):
                     relay_base_dir=rdir,
                 )
                 msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("Pre-Execution 3-Party Gate", msg)
+                self.assertIn("Pre-Execution Gate", msg)
                 b_after = collab_blackboard.load_blackboard(sid, base_dir=cdir)
                 self.assertEqual(b_after["helper_plan_vote"], "agree")
                 self.assertEqual(b_after["reviewer_plan_vote"], "agree")
@@ -5230,7 +5277,7 @@ class TestSmartCollab(unittest.TestCase):
                     relay_base_dir=rdir,
                 )
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Pre-Execution 3-Party Gate", msg)
+            self.assertIn("Pre-Execution Gate", msg)
             self.assertIn("helper=agree", msg)
             self.assertIn("reviewer=agree", msg)
             self.assertIn("executor=pending", msg)
@@ -5309,12 +5356,12 @@ class TestSmartCollab(unittest.TestCase):
                 )
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Web Relay PLAN READY", msg)
-            self.assertIn("Pre-Execution 3-Party Gate", msg)
+            self.assertIn("Pre-Execution Gate", msg)
             self.assertIn("helper=agree", msg)
             self.assertIn("reviewer=agree", msg)
             self.assertIn("executor=pending", msg)
             self.assertIn("Never vote agree merely to open the write lock", msg)
-            self.assertIn("Respect the Pre-Execution 3-Party Gate above before editing", msg)
+            self.assertIn("Respect the Pre-Execution Gate above before editing", msg)
 
     def test_qa_long_answer_does_not_enter_plan_consensus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

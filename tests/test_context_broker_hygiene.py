@@ -124,6 +124,17 @@ class BrokerHygieneIntegrationTests(unittest.TestCase):
             {"goal_summary": "test goal", "workspace_cwd": str(self.ws)},
             base_dir=self.cdir,
         )
+        # Flow inversion: the executor authors the plan first; relay turns are challenger turns.
+        cb.record_plan_vote(
+            self.sid,
+            executor_vote="agree",
+            actor_role="executor",
+            stance="propose",
+            plan_hash="seed-plan",
+            debate_note="seed: executor plan",
+            reasoning=["seed plan"],
+            base_dir=self.cdir,
+        )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

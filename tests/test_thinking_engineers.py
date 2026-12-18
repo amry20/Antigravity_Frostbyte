@@ -236,18 +236,18 @@ class DebateEngineTests(unittest.TestCase):
 
         prov = FakeProvider()
         board = debate_engine.step_debate(
-            self.sid, providers={"web_relay": prov}, base_dir=self.cdir
+            self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir
         )
         self.assertEqual(board["reviewer_plan_vote"], "agree")
         self.assertEqual(int(board["debate_turn_index"]), 1)
 
         # Next step: independent CHALLENGER turn for web_relay before helper/main.
-        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir)
         self.assertEqual(board2["debate_actor_stance"].get("web_relay"), "accept")
         self.assertEqual(int(board2["debate_turn_index"]), 2)
 
         # Then Main gets the floor → engine sets waiting_main without calling a provider.
-        board3 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        board3 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="main", base_dir=self.cdir)
         self.assertEqual(board3["debate_status"], "waiting_main")
         self.assertEqual(board3["debate_waiting_for"], "main")
 
@@ -259,7 +259,7 @@ class DebateEngineTests(unittest.TestCase):
                 return debate_providers.DebateTurnResult(ok=False, provider="web_relay", error="timeout")
 
         board = debate_engine.step_debate(
-            self.sid, providers={"web_relay": FailingProvider()}, base_dir=self.cdir
+            self.sid, providers={"web_relay": FailingProvider()}, actor="web_relay", base_dir=self.cdir
         )
         self.assertEqual(board["debate_actor_stance"].get("web_relay"), "abstain")
         self.assertNotEqual(board["reviewer_plan_vote"], "agree")
@@ -548,8 +548,10 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["debate_status"], "waiting_main")
-        self.assertEqual(res["board"]["helper_plan_vote"], "agree")
-        self.assertEqual(res["board"]["reviewer_plan_vote"], "agree")
+        # Flow inversion: no plan of record exists yet, so the executor authors it
+        # first; remote/helper providers must not pre-approve a plan nobody wrote.
+        self.assertEqual(res["board"]["helper_plan_vote"], "pending")
+        self.assertEqual(res["board"]["reviewer_plan_vote"], "pending")
 
     def test_run_collab_job_hybrid_pack_wires_debate_without_write_lock(self) -> None:
         from frostbyte import collab_blackboard as cb, smart_router
@@ -592,7 +594,9 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         b = cb.load_blackboard(f"{self.sid}-hybrid", base_dir=self.cdir)
         self.assertEqual(b["plan_consensus"], "none")
         self.assertEqual(b["plan_negotiation_round"], 0)
-        self.assertTrue(len(b["plan_debate_log"]) >= 2)
+        # Flow inversion: remote providers do not author a plan; the job parks on
+        # the executor until it proposes (zero remote turns recorded).
+        self.assertEqual(list(b["plan_debate_log"]), [])
 
     def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
         from frostbyte import web_relay_client
@@ -685,7 +689,9 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         b = cb.load_blackboard(f"{self.sid}-hybrid", base_dir=self.cdir)
         self.assertEqual(b["plan_consensus"], "none")
         self.assertEqual(b["plan_negotiation_round"], 0)
-        self.assertTrue(len(b["plan_debate_log"]) >= 2)
+        # Flow inversion: remote providers do not author a plan; the job parks on
+        # the executor until it proposes (zero remote turns recorded).
+        self.assertEqual(list(b["plan_debate_log"]), [])
 
     def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
         from frostbyte import web_relay_client
@@ -1149,7 +1155,7 @@ class AuditAnomalyFixTests(unittest.TestCase):
             self.assertEqual(board.get("plan_negotiation_round"), 1)
             self.assertEqual(board.get("debate_status"), "running")
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
+            self.assertIn("Pre-Execution Gate: ACTIVE", msg)
 
     def test_brand_new_session_after_session_start_is_not_skipped_as_resumed_step(self) -> None:
         import json
@@ -1233,7 +1239,7 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 )
             self.assertIn("injectSteps", out)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", msg)
+            self.assertIn("Pre-Execution Gate: ACTIVE", msg)
 
 
 class TestWebRelayProviderRecovery(unittest.TestCase):

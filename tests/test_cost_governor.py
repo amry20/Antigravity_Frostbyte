@@ -147,6 +147,7 @@ def test_debate_step_not_frozen_when_governor_exhausted(tmp_path: Path, monkeypa
         "sess-deb",
         providers=providers,
         config=debate_engine.DebateConfig(),
+        actor="web_relay",
         base_dir=tmp_path,
     )
     # Governor ceiling (1 call) is exceeded, yet the mandatory debate proceeds.

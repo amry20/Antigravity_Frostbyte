@@ -135,7 +135,7 @@ class ExecutionBriefTests(unittest.TestCase):
         self.assertIn("helper=agree", b)
         self.assertIn("Helper memo:", b)
         self.assertIn("Challenge focus:", b)
-        self.assertIn("Steps (execute directly; design settled by Web Relay):", b)
+        self.assertIn("Steps (ADVISORY ONLY", b)
 
     def test_brief_files_fallback_when_no_symbol_or_change(self) -> None:
         board = {
@@ -146,7 +146,7 @@ class ExecutionBriefTests(unittest.TestCase):
         }
         b = cb.format_execution_brief(board)
         self.assertIn("Files: src/a.py, src/b.py", b)
-        self.assertNotIn("Steps (execute directly", b)
+        self.assertNotIn("Steps (ADVISORY ONLY", b)
 
     def test_high_thoughts_offload_triggers_at_two(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -242,7 +242,7 @@ class AntiFloodHookTests(unittest.TestCase):
             self._board_negotiating(sid, cdir, "claim A")
             first = hook._plan_gate_instruction(sid, cdir=cdir)
             self.assertIn("obj-001", first)
-            self.assertIn("Pre-Execution 3-Party Gate: ACTIVE", first)
+            self.assertIn("Pre-Execution Gate: ACTIVE", first)
             second = hook._plan_gate_instruction(sid, cdir=cdir)
             self.assertIn("unchanged since the last", second)
             self.assertNotIn("claim A", second)

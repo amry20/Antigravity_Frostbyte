@@ -194,6 +194,7 @@ class SensitiveOutlineTests(unittest.TestCase):
                 sid,
                 providers={"web_relay": FakeWeb()},
                 config=debate_engine.DebateConfig(),
+                actor="web_relay",
                 base_dir=cdir,
             )
             self.assertTrue(len(prompts) >= 2, "hop lanjutan harus terjadi")

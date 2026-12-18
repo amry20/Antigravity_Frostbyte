@@ -175,7 +175,7 @@ class MainArbitrationInstructionTests(unittest.TestCase):
         txt = hook._plan_gate_instruction(self.sid, cdir=self.cdir, plan_hash="ledger-report-v1")
         self.assertIn("accepted_risk", txt)
         self.assertIn("partially_resolved", txt)
-        self.assertIn("do NOT loop revision rounds", txt)
+        self.assertIn("EXECUTION evidence", txt)
 
 
 class StallDiagnosisRecoveryTests(unittest.TestCase):

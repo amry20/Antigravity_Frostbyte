@@ -137,11 +137,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan_vote.add_argument("--response-to", action="append", default=[], help="Objection ID being responded to (repeatable)")
     p_plan_vote.add_argument("--confidence", type=float, default=None, help="Calibrated certainty 0.0-1.0 (>=0.85 required to converge while a debate is active)")
     p_plan_vote.add_argument("--contract-confirmed", dest="contract_confirmed", action="append", default=[], help="Pinned contract name being signed off (repeatable; accept must confirm ALL contract items)")
+    p_plan_vote.add_argument("--verify", dest="verify", action="append", default=[], help="Verification command proving the plan (repeatable; required for a plan of record)")
     p_plan_vote.add_argument("--json", dest="json_payload", default="", help="Raw DebateTurn JSON payload")
 
     p_pdl = sub.add_parser("plan-debate-log", help="Print the full debate log + execution brief for a session (pull channel)")
     p_pdl.add_argument("--sid", required=True, help="Collab blackboard session key")
     p_pdl.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
+
+    p_adv = sub.add_parser("advisory", help="Pull stored advisory notes (e.g. the mid-task helper check) on demand")
+    p_adv.add_argument("--sid", required=True, help="Collab blackboard session key")
+    p_adv.add_argument("--purpose", default="mid_task_check", help="Filter by purpose (default: mid_task_check; empty = all)")
+    p_adv.add_argument("--keep", action="store_true", help="Do not mark the notes as consumed")
+    p_adv.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
 
     p_replay = sub.add_parser("replay", help="Deterministically replay a debate transcript offline (zero LLM calls) and optionally diff two sessions")
     p_replay.add_argument("sid", help="Session key or path to .jsonl debate transcript")
@@ -155,6 +162,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_explore.add_argument("--max-rounds", dest="max_rounds", type=int, default=1000, help="Hard round cap (default 1000; real stop is the stop file)")
     p_explore.add_argument("--focus", default="", help="Optional focus hint for this exploration run")
     p_explore.add_argument("--no-critique", dest="critique", action="store_false", default=True, help="Disable the per-idea adversarial critique gate (on by default)")
+    p_explore.add_argument("--no-branch", dest="branch", action="store_false", default=True, help="Disable tree branching (drill each idea into sub-ideas). On by default")
+    p_explore.add_argument("--max-depth", dest="max_depth", type=int, default=2, help="How deep to drill sub-ideas per branch (default 2 levels)")
+    p_explore.add_argument("--branch-top", dest="branch_top", type=int, default=2, help="Max accepted ideas per round to expand into children (default 2)")
     p_explore.add_argument("--background", dest="background", action="store_true", help="Run detached in the background (non-blocking); stop with `frostbyte stop <sid>`")
     p_explore.add_argument("--base-dir", dest="base_dir", default="", help="Optional collab base directory override")
 
@@ -666,7 +676,9 @@ def _maybe_redispatch_after_agree(
     from . import collab_blackboard, debate_engine, smart_router, state_store, web_relay_store
 
     gate = collab_blackboard.compute_debate_quality_gate(board)
-    if not collab_blackboard.debate_needs_redispatch(board):
+    needs_quality = collab_blackboard.debate_needs_redispatch(board)
+    needs_challenge = collab_blackboard.debate_needs_challenge(board)
+    if not (needs_quality or needs_challenge):
         return (False, gate, "")
     if collab_blackboard.apply_debate_deadline_if_expired(board):
         collab_blackboard.update_blackboard(
@@ -685,7 +697,7 @@ def _maybe_redispatch_after_agree(
         return (False, gate, next_actor)
     cur_hash = str(board.get("plan_hash") or "").strip()
     retry_map = dict(board.get("gate_hold_redispatch_counts") or {})
-    retry_key = f"{cur_hash}:{next_actor}"
+    retry_key = f"{cur_hash}:{next_actor}:{'challenge' if needs_challenge and not needs_quality else 'quality'}"
     used = int(retry_map.get(retry_key) or 0)
     if used >= max_retries:
         return (False, gate, next_actor)
@@ -704,10 +716,19 @@ def _maybe_redispatch_after_agree(
         "purpose": "plan",
         "debate_enabled": True,
         "prompt": (
-            f"[Quality Gate Hold: {gate} | Next Actor: {next_actor}]\n"
-            "All roles agreed, but strict quality thresholds are not yet met. "
-            "Do NOT simply bump confidence: inspect/request the missing file:line evidence "
-            "to resolve open unverified_claims or ground your verification before raising confidence >= 0.85."
+            (
+                f"[Executor Plan Authored | Next Actor: {next_actor}]\n"
+                "The Main IDE (executor) authored the plan of record. Run ONE bounded challenger turn: "
+                "attack the plan with grounded file:line objections (or accept it). Do not author a "
+                "replacement plan - your proposal is advisory only."
+            )
+            if needs_challenge and not needs_quality
+            else (
+                f"[Quality Gate Hold: {gate} | Next Actor: {next_actor}]\n"
+                "All roles agreed, but strict quality thresholds are not yet met. "
+                "Do NOT simply bump confidence: inspect/request the missing file:line evidence "
+                "to resolve open unverified_claims or ground your verification before raising confidence >= 0.85."
+            )
         ),
         "model": reneg_model,
         "effort": reneg_effort,
@@ -1013,6 +1034,10 @@ def main(argv: list[str] | None = None) -> int:
                 child += ["--base-dir", str(bdir)]
             if not getattr(args, "critique", True):
                 child += ["--no-critique"]
+            if not getattr(args, "branch", True):
+                child += ["--no-branch"]
+            child += ["--max-depth", str(getattr(args, "max_depth", 2))]
+            child += ["--branch-top", str(getattr(args, "branch_top", 2))]
             log_dir = _cb.resolve_collab_dir(bdir)
             log_path = log_dir / f"explore-{sid}.log"
             flags = 0
@@ -1048,6 +1073,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             summ = (res or {}).get("summary") if isinstance(res, dict) else {}
             return str((summ or {}).get("text") or (res or {}).get("text") or "")
+
+        def _call_helper(prompt: str) -> str:
+            # Local Helper (flash-lite via MITM) fallback for idea GENERATION when the sidecar relay
+            # is empty/401 (dead Brave account). Independent of the sidecar roster, so a flaky relay
+            # no longer zeroes out ideation. Returns JSON text shaped like the relay reply.
+            try:
+                from . import smart_router as _srh
+                from .state_store import resolve_mitm_dir as _rmdh
+                res = _srh.call_helper_llm_json(prompt, mitm_dir=_rmdh(), max_tokens=1024)
+                if isinstance(res, dict) and isinstance(res.get("proposals"), list):
+                    return json.dumps(res, ensure_ascii=False)
+            except Exception:
+                pass
+            return ""
 
         def _critique(_goal: str, cands: list) -> list:
             # Adversarial per-idea gate run by the LOCAL Helper (cheap, offline-ish) first; falls
@@ -1137,6 +1176,10 @@ def main(argv: list[str] | None = None) -> int:
                 max_rounds=args.max_rounds, focus=args.focus or "",
                 critique=(_critique if getattr(args, "critique", True) else None),
                 orchestrate=_orchestrate,
+                call_helper=_call_helper,
+                branch=getattr(args, "branch", True),
+                max_depth=getattr(args, "max_depth", 2),
+                branch_top=getattr(args, "branch_top", 2),
             )
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
             return 0
@@ -1191,6 +1234,27 @@ def main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, ValueError) as exc:
             sys.stderr.write(f"replay: {exc}\n")
             return 2
+
+    if args.subcommand == "advisory":
+        from . import collab_blackboard
+
+        notes = collab_blackboard.pull_advisory_notes(
+            args.sid,
+            purpose=str(getattr(args, "purpose", "") or ""),
+            consume=not bool(getattr(args, "keep", False)),
+        )
+        if getattr(args, "json_out", False):
+            sys.stdout.write(json.dumps({"session_key": args.sid, "notes": notes}, ensure_ascii=False) + "\n")
+            return 0
+        if not notes:
+            sys.stdout.write("(no live advisory notes)\n")
+            return 0
+        for n in notes:
+            sys.stdout.write(
+                f"[{n.get('purpose') or '?'} | source={n.get('source') or '?'} | model={n.get('model') or 'auto'}]\n"
+                f"{n.get('text') or ''}\n\n"
+            )
+        return 0
 
     if args.subcommand == "plan-debate-log":
         from . import collab_blackboard
@@ -1290,6 +1354,9 @@ def main(argv: list[str] | None = None) -> int:
         cc_list = [str(x).strip() for x in (getattr(args, "contract_confirmed", None) or []) if str(x).strip()]
         if cc_list:
             kw["contract_confirmed"] = cc_list
+        verify_list = [str(x).strip() for x in (getattr(args, "verify", None) or []) if str(x).strip()]
+        if verify_list:
+            kw["verify_commands"] = verify_list
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
         reneg_relay_id = ""
@@ -1336,7 +1403,8 @@ def main(argv: list[str] | None = None) -> int:
                         f"[Executor Pre-Execution Objection | Round {next_round}]\n"
                         f"Executor objected:\n{obj_txt}\n"
                         f"{debate_sec}\n\n"
-                        "Revise the FIX_PLAN to address this objection so Helper, Reviewer, and Executor can all agree."
+                        "Respond to this objection directly: resolve it with grounded file:line evidence, or dispute it. "
+                        "The executor owns the plan of record - do not rewrite it."
                     ),
                     "model": reneg_model,
                     "effort": reneg_effort,

@@ -132,3 +132,75 @@ def test_exploration_is_resilient_to_empty_rounds(tmp_path: Path) -> None:
     assert res["empty_rounds"] >= 1  # empties counted, loop continued
     assert res["added"] == 1  # the good round's idea landed
     assert res["stopped_by"] == "max_rounds"  # empties did NOT stop the loop
+
+
+def test_exploration_branches_subideas(tmp_path: Path) -> None:
+    cdir = _seed(tmp_path, "exp-7")
+
+    def _relay(prompt: str) -> str:
+        if "IDEATION BRANCHING" in prompt:
+            return json.dumps({"proposals": [
+                {"title": "Child one", "why": "step", "files": ["src/frostbyte/a.py"]},
+                {"title": "Child two", "why": "step", "files": ["src/frostbyte/a.py"]},
+            ]})
+        return json.dumps({"proposals": [{"title": "Parent idea", "why": "root", "files": ["src/frostbyte/a.py"]}]})
+
+    res = exploration.run_exploration_loop(
+        "exp-7", collab_dir=cdir, goal="g", call_relay=_relay,
+        max_rounds=1, branch=True, max_depth=1, branch_top=2,
+        sleep_fn=lambda _s: None, round_pause=0,
+    )
+    assert res["added"] >= 3  # parent + 2 children
+    assert res.get("max_depth", 0) >= 1
+    board = collab_blackboard.load_blackboard("exp-7", base_dir=cdir)
+    by = {i["title"]: i for i in (board.get("exploration_ideas") or [])}
+    assert {"Parent idea", "Child one", "Child two"} <= set(by)
+    assert by["Child one"].get("depth") == 1 and by["Child one"].get("parent") == "Parent idea"
+
+
+def test_exploration_helper_fallback_when_relay_empty(tmp_path: Path) -> None:
+    cdir = _seed(tmp_path, "exp-8")
+
+    def _relay(_p: str) -> str:
+        return ""  # relay down (401/empty)
+
+    def _helper(_p: str) -> str:
+        return json.dumps({"proposals": [{"title": "Helper idea", "why": "w", "files": ["src/frostbyte/a.py"]}]})
+
+    res = exploration.run_exploration_loop(
+        "exp-8", collab_dir=cdir, goal="g", call_relay=_relay, call_helper=_helper,
+        max_rounds=1, branch=False, sleep_fn=lambda _s: None, round_pause=0,
+    )
+    assert res["added"] == 1  # idea came from the Helper fallback, not lost to relay emptiness
+    assert res["empty_rounds"] == 0  # a helper reply counts as a successful round
+
+
+def test_exploration_feeds_build_queue_without_consuming_expansion_budget(tmp_path: Path) -> None:
+    cdir = _seed(tmp_path, "exp-9")
+
+    def _relay(prompt: str) -> str:
+        if "IDEATION BRANCHING" in prompt:
+            return json.dumps({"proposals": [{"title": "Child step", "why": "s", "files": ["src/frostbyte/a.py"]}]})
+        return json.dumps({"proposals": [{"title": "Parent step", "why": "p", "files": ["src/frostbyte/a.py"]}]})
+
+    exploration.run_exploration_loop(
+        "exp-9", collab_dir=cdir, goal="g", call_relay=_relay,
+        max_rounds=1, branch=True, max_depth=1, branch_top=2,
+        sleep_fn=lambda _s: None, round_pause=0,
+    )
+    board = collab_blackboard.load_blackboard("exp-9", base_dir=cdir)
+    # CIE ideas are queued as buildable (small -> approved), so each sub-idea can be implemented
+    q = [x for x in (board.get("expansion_queue") or []) if isinstance(x, dict)]
+    assert any(x.get("status") == "approved" for x in q)
+    # ...but the one-shot expansion budget/round is NOT consumed by ideation, so the build
+    # nudge (gated on _expansion_stop_reason) still fires for the queued tree.
+    assert int(board.get("expansion_round") or 0) == 0
+    assert int((board.get("expansion_budget") or {}).get("calls") or 0) == 0
+    assert board.get("expansion_state") == "queued"
+    # CIE flags a ready build tree so the earliest hook (pre-invocation) surfaces it
+    assert board.get("cie_build_pending") is True
+    assert board.get("expansion_due") is True
+    # drain promotes the first approved item into expansion_active for the agent to build now
+    drained = collab_blackboard.drain_next_expansion_to_active("exp-9", base_dir=cdir)
+    assert isinstance(drained.get("expansion_active"), dict)
+    assert str(drained["expansion_active"].get("title") or "").strip() in {"Parent step", "Child step"}

@@ -1,18 +1,21 @@
 """FrostByte Continuous Ideation Engine (CIE / "exploration mode").
 
-Runs an OPEN-ENDED ideation loop: round after round the Web Relay (and the novelty
-constraint built from already-collected ideas) proposes NEW adjacent improvements,
-which are quality/dedup-filtered and accumulated, until the USER stops it (a stop
-file) or a hard round cap is hit. Unlike the one-shot expansion review, CIE does NOT
-terminate on the first "good enough" plan or on the fuse - it keeps generating ideas.
+Runs an OPEN-ENDED, BRANCHING ideation loop: the Web Relay (with a Helper fallback so a
+401/dead sidecar does not zero out the run) proposes NEW adjacent improvements, and each
+accepted idea is DRILLED DOWN into concrete sub-ideas (a tree that "spreads like roots and
+branches"), quality/dedup-filtered and accumulated, until the USER stops it (a stop file) or a
+hard round cap is hit. Unlike the one-shot expansion review, CIE does NOT terminate on the
+first "good enough" plan or on the fuse - it keeps generating and branching ideas.
 
 Design notes:
-- The relay call is INJECTED (``call_relay``) so the loop is unit-testable without a
-  live sidecar, and so callers can wire the real ``web_relay_client.stream_gemini_turn``.
-- Empty/failed relay rounds are RETRIED (resilient to the intermittent relay availability
-  we observed: 401-flapping / slow / empty bodies), never treated as a stop signal.
-- Novelty: every round's prompt lists already-accepted idea titles and forbids repeats;
-  accepted ideas are also deduped again on ingest (defence in depth).
+- The relay call is INJECTED (``call_relay``) so the loop is unit-testable without a live
+  sidecar; ``call_helper`` (optional) is a local fallback used when the relay returns empty.
+- Empty/failed relay rounds are RETRIED (resilient to the intermittent relay availability we
+  observed: 401-flapping / slow / empty bodies), never treated as a stop signal.
+- Novelty: every call's prompt lists already-accepted idea titles and forbids repeats; accepted
+  ideas are also deduped again on ingest (defence in depth).
+- Branching (``branch=True``): each accepted idea spawns up to ``branch_top`` children per level,
+  recursing until ``max_depth``. Children carry ``depth`` and ``parent`` so the result is a tree.
 """
 from __future__ import annotations
 
@@ -64,6 +67,24 @@ def build_exploration_prompt(goal: str, known_titles: list[str], focus: str = ""
     )
 
 
+def build_branch_prompt(goal: str, parent: dict[str, Any], known_titles: list[str]) -> str:
+    known_block = "\n".join(f"- {t}" for t in known_titles[:40]) or "(none yet)"
+    ptitle = str(parent.get("title") or "")[:120]
+    pwhy = str(parent.get("why") or "")[:240]
+    pfiles = ", ".join(str(f) for f in (parent.get("files") or [])[:4]) or "infer from repo"
+    return (
+        "FrostByte IDEATION BRANCHING. Grow the idea tree one level deeper. Original goal: "
+        f"{(goal or 'general engineering quality')[:500]}\n"
+        f"PARENT idea: {ptitle} ({pwhy}) touching: {pfiles}\n\n"
+        "Already-collected ideas (DO NOT repeat these):\n" + known_block + "\n\n"
+        f"Propose AT MOST 3 concrete SUB-improvements that BRANCH from the parent idea - the specific "
+        "next steps, edge cases, guards, or tests that make the parent real. Each must be narrower and "
+        "more actionable than the parent, not a rephrase. NO unrelated ideas. "
+        "Each: title (<=8 words), why (<=2 sentences), files (exact repo paths, <=2). "
+        'Reply ONLY JSON: {"proposals":[{"title":"...","why":"...","files":["src/..."]}]}'
+    )
+
+
 def _load_known_titles(board: dict[str, Any]) -> set[str]:
     known: set[str] = set()
     for it in (board.get("exploration_ideas") or []):
@@ -93,11 +114,16 @@ def run_exploration_loop(
     critique: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     orchestrate: Callable[[str, list[dict[str, Any]]], str] | None = None,
     governor: Any = None,
+    call_helper: Callable[[str], str] | None = None,
+    branch: bool = False,
+    max_depth: int = 2,
+    branch_top: int = 2,
 ) -> dict[str, Any]:
-    """Loop generating ideas until the stop file appears or max_rounds is reached.
+    """Loop generating + branching ideas until the stop file appears or max_rounds is reached.
 
-    ``call_relay(prompt) -> str`` returns the raw reply text ("" on failure/empty).
-    Returns a summary dict {rounds, added, empty_rounds, stopped_by, ideas, budget}.
+    ``call_relay(prompt) -> str`` returns raw reply text ("" on failure/empty).
+    ``call_helper(prompt) -> str`` (optional) is a local fallback used when the relay is empty.
+    Returns a summary dict {rounds, added, empty_rounds, stopped_by, total_ideas, max_depth, budget}.
     """
     from .cost_governor import CostGovernor
 
@@ -110,7 +136,112 @@ def run_exploration_loop(
     added = 0
     empty_rounds = 0
     empty_streak = 0
+    max_seen_depth = 0
     stopped_by = "max_rounds"
+
+    def _persist(status: str = "running") -> None:
+        collab_blackboard.update_blackboard(
+            session_key,
+            {"exploration_ideas": ideas, "exploration_status": status,
+             "exploration_rounds": rounds, "exploration_max_depth": max_seen_depth},
+            base_dir=collab_dir,
+        )
+
+    def _gen(prompt: str) -> str:
+        # Relay first; on empty/failure fall back to the local Helper (immune to sidecar 401/dead
+        # accounts) so a flaky relay no longer zeroes out the whole ideation run.
+        t = ""
+        try:
+            t = str(call_relay(prompt) or "")
+        except Exception:
+            t = ""
+        if not t.strip() and call_helper is not None:
+            try:
+                t = str(call_helper(prompt) or "")
+            except Exception:
+                t = ""
+        return t
+
+    def _call(prompt: str) -> str | None:
+        """Reserve budget, run _gen, commit. Returns text, or None if the budget denied the call."""
+        dec = gov.check_and_reserve("exploration", estimated_prompt_chars=len(prompt))
+        if not dec.allowed:
+            return None
+        text = _gen(prompt)
+        gov.commit(
+            dec.reservation_id,
+            phase="exploration",
+            prompt_chars=len(prompt),
+            response_chars=len(text),
+            ok=bool(text.strip()),
+        )
+        return text
+
+    def _parse(text: str, depth: int, parent: str) -> list[dict[str, Any]]:
+        obj = _extract_json_object(text)
+        proposals = (obj or {}).get("proposals") if isinstance(obj, dict) else None
+        out: list[dict[str, Any]] = []
+        if not isinstance(proposals, list):
+            return out
+        for p in proposals:
+            if not isinstance(p, dict):
+                continue
+            title = str(p.get("title") or "").strip()[:120]
+            key = _norm_title(title)
+            if not title or key in known:
+                continue
+            files = [str(f).strip().replace("\\", "/")[:140] for f in (p.get("files") or []) if str(f).strip()][:4]
+            out.append({
+                "title": title,
+                "why": str(p.get("why") or "").strip()[:240],
+                "files": files,
+                "depth": depth,
+                "parent": parent,
+                "round": rounds,
+            })
+        return out
+
+    def _apply_critique(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if cands and critique is not None:
+            try:
+                kept = critique(goal, cands)
+                if isinstance(kept, list):
+                    keep_keys = {_norm_title(str(k.get("title") or "")) for k in kept if isinstance(k, dict)}
+                    return [c for c in cands if _norm_title(c["title"]) in keep_keys]
+            except Exception:
+                pass  # fail-open: keep all candidates if critique is unavailable
+        return cands
+
+    def _ingest(cands: list[dict[str, Any]]) -> None:
+        nonlocal added, max_seen_depth
+        for c in cands:
+            ideas.append(c)
+            known.add(_norm_title(c["title"]))
+            added += 1
+            max_seen_depth = max(max_seen_depth, int(c.get("depth") or 0))
+        if cands:
+            try:
+                collab_blackboard.record_expansion_proposals(
+                    session_key, {"proposals": cands}, base_dir=collab_dir, count_round=False,
+                )
+            except Exception:
+                pass
+
+    def _expand(node: dict[str, Any], depth: int) -> None:
+        """Recursively drill a node one level deeper (bounded by max_depth and branch_top)."""
+        if not branch or depth >= max_depth:
+            return
+        bp = build_branch_prompt(goal, node, sorted(known))
+        text = _call(bp)
+        if text is None:  # budget exhausted
+            return
+        kids = _apply_critique(_parse(text, depth + 1, str(node.get("title") or "")))
+        if kids:
+            _ingest(kids)
+            _persist()
+            for k in kids[:branch_top]:
+                _expand(k, depth + 1)
+
     while rounds < max_rounds:
         if stop.exists():
             stopped_by = "stop_file"
@@ -127,84 +258,45 @@ def run_exploration_loop(
             except Exception:
                 round_focus = focus
         prompt = build_exploration_prompt(goal, sorted(known), round_focus)
-        dec = gov.check_and_reserve("exploration", estimated_prompt_chars=len(prompt))
-        if not dec.allowed:
+        text = _call(prompt)
+        if text is None:
             stopped_by = "budget_exhausted"
             break
         rounds += 1
-        text = ""
-        call_ok = False
-        try:
-            text = str(call_relay(prompt) or "")
-            call_ok = bool(text.strip())
-        except Exception:
-            text = ""
-        finally:
-            gov.commit(
-                dec.reservation_id,
-                phase="exploration",
-                prompt_chars=len(prompt),
-                response_chars=len(text),
-                ok=call_ok,
-            )
-        obj = _extract_json_object(text)
-        proposals = (obj or {}).get("proposals") if isinstance(obj, dict) else None
-        if isinstance(proposals, list):
-            # Collect this round's NEW candidates (deduped against known) first...
-            candidates: list[dict[str, Any]] = []
-            for p in proposals:
-                if not isinstance(p, dict):
-                    continue
-                title = str(p.get("title") or "").strip()[:120]
-                key = _norm_title(title)
-                if not title or key in known:
-                    continue
-                files = [str(f).strip().replace("\\", "/")[:140] for f in (p.get("files") or []) if str(f).strip()][:4]
-                candidates.append({"title": title, "why": str(p.get("why") or "").strip()[:240], "files": files, "round": rounds})
-            # ...then optionally run an adversarial critique gate (e.g. Helper weighs each idea for
-            # value/grounding) and keep only the ideas it passes. Fail-open if the critique relay
-            # errors, so a flaky critique never silently drops every idea (the loop's purpose is
-            # to SURFACE ideas; the queue still marks small vs deferred for the user to approve).
-            if candidates and critique is not None:
-                try:
-                    kept = critique(goal, candidates)
-                    if isinstance(kept, list):
-                        keep_keys = {_norm_title(str(k.get("title") or "")) for k in kept if isinstance(k, dict)}
-                        candidates = [c for c in candidates if _norm_title(c["title"]) in keep_keys]
-                except Exception:
-                    pass  # fail-open: keep all candidates if critique is unavailable
-            for c in candidates:
-                ideas.append(c)
-                known.add(_norm_title(c["title"]))
-                added += 1
-            # Feed accepted ideas into the expansion queue so the EXISTING hook "build now"
-            # force-continue makes Main actually IMPLEMENT them (not just list them). Dedup +
-            # small/deferred classification are handled by record_expansion_proposals itself.
-            if candidates:
-                try:
-                    collab_blackboard.record_expansion_proposals(
-                        session_key, {"proposals": candidates}, base_dir=collab_dir,
-                    )
-                except Exception:
-                    pass
-            # persist incrementally so a crash/stop does not lose collected ideas
-            collab_blackboard.update_blackboard(
-                session_key, {"exploration_ideas": ideas, "exploration_status": "running",
-                              "exploration_rounds": rounds}, base_dir=collab_dir,
-            )
         if not text.strip():
             empty_rounds += 1
             empty_streak += 1
-            # Resilient to intermittent relay emptiness: keep going, but back off harder
-            # after a streak so a down relay does not busy-spin.
             sleep_fn(min(30.0, round_pause * (2 ** min(empty_streak, 4))) if empty_streak >= _MAX_EMPTY_STREAK_BEFORE_BACKOFF else round_pause)
             continue
         empty_streak = 0
+        cands = _apply_critique(_parse(text, 0, ""))
+        if cands:
+            _ingest(cands)
+            _persist()
+            # Branch: drill each newly-accepted top-level idea into a subtree.
+            for c in cands[:branch_top]:
+                _expand(c, 0)
         sleep_fn(round_pause)
+
+    _persist("stopped")
     collab_blackboard.update_blackboard(
-        session_key, {"exploration_ideas": ideas, "exploration_status": "stopped",
-                      "exploration_rounds": rounds, "exploration_stopped_by": stopped_by},
-        base_dir=collab_dir,
+        session_key, {"exploration_stopped_by": stopped_by}, base_dir=collab_dir,
     )
+    # Signal a ready build tree so the agent picks it up at the EARLIEST hook (pre-invocation,
+    # before the next tool-call), not only after one. Only when there are approved (small) items
+    # queued and the expansion budget/rounds are not exhausted.
+    try:
+        _brd = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
+        _appr = [
+            x for x in (_brd.get("expansion_queue") or [])
+            if isinstance(x, dict) and str(x.get("status") or "") == "approved"
+        ]
+        if _appr and collab_blackboard.expansion_enabled() and not collab_blackboard._expansion_stop_reason(_brd):
+            collab_blackboard.update_blackboard(
+                session_key, {"cie_build_pending": True, "expansion_due": True}, base_dir=collab_dir,
+            )
+    except Exception:
+        pass
     return {"rounds": rounds, "added": added, "empty_rounds": empty_rounds,
-            "stopped_by": stopped_by, "total_ideas": len(ideas), "budget": gov.snapshot()}
+            "stopped_by": stopped_by, "total_ideas": len(ideas),
+            "max_depth": max_seen_depth, "budget": gov.snapshot()}

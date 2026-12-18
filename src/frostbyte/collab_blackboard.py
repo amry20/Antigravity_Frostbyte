@@ -151,7 +151,15 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "plan_negotiation_round": 0,
         "plan_hash": "",
         "approved_plan_hash": "",
+        # Set only when the quality gate actually converged (post-approval dissent
+        # is advisory for this exact plan).
+        "plan_approved_hash": "",
         "plan_objection_note": "",
+        # Executor-authored plan of record + bounded challenger window.
+        "plan_author": "",
+        "executor_plan": {},
+        "debate_challenge_rounds": 0,
+        "debate_challenger_suggestions": [],
         "plan_debate_log": [],
         "debate_status": "idle",
         "debate_waiting_for": "",
@@ -428,8 +436,229 @@ def compute_plan_hash(plan_text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def dissent_grace_sec() -> float:
+    """How long a challenger's dissent keeps the write-gate closed.
+
+    Past this window the executor-authored plan stands with the dissent recorded
+    (no remote liveness dependency). Env FROSTBYTE_DISSENT_GRACE_SEC.
+    """
+    raw = os.environ.get("FROSTBYTE_DISSENT_GRACE_SEC")
+    try:
+        return max(1.0, float(raw)) if raw not in (None, "") else 150.0
+    except (TypeError, ValueError):
+        return 150.0
+
+
+def max_challenge_rounds() -> int:
+    """How many challenger turns (relay/helper) may hold the floor per executor plan."""
+    raw = os.environ.get("FROSTBYTE_MAX_CHALLENGE_ROUNDS")
+    try:
+        return max(1, int(raw)) if raw not in (None, "") else 2
+    except (TypeError, ValueError):
+        return 2
+
+
+def _entry_epoch(entry: Any) -> float:
+    """Parse a debate-log entry timestamp into epoch seconds (0.0 when unknown)."""
+    if not isinstance(entry, dict):
+        return 0.0
+    raw = str(entry.get("ts") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _actor_of_log_entry(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    a = str(entry.get("actor") or "").strip().lower()
+    if a in DEBATE_ACTORS:
+        return a
+    role = str(entry.get("role") or "").strip().lower()
+    return _ROLE_TO_ACTOR.get(role, role)
+
+
+def executor_plan_entry(board: dict[str, Any]) -> dict[str, Any] | None:
+    """The plan of record authored by the Main IDE, or None.
+
+    The executor is the only actor with live workspace truth, so its plan (not a
+    remote thumbnail) is what the brief and the write-gate bind to.
+    """
+    if not isinstance(board, dict):
+        return None
+    snap = board.get("executor_plan")
+    if isinstance(snap, dict) and (
+        snap.get("reasoning") or snap.get("note") or snap.get("proposed_changes")
+    ):
+        return snap
+    for item in reversed(board.get("plan_debate_log") or []):
+        if not isinstance(item, dict):
+            continue
+        if _actor_of_log_entry(item) != "main":
+            continue
+        if str(item.get("stance") or "").strip().lower() not in ("propose", "revise"):
+            continue
+        if item.get("reasoning") or item.get("note") or item.get("proposed_changes"):
+            return item
+    return None
+
+
+def plan_author(board: dict[str, Any]) -> str:
+    """Who authored the plan of record ('main' once the executor has proposed)."""
+    if not isinstance(board, dict):
+        return ""
+    author = str(board.get("plan_author") or "").strip().lower()
+    if author:
+        return author
+    if executor_plan_entry(board):
+        return "main"
+    for item in reversed(board.get("plan_debate_log") or []):
+        if isinstance(item, dict) and str(item.get("stance") or "").strip().lower() in ("propose", "revise"):
+            return _actor_of_log_entry(item) or ""
+    return ""
+
+
+def _objection_epoch(o: dict[str, Any]) -> float:
+    try:
+        return float(o.get("created_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def active_open_objections(board: dict[str, Any], *, now: float | None = None) -> list[dict[str, Any]]:
+    """Open blocker/major objections still inside the dissent window.
+
+    A challenger may hold the gate only while its objection is fresh; an ignored
+    or unresolvable objection lapses into recorded dissent instead of freezing
+    the executor forever.
+    """
+    if not isinstance(board, dict):
+        return []
+    now = time.time() if now is None else now
+    grace = dissent_grace_sec()
+    out: list[dict[str, Any]] = []
+    for o in board.get("plan_open_objections") or []:
+        if not isinstance(o, dict):
+            continue
+        if str(o.get("severity") or "") not in ("blocker", "major"):
+            continue
+        if str(o.get("status") or "open") in DEBATE_CLOSED_OBJECTION_STATUSES:
+            continue
+        created = _objection_epoch(o)
+        # Legacy objections without a timestamp stay active (conservative).
+        if created and (now - created) >= grace:
+            continue
+        out.append(o)
+    return out
+
+
+def _actor_last_turn_epoch(board: dict[str, Any], actor: str) -> float:
+    last = 0.0
+    for item in board.get("plan_debate_log") or []:
+        if _actor_of_log_entry(item) == actor:
+            last = max(last, _entry_epoch(item))
+    return last
+
+
+def _debate_age(board: dict[str, Any], *, now: float) -> float:
+    stamps = [float(board.get("created_at") or 0.0)]
+    stamps.extend(_entry_epoch(x) for x in (board.get("plan_debate_log") or []))
+    live = [s for s in stamps if s > 0]
+    return (now - min(live)) if live else 0.0
+
+
+def _actor_out_of_window(board: dict[str, Any], actor: str, *, now: float) -> bool:
+    """True when a non-executor actor can no longer hold the gate open.
+
+    Bounded challenger: it holds while it is answering inside the grace window and
+    inside its challenge budget; silence, repeated provider errors, a degraded
+    relay, or an exhausted budget end the window.
+    """
+    if actor == "web_relay":
+        if str(board.get("debate_preflight") or "") == "failed" or bool(board.get("debate_relay_degraded")):
+            return True
+        if _actor_provider_error_streak(board, "reviewer") >= 2:
+            return True
+    elif actor == "helper":
+        if _actor_provider_error_streak(board, "helper") >= 2:
+            return True
+    grace = dissent_grace_sec()
+    if int(board.get("debate_challenge_rounds") or 0) >= max_challenge_rounds():
+        return True
+    last = _actor_last_turn_epoch(board, actor)
+    if last <= 0:
+        # Never spoke: the window opens when the executor authored the plan (not
+        # when the board was created), so a fresh plan always gets its challenge.
+        plan_ts = _entry_epoch(executor_plan_entry(board) or {})
+        if plan_ts > 0:
+            return (now - plan_ts) >= grace
+        return _debate_age(board, now=now) >= grace
+    return (now - last) >= grace
+
+
+def _actor_dissent_answered(board: dict[str, Any], actor: str) -> bool:
+    """True when every objection *actor* raised is closed (answered/accepted_risk)."""
+    mine = [
+        o
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict) and str(o.get("raised_by") or "").strip().lower() == actor
+    ]
+    if not mine:
+        return False
+    return all(
+        str(o.get("status") or "open") in DEBATE_CLOSED_OBJECTION_STATUSES for o in mine
+    )
+
+
+def _actor_has_active_objection(board: dict[str, Any], actor: str, *, now: float | None = None) -> bool:
+    """True when *actor* currently holds an unanswered blocker/major claim."""
+    return any(
+        str(o.get("raised_by") or "").strip().lower() == actor for o in active_open_objections(board, now=now)
+    )
+
+
+def executor_plan_authorized(board: dict[str, Any], *, now: float | None = None) -> bool:
+    """Executor-authored plan stands: dismissed nothing, waited on nobody.
+
+    True when the Main IDE authored the plan and self-accepted it, no fresh
+    blocker/major dissent is pending a response, and every still-pending
+    challenger is out of its bounded window (silent, degraded, or budget-spent).
+    """
+    if not isinstance(board, dict) or plan_author(board) != "main":
+        return False
+    plan = executor_plan_entry(board)
+    if not plan:
+        return False
+    if _effective_plan_vote(board, "executor") != "agree":
+        return False
+    now = time.time() if now is None else now
+    capped = int(board.get("debate_challenge_rounds") or 0) >= max_challenge_rounds()
+    if not capped and active_open_objections(board, now=now):
+        return False
+    for actor in ("web_relay", "helper"):
+        if _effective_plan_vote(board, _ACTOR_TO_ROLE[actor]) == "agree":
+            continue
+        if _actor_dissent_answered(board, actor):
+            # Its objections were answered: a stale "object" is recorded dissent,
+            # not an open question. Do not make the executor wait out the window.
+            continue
+        if capped:
+            # Challenge budget spent: remaining dissent is advisory by design.
+            continue
+        if not _actor_out_of_window(board, actor, now=now):
+            return False
+    return True
+
+
 def compute_plan_consensus(board: dict[str, Any]) -> str:
-    """Compute pre-execution 3-party plan consensus ('none'|'negotiating'|'approved'|'rejected')."""
+    """Compute pre-execution plan consensus ('none'|'negotiating'|'approved'|'rejected').
+
+    Authority model: the executor authors the plan, challengers get a bounded
+    window to object, and consensus never waits on a silent remote actor.
+    """
     if not isinstance(board, dict):
         return "none"
     votes = (
@@ -437,13 +666,27 @@ def compute_plan_consensus(board: dict[str, Any]) -> str:
         str(board.get("reviewer_plan_vote") or "pending").strip().lower(),
         str(board.get("executor_plan_vote") or "pending").strip().lower(),
     )
-    if any(v in ("object", "rejected") for v in votes):
+    _p_hash = str(board.get("plan_hash") or "").strip()
+    _a_hash = str(board.get("plan_approved_hash") or "").strip()
+    _voted_hash = str(board.get("approved_plan_hash") or "").strip()
+    if _p_hash and _a_hash == _p_hash and _voted_hash == _p_hash and votes[2] == "agree":
+        # This exact plan already passed the quality gate. Later challenger dissent
+        # is post-approval review (recorded advisory), never a re-freeze of the writer.
+        return "approved"
+    if votes[2] in ("object", "rejected"):
+        # The executor refusing its own plan is a real rejection.
         return "rejected"
+    if any(v in ("object", "rejected") for v in votes):
+        # Challenger dissent blocks only inside its window; afterwards the
+        # executor-authored plan stands with the dissent recorded.
+        return "approved" if executor_plan_authorized(board) else "rejected"
     if all(v == "agree" for v in votes):
         p_hash = str(board.get("plan_hash") or "").strip()
         a_hash = str(board.get("approved_plan_hash") or "").strip()
         if p_hash and a_hash != p_hash:
             return "negotiating"
+        return "approved"
+    if executor_plan_authorized(board):
         return "approved"
     if any(v == "agree" for v in votes):
         return "negotiating"
@@ -518,6 +761,7 @@ def record_plan_vote(
     response_to: list[str] | None = None,
     confidence: float | None = None,
     contract_confirmed: list[str] | None = None,
+    verify_commands: list[str] | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically record pre-execution plan votes, append debate log, and recompute `plan_consensus`."""
@@ -529,7 +773,15 @@ def record_plan_vote(
         if plan_hash is not None:
             new_h = str(plan_hash).strip()
             old_h = str(b.get("plan_hash") or "").strip()
-            if new_h and old_h and new_h != old_h:
+            # A challenger (helper/reviewer) may object to the executor's plan, but it
+            # must never rewrite the plan hash or reset the executor's vote: that is
+            # what re-closed the gate on an already-approved executor plan.
+            _challenger_actor = (
+                (helper_vote is not None and reviewer_vote is None and executor_vote is None)
+                or (reviewer_vote is not None and helper_vote is None and executor_vote is None)
+            ) and str(actor_role or "").strip().lower() in ("", "helper", "reviewer")
+            _exec_owns = plan_author(b) == "main" and _challenger_actor
+            if new_h and old_h and new_h != old_h and not _exec_owns:
                 b["helper_plan_vote"] = "pending"
                 b["reviewer_plan_vote"] = "pending"
                 b["executor_plan_vote"] = "pending"
@@ -542,7 +794,8 @@ def record_plan_vote(
                     for o in obs_prev:
                         if isinstance(o, dict) and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES:
                             o["status"] = "superseded"
-            b["plan_hash"] = new_h
+            if not _exec_owns:
+                b["plan_hash"] = new_h
         eff_role_pre = str(actor_role or "").strip().lower()
         if not eff_role_pre:
             if executor_vote is not None and helper_vote is None and reviewer_vote is None:
@@ -586,6 +839,49 @@ def record_plan_vote(
             b["reviewer_plan_vote"] = str(reviewer_vote).strip().lower() or "pending"
         if executor_vote is not None:
             b["executor_plan_vote"] = str(executor_vote).strip().lower() or "pending"
+        _verify = [str(v).strip() for v in (verify_commands or []) if str(v).strip()]
+        if _verify:
+            ver_prev = b.get("debate_verification") if isinstance(b.get("debate_verification"), dict) else {}
+            b["debate_verification"] = {
+                "commands": _verify[:4],
+                "expected": list(ver_prev.get("expected") or []),
+            }
+        # Executor authorship (flow inversion): the Main IDE is the only actor with
+        # live workspace truth, so its proposal IS the plan of record. A first
+        # `--vote agree` with no plan on the board is adopted as that proposal
+        # instead of leaving the gate bound to a remote thumbnail.
+        if eff_role_pre == "executor" and str(b.get("executor_plan_vote") or "") == "agree":
+            _log_has_plan = any(
+                isinstance(x, dict) and str(x.get("stance") or "").strip().lower() in ("propose", "revise")
+                for x in (b.get("plan_debate_log") or [])
+            )
+            _note_txt = str(debate_note if debate_note is not None else (objection_note or "")).strip()
+            _reason_txt = [str(r).strip() for r in (reasoning or []) if str(r).strip()]
+            if eff_stance_pre in ("propose", "revise") or (not _log_has_plan and plan_author(b) != "main"):
+                if not str(b.get("plan_hash") or "").strip():
+                    # Give the authored plan a stable content identity: without it the
+                    # brief reads plan_hash=n/a, approved hashes stay empty and the
+                    # post-approval dissent guard cannot bind to this plan.
+                    b["plan_hash"] = compute_plan_hash(
+                        _note_txt + "|" + "|".join(_reason_txt)
+                    )
+                b["plan_author"] = "main"
+                b["executor_plan"] = {
+                    "summary": (_note_txt or (_reason_txt[0] if _reason_txt else ""))[:DEBATE_MAX_FIELD_CHARS],
+                    "note": (_note_txt or " ".join(_reason_txt))[:DEBATE_MAX_FIELD_CHARS],
+                    "reasoning": [r[:DEBATE_MAX_FIELD_CHARS] for r in _reason_txt][:12],
+                    "proposed_changes": [],
+                    "verification": dict(b.get("debate_verification") or {}),
+                    "plan_hash": str(b.get("plan_hash") or ""),
+                    "ts": _utc_now_iso(),
+                }
+                if eff_stance_pre in ("propose", "revise"):
+                    # A fresh authored plan re-opens the challenger window.
+                    b["helper_plan_vote"] = "pending"
+                    b["reviewer_plan_vote"] = "pending"
+                    b["debate_challenge_rounds"] = 0
+                    b["debate_challenger_suggestions"] = []
+                    b["approved_plan_hash"] = ""
         if confidence is not None and eff_role_pre == "executor":
             try:
                 conf_val = max(0.0, min(1.0, float(confidence)))
@@ -692,11 +988,13 @@ def record_plan_vote(
             if b["plan_consensus"] == "approved":
                 b["plan_consensus"] = "rejected"
             b["approved_plan_hash"] = ""
+            b["plan_approved_hash"] = ""
         elif debate_active and b["plan_consensus"] == "approved":
             conv = compute_debate_convergence(b)
             if conv == "converged":
                 b["debate_status"] = "converged"
                 b["debate_waiting_for"] = ""
+                b["plan_approved_hash"] = str(b.get("plan_hash") or "")
             else:
                 # Quality gate unmet: hold the write-lock and keep debating.
                 b["plan_consensus"] = "negotiating"
@@ -707,6 +1005,15 @@ def record_plan_vote(
             stances[_ROLE_TO_ACTOR[eff_role]] = eff_stance_pre
             b["debate_actor_stance"] = stances
         settle_debate_wait(b)
+        if (
+            b.get("plan_consensus") == "approved"
+            and str(b.get("plan_hash") or "").strip()
+            and not str(b.get("approved_plan_hash") or "").strip()
+        ):
+            # Approved via the executor-authority path (not unanimous votes yet):
+            # bind the approval to this exact plan so the brief, is_plan_approved
+            # and the post-approval dissent guard all agree on its identity.
+            b["approved_plan_hash"] = str(b.get("plan_hash")).strip()
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
         if b.get("plan_consensus") == "approved" and str(b.get("approved_plan_hash") or "").strip():
@@ -1358,6 +1665,31 @@ def debate_needs_redispatch(board: dict[str, Any]) -> bool:
         return False
 
 
+def debate_needs_challenge(board: dict[str, Any]) -> bool:
+    """A fresh executor-authored plan still owes a challenger turn.
+
+    Flow inversion: after the Main IDE authors/revises its plan, the remote/helper
+    challengers must be woken for their bounded window instead of waiting for
+    unanimous votes (which would never arrive).
+    """
+    if not isinstance(board, dict):
+        return False
+    if plan_author(board) != "main":
+        return False
+    st = str(board.get("debate_status") or "").strip().lower()
+    if st in DEBATE_TERMINAL_STATUSES or st == "waiting_provider":
+        return False
+    if int(board.get("debate_challenge_rounds") or 0) >= max_challenge_rounds():
+        return False
+    for role, actor in (("helper", "helper"), ("reviewer", "web_relay")):
+        if _effective_plan_vote(board, role) == "agree":
+            continue
+        if _actor_dissent_answered(board, actor):
+            continue
+        return True
+    return False
+
+
 def apply_debate_deadline_if_expired(board: dict[str, Any], *, now: float | None = None) -> bool:
     """Fuse an idle-but-held debate once its budget deadline passes (fail-closed).
 
@@ -1454,9 +1786,18 @@ def compute_debate_quality(board: dict[str, Any], turn: dict[str, Any]) -> dict[
     seen_refs: set[str] = set()
     grounded = 0
     ungrounded: list[str] = []
+    exec_refs = 0
     for item in scoped:
         for ev in item.get("evidence") or []:
-            if not isinstance(ev, dict) or str(ev.get("kind") or "") != "file":
+            if not isinstance(ev, dict):
+                continue
+            kind = str(ev.get("kind") or "")
+            if kind in ("test", "runtime_log"):
+                # Execution evidence is the strongest grounding there is.
+                if str(ev.get("ref") or "").strip() and bool(ev.get("verified", True)):
+                    exec_refs += 1
+                continue
+            if kind != "file":
                 continue
             ref = str(ev.get("ref") or "").strip()
             if not ref or ref in seen_refs:
@@ -1469,6 +1810,8 @@ def compute_debate_quality(board: dict[str, Any], turn: dict[str, Any]) -> dict[
                 ungrounded.append(ref)
     if file_refs:
         grounded_ratio = grounded / len(file_refs)
+    elif exec_refs:
+        grounded_ratio = 1.0
     else:
         grounded_ratio = 1.0 if not assessable else 0.0
     wis = [w for w in (turn.get("what_if_risks") or []) if isinstance(w, dict)]
@@ -1495,7 +1838,19 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
     """Return 'ok' or the reason token blocking confidence/grounding convergence."""
     min_conf, min_ground = _debate_thresholds()
     confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
+    # An executor-authored plan whose challengers are out of window is not failed by
+    # actors who never spoke: their silence is already recorded as dissent.
+    waived: set[str] = set()
+    if plan_author(board) == "main":
+        _now = time.time()
+        for _a in ("helper", "web_relay"):
+            # Out of its window, or its dissent was already answered: either way a
+            # challenger's low confidence must not re-freeze the executor's plan.
+            if _actor_out_of_window(board, _a, now=_now) or _actor_dissent_answered(board, _a):
+                waived.add(_a)
     for actor in ("helper", "web_relay", "main"):
+        if actor in waived:
+            continue
         try:
             c = float(confs.get(actor))
         except (TypeError, ValueError):
@@ -1526,6 +1881,8 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
                 continue
             shared_files.add(ref.split(":")[0].strip())
     for actor in ("helper", "web_relay", "main"):
+        if actor in waived:
+            continue
         claims = unv.get(actor)
         if isinstance(claims, list) and any(
             str(c).strip() and debate_claim_blocks_gate(c, workspace, shared_files) for c in claims
@@ -1628,8 +1985,13 @@ def _effective_plan_vote(board: dict[str, Any], role: str) -> str:
         return v
     actor = _ROLE_TO_ACTOR.get(role, "")
     st = str((board.get("debate_actor_stance") or {}).get(actor) or "").strip().lower()
-    if st in ("accept", "propose", "revise"):
+    if st == "accept":
         return "agree"
+    if st in ("propose", "revise"):
+        # A proposal IS agreement only for the plan's author; a challenger
+        # proposing an alternative is dissenting, not accepting.
+        author = plan_author(board)
+        return "agree" if author in ("", actor) else "object"
     if st in ("counter", "reject"):
         return "object"
     return v or "pending"
@@ -1654,6 +2016,7 @@ def sync_plan_votes_from_stances(
     with file_flock(lpath):
         b = {**_empty_board(sid), **_read_json_unlocked(bpath), "session_key": sid}
         stances = b.get("debate_actor_stance") if isinstance(b.get("debate_actor_stance"), dict) else {}
+        author = plan_author(b)
         changed = False
         for role, actor in (("reviewer", "web_relay"), ("helper", "helper"), ("executor", "main")):
             cur = str(b.get(f"{role}_plan_vote") or "").strip().lower()
@@ -1661,7 +2024,13 @@ def sync_plan_votes_from_stances(
                 continue
             st = str(stances.get(actor) or "").strip().lower()
             if st in ("accept", "propose", "revise"):
-                b[f"{role}_plan_vote"] = "agree"
+                # A challenger's proposal is dissent, not agreement (unless it is
+                # the plan's author). Materializing it as "agree" would open the
+                # gate on a plan the challenger never accepted.
+                if st in ("propose", "revise") and author not in ("", actor):
+                    b[f"{role}_plan_vote"] = "object"
+                else:
+                    b[f"{role}_plan_vote"] = "agree"
                 changed = True
             elif st in ("counter", "reject"):
                 b[f"{role}_plan_vote"] = "object"
@@ -1709,7 +2078,21 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     """Return 'converged' or a reason token why the pre-execution debate has not converged."""
     if not isinstance(board, dict):
         return "idle"
-    open_blockers = [
+    _p_hash = str(board.get("plan_hash") or "").strip()
+    _a_hash = str(board.get("plan_approved_hash") or "").strip()
+    if (
+        _p_hash
+        and _a_hash == _p_hash
+        and str(board.get("approved_plan_hash") or "").strip() == _p_hash
+        and str(board.get("executor_plan_vote") or "").strip().lower() == "agree"
+    ):
+        # Already approved for this exact plan: post-approval dissent is advisory
+        # review, not a gate that re-blocks the executor mid-task.
+        return "converged"
+    # Only FRESH dissent blocks: an objection past its window lapses into
+    # recorded dissent so a silent challenger cannot freeze the executor.
+    authorized = executor_plan_authorized(board)
+    open_blockers = active_open_objections(board) if authorized else [
         o
         for o in (board.get("plan_open_objections") or [])
         if isinstance(o, dict)
@@ -1723,7 +2106,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         _effective_plan_vote(board, r) == "agree"
         for r in ("helper", "reviewer", "executor")
     )
-    if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree:
+    if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree and not authorized:
         return "main_not_accepted"
     # Contract pinning: every actor must have confirmed every pinned contract
     # item before convergence is legal. Checked before vote-pending so the most
@@ -1732,6 +2115,12 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     # strict 2-of-3 quorum, never through silence alone.
     quorum_pre = _degraded_quorum_check(board)
     waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
+    if authorized:
+        waived |= {
+            a
+            for a in ("helper", "web_relay")
+            if _actor_out_of_window(board, a, now=time.time())
+        }
     contract = [
         c for c in (board.get("debate_agreed_contract") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()
     ]
@@ -1743,30 +2132,41 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
             confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
             if any(str(c.get("name") or "").strip() not in confirmed for c in contract):
                 return "contract_unconfirmed"
-    if not votes_agree:
+    if not votes_agree and not authorized:
         remaining_agree = all(
             _effective_plan_vote(board, r) == "agree" for r in ("helper", "executor")
         )
         if not (quorum_pre and waived == {"web_relay"} and remaining_agree):
             return "votes_pending"
         board["debate_degraded_quorum"] = quorum_pre
+    if authorized:
+        board["debate_authority"] = "executor_plan"
+        board["debate_degraded_quorum"] = {
+            "actor": "challengers",
+            "reason": "bounded_window_expired",
+            "plan_author": "main",
+        }
     # Adversarial-depth gate (production): a plan nobody objected to is a rubber
     # stamp, not a debate. Require >=1 objection raised (the open-blocker check above
     # guarantees it was resolved) before converging. This applies even when the relay
     # is degraded/waived - helper and main are local and can always raise the objection.
-    if _require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
+    # For an executor-authored plan whose challenge window has CLOSED, the adversarial
+    # opportunity already lapsed by design: the challenge/evolution gates must not
+    # resurrect a deadlock over a silent remote actor.
+    if not authorized and _require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
         return "no_challenge"
     # Evolution gate (production): an objection was raised but the plan was never
     # REVISED to incorporate it -> the debate did not actually develop ideas, it just
     # rubber-stamped after one token challenge. Require >=1 revise after any objection.
     if (
-        _require_evolution()
+        not authorized
+        and _require_evolution()
         and int(board.get("debate_objections_raised") or 0) >= 1
         and int(board.get("debate_revise_count") or 0) < 1
     ):
         return "no_evolution"
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
-    if not (ver.get("commands") or ver.get("expected")):
+    if not authorized and not (ver.get("commands") or ver.get("expected")):
         return "no_verification"
     gate = compute_debate_quality_gate(board)
     if gate != "ok":
@@ -1837,6 +2237,17 @@ def record_debate_turn(
         b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
         # Reduce responses into objections.
         obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
+        _empirical = {
+            str(ev.get("kind") or "").strip().lower()
+            for ev in (norm.get("evidence") or [])
+            if isinstance(ev, dict)
+        } & {"test", "runtime_log"}
+
+        def _empirical_evidence_present() -> bool:
+            # Evidence of execution: a test run or a captured runtime log. A file
+            # citation (or a command suggestion) is reading/intent, not proof.
+            return bool(_empirical)
+
         resp_by_id: dict[str, dict[str, Any]] = {}
         for resp in norm.get("responses") or []:
             oid = str(resp.get("objection_id") or "").strip()
@@ -1846,6 +2257,16 @@ def record_debate_turn(
             for o in obs:
                 if str(o.get("id") or "") == oid:
                     disp = str(resp.get("disposition") or "").strip().lower() or "resolved"
+                    if (
+                        disp == "resolved"
+                        and plan_author(b) == "main"
+                        and actor != str(o.get("raised_by") or "")
+                        and not _empirical_evidence_present()
+                    ):
+                        # A third party cannot close a runtime claim by reading code.
+                        # It stays open (partially_resolved) until someone runs
+                        # something or explicitly accepts the risk.
+                        disp = "partially_resolved"
                     o["status"] = disp
                     o["disposition"] = disp
                     o["response_rationale"] = str(resp.get("rationale") or "")[:DEBATE_MAX_FIELD_CHARS]
@@ -1862,6 +2283,14 @@ def record_debate_turn(
 
         _sev_rank = {"minor": 0, "major": 1, "blocker": 2}
         for ob in norm.get("objections") or []:
+            if (
+                plan_author(b) == "main"
+                and str(ob.get("severity") or "").strip().lower() in ("blocker", "major")
+                and not str(ob.get("requested_change") or "").strip()
+            ):
+                # Non-actionable dissent: a blocker must name what to change, else it
+                # parks the executor on a claim nobody can act on. Demote to a question.
+                ob["severity"] = "question"
             # Content dedup: the same still-open claim raised again (by any actor)
             # merges into the original objection instead of minting a twin entry.
             key = _claim_key(ob.get("claim"))
@@ -1921,6 +2350,8 @@ def record_debate_turn(
                         "requested_change": ob.get("requested_change") or "",
                         "status": "open",
                         "raised_by": actor,
+                        # Freshness drives the bounded dissent window.
+                        "created_at": time.time(),
                     }
                 )
         b["plan_open_objections"] = obs
@@ -1974,7 +2405,8 @@ def record_debate_turn(
             keep_signoffs = False
 
         if plan_hash:
-            if old_h and old_h != plan_hash and not keep_signoffs:
+            _challenger_pre = actor != "main" and plan_author(b) == "main"
+            if old_h and old_h != plan_hash and not keep_signoffs and not _challenger_pre:
                 b["helper_plan_vote"] = "pending"
                 b["reviewer_plan_vote"] = "pending"
                 b["executor_plan_vote"] = "pending"
@@ -1986,31 +2418,74 @@ def record_debate_turn(
                 # Resetting here forces each new plan to earn its own objection + revise.
                 b["debate_objections_raised"] = 0
                 b["debate_revise_count"] = 0
-            b["plan_hash"] = plan_hash
+            if not _challenger_pre:
+                b["plan_hash"] = plan_hash
         if stance in ("propose", "revise"):
-            b[f"{role}_plan_vote"] = "agree"
-            for other in ("helper", "reviewer", "executor"):
-                if other != role:
-                    if keep_signoffs:
-                        # keep actors that already agreed on the identical contract/structure
-                        if str(b.get(f"{other}_plan_vote") or "").lower() != "agree":
+            if actor == "main":
+                # Main IDE authors the plan of record: it is the only actor with
+                # live workspace truth, and the brief/write-gate bind to it.
+                b["plan_author"] = "main"
+                b["executor_plan"] = {
+                    "summary": str(norm.get("summary") or "")[:DEBATE_MAX_FIELD_CHARS],
+                    "note": str(norm.get("summary") or " ".join(norm.get("reasoning") or []))[
+                        :DEBATE_MAX_FIELD_CHARS
+                    ],
+                    "reasoning": [
+                        str(r).strip()[:DEBATE_MAX_FIELD_CHARS] for r in (norm.get("reasoning") or []) if str(r).strip()
+                    ][:12],
+                    "proposed_changes": [dict(pc) for pc in (norm.get("proposed_changes") or []) if isinstance(pc, dict)][:12],
+                    "verification": dict(norm.get("verification") or {}),
+                    "plan_hash": plan_hash or str(b.get("plan_hash") or ""),
+                    "ts": _utc_now_iso(),
+                }
+                b["debate_challenge_rounds"] = 0
+                b["debate_challenger_suggestions"] = []
+            challenger_mode = actor != "main" and plan_author(b) == "main"
+            if challenger_mode:
+                # Bounded challenger: can object and suggest, but never resets the
+                # executor's authorship/vote nor rewrites the contract of record.
+                # Its own vote stays pending: suggesting an alternative is not
+                # agreeing to the executor's plan.
+                b[f"{role}_plan_vote"] = "pending"
+                b["debate_challenge_rounds"] = int(b.get("debate_challenge_rounds") or 0) + 1
+                suggestions = [dict(x) for x in (b.get("debate_challenger_suggestions") or []) if isinstance(x, dict)]
+                suggestions.append(
+                    {
+                        "actor": actor,
+                        "summary": str(norm.get("summary") or "")[:600],
+                        "changes": [dict(pc) for pc in (norm.get("proposed_changes") or []) if isinstance(pc, dict)][:8],
+                        "ts": _utc_now_iso(),
+                    }
+                )
+                b["debate_challenger_suggestions"] = suggestions[-8:]
+            else:
+                b[f"{role}_plan_vote"] = "agree"
+                for other in ("helper", "reviewer", "executor"):
+                    if other != role:
+                        if keep_signoffs:
+                            # keep actors that already agreed on the identical contract/structure
+                            if str(b.get(f"{other}_plan_vote") or "").lower() != "agree":
+                                b[f"{other}_plan_vote"] = "pending"
+                        else:
                             b[f"{other}_plan_vote"] = "pending"
-                    else:
-                        b[f"{other}_plan_vote"] = "pending"
-            b["approved_plan_hash"] = ""
-            # Execution contract pinning: the (re)proposal defines the contract,
-            # but a wording-only revise that omits contract preserves old_contract.
-            if new_contract or not (keep_signoffs and old_contract):
-                b["debate_agreed_contract"] = new_contract
-            if not keep_signoffs:
-                # a revised plan that changed the contract/structure resets all signoffs.
-                b["debate_contract_signoffs"] = {}
-            if norm.get("verification"):
-                b["debate_verification"] = norm["verification"]
+                b["approved_plan_hash"] = ""
+                # Execution contract pinning: the (re)proposal defines the contract,
+                # but a wording-only revise that omits contract preserves old_contract.
+                if new_contract or not (keep_signoffs and old_contract):
+                    b["debate_agreed_contract"] = new_contract
+                if not keep_signoffs:
+                    # a revised plan that changed the contract/structure resets all signoffs.
+                    b["debate_contract_signoffs"] = {}
+                if norm.get("verification"):
+                    b["debate_verification"] = norm["verification"]
         elif stance == "accept":
             b[f"{role}_plan_vote"] = "agree"
         elif stance in ("counter", "reject"):
             b[f"{role}_plan_vote"] = "object"
+            if actor != "main" and plan_author(b) == "main":
+                # Counters are challenge rounds too: the bounded window must measure
+                # every remote turn that holds the gate, not just replacement plans.
+                b["debate_challenge_rounds"] = int(b.get("debate_challenge_rounds") or 0) + 1
             b["plan_objection_note"] = norm.get("summary") or str((norm.get("objections") or [{}])[0].get("claim") or "")
         # need_context/verify/abstain do not change votes.
         stances = dict(b.get("debate_actor_stance") or {})
@@ -2163,6 +2638,7 @@ def record_debate_turn(
             b["debate_status"] = "converged"
             b["debate_waiting_for"] = ""
             b["debate_outcome_reason"] = "converged"
+            b["plan_approved_hash"] = str(b.get("plan_hash") or "")
         elif stance in ("counter", "reject"):
             b["debate_status"] = "running"
             b["debate_waiting_for"] = "web_relay" if actor != "web_relay" else "helper"
@@ -2176,6 +2652,13 @@ def record_debate_turn(
             b["debate_status"] = "running"
         b["debate_last_error"] = ""
         settle_debate_wait(b)
+        if (
+            b.get("plan_consensus") == "approved"
+            and str(b.get("plan_hash") or "").strip()
+            and not str(b.get("approved_plan_hash") or "").strip()
+        ):
+            # Executor-authority approval: same plan identity binding as above.
+            b["approved_plan_hash"] = str(b.get("plan_hash")).strip()
         b["updated_at"] = time.time()
         b["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, b)
@@ -2232,12 +2715,54 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
             cval = str(c.get("value") or c.get("detail") or "").strip()[:80]
             lines.append(f"- {cname}" + (f" = {cval}" if cval else ""))
     log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
+    author = plan_author(board)
+    exec_plan = executor_plan_entry(board) if author == "main" else None
     plan_entry: dict[str, Any] | None = None
     for item in reversed(log):
         if str(item.get("stance") or "") in ("propose", "revise"):
             plan_entry = item
             break
-    if plan_entry:
+    if exec_plan:
+        # The executor's own plan is the plan of record: render it verbatim
+        # (its reasoning, not a remote thumbnail) so the writer keeps its thinking.
+        lines.append(f"Plan of record: authored by Main IDE (executor), plan_hash={str(exec_plan.get('plan_hash') or board.get('plan_hash') or 'n/a')}")
+        note = " ".join(str(exec_plan.get("note") or exec_plan.get("summary") or "").split())
+        if note:
+            lines.append(f"- Plan: {note[:420]}")
+        shown = 0
+        for r in exec_plan.get("reasoning") or []:
+            txt = " ".join(str(r).split())
+            if not txt or txt == note:
+                continue
+            lines.append(f"- Why: {txt[:240]}")
+            shown += 1
+            if shown >= 3:
+                break
+        steps: list[str] = []
+        files: list[str] = []
+        for pc in (exec_plan.get("proposed_changes") or [])[:8]:
+            if not isinstance(pc, dict):
+                continue
+            fpath = str(pc.get("file") or "").strip()
+            sym = str(pc.get("symbol") or "").strip()[:48]
+            chg = " ".join(str(pc.get("change") or "").split())[:140]
+            if fpath:
+                files.append(fpath)
+            if fpath and (sym or chg):
+                loc = f"{fpath}:{sym}" if sym else fpath
+                steps.append(f"- {loc}" + (f" — {chg}" if chg else ""))
+        if steps:
+            lines.extend(steps)
+        elif files:
+            lines.append("Files: " + ", ".join(dict.fromkeys(files))[:220])
+        sug = [s for s in (board.get("debate_challenger_suggestions") or []) if isinstance(s, dict)]
+        if sug:
+            last_sug = sug[-1]
+            lines.append(
+                f"Challenger suggestions (advisory, yours to accept or reject): {str(last_sug.get('actor') or '?')} -> "
+                + " ".join(str(last_sug.get("summary") or "").split())[:220]
+            )
+    elif plan_entry:
         steps: list[str] = []
         files: list[str] = []
         for pc in (plan_entry.get("proposed_changes") or [])[:8]:
@@ -2252,7 +2777,7 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
                 loc = f"{fpath}:{sym}" if sym else fpath
                 steps.append(f"- {loc}" + (f" — {chg}" if chg else ""))
         if steps:
-            lines.append("Steps (execute directly; design settled by Web Relay):")
+            lines.append("Steps (ADVISORY ONLY - provisional, the executor has not authored a plan yet):")
             lines.extend(steps)
         elif files:
             lines.append("Files: " + ", ".join(dict.fromkeys(files))[:220])
@@ -2269,7 +2794,24 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
     ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
     cmds = [str(c).strip() for c in (ver.get("commands") or [])[:3] if str(c).strip()]
     if cmds:
-        lines.append("Verify: " + " && ".join(cmds)[:200])
+        _exec_note = ""
+        if ver.get("executed_at"):
+            _exec_note = f"  [executed exit={ver.get('executed_exit_code')} at {str(ver.get('executed_at'))[:19]}]"
+        lines.append("Verify: " + " && ".join(cmds)[:200] + _exec_note)
+    accepted = [
+        o
+        for o in (board.get("plan_open_objections") or [])
+        if isinstance(o, dict) and str(o.get("status") or "") == "accepted_risk"
+    ]
+    if accepted:
+        lines.append(
+            "Accepted risks (no proof, decide consciously): "
+            + " | ".join(
+                f"{o.get('id')}: {str(o.get('claim') or '')[:70]}"
+                + (f" ({str(o.get('response_rationale') or '')[:50]})" if o.get("response_rationale") else "")
+                for o in accepted[:3]
+            )
+        )
     open_ids = [
         str(o.get("id") or "")
         for o in (board.get("plan_open_objections") or [])
@@ -2277,13 +2819,28 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
         and str(o.get("severity") or "") in ("blocker", "major")
         and str(o.get("status") or "open") not in DEBATE_CLOSED_OBJECTION_STATUSES
     ]
+    fresh_ids = {str(o.get("id") or "") for o in active_open_objections(board)}
     if open_ids:
-        lines.append(f"OPEN objections to answer: {', '.join(open_ids)}")
+        blocking = [i for i in open_ids if i in fresh_ids]
+        lapsed = [i for i in open_ids if i not in fresh_ids]
+        if blocking:
+            lines.append(f"OPEN objections to answer: {', '.join(blocking)}")
+        if lapsed:
+            lines.append(f"Recorded dissent (window closed, advisory only): {', '.join(lapsed)}")
     ph = str(board.get("plan_hash") or "")
     hv = str(board.get("helper_plan_vote") or "pending")
     rv = str(board.get("reviewer_plan_vote") or "pending")
     ev = str(board.get("executor_plan_vote") or "pending")
-    lines.append(f"Votes: helper={hv} reviewer={rv} executor={ev} plan_hash={ph or 'n/a'}")
+    rounds = int(board.get("debate_challenge_rounds") or 0)
+    lines.append(
+        f"Votes: helper={hv} reviewer={rv} executor={ev} plan_hash={ph or 'n/a'} "
+        f"(challenge rounds {rounds}/{max_challenge_rounds()})"
+    )
+    if exec_plan and (hv != "agree" or rv != "agree"):
+        lines.append(
+            "Write authorization: executor-authored plan; a challenger can hold it only inside its "
+            f"{int(dissent_grace_sec())}s dissent window - silence never blocks the executor."
+        )
     memo = str(board.get("debate_main_memo") or "").strip()
     if memo:
         lines.append("Helper memo: " + memo[:400])
@@ -2583,6 +3140,7 @@ def add_advisory_note(
     model: str = "",
     ttl_sec: float = DEFAULT_ADVISORY_TTL_SECONDS,
     task_id: str = "",
+    pull_only: bool = False,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     cleaned = str(text or "").strip()
@@ -2603,6 +3161,9 @@ def add_advisory_note(
         "ttl_sec": max(15.0, float(ttl_sec)),
         "created_at": now,
         "consumed": False,
+        # Pull-only notes are stored (same content + TTL) but never pushed into
+        # the executor's context by the hook; the agent reads them on demand.
+        "pull_only": bool(pull_only),
     }
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
@@ -2910,21 +3471,28 @@ def record_expansion_proposals(
     *,
     response_chars: int = 0,
     base_dir: Path | str | None = None,
+    count_round: bool = True,
 ) -> dict[str, Any]:
     """Ingest one expansion-review answer: {proposals:[{title,why,files,size}],
     nothing_above_value}. Deterministic filtering: small = <=2 files under
     src/ or tests/; everything else is DEFERRED for user approval. Dedupes
-    against history; enforces stop rules. Never touches the debate budget."""
+    against history; enforces stop rules. Never touches the debate budget.
+
+    ``count_round=False`` (used by the Continuous Ideation Engine) feeds the build
+    queue WITHOUT consuming the one-shot expansion-review budget (expansion_round /
+    expansion_budget.calls), so a large CIE tree does not instantly trip
+    _expansion_stop_reason and disable the autonomous build loop."""
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
         merged = {**_empty_board(sk), **cur, "session_key": sk}
-        budget = dict(merged.get("expansion_budget") or {})
-        budget["calls"] = int(budget.get("calls") or 0) + 1
-        budget["chars"] = int(budget.get("chars") or 0) + max(0, int(response_chars))
-        merged["expansion_budget"] = budget
-        merged["expansion_round"] = int(merged.get("expansion_round") or 0) + 1
+        if count_round:
+            budget = dict(merged.get("expansion_budget") or {})
+            budget["calls"] = int(budget.get("calls") or 0) + 1
+            budget["chars"] = int(budget.get("chars") or 0) + max(0, int(response_chars))
+            merged["expansion_budget"] = budget
+            merged["expansion_round"] = int(merged.get("expansion_round") or 0) + 1
 
         raw_props = payload.get("proposals") if isinstance(payload, dict) else None
         known = {
@@ -2998,6 +3566,67 @@ def pop_next_expansion(session_key: str, *, base_dir: Path | str | None = None) 
         merged["expansion_state"] = "proposed"
         _write_json_unlocked(bpath, merged)
         return nxt
+
+
+def drain_next_expansion_to_active(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
+    """Serial drain of the build queue. If NOTHING is active but approved items remain
+    queued and no stop reason applies, promote the next one into expansion_active so the
+    post-invocation build nudge executes it. This closes the gap where the queue previously
+    only popped its FIRST item per arm (state left as 'queued' had no popper), so a CIE tree
+    (or any multi-item queue) now builds item-by-item until empty or capped. Idempotent and
+    flock-guarded; never overrides an already-active item."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        merged = {**_empty_board(sk), **_read_json_unlocked(bpath), "session_key": sk}
+        act = merged.get("expansion_active")
+        if isinstance(act, dict) and str(act.get("title") or "").strip():
+            return merged  # something is already active - do not steal its slot
+        if _expansion_stop_reason(merged):
+            return merged
+        queue = [q for q in (merged.get("expansion_queue") or []) if isinstance(q, dict)]
+        nxt = next((q for q in queue if str(q.get("status") or "") == "approved"), None)
+        if nxt is None:
+            return merged
+        merged["expansion_queue"] = [q for q in queue if q is not nxt]
+        merged["expansion_active"] = {"title": nxt.get("title"), "why": nxt.get("why"), "files": nxt.get("files") or []}
+        merged["expansion_state"] = "proposed"
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def next_cie_build_note(session_key: str, *, base_dir: Path | str | None = None) -> str:
+    """Return a 'build now' instruction for the next queued CIE idea, or "".
+
+    Gated on the durable ``cie_build_pending`` signal that the Continuous Ideation Engine
+    sets when its tree is ready, so this never pre-empts the normal one-shot expansion arm.
+    Drains the first approved item into expansion_active (via drain_next_expansion_to_active)
+    and formats the build directive. Self-clearing: once the queue is empty or a stop reason
+    applies, it drops the pending flag so the agent stops being nudged."""
+    sk = validate_session_key(session_key)
+    if not expansion_enabled():
+        return ""
+    b = load_blackboard(sk, base_dir=base_dir)
+    if not b.get("cie_build_pending"):
+        return ""
+    if _expansion_stop_reason(b):
+        update_blackboard(sk, {"cie_build_pending": False, "expansion_due": False}, base_dir=base_dir)
+        return ""
+    merged = drain_next_expansion_to_active(sk, base_dir=base_dir)
+    act = merged.get("expansion_active")
+    if not (isinstance(act, dict) and str(act.get("title") or "").strip()):
+        update_blackboard(sk, {"cie_build_pending": False, "expansion_due": False}, base_dir=base_dir)
+        return ""
+    files = ", ".join(str(f) for f in (act.get("files") or [])[:3]) or "choose minimal"
+    return (
+        "[FrostByte CIE - build now] An idea tree from Continuous Ideation is queued and ready. "
+        f"Implement the next item now (autonomous, small): \"{str(act.get('title'))[:90]}\" - "
+        f"{str(act.get('why') or '')[:160]} (files: {files}). Follow existing contract conventions, "
+        "add/adjust regression tests, run python -m pytest -q, then install-plugin --no-mcp and doctor. "
+        "Do not ask the user; proceed. More queued sub-ideas will follow on subsequent turns."
+    )[:760]
 
 
 def try_claim_post_fix_review(
@@ -3112,7 +3741,11 @@ def pop_next_advisory_note(
     now: float | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Return and mark consumed the oldest unexpired unconsumed advisory note (<25ms path)."""
+    """Return and mark consumed the oldest unexpired unconsumed advisory note (<25ms path).
+
+    Notes flagged ``pull_only`` are skipped (left unconsumed): they are stored for
+    on-demand reads via ``pull_advisory_notes`` only, never pushed into context.
+    """
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
     if not bpath.is_file():
@@ -3127,11 +3760,12 @@ def pop_next_advisory_note(
         notes = _prune_notes(raw_notes, now=ts_now)
         chosen: dict[str, Any] | None = None
         for note in notes:
-            if not note.get("consumed"):
-                note["consumed"] = True
-                note["consumed_at"] = ts_now
-                chosen = dict(note)
-                break
+            if note.get("consumed") or note.get("pull_only"):
+                continue
+            note["consumed"] = True
+            note["consumed_at"] = ts_now
+            chosen = dict(note)
+            break
         if chosen is None:
             if len(notes) != orig_len:
                 cur["advisory_notes"] = notes
@@ -3148,6 +3782,54 @@ def pop_next_advisory_note(
         cur["updated_at_iso"] = _utc_now_iso()
         _write_json_unlocked(bpath, cur)
         return chosen
+
+
+def pull_advisory_notes(
+    session_key: str,
+    *,
+    purpose: str = "",
+    now: float | None = None,
+    base_dir: Path | str | None = None,
+    consume: bool = True,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Read (and by default consume) live advisory notes — the pull channel.
+
+    Same stored content and TTL as the push path; the difference is only that the
+    agent decides when to look instead of the hook injecting it mid-task.
+    """
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    if not bpath.is_file():
+        return []
+    ts_now = time.time() if now is None else float(now)
+    want = str(purpose or "").strip().lower()
+    cap = max(1, min(MAX_ADVISORY_NOTES, int(limit)))
+    out: list[dict[str, Any]] = []
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        if not cur:
+            return []
+        notes = _prune_notes(cur.get("advisory_notes"), now=ts_now)
+        changed = False
+        for note in notes:
+            if note.get("consumed"):
+                continue
+            if want and str(note.get("purpose") or "").strip().lower() != want:
+                continue
+            out.append(dict(note))
+            if consume:
+                note["consumed"] = True
+                note["consumed_at"] = ts_now
+                changed = True
+            if len(out) >= cap:
+                break
+        if changed:
+            cur["advisory_notes"] = notes
+            cur["updated_at"] = ts_now
+            cur["updated_at_iso"] = _utc_now_iso()
+            _write_json_unlocked(bpath, cur)
+    return out
 
 
 def record_telemetry_signal(

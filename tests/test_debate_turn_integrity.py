@@ -243,7 +243,7 @@ class StepLeaseTests(unittest.TestCase):
     def test_step_debate_releases_lease_after_turn(self) -> None:
         cb.update_blackboard(self.sid, {"goal_summary": "g"}, base_dir=self.cdir)
         prov = _FakeProvider([_turn("web_relay", "propose")])
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir)
         self.assertEqual(prov.calls, 1)
         b = cb.load_blackboard(self.sid, base_dir=self.cdir)
         lease = b.get("debate_step_lease") or {}
@@ -254,7 +254,7 @@ class StepLeaseTests(unittest.TestCase):
     def test_step_debate_releases_lease_on_provider_error(self) -> None:
         cb.update_blackboard(self.sid, {"goal_summary": "g"}, base_dir=self.cdir)
         prov = _FakeProvider([])  # immediately exhausted -> abstain turn
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir)
         b = cb.load_blackboard(self.sid, base_dir=self.cdir)
         self.assertFalse((b.get("debate_step_lease") or {}).get("holder"))
 

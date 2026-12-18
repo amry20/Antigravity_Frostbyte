@@ -97,7 +97,9 @@ class ActorAliasTests(unittest.TestCase):
 
 
 class NoPlanSchedulingTests(unittest.TestCase):
-    def test_verify_loop_without_proposal_routes_to_proposer(self) -> None:
+    # Flow inversion: with no plan of record the floor goes to the Main IDE
+    # (the only actor with live workspace truth), never to the remote proposer.
+    def test_verify_loop_without_proposal_routes_to_executor_author(self) -> None:
         board = {
             "plan_consensus": "none",
             "plan_hash": "n/a",
@@ -111,16 +113,16 @@ class NoPlanSchedulingTests(unittest.TestCase):
             "executor_plan_vote": "pending",
             "plan_open_objections": [],
         }
-        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(board), "main")
 
-    def test_empty_plan_hash_also_routes_to_proposer(self) -> None:
+    def test_empty_plan_hash_also_routes_to_executor_author(self) -> None:
         board = {
             "plan_consensus": "none",
             "plan_debate_log": [{"role": "helper", "stance": "verify", "vote": "pending", "note": "v"}],
             "debate_actor_stance": {"helper": "verify"},
             "plan_open_objections": [],
         }
-        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(board), "main")
 
     def test_recorded_proposal_ends_proposer_priority(self) -> None:
         board = {

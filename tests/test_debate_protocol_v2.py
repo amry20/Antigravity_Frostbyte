@@ -237,6 +237,7 @@ class HopPromptCompactTests(unittest.TestCase):
                 sid,
                 providers={"web_relay": FakeWeb()},
                 config=debate_engine.DebateConfig(),
+                actor="web_relay",
                 base_dir=cdir,
             )
             self.assertGreaterEqual(len(prompts), 2)

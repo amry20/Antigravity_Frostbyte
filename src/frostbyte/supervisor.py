@@ -519,6 +519,17 @@ def run_supervisor(
         except Exception as exc:
             print(f"[warn] Web Relay sidecar supervisor failed to start: {exc}", flush=True)
 
+        # 2b. CIE wake-from-idle supervisor (bounded, idle-gated; disable with FROSTBYTE_CIE_WAKE=0)
+        try:
+            from . import cie_wake as _cw
+
+            if _cw.wake_enabled():
+                _wake_th = Thread(target=_cw.wake_watch_loop, args=(stop_event, None), name="frostbyte-cie-wake", daemon=True)
+                _wake_th.start()
+                print("[ok] CIE wake supervisor running (idle-gated headless build worker).", flush=True)
+        except Exception as exc:
+            print(f"[warn] CIE wake supervisor failed to start: {exc}", flush=True)
+
         # 3. Optionally launch Antigravity IDE (detached unless kill_ide_on_exit is set)
         if launch_ide:
             ide_exe = _default_ide_path()
