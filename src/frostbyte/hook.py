@@ -4078,6 +4078,57 @@ def handle_post_invocation(
         except Exception:
             pass
 
+        # Post-delivery nudge: the plan is approved and code was written, but the loop
+        # can stall at "waiting_main_already_accepted" because the Mid-loop Stage-2 trigger
+        # only fires on a SUBSEQUENT tool call. At the END of the turn, if a delivered task
+        # has not yet entered review (review_round==0) and no review is already pending, push
+        # the agent to run the full test suite and let Stage-2 review proceed - so one prompt
+        # reliably reaches test+review instead of freezing right after writing files.
+        try:
+            if conv_id and conv_id != "default" and not os.environ.get("PYTEST_CURRENT_TEST"):
+                import hashlib as _hld
+
+                from . import collab_blackboard as _cbdd
+
+                _cdirD = _cbdd.resolve_collab_dir()
+                _bpD, _ = _cbdd._board_paths(conv_id, _cdirD)
+                if _bpD.is_file():
+                    _bD = _cbdd.load_blackboard(conv_id, base_dir=_cdirD)
+                    _approvedD = str(_bD.get("approved_plan_hash") or "").strip()
+                    _modsD = _bD.get("modified_files") or []
+                    _rrD = int(_bD.get("review_round") or 0)
+                    _pw = _bD.get("pending_web_task") if isinstance(_bD.get("pending_web_task"), dict) else {}
+                    _review_pending = str(_pw.get("purpose") or "") == "post_fix_review"
+                    if _approvedD and _modsD and _rrD == 0 and not _review_pending:
+                        _dkey = f"delivery_nudge:{conv_id}:{_hld.sha1(_approvedD.encode()).hexdigest()[:12]}"
+                        if int(state.get(_dkey, 0) or 0) < 2:
+                            state[_dkey] = int(state.get(_dkey, 0) or 0) + 1
+                            _save_post_invocation_state(state_path, state)
+                            _nfiles = len(_modsD)
+                            return {
+                                "terminationBehavior": "force_continue",
+                                "injectSteps": [
+                                    {
+                                        "userMessage": {
+                                            "items": [
+                                                {
+                                                    "text": (
+                                                        "[FrostByte post-delivery] Plan approved and "
+                                                        f"{_nfiles} file(s) written. Do NOT stop here. "
+                                                        "1) Run `python -m pytest -q` and fix until green. "
+                                                        "2) Let the Stage-2 review run on the diff. "
+                                                        "3) Address any review findings, then finish. "
+                                                        "Proceed autonomously; do not ask the user to continue."
+                                                    )
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ],
+                            }
+        except Exception:
+            pass
+
         # Gate-violation net (runs before stall logic): if the pre-execution
         # debate is live, the plan is NOT approved, and the workspace has dirty
         # files, some mutation path bypassed the PreToolUse deny (unknown tool
