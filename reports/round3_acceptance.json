@@ -1,0 +1,38 @@
+{
+  "baseline": {
+    "gate_chars_3slices": 4615,
+    "packet_full_chars": 2368,
+    "midcheck_push": true,
+    "ctx_chars": 14940
+  },
+  "changes": [
+    {
+      "id": "D1",
+      "file": "src/frostbyte/smart_router.py",
+      "metric": "midcheck_push",
+      "before": true,
+      "after": false,
+      "cmd": "python -m pytest -q tests/test_round3_leak_closure.py -k test_d1_web_relay_mid_task_check_is_pull_only"
+    },
+    {
+      "id": "D2",
+      "file": "src/frostbyte/hook.py",
+      "metric": "gate_chars_3slices",
+      "before": 4615,
+      "after": 2417,
+      "delta_pct": -47.6,
+      "cmd": "python -m pytest -q tests/test_round3_leak_closure.py -k test_d2_executor_gate_uses_compact_slices_while_relay_keeps_full"
+    }
+  ],
+  "tests": {
+    "passed": 1098,
+    "failed": 0,
+    "cmd": "python -m pytest -q"
+  },
+  "unfinished": [
+    {
+      "item": "Full gate chars reduction >= 60%",
+      "why_unknown": "Passing compact=True in hook._plan_gate_instruction reduced packet_chars 2368->170 (-92.8%) and full gate_chars 4615->2417 (-47.6%). Reaching >=60% on full gate_chars would require trimming ~2.2 KB of fixed STEP 1/STEP 2 instruction boilerplate, which was left intact."
+    }
+  ]
+}

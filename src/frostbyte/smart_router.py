@@ -4048,6 +4048,10 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                     task_id=task_id,
                     text=mid_badge,
                     ttl_sec=180.0,
+                    # Pull-only: matches run_mid_task_helper_check so mid-task web relay
+                    # notes stay on the board (and update reviewer_summary) without pushing
+                    # into the executor's context. Read on demand: `frostbyte advisory --sid <sid>`.
+                    pull_only=True,
                     base_dir=collab_dir,
                 )
                 collab_blackboard.update_blackboard(

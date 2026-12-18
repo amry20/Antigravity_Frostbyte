@@ -891,7 +891,7 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         cc_names = [str(c.get("name") if isinstance(c, dict) else c).strip() for c in (board.get("debate_agreed_contract") or [])]
         cc_arg = "".join(f" --contract-confirmed {n}" for n in cc_names[:10] if n)
         cc_note = " and repeat --contract-confirmed for EVERY pinned contract name (accept without full contract confirmation keeps convergence held)" if cc_names and any(cc_names) else ""
-        packet_txt = collab_blackboard.format_debate_packet(board)
+        packet_txt = collab_blackboard.format_debate_packet(board, compact=True)
         packet_sec = f"\n{packet_txt}" if packet_txt else ""
         open_ids = [
             str(o.get("id") or "")

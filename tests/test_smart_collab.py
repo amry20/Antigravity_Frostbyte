@@ -1750,19 +1750,28 @@ class TestSmartCollab(unittest.TestCase):
                 patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_mid_ok", "status": "completed", "display_text": "ON_TRACK: diff looks solid."}),
             ):
                 smart_router.run_collab_job({"session_key": "sess-mid-ok", "purpose": "mid_task_check", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
-            ok_note = collab_blackboard.pop_next_advisory_note("sess-mid-ok", base_dir=collab_dir)
-            self.assertIsNotNone(ok_note)
+            # Pull-only: the web_relay mid-task verdict is stored, never pushed.
+            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-mid-ok", base_dir=collab_dir))
+            ok_notes = collab_blackboard.pull_advisory_notes("sess-mid-ok", purpose="mid_task_check", base_dir=collab_dir)
+            self.assertEqual(len(ok_notes), 1)
+            ok_note = ok_notes[0]
             self.assertIn("Mid-Check", ok_note["text"])
             self.assertIn("ON_TRACK", ok_note["text"])
+            self.assertEqual(ok_note["source"], "web_relay")
+            self.assertEqual(float(ok_note["ttl_sec"]), 180.0)
 
             with (
                 patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_mid_warn", "status": "running"}),
                 patch.object(web_relay_client, "wait_for_task", return_value={"task_id": "task_mid_warn", "status": "completed", "display_text": "WATCH_OUT: missing lock guard."}),
             ):
                 smart_router.run_collab_job({"session_key": "sess-mid-warn", "purpose": "mid_task_check", "prompt": "diff", "collab_dir": str(collab_dir), "relay_dir": str(relay_dir)})
-            warn_note = collab_blackboard.pop_next_advisory_note("sess-mid-warn", base_dir=collab_dir)
-            self.assertIsNotNone(warn_note)
+            self.assertIsNone(collab_blackboard.pop_next_advisory_note("sess-mid-warn", base_dir=collab_dir))
+            warn_notes = collab_blackboard.pull_advisory_notes("sess-mid-warn", purpose="mid_task_check", base_dir=collab_dir)
+            self.assertEqual(len(warn_notes), 1)
+            warn_note = warn_notes[0]
             self.assertIn("WATCH_OUT", warn_note["text"])
+            self.assertEqual(warn_note["source"], "web_relay")
+            self.assertEqual(float(warn_note["ttl_sec"]), 180.0)
 
             # 6b) run_mid_task_helper_check records visible Helper mid-task advisory + auto_route_log
             with patch.object(
