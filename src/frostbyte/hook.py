@@ -909,14 +909,28 @@ def _maybe_redispatch_gate_hold(
                 base_dir=cdir,
             )
             return False
+        try:
+            from . import debate_engine as _de
+
+            _diag = _de.diagnose_debate_stall(board)
+            if _diag.get("stalled") and _diag.get("recovery_action") == "fuse":
+                _de.recover_debate_stall(sid, base_dir=cdir)
+                return False
+            if _diag.get("stalled") and _diag.get("recovery_action") == "reroute":
+                _rec = _de.recover_debate_stall(sid, base_dir=cdir)
+                if _rec.get("fused"):
+                    return False
+        except Exception:
+            _diag = {}
         collab_blackboard.update_blackboard(sid, {"debate_gate_redispatch_at": now}, base_dir=cdir)
         rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=str(ws_cwd)) if ws_cwd else sid
+        _diag_hint = f" Stall diagnosis: {_diag.get('summary')}." if isinstance(_diag, dict) and _diag.get("stalled") else ""
         job = {
             "session_key": sid,
             "purpose": "plan",
             "prompt": (
                 f"[FrostByte Quality Gate Hold | status={gate}] Continue the pre-execution debate: "
-                "the quality gate is unmet (confidence/grounding/unverified claims). Run targeted verification turns."
+                f"the quality gate is unmet (confidence/grounding/unverified claims). Run targeted verification turns.{_diag_hint}"
             ),
             "model": "fast",
             "effort": "auto",

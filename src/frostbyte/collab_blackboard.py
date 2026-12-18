@@ -1923,6 +1923,7 @@ def record_debate_turn(
         )
         # Apply plan_hash / votes mapped from stance.
         plan_hash = norm.get("plan_hash") or ""
+        old_h = _normalize_plan_hash(b.get("plan_hash"))
         stance = norm["stance"]
         new_contract = list(norm.get("contract") or [])
         old_contract = list(b.get("debate_agreed_contract") or [])
@@ -1934,18 +1935,36 @@ def record_debate_turn(
                 if isinstance(c, dict) and str(c.get("name") or "").strip()
             )
 
-        # Preserve other actors' sign-offs/votes across a REVISE when the pinned
-        # contract-name SET is unchanged (content refinement only). Resetting every
-        # sign-off on any plan_hash change caused a re-sign storm that stalls convergence
-        # when the driver stops before the other actors re-confirm identical names.
-        # Contract integrity is kept: any added/removed/renamed pin still forces a reset.
-        keep_signoffs = (
-            stance == "revise"
-            and bool(new_contract)
-            and _pin_names(new_contract) == _pin_names(old_contract)
-        )
+        def _target_plan_structure(changes: Any) -> frozenset:
+            return frozenset(
+                (str(pc.get("file") or "").strip(), str(pc.get("symbol") or "").strip())
+                for pc in (changes or [])
+                if isinstance(pc, dict) and (str(pc.get("file") or "").strip() or str(pc.get("symbol") or "").strip())
+            )
+
+        old_struct: frozenset = frozenset()
+        for prev_item in reversed(b.get("plan_debate_log") or []):
+            if isinstance(prev_item, dict) and str(prev_item.get("stance") or "") in ("propose", "revise"):
+                old_struct = _target_plan_structure(prev_item.get("proposed_changes"))
+                break
+        new_struct = _target_plan_structure(norm.get("proposed_changes"))
+        same_plan_hash = (not plan_hash) or (bool(old_h) and old_h == plan_hash)
+        same_structure = (not new_struct) or (bool(old_struct) and new_struct == old_struct)
+
+        # Anti-churn / re-sign guard: preserve other actors' sign-offs and votes
+        # across a REVISE when substantive contract pins and target plan structure
+        # did not change (wording/note/detail refinement only). Resetting every
+        # sign-off on cosmetic revisions triggers a re-sign storm and stalls
+        # convergence when the driver stops before other actors re-confirm.
+        if stance == "revise":
+            if new_contract:
+                keep_signoffs = _pin_names(new_contract) == _pin_names(old_contract) and same_structure
+            else:
+                keep_signoffs = same_plan_hash and same_structure
+        else:
+            keep_signoffs = False
+
         if plan_hash:
-            old_h = _normalize_plan_hash(b.get("plan_hash"))
             if old_h and old_h != plan_hash and not keep_signoffs:
                 b["helper_plan_vote"] = "pending"
                 b["reviewer_plan_vote"] = "pending"
@@ -1957,16 +1976,18 @@ def record_debate_turn(
             for other in ("helper", "reviewer", "executor"):
                 if other != role:
                     if keep_signoffs:
-                        # keep actors that already agreed on the identical contract
+                        # keep actors that already agreed on the identical contract/structure
                         if str(b.get(f"{other}_plan_vote") or "").lower() != "agree":
                             b[f"{other}_plan_vote"] = "pending"
                     else:
                         b[f"{other}_plan_vote"] = "pending"
             b["approved_plan_hash"] = ""
-            # Execution contract pinning: the (re)proposal defines the contract.
-            b["debate_agreed_contract"] = new_contract
+            # Execution contract pinning: the (re)proposal defines the contract,
+            # but a wording-only revise that omits contract preserves old_contract.
+            if new_contract or not (keep_signoffs and old_contract):
+                b["debate_agreed_contract"] = new_contract
             if not keep_signoffs:
-                # a revised plan that changed the contract resets all signoffs.
+                # a revised plan that changed the contract/structure resets all signoffs.
                 b["debate_contract_signoffs"] = {}
             if norm.get("verification"):
                 b["debate_verification"] = norm["verification"]

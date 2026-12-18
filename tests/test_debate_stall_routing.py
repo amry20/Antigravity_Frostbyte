@@ -178,5 +178,217 @@ class MainArbitrationInstructionTests(unittest.TestCase):
         self.assertIn("do NOT loop revision rounds", txt)
 
 
+class StallDiagnosisRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name)
+        self.sid = "stall-diag-test"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_diagnose_waiting_main_already_accepted_reroutes_to_helper(self) -> None:
+        b = _board(
+            debate_status="waiting_main",
+            debate_waiting_for="main",
+            executor_plan_vote="agree",
+            reviewer_plan_vote="agree",
+            helper_plan_vote="pending",
+            debate_actor_stance={"main": "accept", "web_relay": "accept"},
+            plan_debate_log=[
+                {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
+                {"role": "reviewer", "stance": "accept", "vote": "agree", "note": "checked"},
+            ],
+            plan_open_objections=[],
+        )
+        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "web_relay", "main"})
+        self.assertTrue(diag["stalled"])
+        self.assertEqual(diag["kind"], "waiting_main_already_accepted")
+        self.assertEqual(diag["recovery_action"], "reroute")
+        self.assertEqual(diag["next_actor"], "helper")
+
+    def test_diagnose_no_verification_routes_away_from_main(self) -> None:
+        b = _board(
+            helper_plan_vote="agree",
+            reviewer_plan_vote="agree",
+            executor_plan_vote="agree",
+            debate_actor_stance={"main": "accept", "helper": "accept", "web_relay": "accept"},
+            debate_actor_confidence={"main": 0.9, "helper": 0.9, "web_relay": 0.9},
+            debate_quality={"grounded_ratio": 1.0},
+            plan_debate_log=[
+                {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
+                {"role": "reviewer", "stance": "accept", "vote": "agree", "note": "checked"},
+            ],
+            plan_open_objections=[],
+            debate_objections_raised=1,
+            debate_revise_count=1,
+            debate_verification={},
+        )
+        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "web_relay", "main"})
+        self.assertTrue(diag["stalled"])
+        self.assertEqual(diag["kind"], "waiting_main_already_accepted")
+        self.assertEqual(diag["recovery_action"], "reroute")
+        self.assertEqual(diag["next_actor"], "helper")
+
+    def test_diagnose_exhausted_helper_falls_back_to_web_relay(self) -> None:
+        b = _board(
+            helper_plan_vote="agree",
+            reviewer_plan_vote="agree",
+            executor_plan_vote="agree",
+            debate_actor_stance={"main": "accept", "helper": "accept", "web_relay": "accept"},
+            debate_actor_confidence={"main": 0.9, "helper": 0.9, "web_relay": 0.9},
+            debate_quality={"grounded_ratio": 0.4},
+            plan_open_objections=[],
+            debate_objections_raised=1,
+            debate_revise_count=1,
+            debate_verification={"commands": ["pytest -q"]},
+            plan_debate_log=[
+                {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
+                {"role": "helper", "stance": "abstain", "note": "provider_error:timeout"},
+                {"role": "helper", "stance": "abstain", "note": "provider_error:timeout"},
+            ],
+        )
+        self.assertEqual(debate_engine.select_next_actor(b, available_actors={"helper", "web_relay", "main"}), "web_relay")
+
+    def test_recover_debate_stall_bounded_cap_and_quality_gate_immutable(self) -> None:
+        cb.update_blackboard(
+            self.sid,
+            {
+                "plan_consensus": "negotiating",
+                "plan_hash": "p1",
+                "debate_status": "waiting_main",
+                "debate_waiting_for": "main",
+                "executor_plan_vote": "agree",
+                "reviewer_plan_vote": "agree",
+                "helper_plan_vote": "pending",
+                "debate_actor_stance": {"main": "accept", "web_relay": "accept"},
+                "plan_open_objections": [_blocker("obj-001", "web_relay", status="open")],
+                "debate_budget": {"deadline_at": time.time() + 600, "provider_calls": 0, "chars_used": 0},
+            },
+            base_dir=self.cdir,
+        )
+        r1 = debate_engine.recover_debate_stall(self.sid, base_dir=self.cdir, max_recoveries=2)
+        self.assertTrue(r1["recovered"])
+        self.assertFalse(r1["fused"])
+        self.assertEqual(r1["board"]["debate_status"], "running")
+        self.assertEqual(r1["board"]["stall_diagnosis"]["attempt"], 1)
+        # Quality gate immutable: blocker remains open, consensus remains negotiating.
+        self.assertEqual(r1["board"]["plan_consensus"], "negotiating")
+        self.assertEqual(r1["board"]["plan_open_objections"][0]["status"], "open")
+
+        # Simulate recurring stall back to waiting_main -> 2nd recovery succeeds.
+        cb.update_blackboard(self.sid, {"debate_status": "waiting_main", "debate_waiting_for": "main"}, base_dir=self.cdir)
+        r2 = debate_engine.recover_debate_stall(self.sid, base_dir=self.cdir, max_recoveries=2)
+        self.assertTrue(r2["recovered"])
+        self.assertEqual(r2["board"]["stall_diagnosis"]["attempt"], 2)
+
+        # 3rd attempt exceeds max_recoveries=2 -> fail-closed fuse.
+        cb.update_blackboard(self.sid, {"debate_status": "waiting_main", "debate_waiting_for": "main"}, base_dir=self.cdir)
+        r3 = debate_engine.recover_debate_stall(self.sid, base_dir=self.cdir, max_recoveries=2)
+        self.assertFalse(r3["recovered"])
+        self.assertTrue(r3["fused"])
+        self.assertEqual(r3["board"]["debate_status"], "no_progress")
+        self.assertEqual(r3["board"]["plan_consensus"], "rejected")
+        self.assertEqual(r3["board"]["stall_diagnosis"]["recovery_action"], "fuse")
+
+
+class AntiChurnResignGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cdir = Path(self._tmp.name)
+        self.sid = "antichurn-test"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_signed_plan(self) -> None:
+        risks = [
+            {"id": f"wi-{i}", "scenario": f"risk {i}", "trigger": "t", "impact": "m", "mitigation": "check"}
+            for i in range(1, 6)
+        ]
+        b1 = cb.record_debate_turn(
+            self.sid,
+            {
+                "actor": "web_relay",
+                "stance": "propose",
+                "summary": "Initial plan",
+                "reasoning": ["grounded initial proposal"],
+                "what_if_risks": risks,
+                "plan_hash": "plan-v1",
+                "proposed_changes": [{"file": "src/a.py", "symbol": "foo", "change": "init"}],
+                "contract": [{"name": "pin_a", "value": "1"}],
+                "contract_confirmed": ["pin_a"],
+                "verification": {"commands": ["pytest -q"]},
+                "confidence": 0.9,
+            },
+            base_dir=self.cdir,
+        )
+        assert not b1.get("debate_last_error"), b1.get("debate_last_error")
+        b_helper = cb.record_debate_turn(
+            self.sid,
+            {
+                "actor": "helper",
+                "stance": "accept",
+                "summary": "Agree",
+                "reasoning": ["verified locally"],
+                "plan_hash": "plan-v1",
+                "evidence": [{"kind": "file", "ref": "src/a.py:1", "claim": "verified", "verified": True}],
+                "contract_confirmed": ["pin_a"],
+                "confidence": 0.9,
+            },
+            base_dir=self.cdir,
+        )
+        assert b_helper.get("helper_plan_vote") == "agree", b_helper.get("debate_last_error")
+
+    def test_wording_only_revise_omitting_contract_preserves_signoffs(self) -> None:
+        self._seed_signed_plan()
+        b = cb.record_debate_turn(
+            self.sid,
+            {
+                "actor": "web_relay",
+                "stance": "revise",
+                "summary": "Clarify wording only",
+                "reasoning": ["wording refinement only"],
+                "what_if_risks": [
+                    {"id": f"wi-{i}", "scenario": f"risk {i}", "trigger": "t", "impact": "m", "mitigation": "check"}
+                    for i in range(1, 6)
+                ],
+                "plan_hash": "plan-v1",
+                "proposed_changes": [{"file": "src/a.py", "symbol": "foo", "change": "clarify"}],
+                "verification": {"commands": ["pytest -q"]},
+                "confidence": 0.92,
+            },
+            base_dir=self.cdir,
+        )
+        assert not b.get("debate_last_error"), b.get("debate_last_error")
+        self.assertEqual(b["helper_plan_vote"], "agree")
+        self.assertEqual(b["debate_agreed_contract"], [{"name": "pin_a", "type": "spec", "value": "1"}])
+        self.assertEqual(b["debate_contract_signoffs"].get("helper"), ["pin_a"])
+
+    def test_structural_revise_resets_signoffs_even_when_contract_omitted(self) -> None:
+        self._seed_signed_plan()
+        b = cb.record_debate_turn(
+            self.sid,
+            {
+                "actor": "web_relay",
+                "stance": "revise",
+                "summary": "Change target file",
+                "reasoning": ["changed target file"],
+                "what_if_risks": [
+                    {"id": f"wi-{i}", "scenario": f"risk {i}", "trigger": "t", "impact": "m", "mitigation": "check"}
+                    for i in range(1, 6)
+                ],
+                "plan_hash": "plan-v1",
+                "proposed_changes": [{"file": "src/b.py", "symbol": "bar", "change": "new target"}],
+                "verification": {"commands": ["pytest -q"]},
+                "confidence": 0.92,
+            },
+            base_dir=self.cdir,
+        )
+        assert not b.get("debate_last_error"), b.get("debate_last_error")
+        self.assertEqual(b["helper_plan_vote"], "pending")
+        self.assertEqual(b.get("debate_contract_signoffs") or {}, {})
+
+
 if __name__ == "__main__":
     unittest.main()

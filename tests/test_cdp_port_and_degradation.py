@@ -120,8 +120,9 @@ class RelayDegradationTests(unittest.TestCase):
         }
         self.assertEqual(debate_engine._select_next_actor_raw(board), "web_relay")
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
-        # no helper available -> stays web_relay (nothing better to do)
-        self.assertEqual(debate_engine.select_next_actor(board, available_actors={"web_relay", "main"}), "web_relay")
+        # relay degraded + helper unavailable: proceed with Main (executor) rather than
+        # looping on a dead relay - the stall-recovery behavior (was: stay web_relay).
+        self.assertEqual(debate_engine.select_next_actor(board, available_actors={"web_relay", "main"}), "main")
 
 
 class RelayPreflightTests(unittest.TestCase):

@@ -2907,6 +2907,14 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
         _parse_error_kind = "no_text"
         _last_raw_text = ""
         _last_exp_session_id = ""
+        # Observability for the persistent raw_len=0 failure: capture the transport actually used,
+        # the HTTP status, and whether the turn reported ok, so a future empty expansion reveals
+        # whether it was 200-but-empty-body vs a 401/auth vs a CDP/HTTP fallback vs a timeout.
+        _last_transport = ""
+        _last_http = ""
+        _last_res_ok = False
+        _exp_empty_streak = 0
+        _exp_reloaded = False
         _exp_attempts = max(3, min(6, int(os.environ.get("FROSTBYTE_EXPANSION_ATTEMPTS", "5"))))
         # ONE stable expansion session id, computed ONCE before the loop and reused by every attempt.
         # Minting a FRESH X-Session-Id per attempt (uuid+attempt) forced gemini-web2api to create a
@@ -2950,6 +2958,10 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                         or res.get("text") or res.get("display_text") or ""
                     )
                     _attempt_model = str(res.get("sent_model") or _summ.get("sent_model") or exp_model)
+                    _rmeta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+                    _last_transport = str(_rmeta.get("transport") or res.get("transport") or "")
+                    _last_http = str(res.get("http_status") or _rmeta.get("http_status") or "")
+                    _last_res_ok = bool(res.get("ok"))
                 else:
                     text = ""
                 _attempt_raw = text or ""
@@ -3012,6 +3024,27 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                     model=_attempt_model,
                     ok=_attempt_ok,
                 )
+            _exp_empty_streak = (_exp_empty_streak + 1) if not text.strip() else 0
+            if _exp_empty_streak >= 2 and not _exp_reloaded:
+                # Last-resort recovery for the persistent raw_len=0 pattern: repeated empty replies
+                # mean the sidecar's account roster is serving dead sessions. reload_sidecar forces
+                # a re-discovery (bounded by its own 180s cooldown / 1-per-600s window, so it can
+                # never storm). NOT account failover - it re-reads the SAME cookie/roster; the user
+                # removing dead Google accounts from Brave remains the full cure.
+                _exp_reloaded = True
+                try:
+                    from . import sidecar_manager
+
+                    _rport = None
+                    try:
+                        import urllib.parse as _up
+
+                        _rport = _up.urlparse(str(web_relay_client._sidecar_conf(relay_dir, None)[0] or "")).port
+                    except Exception:
+                        _rport = None
+                    sidecar_manager.reload_sidecar(port=_rport, timeout=10.0)
+                except Exception:
+                    pass
             if _exp_attempt < _exp_attempts - 1:
                 # Patient, escalating backoff to ride out intermittent sidecar 401 flapping
                 # (empty replies). Fast-failing 401s cost no tokens - only wall time - so extra
@@ -3055,9 +3088,14 @@ def _run_expansion_job(session_key: str, collab_dir: Path | None, relay_id: str,
                  "expansion_raw_head": _raw_head,
                  "expansion_raw_len": _raw_len,
                  "expansion_session_id": _last_exp_session_id,
+                 "expansion_transport": _last_transport,
+                 "expansion_http_status": _last_http,
+                 "expansion_res_ok": _last_res_ok,
+                 "expansion_reloaded": _exp_reloaded,
                  "expansion_report": (
                      f"Expansion review was INCONCLUSIVE ({_parse_error_kind}; raw_len={_raw_len}; "
-                     f"session_id={_last_exp_session_id}): "
+                     f"transport={_last_transport or '?'}; http={_last_http or '?'}; res_ok={_last_res_ok}; "
+                     f"reloaded={_exp_reloaded}; session_id={_last_exp_session_id}): "
                      + (f"raw_head={_raw_head!r}" if _raw_head else "empty text")
                      + ". This is NOT a judgement that nothing adds value - re-run expansion once the relay is healthy."
                  )},
@@ -3241,6 +3279,10 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
                 ttl_sec=600.0,
                 base_dir=collab_dir,
             )
+        try:
+            _stall_diag = debate_engine.diagnose_debate_stall(final_board)
+        except Exception:
+            _stall_diag = {}
         return {
             "ok": True,
             "session_key": session_key,
@@ -3249,6 +3291,7 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
             "debate_status": final_board.get("debate_status"),
             "plan_consensus": final_board.get("plan_consensus"),
             "plan_hash": final_board.get("plan_hash"),
+            "stall_diagnosis": _stall_diag,
             "board": final_board,
         }
 

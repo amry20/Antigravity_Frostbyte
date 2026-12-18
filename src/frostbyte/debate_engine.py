@@ -126,6 +126,31 @@ def _relay_degraded(log: list[Any]) -> bool:
     return streak >= 2
 
 
+def _actor_is_exhausted(
+    board: dict[str, Any],
+    actor: str,
+    *,
+    available_actors: set[str] | None = None,
+) -> bool:
+    """True when *actor* has no usable turns left (unavailable or error-streaked)."""
+    a = str(actor or "").strip().lower()
+    if not a:
+        return True
+    if available_actors is not None and a not in available_actors:
+        return True
+    if a == "web_relay":
+        log = list(board.get("plan_debate_log") or [])
+        return (
+            str(board.get("debate_preflight") or "") == "failed"
+            or bool(board.get("debate_relay_degraded"))
+            or _relay_degraded(log)
+            or collab_blackboard._actor_provider_error_streak(board, "reviewer") >= 2
+        )
+    if a == "helper":
+        return collab_blackboard._actor_provider_error_streak(board, "helper") >= 2
+    return False
+
+
 def select_next_actor(
     board: dict[str, Any],
     *,
@@ -137,7 +162,7 @@ def select_next_actor(
         helper_avail = available_actors is None or ("helper" in available_actors)
         log = list(board.get("plan_debate_log") or [])
         degraded = str(board.get("debate_preflight") or "") == "failed" or _relay_degraded(log)
-        if helper_avail and degraded:
+        if helper_avail and degraded and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
             # u21 fix: hand the floor to Helper ONCE (to author the plan); after
             # Helper has spoken, a degraded relay's turns go to Main instead of
             # ping-ponging the same actor in a loop. If Main has already accepted,
@@ -156,6 +181,12 @@ def select_next_actor(
             if helper_spoke and not main_done:
                 return "main"
             return "helper"
+        if degraded:
+            return "main"
+    if choice == "helper" and _actor_is_exhausted(board, "helper", available_actors=available_actors):
+        if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
+            return "web_relay"
+        return "main"
     return choice
 
 
@@ -310,7 +341,11 @@ def _select_next_actor_raw(
     if votes_agree:
         gate = collab_blackboard.compute_debate_quality_gate(board)
         if gate == "ungrounded_evidence":
-            return "helper" if helper_avail else "web_relay"
+            if helper_avail and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
+                return "helper"
+            if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
+                return "web_relay"
+            return "main"
         if gate == "unverified_claims":
             unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
             ws_raw = str(board.get("workspace_cwd") or "").strip()
@@ -324,6 +359,8 @@ def _select_next_actor_raw(
             }
             for a in ("web_relay", "helper", "main"):
                 if a == "helper" and not helper_avail:
+                    continue
+                if _actor_is_exhausted(board, a, available_actors=available_actors):
                     continue
                 claims = unv.get(a)
                 if isinstance(claims, list) and any(
@@ -340,7 +377,11 @@ def _select_next_actor_raw(
                 except (TypeError, ValueError):
                     return 0.0
 
-            return min(("web_relay", "helper", "main"), key=_conf)
+            cands = [
+                a for a in ("web_relay", "helper", "main")
+                if not _actor_is_exhausted(board, a, available_actors=available_actors)
+            ] or ["main"]
+            return min(cands, key=_conf)
         # Contract sign-off gap: votes agree but an actor has NOT confirmed every
         # pinned contract item -> convergence holds on contract_unconfirmed. Route to
         # the unsigned actor so it accepts with contract_confirmed. Fixes the deadlock
@@ -352,9 +393,15 @@ def _select_next_actor_raw(
             if isinstance(c, dict) and str(c.get("name") or "").strip()
         ]
         if contract_names:
+            quorum_pre = collab_blackboard._degraded_quorum_check(board)
+            waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
             signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
             for a in ("helper", "web_relay", "main"):
+                if a in waived:
+                    continue
                 if a == "helper" and not helper_avail:
+                    continue
+                if _actor_is_exhausted(board, a, available_actors=available_actors):
                     continue
                 confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
                 if any(cn not in confirmed for cn in contract_names):
@@ -392,6 +439,13 @@ def _select_next_actor_raw(
     # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
+    # Main already accepted, but another actor still owes a vote -> never park on Main.
+    if helper_avail and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
+        if str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
+            return "helper"
+    if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
+        if str(board.get("reviewer_plan_vote") or "pending").strip().lower() != "agree":
+            return "web_relay"
     return "main"
 
 
@@ -973,6 +1027,262 @@ def check_debate_fuses(
         if len(keys) == 1:
             return "deadlocked" if len(_open_blockers(board)) >= 2 else "no_progress"
     return None
+
+
+def _missing_actors_for_convergence(board: dict[str, Any], conv: str) -> list[str]:
+    """Return the actors (or blocker IDs) responsible for *conv* != 'converged'."""
+    if conv == "main_not_accepted":
+        return ["main"]
+    if conv == "open_objections":
+        return [str(o.get("id") or "") for o in _open_blockers(board) if str(o.get("id") or "").strip()]
+    quorum_pre = collab_blackboard._degraded_quorum_check(dict(board))
+    waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
+    if conv == "votes_pending":
+        role_map = (("helper", "helper"), ("reviewer", "web_relay"), ("executor", "main"))
+        return [
+            actor
+            for role, actor in role_map
+            if actor not in waived and collab_blackboard._effective_plan_vote(board, role) != "agree"
+        ]
+    if conv == "contract_unconfirmed":
+        contract = [
+            str(c.get("name") or "").strip()
+            for c in (board.get("debate_agreed_contract") or [])
+            if isinstance(c, dict) and str(c.get("name") or "").strip()
+        ]
+        signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
+        missing: list[str] = []
+        for actor in ("helper", "web_relay", "main"):
+            if actor in waived:
+                continue
+            confirmed = {str(x).strip() for x in (signoffs.get(actor) or [])}
+            if any(cn not in confirmed for cn in contract):
+                missing.append(actor)
+        return missing
+    if conv in ("no_challenge", "no_evolution", "no_verification") or conv in collab_blackboard.DEBATE_QUALITY_GATE_REASONS:
+        return [select_next_actor(board)]
+    return []
+
+
+def diagnose_debate_stall(
+    board: dict[str, Any],
+    *,
+    config: DebateConfig | None = None,
+    now: float | None = None,
+    available_actors: set[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic zero-LLM stall classifier for an in-flight debate board."""
+    cfg = config or debate_config_from_env()
+    now_ts = time.time() if now is None else now
+    if not isinstance(board, dict):
+        return {
+            "stalled": False,
+            "kind": "none",
+            "convergence": "idle",
+            "stuck_actor": "",
+            "missing_from": [],
+            "recovery_action": "none",
+            "next_actor": "",
+            "trigger_ref": "",
+            "summary": "no board",
+        }
+    status = str(board.get("debate_status") or "").strip().lower()
+    waiting_for = str(board.get("debate_waiting_for") or "").strip().lower()
+    conv = collab_blackboard.compute_debate_convergence(dict(board))
+    if status in collab_blackboard.DEBATE_TERMINAL_STATUSES or conv == "converged":
+        return {
+            "stalled": False,
+            "kind": "none",
+            "convergence": conv,
+            "stuck_actor": "",
+            "missing_from": [],
+            "recovery_action": "none",
+            "next_actor": "",
+            "trigger_ref": status or "converged",
+            "summary": f"debate {status or 'converged'}",
+        }
+
+    missing = _missing_actors_for_convergence(board, conv)
+    fuse = check_debate_fuses(board, cfg, now=now_ts)
+    if fuse:
+        kind = {
+            "budget_exhausted": "budget_exhausted",
+            "escalated": "provider_error_fuse",
+            "deadlocked": "blocker_loop",
+        }.get(fuse, "no_progress_loop")
+        if status == "waiting_main" and fuse == "no_progress":
+            kind = "waiting_main_expired"
+        return {
+            "stalled": True,
+            "kind": kind,
+            "convergence": conv,
+            "stuck_actor": waiting_for or (missing[0] if missing else ""),
+            "missing_from": missing,
+            "recovery_action": "fuse",
+            "next_actor": "",
+            "trigger_ref": fuse,
+            "summary": f"fuse={fuse} conv={conv}",
+        }
+
+    stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+    main_accepted = (
+        str(stances.get("main") or "").strip().lower() == "accept"
+        or str(board.get("executor_plan_vote") or "").strip().lower() == "agree"
+    )
+    chosen = select_next_actor(board, available_actors=available_actors)
+
+    # Deadlock: parked on Main (or select_next_actor returned Main) even though Main already accepted.
+    if (status == "waiting_main" or waiting_for == "main" or chosen == "main") and main_accepted:
+        fallback = ""
+        for cand in (chosen, "helper", "web_relay"):
+            if cand and cand != "main" and not _actor_is_exhausted(board, cand, available_actors=available_actors):
+                fallback = cand
+                break
+        if fallback:
+            return {
+                "stalled": True,
+                "kind": "waiting_main_already_accepted",
+                "convergence": conv,
+                "stuck_actor": "main",
+                "missing_from": missing,
+                "recovery_action": "reroute",
+                "next_actor": fallback,
+                "trigger_ref": conv,
+                "summary": f"main already accepted; reroute {conv} to {fallback}",
+            }
+        return {
+            "stalled": True,
+            "kind": "actor_exhausted",
+            "convergence": conv,
+            "stuck_actor": "main",
+            "missing_from": missing,
+            "recovery_action": "fuse",
+            "next_actor": "",
+            "trigger_ref": conv,
+            "summary": f"main already accepted and no healthy provider remains for {conv}",
+        }
+
+    # Waiting on or routed to an actor that has no usable turn left.
+    if status == "waiting_provider" or _actor_is_exhausted(board, chosen, available_actors=available_actors):
+        fallback = ""
+        for cand in ("helper", "web_relay", "main"):
+            if cand == "main" and main_accepted:
+                continue
+            if not _actor_is_exhausted(board, cand, available_actors=available_actors):
+                fallback = cand
+                break
+        if fallback:
+            return {
+                "stalled": True,
+                "kind": "actor_exhausted",
+                "convergence": conv,
+                "stuck_actor": waiting_for or chosen,
+                "missing_from": missing,
+                "recovery_action": "reroute",
+                "next_actor": fallback,
+                "trigger_ref": waiting_for or chosen,
+                "summary": f"actor {waiting_for or chosen} exhausted; reroute to {fallback}",
+            }
+        return {
+            "stalled": True,
+            "kind": "actor_exhausted",
+            "convergence": conv,
+            "stuck_actor": waiting_for or chosen,
+            "missing_from": missing,
+            "recovery_action": "fuse",
+            "next_actor": "",
+            "trigger_ref": waiting_for or chosen,
+            "summary": f"all actors exhausted for {conv}",
+        }
+
+    if conv == "no_verification":
+        return {
+            "stalled": True,
+            "kind": "no_verification",
+            "convergence": conv,
+            "stuck_actor": waiting_for or chosen,
+            "missing_from": missing,
+            "recovery_action": "reroute",
+            "next_actor": chosen,
+            "trigger_ref": "no_verification",
+            "summary": f"verification missing; route to {chosen}",
+        }
+
+    return {
+        "stalled": False,
+        "kind": "none",
+        "convergence": conv,
+        "stuck_actor": "",
+        "missing_from": missing,
+        "recovery_action": "none",
+        "next_actor": chosen,
+        "trigger_ref": "",
+        "summary": f"active ({conv} -> {chosen})",
+    }
+
+
+def recover_debate_stall(
+    session_key: str,
+    *,
+    providers: dict[str, Any] | None = None,
+    config: DebateConfig | None = None,
+    base_dir: Path | str | None = None,
+    now: float | None = None,
+    max_recoveries: int = 2,
+) -> dict[str, Any]:
+    """Apply bounded deterministic recovery for a diagnosed stall (fail-closed)."""
+    cfg = config or debate_config_from_env()
+    board = collab_blackboard.load_blackboard(session_key, base_dir=base_dir)
+    avail = (set(providers.keys()) | {"main"}) if providers is not None else None
+    diag = diagnose_debate_stall(board, config=cfg, now=now, available_actors=avail)
+    if not diag["stalled"]:
+        return {"recovered": False, "fused": False, "diagnosis": diag, "board": board}
+
+    prev_diag = board.get("stall_diagnosis") if isinstance(board.get("stall_diagnosis"), dict) else {}
+    attempt = int(prev_diag.get("attempt") or 0) + 1
+    telemetry = {
+        "kind": diag["kind"],
+        "trigger_ref": diag["trigger_ref"],
+        "recovery_action": diag["recovery_action"],
+        "attempt": attempt,
+        "next_actor": diag["next_actor"],
+    }
+
+    if diag["recovery_action"] == "fuse" or attempt > max(1, int(max_recoveries)):
+        fuse_status = {
+            "budget_exhausted": "budget_exhausted",
+            "blocker_loop": "deadlocked",
+            "provider_error_fuse": "escalated",
+        }.get(diag["kind"], "no_progress")
+        telemetry["recovery_action"] = "fuse"
+        updated = collab_blackboard.update_blackboard(
+            session_key,
+            {
+                "debate_status": fuse_status,
+                "debate_outcome_reason": f"stall:{diag['kind']}",
+                "debate_waiting_for": "",
+                "plan_consensus": "rejected",
+                "approved_plan_hash": "",
+                "stall_diagnosis": telemetry,
+            },
+            base_dir=base_dir,
+        )
+        return {"recovered": False, "fused": True, "diagnosis": diag, "board": updated}
+
+    if diag["recovery_action"] == "reroute" and diag["next_actor"]:
+        updated = collab_blackboard.update_blackboard(
+            session_key,
+            {
+                "debate_status": "running",
+                "debate_waiting_for": diag["next_actor"],
+                "waiting_main_since": 0.0,
+                "stall_diagnosis": telemetry,
+            },
+            base_dir=base_dir,
+        )
+        return {"recovered": True, "fused": False, "diagnosis": diag, "board": updated}
+
+    return {"recovered": False, "fused": False, "diagnosis": diag, "board": board}
 
 
 _CONTEXT_TARGET_RE = re.compile(
@@ -1653,29 +1963,52 @@ def step_debate(
         elif chosen == "web_relay" and board.get("debate_relay_degraded"):
             collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": False}, base_dir=base_dir)
         if chosen == "main":
-            prev_status = str(board.get("debate_status") or "")
-            park_since = (
-                board.get("waiting_main_since")
-                if (prev_status == "waiting_main" and board.get("waiting_main_since"))
-                else time.time()
+            stances_now = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
+            main_accepted = (
+                str(stances_now.get("main") or "").strip().lower() == "accept"
+                or str(board.get("executor_plan_vote") or "").strip().lower() == "agree"
             )
-            collab_blackboard.update_blackboard(
-                session_key,
-                {
-                    "debate_status": "waiting_main",
-                    "debate_waiting_for": "main",
-                    "waiting_main_since": park_since,
-                },
-                base_dir=base_dir,
-            )
-            return collab_blackboard.sync_plan_votes_from_stances(session_key, base_dir=base_dir)
+            if main_accepted and collab_blackboard.compute_debate_convergence(dict(board)) != "converged":
+                rec = recover_debate_stall(session_key, providers=providers, config=cfg, base_dir=base_dir)
+                if rec.get("fused"):
+                    return rec["board"]
+                if rec.get("recovered") and rec["diagnosis"]["next_actor"] in providers:
+                    board = rec["board"]
+                    chosen = rec["diagnosis"]["next_actor"]
+                else:
+                    return rec["board"]
+            else:
+                prev_status = str(board.get("debate_status") or "")
+                park_since = (
+                    board.get("waiting_main_since")
+                    if (prev_status == "waiting_main" and board.get("waiting_main_since"))
+                    else time.time()
+                )
+                collab_blackboard.update_blackboard(
+                    session_key,
+                    {
+                        "debate_status": "waiting_main",
+                        "debate_waiting_for": "main",
+                        "waiting_main_since": park_since,
+                    },
+                    base_dir=base_dir,
+                )
+                return collab_blackboard.sync_plan_votes_from_stances(session_key, base_dir=base_dir)
         provider = providers.get(chosen)
         if provider is None:
-            return collab_blackboard.update_blackboard(
-                session_key,
-                {"debate_last_error": f"no_provider:{chosen}", "debate_status": "waiting_provider", "debate_waiting_for": chosen},
-                base_dir=base_dir,
-            )
+            rec = recover_debate_stall(session_key, providers=providers, config=cfg, base_dir=base_dir)
+            if rec.get("fused"):
+                return rec["board"]
+            if rec.get("recovered") and rec["diagnosis"]["next_actor"] in providers:
+                board = rec["board"]
+                chosen = rec["diagnosis"]["next_actor"]
+                provider = providers.get(chosen)
+            if provider is None:
+                return collab_blackboard.update_blackboard(
+                    session_key,
+                    {"debate_last_error": f"no_provider:{chosen}", "debate_status": "waiting_provider", "debate_waiting_for": chosen},
+                    base_dir=base_dir,
+                )
         prompt = build_debate_prompt(board, chosen)
         if chosen == "web_relay":
             try:
@@ -2054,6 +2387,15 @@ def run_debate_loop(
             # Another process owns the debate for this session; do not spin.
             break
         status = str(board.get("debate_status") or "")
-        if status in ("converged", "waiting_main", "deadlocked", "no_progress", "budget_exhausted", "escalated"):
+        if status == "waiting_main":
+            avail = (set(providers.keys()) | {"main"}) if providers is not None else None
+            diag = diagnose_debate_stall(board, config=cfg, available_actors=avail)
+            if diag.get("stalled") and diag.get("recovery_action") in ("reroute", "fuse"):
+                rec = recover_debate_stall(session_key, providers=providers, config=cfg, base_dir=base_dir)
+                board = rec["board"]
+                if rec.get("recovered"):
+                    continue
+                break
+        if status in ("converged", "waiting_main", "waiting_provider", "deadlocked", "no_progress", "budget_exhausted", "escalated"):
             break
     return board
