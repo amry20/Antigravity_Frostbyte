@@ -15,6 +15,28 @@ SHAPING_CONFIG_FILENAME = "shaping_config.json"
 _ERROR_TEXT_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|assertionerror|failed|fatal|panic|errno|exit\s+code\s+[1-9]\d*|denied|timeout)\b"
 )
+# Strict tool-failure signals used ONLY by classify_turn_kind. The broad
+# _ERROR_TEXT_RE (kept for other telemetry) over-triggers on benign tool output
+# that merely contains the words "error/failed/timeout/denied" or a non-zero exit
+# code from grep/git - which inflated tool_error_streak and fired spurious relay
+# consults. classify_turn_kind must react only to GENUINE tool failures.
+_TOOL_FAIL_TEXT_RE = re.compile(
+    r"(?i)(traceback \(most recent call last\)"
+    r"|command not found|not recognized as an internal or external command"
+    r"|no such file or directory|file not found|cannot find the path"
+    r"|permission denied"
+    r"|(?:module|import|syntax|indentation|assertion|filenotfound|isadirectory"
+    r"|notadirectory|isnotadirectory)error"
+    r"|fatal error|\bpanic:|\berrno\s*\d+)"
+)
+# Denials emitted by FrostByte's OWN pre-execution gate are not executor tool
+# failures. Counting them as tool_error made the gate's correct "no" raise the
+# streak and trigger a relay consult about a "loop" that never happened.
+_GATE_DENY_RE = re.compile(
+    r"(?i)(pre-execution .{0,24}gate|write-lock|awaiting agree from"
+    r"|contract sign-off missing|plan gate|blocked file mutation"
+    r"|do not edit until|frostbyte .{0,16}(?:gate|blocked|denied))"
+)
 _THINKING_LEVEL_RANK = {"MINIMAL": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3}
 from .tool_policy import CONTENT_READ_TOOLS as _CONTENT_READ_TOOL_NAMES
 _BENIGN_ZERO_ERR_RE = re.compile(
@@ -86,10 +108,16 @@ def classify_turn_kind(contents: list[Any]) -> str:
             except (TypeError, ValueError):
                 serialized = str(resp)[:4000]
             cleaned = _BENIGN_ZERO_ERR_RE.sub("", serialized)
-            if _ERROR_TEXT_RE.search(cleaned):
+            if _GATE_DENY_RE.search(cleaned):
+                continue
+            if _TOOL_FAIL_TEXT_RE.search(cleaned):
                 return "tool_error"
-        elif isinstance(resp, str) and not is_content_read and _ERROR_TEXT_RE.search(_BENIGN_ZERO_ERR_RE.sub("", resp[:4000])):
-            return "tool_error"
+        elif isinstance(resp, str) and not is_content_read:
+            cleaned_s = _BENIGN_ZERO_ERR_RE.sub("", resp[:4000])
+            if _GATE_DENY_RE.search(cleaned_s):
+                continue
+            if _TOOL_FAIL_TEXT_RE.search(cleaned_s):
+                return "tool_error"
 
     return "routine_tool" if has_tool_resp else "reasoning"
 

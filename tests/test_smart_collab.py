@@ -374,8 +374,14 @@ class TestSmartCollab(unittest.TestCase):
             s2 = collab_blackboard.record_telemetry_signal(
                 "sess-stuck", turn_kind="tool_error", base_dir=collab_dir
             )
-            self.assertTrue(s2["can_consult"])
-            self.assertEqual(s2["stuck_reason"], "tool_error_streak=2")
+            # streak=2 no longer triggers a consult (was over-firing on benign tool
+            # output / gate denials); the threshold is now 3.
+            self.assertFalse(s2["can_consult"])
+            s3 = collab_blackboard.record_telemetry_signal(
+                "sess-stuck", turn_kind="tool_error", base_dir=collab_dir
+            )
+            self.assertTrue(s3["can_consult"])
+            self.assertEqual(s3["stuck_reason"], "tool_error_streak=3")
 
     def test_dashboard_collab_endpoints_and_policy_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

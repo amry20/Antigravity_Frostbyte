@@ -34,6 +34,12 @@ from .budget_report import (
 DEFAULT_SOFT_RATIO = 0.80
 DEFAULT_RESERVATION_TTL_SEC = 1800.0
 KNOWN_PHASES = ("debate", "stage2_review", "expansion", "exploration", "collab")
+# Phases whose completion the pipeline REQUIRES. The governor must never hard-stop
+# these on the global (cross-phase) ceiling - doing so freezes the write-lock and
+# forces a human to "reset the gate". For mandatory phases the limit is advisory
+# (soft warning, still allowed); only optional phases (expansion/exploration ideation)
+# are truly capped. This is the "budget is dynamic, not a static wall" policy.
+MANDATORY_PHASES = ("debate", "stage2_review")
 
 
 class BudgetExhaustedError(RuntimeError):
@@ -296,7 +302,9 @@ class CostGovernor:
                 proj_calls = calls_used + int(state["reserved_calls"]) + 1
                 proj_chars = chars_used + int(state["reserved_chars"]) + est_chars
 
-                if calls_used >= self.calls_limit or proj_calls > self.calls_limit:
+                if ph not in MANDATORY_PHASES and (
+                    calls_used >= self.calls_limit or proj_calls > self.calls_limit
+                ):
                     state["status"] = "budget_exhausted"
                     state["exit_code"] = EXIT_FUSE
                     state["exhausted_reason"] = "calls_limit_exceeded"
@@ -318,7 +326,9 @@ class CostGovernor:
                         chars_limit=self.chars_limit,
                     )
 
-                if chars_used >= self.chars_limit or proj_chars > self.chars_limit:
+                if ph not in MANDATORY_PHASES and (
+                    chars_used >= self.chars_limit or proj_chars > self.chars_limit
+                ):
                     state["status"] = "budget_exhausted"
                     state["exit_code"] = EXIT_FUSE
                     state["exhausted_reason"] = "chars_limit_exceeded"

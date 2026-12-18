@@ -76,6 +76,20 @@ def init_debate_budget(board: dict[str, Any], config: DebateConfig, *, now: floa
     budget.setdefault("chars_used", 0)
     budget.setdefault("provider_calls", 0)
     budget.setdefault("tokens_est", 0)
+    # Dynamic budget ceilings (not a fixed wall). The configured calls/chars caps
+    # become the STARTING effective ceiling; every turn of genuine progress raises
+    # them (see record_debate_turn) so a productive debate is never frozen by a
+    # static number. A stalled/looping debate stops growing and still hits the
+    # no_progress / deadline / repetition fuses. Steps = one extra budget unit per
+    # progress turn.
+    _bc = max(1, int(getattr(config, "budget_calls", 0) or 0))
+    _bch = max(1, int(getattr(config, "budget_chars", 0) or 0))
+    budget.setdefault("calls_step", _bc)
+    budget.setdefault("chars_step", _bch)
+    if not budget.get("effective_calls_limit"):
+        budget["effective_calls_limit"] = max(_bc, int(budget.get("provider_calls") or 0))
+    if not budget.get("effective_chars_limit"):
+        budget["effective_chars_limit"] = max(_bch, int(budget.get("chars_used") or 0))
     return budget
 
 
@@ -968,13 +982,16 @@ def check_debate_fuses(
     deadline = collab_blackboard.effective_deadline_at(board, now=now)
     if deadline and now > deadline:
         return "budget_exhausted"
-    if int(budget.get("provider_calls") or 0) > int(config.budget_calls):
+    if int(budget.get("provider_calls") or 0) > int(budget.get("effective_calls_limit") or config.budget_calls):
         return "budget_exhausted"
-    if int(budget.get("chars_used") or 0) > int(config.budget_chars):
+    if int(budget.get("chars_used") or 0) > int(budget.get("effective_chars_limit") or config.budget_chars):
         return "budget_exhausted"
-    gov = board.get("cost_governor") if isinstance(board.get("cost_governor"), dict) else {}
-    if str(gov.get("status") or "").strip().lower() in ("exhausted", "budget_exhausted"):
-        return "budget_exhausted"
+    # cost_governor cross-phase exhaustion is intentionally NOT a debate fuse. The
+    # governor counts ALL relay traffic (context slices, review, expansion, ideation)
+    # against one global ceiling; a productive debate must never be frozen because an
+    # optional phase spent the chars. Mandatory phases are also fail-open inside the
+    # governor itself. The debate's real bounds are progress-based: the dynamic
+    # deadline plus the no_progress / repetition / provider-failure fuses below.
 
     # waiting_main watchdog: the global fuse deadline is PAUSED while waiting for
     # Main, so without this bound a debate that parks for a Main tool call that

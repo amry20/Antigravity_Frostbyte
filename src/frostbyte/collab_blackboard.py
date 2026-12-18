@@ -1979,6 +1979,13 @@ def record_debate_turn(
                 b["reviewer_plan_vote"] = "pending"
                 b["executor_plan_vote"] = "pending"
                 b["approved_plan_hash"] = ""
+                # New plan = fresh adversarial budget. The per-plan objection/revise
+                # counters must restart here too, otherwise a single objection raised on
+                # an EARLIER plan lets every later plan in the same session rubber-stamp
+                # (no_challenge / no_evolution are evaluated per-plan, not per-session).
+                # Resetting here forces each new plan to earn its own objection + revise.
+                b["debate_objections_raised"] = 0
+                b["debate_revise_count"] = 0
             b["plan_hash"] = plan_hash
         if stance in ("propose", "revise"):
             b[f"{role}_plan_vote"] = "agree"
@@ -2072,6 +2079,23 @@ def record_debate_turn(
             _tmo = float(budget.get("timeout_sec") or 900.0)
             budget["deadline_at"] = time.time() + _tmo
             budget["extended_at"] = time.time()
+            # Dynamic budget ceilings: each turn of GENUINE progress raises the
+            # effective calls/chars limits, so a debate that keeps developing never
+            # hits a fixed "budget_exhausted" wall. A looping/stalled debate does not
+            # change the signature, so its ceiling stays put and the real fuses
+            # (no_progress / repetition / deadline) still bound it.
+            _cstep = int(budget.get("calls_step") or 0)
+            _chstep = int(budget.get("chars_step") or 0)
+            if _cstep > 0:
+                budget["effective_calls_limit"] = max(
+                    int(budget.get("effective_calls_limit") or 0),
+                    int(budget.get("provider_calls") or 0) + _cstep,
+                )
+            if _chstep > 0:
+                budget["effective_chars_limit"] = max(
+                    int(budget.get("effective_chars_limit") or 0),
+                    int(budget.get("chars_used") or 0) + _chstep,
+                )
         b["debate_budget"] = budget
         # Ledger entry (backward-compatible + structured fields).
         log = [dict(x) for x in (b.get("plan_debate_log") or []) if isinstance(x, dict)]
@@ -3165,7 +3189,7 @@ def record_telemetry_signal(
         merged["updated_at_iso"] = _utc_now_iso()
 
         stuck_reason = ""
-        if err_streak >= 2:
+        if err_streak >= 3:
             stuck_reason = f"tool_error_streak={err_streak}"
         elif th_streak >= 2:
             stuck_reason = f"high_thoughts_streak={th_streak}"

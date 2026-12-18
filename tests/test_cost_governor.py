@@ -91,11 +91,17 @@ def test_chars_limit_hard_stop_and_legacy_seeding(tmp_path: Path) -> None:
     assert snap["calls_used"] == 4
     assert snap["chars_used"] == 399990
 
-    # Estimated prompt of 20 chars pushes total to 400010 > 400000 -> hard-stop
-    dec = gov.check_and_reserve("debate", estimated_prompt_chars=20)
+    # Estimated prompt of 20 chars pushes total to 400010 > 400000 -> hard-stop,
+    # but ONLY for an OPTIONAL phase. Optional phases are truly capped.
+    dec = gov.check_and_reserve("expansion", estimated_prompt_chars=20)
     assert dec.allowed is False
     assert dec.reason == "chars_limit_exceeded"
     assert dec.exit_code == EXIT_FUSE
+
+    # A MANDATORY phase (debate/stage2_review) is fail-open past the global ceiling:
+    # hard-stopping it froze the write-lock and forced a manual reset (the bug).
+    dec_debate = gov.check_and_reserve("debate", estimated_prompt_chars=20)
+    assert dec_debate.allowed is True
 
 
 def test_fail_open_vs_fail_closed_on_storage_error(tmp_path: Path) -> None:
@@ -114,7 +120,9 @@ def test_fail_open_vs_fail_closed_on_storage_error(tmp_path: Path) -> None:
         assert d_closed.exit_code == EXIT_FUSE
 
 
-def test_debate_step_hard_stops_when_governor_exhausted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_debate_step_not_frozen_when_governor_exhausted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A mandatory debate phase must NEVER be frozen by the governor ceiling - that
+    # was the deadlock ("budget_exhausted" froze the write-lock, demanded manual reset).
     monkeypatch.setenv("FROSTBYTE_COST_MAX_CALLS", "1")
     collab_blackboard.update_blackboard(
         "sess-deb",
@@ -132,7 +140,7 @@ def test_debate_step_hard_stops_when_governor_exhausted(tmp_path: Path, monkeypa
 
         def run_turn(self, prompt: str, *, actor: str = "", packet=None):
             called["count"] += 1
-            return debate_providers.DebateTurnResult(ok=False, provider="helper", error="should_not_run")
+            return debate_providers.DebateTurnResult(ok=True, provider="helper", turn={"stance": "verify"})
 
     providers = {"helper": _DummyProvider(), "web_relay": _DummyProvider()}
     board = debate_engine.step_debate(
@@ -141,8 +149,9 @@ def test_debate_step_hard_stops_when_governor_exhausted(tmp_path: Path, monkeypa
         config=debate_engine.DebateConfig(),
         base_dir=tmp_path,
     )
-    assert called["count"] == 0
-    assert board["debate_status"] == "budget_exhausted"
+    # Governor ceiling (1 call) is exceeded, yet the mandatory debate proceeds.
+    assert board["debate_status"] != "budget_exhausted"
+    assert called["count"] >= 1
 
 
 def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,7 +178,8 @@ def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch:
         assert res1["ok"] is True
         assert m_start.call_count == 1
 
-        # Second call must be blocked BEFORE start_background_turn
+        # Mandatory stage2_review is fail-open past the ceiling: the second call still
+        # runs (a mandatory review must never be silently dropped by the budget).
         res2 = smart_router.run_collab_job(
             {
                 "session_key": "sess-s2",
@@ -180,13 +190,12 @@ def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch:
                 "max_hops": 1,
             }
         )
-        assert res2["ok"] is False
-        assert res2["status"] == "budget_exhausted"
-        assert m_start.call_count == 1
+        assert res2["ok"] is True
+        assert m_start.call_count == 2
 
     snap = CostGovernor("sess-s2", collab_dir=tmp_path).snapshot()
-    assert snap["phases"]["stage2_review"]["calls"] == 1
-    assert snap["models"]["gemini-4-hydrogen"]["calls"] == 1
+    assert snap["phases"]["stage2_review"]["calls"] == 2
+    assert snap["models"]["gemini-4-hydrogen"]["calls"] == 2
 
 
 def test_expansion_job_hard_stops_on_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
