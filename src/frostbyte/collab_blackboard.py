@@ -1588,10 +1588,19 @@ def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
     for role, actor in provider_roles:
         stuck = _actor_provider_error_streak(board, role) >= 2
         if role == "reviewer" and (
-            str(board.get("debate_preflight") or "") == "failed" or bool(board.get("debate_relay_degraded"))
+            str(board.get("debate_preflight") or "") == "failed"
+            or bool(board.get("debate_relay_degraded"))
+            or str(board.get("debate_status") or "") in ("budget_exhausted", "fused")
         ):
             # u22: preflight failure / relay degradation means the reviewer is
             # unreachable BEFORE any abstain entry exists - the quorum must see it.
+            # u23: a terminal budget/fuse status means the relay can no longer
+            # produce ANY reviewer turn - waiting for its vote/sign-off forever
+            # deadlocks the write-lock (Main keeps getting denied with no way
+            # out). The strict 2-of-3 quorum (helper+main both agree, high
+            # confidence, fully grounded, no open objection) releases the gate
+            # instead of hanging. This never weakens a quality gate: it only
+            # forgives the actor that is provably unable to speak again.
             stuck = True
         if not stuck:
             continue
