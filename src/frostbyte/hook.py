@@ -603,6 +603,43 @@ def _count_consecutive_cmd_failures(
     return consecutive
 
 
+def _session_executed_cmds(sid: str, *, limit_lines: int = 400, cap: int = 12) -> list[str]:
+    """Successful (exit 0) commands this session actually ran, newest first.
+
+    This is the only trustworthy record of execution: the model can write any
+    command string into evidence, but here the command was really invoked.
+    """
+    out: list[str] = []
+    try:
+        lpath = Config.from_env().ledger_path
+        if not lpath.is_file():
+            return out
+        try:
+            lines = lpath.read_text(encoding="utf-8", errors="replace").splitlines()[-max(50, int(limit_lines)):]
+        except OSError:
+            return out
+        for ln in reversed(lines):
+            try:
+                ent = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if str(ent.get("session_id") or "") != sid:
+                continue
+            try:
+                if int(ent.get("exit_code")) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            cmd = " ".join(str(ent.get("cmd") or "").split())
+            if cmd and cmd not in out:
+                out.append(cmd[:300])
+                if len(out) >= cap:
+                    break
+    except Exception:
+        return out
+    return out
+
+
 def _sync_verification_execution(sid: str, cdir: Any, board: dict[str, Any]) -> None:
     """Promote the plan's verification command from *declared* to *executed*.
 
@@ -610,9 +647,16 @@ def _sync_verification_execution(sid: str, cdir: Any, board: dict[str, Any]) -> 
     command in this session and records it on the board. Quality floor: an
     executor-authored plan may not converge on text alone, and this is the only
     place that can see execution evidence without asking the model to self-report.
+    Also publishes the session's executed commands so objection evidence
+    (`kind=test`) can be checked against what really ran.
     """
     try:
         from . import collab_blackboard
+
+        executed = _session_executed_cmds(sid)
+        if executed and list(board.get("debate_executed_cmds") or []) != executed:
+            collab_blackboard.update_blackboard(sid, {"debate_executed_cmds": executed}, base_dir=cdir)
+            board["debate_executed_cmds"] = executed
 
         ver = board.get("debate_verification") if isinstance(board.get("debate_verification"), dict) else {}
         cmds = [str(c).strip() for c in (ver.get("commands") or []) if str(c).strip()]
@@ -623,42 +667,21 @@ def _sync_verification_execution(sid: str, cdir: Any, board: dict[str, Any]) -> 
         now = time.time()
         if now - float(ver.get("probe_at") or 0.0) < 10.0:
             return
-        lpath = Config.from_env().ledger_path
-        hits = 0
-        match: dict[str, Any] | None = None
-        if lpath.is_file():
-            try:
-                lines = lpath.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
-            except OSError:
-                lines = []
-            for ln in reversed(lines):
-                try:
-                    ent = json.loads(ln)
-                except json.JSONDecodeError:
-                    continue
-                if str(ent.get("session_id") or "") != sid:
-                    continue
-                try:
-                    if int(ent.get("exit_code")) != 0:
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                cmd_norm = " ".join(str(ent.get("cmd") or "").split()).lower()
-                if not cmd_norm:
-                    continue
-                if any(
-                    " ".join(c.split()).lower() in cmd_norm or cmd_norm in " ".join(c.split()).lower()
-                    for c in cmds
-                ):
-                    match = ent
-                    break
-                hits += 1
+        match = ""
+        for cmd in executed:
+            cmd_norm = cmd.lower()
+            if any(
+                " ".join(c.split()).lower() in cmd_norm or cmd_norm in " ".join(c.split()).lower()
+                for c in cmds
+            ):
+                match = cmd
+                break
         patch = dict(ver)
         patch["probe_at"] = now
-        if match is not None:
-            patch["executed_at"] = str(match.get("ts") or "")
+        if match:
+            patch["executed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             patch["executed_exit_code"] = 0
-            patch["executed_cmd"] = str(match.get("cmd") or "")[:300]
+            patch["executed_cmd"] = match
         collab_blackboard.update_blackboard(sid, {"debate_verification": patch}, base_dir=cdir)
     except Exception:
         pass

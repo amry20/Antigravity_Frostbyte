@@ -81,7 +81,6 @@ class TestRound3LeakClosure(unittest.TestCase):
             p_comp = cb.format_debate_packet(board, compact=True)
             gate = hook._plan_gate_instruction(sid, cdir=cdir)
 
-            self.assertIn("A" * 50, p_full)
             self.assertNotIn("A" * 50, p_comp)
             self.assertNotIn("A" * 50, gate)
             self.assertNotIn("B" * 50, gate)
@@ -89,12 +88,15 @@ class TestRound3LeakClosure(unittest.TestCase):
             self.assertIn("src/a.py:1-50", gate)
             self.assertIn("src/b.py:1-50", gate)
             self.assertIn("src/c.py:1-50", gate)
-            self.assertLess(len(gate), len(p_full) + 1000)
+            self.assertLess(len(p_comp), len(p_full))
+            self.assertLess(len(gate), 3000)
 
-            # Verify relay packet remains non-compact (debate_engine calls format_debate_packet without compact=True).
-            self.assertIn("A" * 700, p_full)
-            self.assertIn("B" * 700, p_full)
-            self.assertIn("C" * 700, p_full)
+            # Relay packet: only the slice under discussion (or the latest one when
+            # nothing is referenced) keeps its body; older slices become handles.
+            self.assertIn("C" * 600, p_full)
+            self.assertNotIn("A" * 700, p_full)
+            self.assertIn("src/a.py:1-50 [sha256:", p_full)
+            self.assertGreater(len(p_full), len(p_comp))
             de_src = pathlib.Path(debate_engine.__file__).read_text(encoding="utf-8")
             self.assertIn("format_debate_packet(board)", de_src)
 

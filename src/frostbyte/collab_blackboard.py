@@ -2208,6 +2208,26 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     return "converged"
 
 
+def _cmd_matches(evidence_ref: str, executed_cmd: str) -> bool:
+    """True when an evidence ref points at a command this session really executed.
+
+    Compares normalized forms (python -m / .\\ / quotes stripped) so
+    "pytest -q tests/x.py" matches "python -m pytest -q tests/x.py", while an
+    unrelated command never matches.
+    """
+    def _norm(s: str) -> str:
+        t = " ".join(str(s or "").split()).lower().strip("\"'")
+        t = t.replace(".\\", "").replace("./", "")
+        t = re.sub(r"^python(\.exe)?\s+-m\s+", "", t)
+        t = re.sub(r"^(py|python(\.exe)?)\s+", "", t)
+        return t.strip()
+
+    a, b = _norm(evidence_ref), _norm(executed_cmd)
+    if not a or not b:
+        return False
+    return a in b or b in a
+
+
 def record_debate_turn(
     session_key: str,
     turn: dict[str, Any] | str,
@@ -2268,6 +2288,7 @@ def record_debate_turn(
         # Reduce responses into objections.
         obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
         _empirical = 0
+        _executed_cmds = [str(x) for x in (b.get("debate_executed_cmds") or []) if str(x).strip()]
         for ev in norm.get("evidence") or []:
             if not isinstance(ev, dict):
                 continue
@@ -2277,8 +2298,13 @@ def record_debate_turn(
                 _empirical += 1
             elif kind == "test" and _COMMAND_EVIDENCE_RE.search(ref):
                 # A test COMMAND is evidence of a run; "tests/foo.py:185" is a
-                # citation of code, not proof that anything executed.
-                _empirical += 1
+                # citation of code, not proof that anything executed. When the hook
+                # has published what this session really ran, the command must match
+                # it - otherwise the "test" label is just a string the model wrote.
+                if not _executed_cmds:
+                    _empirical += 1
+                elif any(_cmd_matches(ref, cmd) for cmd in _executed_cmds):
+                    _empirical += 1
 
         def _empirical_evidence_present() -> bool:
             # Evidence of execution: a test command or a captured runtime log. A
@@ -3019,17 +3045,31 @@ def format_debate_packet(board: dict[str, Any], *, compact: bool = False) -> str
                                 active_files.add(nf)
                     break
 
-            keep_recent_from = max(0, len(shared) - 4)
+# Slice budget: the relay only needs the bodies it is arguing about. Emit at
+            # most 2 ACTIVE slices (referenced by objections/plan) with content; every
+            # other slice is a handle it can re-request. This is the difference between
+            # a 2.6k packet and a ~1k one, without losing the shared-slice map.
+            active_bodies = 0
+            fallback_done = False
+            last_idx = len(shared) - 1
             lines.append("Shared slices (ground truth fetched by any actor, sanitized — verify against these, do not re-request):")
             for idx, s in enumerate(shared):
                 ref = str(s.get("ref") or "")[:120]
                 content = str(s.get("content") or "")
                 nf = _norm_file(ref)
-                if idx >= keep_recent_from or (nf and nf in active_files):
-                    lines.append(f"--- {ref}\n{content[:700]}")
+                digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:8]
+                if nf and nf in active_files and active_bodies < 2:
+                    active_bodies += 1
+                    lines.append(f"--- {ref}\n{content[:600]}")
+                elif not active_files and idx == last_idx and not fallback_done:
+                    # Nothing is under discussion: keep ONE recent body so the relay
+                    # still has ground truth without paying for the whole history.
+                    fallback_done = True
+                    lines.append(f"--- {ref}\n{content[:600]}")
                 else:
-                    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:8]
-                    lines.append(f"--- {ref} [sha256:{digest} | {len(content)} chars; compact handle - request via NEEDS_CONTEXT if needed]")
+                    lines.append(
+                        f"--- {ref} [sha256:{digest} | {len(content)} chars; handle - request via NEEDS_CONTEXT if needed]"
+                    )
     # Dynamic suffix (mutable per-turn state placed last to preserve prefix cache)
     lines.append(f"Status: {status}" + (f" | waiting_for={waiting}" if waiting else ""))
     if contract:

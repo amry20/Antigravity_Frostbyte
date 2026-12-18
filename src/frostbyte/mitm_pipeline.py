@@ -757,7 +757,10 @@ class MitmPipeline:
                     and pc_diff_hash != prev_pc_hash
                     and pc_diff_hash != prev_rev_hash
                 )
-                need_periodic_helper = (tools_turns - last_pc_turn) >= 5
+                # Periodic drift check is expensive (a full flash-lite call each time):
+                # every 10 tool turns instead of 5 halves the calls; real edits still
+                # trigger the diff-based check immediately.
+                need_periodic_helper = (tools_turns - last_pc_turn) >= 10
                 if diff_changed or need_periodic_helper:
                     test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
                     test_ev = f"{test_info.get('command') or ''} ({test_info.get('summary') or ''})".strip()

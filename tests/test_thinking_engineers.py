@@ -1894,14 +1894,15 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             "debate_budget": {"provider_calls": 1, "chars_used": 500},
         }
         pkt1 = cb.format_debate_packet(board_t1)
-        # old_0 is unreferenced and outside last 4 -> compacted with sha256 handle
+        # old_0 is unreferenced -> sha256 handle only
         self.assertIn("src/old_0.py:1-10 [sha256:", pkt1)
         self.assertNotIn("OLD_CONTENT_0_", pkt1)
-        # old_1 is referenced by open objection -> kept in full
+        # old_1 is referenced by the open objection -> kept in full (body budget)
         self.assertIn("OLD_CONTENT_1_", pkt1)
-        # old_2..old_5 are last 4 -> kept in full
+        # Unreferenced history is a handle, not a body: the relay re-requests on need.
         for idx in (2, 3, 4, 5):
-            self.assertIn(f"OLD_CONTENT_{idx}_", pkt1)
+            self.assertIn(f"src/old_{idx}.py:1-10 [sha256:", pkt1)
+            self.assertNotIn(f"OLD_CONTENT_{idx}_", pkt1)
 
         # Mutate only dynamic counters (status, waiting_for, signoffs, budget) -> prefix before "Status:" must be byte-identical!
         board_t2 = dict(board_t1)
