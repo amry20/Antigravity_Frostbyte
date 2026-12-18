@@ -356,3 +356,79 @@ def test_sidecar_headers_capture_cid_and_rollover(tmp_path: Path, monkeypatch: p
     assert res["meta"]["gemini_cid"] == "cid-fresh-99"
     assert res["meta"]["sidecar_rollover"] is True
     assert res["meta"]["session_id"] == "ws1:1"
+
+
+def test_format_plan_debate_log_compacts_older_entries_preserving_exec_evidence() -> None:
+    from frostbyte import collab_blackboard as cb
+
+    board = {
+        "plan_debate_log": [
+            {
+                "round": 1,
+                "role": "executor",
+                "vote": "agree",
+                "plan_hash": "h1",
+                "note": "Old turn note " + ("x" * 250),
+                "reasoning": ["Old verbose reasoning should be omitted"],
+                "evidence": [
+                    {"kind": "file", "ref": "src/old.py:1-10", "claim": "Old file ref"},
+                    {"kind": "test", "ref": "pytest -q", "claim": "1091 passed"},
+                ],
+                "proposed_changes": [
+                    {"file": "src/old.py", "symbol": "fn", "change": "old change", "verify": "pytest"}
+                ],
+                "responses": [
+                    {"objection_id": "obj-1", "disposition": "resolved", "rationale": "Fixed in R1"}
+                ],
+                "branches": [
+                    {"id": "br-open", "status": "open", "idea": "Keep active branch visible"},
+                    {"id": "br-pruned", "status": "pruned", "idea": "Pruned branch hidden"},
+                ],
+                "what_if_risks": [{"scenario": "Old what-if risk", "mitigation": "Old mit"}],
+            },
+            {
+                "round": 2,
+                "role": "reviewer",
+                "vote": "agree",
+                "plan_hash": "h1",
+                "note": "Recent R2 note",
+                "reasoning": ["Recent R2 reasoning kept"],
+                "evidence": [{"kind": "file", "ref": "src/new.py:1-5", "claim": "Recent file ref"}],
+                "what_if_risks": [{"scenario": "Recent R2 what-if", "mitigation": "Recent mit"}],
+            },
+            {
+                "round": 3,
+                "role": "helper",
+                "vote": "agree",
+                "plan_hash": "h1",
+                "note": "Latest R3 note",
+                "reasoning": ["Latest R3 reasoning kept"],
+                "evidence": [{"kind": "runtime_log", "ref": "cli", "claim": "Verified"}],
+            },
+        ]
+    }
+    formatted = cb.format_plan_debate_log(board, max_entries=6)
+    # Older R1 entry is compacted
+    assert "Old verbose reasoning should be omitted" not in formatted
+    assert "Old file ref" not in formatted
+    assert "old change" not in formatted
+    assert "Old what-if risk" not in formatted
+    assert "br-pruned" not in formatted
+    # Older R1 preserves test/runtime_log evidence, response dispositions, and non-pruned branches
+    assert "evidence[test]: pytest -q" in formatted
+    assert "response obj-1: resolved" in formatted
+    assert "branch br-open (open): Keep active branch visible" in formatted
+    # Latest 2 entries (R2, R3) keep full detail
+    assert "Recent R2 reasoning kept" in formatted
+    assert "Recent file ref" in formatted
+    assert "Recent R2 what-if" in formatted
+    assert "Latest R3 reasoning kept" in formatted
+    assert "evidence[runtime_log]: cli" in formatted
+    # The human/audit pull channel must stay lossless.
+    full = cb.format_plan_debate_log(board, max_entries=50, compact=False)
+    assert "Old verbose reasoning should be omitted" in full
+    assert "Old file ref" in full
+    assert "old change" in full
+    assert "Old what-if risk" in full
+    assert "br-pruned" in full
+    assert len(full) > len(formatted)

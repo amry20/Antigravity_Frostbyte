@@ -15,6 +15,14 @@ from typing import Any
 from .web_relay_store import file_flock
 
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# A verification "command" (something that can actually be executed), as opposed to
+# a file citation. Used to decide whether test evidence proves a run or only a read.
+_COMMAND_EVIDENCE_RE = re.compile(
+    r"(pytest|python(\.exe)?\s+-m|npm\s+(run\s+)?test|yarn\s+test|pnpm\s+test|go\s+test|"
+    r"cargo\s+test|dotnet\s+test|mvn\s+test|gradle(w)?\s+test|tox|nox|make\s+test|"
+    r"\.ps1|\.bat|\.cmd|\.sh)\b",
+    re.IGNORECASE,
+)
 DEFAULT_BOARD_TTL_SECONDS = 7200.0
 DEFAULT_ADVISORY_TTL_SECONDS = 180.0
 DEFAULT_PENDING_TASK_TTL_SECONDS = 45.0
@@ -1026,56 +1034,73 @@ def record_plan_vote(
         return b
 
 
-def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> str:
-    """Format recent 3-party pre-execution debate turns for shared peer context."""
+def format_plan_debate_log(
+    board: dict[str, Any], *, max_entries: int = 12, compact: bool = True
+) -> str:
+    """Format recent 3-party pre-execution debate turns for shared peer context.
+
+    ``compact`` (default) trims the older turns - keeping execution evidence,
+    responses and live branches - because this text is embedded in relay prompts.
+    Pass ``compact=False`` for the human/audit channel (``frostbyte
+    plan-debate-log``) so a pulled log is never lossy.
+    """
     raw = board.get("plan_debate_log") if isinstance(board, dict) else None
     if not isinstance(raw, list) or not raw:
         return ""
     lines: list[str] = []
     seen_what_if: set[str] = set()
     seen_evidence: set[str] = set()
-    for item in raw[-max(1, int(max_entries)):]:
-        if not isinstance(item, dict):
-            continue
+    entries = [item for item in raw[-max(1, int(max_entries)):] if isinstance(item, dict)]
+    full_tail = 2 if int(max_entries) <= 8 else 6
+    compact_cutoff = (max(0, len(entries) - full_tail)) if compact else 0
+    for idx, item in enumerate(entries):
+        is_compact = idx < compact_cutoff
         rnd = int(item.get("round") or 0)
         role = str(item.get("role") or "?").strip()
         vote = str(item.get("vote") or "pending").strip()
-        note = str(item.get("note") or "").strip()[:DEBATE_MAX_FIELD_CHARS]
+        note_cap = 200 if is_compact else DEBATE_MAX_FIELD_CHARS
+        note = str(item.get("note") or "").strip()[:note_cap]
         ph = str(item.get("plan_hash") or "")[:8]
         line = f"- [R{rnd}] {role} ({vote}" + (f", hash={ph}" if ph else "") + ")"
         if note:
             line += f": {note}"
         lines.append(line)
-        for reason in item.get("reasoning") or []:
-            rtxt = str(reason or "").strip()
-            if rtxt:
-                lines.append(f"  · {rtxt[:DEBATE_MAX_FIELD_CHARS]}")
+        if not is_compact:
+            for reason in item.get("reasoning") or []:
+                rtxt = str(reason or "").strip()
+                if rtxt:
+                    lines.append(f"  · {rtxt[:DEBATE_MAX_FIELD_CHARS]}")
         for ev in item.get("evidence") or []:
             if not isinstance(ev, dict):
                 continue
+            ev_kind = str(ev.get("kind") or "ref").strip()
+            if is_compact and ev_kind not in ("test", "runtime_log"):
+                continue
             ev_ref = str(ev.get("ref") or "").strip()[:400]
-            ev_claim = str(ev.get("claim") or "").strip()[:400]
+            ev_claim = str(ev.get("claim") or "").strip()[: (160 if is_compact else 400)]
             ev_key = f"{' '.join(ev_ref.lower().split())}|{' '.join(ev_claim.lower().split())[:120]}"
             if ev_key in seen_evidence:
                 continue
             seen_evidence.add(ev_key)
             lines.append(
-                f"  · evidence[{str(ev.get('kind') or 'ref')}]: {ev_ref}"
+                f"  · evidence[{ev_kind}]: {ev_ref}"
                 f" — {ev_claim}"
             )
-        for ch in item.get("proposed_changes") or []:
-            if not isinstance(ch, dict):
-                continue
-            lines.append(
-                f"  · change: {str(ch.get('file') or '')[:200]}:{str(ch.get('symbol') or '')[:80]}"
-                f" — {str(ch.get('change') or '')[:240]} (verify: {str(ch.get('verify') or '')[:120]})"
-            )
+        if not is_compact:
+            for ch in item.get("proposed_changes") or []:
+                if not isinstance(ch, dict):
+                    continue
+                lines.append(
+                    f"  · change: {str(ch.get('file') or '')[:200]}:{str(ch.get('symbol') or '')[:80]}"
+                    f" — {str(ch.get('change') or '')[:240]} (verify: {str(ch.get('verify') or '')[:120]})"
+                )
         for resp in item.get("responses") or []:
             if not isinstance(resp, dict):
                 continue
+            rat_cap = 160 if is_compact else 240
             lines.append(
                 f"  · response {str(resp.get('objection_id') or '')[:40]}: {str(resp.get('disposition') or '')}"
-                f" — {str(resp.get('rationale') or '')[:240]}"
+                f" — {str(resp.get('rationale') or '')[:rat_cap]}"
             )
         for br in (item.get("branches") or [])[:6]:
             if not isinstance(br, dict):
@@ -1084,9 +1109,13 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
             bpar = str(br.get("parent_id") or "root").strip()[:40]
             bang = str(br.get("angle") or "").strip()[:80]
             bstat = str(br.get("status") or "open").strip().lower()[:24]
-            bidea = str(br.get("idea") or "").strip()[: (80 if bstat == "pruned" else 240)]
+            if is_compact and bstat == "pruned":
+                continue
+            bidea = str(br.get("idea") or "").strip()[: (80 if (bstat == "pruned" or is_compact) else 240)]
             if bid or bidea:
-                if bstat == "pruned":
+                if is_compact:
+                    lines.append(f"  · branch {bid or '?'} ({bstat}): {bidea}")
+                elif bstat == "pruned":
                     lines.append(
                         f"  · branch {bid or '?'} (pruned)"
                         + (f" [{bang}]" if bang else "")
@@ -1098,23 +1127,24 @@ def format_plan_debate_log(board: dict[str, Any], *, max_entries: int = 12) -> s
                         + (f" [{bang}]" if bang else "")
                         + f" ({bstat}): {bidea}"
                     )
-        for wi in item.get("what_if_risks") or []:
-            if isinstance(wi, dict):
-                scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
-                mit = str(wi.get("mitigation") or "").strip()
-                if scen:
-                    key = " ".join(scen.lower().split())[:120]
+        if not is_compact:
+            for wi in item.get("what_if_risks") or []:
+                if isinstance(wi, dict):
+                    scen = str(wi.get("scenario") or wi.get("claim") or "").strip()
+                    mit = str(wi.get("mitigation") or "").strip()
+                    if scen:
+                        key = " ".join(scen.lower().split())[:120]
+                        if key in seen_what_if:
+                            continue
+                        seen_what_if.add(key)
+                        lines.append(f"  · what_if: {scen[:300]}" + (f" -> {mit[:200]}" if mit else ""))
+                elif isinstance(wi, str) and wi.strip():
+                    s_wi = wi.strip()
+                    key = " ".join(s_wi.lower().split())[:120]
                     if key in seen_what_if:
                         continue
                     seen_what_if.add(key)
-                    lines.append(f"  · what_if: {scen[:300]}" + (f" -> {mit[:200]}" if mit else ""))
-            elif isinstance(wi, str) and wi.strip():
-                s_wi = wi.strip()
-                key = " ".join(s_wi.lower().split())[:120]
-                if key in seen_what_if:
-                    continue
-                seen_what_if.add(key)
-                lines.append(f"  · what_if: {s_wi[:300]}")
+                    lines.append(f"  · what_if: {s_wi[:300]}")
     return "\n".join(lines)
 
 
@@ -2237,16 +2267,23 @@ def record_debate_turn(
         b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
         # Reduce responses into objections.
         obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
-        _empirical = {
-            str(ev.get("kind") or "").strip().lower()
-            for ev in (norm.get("evidence") or [])
-            if isinstance(ev, dict)
-        } & {"test", "runtime_log"}
+        _empirical = 0
+        for ev in norm.get("evidence") or []:
+            if not isinstance(ev, dict):
+                continue
+            kind = str(ev.get("kind") or "").strip().lower()
+            ref = str(ev.get("ref") or "")
+            if kind == "runtime_log" and ref.strip():
+                _empirical += 1
+            elif kind == "test" and _COMMAND_EVIDENCE_RE.search(ref):
+                # A test COMMAND is evidence of a run; "tests/foo.py:185" is a
+                # citation of code, not proof that anything executed.
+                _empirical += 1
 
         def _empirical_evidence_present() -> bool:
-            # Evidence of execution: a test run or a captured runtime log. A file
-            # citation (or a command suggestion) is reading/intent, not proof.
-            return bool(_empirical)
+            # Evidence of execution: a test command or a captured runtime log. A
+            # file citation (or a command suggestion) is reading/intent, not proof.
+            return _empirical > 0
 
         resp_by_id: dict[str, dict[str, Any]] = {}
         for resp in norm.get("responses") or []:
@@ -2722,21 +2759,29 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
         if str(item.get("stance") or "") in ("propose", "revise"):
             plan_entry = item
             break
+    exec_plan_slot: int | None = None
+    exec_note_text = ""
+    exec_why_candidates: list[str] = []
     if exec_plan:
         # The executor's own plan is the plan of record: render it verbatim
         # (its reasoning, not a remote thumbnail) so the writer keeps its thinking.
         lines.append(f"Plan of record: authored by Main IDE (executor), plan_hash={str(exec_plan.get('plan_hash') or board.get('plan_hash') or 'n/a')}")
-        note = " ".join(str(exec_plan.get("note") or exec_plan.get("summary") or "").split())
-        if note:
-            lines.append(f"- Plan: {note[:420]}")
-        shown = 0
+        exec_note_text = " ".join(str(exec_plan.get("note") or exec_plan.get("summary") or "").split())
+        exec_plan_slot = len(lines)
+        note_lower = exec_note_text.lower()
         for r in exec_plan.get("reasoning") or []:
             txt = " ".join(str(r).split())
-            if not txt or txt == note:
+            if not txt:
                 continue
-            lines.append(f"- Why: {txt[:240]}")
-            shown += 1
-            if shown >= 3:
+            norm = txt.lower()
+            if norm.startswith("why:"):
+                norm = norm[4:].strip()
+            if not norm or txt == exec_note_text:
+                continue
+            if (len(norm) >= 16 and norm in note_lower) or (len(note_lower) >= 16 and note_lower in norm):
+                continue
+            exec_why_candidates.append(txt[:240])
+            if len(exec_why_candidates) >= 3:
                 break
         steps: list[str] = []
         files: list[str] = []
@@ -2847,6 +2892,25 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
     focus = str(board.get("debate_main_focus") or "").strip()
     if focus:
         lines.append("Challenge focus: " + focus[:160])
+    if exec_plan_slot is not None:
+        fixed_len = len("\n".join(lines))
+        avail = max(0, max_chars - fixed_len - (1 if lines else 0))
+        inserted: list[str] = []
+        if exec_note_text and avail > len("- Plan: "):
+            plan_cap = avail - len("- Plan: ")
+            plan_line = f"- Plan: {exec_note_text[:plan_cap]}"
+            inserted.append(plan_line)
+            avail = max(0, avail - len(plan_line) - 1)
+        for why_txt in exec_why_candidates:
+            why_line = f"- Why: {why_txt}"
+            if avail < len("- Why: ") + 16:
+                break
+            if len(why_line) > avail:
+                why_line = why_line[:avail]
+            inserted.append(why_line)
+            avail = max(0, avail - len(why_line) - 1)
+        if inserted:
+            lines[exec_plan_slot:exec_plan_slot] = inserted
     out = "\n".join(lines)
     return out[:max_chars]
 

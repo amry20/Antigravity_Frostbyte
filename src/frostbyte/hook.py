@@ -893,27 +893,6 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
         cc_note = " and repeat --contract-confirmed for EVERY pinned contract name (accept without full contract confirmation keeps convergence held)" if cc_names and any(cc_names) else ""
         packet_txt = collab_blackboard.format_debate_packet(board)
         packet_sec = f"\n{packet_txt}" if packet_txt else ""
-        # Anti-flood: the full packet is pushed only when its content changed.
-        # Repeated tool calls in the same negotiation state get a compact line
-        # pointing back to the last packet instead of re-injecting ~2k chars.
-        import hashlib
-
-        pkt_hash = hashlib.sha1(packet_txt.encode("utf-8", errors="replace")).hexdigest()[:12]
-        shown = False
-        try:
-            marker = Path(cdir) if cdir else collab_blackboard.resolve_collab_dir(None)
-            marker = marker / f"gate_shown_{sid}.hash"
-            shown = marker.exists() and marker.read_text(encoding="utf-8").strip() == pkt_hash
-        except OSError:
-            shown = False
-        if shown:
-            packet_sec = "\n(Full debate packet unchanged since the last [FrostByte Debate Packet] message - refer to it; `frostbyte plan-debate-log` re-prints it.)"
-        else:
-            try:
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(pkt_hash, encoding="utf-8")
-            except OSError:
-                pass
         open_ids = [
             str(o.get("id") or "")
             for o in (board.get("plan_open_objections") or [])
@@ -933,7 +912,7 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
                 "--confidence 0.9" + hash_arg + "`\n"
                 "Then STOP editing and let challengers object; the write lock opens on your plan once their window closes.\n"
             )
-        return (
+        full_msg = (
             f"Pre-Execution Gate: ACTIVE (plan_author={plan_author or 'none'}, helper={hv}, reviewer={rv}, executor={ev}, "
             f"challenger_rounds={rounds}/{max_rounds}, consensus={cons}, plan_hash={ph or 'n/a'}).{note_sec}"
             f"{packet_sec}\n"
@@ -954,6 +933,39 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             "a degraded relay, or an exhausted challenge budget never blocks your writes.\n"
             "Never vote agree merely to open the write lock."
         )
+        # Anti-flood: hash the complete rendered gate instruction (including votes,
+        # round, objections, and packet) so unchanged repeated calls emit a compact
+        # reminder instead of re-injecting ~2.2k chars of static STEP 1/STEP 2 text.
+        import hashlib
+
+        state_hash = hashlib.sha1(full_msg.encode("utf-8", errors="replace")).hexdigest()[:12]
+        shown = False
+        try:
+            marker = Path(cdir) if cdir else collab_blackboard.resolve_collab_dir(None)
+            marker = marker / f"gate_shown_{sid}.hash"
+            shown = marker.exists() and marker.read_text(encoding="utf-8").strip() == state_hash
+        except OSError:
+            shown = False
+        if shown:
+            action_stance = "propose" if not has_exec_plan else "accept"
+            # Keep the one rule that cannot be re-derived from the short line: how an
+            # open runtime claim may be closed. Without it the executor latches onto
+            # --response-to and the claim stays partially_resolved.
+            close_hint = (
+                " Runtime claim: --json evidence kind=test / accepted_risk." if open_ids else ""
+            )
+            return (
+                f"Pre-Execution Gate: ACTIVE (h={hv}/r={rv}/e={ev}, {cons}, hash={ph or 'n/a'}).{note_sec} "
+                "Gate unchanged since the last [FrostByte Debate Packet]; "
+                f"`plan-vote --sid {sid} --vote agree --stance {action_stance}{hash_arg}{response_args}{cc_arg}`."
+                f"{close_hint}"
+            )
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(state_hash, encoding="utf-8")
+        except OSError:
+            pass
+        return full_msg
     except Exception:
         return ""
 

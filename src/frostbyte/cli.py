@@ -1278,7 +1278,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             sys.stdout.write(collab_blackboard.format_execution_brief(b) + "\n\n")
-            sys.stdout.write(collab_blackboard.format_plan_debate_log(b, max_entries=50) + "\n")
+            # Pull/audit channel: never compact - a human reading this must see
+            # every reasoning line, change and risk, even for old turns.
+            sys.stdout.write(
+                collab_blackboard.format_plan_debate_log(b, max_entries=50, compact=False) + "\n"
+            )
         return 0
 
     if args.subcommand == "plan-vote":

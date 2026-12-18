@@ -1,0 +1,43 @@
+{
+  "baseline": {
+    "gate_5calls_chars": 11228,
+    "plan_retained_chars": 420,
+    "delta_turn_chars": 19014,
+    "cmd": {
+      "gate_5calls_chars": "python -c \"import tempfile, json; from pathlib import Path; from frostbyte import hook, collab_blackboard; td=tempfile.TemporaryDirectory(); cdir=Path(td.name); b=collab_blackboard.load_blackboard('baseline_sid', base_dir=cdir); b.update({'debate_status':'waiting_main','plan_negotiation_round':1,'debate_goal':'Test goal','goal_summary':'Test goal'}); (cdir/'baseline_sid.json').write_text(json.dumps(b)); lens=[len(hook._plan_gate_instruction('baseline_sid', cdir=cdir)) for _ in range(5)]; print(lens, sum(lens))\"",
+      "plan_retained_chars": "python -c \"from frostbyte import collab_blackboard as cb; b={'goal_summary':'Fix gate and brief','debate_status':'converged','plan_hash':'abc12345','helper_plan_vote':'agree','reviewer_plan_vote':'agree','executor_plan_vote':'agree','debate_verification':{'commands':['python -m pytest -q']},'debate_agreed_contract':[{'name':'c1','value':'must pass'}],'plan_debate_log':[{'actor':'main','stance':'propose','plan_hash':'abc12345','note':'A'*1400,'reasoning':['Why: '+('A'*200),'Second reason '+('B'*200)]}]}; brief=cb.format_execution_brief(b); pl=[l for l in brief.splitlines() if l.startswith('- Plan: ')]; print(len(brief), len(pl[0])-8)\"",
+      "delta_turn_chars": "python -m frostbyte.cli cost-report --json"
+    }
+  },
+  "changes": [
+    {
+      "id": "D1",
+      "file": "src/frostbyte/hook.py",
+      "metric": "gate_5calls_chars",
+      "before": 11228,
+      "after": 3000,
+      "delta_pct": -73.28,
+      "cmd": "python -c \"import tempfile, json; from pathlib import Path; from frostbyte import hook, collab_blackboard; td=tempfile.TemporaryDirectory(); cdir=Path(td.name); b=collab_blackboard.load_blackboard('baseline_sid', base_dir=cdir); b.update({'debate_status':'waiting_main','plan_negotiation_round':1,'debate_goal':'Test goal','goal_summary':'Test goal'}); (cdir/'baseline_sid.json').write_text(json.dumps(b)); lens=[len(hook._plan_gate_instruction('baseline_sid', cdir=cdir)) for _ in range(5)]; print(lens, sum(lens))\""
+    },
+    {
+      "id": "D2",
+      "file": "src/frostbyte/collab_blackboard.py",
+      "metric": "plan_retained_chars",
+      "before": 420,
+      "after": 1339,
+      "delta_pct": 218.81,
+      "cmd": "python -c \"from frostbyte import collab_blackboard as cb; b={'goal_summary':'Fix gate and brief','debate_status':'converged','plan_hash':'abc12345','helper_plan_vote':'agree','reviewer_plan_vote':'agree','executor_plan_vote':'agree','debate_verification':{'commands':['python -m pytest -q']},'debate_agreed_contract':[{'name':'c1','value':'must pass'}],'plan_debate_log':[{'actor':'main','stance':'propose','plan_hash':'abc12345','note':'A'*1400,'reasoning':['Why: '+('A'*200),'Second reason '+('B'*200)]}]}; brief=cb.format_execution_brief(b); pl=[l for l in brief.splitlines() if l.startswith('- Plan: ')]; print(len(brief), len(pl[0])-8)\""
+    }
+  ],
+  "tests": {
+    "passed": 1095,
+    "failed": 0,
+    "cmd": "python -m pytest -q"
+  },
+  "unfinished": [
+    {
+      "item": "delta_turn_chars (MITM full-tail turns)",
+      "why_unknown": "Di luar cakupan D1 & D2 ronde ini; hanya diukur sebagai baseline via python -m frostbyte.cli cost-report --json (19014 chars)."
+    }
+  ]
+}
