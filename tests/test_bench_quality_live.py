@@ -215,3 +215,22 @@ def test_round14_qm_helper_guard(monkeypatch):
     monkeypatch.setenv("FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY", "0")
     assert debate_engine._select_next_actor_raw(board, available_actors={"helper", "challenger", "main"}) == "helper"
 
+
+def test_debate_prompt_boilerplate_compact_per_role():
+    from frostbyte import debate_engine
+
+    repo_map = "m" * 3825
+    board = {
+        "goal_summary": "Fix token leak",
+        "plan_author": "main",
+        "executor_plan": {"note": "plan"},
+        "debate_repo_map": repo_map,
+        "plan_debate_log": [],
+    }
+    p_ch = debate_engine.build_debate_prompt(board, "challenger")
+    p_hl = debate_engine.build_debate_prompt(board, "helper")
+    assert (len(p_ch) - len(repo_map)) < 4200
+    assert (len(p_hl) - len(repo_map)) < 3200
+    assert "NEEDS_CONTEXT:" in p_ch
+    assert "NEEDS_CONTEXT:" not in p_hl
+    assert '"proposed_changes":' not in p_hl

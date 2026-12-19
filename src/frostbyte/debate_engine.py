@@ -845,20 +845,16 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             # BOUNDED CHALLENGER - it may object, ask for slices, or accept; it never
             # rewrites the plan of record (its proposals are advisory suggestions).
             _qm_prefix = (
-                "You are the Challenger ARCHITECT + ADVERSARY (Quality Mode): your job is to find the flaw "
-                "a single strong model would miss, not to agree politely. "
+                "Challenger ARCHITECT + ADVERSARY (Quality Mode): find flaws a single model misses, never agree politely. "
                 if collab_blackboard.quality_mode()
                 else ""
             )
             challenger_role_line = (
                 _qm_prefix
-                + "The Main IDE (executor) authored the plan of record and has full "
-                "repo access; you do NOT. Attack it: find a concrete failure mode, unstated assumption, or missing test "
-                "and raise it via objections[] with evidence_ref file:line you actually saw, or emit stance='accept' if "
-                "it holds. Do NOT emit proposed_changes as a replacement plan - if you believe something must change, put "
-                "it in requested_change on an objection. Every blocker/major MUST name the change (requested_change) and "
-                "a falsifiable check where possible; a runtime claim the executor cannot prove stays open until it runs "
-                "something or explicitly accepts the risk. 'counter'/'reject' with no grounded objection is noise."
+                + "Main IDE owns the plan & repo access. Raise concrete failures/assumptions/missing tests via "
+                "objections[] (with seen file:line evidence_ref + requested_change + falsifiable check; no replacement "
+                "proposed_changes), or emit stance='accept'. Unproven runtime claims stay open until executed or "
+                "accepted_risk. Groundless counter/reject is noise."
             )
         elif not has_proposal:
             # Role must not flip while the actor is still gathering context:
@@ -866,79 +862,70 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             # (u18: need_context hops were being answered with a CHALLENGER
             # wrapper, so nobody ever proposed).
             challenger_role_line = (
-                "You are the Challenger PROPOSER. Produce a concrete initial plan with proposed_changes, "
-                "assumptions, trade-offs, and verification.commands/expected using stance='propose'. "
-                "Grounded-first: locate the relevant modules in the Repo Map below; if a core claim concerns a file "
-                "you have not seen a slice of yet, spend need_context reads on it BEFORE proposing (budget is limited "
-                "but this is exactly what it is for). Every core claim must cite file:line evidence you actually saw; "
-                "anything else goes in unverified_claims - never assert schema/field/file facts from memory."
+                "You are the Challenger PROPOSER. Emit stance='propose' with proposed_changes, assumptions, "
+                "trade-offs, and verification.commands/expected. Grounded-first: use Repo Map below; fetch unseen "
+                "files via need_context BEFORE proposing. Cite seen file:line evidence; put anything unseen in "
+                "unverified_claims (never assert from memory)."
             )
         elif open_blockers:
             challenger_role_line = (
-                "You are the Challenger REVISER. Address every open blocker/major objection via responses[] "
-                "(objection_id, disposition, rationale, evidence_refs) and emit stance='revise' or 'counter'."
+                "Challenger REVISER: resolve every open blocker/major via responses[] "
+                "(objection_id, disposition, rationale, evidence_refs) with stance='revise'|'counter'."
             )
         else:
             challenger_role_line = (
-                "You are the Challenger ADVERSARY. Critique assumptions, edge cases, and missing tests with "
-                "concrete evidence; emit stance='counter' with objections[] if gaps exist, or 'accept' noting remaining risks."
+                "Challenger ADVERSARY: critique assumptions/edge cases/tests with evidence; emit "
+                "stance='counter'+objections[] or 'accept' noting risks."
             )
     else:
         challenger_role_line = ""
     role_line = {
         "challenger": challenger_role_line,
         "helper": (
-            "You are the Helper actor (RETRIEVER & Fact Checker). In Quality Mode you do not approve designs: "
-            "your job is to fetch the exact slices, verify factual claims against them, and report verified=true/false. "
-            "You may emit stance='counter' with evidence if a factual claim is wrong; do not sign off, do not raise "
-            "confidence on anyone's behalf."
+            "Helper (RETRIEVER & Fact Checker, Quality Mode): fetch exact slices, verify claims (verified=true/false), "
+            "counter with evidence if wrong; never sign off or raise others' confidence."
             if collab_blackboard.quality_mode()
             else (
-                "You are the Helper actor (Context Broker/Fact Checker). Verify factual claims against the "
-                "repo/test described above by reading the actual cited file:line slices, return evidence with "
-                "verified=true/false based on what you read, and emit stance='accept' "
-                "when claims check out without blockers (or stance='counter' with objections[] and evidence if a claim fails)."
+                "Helper (Fact Checker): verify cited file:line slices against repo/tests (verified=true/false); "
+                "emit stance='accept' if clear, or 'counter'+objections[] with evidence."
             )
         ),
         "main": (
-            "You are the Main IDE actor (Lead Engineer). Provide independent reasoning + evidence, respond to every "
-            "open objection ID, and either accept (with responses for every open objection) or counter/revise."
+            "Main IDE (Lead Engineer): give independent reasoning+evidence, answer every open objection ID, "
+            "then accept or counter/revise."
         ),
     }.get(actor, "You are a debate actor.")
     if actor == "helper" and _open_blockers(board):
         role_line += (
-            " Open blocker/major objections are waiting on LOCAL verification the remote Reviewer cannot perform: "
-            "read the cited file:line slices yourself and respond to EVERY open objection ID "
-            "(disposition='resolved' with verified evidence, or 'disputed' with counter-evidence)."
+            " Open blockers need LOCAL verification: read cited file:line slices and answer EVERY open "
+            "objection_id (disposition='resolved'|'disputed' + evidence)."
         )
     if actor == "challenger":
         role_line += (
-        " If a local file slice is truly required, emit stance='need_context' with "
-        "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary - several requests per turn are allowed; "
-        "the local broker sends bounded, sanitized slices and you continue in the same turn. "
-        "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); "
-        "to locate usages of a key/constant without knowing its definition, request "
-        "`NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). "
-        "Structured primitives are also available as single lines: "
-        "`NEEDS_CONTEXT: GIT:WORKSPACE` (status+diff+untracked contents in one shot), "
-        "`NEEDS_CONTEXT: GLOB:tests/*_report.py` (file search incl. tests/), "
-        "`NEEDS_CONTEXT: LEDGER:TAIL` (last local hook/command log entries when something is blocked), "
-        "`NEEDS_CONTEXT: BOARD:STATE` (contract + sign-off + delivered-slice positions of every actor). "
-        "Prefer these over guessing file names or re-reading ranges you already received. "
-        "Slices already fetched by any actor appear in the Debate Packet under 'Shared slices' - verify against them "
-        "instead of re-requesting. The read budget is limited - never re-request slices already provided."
+            " Context reads: emit stance='need_context' with `NEEDS_CONTEXT: path/file.py:start-end` (or :symbol, "
+            ":GREP:name) in summary (multi-line ok; broker returns bounded sanitized slices in-turn). "
+            "Prefer explicit path:start-end ranges (symbol lookups follow re-export chains, +1 hop). "
+            "Primitives: `GIT:WORKSPACE`, `GLOB:tests/*_report.py`, `LEDGER:TAIL`, `BOARD:STATE`. "
+            "Check 'Shared slices' in Debate Packet first; never re-request provided slices (budget limited)."
         )
+    _schema_tail = (
+        '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
+        '"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],'
+        '"verification":{"commands":["..."],"expected":["..."]},'
+        if actor != "helper"
+        else ""
+    )
     return (
         f"{role_line}\n"
-        "Reply ONLY with one JSON object, schema fb.debate.turn.v1, "
+        "Reply ONLY with 1 JSON object (schema fb.debate.turn.v1), "
         f'"actor" MUST be exactly "{actor}". '
         + (
-            "Put thinking in `analysis` FIRST (>=200 words: hypotheses, falsifiers, rejected alternatives), then verdict fields. "
+            "Write `analysis` FIRST (>=200w: hypotheses, falsifiers, rejected alts), then verdict. "
             if collab_blackboard.quality_mode()
             else ""
         )
         + '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
-        + '"plan_hash":"<stable-id>",'
+        + '"plan_hash":"<id>",'
         + ('"analysis":"...",' if collab_blackboard.quality_mode() else "")
         + '"summary":"...","reasoning":["..."],'
         '"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
@@ -946,17 +933,13 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|challenger"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
-        '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
-        '"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],'
-        '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],'
-        '"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"...","value":"..."}],'
+        + _schema_tail +
+        '"unverified_claims":["..."],"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"...","value":"..."}],'
         '"contract_confirmed":["..."],"retracted_claims":["..."],"confidence":0.8}.\n'
-        "what_if_risks: propose >= 5 concrete scenarios; later stances >= 1 NEW delta risk (no copy-paste). "
-        "plan_hash: short stable ID, identical across turns; never use placeholders like \"n/a\". "
-        "Contract pinning: propose/revise pin every explicit contract in contract[]; every accept lists ALL pinned names in contract_confirmed or is rejected. "
-        "Aim objections via target_actor; retract outdated claims via retracted_claims.\n"
-        "Calibrate confidence honestly: <0.85 while any claim is unverified (list them in unverified_claims; only pre-execution-verifiable items belong there). "
-        "Convergence needs EVERY actor >=0.85 plus grounded file:line evidence. No empty accept; non-empty reasoning always.\n\n"
+        "Rules: what_if_risks (propose >= 5; later >= 1 NEW delta risk). "
+        "plan_hash: stable ID across turns (never use placeholders like \"n/a\"). "
+        "Contracts: propose/revise pin in contract[]; accept must list ALL names in contract_confirmed. "
+        "Calibrate confidence honestly (<0.85 if unverified_claims non-empty); convergence needs >=0.85 + file:line evidence + non-empty reasoning.\n\n"
         f"User Goal: {goal}\n"
         + (f"\nRepo Map (module -> top-level symbols; cite these real paths, do not invent files):\n{repo_map}\n" if repo_map else "")
         + (f"\nCurrent Plan:\n{plan_text}\n" if (plan_text and not (plan_from_recent_log and debate_ctx and plan_text in debate_ctx)) else "")
