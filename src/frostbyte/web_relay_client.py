@@ -3298,6 +3298,7 @@ def _stream_gemini_turn_unlocked(
     _cdp_retried: bool = False,
     _deadline: float | None = None,
 ) -> dict[str, Any]:
+    started = time.monotonic()
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
         if account_id
@@ -4141,6 +4142,7 @@ def _execute_task_worker(
     purpose: str = "",
     session_id: str = "",
 ) -> None:
+    started = time.monotonic()
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
         if account_id
@@ -4357,6 +4359,7 @@ def start_background_turn(
     session_id: str = "",
 ) -> dict[str, Any]:
     """Create a persistent task record and spawn a background worker thread."""
+    started = time.monotonic()
     eff_acct = (
         web_relay_store.validate_account_id(account_id)
         if account_id

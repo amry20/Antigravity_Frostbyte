@@ -1,0 +1,3 @@
+{"id": "t01", "winner": "invalid", "valid": false}
+SUMMARY {"tasks": 1, "valid": 0, "valid_rate": 0.0, "wins": {}, "total_prompt_chars": 37926}
+measurement failed: valid_rate < 0.8; do not use as a verdict

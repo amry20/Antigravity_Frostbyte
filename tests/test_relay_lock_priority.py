@@ -131,6 +131,39 @@ class BackgroundTurnPurposeTests(unittest.TestCase):
             self.assertEqual(captured["kwargs"].get("purpose"), "post_fix_review")
             self.assertEqual(captured["kwargs"].get("task_id"), task["task_id"])
 
+    def test_auth_unhealthy_does_not_raise_name_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(
+                web_relay_client.web_relay_store,
+                "is_account_auth_healthy",
+                return_value=False,
+            ):
+                res = web_relay_client.start_background_turn(
+                    prompt="review",
+                    relay_id="ws_test",
+                    base_dir=Path(td),
+                    purpose="post_fix_review",
+                )
+                worker_res = web_relay_client._execute_task_worker(
+                    "task_auth_bad",
+                    prompt="review",
+                    model="fast",
+                    mode_id=None,
+                    effort="low",
+                    conversation_id="",
+                    parent_request_id="",
+                    parent_response_id="",
+                    relay_id="ws_test",
+                    dm=False,
+                    timeout=30,
+                    base_dir=Path(td),
+                )
+            for out in (res, worker_res):
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["http_status"], "401")
+                self.assertIsInstance(out["elapsed"], float)
+                self.assertTrue(out["meta"]["auth_gated"])
+
 
 class MidCheckYieldTests(unittest.TestCase):
     def test_is_post_fix_review_running_variants(self) -> None:

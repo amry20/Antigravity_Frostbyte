@@ -139,12 +139,20 @@ def challenge_prompt(goal, plan):
             f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n")
 
 
+def _repo_map_only(evidence):
+    """Mirror debate_engine._build_blind_prompt: blind read sees goal + repo map, not raw slices."""
+    if evidence.lstrip().startswith("--- "):
+        return ""
+    return evidence.split("\n--- ", 1)[0]
+
+
 def synthesis_prompt(goal, evidence, plan, challenge):
+    ev_block = f"\n\nEvidence:\n{evidence[:4000]}" if evidence else ""
     return ("You are the synthesizer. Produce ONE final decision that survives the "
             "adversarial review; drop or fix anything it refuted. Output only the final "
             "decision, no meta-commentary about the debate.\n" + CONTRACT +
             f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nAdversarial review:\n{challenge[:2000]}"
-            f"\n\nEvidence:\n{evidence[:4000]}\n")
+            f"{ev_block}\n")
 
 
 def judge_prompt(goal, outputs, ground_truth=""):
@@ -235,10 +243,13 @@ def run_arms(task, evidence, state, budget_chars):
     c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low", "bench-c")
     arms["C"] = {"text": c, "ok": ok_a and ok2}
 
-    blind, ok1 = step("B-blind", blind_prompt(goal, ev), "pro", "medium", "bench-b")
+    # Send raw evidence slices once (to B-plan) so B-blind matches
+    # debate_engine._build_blind_prompt (goal + repo map only) and synthesis
+    # does not resend evidence[:4000] already cited by plan + challenge.
+    blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium", "bench-b")
     plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium", "bench-b")
     chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
-    synth, ok4 = step("B", synthesis_prompt(goal, ev, plan, chal), "pro", "medium", "bench-b")
+    synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal), "pro", "medium", "bench-b")
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
                  "intermediates": {"blind": blind, "plan": plan, "challenge": chal}}
     return arms, calls

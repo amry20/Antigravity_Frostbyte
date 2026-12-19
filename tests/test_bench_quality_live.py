@@ -26,6 +26,36 @@ def test_parse_judge_strict():
 def test_synthesis_is_only_judged_qm_output():
     p = bench.synthesis_prompt("g", "ev", "PLAN", "CHALLENGE")
     assert "ONE final decision" in p and "PLAN" in p and "CHALLENGE" in p
+    p_no_ev = bench.synthesis_prompt("g", "", "PLAN", "CHALLENGE")
+    assert "Evidence:" not in p_no_ev
+
+
+def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_call(prompt, **kw):
+        seen[prompt.splitlines()[0]] = prompt
+        return "ok", len(prompt), True
+
+    monkeypatch.setattr(bench, "call", fake_call)
+    assert bench._repo_map_only("--- mod.py:1 ---\nx = 1\n") == ""
+    ev = "Repo map:\nmod.py\n" + "\n--- mod.py:1 ---\n" + ("x = 1\n" * 1500)
+    st = bench.State(tmp_path / "state.json")
+    _, calls = bench.run_arms({"id": "t00", "goal": "g"}, ev, st, 16000)
+    by_step = {c["step"]: c["prompt_chars"] for c in calls}
+    assert by_step["B-blind"] < 500
+    assert by_step["B-plan"] > len(ev)
+    assert by_step["B"] < 1000
+    blind_p = next(v for k, v in seen.items() if k.startswith("INDEPENDENT first read"))
+    plan_p = next(v for k, v in seen.items() if k.startswith("You are the architect"))
+    synth_p = next(v for k, v in seen.items() if k.startswith("You are the synthesizer"))
+    assert "x = 1" not in blind_p
+    assert "x = 1" in plan_p
+    assert "x = 1" not in synth_p
+    old_b = (len(bench.blind_prompt("g", ev)) + len(bench.plan_prompt("g", ev, "ok"))
+             + len(bench.challenge_prompt("g", "ok")) + len(bench.synthesis_prompt("g", ev, "ok", "ok")))
+    new_b = sum(c["prompt_chars"] for c in calls if c["step"].startswith("B"))
+    assert new_b <= old_b * 0.7
 
 
 def test_judge_invalid_is_not_tie(tmp_path, monkeypatch):
