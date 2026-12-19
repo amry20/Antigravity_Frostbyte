@@ -118,6 +118,7 @@ def run_exploration_loop(
     branch: bool = False,
     max_depth: int = 2,
     branch_top: int = 2,
+    idea_cap: int | None = None,
 ) -> dict[str, Any]:
     """Loop generating + branching ideas until the stop file appears or max_rounds is reached.
 
@@ -243,6 +244,12 @@ def run_exploration_loop(
                 _expand(k, depth + 1)
 
     while rounds < max_rounds:
+        if idea_cap is not None and added >= max(0, int(idea_cap)):
+            # Quality Mode idea lane: bounded side exploration (max 3 ideas,
+            # separate from the execution contract) so ideation never eats
+            # the session budget meant for the main task.
+            stopped_by = "idea_lane_cap"
+            break
         if stop.exists():
             stopped_by = "stop_file"
             break

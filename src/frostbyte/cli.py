@@ -1200,6 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
                 branch=getattr(args, "branch", True),
                 max_depth=getattr(args, "max_depth", 2),
                 branch_top=getattr(args, "branch_top", 2),
+                idea_cap=(3 if collab_blackboard.quality_mode() else None),
             )
             sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
             return 0

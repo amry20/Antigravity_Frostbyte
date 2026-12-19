@@ -3053,6 +3053,36 @@ def _stream_gemini_turn_sidecar(
     }
 
 
+def _tier_fallback_turn(*, prompt, model, effort, relay_id, base_dir, account_id,
+                        cancel_event, workspace_path, session_id, purpose, failed):
+    """One bounded fast/low retry when a pro/thinking sidecar turn fails.
+
+    The pro/thinking backend queue can stall for hours (pre-header
+    sidecar_http_0) while fast stays healthy. Returns the fallback result
+    (annotated in meta.tier_fallback) or None when not applicable/failed.
+    Disable with FROSTBYTE_RELAY_TIER_FALLBACK=0.
+    """
+    if str(model or "").strip().lower() not in ("pro", "thinking"):
+        return None
+    if os.environ.get("FROSTBYTE_RELAY_TIER_FALLBACK", "1") == "0":
+        return None
+    fb = _stream_gemini_turn_sidecar(
+        prompt=prompt, model="fast", mode_id=None, effort="low",
+        relay_id=relay_id, base_dir=base_dir, account_id=account_id,
+        timeout=60, deadline=time.monotonic() + 60.0,
+        cancel_event=cancel_event, workspace_path=workspace_path,
+        session_id=session_id, purpose=purpose,
+    )
+    if not fb.get("ok"):
+        return None
+    fb.setdefault("meta", {})["tier_fallback"] = {
+        "from_model": str(model),
+        "from_effort": str(effort),
+        "reason": str((failed or {}).get("stderr") or (failed or {}).get("status") or ""),
+    }
+    return fb
+
+
 def stream_gemini_turn(
     *,
     prompt: str,
@@ -3206,10 +3236,35 @@ def stream_gemini_turn(
                                 )
                         else:
                             _clear_sidecar_health_cache(base_dir, account_id)
-                            return sidecar_res
+                            fb = _tier_fallback_turn(
+                                prompt=prompt, model=model, effort=effort,
+                                relay_id=relay_id, base_dir=base_dir,
+                                account_id=account_id, cancel_event=cancel_event,
+                                workspace_path=workspace_path, session_id=session_id,
+                                purpose=purpose, failed=sidecar_res,
+                            )
+                            return fb if fb is not None else sidecar_res
+                    elif not sidecar_res.get("ok") and not sidecar_res.get("cancelled"):
+                        fb = _tier_fallback_turn(
+                            prompt=prompt, model=model, effort=effort,
+                            relay_id=relay_id, base_dir=base_dir,
+                            account_id=account_id, cancel_event=cancel_event,
+                            workspace_path=workspace_path, session_id=session_id,
+                            purpose=purpose, failed=sidecar_res,
+                        )
+                        return fb if fb is not None else sidecar_res
+                    elif not sidecar_res.get("ok") and not sidecar_res.get("cancelled"):
+                        fb = _tier_fallback_turn(
+                            prompt=prompt, model=model, effort=effort,
+                            relay_id=relay_id, base_dir=base_dir,
+                            account_id=account_id, cancel_event=cancel_event,
+                            workspace_path=workspace_path, session_id=session_id,
+                            purpose=purpose, failed=sidecar_res,
+                        )
+                        return fb if fb is not None else sidecar_res
                     else:
                         return sidecar_res
-                return _stream_gemini_turn_unlocked(
+                unlocked_res = _stream_gemini_turn_unlocked(
                     prompt=prompt,
                     state=state,
                     cookie_str=cookie_str,
@@ -3237,6 +3292,17 @@ def stream_gemini_turn(
                     _allow_cdp_recovery=fallback_cdp,
                     _deadline=deadline,
                 )
+                if not unlocked_res.get("ok") and not unlocked_res.get("cancelled"):
+                    fb = _tier_fallback_turn(
+                        prompt=prompt, model=model, effort=effort,
+                        relay_id=relay_id, base_dir=base_dir,
+                        account_id=account_id, cancel_event=cancel_event,
+                        workspace_path=workspace_path, session_id=session_id,
+                        purpose=purpose, failed=unlocked_res,
+                    )
+                    if fb is not None:
+                        return fb
+                return unlocked_res
             finally:
                 if entered:
                     lock_ctx.__exit__(None, None, None)

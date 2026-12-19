@@ -960,39 +960,33 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         )
     return (
         f"{role_line}\n"
-        "Reply ONLY with one JSON object matching schema fb.debate.turn.v1. "
-        f'The "actor" field MUST be exactly "{actor}" (not your role name). '
+        "Reply ONLY with one JSON object, schema fb.debate.turn.v1, "
+        f'"actor" MUST be exactly "{actor}". '
         + (
-            # Quality Mode: free-form thinking BEFORE the verdict, carried in `analysis`.
-            "Put your thinking in the `analysis` field FIRST (>=200 words: hypotheses you considered, "
-            "what evidence would falsify each, why you rejected alternatives), then the verdict fields. "
+            "Put thinking in `analysis` FIRST (>=200 words: hypotheses, falsifiers, rejected alternatives), then verdict fields. "
             if collab_blackboard.quality_mode()
             else ""
         )
         + '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
-        + '"plan_hash":"...","summary":"...",'
+        + '"plan_hash":"<stable-id>",'
         + ('"analysis":"...",' if collab_blackboard.quality_mode() else "")
-        + '"reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
-        '"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
+        + '"summary":"...","reasoning":["..."],'
+        '"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
+        '"assumptions":["..."],'
+        '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|web_relay"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
         '"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],'
         '"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],'
-        '"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"--limit","value":"prefix scan only"}],'
-        '"contract_confirmed":["--limit","exit_code"],"retracted_claims":["stale claim text"],"confidence":0.8}.\n'
-        "what_if_risks minimum: the initial propose needs >= 5 concrete scenarios (edge cases, failures, timeouts, concurrency, regressions); "
-        "revise/counter/accept/reject turns need >= 1 NEW delta risk specific to that round's findings "
-        "- do not copy-paste the same five generic scenarios every turn.\n"
-        '"plan_hash" must be a short stable plan ID (e.g. "collab-report-v1"), kept identical across turns about the same plan; never use placeholders like "n/a".\n'
-        "Contract pinning: propose/revise must pin every explicit execution contract in contract[] - CLI flags (name=value), file names, exit codes, JSON output keys. "
-        "Every actor's accept must list ALL pinned contract names in contract_confirmed (accept without full confirmation is rejected). "
-        "Aim objections at the responsible actor with target_actor when known, and retract your own outdated claims via retracted_claims when new evidence invalidates them.\n"
-        "Calibrate confidence honestly: keep it below 0.85 while any claim is unverified, and list those claims in unverified_claims. "
-        "unverified_claims may only list things verifiable BEFORE execution (schemas, contracts, existing files); "
-        "work that is not yet written/implemented/executed is execution-phase verification - never list it there (the gate ignores it). "
-        "Convergence requires EVERY actor's confidence >= 0.85 plus grounded file:line evidence; premature high confidence will be rejected by the quality gate.\n"
-        "Do NOT reply with an empty accept; every main turn needs non-empty reasoning.\n\n"
+        '"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"...","value":"..."}],'
+        '"contract_confirmed":["..."],"retracted_claims":["..."],"confidence":0.8}.\n'
+        "what_if_risks: propose >= 5 concrete scenarios; later stances >= 1 NEW delta risk (no copy-paste). "
+        "plan_hash: short stable ID, identical across turns; never use placeholders like \"n/a\". "
+        "Contract pinning: propose/revise pin every explicit contract in contract[]; every accept lists ALL pinned names in contract_confirmed or is rejected. "
+        "Aim objections via target_actor; retract outdated claims via retracted_claims.\n"
+        "Calibrate confidence honestly: <0.85 while any claim is unverified (list them in unverified_claims; only pre-execution-verifiable items belong there). "
+        "Convergence needs EVERY actor >=0.85 plus grounded file:line evidence. No empty accept; non-empty reasoning always.\n\n"
         f"User Goal: {goal}\n"
         + (f"\nRepo Map (module -> top-level symbols; cite these real paths, do not invent files):\n{repo_map}\n" if repo_map else "")
         + (f"\nCurrent Plan:\n{plan_text}\n" if (plan_text and not (plan_from_recent_log and debate_ctx and plan_text in debate_ctx)) else "")
