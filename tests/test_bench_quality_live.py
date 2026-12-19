@@ -55,7 +55,7 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
     old_b = (len(bench.blind_prompt("g", ev)) + len(bench.plan_prompt("g", ev, "ok"))
              + len(bench.challenge_prompt("g", "ok")) + len(bench.synthesis_prompt("g", ev, "ok", "ok")))
     new_b = sum(c["prompt_chars"] for c in calls if c["step"].startswith("B"))
-    assert new_b <= old_b * 0.7
+    assert new_b <= old_b * 0.95  # round13: gate/anchors trade a little cost
 
 
 def test_judge_invalid_is_not_tie(tmp_path, monkeypatch):
@@ -129,7 +129,7 @@ def test_round11_slim_prompts_and_citation_rule():
     assert len(bench.challenge_prompt("g", "p" * 5000)) < 2300
     synth = bench.synthesis_prompt("g", "", "plan", "chal")
     assert "NEVER invent a line number" in synth
-    assert "cite the file path alone" in synth
+    assert "minimal-edit editor" in synth
 
 
 def test_round12_disagreement_trigger():
@@ -171,3 +171,24 @@ def test_round12_disagreement_trigger():
     assert bench.blind_plan_disagreement("", plan)["triggered"] is True
     assert bench.blind_plan_disagreement(blind, "")["triggered"] is True
     assert trig["signals"]["plan_line_citations"] == 1
+
+
+def test_citation_gate_repairs_invented_citations():
+    from frostbyte import debate_engine
+    ev = "Repo map:\nx\n--- src/frostbyte/debate_engine.py:868 ---\ncode\n"
+    assert debate_engine.evidence_citations(ev) == ["src/frostbyte/debate_engine.py:868"]
+    rep = debate_engine.verify_citations(
+        "debate_engine.py:868 fake_module.py:12 debate_engine.py@L99999", ev, ROOT)
+    assert rep["valid"] == ["debate_engine.py:868"]
+    assert set(rep["invalid"]) == {"fake_module.py:12", "debate_engine.py:99999"}
+    fixed, _ = debate_engine.repair_citations(
+        "see fake_module.py:12 and debate_engine.py@L99999 end", ev, ROOT)
+    assert ":12" not in fixed and "99999" not in fixed
+
+
+def test_plan_prompt_anti_anchoring_and_challenge_factcheck():
+    p = bench.plan_prompt("g", "ev", "blind")
+    assert "UNVERIFIED hypotheses" in p and "reject any file" in p
+    ev = "--- src/frostbyte/debate_engine.py:868 ---\ncode\n"
+    c = bench.challenge_prompt("g", "plan", ev)
+    assert "fact-check citations" in c and "debate_engine.py:868" in c

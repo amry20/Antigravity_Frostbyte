@@ -926,6 +926,70 @@ def blind_plan_disagreement(blind: str, plan: str) -> dict[str, Any]:
     }
 
 
+# Round 13: deterministic citation gate. Synthesis/plan citations must point
+# at evidence slices or real repo files/lines; invented citations (v3 t07
+# "@L" hallucination inherited blind->plan) are repaired non-LLM, never by
+# hoping the prompt is obeyed.
+_CITATION_RE = re.compile(
+    r"(?P<path>[\w./\\-]+\.py)(?:(?::|@L?|\s+line\s+)(?P<line>\d+)(?:\s*[-\u2013]\s*\d+)?)?")
+_EVIDENCE_HEADER_RE = re.compile(r"---\s+(?P<path>[\w./\\-]+\.py):(?P<line>\d+)\s+---")
+
+
+def evidence_citations(evidence: str) -> list[str]:
+    """Valid file:line anchors present as evidence slice headers."""
+    seen, out = set(), []
+    for m in _EVIDENCE_HEADER_RE.finditer(evidence or ""):
+        c = f"{m.group('path').replace(chr(92), '/')}:{m.group('line')}"
+        if c not in seen:
+            seen.add(c); out.append(c)
+    return out
+
+
+def verify_citations(text: str, evidence: str = "", repo: Path | None = None) -> dict[str, Any]:
+    """Check every file:line citation in text against evidence + repo."""
+    valid_anchors = set(evidence_citations(evidence))
+    valid, invalid = [], []
+    for m in _CITATION_RE.finditer(text or ""):
+        if not m.group("line"):
+            continue
+        path = m.group("path").replace("\\", "/")
+        line = int(m.group("line"))
+        cite = f"{path}:{line}"
+        ok = cite in valid_anchors
+        if not ok and repo is not None:
+            cand = Path(repo) / path
+            if not cand.is_file():
+                hits = list(Path(repo).rglob(Path(path).name))
+                cand = hits[0] if len(hits) == 1 else cand
+            if cand.is_file():
+                try:
+                    ok = 1 <= line <= len(cand.read_text(encoding="utf-8", errors="ignore").splitlines())
+                except OSError:
+                    ok = False
+        (valid if ok else invalid).append(cite)
+    return {"valid": valid, "invalid": invalid, "ok": not invalid}
+
+
+def repair_citations(text: str, evidence: str = "", repo: Path | None = None) -> tuple[str, dict[str, Any]]:
+    """Deterministically strip invented line numbers (keep path if the file
+    is real, drop the citation otherwise). Returns (text, gate_report)."""
+    report = verify_citations(text, evidence, repo)
+    if report["ok"]:
+        return text, report
+    invalid = set(report["invalid"])
+    def _fix(m: re.Match) -> str:
+        if not m.group("line"):
+            return m.group(0)
+        path = m.group("path").replace("\\", "/")
+        if f"{path}:{m.group('line')}" not in invalid:
+            return m.group(0)
+        if repo is not None and ((Path(repo) / path).is_file()
+                                  or len(list(Path(repo).rglob(Path(path).name))) == 1):
+            return path
+        return Path(path).name
+    return _CITATION_RE.sub(_fix, text), report
+
+
 def _build_blind_prompt(board: dict[str, Any]) -> str:
     """Quality Mode: the relay's independent read, taken before any plan exists.
 

@@ -159,18 +159,26 @@ def blind_prompt(goal, evidence):
 
 
 def plan_prompt(goal, evidence, blind):
-    return ("You are the architect. An independent first read is quoted (not a plan).\n"
-            + CONTRACT + f"\nGoal: {goal}\n\nIndependent read:\n{blind[:1200]}\n\nEvidence:\n{evidence}\n")
+    # Round 13 anti-anchoring: blind is unverified hypotheses, not facts.
+    # Plan must form its own root cause from evidence first, then reconcile;
+    # files not present in evidence/repo map must be rejected, not inherited.
+    return ("You are the architect. FIRST form your own root cause from the Evidence "
+            "alone. The independent read below is UNVERIFIED hypotheses: adopt a claim "
+            "only if the Evidence confirms it; reject any file not present in the "
+            "Evidence. Cite only file:line anchors shown in Evidence headers.\n"
+            + CONTRACT + f"\nGoal: {goal}\n\nUnverified hypotheses:\n{blind[:1200]}\n\nEvidence:\n{evidence}\n")
 
 
-def challenge_prompt(goal, plan):
+def challenge_prompt(goal, plan, evidence=""):
     # Slim challenge (round 11): key claims only, shorter output, and objections
     # must respect the goal's explicit constraints instead of expanding scope.
     return ("You are the adversary. In <=100 words: 2 strongest concrete objections "
             "(what breaks, unstated assumption) and the verification exposing each. "
             "Respect the goal's explicit constraints; do not propose keeping what the "
-            "goal says to drop, or adding scope the goal does not ask for.\n"
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:1800]}\n")
+            "goal says to drop, or adding scope the goal does not ask for. FIRST "
+            "fact-check citations: flag any file:line not in the valid anchors list.\n"
+            f"\nGoal: {goal}\nValid anchors: {', '.join(debate_engine.evidence_citations(evidence))}\n"
+            f"\nPlan:\n{plan[:1200]}\n")
 
 
 def _repo_map_only(evidence):
@@ -180,18 +188,20 @@ def _repo_map_only(evidence):
     return evidence.split("\n--- ", 1)[0]
 
 
-def synthesis_prompt(goal, evidence, plan, challenge):
-    ev_block = f"\n\nEvidence:\n{evidence[:4000]}" if evidence else ""
-    return ("You are the synthesizer. Produce ONE final decision that survives the "
-            "adversarial review; drop or fix anything it refuted. Output only the final "
-            "decision, no meta-commentary about the debate. Citation rule: every root-cause "
-            "and decision claim must cite file:line copied verbatim from the plan or "
-            "evidence; NEVER invent a line number not present above - if the plan gave "
-            "no line for a file, cite the file path alone. Keep the plan's key evidence; "
-            "drop a cited item only if the review refuted it. Respect the goal's explicit "
+def synthesis_prompt(goal, evidence, plan, challenge, anchors=""):
+    # Round 13 iter2: synthesis is a MINIMAL-EDIT editor, not a re-author.
+    # v4 showed free synthesis destroying good plans (new root cause/files
+    # picked from the anchors list). Keep plan claims/structure; only apply
+    # challenge fixes that cite evidence. Citation validity is enforced by
+    # the deterministic gate after, not by an anchors list in the prompt.
+    return ("You are the synthesizer acting as a minimal-edit editor. The Plan below "
+            "is the ONE final decision draft: preserve its root cause, decision, evidence "
+            "and structure. Change ONLY what the adversarial review refuted with "
+            "concrete evidence; never introduce a new root cause, file, or decision "
+            "not in the Plan. Citation rule: keep file:line citations exactly as in "
+            "the Plan; NEVER invent a line number. Respect the goal's explicit "
             "constraints even when the review argues against them.\n" + CONTRACT +
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:2400]}\n\nAdversarial review:\n{challenge[:1200]}"
-            f"{ev_block}\n")
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:2200]}\n\nAdversarial review:\n{challenge[:900]}\n")
 
 
 def judge_prompt(goal, outputs, ground_truth=""):
@@ -299,21 +309,25 @@ def run_arms(task, evidence, state, budget_chars):
     # plan converge in substance, a short recorded note replaces the
     # adversarial call; synthesis still runs. Trigger decision + reasons +
     # signals are recorded in intermediates so the saving is auditable.
+    plan, plan_gate = debate_engine.repair_citations(plan, ev, REPO)
     trigger = blind_plan_disagreement(blind, plan)
     disagreement = bool(trigger["triggered"])
     if disagreement:
-        chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
+        chal, ok3 = step("B-challenge", challenge_prompt(goal, plan, ev), "pro", "medium", "bench-b")
     else:
         chal, ok3 = ("No material disagreement: independent blind read and plan converge "
                      "in root-cause substance with line-cited evidence. Keep plan "
                      "evidence verbatim.", True)
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
-    synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal), "pro", "medium", "bench-b")
+    anchors = ", ".join(debate_engine.evidence_citations(ev))
+    synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal, anchors), "pro", "medium", "bench-b")
+    synth, synth_gate = debate_engine.repair_citations(synth, ev, REPO)
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
                  "intermediates": {"blind": blind, "plan": plan, "challenge": chal,
                                    "disagreement": disagreement,
-                                   "disagreement_trigger": trigger}}
+                                   "disagreement_trigger": trigger,
+                                   "citation_gate": {"plan": plan_gate, "synthesis": synth_gate}}}
     return arms, calls
 
 
