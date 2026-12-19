@@ -1140,6 +1140,21 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
                     "decision": "deny",
                     "reason": f"Blocked git commit: 3-engineer consensus is not approved yet ({badge}).",
                 }
+        # Definition of done: a session with actual work is not "done" until the
+        # external verifier ran the tests (`frostbyte accept`). Confidence and
+        # consensus alone are not evidence.
+        has_work = bool(board.get("plan_hash")) or bool(board.get("modified_files")) or bool(
+            board.get("requires_post_review")
+        )
+        if has_work and not str(board.get("accepted_at") or "").strip() and not bool(board.get("escalation_flag")):
+            return {
+                "decision": "deny",
+                "reason": (
+                    "Blocked git commit: definition of done not verified. Run "
+                    f'`python -m frostbyte.cli accept --sid {sid} --tests-cmd "<your verify command>"` '
+                    "(it executes the tests and records exit code). Only then does the session count as done."
+                ),
+            }
     except Exception:
         return None
     return None

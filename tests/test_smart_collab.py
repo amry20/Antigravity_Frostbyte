@@ -4267,7 +4267,7 @@ class TestSmartCollab(unittest.TestCase):
                 self.assertEqual(d_commit_blk["decision"], "deny")
                 self.assertIn("Blocked git commit", d_commit_blk["reason"])
 
-                # 3) When all 3 agree (consensus=approved), git commit is allowed
+                # 3) Consensus alone is not "done": commit needs the external verifier first.
                 collab_blackboard.set_consensus_state(
                     sid,
                     consensus="approved",
@@ -4276,11 +4276,27 @@ class TestSmartCollab(unittest.TestCase):
                     helper_signoff="approved",
                     base_dir=cdir,
                 )
-                d_commit_ok = hook.process_hook_payload(
+                d_commit_no_accept = hook.process_hook_payload(
                     {
                         "hookEventName": "PreToolUse",
                         "conversationId": sid,
                         "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m test2"}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(d_commit_no_accept["decision"], "deny")
+                self.assertIn("frostbyte.cli accept", d_commit_no_accept["reason"])
+
+                collab_blackboard.update_blackboard(
+                    sid,
+                    {"accepted_at": "2026-12-19T00:00:00Z", "accept_report": {"accepted": True}},
+                    base_dir=cdir,
+                )
+                d_commit_ok = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": sid,
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m test2-accepted"}},
                     },
                     config=cfg,
                 )

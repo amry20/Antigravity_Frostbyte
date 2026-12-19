@@ -2932,6 +2932,13 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
             + _btxt
             + (f" | top risk: {str(_brisk)[:80]}" if _brisk else "")
         )
+    if board.get("accepted_at"):
+        lines.append(f"Definition of done: ACCEPTED at {str(board.get('accepted_at'))[:19]}")
+    elif str(board.get("plan_consensus") or "") == "approved":
+        lines.append(
+            "Definition of done: NOT VERIFIED - run `frostbyte accept --sid <sid> --tests-cmd \"<verify>\"`; "
+            "git commit stays blocked until it passes."
+        )
     accepted = [
         o
         for o in (board.get("plan_open_objections") or [])
