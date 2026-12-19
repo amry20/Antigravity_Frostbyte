@@ -132,10 +132,42 @@ def test_round11_slim_prompts_and_citation_rule():
     assert "cite the file path alone" in synth
 
 
-def test_round11_disagreement_trigger():
-    same_blind = "cause in src/frostbyte/hook.py and src/frostbyte/cli.py"
-    same_plan = "ROOT CAUSE in src/frostbyte/hook.py; change src/frostbyte/cli.py"
-    assert bench.blind_plan_disagreement(same_blind, same_plan) is False
-    assert bench.blind_plan_disagreement("src/frostbyte/hook.py", "src/frostbyte/config.py") is True
-    assert bench.blind_plan_disagreement("", same_plan) is True
-    assert bench.blind_plan_disagreement(same_blind, "") is True
+def test_round12_disagreement_trigger():
+    # Convergent: same root-cause substance, line-cited evidence, no new scope.
+    blind = ("1. Periodic timer in src/frostbyte/web_relay_client.py triggers "
+             "mid_task_check unconditionally without diff gating.\n"
+             "2. State store src/frostbyte/web_relay_store.py lacks diff hash "
+             "tracking to skip unchanged diffs.")
+    plan = ("ROOT CAUSE: periodic timer in web_relay_client.py triggers "
+            "mid_task_check unconditionally without diff gating; the state "
+            "store lacks diff hash tracking to skip unchanged diffs.\n"
+            "EVIDENCE: src/frostbyte/web_relay_client.py:120, "
+            "src/frostbyte/web_relay_store.py:40\n"
+            "DECISION: gate on diff hash in web_relay_store.py.")
+    trig = bench.blind_plan_disagreement(blind, plan)
+    assert trig["triggered"] is False and trig["reasons"] == []
+    # No line citations -> adversary must run even if files agree.
+    no_lines = plan.replace("web_relay_client.py:120", "web_relay_client.py")
+    no_lines = no_lines.replace("web_relay_store.py:40", "web_relay_store.py")
+    trig = bench.blind_plan_disagreement(blind, no_lines)
+    assert trig["triggered"] is True
+    assert "plan_no_line_citations" in trig["reasons"]
+    # Root-cause divergence: plan blames something the blind never raised.
+    diverged = ("ROOT CAUSE: quota accounting double-counts weekly tokens in "
+                "the ledger rollup.\nEVIDENCE: src/frostbyte/quota.py:9\n"
+                "DECISION: fix ledger rollup.")
+    trig = bench.blind_plan_disagreement(blind, diverged)
+    assert trig["triggered"] is True
+    assert "root_cause_divergence" in trig["reasons"]
+    # Ignored blind hypothesis: second hypothesis vanishes from the plan.
+    partial = ("ROOT CAUSE: periodic timer in web_relay_client.py triggers "
+               "mid_task_check unconditionally without diff gating.\n"
+               "EVIDENCE: src/frostbyte/web_relay_client.py:120\n"
+               "DECISION: remove the timer.")
+    trig = bench.blind_plan_disagreement(blind, partial)
+    assert trig["triggered"] is True
+    assert "blind_hypothesis_ignored" in trig["reasons"]
+    # Empty either side always triggers; decision is recorded, never silent.
+    assert bench.blind_plan_disagreement("", plan)["triggered"] is True
+    assert bench.blind_plan_disagreement(blind, "")["triggered"] is True
+    assert trig["signals"]["plan_line_citations"] == 1

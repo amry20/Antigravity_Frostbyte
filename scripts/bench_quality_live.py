@@ -262,16 +262,11 @@ def cached_call(state, key, prompt, **kw):
 
 
 def blind_plan_disagreement(blind, plan):
-    """Deterministic trigger: True unless blind and plan name mostly the same
-    files. No shared file evidence (or either side empty) counts as
-    disagreement, so the challenge is skipped only on clear convergence."""
-    def files(text):
-        return set(re.findall(r"[\w/.-]+\.py", text or ""))
-    bf, pf = files(blind), files(plan)
-    if not bf or not pf:
-        return True
-    overlap = len(bf & pf) / max(1, min(len(bf), len(pf)))
-    return overlap < 0.5
+    """Round 12: shared sharp trigger from debate_engine (root-cause
+    substance, ignored blind hypotheses, missing line citations, scope
+    expansion). Returns {"triggered", "reasons", "signals"}; the round-11
+    file-overlap trigger never fired because the plan sees the blind read."""
+    return debate_engine.blind_plan_disagreement(blind, plan)
 
 
 # ---------------------------------------------------------------- arms
@@ -300,22 +295,25 @@ def run_arms(task, evidence, state, budget_chars):
     # does not resend evidence[:4000] already cited by plan + challenge.
     blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium", "bench-b")
     plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium", "bench-b")
-    # Round 11: full challenge only on real disagreement. If blind and plan
-    # converge on the same files/root cause, a short recorded note replaces the
-    # adversarial call; synthesis still runs. Trigger is deterministic and
-    # recorded in intermediates so the saving is auditable, never silent.
-    disagreement = blind_plan_disagreement(blind, plan)
+    # Round 11/12: full challenge only on real disagreement. If blind and
+    # plan converge in substance, a short recorded note replaces the
+    # adversarial call; synthesis still runs. Trigger decision + reasons +
+    # signals are recorded in intermediates so the saving is auditable.
+    trigger = blind_plan_disagreement(blind, plan)
+    disagreement = bool(trigger["triggered"])
     if disagreement:
         chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
     else:
         chal, ok3 = ("No material disagreement: independent blind read and plan converge "
-                     "on the same files/root cause. Keep plan evidence verbatim.", True)
+                     "in root-cause substance with line-cited evidence. Keep plan "
+                     "evidence verbatim.", True)
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
     synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal), "pro", "medium", "bench-b")
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
                  "intermediates": {"blind": blind, "plan": plan, "challenge": chal,
-                                   "disagreement": disagreement}}
+                                   "disagreement": disagreement,
+                                   "disagreement_trigger": trigger}}
     return arms, calls
 
 

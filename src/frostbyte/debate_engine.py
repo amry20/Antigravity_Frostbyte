@@ -522,11 +522,33 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
             "follow-up if something still feels off."
         )
     if collab_blackboard._require_challenge() and int(board.get("debate_objections_raised") or 0) < 1:
+        # Round 12: surface WHY blind and plan diverge (if they do) so the
+        # adversary attacks the actual gap, not a generic checklist. The
+        # production challenge stays mandatory; the trigger only focuses it.
+        _blind = board.get("blind_analysis") if isinstance(
+            board.get("blind_analysis"), dict) else {}
+        _blind_text = " ".join(
+            str(_blind.get(k) or "") for k in ("summary", "analysis")).strip()
+        _plan_text = ""
+        for _item in reversed(log):
+            if str(_item.get("stance") or "") in ("propose", "revise"):
+                _plan_text = str(_item.get("note") or _item.get("summary") or "")
+                break
+        _focus = ""
+        if _blind_text and _plan_text:
+            _trig = blind_plan_disagreement(_blind_text, _plan_text)
+            if _trig["triggered"]:
+                _focus = (
+                    " Blind-vs-plan disagreement signals: "
+                    + ", ".join(_trig["reasons"])
+                    + " - pressure-test exactly those gaps first."
+                )
         return (
             "PHASE=CHALLENGE: no critique or stress-test yet. Before the team locks this in, pressure-test "
             "the weakest link or sprout a lateral branch in `branches[]` (`parent_id='root'` or an existing branch id): "
             "check for an unstated assumption, edge case, concurrency/state pitfall, or simpler alternative grounded in "
             "file:line evidence, and raise a concrete objection (minor|major|blocker) with a mitigation."
+            + _focus
         )
     if (
         collab_blackboard._require_evolution()
@@ -806,6 +828,102 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
         + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
     )
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Round 12: sharp disagreement trigger (blind vs plan).
+#
+# The round-11 trigger compared file overlap, but the plan is written AFTER
+# seeing the blind read, so the files almost always overlap and the trigger
+# never fired (challenge skipped 10/10 in native bench v2; the adversary was
+# never actually tested). This trigger compares the SUBSTANCE instead:
+# root-cause wording, whether each blind hypothesis survived into the plan,
+# whether the plan cites any file:line evidence at all, and whether the plan
+# expands scope to files the blind read never named. Deterministic, no LLM.
+#
+# Offline calibration on stored bench artifacts (blind/plan pairs):
+#   native v1 (challenge always ran): fires 6/10, incl. all three B losses
+#     (t05 root-cause divergence, t07 no line citations, t08 ignored blind
+#     hypothesis).
+#   native v2 (slim blind/plan): fires 4/10, incl. judge-disagreement
+#     t02/t08; stays quiet on convergent wins t04/t06/t10.
+_DISAGREEMENT_STOPWORDS = frozenset(
+    "the a an and or of to in for on with without is are be by as at from "
+    "that this it its not no when if then than into per via".split()
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z][a-z0-9_]{2,}", (text or "").lower())
+        if w not in _DISAGREEMENT_STOPWORDS
+    }
+
+
+def _plan_section(plan: str, name: str) -> str:
+    m = re.search(rf"{name}:(.*?)(?=\n[A-Z ]{{3,}}:|\Z)", plan or "", re.S)
+    return m.group(1) if m else ""
+
+
+def blind_plan_disagreement(blind: str, plan: str) -> dict[str, Any]:
+    """Decide whether the adversary/challenge step must run.
+
+    Returns {"triggered": bool, "reasons": [...], "signals": {...}} so the
+    decision is auditable in artifacts, never a silent skip. Challenge is
+    skipped only on clear convergence: same root-cause substance, every
+    blind hypothesis addressed, line-cited evidence present, no scope
+    expansion beyond the blind read.
+    """
+    blind = str(blind or "")
+    plan = str(plan or "")
+    reasons: list[str] = []
+    if not blind.strip() or not plan.strip():
+        return {"triggered": True, "reasons": ["empty_blind_or_plan"],
+                "signals": {}}
+    blind_tokens = _content_tokens(blind)
+    plan_tokens = _content_tokens(plan)
+    rc_text = _plan_section(plan, "ROOT CAUSE") or plan[:600]
+    rc_tokens = _content_tokens(rc_text)
+    rc_overlap = (len(rc_tokens & blind_tokens) / len(rc_tokens)
+                  if rc_tokens else 0.0)
+    # Each numbered blind hypothesis must leave a trace in the plan; a
+    # hypothesis the plan silently drops is exactly what an adversary is for.
+    chunks = [c for c in re.split(r"\n\s*\d+\.\s+", blind)
+              if len(c.strip()) > 40] or [blind]
+    coverages = []
+    for chunk in chunks:
+        ct = _content_tokens(chunk)
+        if ct:
+            coverages.append(len(ct & plan_tokens) / len(ct))
+    min_coverage = min(coverages) if coverages else 0.0
+    line_citations = len(re.findall(r"\.py:\d+", plan))
+    # Basenames: blind cites bare names, plan cites full paths; comparing raw
+    # strings would invent scope expansion out of path-prefix differences.
+    blind_files = {f.rsplit("/", 1)[-1]
+                   for f in re.findall(r"[\w/.-]+\.py", blind)}
+    plan_files = {f.rsplit("/", 1)[-1]
+                  for f in re.findall(r"[\w/.-]+\.py", plan)}
+    new_files = sorted(plan_files - blind_files)
+    if line_citations == 0:
+        reasons.append("plan_no_line_citations")
+    if len(rc_tokens) >= 5 and rc_overlap < 0.55:
+        reasons.append("root_cause_divergence")
+    if coverages and min_coverage < 0.30:
+        reasons.append("blind_hypothesis_ignored")
+    if len(new_files) >= 3:
+        reasons.append("scope_expansion")
+    return {
+        "triggered": bool(reasons),
+        "reasons": reasons,
+        "signals": {
+            "rc_overlap": round(rc_overlap, 3),
+            "min_hypothesis_coverage": round(min_coverage, 3),
+            "hypotheses": len(coverages),
+            "plan_line_citations": line_citations,
+            "new_files": new_files,
+            "dropped_files": sorted(blind_files - plan_files),
+        },
+    }
 
 
 def _build_blind_prompt(board: dict[str, Any]) -> str:
