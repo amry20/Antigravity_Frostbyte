@@ -192,3 +192,26 @@ def test_plan_prompt_anti_anchoring_and_challenge_factcheck():
     ev = "--- src/frostbyte/debate_engine.py:868 ---\ncode\n"
     c = bench.challenge_prompt("g", "plan", ev)
     assert "fact-check citations" in c and "debate_engine.py:868" in c
+
+
+def test_round14_qm_helper_guard(monkeypatch):
+    from frostbyte import debate_engine
+    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "1")
+    monkeypatch.setenv("FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY", "1")
+    board = {
+        "goal_summary": "test goal",
+        "debate_repo_map": "m.py: sym\n" * 400,
+        "blind_analysis": {"summary": "blind done"},
+        "plan_debate_log": [
+            {"actor": "challenger", "role": "reviewer", "stance": "propose", "note": "plan"},
+            {"actor": "challenger", "role": "reviewer", "stance": "accept", "note": "ok"},
+            {"actor": "main", "role": "executor", "stance": "accept", "note": "ok"},
+        ],
+        "helper_plan_vote": "pending",
+        "reviewer_plan_vote": "agree",
+        "debate_actor_stance": {"main": "accept", "challenger": "accept", "helper": "verify"},
+    }
+    assert debate_engine._select_next_actor_raw(board, available_actors={"helper", "challenger", "main"}) == "main"
+    monkeypatch.setenv("FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY", "0")
+    assert debate_engine._select_next_actor_raw(board, available_actors={"helper", "challenger", "main"}) == "helper"
+

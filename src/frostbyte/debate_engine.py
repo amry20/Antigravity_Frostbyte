@@ -337,7 +337,14 @@ def _select_next_actor_raw(
                 return tgt
         raised_by = collab_blackboard._normalize_debate_actor(open_blockers[-1].get("raised_by"))
         if raised_by == "challenger":
-            if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
+            if (
+                not (
+                    os.environ.get("FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY", "1") != "0"
+                    and collab_blackboard.quality_mode()
+                )
+                and helper_avail
+                and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree"
+            ):
                 return "helper"
             return "main"
         return "challenger"
@@ -515,7 +522,16 @@ def _select_next_actor_raw(
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
     # Main already accepted, but another actor still owes a vote -> never park on Main.
-    if helper_avail and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
+    # Quality Mode: helper is retrieval-only (not a signatory); rollback via
+    # FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY=0.
+    if (
+        not (
+            os.environ.get("FROSTBYTE_QM_HELPER_RETRIEVAL_ONLY", "1") != "0"
+            and collab_blackboard.quality_mode()
+        )
+        and helper_avail
+        and not _actor_is_exhausted(board, "helper", available_actors=available_actors)
+    ):
         if str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
             return "helper"
     if not _actor_is_exhausted(board, "challenger", available_actors=available_actors):
