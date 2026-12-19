@@ -1,0 +1,11 @@
+{"id": "t01", "winner": "disagreement", "valid": true}
+{"id": "t02", "winner": "B", "valid": true}
+{"id": "t03", "winner": "disagreement", "valid": true}
+{"id": "t04", "winner": "disagreement", "valid": true}
+{"id": "t05", "winner": "A", "valid": true}
+{"id": "t06", "winner": "C", "valid": true}
+{"id": "t07", "winner": "C", "valid": true}
+{"id": "t08", "winner": "disagreement", "valid": true}
+{"id": "t09", "winner": "C", "valid": true}
+{"id": "t10", "winner": "A", "valid": true}
+SUMMARY {"tasks": 10, "valid": 10, "valid_rate": 1.0, "wins": {"disagreement": 4, "B": 1, "A": 2, "C": 3}, "total_prompt_chars": 222167}

@@ -1,3 +1,15 @@
 t01: already recorded, skipped
 t02: already recorded, skipped
 t03: already recorded, skipped
+=== bench_v2 resumed Sat 12/19/2026 20:32:19.38 ===  
+t01: already recorded, skipped
+t02: already recorded, skipped
+t03: already recorded, skipped
+{"id": "t04", "winner": "disagreement", "valid": true}
+{"id": "t05", "winner": "A", "valid": true}
+{"id": "t06", "winner": "invalid", "valid": false}
+{"id": "t07", "winner": "C", "valid": true}
+{"id": "t08", "winner": "A", "valid": true}
+{"id": "t09", "winner": "A", "valid": true}
+{"id": "t10", "winner": "invalid", "valid": false}
+SUMMARY {"tasks": 10, "valid": 8, "valid_rate": 0.8, "wins": {"B": 3, "disagreement": 1, "A": 3, "C": 1}, "total_prompt_chars": 432758}

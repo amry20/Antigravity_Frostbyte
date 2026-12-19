@@ -1,0 +1,52 @@
+........................................................................ [  6%]
+........................................................................ [ 12%]
+........................................................................ [ 19%]
+........................................................................ [ 25%]
+........................................................................ [ 31%]
+........................................................................ [ 38%]
+........................................................................ [ 44%]
+........................................................................ [ 50%]
+..F..................................................................... [ 57%]
+........................................................................ [ 63%]
+........................................................................ [ 69%]
+........................................................................ [ 76%]
+........................................................................ [ 82%]
+........................................................................ [ 88%]
+........................................................................ [ 95%]
+.....................................................                    [100%]
+================================== FAILURES ===================================
+_________ TestSelectKeyLines.test_determinism_and_latency_2000_lines __________
+
+self = <test_mitm_summarizer.TestSelectKeyLines testMethod=test_determinism_and_latency_2000_lines>
+
+    def test_determinism_and_latency_2000_lines(self) -> None:
+        text = "\n".join(
+            [f"2026-12-01T00:00:{i % 60:02d}Z step {i} processed id {i * 17}" for i in range(1995)]
+            + [
+                "ERROR: connection refused on port 8082",
+                "FAIL tests/test_hook.py::test_rewrite",
+                "summary: 1 failed, 40 passed",
+            ]
+        )
+        t0 = time.perf_counter()
+        out1 = select_key_lines(text, budget=500)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        out2 = select_key_lines(text, budget=500)
+        self.assertEqual(out1, out2)
+        self.assertLessEqual(len(out1), 500)
+>       self.assertLess(dt_ms, 50.0)
+E       AssertionError: 65.37309999839636 not less than 50.0
+
+tests\test_mitm_summarizer.py:399: AssertionError
+============================== warnings summary ===============================
+C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\anyio\pytest_plugin.py:14
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\anyio\pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_mitm_summarizer.py::TestSelectKeyLines::test_determinism_and_latency_2000_lines
+1 failed, 1132 passed, 1 warning in 167.30s (0:02:47)

@@ -1,0 +1,547 @@
+........................................................................ [  7%]
+.......................................................F................ [ 14%]
+......................F................................................F [ 22%]
+........................................................................ [ 29%]
+.............................................F.......................... [ 37%]
+........................................................................ [ 44%]
+........................................................................ [ 52%]
+........................................................................ [ 59%]
+........................................................................ [ 66%]
+........................................................................ [ 74%]
+........................................................................ [ 81%]
+F.....F................................................................. [ 89%]
+.....F...............................................................F.. [ 96%]
+..F....F..F.....................                                         [100%]
+================================== FAILURES ===================================
+_ MidCheckYieldTests.test_run_collab_job_forwards_purpose_to_native_reviewer __
+
+self = <test_collab_job_purpose.MidCheckYieldTests testMethod=test_run_collab_job_forwards_purpose_to_native_reviewer>
+
+    def test_run_collab_job_forwards_purpose_to_native_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job = {
+                "session_key": "cjp-1",
+                "purpose": "post_fix_review",
+                "prompt": "review the diff",
+                "collab_dir": str(Path(td) / "collab"),
+                "cwd": td,
+            }
+            with patch.object(
+                smart_router,
+                "_call_native_reviewer",
+                return_value=("LGTM: ship it", "gemini-3-flash", ""),
+            ) as call:
+                out = smart_router.run_collab_job(job)
+            self.assertTrue(out.get("ok"), out)
+>           self.assertEqual(out.get("purpose"), "post_fix_review")
+E           AssertionError: None != 'post_fix_review'
+
+tests\test_collab_job_purpose.py:62: AssertionError
+_ BrokerHygieneIntegrationTests.test_narrative_words_never_reach_hint_extractor _
+
+self = <test_context_broker_hygiene.BrokerHygieneIntegrationTests testMethod=test_narrative_words_never_reach_hint_extractor>
+
+    def test_narrative_words_never_reach_hint_extractor(self) -> None:
+        prov = _CapturingProvider(
+            [
+                _turn(
+                    "challenger",
+                    "need_context",
+                    summary="NEEDS_CONTEXT: a.py:1-10",
+                    reasoning=["Perlu membaca bagaimana state MITM dan epoch/kompaksi", "Executor"],
+                ),
+                _turn("challenger", "propose"),
+            ]
+        )
+        debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
+        self.assertEqual(prov.calls, 2)
+        self.assertIn("L1: line0", prov.prompts[1])
+        self.assertNotIn("not yet delivered", prov.prompts[1])
+        broker_sec = prov.prompts[1].split("[Local Context Broker", 1)[1]
+        self.assertIn("### File: a.py:1-10", broker_sec)
+>       self.assertNotIn("bagaimana", broker_sec)
+E       AssertionError: 'bagaimana' unexpectedly found in ' hop 1/3 | plan_hash=seed-plan]\nYou are the Challenger in a pre-execution plan debate. Goal: test goal\nRecent debate log:\n- [R0] executor (agree, hash=seed-pla): seed: executor plan\n  � seed plan\n- [R0] reviewer (pending, hash=seed-pla): NEEDS_CONTEXT: a.py:1-10\n  � Perlu membaca bagaimana state MITM dan epoch/kompaksi\n  � Executor\n  � what_if: risk 1 -> m\n  � what_if: risk 2 -> m\n  � what_if: risk 3 -> m\nNewly delivered slices (ground truth; do not re-request them):\n### File: a.py:1-10\n```\nL1: line0\nL2: line1\nL3: line2\nL4: line3\nL5: line4\nL6: line5\nL7: line6\nL8: line7\nL9: line8\nL10: line9\n```\nPHASE=CRYSTALLIZE: threads are settled뾠rystallize the final plan: distill grafted branches into complete contract[], proposed_changes, verification.commands, and concrete what_if_risks (>=5) with trigger/impact/mitigation.\nReply with your substantive DebateTurn JSON now. For stance propose/revise you MUST include at least one reasoning item AND a verification object (commands+expected), otherwise the turn is rejected. Keep it compact: summary <=300 chars, reasoning 1-2 items, evidence refs only for what these slices prove; only emit another need_context if a listed target above was NOT delivered. Shape: {"schema":"fb.debate.turn.v1","actor":"challenger","stance":"propose|revise|counter|accept","plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[],"responses":[],"verification":{"commands":["python -m pytest -q"],"expected":["..."]},"confidence":0.0}'
+
+tests\test_context_broker_hygiene.py:160: AssertionError
+________ TestDashboard.test_office_state_and_collab_status_round_trip _________
+
+self = <test_dashboard.TestDashboard testMethod=test_office_state_and_collab_status_round_trip>
+
+    def test_office_state_and_collab_status_round_trip(self) -> None:
+        from unittest.mock import patch
+    
+        with tempfile.TemporaryDirectory() as tmp_str:
+            cfg, mitm_dir = self._seed_data(Path(tmp_str))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            port = server.server_port
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # HTML includes the 3D office tab; collab status/budget APIs answer.
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    html_txt = resp.read().decode("utf-8")
+                self.assertIn('data-tab="office3d"', html_txt)
+                self.assertIn("sec-office3d", html_txt)
+                self.assertIn("initOffice3d", html_txt)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/collab/status", timeout=3) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st["ok"])
+                self.assertIn("stats", st)
+                self.assertIn("boards", st)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/collab/budget", timeout=3) as resp:
+                    budget = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(budget["ok"])
+    
+                # /api/office-state returns telemetry-driven states, locations, and active_handover
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
+                    off_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(off_body["ok"])
+                self.assertIn("agents", off_body)
+                self.assertIn("telemetry", off_body)
+                self.assertIn("proxy_port", off_body["telemetry"])
+                self.assertIn("active_handover", off_body)
+>               self.assertEqual(set(off_body["agents"].keys()), {"boss", "main_ide", "helper", "challenger"})
+E               AssertionError: Items in the second set but not the first:
+E               'challenger'
+
+tests\test_dashboard.py:1216: AssertionError
+_ QualityRoutingTests.test_degraded_challenger_routes_to_helper_after_main_accepts _
+
+self = <test_debate_quality_gate.QualityRoutingTests testMethod=test_degraded_challenger_routes_to_helper_after_main_accepts>
+
+    def test_degraded_challenger_routes_to_helper_after_main_accepts(self) -> None:
+        # Challenger stuck in provider errors + missing its contract sign-off:
+        # raw routing would re-ask the challenger, the degradation override
+        # hands the floor to Helper instead of looping on a dead provider.
+        b = self._board(
+            plan_debate_log=[
+                {"actor": "challenger", "role": "reviewer", "stance": "abstain", "note": "provider_error:x"},
+                {"actor": "challenger", "role": "reviewer", "stance": "abstain", "note": "provider_error:y"},
+                {"actor": "helper", "role": "helper", "stance": "accept", "note": "ok"},
+            ],
+            debate_agreed_contract=[{"type": "file", "name": "a.py", "value": "x"}],
+            debate_contract_signoffs={"helper": ["a.py"], "main": ["a.py"]},
+        )
+>       self.assertEqual(debate_engine._select_next_actor_raw(b), "challenger")
+E       AssertionError: 'main' != 'challenger'
+E       - main
+E       + challenger
+
+tests\test_debate_quality_gate.py:290: AssertionError
+__________ test_challenger_context_slices_chars_capped_and_measured ___________
+
+tmp_path = WindowsPath('C:/Users/prisw/AppData/Local/Temp/pytest-of-prisw/pytest-895/test_challenger_context_slices0')
+
+    def test_challenger_context_slices_chars_capped_and_measured(tmp_path: Path) -> None:
+        ws = tmp_path / "ws"
+        (ws / "src").mkdir(parents=True)
+        # Create a >16 KB file so an unbounded hop would have hit 12,288 chars
+        big_lines = [f"def fn_{i}():\n    return 'payload_{i}_' + 'x' * 50\n" for i in range(250)]
+        (ws / "src" / "big_mod.py").write_text("".join(big_lines), encoding="utf-8")
+    
+        data_dir = tmp_path / "fb_data"
+        collab_dir = data_dir / "collab"
+        collab_blackboard.update_blackboard(
+            "s_ctx",
+            {"goal_summary": "Inspect big_mod", "workspace_cwd": str(ws)},
+            base_dir=collab_dir,
+        )
+        provider = _NeedContextThenAcceptProvider("src/big_mod.py")
+        board = debate_engine.step_debate(
+            "s_ctx",
+            providers={"challenger": provider},
+            actor="challenger",
+            base_dir=collab_dir,
+        )
+    
+        ctx_chars = int((board.get("debate_context_budget") or {}).get("chars_used") or 0)
+        # Previously hop_cap was 12,288; now bounded to <= 4,096 per hop (+ <=600*2 prefetch if any)
+        assert 0 < ctx_chars <= 5300
+        for sl in board.get("debate_shared_slices") or []:
+            assert len(str(sl.get("content") or "")) <= 600
+    
+        # Grounding & contract pinning remain intact
+        assert len(board.get("debate_agreed_contract") or []) == 1
+        assert len(provider.prompts) == 2
+>       assert "Newly delivered slices:" in provider.prompts[1]
+E       assert 'Newly delivered slices:' in '[Local Context Broker hop 1/3 | plan_hash=p1]\nYou are the Challenger in a pre-execution plan debate. Goal: Inspect b...,"evidence":[],"responses":[],"verification":{"commands":["python -m pytest -q"],"expected":["..."]},"confidence":0.0}'
+
+tests\test_savings_audit.py:259: AssertionError
+_ TestSmartCollab.test_audit_fixes_escalation_reset_edit_invalidates_test_short_circuit_and_audit_exempt _
+
+self = <test_smart_collab.TestSmartCollab testMethod=test_audit_fixes_escalation_reset_edit_invalidates_test_short_circuit_and_audit_exempt>
+
+    def test_audit_fixes_escalation_reset_edit_invalidates_test_short_circuit_and_audit_exempt(self) -> None:
+        import asyncio
+        import os
+        from frostbyte.config import Config
+        from frostbyte.mitm_pipeline import MitmPipeline
+    
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            cdir = tp / "collab"
+            mdir = tp / "mitm"
+            repo = tp / "repo"
+            cdir.mkdir()
+            mdir.mkdir()
+            repo.mkdir()
+            cfg = Config(data_dir=tp / "data", guard_tool_loops=True, guard_max_no_diff_turns=2)
+            sid = "sess-audit-fix-1"
+    
+            # 1) New user turn (inv_num=0) clears stale escalation_flag from an earlier turn
+            collab_blackboard.update_blackboard(
+                sid,
+                {"escalation_flag": True, "last_escalation_reason": "reviewer_timed_out"},
+                base_dir=cdir,
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_MITM_DIR": str(mdir),
+                    },
+                ),
+                patch.object(
+                    smart_router,
+                    "classify_prompt_hybrid",
+                    return_value={
+                        "route": "tools",
+                        "reason": "local_edit",
+                        "effort": "auto",
+                        "router_source": "test",
+                        "router_ms": 1,
+                        "requires_post_review": False,
+                    },
+                ),
+            ):
+>               hook.handle_pre_invocation(
+                ^^^^
+                    {
+                        "conversationId": sid,
+                        "invocationNum": 0,
+                        "workspacePaths": [str(repo)],
+                        "prompt": "fix hook.py",
+                    },
+                    config=cfg,
+                )
+E               NameError: name 'hook' is not defined
+
+tests\test_smart_collab.py:3670: NameError
+_ TestSmartCollab.test_workspace_tree_folder_loop_a_multihop_and_truncation_guard _
+
+self = <test_smart_collab.TestSmartCollab testMethod=test_workspace_tree_folder_loop_a_multihop_and_truncation_guard>
+
+    def test_workspace_tree_folder_loop_a_multihop_and_truncation_guard(self) -> None:
+        import os
+    
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "repo"
+            (ws / "src" / "pkg").mkdir(parents=True)
+            (ws / "src" / "pkg" / "app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+            (ws / ".env").write_text("SECRET_KEY=supersecret\n", encoding="utf-8")
+            collab_dir = root / "collab"
+    
+            tree_txt, tree_entries = smart_router.pack_workspace_tree(ws)
+            self.assertIn("src/pkg/app.py", tree_entries)
+            self.assertNotIn(".env", tree_txt)
+    
+            # Folder request in pack_local_context
+            folder_ctx, folder_added, _ = smart_router.pack_local_context(
+                "NEEDS_CONTEXT: src/pkg/",
+                ["src/pkg/"],
+                cwd=ws,
+                allow_bare_dirs=True,
+            )
+            self.assertIn("### Folder: src/pkg/", folder_ctx)
+            self.assertIn("- app.py", folder_ctx)
+            self.assertEqual(folder_added, ["src/pkg/"])
+    
+            # 3-hop Loop A: tree -> folder -> file -> final grounded answer
+            hop_prompts: list[str] = []
+            replies = iter(
+                [
+                    "NEEDS_CONTEXT: src/pkg/",
+                    "NEEDS_CONTEXT: src/pkg/app.py",
+                    "NEEDS_LOCAL_TOOLS: FIX_PLAN: fix return value in src/pkg/app.py",
+                ]
+            )
+    
+            def _fake_reviewer(prompt, **kwargs):
+                hop_prompts.append(str(prompt or ""))
+                return next(replies), "gemini-3-flash", ""
+    
+            with patch.object(smart_router, "_call_native_reviewer", side_effect=_fake_reviewer):
+                res = smart_router.run_collab_job(
+                    {
+                        "session_key": "sess-mh",
+                        "purpose": "hybrid_pack",
+                        "debate_enabled": False,
+                        "prompt": "apa ada yang salah di project ini",
+                        "max_hops": 4,
+                        "collab_dir": str(collab_dir),
+                        "cwd": str(ws),
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hops_used"], 3)
+            self.assertEqual(len(hop_prompts), 3)
+            self.assertIn("### Folder: src/pkg/", hop_prompts[1])
+            self.assertIn("### File: src/pkg/app.py", hop_prompts[2])
+            plan = collab_blackboard.pop_last_audit_plan("sess-mh", base_dir=collab_dir)
+            self.assertIsNotNone(plan)
+            self.assertIn("FIX_PLAN:", plan["text"])
+    
+            # Truncation complaint in post_fix_review must NOT pollute last_audit_plan or advisory_notes
+            with patch.object(
+>               smart_router, "_call_native_reviewer", return_value=(trunc_reply, "gemini-3-flash", "")
+                                                                     ^^^^^^^^^^^
+            ):
+E           NameError: name 'trunc_reply' is not defined
+
+tests\test_smart_collab.py:1539: NameError
+_ TriRoleNaturalFlowTests.test_debate_prompt_and_pack_collab_brief_preserve_gate_constraints _
+
+self = <test_thinking_engineers.TriRoleNaturalFlowTests testMethod=test_debate_prompt_and_pack_collab_brief_preserve_gate_constraints>
+
+    def test_debate_prompt_and_pack_collab_brief_preserve_gate_constraints(self) -> None:
+        from frostbyte import debate_engine, smart_router
+    
+        board = {
+            "session_key": "sess-gate-cons",
+            "plan_hash": "",
+            "plan_negotiation_round": 2,
+            "debate_actor_confidence": {"challenger": 0.78, "helper": 0.92, "main": 0.92},
+            "debate_agreed_contract": [{"name": "pytest", "type": "exit_code", "value": "0"}],
+            "plan_debate_log": [{"role": "helper", "stance": "accept", "note": "ok"}],
+            "debate_shared_slices": [],
+            "plan_open_objections": [],
+        }
+        dp = debate_engine.build_debate_prompt(board, "challenger")
+>       self.assertNotIn("plan_hash=n/a", dp)
+E       AssertionError: 'plan_hash=n/a' unexpectedly found in 'You are the Challenger PROPOSER. Produce a concrete initial plan with proposed_changes, assumptions, trade-offs, and verification.commands/expected using stance=\'propose\'. Grounded-first: locate the relevant modules in the Repo Map below; if a core claim concerns a file you have not seen a slice of yet, spend need_context reads on it BEFORE proposing (budget is limited but this is exactly what it is for). Every core claim must cite file:line evidence you actually saw; anything else goes in unverified_claims - never assert schema/field/file facts from memory. If a local file slice is truly required, emit stance=\'need_context\' with `NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary - several requests per turn are allowed; the local broker sends bounded, sanitized slices and you continue in the same turn. Prefer explicit path:start-end ranges (symbol lookups follow re-export chains but may cost an extra hop); to locate usages of a key/constant without knowing its definition, request `NEEDS_CONTEXT: path/file.py:GREP:name` (up to 30 matching lines in one hop). Structured primitives are also available as single lines: `NEEDS_CONTEXT: GIT:WORKSPACE` (status+diff+untracked contents in one shot), `NEEDS_CONTEXT: GLOB:tests/*_report.py` (file search incl. tests/), `NEEDS_CONTEXT: LEDGER:TAIL` (last local hook/command log entries when something is blocked), `NEEDS_CONTEXT: BOARD:STATE` (contract + sign-off + delivered-slice positions of every actor). Prefer these over guessing file names or re-reading ranges you already received. Slices already fetched by any actor appear in the Debate Packet under \'Shared slices\' - verify against them instead of re-requesting. The read budget is limited - never re-request slices already provided.\nReply ONLY with one JSON object, schema fb.debate.turn.v1, "actor" MUST be exactly "challenger". {"schema":"fb.debate.turn.v1","actor":"challenger","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>","plan_hash":"<stable-id>","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|challenger"}],"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],"verification":{"commands":["..."],"expected":["..."]},"unverified_claims":["..."],"contract":[{"type":"flag|file|exit_code|json_key|spec","name":"...","value":"..."}],"contract_confirmed":["..."],"retracted_claims":["..."],"confidence":0.8}.\nwhat_if_risks: propose >= 5 concrete scenarios; later stances >= 1 NEW delta risk (no copy-paste). plan_hash: short stable ID, identical across turns; never use placeholders like "n/a". Contract pinning: propose/revise pin every explicit contract in contract[]; every accept lists ALL pinned names in contract_confirmed or is rejected. Aim objections via target_actor; retract outdated claims via retracted_claims.\nCalibrate confidence honestly: <0.85 while any claim is unverified (list them in unverified_claims; only pre-execution-verifiable items belong there). Convergence needs EVERY actor >=0.85 plus grounded file:line evidence. No empty accept; non-empty reasoning always.\n\nUser Goal: \n\n[FrostByte Debate Packet | plan_hash=n/a]\nAgreed contract (every actor\'s accept MUST confirm ALL items via contract_confirmed):\n- [exit_code] pytest = 0\nStatus: idle\nContract signoffs so far: {}\nQuality gate: low_confidence | confidences={\'challenger\': 0.78, \'helper\': 0.92, \'main\': 0.92}\nConvergence: main_not_accepted\n\nQuality gate NOT met: low_confidence. Actor confidences: {\'challenger\': 0.78, \'helper\': 0.92, \'main\': 0.92}. Grounded evidence ratio: None. Ungrounded refs: []. Open unverified claims: {}.\nFix this before accepting: read the cited file:line slices to ground every claim, resolve or explicitly list remaining unknowns in unverified_claims, and raise confidence only after verification. Claims about not-yet-written artifacts are ignored by the gate - remove them from unverified_claims.\n\nPHASE=SKETCH: sketch the core idea naturally (keep summary concise, <=3 initial proposed_changes, contract entries only for settled decisions) and sprout 2-3 optional root-anchored `branches[]` (id, parent_id=\'root\', angle, idea, status=\'open\') exploring adjacent angles beyond the immediate prompt (e.g., UX/workflow, failure recovery, observability, or unexpected leverage), plus 5 real failure modes/what_if_risks tied to the actual code paths. Do NOT write the full artifact yet.\nRecent Debate Log:\n- [R0] helper (pending): ok\n'
+
+tests\test_thinking_engineers.py:1432: AssertionError
+_ TriRoleNaturalFlowTests.test_pack_collab_brief_uses_natural_roundtable_for_tri_role_qa _
+
+self = <test_thinking_engineers.TriRoleNaturalFlowTests testMethod=test_pack_collab_brief_uses_natural_roundtable_for_tri_role_qa>
+
+    def test_pack_collab_brief_uses_natural_roundtable_for_tri_role_qa(self) -> None:
+        from frostbyte import smart_router
+    
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tri_brief = smart_router.pack_collab_brief(
+                session_key="sess-tri-brief",
+                collab_dir=base / "collab",
+            )
+>           self.assertIn("Roundtable Mode (Natural Root-Branching)", tri_brief)
+E           AssertionError: 'Roundtable Mode (Natural Root-Branching)' not found in "[FrostByte 3-Engineer Mini Team | Your Role: Senior Reviewer & Architect (Read-Only)]\nTeam roles: Helper (gemini-3.5-flash-lite) = Dispatcher/File Reader | You (native gemini-3-flash) = Senior Reviewer/Reasoner | Main IDE Model = Executor/Verifier.\nHistory & Context Rules: Ground claims in the evidence pack and debate log provided; do NOT assume unseen files. If an unread local file, line range, or symbol is truly needed, reply ONLY with `NEEDS_CONTEXT: path/file.py:symbol_or_start-end` (Helper will read and send it).\nDirective Rule (Patch-First Handoff): Once you reach a conclusion requiring edits or commands, ALWAYS end with `NEEDS_LOCAL_TOOLS: <summary>` followed by `FIX_PLAN:` items (`File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]`) so Main Model applies the patch directly without re-reading files.\nDebateTurn: when in a debate turn, reply ONLY with one JSON matching fb.debate.turn.v1 (actor, stance, plan_hash [never 'n/a'], reasoning[], evidence[], what_if_risks[], objections[], responses[], verification, contract[], contract_confirmed[], unverified_claims[], confidence >= 0.85 only when grounded)."
+
+tests\test_thinking_engineers.py:1242: AssertionError
+_ TriRoleNaturalFlowTests.test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan _
+
+self = <test_thinking_engineers.TriRoleNaturalFlowTests testMethod=test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan>
+
+    def test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan(self) -> None:
+        import os
+        from frostbyte import collab_blackboard, hook, smart_router
+        from frostbyte.config import Config
+    
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "collab"
+            fake_dec = {
+                "route": "hybrid_pack",
+                "effort": "low",
+                "router_source": "test",
+                "router_ms": 1,
+                "reason": "test",
+                "addressed_to_all_three": True,
+                "requires_post_review": False,
+                "helper_note": "[root] Check prompt framing.",
+            }
+            env_no_pytest = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+            env_no_pytest.update(
+                {
+                    "FROSTBYTE_COLLAB_DIR": str(cdir),
+                    "FROSTBYTE_MITM_DIR": str(base / "mitm"),
+                }
+            )
+            with (
+                patch.dict(os.environ, env_no_pytest, clear=True),
+                patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
+                patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
+                patch.object(
+                    hook,
+                    "_try_dashboard_collab_dispatch",
+                    return_value={
+                        "ok": True,
+                        "task_id": "task_done_fix",
+                        "status": "completed",
+                        "text": "Good idea [branch-1].\nNEEDS_LOCAL_TOOLS: patch hook\nFIX_PLAN: hook.py",
+                        "model_display": "gemini-4-hydrogen",
+                    },
+                ),
+            ):
+                out = hook.handle_pre_invocation(
+                    {
+                        "conversationId": "sess-tri-fixplan",
+                        "prompt": "Kalian bertiga bahas ide ini",
+                        "invocationNum": 0,
+                        "workspacePath": str(base),
+                    },
+                    config=Config(data_dir=base / "data"),
+                )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mode=tri_role_qa", msg)
+            self.assertIn("[1. Helper - gemini-3.5-flash-lite]", msg)
+            self.assertIn("[3. Main IDE Executor]", msg)
+>           self.assertIn("NEEDS_LOCAL_TOOLS", msg)
+E           AssertionError: 'NEEDS_LOCAL_TOOLS' not found in '[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model=gemini-3-flash | src=test | fb_sid=sess-tri-fixplan] This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections plus final consensus:\n1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n[1. Helper - gemini-3.5-flash-lite]\n[root] Check prompt framing.\n2) `[2. Senior Reviewer - gemini-3-flash]`: the native debate was dispatched with the evidence pack; its packet arrives as a [FrostByte Smart Collab Advisory] - verify read-only meanwhile and fold the packet in when it lands; if it has not landed after your verification, state the Reviewer section is pending instead of inventing it.\n3) Add `[3. Main IDE Executor]` after verifying Helper claims against local code/tests: think like a peer at a whiteboard (divergent -> convergent), follow root causes or adjacent leverage outside Prompt A if code evidence points there, prune weak branches, then distill `[4. Konsensus Diskusi 3-Engineer]`.'
+
+tests\test_thinking_engineers.py:1307: AssertionError
+___________________ test_token_audit_aggregates_categories ____________________
+
+tmp_path = WindowsPath('C:/Users/prisw/AppData/Local/Temp/pytest-of-prisw/pytest-895/test_token_audit_aggregates_ca0')
+
+    def test_token_audit_aggregates_categories(tmp_path: Path) -> None:
+        data_dir = tmp_path / "fb_data"
+        collab_dir = data_dir / "collab"
+        sid = "sess-audit-1"
+    
+        _write_json(
+            collab_dir / f"{sid}.json",
+            {
+                "session_key": sid,
+                "plan_hash": "plan-opt-1",
+                "debate_status": "converged",
+                "goal_summary": "Audit tokens",
+                "updated_at": 1000.0,
+                "debate_budget": {"chars_used": 2500, "provider_calls": 3, "started_at": 900.0},
+                "debate_context_budget": {"chars_used": 1800, "slices_used": 2},
+                "debate_repo_map": "src/frostbyte/cli.py (100L): main@L1",
+                "debate_agreed_contract": [{"type": "flag", "name": "--limit", "value": "bounded"}],
+            },
+        )
+        tpath = collab_dir / "debate" / f"{sid}.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        turns = [
+            _sample_turn("challenger", "propose"),
+            _sample_turn("helper", "accept"),
+        ]
+        tpath.write_text("\n".join(json.dumps(t) for t in turns) + "\n", encoding="utf-8")
+    
+        rep = token_audit.build_token_audit_report(data_dir=data_dir, limit=5)
+        assert rep["exit_code"] == 0
+        assert rep["sessions_scanned"] == 1
+        assert rep["total_turns"] == 2
+        cats = rep["totals_by_category"]
+        assert cats["initial_packet_chars"] > 0
+>       assert cats["delta_turn_chars"] > 0
+E       assert 0 > 0
+
+tests\test_token_audit.py:71: AssertionError
+============================== warnings summary ===============================
+C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\anyio\pytest_plugin.py:14
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\anyio\pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_codex_integration.py::test_codex_hooks_session_start_and_pre_tool_use
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\_pytest\threadexception.py:54: PytestUnhandledThreadExceptionWarning: Exception in thread Thread-74 (_readerthread)
+  
+  Traceback (most recent call last):
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 1045, in _bootstrap_inner
+      self.run()
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 982, in run
+      self._target(*self._args, **self._kwargs)
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\subprocess.py", line 1599, in _readerthread
+      buffer.append(fh.read())
+                    ^^^^^^^^^
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 23, in decode
+      return codecs.charmap_decode(input,self.errors,decoding_table)[0]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d in position 647119: character maps to <undefined>
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnhandledThreadExceptionWarning(msg))
+
+tests/test_codex_integration.py::test_codex_hooks_session_start_and_pre_tool_use
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\_pytest\threadexception.py:54: PytestUnhandledThreadExceptionWarning: Exception in thread Thread-72 (_readerthread)
+  
+  Traceback (most recent call last):
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 1045, in _bootstrap_inner
+      self.run()
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 982, in run
+      self._target(*self._args, **self._kwargs)
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\subprocess.py", line 1599, in _readerthread
+      buffer.append(fh.read())
+                    ^^^^^^^^^
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 23, in decode
+      return codecs.charmap_decode(input,self.errors,decoding_table)[0]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d in position 647119: character maps to <undefined>
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnhandledThreadExceptionWarning(msg))
+
+tests/test_smart_collab.py::TestSmartCollab::test_mini_team_git_diff_audit_handoff
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\_pytest\threadexception.py:54: PytestUnhandledThreadExceptionWarning: Exception in thread Thread-815 (_readerthread)
+  
+  Traceback (most recent call last):
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 1045, in _bootstrap_inner
+      self.run()
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 982, in run
+      self._target(*self._args, **self._kwargs)
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\subprocess.py", line 1599, in _readerthread
+      buffer.append(fh.read())
+                    ^^^^^^^^^
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 23, in decode
+      return codecs.charmap_decode(input,self.errors,decoding_table)[0]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d in position 647119: character maps to <undefined>
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnhandledThreadExceptionWarning(msg))
+
+tests/test_smart_collab.py::TestSmartCollab::test_mini_team_git_diff_audit_handoff
+  C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\site-packages\_pytest\threadexception.py:54: PytestUnhandledThreadExceptionWarning: Exception in thread Thread-811 (_readerthread)
+  
+  Traceback (most recent call last):
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 1045, in _bootstrap_inner
+      self.run()
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\threading.py", line 982, in run
+      self._target(*self._args, **self._kwargs)
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\subprocess.py", line 1599, in _readerthread
+      buffer.append(fh.read())
+                    ^^^^^^^^^
+    File "C:\Users\prisw\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 23, in decode
+      return codecs.charmap_decode(input,self.errors,decoding_table)[0]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d in position 647119: character maps to <undefined>
+  
+  Enable tracemalloc to get traceback where the object was allocated.
+  See https://docs.pytest.org/en/stable/how-to/capture-warnings.html#resource-warnings for more info.
+    warnings.warn(pytest.PytestUnhandledThreadExceptionWarning(msg))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_collab_job_purpose.py::MidCheckYieldTests::test_run_collab_job_forwards_purpose_to_native_reviewer
+FAILED tests/test_context_broker_hygiene.py::BrokerHygieneIntegrationTests::test_narrative_words_never_reach_hint_extractor
+FAILED tests/test_dashboard.py::TestDashboard::test_office_state_and_collab_status_round_trip
+FAILED tests/test_debate_quality_gate.py::QualityRoutingTests::test_degraded_challenger_routes_to_helper_after_main_accepts
+FAILED tests/test_savings_audit.py::test_challenger_context_slices_chars_capped_and_measured
+FAILED tests/test_smart_collab.py::TestSmartCollab::test_audit_fixes_escalation_reset_edit_invalidates_test_short_circuit_and_audit_exempt
+FAILED tests/test_smart_collab.py::TestSmartCollab::test_workspace_tree_folder_loop_a_multihop_and_truncation_guard
+FAILED tests/test_thinking_engineers.py::TriRoleNaturalFlowTests::test_debate_prompt_and_pack_collab_brief_preserve_gate_constraints
+FAILED tests/test_thinking_engineers.py::TriRoleNaturalFlowTests::test_pack_collab_brief_uses_natural_roundtable_for_tri_role_qa
+FAILED tests/test_thinking_engineers.py::TriRoleNaturalFlowTests::test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan
+FAILED tests/test_token_audit.py::test_token_audit_aggregates_categories - as...
+11 failed, 957 passed, 5 warnings in 121.71s (0:02:01)
