@@ -358,7 +358,11 @@ _CONTEXT_FOOTER_RE = re.compile(r"\n*> \[Context:.*$", re.S)
 
 def synth_backend() -> str:
     raw = str(os.environ.get("FROSTBYTE_SYNTH_BACKEND") or "").strip().lower()
-    return "bridge" if raw in ("bridge", "web_bridge", "gemini_web") else "native"
+    if raw in ("bridge", "web_bridge", "gemini_web"):
+        return "bridge"
+    if raw in ("api", "openai", "openai_compatible"):
+        return "api"
+    return "native"
 
 
 def bridge_model() -> str:
@@ -437,6 +441,118 @@ def bridge_chat(prompt: str, *, model: str | None = None, timeout_sec: float | N
                     "latency_ms": latency_ms}
     return text, {"ok": True, "model": str(payload.get("model") or model),
                   "latency_ms": latency_ms}
+
+
+# Round 15 (2026-12-20): OpenAI-compatible API escalation for synthesis/challenger.
+# Base URL + key + model come ONLY from environment variables; the key is used
+# as an Authorization header in-process and never logged, returned, or committed.
+DEFAULT_SYNTH_API_BASE = "https://api.bariska.cloud/v1"
+_SYNTH_SECTIONS = ("ROOT CAUSE", "EVIDENCE", "DECISION", "RISKS", "VERIFY")
+
+
+def synth_api_base() -> str:
+    return str(os.environ.get("FROSTBYTE_SYNTH_API_BASE") or DEFAULT_SYNTH_API_BASE).rstrip("/")
+
+
+def synth_api_model() -> str:
+    return str(os.environ.get("FROSTBYTE_SYNTH_API_MODEL") or "").strip()
+
+
+def validate_synth_contract(text: str, kind: str = "synthesis") -> bool:
+    t = str(text or "").strip()
+    if not t or t.startswith("{"):
+        return False
+    if kind == "challenge":
+        return len(t) >= 40
+    upper = t.upper()
+    return all(section in upper for section in _SYNTH_SECTIONS)
+
+
+def api_chat(prompt: str, *, model: str | None = None, timeout_sec: float | None = None,
+             opener: Any = None, kind: str = "synthesis") -> tuple[str, dict[str, Any]]:
+    """One OpenAI-compatible API completion with contract validation + one retry.
+
+    Returns (text, meta); meta carries latency/model/error/usage/attempts only,
+    never the API key.
+    """
+    model = model or synth_api_model()
+    if not model:
+        return "", {"ok": False, "model": "", "error": "api_model_unset", "attempts": 0}
+    key = str(os.environ.get("FROSTBYTE_SYNTH_API_KEY") or "").strip()
+    if not key:
+        return "", {"ok": False, "model": model, "error": "api_key_unset", "attempts": 0}
+    timeout = timeout_sec if timeout_sec is not None else bridge_timeout_sec()
+    base = synth_api_base()
+    op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    current = prompt
+    t0 = time.monotonic()
+    last_error = "api_unknown"
+    for attempt in (1, 2):
+        body = {"model": model, "messages": [{"role": "user", "content": current}],
+                "stream": False, "temperature": 0.2}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+        req = urllib.request.Request(f"{base}/chat/completions",
+                                     data=json.dumps(body).encode("utf-8"), headers=headers)
+        try:
+            with op.open(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except urllib.error.HTTPError as exc:
+            return "", {"ok": False, "model": model, "error": f"api_http_{exc.code}",
+                        "attempts": attempt,
+                        "latency_ms": int((time.monotonic() - t0) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return "", {"ok": False, "model": model, "error": f"api_{type(exc).__name__}",
+                        "attempts": attempt,
+                        "latency_ms": int((time.monotonic() - t0) * 1000)}
+        try:
+            text = str(payload["choices"][0]["message"]["content"] or "").strip()
+        except Exception:
+            return "", {"ok": False, "model": model, "error": "api_malformed",
+                        "attempts": attempt,
+                        "latency_ms": int((time.monotonic() - t0) * 1000)}
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        usage = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                 if isinstance(usage.get(k), (int, float))}
+        if validate_synth_contract(text, kind):
+            return text, {"ok": True, "model": str(payload.get("model") or model),
+                          "attempts": attempt, "usage": usage,
+                          "latency_ms": int((time.monotonic() - t0) * 1000)}
+        last_error = "api_contract_violation"
+        current = (prompt + "\n\nREMINDER: reply with exactly the required sections "
+                   "ROOT CAUSE / EVIDENCE / DECISION / RISKS / VERIFY, plain text, no JSON.")
+    return "", {"ok": False, "model": model, "error": last_error, "attempts": 2,
+                "latency_ms": int((time.monotonic() - t0) * 1000)}
+
+
+class ApiDebateProvider(DebateProvider):
+    """Challenger/synthesis escalation via an OpenAI-compatible API (opt-in)."""
+
+    name = "api"
+
+    def __init__(self, *, mitm_dir: Path | str | None = None, model: str | None = None,
+                 timeout_sec: float | None = None, opener: Any = None):
+        self.mitm_dir = mitm_dir
+        self.model = model
+        self.timeout_sec = timeout_sec
+        self.opener = opener
+
+    def run_turn(self, prompt: str, *, actor: str = "web_relay",
+                 packet: dict[str, Any] | None = None) -> DebateTurnResult:
+        kind = "challenge" if "challenge" in str(actor).lower() else "synthesis"
+        text, meta = api_chat(prompt, model=self.model, timeout_sec=self.timeout_sec,
+                              opener=self.opener, kind=kind)
+        if meta.get("ok"):
+            res = _parse_turn_result(self.name, text, actor=actor,
+                                     latency_ms=int(meta.get("latency_ms") or 0))
+            res.session_meta = {"transport": "api", "model": meta.get("model"),
+                                "fallback": False, "usage": meta.get("usage") or {}}
+            return res
+        fallback = NativeFlashDebateProvider(mitm_dir=self.mitm_dir).run_turn(
+            prompt, actor=actor, packet=packet)
+        fallback.session_meta = {"transport": "native_flash", "fallback": True,
+                                 "api_error": meta.get("error"),
+                                 "api_latency_ms": meta.get("latency_ms")}
+        return fallback
 
 
 
@@ -582,6 +698,8 @@ def build_default_providers(
             ),
             "helper": helper,
         }
+    if synth_backend() == "api":
+        return {"web_relay": ApiDebateProvider(mitm_dir=mitm_dir), "helper": helper}
     if synth_backend() == "bridge":
         # Explicit escalation opt-in; native fallback inside the provider.
         return {"web_relay": BridgeDebateProvider(mitm_dir=mitm_dir), "helper": helper}

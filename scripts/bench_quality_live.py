@@ -103,16 +103,29 @@ def call(prompt, *, model, effort, relay, timeout=150, retries=1):
 
 
 
-def call_escalated(prompt):
+def call_escalated(prompt, kind="synthesis"):
     """Synthesis/challenge call honoring SYNTH_BACKEND.
 
     Bridge failures fall back to native flash; meta records transport,
     model, latency and fallback so the artifact shows what actually ran.
     Returns (text, prompt_chars, ok, meta).
     """
-    if SYNTH_BACKEND != "bridge":
+    if SYNTH_BACKEND not in ("bridge", "api"):
         text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
         return text, chars, ok, {"transport": "native_flash", "fallback": False}
+    if SYNTH_BACKEND == "api":
+        text, meta = debate_providers.api_chat(prompt, kind=kind)
+        if meta.get("ok"):
+            return text, len(prompt), True, {"transport": "api", "fallback": False,
+                                             "model": meta.get("model"),
+                                             "latency_ms": meta.get("latency_ms"),
+                                             "attempts": meta.get("attempts"),
+                                             "usage": meta.get("usage") or {}}
+        text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+        return text, chars, ok, {"transport": "native_flash", "fallback": True,
+                                 "api_error": meta.get("error"),
+                                 "api_latency_ms": meta.get("latency_ms"),
+                                 "attempts": meta.get("attempts")}
     text, meta = debate_providers.bridge_chat(prompt)
     if meta.get("ok"):
         return text, len(prompt), True, {"transport": "bridge", "fallback": False,
@@ -319,7 +332,8 @@ def run_arms(task, evidence, state, budget_chars):
         if hit and hit.get("ok"):
             text, chars, ok, meta = hit["text"], hit["chars"], True, hit.get("meta") or {}
         else:
-            text, chars, ok, meta = call_escalated(prompt)
+            kind = "challenge" if "challenge" in name else "synthesis"
+            text, chars, ok, meta = call_escalated(prompt, kind=kind)
             state.put(f"{tid}:{name}", {"text": text, "chars": chars, "ok": ok, "meta": meta})
         calls.append({"step": name, "model": meta.get("model") or SYNTH_BACKEND,
                       "effort": "-", "prompt_chars": chars, "ok": ok, **meta})
@@ -420,7 +434,7 @@ def main():
     ap.add_argument("--judge-only", action="store_true",
                     help="re-judge stored arm outputs from --out records")
     ap.add_argument("--skip-preflight", action="store_true")
-    ap.add_argument("--synth-backend", choices=("native", "bridge"), default="native",
+    ap.add_argument("--synth-backend", choices=("native", "bridge", "api"), default="native",
                     help="bridge = B synthesis+challenge via Gemini web bridge (round 14)")
     ap.add_argument("--backend", choices=("native", "relay"), default="native",
                     help="native = Antigravity flash (default, round 10); relay = legacy web relay")
