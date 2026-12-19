@@ -38,8 +38,8 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
         return "ok", len(prompt), True
 
     monkeypatch.setattr(bench, "call", fake_call)
-    assert bench._repo_map_only("--- mod.py:1 ---\nx = 1\n") == ""
-    ev = "Repo map:\nmod.py\n" + "\n--- mod.py:1 ---\n" + ("x = 1\n" * 1500)
+    assert bench._repo_map_only("--- bench.py:1 ---\nx = 1\n") == ""
+    ev = "Repo map:\nbench.py\n" + "\n--- bench.py:1 ---\n" + ("x = 1\n" * 1500)
     st = bench.State(tmp_path / "state.json")
     _, calls = bench.run_arms({"id": "t00", "goal": "g"}, ev, st, 16000)
     by_step = {c["step"]: c["prompt_chars"] for c in calls}
@@ -120,3 +120,22 @@ def test_destructive_guard_and_fresh_flag():
     assert "refused" in d("Remove-Item x -Recurse -Force")
     assert "refused" in d("git clean -fd")
     assert "fresh" in inspect.signature(runner.run_wrapped_command).parameters
+
+
+def test_round11_slim_prompts_and_citation_rule():
+    ev = "Repo map:\n" + "x" * 5000
+    assert len(bench.blind_prompt("g", ev)) < 1600
+    assert "never invent file:line" in bench.blind_prompt("g", ev)
+    assert len(bench.challenge_prompt("g", "p" * 5000)) < 2300
+    synth = bench.synthesis_prompt("g", "", "plan", "chal")
+    assert "NEVER invent a line number" in synth
+    assert "cite the file path alone" in synth
+
+
+def test_round11_disagreement_trigger():
+    same_blind = "cause in src/frostbyte/hook.py and src/frostbyte/cli.py"
+    same_plan = "ROOT CAUSE in src/frostbyte/hook.py; change src/frostbyte/cli.py"
+    assert bench.blind_plan_disagreement(same_blind, same_plan) is False
+    assert bench.blind_plan_disagreement("src/frostbyte/hook.py", "src/frostbyte/config.py") is True
+    assert bench.blind_plan_disagreement("", same_plan) is True
+    assert bench.blind_plan_disagreement(same_blind, "") is True

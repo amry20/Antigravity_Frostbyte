@@ -815,17 +815,17 @@ def _build_blind_prompt(board: dict[str, Any]) -> str:
     map. This is the anti-anchoring baseline the later plan is compared against.
     """
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
-    repo_map = str(board.get("debate_repo_map") or "").strip()
+    repo_map = str(board.get("debate_repo_map") or "").strip()[:4000]  # round 11: slim blind
     return (
         "You are the Web Relay ARCHITECT doing an INDEPENDENT first read.\n"
         "You have NOT seen any other engineer's plan, and you must not assume one exists.\n"
-        "Before anything else, give your own diagnosis: the 5 most likely failure modes or root "
+        "Before anything else, give your own diagnosis: the 3 most likely failure modes or root "
         "causes for the goal, what evidence would confirm or falsify each, and the smallest change "
         "you would make. Be concrete and cite paths from the Repo Map only; if you need to read a "
         "file, use NEEDS_CONTEXT with an explicit range.\n"
         'Reply ONLY with one fb.debate.turn.v1 JSON: {"schema":"fb.debate.turn.v1",'
         '"actor":"web_relay","stance":"verify","plan_hash":"blind-v1","summary":"...",'
-        '"analysis":"<>=200 words: hypotheses considered, what would falsify each, why alternatives were rejected>",'
+        '"analysis":"<=150 words: hypotheses considered, what would falsify each, why alternatives were rejected; cite file paths only, never invent file:line you have not seen>",'
         '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"evidence":[{"kind":"file|reasoning","ref":"...","claim":"...","verified":false}],'
         '"unverified_claims":["..."],"confidence":0.6}.\n'

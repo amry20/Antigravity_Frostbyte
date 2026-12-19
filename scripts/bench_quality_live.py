@@ -150,20 +150,27 @@ def verify_prompt(goal, evidence, plan):
 
 
 def blind_prompt(goal, evidence):
-    return ("INDEPENDENT first read; no plan exists yet. In <=250 words: 5 most likely root "
-            "causes/failure modes, evidence that confirms or falsifies each, smallest change.\n"
-            f"\nGoal: {goal}\n\nEvidence:\n{evidence}\n")
+    # Slim blind (round 11): repo map capped, shorter output. Blind only needs
+    # hypotheses + falsifiers; raw slices are paid once, in B-plan.
+    return ("INDEPENDENT first read; no plan exists yet. In <=150 words: 3 most likely root "
+            "causes/failure modes, evidence that confirms or falsifies each, smallest change. "
+            "Cite file paths only; never invent file:line you have not seen.\n"
+            f"\nGoal: {goal}\n\nEvidence:\n{evidence[:1200]}\n")
 
 
 def plan_prompt(goal, evidence, blind):
     return ("You are the architect. An independent first read is quoted (not a plan).\n"
-            + CONTRACT + f"\nGoal: {goal}\n\nIndependent read:\n{blind[:2500]}\n\nEvidence:\n{evidence}\n")
+            + CONTRACT + f"\nGoal: {goal}\n\nIndependent read:\n{blind[:1200]}\n\nEvidence:\n{evidence}\n")
 
 
 def challenge_prompt(goal, plan):
-    return ("You are the adversary. In <=150 words: 3 strongest concrete objections "
-            "(what breaks, unstated assumption) and the verification exposing each.\n"
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n")
+    # Slim challenge (round 11): key claims only, shorter output, and objections
+    # must respect the goal's explicit constraints instead of expanding scope.
+    return ("You are the adversary. In <=100 words: 2 strongest concrete objections "
+            "(what breaks, unstated assumption) and the verification exposing each. "
+            "Respect the goal's explicit constraints; do not propose keeping what the "
+            "goal says to drop, or adding scope the goal does not ask for.\n"
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:1800]}\n")
 
 
 def _repo_map_only(evidence):
@@ -177,8 +184,13 @@ def synthesis_prompt(goal, evidence, plan, challenge):
     ev_block = f"\n\nEvidence:\n{evidence[:4000]}" if evidence else ""
     return ("You are the synthesizer. Produce ONE final decision that survives the "
             "adversarial review; drop or fix anything it refuted. Output only the final "
-            "decision, no meta-commentary about the debate.\n" + CONTRACT +
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nAdversarial review:\n{challenge[:2000]}"
+            "decision, no meta-commentary about the debate. Citation rule: every root-cause "
+            "and decision claim must cite file:line copied verbatim from the plan or "
+            "evidence; NEVER invent a line number not present above - if the plan gave "
+            "no line for a file, cite the file path alone. Keep the plan's key evidence; "
+            "drop a cited item only if the review refuted it. Respect the goal's explicit "
+            "constraints even when the review argues against them.\n" + CONTRACT +
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:2400]}\n\nAdversarial review:\n{challenge[:1200]}"
             f"{ev_block}\n")
 
 
@@ -249,6 +261,19 @@ def cached_call(state, key, prompt, **kw):
     return text, chars, ok
 
 
+def blind_plan_disagreement(blind, plan):
+    """Deterministic trigger: True unless blind and plan name mostly the same
+    files. No shared file evidence (or either side empty) counts as
+    disagreement, so the challenge is skipped only on clear convergence."""
+    def files(text):
+        return set(re.findall(r"[\w/.-]+\.py", text or ""))
+    bf, pf = files(blind), files(plan)
+    if not bf or not pf:
+        return True
+    overlap = len(bf & pf) / max(1, min(len(bf), len(pf)))
+    return overlap < 0.5
+
+
 # ---------------------------------------------------------------- arms
 def run_arms(task, evidence, state, budget_chars):
     goal, tid = task["goal"], task["id"]
@@ -275,10 +300,22 @@ def run_arms(task, evidence, state, budget_chars):
     # does not resend evidence[:4000] already cited by plan + challenge.
     blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium", "bench-b")
     plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium", "bench-b")
-    chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
+    # Round 11: full challenge only on real disagreement. If blind and plan
+    # converge on the same files/root cause, a short recorded note replaces the
+    # adversarial call; synthesis still runs. Trigger is deterministic and
+    # recorded in intermediates so the saving is auditable, never silent.
+    disagreement = blind_plan_disagreement(blind, plan)
+    if disagreement:
+        chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
+    else:
+        chal, ok3 = ("No material disagreement: independent blind read and plan converge "
+                     "on the same files/root cause. Keep plan evidence verbatim.", True)
+        calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
+                      "prompt_chars": 0, "ok": True})
     synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal), "pro", "medium", "bench-b")
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
-                 "intermediates": {"blind": blind, "plan": plan, "challenge": chal}}
+                 "intermediates": {"blind": blind, "plan": plan, "challenge": chal,
+                                   "disagreement": disagreement}}
     return arms, calls
 
 
