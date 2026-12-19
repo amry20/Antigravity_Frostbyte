@@ -73,3 +73,38 @@ def test_synth_backend_default_native(monkeypatch):
     assert dp.synth_backend() == "native"
     monkeypatch.setenv("FROSTBYTE_SYNTH_BACKEND", "bridge")
     assert dp.synth_backend() == "bridge"
+
+
+def test_session_per_task_blind_separate_shared_reused(monkeypatch):
+    monkeypatch.setenv("FROSTBYTE_BRIDGE_TOKEN", "secret-token-value")
+    opener = FakeOpener(_payload("ok"))
+    sess = dp.BridgeTaskSession("task-1", opener=opener)
+    sess.chat("blind prompt", step="B-blind")
+    sess.chat("plan prompt", step="plan")
+    sess.chat("challenge prompt", step="challenge")
+    sess.chat("synthesis prompt", step="synthesis")
+    flags = [json.loads(r.data.decode())["x_new_chat"] for r in opener.requests]
+    # blind fresh, first shared step fresh, later shared steps continue
+    assert flags == [True, True, False, False]
+
+
+def test_session_per_task_different_tasks_do_not_share(monkeypatch):
+    monkeypatch.setenv("FROSTBYTE_BRIDGE_TOKEN", "secret-token-value")
+    opener = FakeOpener(_payload("ok"))
+    a = dp.BridgeTaskSession("task-a", opener=opener)
+    b = dp.BridgeTaskSession("task-b", opener=opener)
+    a.chat("plan", step="plan")
+    a.chat("synth", step="synthesis")
+    b.chat("plan", step="plan")
+    flags = [json.loads(r.data.decode())["x_new_chat"] for r in opener.requests]
+    assert flags == [True, False, True]
+
+
+def test_session_per_task_default_off(monkeypatch):
+    monkeypatch.delenv("FROSTBYTE_BRIDGE_SESSION_PER_TASK", raising=False)
+    assert dp.bridge_session_per_task() is False
+    sess = dp.BridgeTaskSession("t", opener=FakeOpener(_payload("ok")))
+    provider = dp.BridgeDebateProvider(session=sess)
+    assert provider.session is None  # benchmark/fresh behaviour preserved
+    monkeypatch.setenv("FROSTBYTE_BRIDGE_SESSION_PER_TASK", "1")
+    assert dp.BridgeDebateProvider(session=sess).session is sess

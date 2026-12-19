@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -438,6 +439,67 @@ def bridge_chat(prompt: str, *, model: str | None = None, timeout_sec: float | N
                   "latency_ms": latency_ms}
 
 
+
+def bridge_session_per_task() -> bool:
+    """Production session-per-task opt-in (round 14 addendum, Bokir request).
+
+    Default OFF: every bridge call opens a fresh web chat, exactly as the
+    benchmark does. When FROSTBYTE_BRIDGE_SESSION_PER_TASK=1, steps of one
+    task that may share context (plan continuation/challenger/synthesis)
+    reuse one Gemini web session, while blind always stays fresh/separate
+    for independence and different tasks never share a session.
+    """
+    raw = str(os.environ.get("FROSTBYTE_BRIDGE_SESSION_PER_TASK") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
+class BridgeTaskSession:
+    """One Gemini web session per task for shareable production steps.
+
+    The bridge adapter has no true server-side session handle: continuity is
+    the single persistent web chat in the dedicated browser tab. So the
+    first shareable step opens a fresh chat (x_new_chat=True) and later
+    shareable steps continue that same chat (x_new_chat=False), letting the
+    web model keep context without resending history. Blind steps always
+    open a fresh chat and never join the shared session; because blind runs
+    first, the first shareable step re-opens its own fresh chat afterwards.
+
+    Limits, honestly: one browser tab means sessions are sequential, not
+    concurrent -- a lock serializes calls, and interleaving two tasks would
+    still cross-contaminate, so callers must finish one task's shareable
+    steps before starting another's. Benchmarks never use this class.
+    """
+
+    _lock = threading.Lock()
+
+    def __init__(self, task_id: str, *, model: str | None = None,
+                 timeout_sec: float | None = None, opener: Any = None):
+        self.task_id = str(task_id or "")
+        self.model = model
+        self.timeout_sec = timeout_sec
+        self.opener = opener
+        self._shared_started = False
+
+    def chat(self, prompt: str, *, step: str = "") -> tuple[str, dict[str, Any]]:
+        is_blind = "blind" in str(step or "").lower()
+        with self._lock:
+            if is_blind:
+                text, meta = bridge_chat(prompt, model=self.model,
+                                         timeout_sec=self.timeout_sec,
+                                         new_chat=True, opener=self.opener)
+                meta = {**meta, "session": "blind_fresh", "task_id": self.task_id}
+                return text, meta
+            new_chat = not self._shared_started
+            text, meta = bridge_chat(prompt, model=self.model,
+                                     timeout_sec=self.timeout_sec,
+                                     new_chat=new_chat, opener=self.opener)
+            if meta.get("ok"):
+                self._shared_started = True
+            meta = {**meta, "session": "task_shared_new" if new_chat else "task_shared_continue",
+                    "task_id": self.task_id}
+            return text, meta
+
+
 class BridgeDebateProvider(DebateProvider):
     """Challenger/synthesis escalation via the local Gemini web bridge.
 
@@ -449,16 +511,23 @@ class BridgeDebateProvider(DebateProvider):
     name = "bridge"
 
     def __init__(self, *, mitm_dir: Path | str | None = None, model: str | None = None,
-                 timeout_sec: float | None = None, opener: Any = None):
+                 timeout_sec: float | None = None, opener: Any = None,
+                 session: BridgeTaskSession | None = None):
         self.mitm_dir = mitm_dir
         self.model = model
         self.timeout_sec = timeout_sec
         self.opener = opener
+        # Session-per-task is production opt-in only; without an explicit
+        # session object every call stays fresh (benchmark behaviour).
+        self.session = session if bridge_session_per_task() else None
 
     def run_turn(self, prompt: str, *, actor: str = "web_relay",
                  packet: dict[str, Any] | None = None) -> DebateTurnResult:
-        text, meta = bridge_chat(prompt, model=self.model,
-                                 timeout_sec=self.timeout_sec, opener=self.opener)
+        if self.session is not None:
+            text, meta = self.session.chat(prompt, step=actor)
+        else:
+            text, meta = bridge_chat(prompt, model=self.model,
+                                     timeout_sec=self.timeout_sec, opener=self.opener)
         if meta.get("ok"):
             res = _parse_turn_result(self.name, text, actor=actor,
                                      latency_ms=int(meta.get("latency_ms") or 0))
