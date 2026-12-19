@@ -60,15 +60,18 @@ _ACTOR_TO_ROLE = {"main": "executor", "web_relay": "reviewer", "helper": "helper
 
 
 def quality_mode() -> bool:
-    """Opt-in Quality Mode (FROSTBYTE_QUALITY_MODE=1).
+    """Quality Mode is ON by default (operator decision 2026-12-20).
 
-    Lean is the default: cheap tiers, small context, terse turns. Quality Mode
-    trade token budget for real reasoning: bigger evidence pack, forced strong
-    tiers for reasoning work, helper reduced to retrieval (no sign-off), and a
-    free-form ``analysis`` field before the JSON verdict.
+    Semantics: env unset/empty -> True; explicit falsy values
+    (``0``/``false``/``no``/``off``) -> False (lean opt-out); anything else
+    (``1``/``true``/``on``/...) -> True. Quality Mode trades token budget for
+    real reasoning: bigger evidence pack, strong tiers for reasoning work,
+    helper reduced to retrieval (no sign-off), blind pre-analysis, idea lane
+    capped at 3, and a free-form ``analysis`` field before the JSON verdict.
+    Cheap purposes (qa/mid_task_check, retriever) stay cheap either way.
     """
     raw = os.environ.get("FROSTBYTE_QUALITY_MODE")
-    return str(raw or "").strip().lower() not in ("", "0", "false", "off", "no")
+    return str(raw or "").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _utc_now_iso() -> str:

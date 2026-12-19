@@ -84,3 +84,13 @@ completed ok in 4.98s, stance=counter with a falsifiable check.
   renaming it is cosmetic churn deferred deliberately.
 - Other relay surfaces (fb-web-relay tool, dashboard, quota) still exist for
   explicit use; only the debate/idea critical path was rewired.
+
+## Update 2026-12-20: Quality Mode is now the default
+Operator decision: QM always on. `quality_mode()` returns True when
+`FROSTBYTE_QUALITY_MODE` is unset/empty or truthy; explicit `0`/`false`/`no`/`off`
+is the lean opt-out. Cheap purposes (qa/mid_task_check, flash-lite retriever)
+stay cheap. Consequence: debate turns carry the 96k/16/8 evidence pack and
+blind pre-analysis by default, so reasoning tasks cost more tokens/latency
+than lean; set `FROSTBYTE_QUALITY_MODE=0` to temporarily return to lean.
+Test suite pins lean via tests/conftest.py for determinism; the real
+unset-env default is covered by test_quality_mode_flag.

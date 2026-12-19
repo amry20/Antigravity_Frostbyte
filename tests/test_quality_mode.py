@@ -1,7 +1,8 @@
 """Quality Mode (FROSTBYTE_QUALITY_MODE) contract tests.
 
-Lean remains the default; these tests pin the opt-in differences so a future
-refactor cannot silently turn Quality Mode back into lean.
+Quality Mode is the default (2026-12-20); lean is the explicit opt-out
+(FROSTBYTE_QUALITY_MODE=0). These tests pin both sides so a future refactor
+cannot silently flip the default.
 """
 
 import os
@@ -23,7 +24,7 @@ def qm(monkeypatch):
 
 @pytest.fixture()
 def lean(monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_QUALITY_MODE", raising=False)
+    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "0")
     monkeypatch.delenv("FROSTBYTE_DEBATE_CONTEXT_MAX_CHARS", raising=False)
     monkeypatch.delenv("FROSTBYTE_DEBATE_CONTEXT_MAX_SLICES", raising=False)
     monkeypatch.delenv("FROSTBYTE_DEBATE_CONTEXT_MAX_HOPS", raising=False)
@@ -31,10 +32,19 @@ def lean(monkeypatch):
 
 
 def test_quality_mode_flag(monkeypatch):
+    # default ON: unset or empty env means Quality Mode
     monkeypatch.delenv("FROSTBYTE_QUALITY_MODE", raising=False)
-    assert cb.quality_mode() is False
-    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "1")
     assert cb.quality_mode() is True
+    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "")
+    assert cb.quality_mode() is True
+    # explicit opt-in stays on
+    for val in ("1", "true", "on", "yes"):
+        monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", val)
+        assert cb.quality_mode() is True, val
+    # explicit opt-out turns lean back on
+    for val in ("0", "false", "no", "off", " OFF "):
+        monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", val)
+        assert cb.quality_mode() is False, val
 
 
 def test_qm_scales_evidence_pack(lean):
@@ -84,7 +94,7 @@ def test_qm_helper_is_not_a_signatory(qm):
 
 
 def test_lean_still_requires_helper(qm, monkeypatch):
-    monkeypatch.delenv("FROSTBYTE_QUALITY_MODE", raising=False)
+    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "0")
     cdir = Path(tempfile.mkdtemp())
     sid = "lean-sign"
     cb.update_blackboard(sid, {"goal_summary": "g"}, base_dir=cdir)
