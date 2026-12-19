@@ -38,4 +38,4 @@ Diperbarui: 2026-12-15. Status: aktif & teruji (`python -m pytest -q`).
 - Test suite: `python -m pytest -q`
 - Health check & hygiene: `python -m frostbyte.cli doctor`
 - Sync plugin hook lokal: `python -m frostbyte.cli install-plugin --no-mcp`
-- Jalankan server/proxy: `Start-FrostByte.bat` atau `python -m frostbyte.cli serve --auto-cdp-login --cdp-refresh-minutes 5`
+- Jalankan server/proxy: `Start-FrostByte.bat` atau `python -m frostbyte serve --port 8787 --mitm-port 8082 --launch-ide --kill-ide-on-exit`
