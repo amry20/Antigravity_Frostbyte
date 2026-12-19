@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from frostbyte import debate_engine, web_relay_client  # noqa: E402
+from frostbyte import debate_engine, debate_providers, smart_router, state_store, web_relay_client  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -49,8 +49,35 @@ CONTRACT = (
 RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
 
 
+BACKEND = "native"  # round 10: native Antigravity flash; --backend relay = legacy
+
+
 def call(prompt, *, model, effort, relay, timeout=150, retries=1):
-    """One relay call. Returns (text, prompt_chars, ok)."""
+    """One model call. Returns (text, prompt_chars, ok).
+
+    Native backend ignores the relay tier aliases (pro/fast) and runs every
+    arm/judge on the same native flash model, so arms differ only in method.
+    """
+    if BACKEND == "native":
+        last = ""
+        for _attempt in range(max(1, retries)):
+            err = {}
+            try:
+                res = smart_router.call_helper_llm_json(
+                    prompt, mitm_dir=state_store.resolve_mitm_dir(),
+                    timeout_sec=debate_providers.debate_flash_timeout_sec(),
+                    helper_model=debate_providers.debate_flash_model(),
+                    max_tokens=debate_providers.debate_flash_max_tokens(),
+                    thinking_level=debate_providers.debate_flash_thinking_level(),
+                    raw_text=True, error_out=err)
+                txt = str((res or {}).get("text") or "").strip()
+                if txt:
+                    return txt, len(prompt), True
+                last = f"native_empty:{err.get('error') or 'unknown'}"
+            except Exception as exc:  # noqa: BLE001
+                last = f"{type(exc).__name__}: {exc}"
+            time.sleep(2)
+        return f"(error) {last}", len(prompt), False
     last = ""
     for attempt in range(retries):
         try:
@@ -310,14 +337,18 @@ def main():
     ap.add_argument("--judge-only", action="store_true",
                     help="re-judge stored arm outputs from --out records")
     ap.add_argument("--skip-preflight", action="store_true")
+    ap.add_argument("--backend", choices=("native", "relay"), default="native",
+                    help="native = Antigravity flash (default, round 10); relay = legacy web relay")
     args = ap.parse_args()
+    global BACKEND
+    BACKEND = args.backend
 
     out = Path(args.out)
     state = State(str(out) + ".state.json")
     tasks = json.loads(Path(args.tasks).read_text(encoding="utf-8")) if args.tasks else TASKS
     tasks = tasks[args.start: args.start + args.limit]
 
-    if not args.skip_preflight and not args.judge_only:
+    if BACKEND == "relay" and not args.skip_preflight and not args.judge_only:
         ready = getattr(web_relay_client, "relay_ready_for_dispatch", lambda: True)()
         if not ready:
             print("preflight: relay not ready; aborting before burning quota", flush=True)

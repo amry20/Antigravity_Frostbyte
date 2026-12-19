@@ -8,11 +8,54 @@ blackboard, not by any provider process.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import collab_blackboard
+
+# Round 10 (2026-12-20): the web relay is off the critical path. Benchmark v2
+# proved the relay's pro tier too unreliable to complete Quality Mode debates
+# (B complete 3/10), so the reviewer/challenger/idea roles now run on a native
+# Antigravity flash model (not lite) via the helper endpoint. Spike evidence:
+# "gemini-3.5-flash" is deprecated server-side ("no longer available, switch
+# to Gemini 3.7 Flash") and 3.6/3.7/3.8-flash 404 on this endpoint, while
+# "gemini-3-flash" answers in ~1s with modelVersion confirmed. The model is
+# env-configurable so a future flash id is a config change, not a code change.
+# Rollback: FROSTBYTE_DEBATE_BACKEND=web_relay restores the relay provider.
+DEFAULT_DEBATE_FLASH_MODEL = "gemini-3-flash"
+
+
+def debate_backend() -> str:
+    raw = str(os.environ.get("FROSTBYTE_DEBATE_BACKEND") or "").strip().lower()
+    return "web_relay" if raw in ("web_relay", "relay", "web") else "native_flash"
+
+
+def debate_flash_model() -> str:
+    return (
+        str(os.environ.get("FROSTBYTE_DEBATE_FLASH_MODEL") or "").strip()
+        or DEFAULT_DEBATE_FLASH_MODEL
+    )
+
+
+def debate_flash_timeout_sec() -> float:
+    try:
+        return max(10.0, float(os.environ.get("FROSTBYTE_DEBATE_FLASH_TIMEOUT_SEC") or 90))
+    except (TypeError, ValueError):
+        return 90.0
+
+
+def debate_flash_max_tokens() -> int:
+    try:
+        return max(1024, int(os.environ.get("FROSTBYTE_DEBATE_FLASH_MAX_TOKENS") or 8192))
+    except (TypeError, ValueError):
+        return 8192
+
+
+def debate_flash_thinking_level() -> str:
+    lvl = str(os.environ.get("FROSTBYTE_DEBATE_FLASH_THINKING") or "HIGH").strip().upper()
+    return lvl if lvl in ("MINIMAL", "LOW", "MEDIUM", "HIGH") else "HIGH"
 
 
 @dataclass
@@ -78,9 +121,22 @@ class HelperDebateProvider(DebateProvider):
 
     name = "helper"
 
-    def __init__(self, *, mitm_dir: Path | str | None = None, timeout_sec: float | None = None):
+    def __init__(
+        self,
+        *,
+        mitm_dir: Path | str | None = None,
+        timeout_sec: float | None = None,
+        model: str | None = None,
+        max_tokens: int = 4096,
+        thinking_level: str | None = None,
+    ):
         self.mitm_dir = Path(mitm_dir) if mitm_dir is not None else None
         self.timeout_sec = timeout_sec
+        # None -> retriever default (flash-lite). Debate/idea roles pass the
+        # native flash model explicitly; routing stays lean.
+        self.model = model
+        self.max_tokens = max(256, int(max_tokens))
+        self.thinking_level = thinking_level
 
     def run_turn(self, prompt: str, *, actor: str = "helper", packet: dict[str, Any] | None = None) -> DebateTurnResult:
         import time
@@ -98,13 +154,17 @@ class HelperDebateProvider(DebateProvider):
             timeout = self.timeout_sec if self.timeout_sec is not None else max(
                 4.0, getattr(smart_router, "DEFAULT_HELPER_TIMEOUT_SEC", 2.8) * 3.0
             )
+            err: dict[str, str] = {}
             res = smart_router.call_helper_llm_json(
                 prompt,
                 mitm_dir=mitm_dir,
                 timeout_sec=timeout,
-                helper_model=getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
-                max_tokens=4096,
+                helper_model=self.model
+                or getattr(smart_router, "DEFAULT_HELPER_CONTEXT_MODEL", "gemini-3.5-flash-lite"),
+                max_tokens=self.max_tokens,
                 response_schema=None,
+                error_out=err,
+                thinking_level=self.thinking_level,
             )
         except Exception as exc:
             return DebateTurnResult(
@@ -118,7 +178,7 @@ class HelperDebateProvider(DebateProvider):
             return DebateTurnResult(
                 ok=False,
                 provider=self.name,
-                error="helper_provider_error",
+                error=f"helper_provider_error:{err.get('error') or 'unknown'}",
                 latency_ms=latency_ms,
             )
         return _parse_turn_result(self.name, res, actor=actor, latency_ms=latency_ms)
@@ -257,6 +317,25 @@ class WebRelayDebateProvider(DebateProvider):
         )
 
 
+class NativeFlashDebateProvider(HelperDebateProvider):
+    """Reviewer/challenger/idea actor on native Antigravity flash (not lite).
+
+    Occupies the legacy "web_relay" actor slot so board votes, blind analysis
+    and consensus logic are unchanged; only the transport/model changed.
+    """
+
+    name = "native_flash"
+
+    def __init__(self, *, mitm_dir: Path | str | None = None, timeout_sec: float | None = None):
+        super().__init__(
+            mitm_dir=mitm_dir,
+            timeout_sec=timeout_sec if timeout_sec is not None else debate_flash_timeout_sec(),
+            model=debate_flash_model(),
+            max_tokens=debate_flash_max_tokens(),
+            thinking_level=debate_flash_thinking_level(),
+        )
+
+
 def build_default_providers(
     *,
     mitm_dir: Path | str | None = None,
@@ -288,9 +367,16 @@ def build_default_providers(
         )
     except Exception:
         pass
+    helper = HelperDebateProvider(mitm_dir=mitm_dir, timeout_sec=helper_timeout_sec)
+    if debate_backend() == "web_relay":
+        # Explicit opt-in rollback only; never the default critical path.
+        return {
+            "web_relay": WebRelayDebateProvider(
+                relay_dir=relay_dir, relay_id=relay_id, model=web_model, effort=web_effort
+            ),
+            "helper": helper,
+        }
     return {
-        "web_relay": WebRelayDebateProvider(
-            relay_dir=relay_dir, relay_id=relay_id, model=web_model, effort=web_effort
-        ),
-        "helper": HelperDebateProvider(mitm_dir=mitm_dir, timeout_sec=helper_timeout_sec),
+        "web_relay": NativeFlashDebateProvider(mitm_dir=mitm_dir),
+        "helper": helper,
     }

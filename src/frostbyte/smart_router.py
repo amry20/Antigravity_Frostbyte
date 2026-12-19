@@ -369,6 +369,8 @@ def call_helper_llm_json(
     max_tokens: int = 512,
     response_schema: dict[str, Any] | None = None,
     error_out: dict[str, str] | None = None,
+    thinking_level: str | None = None,
+    raw_text: bool = False,
 ) -> dict[str, Any] | None:
     """Call fast helper model via cached MITM quota_auth.json credentials (fail-open -> None)."""
     def _fail(code: str) -> None:
@@ -393,14 +395,20 @@ def call_helper_llm_json(
     if "2.5" in model_low or "2-5" in model_low:
         tcfg: dict[str, Any] = {"thinkingBudget": 0}
     else:
-        tcfg = {"thinkingLevel": "MINIMAL"}
+        # Default MINIMAL keeps the fast retriever/router path lean; debate/idea
+        # roles pass an explicit level (e.g. HIGH) via thinking_level.
+        lvl = str(thinking_level or "MINIMAL").strip().upper()
+        if lvl not in ("MINIMAL", "LOW", "MEDIUM", "HIGH"):
+            lvl = "MINIMAL"
+        tcfg = {"thinkingLevel": lvl}
 
     gen_cfg: dict[str, Any] = {
         "thinkingConfig": tcfg,
         "maxOutputTokens": max(64, int(max_tokens)),
         "temperature": 0.0,
-        "responseMimeType": "application/json",
     }
+    if not raw_text:
+        gen_cfg["responseMimeType"] = "application/json"
     if response_schema is not None:
         gen_cfg["responseSchema"] = response_schema
 
@@ -491,6 +499,8 @@ def call_helper_llm_json(
     if not joined:
         _fail("empty_text")
         return None
+    if raw_text:
+        return {"text": joined}
     if joined.startswith("```"):
         joined = re.sub(r"^```(?:json)?\s*|\s*```$", "", joined, flags=re.IGNORECASE | re.DOTALL).strip()
     try:

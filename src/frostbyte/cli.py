@@ -1087,12 +1087,36 @@ def main(argv: list[str] | None = None) -> int:
             exp_model, exp_effort = "fast", "high"
 
         def _call_relay(prompt: str) -> str:
-            res = _wrc.stream_gemini_turn(
-                prompt=prompt, relay_id=relay_id, model=exp_model, effort=exp_effort,
-                timeout=180, purpose="expansion", base_dir=None,
-            )
-            summ = (res or {}).get("summary") if isinstance(res, dict) else {}
-            return str((summ or {}).get("text") or (res or {}).get("text") or "")
+            # Round 10: idea generation runs on native Antigravity flash by
+            # default; the web relay is explicit opt-in rollback only
+            # (FROSTBYTE_DEBATE_BACKEND=web_relay). Name kept for the
+            # exploration loop's injected-callable contract.
+            from . import debate_providers as _dp
+
+            if _dp.debate_backend() == "web_relay":
+                res = _wrc.stream_gemini_turn(
+                    prompt=prompt, relay_id=relay_id, model=exp_model, effort=exp_effort,
+                    timeout=180, purpose="expansion", base_dir=None,
+                )
+                summ = (res or {}).get("summary") if isinstance(res, dict) else {}
+                return str((summ or {}).get("text") or (res or {}).get("text") or "")
+            try:
+                from . import smart_router as _srf
+                from .state_store import resolve_mitm_dir as _rmdf
+
+                res = _srf.call_helper_llm_json(
+                    prompt,
+                    mitm_dir=_rmdf(),
+                    timeout_sec=_dp.debate_flash_timeout_sec(),
+                    helper_model=_dp.debate_flash_model(),
+                    max_tokens=_dp.debate_flash_max_tokens(),
+                    thinking_level=_dp.debate_flash_thinking_level(),
+                )
+                if isinstance(res, dict):
+                    return json.dumps(res, ensure_ascii=False)
+            except Exception:
+                pass
+            return ""
 
         def _call_helper(prompt: str) -> str:
             # Local Helper (flash-lite via MITM) fallback for idea GENERATION when the sidecar relay
