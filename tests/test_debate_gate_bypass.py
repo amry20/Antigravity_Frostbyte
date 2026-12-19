@@ -1,6 +1,6 @@
 """Regression tests: legacy plan-vote must not bypass an active Thinking Engineers debate.
 
-Covers the observed live failure mode: web_relay propose -> helper accept ->
+Covers the observed live failure mode: challenger propose -> helper accept ->
 Main `plan-vote --vote agree` with empty reasoning opened the write-lock after
 only 2 provider calls, with no challenger turn and no Main debate turn.
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from frostbyte import collab_blackboard as cb
-from frostbyte import debate_engine, smart_router, web_relay_client
+from frostbyte import debate_engine, smart_router
 from frostbyte.config import Config
 from frostbyte.dashboard import make_handler
 from frostbyte.debate_providers import DebateTurnResult
@@ -83,7 +83,7 @@ class LegacyVoteGateTests(unittest.TestCase):
                 "plan_negotiation_round": 1,
                 "debate_status": "waiting_main",
                 "debate_waiting_for": "main",
-                "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9},
+                "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
                 "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
             },
@@ -127,26 +127,26 @@ class LegacyVoteGateTests(unittest.TestCase):
 
 
 class ChallengerSchedulingTests(unittest.TestCase):
-    def test_challenger_turn_scheduled_after_web_relay_propose(self) -> None:
+    def test_challenger_turn_scheduled_after_challenger_propose(self) -> None:
         board = {
             "plan_consensus": "none",
             "plan_debate_log": [
-                {"actor": "web_relay", "role": "reviewer", "stance": "propose", "note": "plan"}
+                {"actor": "challenger", "role": "reviewer", "stance": "propose", "note": "plan"}
             ],
-            "debate_actor_stance": {"web_relay": "propose"},
+            "debate_actor_stance": {"challenger": "propose"},
             "helper_plan_vote": "pending",
         }
-        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(board), "challenger")
 
     def test_after_challenger_accept_floor_goes_to_helper_then_main(self) -> None:
         log = [
-            {"actor": "web_relay", "role": "reviewer", "stance": "propose", "note": "plan"},
-            {"actor": "web_relay", "role": "reviewer", "stance": "accept", "note": "challenged, risks noted"},
+            {"actor": "challenger", "role": "reviewer", "stance": "propose", "note": "plan"},
+            {"actor": "challenger", "role": "reviewer", "stance": "accept", "note": "challenged, risks noted"},
         ]
         board = {
             "plan_consensus": "none",
             "plan_debate_log": log,
-            "debate_actor_stance": {"web_relay": "accept"},
+            "debate_actor_stance": {"challenger": "accept"},
             "helper_plan_vote": "pending",
         }
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
@@ -176,24 +176,24 @@ class DebateLoopChallengerTests(unittest.TestCase):
         cb.update_blackboard(self.sid, {"goal_summary": "test goal"}, base_dir=self.cdir)
         wr = _FakeProvider(
             [
-                _turn("web_relay", "propose"),
-                _turn("web_relay", "accept", proposed_changes=[], verification={}),
+                _turn("challenger", "propose"),
+                _turn("challenger", "accept", proposed_changes=[], verification={}),
             ]
         )
         helper = _FakeProvider([_turn(
             "helper", "accept", proposed_changes=[],
             verification={"commands": ["python -m pytest -q"], "expected": ["pass"]},
-            evidence=[{"kind": "file", "ref": "src/frostbyte/web_relay_store.py:330", "claim": "uses file_flock", "verified": True}],
+            evidence=[{"kind": "file", "ref": "src/frostbyte/collab_blackboard.py:88", "claim": "uses file_flock", "verified": True}],
         )])
         board = debate_engine.run_debate_loop(
             self.sid,
-            providers={"web_relay": wr, "helper": helper},
+            providers={"challenger": wr, "helper": helper},
             base_dir=self.cdir,
         )
         self.assertEqual(board["debate_status"], "waiting_main")
         # Flow inversion: no remote actor authors the plan. The loop parks on the
         # executor and burns zero provider calls until it proposes.
-        self.assertEqual(wr.calls, 0, "Web Relay must not author the plan of record")
+        self.assertEqual(wr.calls, 0, "challenger must not author the plan of record")
         self.assertEqual(helper.calls, 0)
         tpath = self.cdir / "debate" / f"{self.sid}.jsonl"
         lines = [ln for ln in tpath.read_text(encoding="utf-8").splitlines() if ln.strip()] if tpath.exists() else []
@@ -223,16 +223,16 @@ class StaleReviewerRevoteTests(unittest.TestCase):
                 "executor_plan_vote": "agree",
                 "plan_consensus": "rejected",
                 "debate_status": "waiting_main",
-                "debate_actor_stance": {"web_relay": "counter", "helper": "accept", "main": "accept"},
-                "debate_actor_confidence": {"helper": 0.9, "main": 0.9, "web_relay": 0.9},
+                "debate_actor_stance": {"challenger": "counter", "helper": "accept", "main": "accept"},
+                "debate_actor_confidence": {"helper": 0.9, "main": 0.9, "challenger": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
                 "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
                 "plan_open_objections": [
-                    {"id": "obj-001", "severity": "major", "status": "resolved", "raised_by": "web_relay"}
+                    {"id": "obj-001", "severity": "major", "status": "resolved", "raised_by": "challenger"}
                 ],
                 "plan_debate_log": [
-                    {"actor": "web_relay", "role": "reviewer", "stance": "propose", "note": "plan"},
-                    {"actor": "web_relay", "role": "reviewer", "stance": "counter", "note": "gaps"},
+                    {"actor": "challenger", "role": "reviewer", "stance": "propose", "note": "plan"},
+                    {"actor": "challenger", "role": "reviewer", "stance": "counter", "note": "gaps"},
                     {"actor": "helper", "role": "helper", "stance": "accept", "note": "verified"},
                     {"role": "executor", "stance": "accept", "vote": "agree", "note": ""},
                 ],
@@ -240,23 +240,23 @@ class StaleReviewerRevoteTests(unittest.TestCase):
             base_dir=self.cdir,
         )
 
-    def test_stale_reviewer_object_gives_web_relay_the_floor(self) -> None:
+    def test_stale_reviewer_object_gives_challenger_the_floor(self) -> None:
         self._seed_stale_board()
         board = cb.load_blackboard(self.sid, base_dir=self.cdir)
-        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(board), "challenger")
         board["reviewer_plan_vote"] = "agree"
         # votes now all agree, but reviewer's own stance is still a stale
-        # `counter` -> fast-track re-poll routes to web_relay (feature #4),
+        # `counter` -> fast-track re-poll routes to challenger (feature #4),
         # not back to Main.
-        self.assertEqual(debate_engine.select_next_actor(board), "web_relay")
-        board["debate_actor_stance"]["web_relay"] = "accept"
+        self.assertEqual(debate_engine.select_next_actor(board), "challenger")
+        board["debate_actor_stance"]["challenger"] = "accept"
         self.assertEqual(debate_engine.select_next_actor(board), "main")
 
     def test_reneg_job_revotes_and_approves_without_orphan_task(self) -> None:
         self._seed_stale_board()
 
-        class FakeWebProvider:
-            name = "web_relay"
+        class FakeChallengerProvider:
+            name = "challenger"
 
             def __init__(self):
                 self.calls = 0
@@ -265,9 +265,9 @@ class StaleReviewerRevoteTests(unittest.TestCase):
                 self.calls += 1
                 return DebateTurnResult(
                     ok=True,
-                    provider="web_relay",
+                    provider="native_flash",
                     turn=_turn(
-                        "web_relay",
+                        "challenger",
                         "accept",
                         proposed_changes=[],
                         verification={},
@@ -277,7 +277,7 @@ class StaleReviewerRevoteTests(unittest.TestCase):
                     ),
                 )
 
-        web = FakeWebProvider()
+        web = FakeChallengerProvider()
         res = smart_router.run_collab_job(
             {
                 "session_key": self.sid,
@@ -285,18 +285,19 @@ class StaleReviewerRevoteTests(unittest.TestCase):
                 "prompt": "[Executor Pre-Execution Objection | Round 2] re-vote please",
                 "collab_dir": str(self.cdir),
                 "debate_enabled": True,
-                "debate_providers": {"web_relay": web},
+                "debate_providers": {"challenger": web},
             }
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(web.calls, 1, "revision round must schedule exactly one Web Relay re-vote")
+        self.assertEqual(web.calls, 1, "revision round must schedule exactly one challenger re-vote")
         b = cb.load_blackboard(self.sid, base_dir=self.cdir)
         self.assertEqual(b["reviewer_plan_vote"], "agree")
         self.assertEqual(b["plan_consensus"], "approved")
 
 
 class DashboardDebateDispatchTests(unittest.TestCase):
-    """Plan debate jobs must not pre-create an orphan raw Web Relay task."""
+    """Dashboard dispatch schedules a collab job; it never pre-creates a
+    provider task (the job runs its own native debate/reviewer turn)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -326,84 +327,36 @@ class DashboardDebateDispatchTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def test_plan_debate_job_skips_raw_task_and_reports_marker(self) -> None:
-        with (
-            patch.object(web_relay_client, "start_background_turn") as sbt,
-            patch.object(smart_router, "trigger_collab_job_thread") as tcj,
-        ):
+    def _assert_scheduled(self, *, sid: str, purpose: str, debate_enabled: bool) -> None:
+        with patch.object(smart_router, "trigger_collab_job_thread") as tcj:
             body = self._dispatch(
                 {
-                    "session_key": "dash-debate-1",
-                    "purpose": "plan",
-                    "debate_enabled": True,
+                    "session_key": sid,
+                    "purpose": purpose,
+                    "debate_enabled": debate_enabled,
                     "prompt": "plan this change",
                     "collab_dir": str(self.tp / "collab"),
-                    "relay_dir": str(self.tp / "web_relay"),
                 }
             )
         self.assertTrue(body["ok"])
         self.assertEqual(body["task_id"], "prespin_pending")
         self.assertTrue(body.get("debate_managed"))
-        sbt.assert_not_called()
         tcj.assert_called_once()
+        job = tcj.call_args.args[0]
+        self.assertEqual(job["purpose"], purpose)
+        self.assertEqual(job["debate_enabled"], debate_enabled)
+        self.assertEqual(job["session_key"], sid)
 
-    def test_plan_job_with_debate_disabled_keeps_legacy_precreation(self) -> None:
-        with (
-            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_000011112222"}) as sbt,
-            patch.object(smart_router, "trigger_collab_job_thread"),
-        ):
-            body = self._dispatch(
-                {
-                    "session_key": "dash-debate-2",
-                    "purpose": "plan",
-                    "debate_enabled": False,
-                    "prompt": "plan this change",
-                    "collab_dir": str(self.tp / "collab"),
-                    "relay_dir": str(self.tp / "web_relay"),
-                }
-            )
-        self.assertTrue(body["ok"])
-        self.assertEqual(body["task_id"], "task_000011112222")
-        sbt.assert_called_once()
+    def test_plan_debate_job_schedules_collab_job(self) -> None:
+        self._assert_scheduled(sid="dash-debate-1", purpose="plan", debate_enabled=True)
 
-    def test_hybrid_pack_debate_job_skips_raw_task(self) -> None:
-        # hybrid_pack also routes to the debate loop (run_collab_job); pre-creating
-        # a raw task would orphan it and leave the relay's NEEDS_CONTEXT unanswered.
-        with (
-            patch.object(web_relay_client, "start_background_turn") as sbt,
-            patch.object(smart_router, "trigger_collab_job_thread") as tcj,
-        ):
-            body = self._dispatch(
-                {
-                    "session_key": "dash-debate-hp",
-                    "purpose": "hybrid_pack",
-                    "debate_enabled": True,
-                    "prompt": "review this",
-                    "collab_dir": str(self.tp / "collab"),
-                    "relay_dir": str(self.tp / "web_relay"),
-                }
-            )
-        self.assertTrue(body["ok"])
-        self.assertEqual(body["task_id"], "prespin_pending")
-        self.assertTrue(body.get("debate_managed"))
-        sbt.assert_not_called()
-        tcj.assert_called_once()
+    def test_plan_job_with_debate_disabled_still_schedules_collab_job(self) -> None:
+        # No legacy raw-task pre-creation anymore: debate-off plan jobs run
+        # the single native reviewer turn inside run_collab_job.
+        self._assert_scheduled(sid="dash-debate-2", purpose="plan", debate_enabled=False)
 
-    def test_hybrid_pack_debate_disabled_keeps_legacy_precreation(self) -> None:
-        with (
-            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "task_hhp0001"}) as sbt,
-            patch.object(smart_router, "trigger_collab_job_thread"),
-        ):
-            body = self._dispatch(
-                {
-                    "session_key": "dash-debate-hp2",
-                    "purpose": "hybrid_pack",
-                    "debate_enabled": False,
-                    "prompt": "review this",
-                    "collab_dir": str(self.tp / "collab"),
-                    "relay_dir": str(self.tp / "web_relay"),
-                }
-            )
-        self.assertTrue(body["ok"])
-        self.assertEqual(body["task_id"], "task_hhp0001")
-        sbt.assert_called_once()
+    def test_hybrid_pack_debate_job_schedules_collab_job(self) -> None:
+        self._assert_scheduled(sid="dash-debate-hp", purpose="hybrid_pack", debate_enabled=True)
+
+    def test_hybrid_pack_debate_disabled_still_schedules_collab_job(self) -> None:
+        self._assert_scheduled(sid="dash-debate-hp2", purpose="hybrid_pack", debate_enabled=False)

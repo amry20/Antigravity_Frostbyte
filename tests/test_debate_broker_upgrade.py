@@ -1,4 +1,4 @@
-"""Regression tests: broker/packet/gate upgrades from the Web Relay feedback round.
+"""Regression tests: broker/packet/gate upgrades from the challenger feedback round.
 
 1. Module-level constants resolve in one symbol hop (no header fallback).
 2. GREP reference search: `path:GREP:name` splits and slices usage lines.
@@ -105,13 +105,13 @@ class GrepSliceTests(unittest.TestCase):
 
 class WhatIfStanceTests(unittest.TestCase):
     def test_propose_still_requires_five(self) -> None:
-        errs = cb.validate_debate_turn(_turn("web_relay", "propose", what_if_risks=_wi(3)))
+        errs = cb.validate_debate_turn(_turn("challenger", "propose", what_if_risks=_wi(3)))
         self.assertIn("what_if_risks_insufficient", errs)
 
     def test_counter_accept_need_only_delta_one(self) -> None:
         for stance in ("counter", "accept", "revise"):
             turn = _turn(
-                "web_relay",
+                "challenger",
                 stance,
                 what_if_risks=[{"id": "wi-d1", "scenario": "new delta risk", "trigger": "t", "impact": "i", "mitigation": "m"}],
             )
@@ -128,7 +128,7 @@ class WhatIfStanceTests(unittest.TestCase):
             self.assertNotIn("what_if_risks_insufficient", errs, stance)
 
     def test_zero_what_if_still_fails(self) -> None:
-        errs = cb.validate_debate_turn(_turn("web_relay", "revise", what_if_risks=[]))
+        errs = cb.validate_debate_turn(_turn("challenger", "revise", what_if_risks=[]))
         self.assertIn("what_if_risks_insufficient", errs)
 
 
@@ -147,7 +147,7 @@ class SharedSlicesTests(unittest.TestCase):
                 "workspace_cwd": str(self.ws),
                 "plan_hash": "pkg-v1",
                 "debate_status": "running",
-                "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9, "main": 0.9},
+                "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9, "main": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
                 "debate_shared_slices": [
                     {"ref": "src/ledger.py:1-20", "content": "X = 1\nY = 2"}
@@ -193,17 +193,17 @@ class SharedSlicesTests(unittest.TestCase):
                     return DebateTurnResult(
                         ok=True,
                         provider="fake",
-                        turn=_turn("web_relay", "need_context", summary="NEEDS_CONTEXT: src/ledger.py:1-10"),
+                        turn=_turn("challenger", "need_context", summary="NEEDS_CONTEXT: src/ledger.py:1-10"),
                     )
-                return DebateTurnResult(ok=True, provider="fake", turn=_turn("web_relay", "propose"))
+                return DebateTurnResult(ok=True, provider="fake", turn=_turn("challenger", "propose"))
 
         fake = _Fake()
         # make first provider turn a propose to skip pre-fetch interference: goal has no
         # matching keywords for ledger.py? "test" is <5 chars so no pre-fetch happens.
         res = debate_engine.step_debate(
             self.sid,
-            providers={"web_relay": fake},
-            actor="web_relay",
+            providers={"challenger": fake},
+            actor="challenger",
             base_dir=self.cdir,
         )
         b2 = cb.load_blackboard(self.sid, base_dir=self.cdir)

@@ -1,6 +1,6 @@
-"""Regression: broker primitives v2 (relay-requested structured read-only
+"""Regression: broker primitives v2 (challenger-requested structured read-only
 targets) - GLOB / GIT / LEDGER / BOARD / PYTEST extraction + fulfillment,
-tests/ visibility in repo map, board-state line in delta prompts."""
+tests/ visibility in repo map, board-state line via the BOARD target."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class FulfillTests(unittest.TestCase):
     def test_board_state_line(self) -> None:
         board = {
             "debate_agreed_contract": [{"name": "--limit"}, {"name": "exit_code"}],
-            "debate_contract_signoffs": {"web_relay": ["--limit", "exit_code"], "helper": ["--limit"]},
+            "debate_contract_signoffs": {"challenger": ["--limit", "exit_code"], "helper": ["--limit"]},
             "debate_shared_slices": [{"ref": "src/frostbyte/ledger.py:1-40"}],
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "pending",
@@ -56,7 +56,7 @@ class FulfillTests(unittest.TestCase):
         }
         ln = debate_engine._board_state_line(board)
         self.assertIn("contract[--limit, exit_code]", ln)
-        self.assertIn("web_relay=Y", ln)
+        self.assertIn("challenger=Y", ln)
         self.assertIn("helper=1", ln)
         self.assertIn("ledger.py", ln)
 
@@ -137,8 +137,8 @@ class FulfillTests(unittest.TestCase):
             self.assertIsNone(debate_engine._fulfill_special_target("s", {}, Path(td), "FOO:bar"))
 
 
-class DeltaStateTests(unittest.TestCase):
-    def test_delta_prompt_carries_board_state(self) -> None:
+class BoardStateTargetTests(unittest.TestCase):
+    def test_board_target_carries_board_state(self) -> None:
         board = {
             "plan_hash": "bh-v1",
             "session_key": "s1",
@@ -146,13 +146,12 @@ class DeltaStateTests(unittest.TestCase):
             "debate_shared_slices": [],
             "plan_open_objections": [],
             "debate_agreed_contract": [{"name": "--json"}],
-            "debate_contract_signoffs": {"web_relay": ["--json"], "helper": ["--json"]},
+            "debate_contract_signoffs": {"challenger": ["--json"], "helper": ["--json"]},
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "pending",
         }
-        marker = {"gen": 3, "last_ts": "2026-12-16T00:00:00Z", "refs": []}
-        p = debate_engine._build_delta_prompt(board, "web_relay", marker)
+        p = debate_engine._fulfill_special_target("s1", board, Path("."), "BOARD")
         self.assertIn("Board state:", p)
         self.assertIn("contract[--json]", p)
 

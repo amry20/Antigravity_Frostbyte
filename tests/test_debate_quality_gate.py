@@ -60,7 +60,7 @@ class GroundingQualityTests(unittest.TestCase):
 
     def test_valid_and_invalid_file_refs(self) -> None:
         turn = _turn(
-            "web_relay",
+            "challenger",
             "propose",
             evidence=[
                 {"kind": "file", "ref": "a.py:1-5", "claim": "c", "verified": True},
@@ -74,19 +74,19 @@ class GroundingQualityTests(unittest.TestCase):
         self.assertTrue(q["grounding_assessable"])
 
     def test_no_workspace_is_not_assessable_and_does_not_block(self) -> None:
-        turn = _turn("web_relay", "propose", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
+        turn = _turn("challenger", "propose", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
         q = cb.compute_debate_quality({}, turn)
         self.assertFalse(q["grounding_assessable"])
         self.assertEqual(q["grounded_ratio"], 1.0)
 
     def test_no_file_refs_with_workspace_is_ungrounded(self) -> None:
-        q = cb.compute_debate_quality(self.board, _turn("web_relay", "propose"))
+        q = cb.compute_debate_quality(self.board, _turn("challenger", "propose"))
         self.assertEqual(q["grounded_ratio"], 0.0)
 
     def test_what_if_completeness_requires_trigger_impact_mitigation(self) -> None:
-        full = cb.compute_debate_quality({}, _turn("web_relay", "propose", what_if_risks=_wi(complete=True)))
+        full = cb.compute_debate_quality({}, _turn("challenger", "propose", what_if_risks=_wi(complete=True)))
         self.assertEqual(full["what_if_completeness"], 1.0)
-        partial = cb.compute_debate_quality({}, _turn("web_relay", "propose", what_if_risks=_wi(complete=False)))
+        partial = cb.compute_debate_quality({}, _turn("challenger", "propose", what_if_risks=_wi(complete=False)))
         self.assertEqual(partial["what_if_completeness"], 0.0)
         self.assertGreater(full["score"], partial["score"])
 
@@ -99,7 +99,7 @@ class QualityGateTests(unittest.TestCase):
             "executor_plan_vote": "agree",
             "debate_actor_stance": {"main": "accept"},
             "debate_verification": {"commands": ["pytest -q"], "expected": ["pass"]},
-            "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9, "main": 0.9},
+            "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9, "main": 0.9},
             "debate_quality": {"grounded_ratio": 1.0},
             "debate_unverified_claims": {},
         }
@@ -111,16 +111,16 @@ class QualityGateTests(unittest.TestCase):
         self.assertEqual(cb.compute_debate_convergence(self._board()), "converged")
 
     def test_low_confidence_blocks(self) -> None:
-        b = self._board(debate_actor_confidence={"helper": 0.9, "web_relay": 0.9, "main": 0.5})
+        b = self._board(debate_actor_confidence={"helper": 0.9, "challenger": 0.9, "main": 0.5})
         self.assertEqual(cb.compute_debate_quality_gate(b), "low_confidence")
         self.assertEqual(cb.compute_debate_convergence(b), "low_confidence")
 
     def test_missing_confidence_blocks(self) -> None:
-        b = self._board(debate_actor_confidence={"helper": 0.9, "web_relay": 0.9})
+        b = self._board(debate_actor_confidence={"helper": 0.9, "challenger": 0.9})
         self.assertEqual(cb.compute_debate_quality_gate(b), "low_confidence")
 
     def test_unverified_claims_block(self) -> None:
-        b = self._board(debate_unverified_claims={"web_relay": ["TTL behavior unverified"]})
+        b = self._board(debate_unverified_claims={"challenger": ["TTL behavior unverified"]})
         self.assertEqual(cb.compute_debate_quality_gate(b), "unverified_claims")
 
     def test_ungrounded_evidence_blocks(self) -> None:
@@ -152,7 +152,7 @@ class ApprovalHoldTests(unittest.TestCase):
     def test_low_confidence_accept_holds_approval(self) -> None:
         self._seed()
         cb.record_debate_turn(self.sid, _turn("helper", "accept"), base_dir=self.cdir)
-        cb.record_debate_turn(self.sid, _turn("web_relay", "accept"), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "accept"), base_dir=self.cdir)
         b = cb.record_debate_turn(self.sid, _turn("main", "accept", confidence=0.5), base_dir=self.cdir)
         self.assertEqual(b["helper_plan_vote"], "agree")
         self.assertEqual(b["reviewer_plan_vote"], "agree")
@@ -164,7 +164,7 @@ class ApprovalHoldTests(unittest.TestCase):
     def test_high_confidence_accept_converges(self) -> None:
         self._seed()
         cb.record_debate_turn(self.sid, _turn("helper", "accept"), base_dir=self.cdir)
-        cb.record_debate_turn(self.sid, _turn("web_relay", "accept"), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "accept"), base_dir=self.cdir)
         b = cb.record_debate_turn(self.sid, _turn("main", "accept", confidence=0.9), base_dir=self.cdir)
         self.assertEqual(b["plan_consensus"], "approved")
         self.assertEqual(b["debate_status"], "converged")
@@ -173,12 +173,12 @@ class ApprovalHoldTests(unittest.TestCase):
         self._seed()
         cb.record_debate_turn(self.sid, _turn("helper", "accept"), base_dir=self.cdir)
         cb.record_debate_turn(
-            self.sid, _turn("web_relay", "accept", unverified_claims=["TTL behavior unverified"]), base_dir=self.cdir
+            self.sid, _turn("challenger", "accept", unverified_claims=["TTL behavior unverified"]), base_dir=self.cdir
         )
         b = cb.record_debate_turn(self.sid, _turn("main", "accept"), base_dir=self.cdir)
         self.assertEqual(b["debate_status"], "unverified_claims")
         self.assertNotEqual(b["plan_consensus"], "approved")
-        b2 = cb.record_debate_turn(self.sid, _turn("web_relay", "accept", unverified_claims=[]), base_dir=self.cdir)
+        b2 = cb.record_debate_turn(self.sid, _turn("challenger", "accept", unverified_claims=[]), base_dir=self.cdir)
         self.assertEqual(b2["debate_status"], "converged")
         self.assertEqual(b2["plan_consensus"], "approved")
 
@@ -188,7 +188,7 @@ class ApprovalHoldTests(unittest.TestCase):
             self.sid,
             {
                 "debate_status": "waiting_main",
-                "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9},
+                "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
             },
             base_dir=self.cdir,
@@ -222,13 +222,13 @@ class QualityRoutingTests(unittest.TestCase):
     def _board(self, **kw) -> dict:
         base = {
             "plan_consensus": "negotiating",
-            "plan_debate_log": [{"actor": "web_relay", "stance": "accept", "note": "ok"}],
-            "debate_actor_stance": {"web_relay": "accept", "helper": "accept", "main": "accept"},
+            "plan_debate_log": [{"actor": "challenger", "stance": "accept", "note": "ok"}],
+            "debate_actor_stance": {"challenger": "accept", "helper": "accept", "main": "accept"},
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "agree",
             "plan_open_objections": [],
-            "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9, "main": 0.9},
+            "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9, "main": 0.9},
             "debate_quality": {"grounded_ratio": 1.0},
             "debate_unverified_claims": {},
         }
@@ -240,9 +240,9 @@ class QualityRoutingTests(unittest.TestCase):
         self.assertEqual(debate_engine.select_next_actor(b), "helper")
 
     def test_low_confidence_routes_to_weakest_actor(self) -> None:
-        b = self._board(debate_actor_confidence={"helper": 0.9, "web_relay": 0.6, "main": 0.9})
-        self.assertEqual(debate_engine.select_next_actor(b), "web_relay")
-        b2 = self._board(debate_actor_confidence={"helper": 0.9, "web_relay": 0.9, "main": 0.6})
+        b = self._board(debate_actor_confidence={"helper": 0.9, "challenger": 0.6, "main": 0.9})
+        self.assertEqual(debate_engine.select_next_actor(b), "challenger")
+        b2 = self._board(debate_actor_confidence={"helper": 0.9, "challenger": 0.9, "main": 0.6})
         self.assertEqual(debate_engine.select_next_actor(b2), "main")
 
     def test_unverified_claims_route_to_claimant(self) -> None:
@@ -255,30 +255,41 @@ class QualityRoutingTests(unittest.TestCase):
     def test_prompt_includes_calibration_and_quality_feedback(self) -> None:
         b = self._board(debate_quality={"grounded_ratio": 0.4, "ungrounded_refs": ["x.py:1-99"]})
         b["goal_summary"] = "test goal"
-        prompt = debate_engine.build_debate_prompt(b, "web_relay")
+        prompt = debate_engine.build_debate_prompt(b, "challenger")
         self.assertIn("unverified_claims", prompt)
         self.assertIn("Calibrate confidence honestly", prompt)
         self.assertIn("Quality gate NOT met", prompt)
         self.assertIn("x.py:1-99", prompt)
 
     def test_revise_after_objection_routes_to_unsigned_helper_not_self_challenger(self) -> None:
-        # Regression from live transcript 78e7e755-b49: web_relay revised after obj-001,
+        # Regression from live transcript 78e7e755-b49: challenger revised after obj-001,
         # all votes agreed, but helper was missing from debate_contract_signoffs.
         b = self._board(
-            plan_debate_log=[{"actor": "web_relay", "role": "reviewer", "stance": "revise", "note": "revised"}],
-            debate_actor_stance={"web_relay": "revise", "helper": "accept", "main": "accept"},
+            plan_debate_log=[{"actor": "challenger", "role": "reviewer", "stance": "revise", "note": "revised"}],
+            debate_actor_stance={"challenger": "revise", "helper": "accept", "main": "accept"},
             debate_objections_raised=1,
             debate_revise_count=1,
             debate_agreed_contract=[{"type": "file", "name": "a.py", "value": "x"}],
-            debate_contract_signoffs={"web_relay": ["a.py"], "main": ["a.py"]},
+            debate_contract_signoffs={"challenger": ["a.py"], "main": ["a.py"]},
         )
         self.assertEqual(debate_engine.select_next_actor(b), "helper")
 
-    def test_degraded_relay_routes_to_helper_after_main_accepts(self) -> None:
+    def test_degraded_challenger_routes_to_helper_after_main_accepts(self) -> None:
+        # Challenger stuck in provider errors, below the confidence threshold
+        # and missing its contract sign-off: raw routing would re-ask the
+        # challenger, the degradation override hands the floor to Helper
+        # instead of looping on a dead provider. (With challenger confidence
+        # >= threshold the 2-of-3 quorum waives its sign-off entirely and
+        # routing proceeds to Main - see test_challenger_degradation.)
         b = self._board(
-            debate_preflight="failed",
-            plan_debate_log=[{"actor": "helper", "role": "helper", "stance": "accept", "note": "ok"}],
+            plan_debate_log=[
+                {"actor": "challenger", "role": "reviewer", "stance": "abstain", "note": "provider_error:x"},
+                {"actor": "challenger", "role": "reviewer", "stance": "abstain", "note": "provider_error:y"},
+                {"actor": "helper", "role": "helper", "stance": "accept", "note": "ok"},
+            ],
             debate_agreed_contract=[{"type": "file", "name": "a.py", "value": "x"}],
-            debate_contract_signoffs={"main": ["a.py"]},
+            debate_contract_signoffs={"helper": ["a.py"], "main": ["a.py"]},
+            debate_actor_confidence={"helper": 0.9, "challenger": 0.6, "main": 0.9},
         )
+        self.assertEqual(debate_engine._select_next_actor_raw(b), "challenger")
         self.assertEqual(debate_engine.select_next_actor(b), "helper")

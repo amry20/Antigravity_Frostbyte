@@ -19,23 +19,22 @@ import json
 import re
 import sys
 import time
-import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from frostbyte import debate_engine, debate_providers, smart_router, state_store, web_relay_client  # noqa: E402
+from frostbyte import debate_engine, debate_providers, smart_router, state_store  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 
 TASKS = [
-    {"id": "t01", "goal": "Instrument per-call prompt_bytes_sent for relay tasks and expose it in cost-report."},
-    {"id": "t02", "goal": "Dedupe debate_shared_slices per file (keep latest range) to shrink relay prompts."},
-    {"id": "t03", "goal": "Merge mid_task_check relay call with post_fix_review so one call yields two verdicts."},
+    {"id": "t01", "goal": "Instrument per-call prompt_bytes_sent for debate provider calls and expose it in cost-report."},
+    {"id": "t02", "goal": "Dedupe debate_shared_slices per file (keep latest range) to shrink debate prompts."},
+    {"id": "t03", "goal": "Merge mid_task_check reviewer call with post_fix_review so one call yields two verdicts."},
     {"id": "t04", "goal": "Replace the STEP1/STEP2 gate boilerplate after the first call with a 3-line summary."},
     {"id": "t05", "goal": "Make `frostbyte accept` mandatory in hook: block git commit until accepted_at exists."},
     {"id": "t06", "goal": "Add a failure ledger per session recording repeated gap classes and inject it as a checklist."},
     {"id": "t07", "goal": "Enforce helper as retrieval-only in lean mode too (no sign-off, objections still block)."},
-    {"id": "t08", "goal": "Trigger relay mid_task_check only when the diff changes (drop the periodic path)."},
+    {"id": "t08", "goal": "Trigger mid_task_check only when the diff changes (drop the periodic path)."},
     {"id": "t09", "goal": "Cap total context_slices chars per session and evict oldest by file recency."},
     {"id": "t10", "goal": "Add live mode to `frostbyte bench` that runs tasks through the debate and scores them."},
 ]
@@ -49,58 +48,36 @@ CONTRACT = (
 RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
 
 
-BACKEND = "native"  # round 10: native Antigravity flash; --backend relay = legacy
+# Arms/judges always run on the native Antigravity flash backend (round 10);
+# only B synthesis+challenge may escalate via --synth-backend bridge|api.
 SYNTH_BACKEND = "native"  # round 14: bridge = synthesis+challenge via Gemini web bridge
 
 
-def call(prompt, *, model, effort, relay, timeout=150, retries=1):
-    """One model call. Returns (text, prompt_chars, ok).
+def call(prompt, *, model=None, effort=None, timeout=150, retries=1):
+    """One native model call. Returns (text, prompt_chars, ok).
 
-    Native backend ignores the relay tier aliases (pro/fast) and runs every
-    arm/judge on the same native flash model, so arms differ only in method.
+    model/effort are arm tier labels kept for the record; every arm/judge
+    runs on the same native flash model, so arms differ only in method.
     """
-    if BACKEND == "native":
-        last = ""
-        for _attempt in range(max(1, retries)):
-            err = {}
-            try:
-                res = smart_router.call_helper_llm_json(
-                    prompt, mitm_dir=state_store.resolve_mitm_dir(),
-                    timeout_sec=debate_providers.debate_flash_timeout_sec(),
-                    helper_model=debate_providers.debate_flash_model(),
-                    max_tokens=debate_providers.debate_flash_max_tokens(),
-                    thinking_level=debate_providers.debate_flash_thinking_level(),
-                    raw_text=True, error_out=err)
-                txt = str((res or {}).get("text") or "").strip()
-                if txt:
-                    return txt, len(prompt), True
-                last = f"native_empty:{err.get('error') or 'unknown'}"
-            except Exception as exc:  # noqa: BLE001
-                last = f"{type(exc).__name__}: {exc}"
-            time.sleep(2)
-        return f"(error) {last}", len(prompt), False
     last = ""
-    for attempt in range(retries):
+    for _attempt in range(max(1, retries)):
+        err = {}
         try:
-            res = web_relay_client.stream_gemini_turn(
-                prompt=prompt, relay_id=relay, model=model, effort=effort,
-                timeout=timeout + attempt * 30,
-                session_id=f"bench-{relay}-{uuid.uuid4().hex[:12]}")
-            if isinstance(res, dict):
-                if res.get("ok") is False:
-                    last = f"not_ok:{res.get('status')}:{str(res.get('stderr') or '')[:120]}"
-                    time.sleep(2)
-                    continue
-                txt = str((res.get("summary") or {}).get("text") or res.get("text")
-                          or res.get("display_text") or "")
-                if txt.strip():
-                    return txt.strip(), len(prompt), True
-                last = "empty_text"
+            res = smart_router.call_helper_llm_json(
+                prompt, mitm_dir=state_store.resolve_mitm_dir(),
+                timeout_sec=debate_providers.debate_flash_timeout_sec(),
+                helper_model=debate_providers.debate_flash_model(),
+                max_tokens=debate_providers.debate_flash_max_tokens(),
+                thinking_level=debate_providers.debate_flash_thinking_level(),
+                raw_text=True, error_out=err)
+            txt = str((res or {}).get("text") or "").strip()
+            if txt:
+                return txt, len(prompt), True
+            last = f"native_empty:{err.get('error') or 'unknown'}"
         except Exception as exc:  # noqa: BLE001
             last = f"{type(exc).__name__}: {exc}"
-            time.sleep(2)
+        time.sleep(2)
     return f"(error) {last}", len(prompt), False
-
 
 
 def call_escalated(prompt, kind="synthesis"):
@@ -111,7 +88,7 @@ def call_escalated(prompt, kind="synthesis"):
     Returns (text, prompt_chars, ok, meta).
     """
     if SYNTH_BACKEND not in ("bridge", "api"):
-        text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+        text, chars, ok = call(prompt, model="pro", effort="medium")
         return text, chars, ok, {"transport": "native_flash", "fallback": False}
     if SYNTH_BACKEND == "api":
         text, meta = debate_providers.api_chat(prompt, kind=kind)
@@ -121,7 +98,7 @@ def call_escalated(prompt, kind="synthesis"):
                                              "latency_ms": meta.get("latency_ms"),
                                              "attempts": meta.get("attempts"),
                                              "usage": meta.get("usage") or {}}
-        text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+        text, chars, ok = call(prompt, model="pro", effort="medium")
         return text, chars, ok, {"transport": "native_flash", "fallback": True,
                                  "api_error": meta.get("error"),
                                  "api_latency_ms": meta.get("latency_ms"),
@@ -131,7 +108,7 @@ def call_escalated(prompt, kind="synthesis"):
         return text, len(prompt), True, {"transport": "bridge", "fallback": False,
                                          "model": meta.get("model"),
                                          "latency_ms": meta.get("latency_ms")}
-    text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+    text, chars, ok = call(prompt, model="pro", effort="medium")
     return text, chars, ok, {"transport": "native_flash", "fallback": True,
                              "bridge_error": meta.get("error"),
                              "bridge_latency_ms": meta.get("latency_ms")}
@@ -320,9 +297,9 @@ def run_arms(task, evidence, state, budget_chars):
     goal, tid = task["goal"], task["id"]
     arms, calls = {}, []
 
-    def step(name, prompt, model, effort, relay):
+    def step(name, prompt, model, effort):
         text, chars, ok = cached_call(state, f"{tid}:{name}", prompt,
-                                      model=model, effort=effort, relay=relay)
+                                      model=model, effort=effort)
         calls.append({"step": name, "model": model, "effort": effort,
                       "prompt_chars": chars, "ok": ok})
         return text, ok
@@ -340,19 +317,19 @@ def run_arms(task, evidence, state, budget_chars):
         return text, ok
 
     ev = evidence[:budget_chars]
-    a, ok_a = step("A", single_prompt(goal, ev), "pro", "medium", "bench-a")
+    a, ok_a = step("A", single_prompt(goal, ev), "pro", "medium")
     arms["A"] = {"text": a, "ok": ok_a}
 
     # C reuses A's identical single call: paying twice for the same
     # prompt+model would be exactly the waste this benchmark measures.
-    c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low", "bench-c")
+    c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low")
     arms["C"] = {"text": c, "ok": ok_a and ok2}
 
     # Send raw evidence slices once (to B-plan) so B-blind matches
     # debate_engine._build_blind_prompt (goal + repo map only) and synthesis
     # does not resend evidence[:4000] already cited by plan + challenge.
-    blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium", "bench-b")
-    plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium", "bench-b")
+    blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium")
+    plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium")
     # Round 11/12: full challenge only on real disagreement. If blind and
     # plan converge in substance, a short recorded note replaces the
     # adversarial call; synthesis still runs. Trigger decision + reasons +
@@ -393,7 +370,7 @@ def judge_task(task, arms, state):
         outputs = [(k, arms[k]["text"]) for k in order]
         prompt = judge_prompt(task["goal"], outputs, task.get("ground_truth", ""))
         raw, chars, ok = cached_call(state, f"{task['id']}:judge{j}", prompt,
-                                     model="fast", effort="low", relay=f"bench-judge{j}",
+                                     model="fast", effort="low",
                                      timeout=60, retries=3)
         parsed = parse_judge(raw, len(outputs)) if ok else None
         if parsed is None:
@@ -433,26 +410,16 @@ def main():
                     help="evidence char cap shared by all arms")
     ap.add_argument("--judge-only", action="store_true",
                     help="re-judge stored arm outputs from --out records")
-    ap.add_argument("--skip-preflight", action="store_true")
     ap.add_argument("--synth-backend", choices=("native", "bridge", "api"), default="native",
                     help="bridge = B synthesis+challenge via Gemini web bridge (round 14)")
-    ap.add_argument("--backend", choices=("native", "relay"), default="native",
-                    help="native = Antigravity flash (default, round 10); relay = legacy web relay")
     args = ap.parse_args()
-    global BACKEND, SYNTH_BACKEND
-    BACKEND = args.backend
+    global SYNTH_BACKEND
     SYNTH_BACKEND = args.synth_backend
 
     out = Path(args.out)
     state = State(str(out) + ".state.json")
     tasks = json.loads(Path(args.tasks).read_text(encoding="utf-8")) if args.tasks else TASKS
     tasks = tasks[args.start: args.start + args.limit]
-
-    if BACKEND == "relay" and not args.skip_preflight and not args.judge_only:
-        ready = getattr(web_relay_client, "relay_ready_for_dispatch", lambda: True)()
-        if not ready:
-            print("preflight: relay not ready; aborting before burning quota", flush=True)
-            return 3
 
     existing = {}
     if out.is_file():

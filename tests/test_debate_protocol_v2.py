@@ -1,6 +1,6 @@
-"""Regression for Debate Protocol v2: fresh chat per debate (relay rotation),
-delta-context prompts for the persistent relay chat, and explicit phase-move
-hints with short-turn budgets."""
+"""Regression for Debate Protocol v2: one-shot stateless providers (every
+turn ships the full prompt; no persistent-chat delta mode), explicit
+phase-move hints with short-turn budgets."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from frostbyte import collab_blackboard as cb
 from frostbyte import debate_engine
-from frostbyte import web_relay_store
 
 
 class PhaseHintTests(unittest.TestCase):
@@ -65,109 +64,31 @@ class PromptModeTests(unittest.TestCase):
             "plan_hash": "ea-v1",
             "plan_open_objections": [],
             "debate_shared_slices": [{"ref": "src/frostbyte/hook.py:1-40", "content": "def a(): ..."}],
-            "debate_relay_gen": 7,
         }
         base.update(over)
         return base
 
     def test_first_turn_is_full_prompt(self) -> None:
-        p = debate_engine.build_debate_prompt(self._board(), "web_relay")
+        p = debate_engine.build_debate_prompt(self._board(), "challenger")
         self.assertIn("fb.debate.turn.v1", p)
         self.assertIn("PHASE=", p)
         self.assertNotIn("DELTA turn", p)
 
-    def test_marker_enables_delta(self) -> None:
+    def test_every_turn_is_full_prompt_no_delta(self) -> None:
+        # Providers are one-shot/stateless: a later turn re-ships the full
+        # packet (goal, phase, schema) instead of a delta against a
+        # persistent chat marker.
         board = self._board(
-            debate_ctx_marker={
-                "gen": 7,
-                "last_ts": "2026-12-16T14:59:00Z",
-                "refs": ["src/frostbyte/hook.py:1-40"],
-            },
             plan_debate_log=[
                 {"role": "reviewer", "stance": "propose", "note": "plan awal", "ts": "2026-12-16T15:00:00Z"},
                 {"role": "helper", "stance": "counter", "note": "objek baru", "ts": "2026-12-16T15:01:00Z"},
             ],
         )
-        p = debate_engine.build_debate_prompt(board, "web_relay")
-        self.assertIn("DELTA turn", p)
-        self.assertIn("helper counter", p)
-        self.assertNotIn("Repo Map (module", p)  # not re-sent
-        self.assertNotIn("src/frostbyte/hook.py:1-40", p)  # already-delivered slice not repeated
-        self.assertLess(len(p), 1500)
-
-    def test_gen_change_falls_back_to_full(self) -> None:
-        board = self._board(
-            debate_relay_gen=8,
-            debate_ctx_marker={"gen": 7, "last_ts": "2026-12-16T14:59:00Z", "refs": []},
-        )
-        p = debate_engine.build_debate_prompt(board, "web_relay")
-        self.assertNotIn("DELTA turn", p)
-        self.assertIn("PHASE=", p)
-
-    def test_helper_and_main_never_delta(self) -> None:
-        board = self._board(debate_ctx_marker={"gen": 7, "last_ts": "2026-12-16T14:59:00Z", "refs": []})
-        self.assertNotIn("DELTA turn", debate_engine.build_debate_prompt(board, "helper"))
-
-
-class SyncRelayChatTests(unittest.TestCase):
-    class FakeProv:
-        relay_id = "ws_test123"
-        relay_dir = None
-
-    def test_rotates_once_for_new_debate(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cdir = Path(td)
-            sid = "protv2"
-            cb.update_blackboard(sid, {"goal_summary": "g"}, base_dir=cdir)
-            rotations: list[dict] = []
-
-            def fake_rotate(rid, *, summary, reason, base_dir=None, account_id=None):
-                rotations.append({"rid": rid, "reason": reason})
-                return {"generation": 8}
-
-            with patch.object(web_relay_store, "load_relay", return_value={"generation": 7}), patch.object(
-                web_relay_store, "rotate_relay_session", fake_rotate
-            ):
-                board = cb.load_blackboard(sid, base_dir=cdir)
-                board = debate_engine._sync_relay_chat(sid, board, {"web_relay": self.FakeProv()}, base_dir=cdir)
-                self.assertEqual(len(rotations), 1)
-                self.assertEqual(rotations[0]["reason"], "debate_start")
-                self.assertEqual(board.get("debate_relay_gen"), 8)
-                self.assertEqual(board.get("debate_start_gen"), 7)
-                # second call: relay already has a turn -> no re-rotation
-                board["plan_debate_log"] = [{"role": "reviewer", "stance": "propose", "note": "p"}]
-                board = debate_engine._sync_relay_chat(sid, board, {"web_relay": self.FakeProv()}, base_dir=cdir)
-                self.assertEqual(len(rotations), 1)
-
-    def test_gen_change_clears_marker(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cdir = Path(td)
-            sid = "protv2b"
-            cb.update_blackboard(
-                sid,
-                {
-                    "goal_summary": "g",
-                    "debate_relay_gen": 5,
-                    "debate_ctx_marker": {"gen": 5, "last_ts": "x", "refs": []},
-                    "debate_start_gen": 5,
-                    "plan_debate_log": [{"role": "reviewer", "stance": "propose", "note": "p"}],
-                },
-                base_dir=cdir,
-            )
-            with patch.object(web_relay_store, "load_relay", return_value={"generation": 9}):
-                board = cb.load_blackboard(sid, base_dir=cdir)
-                board = debate_engine._sync_relay_chat(sid, board, {"web_relay": self.FakeProv()}, base_dir=cdir)
-                self.assertEqual(board.get("debate_relay_gen"), 9)
-                self.assertEqual(board.get("debate_ctx_marker") or {}, {})
-
-    def test_no_relay_id_noop(self) -> None:
-        class Bare:
-            relay_id = ""
-            relay_dir = None
-
-        board = {"goal_summary": "g"}
-        out = debate_engine._sync_relay_chat("s", board, {"web_relay": Bare()})
-        self.assertIs(out, board)
+        for actor in ("challenger", "helper", "main"):
+            p = debate_engine.build_debate_prompt(board, actor)
+            self.assertIn("fb.debate.turn.v1", p, actor)
+            self.assertIn("PHASE=", p, actor)
+            self.assertNotIn("DELTA turn", p, actor)
 
 
 class HopPromptCompactTests(unittest.TestCase):
@@ -195,20 +116,18 @@ class HopPromptCompactTests(unittest.TestCase):
             )
             prompts: list[str] = []
 
-            class FakeWeb:
-                name = "web_relay"
-                relay_id = ""
-                relay_dir = None
+            class FakeChallenger:
+                name = "challenger"
 
                 def run_turn(self, prompt, *, actor="", packet=None):
                     prompts.append(prompt)
                     if len(prompts) == 1:
                         return DebateTurnResult(
                             ok=True,
-                            provider="web_relay",
+                            provider="native_flash",
                             turn={
                                 "schema": "fb.debate.turn.v1",
-                                "actor": "web_relay",
+                                "actor": "challenger",
                                 "stance": "need_context",
                                 "plan_hash": "",
                                 "summary": "NEEDS_CONTEXT: src/frostbyte/ledger.py:1-10",
@@ -218,10 +137,10 @@ class HopPromptCompactTests(unittest.TestCase):
                         )
                     return DebateTurnResult(
                         ok=True,
-                        provider="web_relay",
+                        provider="native_flash",
                         turn={
                             "schema": "fb.debate.turn.v1",
-                            "actor": "web_relay",
+                            "actor": "challenger",
                             "stance": "propose",
                             "plan_hash": "hop-v1",
                             "summary": "plan",
@@ -232,12 +151,11 @@ class HopPromptCompactTests(unittest.TestCase):
 
             board0 = cb.load_blackboard(sid, base_dir=cdir)
             board0 = debate_engine._maybe_prefetch_goal_context(sid, board0, debate_engine.DebateConfig(), base_dir=cdir)
-            cb.update_blackboard(sid, {"debate_ctx_marker": {}}, base_dir=cdir)
             debate_engine.step_debate(
                 sid,
-                providers={"web_relay": FakeWeb()},
+                providers={"challenger": FakeChallenger()},
                 config=debate_engine.DebateConfig(),
-                actor="web_relay",
+                actor="challenger",
                 base_dir=cdir,
             )
             self.assertGreaterEqual(len(prompts), 2)
@@ -262,16 +180,16 @@ class RoleImpersonationTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("only the executor", r.stderr)
 
-    def test_relay_turns_without_propose_degrade(self) -> None:
+    def test_challenger_turns_without_propose_degrade(self) -> None:
         log = [
             {"role": "reviewer", "stance": "need_context", "note": "hop1"},
             {"role": "reviewer", "stance": "need_context", "note": "hop2"},
             {"role": "reviewer", "stance": "need_context", "note": "hop3"},
             {"role": "reviewer", "stance": "counter", "note": "still no plan"},
         ]
-        self.assertTrue(debate_engine._relay_degraded(log))
+        self.assertTrue(debate_engine._challenger_degraded(log))
         log2 = log[:3] + [{"role": "reviewer", "stance": "propose", "note": "plan"}]
-        self.assertFalse(debate_engine._relay_degraded(log2))
+        self.assertFalse(debate_engine._challenger_degraded(log2))
 
     def test_role_stays_proposer_until_proposal_exists(self) -> None:
         board = {
@@ -281,9 +199,9 @@ class RoleImpersonationTests(unittest.TestCase):
                 {"role": "reviewer", "stance": "need_context", "note": "hop", "ts": "2026-12-16T15:00:00Z"},
             ],
         }
-        p = debate_engine.build_debate_prompt(board, "web_relay")
+        p = debate_engine.build_debate_prompt(board, "challenger")
         self.assertIn("PROPOSER", p)
-        self.assertNotIn("Web Relay CHALLENGER", p)
+        self.assertIn("Challenger PROPOSER", p)
 
 
 class RootAnchoredBranchesTests(unittest.TestCase):
@@ -293,7 +211,7 @@ class RootAnchoredBranchesTests(unittest.TestCase):
             sid = "branch-tree-test"
             turn1 = {
                 "schema": "fb.debate.turn.v1",
-                "actor": "web_relay",
+                "actor": "challenger",
                 "stance": "propose",
                 "plan_hash": "branch-v1",
                 "summary": "Core plan with root-anchored exploration.",
@@ -338,7 +256,7 @@ class RootAnchoredBranchesTests(unittest.TestCase):
             log_txt = cb.format_plan_debate_log(b)
             self.assertIn("branch br-1 <- root [ux] (grafted)", log_txt)
 
-            full_prompt = debate_engine._build_full_debate_prompt(b, "web_relay")
+            full_prompt = debate_engine._build_full_debate_prompt(b, "challenger")
             self.assertIn("branches", full_prompt)
 
     def test_open_threads_alias_and_invalid_status_clamped_to_open(self) -> None:

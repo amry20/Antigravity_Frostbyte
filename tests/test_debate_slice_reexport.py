@@ -1,6 +1,6 @@
 """Regression tests: symbol slice follows Python re-export chains.
 
-Web Relay feedback (epoch-report session): `NEEDS_CONTEXT: mitm_summarizer.py:FrozenPrefixStore`
+Challenger feedback (epoch-report session): `NEEDS_CONTEXT: mitm_summarizer.py:FrozenPrefixStore`
 hit a star-import re-export, the broker returned the module header + a request for an
 explicit range, and one read hop was wasted. The broker now follows re-export chains
 (<= 3 hops, workspace-scoped, cycle-safe) to the definition file.
@@ -109,8 +109,8 @@ class ReexportSliceTests(unittest.TestCase):
 
 
 class PromptGuidanceTests(unittest.TestCase):
-    def test_web_relay_prompt_prefers_explicit_ranges(self) -> None:
-        prompt = debate_engine.build_debate_prompt({"goal_summary": "g"}, "web_relay")
+    def test_challenger_prompt_prefers_explicit_ranges(self) -> None:
+        prompt = debate_engine.build_debate_prompt({"goal_summary": "g"}, "challenger")
         self.assertIn("Prefer explicit path:start-end ranges", prompt)
         self.assertIn("re-export chains", prompt)
 

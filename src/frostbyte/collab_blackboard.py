@@ -1,18 +1,134 @@
-"""Shared Session Blackboard for 3-Tier (Main Model + Helper + Web Relay) collaboration."""
+"""Shared Session Blackboard for 3-Tier (Main Model + Helper + Challenger) collaboration."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from .web_relay_store import file_flock
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+
+# ---------------------------------------------------------------------------
+# Cross-process file lock. This is the canonical home of ``file_flock``
+# (moved here when the web-relay store was removed; other modules import it
+# as ``from .collab_blackboard import file_flock``).
+# ---------------------------------------------------------------------------
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_LOCK_DEPTH_LOCAL = threading.local()
+
+
+def _get_thread_lock(lock_path: Path) -> threading.RLock:
+    resolved = lock_path.resolve()
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[resolved] = lock
+        return lock
+
+
+def _lock_fd(fd: int, timeout_sec: float = 15.0) -> None:
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    delay = 0.01
+    last_err: OSError | None = None
+    if sys.platform != "win32":
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                last_err = exc
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(delay)
+                delay = min(0.15, delay * 1.5)
+        if last_err is not None:
+            raise TimeoutError(f"Timed out waiting for file lock: {last_err}") from last_err
+        return
+    while True:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            last_err = exc
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(delay)
+            delay = min(0.15, delay * 1.5)
+    if last_err is not None:
+        raise TimeoutError(f"Timed out waiting for file lock: {last_err}") from last_err
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform != "win32":
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+@contextmanager
+def file_flock(lock_path: Path, *, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Reentrant intra-process RLock + cross-process exclusive file lock."""
+    resolved = lock_path.resolve()
+    tlock = _get_thread_lock(resolved)
+    depths: dict[Path, int] | None = getattr(_LOCK_DEPTH_LOCAL, "depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_DEPTH_LOCAL.depths = depths
+
+    acquired = tlock.acquire(timeout=max(0.1, float(timeout_sec)))
+    if not acquired:
+        raise TimeoutError(f"Timed out waiting for lock: {resolved}")
+    try:
+        depth = depths.get(resolved, 0)
+        fd: int | None = None
+        if depth == 0:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(resolved), os.O_CREAT | os.O_RDWR, 0o600)
+            if sys.platform != "win32":
+                try:
+                    os.chmod(resolved, 0o600)
+                except OSError:
+                    pass
+            try:
+                _lock_fd(fd, timeout_sec=timeout_sec)
+            except Exception:
+                os.close(fd)
+                raise
+        depths[resolved] = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = depths.get(resolved, 1) - 1
+            if new_depth <= 0:
+                depths.pop(resolved, None)
+            else:
+                depths[resolved] = new_depth
+            if fd is not None:
+                try:
+                    _unlock_fd(fd)
+                finally:
+                    os.close(fd)
+    finally:
+        tlock.release()
 
 SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # A verification "command" (something that can actually be executed), as opposed to
@@ -32,7 +148,7 @@ MAX_RECENT_TURNS = 6
 
 DEBATE_TURN_SCHEMA = "fb.debate.turn.v1"
 DEBATE_MIN_WHAT_IF_RISKS = 5
-DEBATE_ACTORS = frozenset({"main", "web_relay", "helper"})
+DEBATE_ACTORS = frozenset({"main", "challenger", "helper"})
 DEBATE_STANCES = frozenset(
     {"propose", "revise", "accept", "counter", "reject", "need_context", "verify", "abstain"}
 )
@@ -55,8 +171,34 @@ DEBATE_STATUSES = frozenset(
     }
 )
 DEBATE_CLOSED_OBJECTION_STATUSES = frozenset({"resolved", "accepted_risk", "superseded"})
-_ROLE_TO_ACTOR = {"executor": "main", "reviewer": "web_relay", "helper": "helper"}
-_ACTOR_TO_ROLE = {"main": "executor", "web_relay": "reviewer", "helper": "helper"}
+_ROLE_TO_ACTOR = {"executor": "main", "reviewer": "challenger", "helper": "helper"}
+_ACTOR_TO_ROLE = {"main": "executor", "challenger": "reviewer", "helper": "helper"}
+
+# Legacy read-aliases (historical, documented): boards/transcripts written
+# before the web-relay removal (2026-12-20) named the challenger actor
+# "web_relay". These names are only ever READ (mapped onto "challenger" by
+# _migrate_legacy_board / _normalize_debate_actor); nothing emits them.
+_LEGACY_ACTOR_ALIASES = {
+    "web_relay": "challenger",
+    "web_relay_proposer": "challenger",
+    "web_relay_challenger": "challenger",
+    "web_relay_reviser": "challenger",
+    "webrelay": "challenger",
+}
+# Board keys that only existed for the removed relay transport (preflight,
+# persistent-chat generation/delta marker, sidecar session). Dropped on read
+# so a stale degraded/preflight flag can never wedge the challenger.
+_LEGACY_BOARD_KEYS = (
+    "debate_preflight",
+    "debate_relay_degraded",
+    "debate_relay_gen",
+    "debate_relay_fresh_chat",
+    "debate_start_gen",
+    "debate_sidecar_session_id",
+    "debate_gemini_cid",
+    "debate_ctx_marker",
+    "debate_delta_metrics",
+)
 
 
 def quality_mode() -> bool:
@@ -193,7 +335,7 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "debate_turn_index": 0,
         "debate_actor_stance": {},
         "debate_verification": {},
-        # Quality Mode: independent pre-plan read from the relay (anti-anchoring),
+        # Quality Mode: independent pre-plan read from the challenger (anti-anchoring),
         # and the external verifier's real command result (not a model claim).
         "blind_analysis": {},
         "external_verification": {},
@@ -202,12 +344,66 @@ def _empty_board(session_key: str) -> dict[str, Any]:
     }
 
 
+def _migrate_legacy_board(board: dict[str, Any]) -> dict[str, Any]:
+    """Map pre-removal board state onto canonical actor names (in place).
+
+    Renames the legacy challenger actor in per-actor maps, log entries,
+    objections and waiting/author fields, and drops relay-transport keys.
+    Idempotent; a no-op on boards already using canonical names.
+    """
+    if not isinstance(board, dict):
+        return board
+    for key in _LEGACY_BOARD_KEYS:
+        board.pop(key, None)
+    for field in (
+        "debate_actor_stance",
+        "debate_actor_confidence",
+        "debate_unverified_claims",
+        "debate_contract_signoffs",
+    ):
+        m = board.get(field)
+        if isinstance(m, dict):
+            for legacy, canon in _LEGACY_ACTOR_ALIASES.items():
+                if legacy in m:
+                    m.setdefault(canon, m.pop(legacy))
+    for field in ("debate_waiting_for", "plan_author"):
+        v = str(board.get(field) or "").strip().lower()
+        if v in _LEGACY_ACTOR_ALIASES:
+            board[field] = _LEGACY_ACTOR_ALIASES[v]
+    for entry in board.get("plan_debate_log") or []:
+        if isinstance(entry, dict):
+            for field in ("actor", "raised_by", "target_actor", "author"):
+                v = str(entry.get(field) or "").strip().lower()
+                if v in _LEGACY_ACTOR_ALIASES:
+                    entry[field] = _LEGACY_ACTOR_ALIASES[v]
+    for ob in board.get("plan_open_objections") or []:
+        if isinstance(ob, dict):
+            for field in ("raised_by", "target_actor", "resolved_by"):
+                v = str(ob.get(field) or "").strip().lower()
+                if v in _LEGACY_ACTOR_ALIASES:
+                    ob[field] = _LEGACY_ACTOR_ALIASES[v]
+            also = ob.get("also_raised_by")
+            if isinstance(also, list):
+                ob["also_raised_by"] = [
+                    _LEGACY_ACTOR_ALIASES.get(str(x).strip().lower(), x) for x in also
+                ]
+    quorum = board.get("debate_degraded_quorum")
+    if isinstance(quorum, dict):
+        v = str(quorum.get("actor") or "").strip().lower()
+        if v in _LEGACY_ACTOR_ALIASES:
+            quorum["actor"] = _LEGACY_ACTOR_ALIASES[v]
+    pt = board.get("pending_web_task")
+    if isinstance(pt, dict):
+        pt.pop("relay_id", None)
+    return board
+
+
 def _read_json_unlocked(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
-        return data if isinstance(data, dict) else {}
+        return _migrate_legacy_board(data) if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -237,52 +433,17 @@ def _prune_notes(notes: Any, *, now: float) -> list[dict[str, Any]]:
     return kept[-MAX_ADVISORY_NOTES:]
 
 
-def _resolve_sibling_relay_dir(base_dir: Path | str | None = None) -> Path | None:
-    if base_dir is not None:
-        sibling = Path(base_dir).expanduser().resolve().parent / "web_relay"
-        if sibling.is_dir():
-            return sibling
-    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
-        return None
-    if base_dir is not None:
-        return Path(base_dir).expanduser().resolve().parent / "web_relay"
-    return None
-
-
 def _reconcile_pending_web_task(board: dict[str, Any], *, base_dir: Path | str | None = None) -> bool:
-    """Clear stale or already-terminal pending_web_task from an in-memory board dict.
+    """Clear stale pending_web_task from an in-memory board dict.
 
-    Returns True if pending_web_task was cleared.
+    Returns True if pending_web_task was cleared. Staleness is purely
+    TTL-based now that the relay task store is gone.
     """
     pt = board.get("pending_web_task")
     if not isinstance(pt, dict) or pt.get("status") != "running":
         return False
     created = float(pt.get("created_at") or 0.0)
     stale = created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS
-    if not stale:
-        tid = str(pt.get("task_id") or "").strip()
-        if tid and tid != "prespin_pending":
-            try:
-                from . import web_relay_store
-
-                relay_dir = _resolve_sibling_relay_dir(base_dir)
-                t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
-                if isinstance(t_rec, dict):
-                    t_st = str(t_rec.get("status") or "")
-                    if t_st in ("failed", "error", "cancelled", "timed_out"):
-                        stale = True
-                    elif t_st == "completed" and bool(t_rec.get("collab_done", True)):
-                        stale = True
-                    elif t_rec.get("next_task_id"):
-                        next_rec = web_relay_store.load_task(str(t_rec.get("next_task_id") or ""), base_dir=relay_dir)
-                        if isinstance(next_rec, dict):
-                            nt_st = str(next_rec.get("status") or "")
-                            if nt_st in ("failed", "error", "cancelled", "timed_out"):
-                                stale = True
-                            elif nt_st == "completed" and bool(next_rec.get("collab_done", True)) and bool(t_rec.get("collab_done", True)):
-                                stale = True
-            except Exception:
-                pass
     if stale:
         board["pending_web_task"] = {}
         return True
@@ -342,7 +503,9 @@ def update_blackboard(
     now = time.time()
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
-        merged = {**_empty_board(sk), **cur, **updates, "session_key": sk}
+        merged = _migrate_legacy_board(
+            {**_empty_board(sk), **cur, **updates, "session_key": sk}
+        )
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
         merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=now)
@@ -477,7 +640,7 @@ def dissent_grace_sec() -> float:
 
 
 def max_challenge_rounds() -> int:
-    """How many challenger turns (relay/helper) may hold the floor per executor plan."""
+    """How many challenger turns (challenger/helper) may hold the floor per executor plan."""
     raw = os.environ.get("FROSTBYTE_MAX_CHALLENGE_ROUNDS")
     try:
         return max(1, int(raw)) if raw not in (None, "") else 2
@@ -601,12 +764,10 @@ def _actor_out_of_window(board: dict[str, Any], actor: str, *, now: float) -> bo
     """True when a non-executor actor can no longer hold the gate open.
 
     Bounded challenger: it holds while it is answering inside the grace window and
-    inside its challenge budget; silence, repeated provider errors, a degraded
-    relay, or an exhausted budget end the window.
+    inside its challenge budget; silence, repeated provider errors, or an
+    exhausted budget end the window.
     """
-    if actor == "web_relay":
-        if str(board.get("debate_preflight") or "") == "failed" or bool(board.get("debate_relay_degraded")):
-            return True
+    if actor == "challenger":
         if _actor_provider_error_streak(board, "reviewer") >= 2:
             return True
     elif actor == "helper":
@@ -665,7 +826,7 @@ def executor_plan_authorized(board: dict[str, Any], *, now: float | None = None)
     capped = int(board.get("debate_challenge_rounds") or 0) >= max_challenge_rounds()
     if not capped and active_open_objections(board, now=now):
         return False
-    for actor in ("web_relay", "helper"):
+    for actor in ("challenger", "helper"):
         if quality_mode() and actor == "helper":
             # Retrieval-only role: no sign-off, no gate hold. Its claims still block
             # via active_open_objections().
@@ -1070,7 +1231,7 @@ def format_plan_debate_log(
     """Format recent 3-party pre-execution debate turns for shared peer context.
 
     ``compact`` (default) trims the older turns - keeping execution evidence,
-    responses and live branches - because this text is embedded in relay prompts.
+    responses and live branches - because this text is embedded in challenger prompts.
     Pass ``compact=False`` for the human/audit channel (``frostbyte
     plan-debate-log``) so a pulled log is never lossy.
     """
@@ -1218,12 +1379,16 @@ def _debate_str_list(value: Any) -> list[str]:
 
 
 _DEBATE_ACTOR_ALIASES = {
-    "web_relay_proposer": "web_relay",
-    "web_relay_challenger": "web_relay",
-    "web_relay_reviser": "web_relay",
-    "webrelay": "web_relay",
-    "reviewer": "web_relay",
-    "senior_reviewer": "web_relay",
+    # Legacy web-relay names: read-only aliases onto "challenger" (see
+    # _LEGACY_ACTOR_ALIASES); models echoing an old prompt still land on the
+    # canonical actor instead of failing validation.
+    **_LEGACY_ACTOR_ALIASES,
+    "reviewer": "challenger",
+    "senior_reviewer": "challenger",
+    "challenger_proposer": "challenger",
+    "challenger_reviser": "challenger",
+    "architect": "challenger",
+    "adversary": "challenger",
     "executor": "main",
     "main_ide": "main",
     "lead_engineer": "main",
@@ -1235,7 +1400,7 @@ _DEBATE_ACTOR_ALIASES = {
 
 
 def _normalize_debate_actor(raw: Any) -> str:
-    """Map role-echo aliases (e.g. 'web_relay_proposer', 'reviewer') to canonical actors."""
+    """Map role-echo/legacy aliases (e.g. 'reviewer', 'architect') to canonical actors."""
     a = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     return _DEBATE_ACTOR_ALIASES.get(a, a)
 
@@ -1749,7 +1914,7 @@ def debate_needs_challenge(board: dict[str, Any]) -> bool:
         return False
     if int(board.get("debate_challenge_rounds") or 0) >= max_challenge_rounds():
         return False
-    for role, actor in (("helper", "helper"), ("reviewer", "web_relay")):
+    for role, actor in (("helper", "helper"), ("reviewer", "challenger")):
         if _effective_plan_vote(board, role) == "agree":
             continue
         if _actor_dissent_answered(board, actor):
@@ -1911,7 +2076,7 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
     waived: set[str] = set()
     if plan_author(board) == "main":
         _now = time.time()
-        for _a in ("helper", "web_relay"):
+        for _a in ("helper", "challenger"):
             # Out of its window, or its dissent was already answered: either way a
             # challenger's low confidence must not re-freeze the executor's plan.
             if _actor_out_of_window(board, _a, now=_now) or _actor_dissent_answered(board, _a):
@@ -1919,7 +2084,7 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
     if quality_mode():
         # Helper is retrieval-only in Quality Mode: its confidence is not a verdict.
         waived.add("helper")
-    for actor in ("helper", "web_relay", "main"):
+    for actor in ("helper", "challenger", "main"):
         if actor in waived:
             continue
         try:
@@ -1951,7 +2116,7 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
             if "outline only" in str(sl.get("content") or "").lower():
                 continue
             shared_files.add(ref.split(":")[0].strip())
-    for actor in ("helper", "web_relay", "main"):
+    for actor in ("helper", "challenger", "main"):
         if actor in waived:
             continue
         claims = unv.get(actor)
@@ -1986,7 +2151,7 @@ def _actor_provider_error_streak(board: dict[str, Any], role: str) -> int:
 def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
     """2-of-3 quorum escape for one actor stuck in repeated provider errors.
 
-    Strict conditions: the unavailable actor is helper or web_relay (Main's
+    Strict conditions: the unavailable actor is helper or challenger (Main's
     accept is always required for the write-lock); Main AND the remaining
     provider both hold agree votes with confidence >= threshold; the remaining
     provider carries no unverified claims; grounded ratio >= threshold.
@@ -2012,23 +2177,20 @@ def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
             return False
         return True
 
-    provider_roles = (("helper", "helper"), ("reviewer", "web_relay"))
+    provider_roles = (("helper", "helper"), ("reviewer", "challenger"))
     for role, actor in provider_roles:
         stuck = _actor_provider_error_streak(board, role) >= 2
-        if role == "reviewer" and (
-            str(board.get("debate_preflight") or "") == "failed"
-            or bool(board.get("debate_relay_degraded"))
-            or str(board.get("debate_status") or "") in ("budget_exhausted", "fused")
+        if role == "reviewer" and str(board.get("debate_status") or "") in (
+            "budget_exhausted",
+            "fused",
         ):
-            # u22: preflight failure / relay degradation means the reviewer is
-            # unreachable BEFORE any abstain entry exists - the quorum must see it.
-            # u23: a terminal budget/fuse status means the relay can no longer
-            # produce ANY reviewer turn - waiting for its vote/sign-off forever
-            # deadlocks the write-lock (Main keeps getting denied with no way
-            # out). The strict 2-of-3 quorum (helper+main both agree, high
-            # confidence, fully grounded, no open objection) releases the gate
-            # instead of hanging. This never weakens a quality gate: it only
-            # forgives the actor that is provably unable to speak again.
+            # u23: a terminal budget/fuse status means the challenger can no
+            # longer produce ANY reviewer turn - waiting for its vote/sign-off
+            # forever deadlocks the write-lock (Main keeps getting denied with
+            # no way out). The strict 2-of-3 quorum (helper+main both agree,
+            # high confidence, fully grounded, no open objection) releases the
+            # gate instead of hanging. This never weakens a quality gate: it
+            # only forgives the actor that is provably unable to speak again.
             stuck = True
         if not stuck:
             continue
@@ -2037,11 +2199,11 @@ def _degraded_quorum_check(board: dict[str, Any]) -> dict[str, Any] | None:
             other_claims = unv.get(other_actor) or []
             if isinstance(other_claims, list) and any(str(c).strip() for c in other_claims):
                 continue
-            return {"actor": actor, "reason": "provider_error_streak" if _actor_provider_error_streak(board, role) >= 2 else "relay_unreachable"}
+            return {"actor": actor, "reason": "provider_error_streak" if _actor_provider_error_streak(board, role) >= 2 else "provider_unreachable"}
     return None
 
 
-_ROLE_TO_ACTOR = {"reviewer": "web_relay", "helper": "helper", "executor": "main"}
+_ROLE_TO_ACTOR = {"reviewer": "challenger", "helper": "helper", "executor": "main"}
 
 
 def _effective_plan_vote(board: dict[str, Any], role: str) -> str:
@@ -2089,7 +2251,7 @@ def sync_plan_votes_from_stances(
         stances = b.get("debate_actor_stance") if isinstance(b.get("debate_actor_stance"), dict) else {}
         author = plan_author(b)
         changed = False
-        for role, actor in (("reviewer", "web_relay"), ("helper", "helper"), ("executor", "main")):
+        for role, actor in (("reviewer", "challenger"), ("helper", "helper"), ("executor", "main")):
             cur = str(b.get(f"{role}_plan_vote") or "").strip().lower()
             if cur and cur != "pending":
                 continue
@@ -2123,7 +2285,7 @@ def _require_challenge() -> bool:
     """Adversarial-depth enforcement is a production behavior change: require at
     least one objection before a debate can converge. Env FROSTBYTE_DEBATE_REQUIRE_CHALLENGE
     toggles it; under pytest it defaults OFF so existing reducer tests keep the
-    prior contract (same opt-out pattern as _relay_transport_mode)."""
+    prior contract (pytest opt-out pattern)."""
     raw = os.environ.get("FROSTBYTE_DEBATE_REQUIRE_CHALLENGE")
     if raw is not None:
         return raw.strip().lower() not in ("", "0", "false", "off", "no")
@@ -2181,14 +2343,14 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     # Contract pinning: every actor must have confirmed every pinned contract
     # item before convergence is legal. Checked before vote-pending so the most
     # actionable reason surfaces (sign-offs are collected via accept turns).
-    # u22: a degraded/unreachable relay may be WAIVED - but only through the
+    # u22: a degraded/unreachable challenger may be WAIVED - but only through the
     # strict 2-of-3 quorum, never through silence alone.
     quorum_pre = _degraded_quorum_check(board)
     waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
     if authorized:
         waived |= {
             a
-            for a in ("helper", "web_relay")
+            for a in ("helper", "challenger")
             if _actor_out_of_window(board, a, now=time.time())
         }
     contract = [
@@ -2196,7 +2358,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     ]
     if contract:
         signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
-        for a in ("helper", "web_relay", "main"):
+        for a in ("helper", "challenger", "main"):
             if a in waived or (quality_mode() and a == "helper"):
                 continue
             confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
@@ -2206,7 +2368,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         remaining_agree = all(
             _effective_plan_vote(board, r) == "agree" for r in ("helper", "executor")
         )
-        if not (quorum_pre and waived == {"web_relay"} and remaining_agree):
+        if not (quorum_pre and waived == {"challenger"} and remaining_agree):
             return "votes_pending"
         board["debate_degraded_quorum"] = quorum_pre
     if authorized:
@@ -2218,7 +2380,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
         }
     # Adversarial-depth gate (production): a plan nobody objected to is a rubber
     # stamp, not a debate. Require >=1 objection raised (the open-blocker check above
-    # guarantees it was resolved) before converging. This applies even when the relay
+    # guarantees it was resolved) before converging. This applies even when the challenger
     # is degraded/waived - helper and main are local and can always raise the objection.
     # For an executor-authored plan whose challenge window has CLOSED, the adversarial
     # opportunity already lapsed by design: the challenge/evolution gates must not
@@ -2327,12 +2489,12 @@ def record_debate_turn(
         b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
         if (
             quality_mode()
-            and actor == "web_relay"
+            and actor == "challenger"
             and norm.get("stance") == "verify"
             and not b.get("blind_analysis")
             and not b.get("plan_author")
         ):
-            # First relay turn of a QM session: an independent read taken BEFORE the
+            # First challenger turn of a QM session: an independent read taken BEFORE the
             # executor's plan exists. Stored for divergence, never used as a vote.
             b["blind_analysis"] = {
                 "analysis": str(norm.get("analysis") or "")[:4000],
@@ -2755,7 +2917,7 @@ def record_debate_turn(
             b["plan_approved_hash"] = str(b.get("plan_hash") or "")
         elif stance in ("counter", "reject"):
             b["debate_status"] = "running"
-            b["debate_waiting_for"] = "web_relay" if actor != "web_relay" else "helper"
+            b["debate_waiting_for"] = "challenger" if actor != "challenger" else "helper"
         elif stance == "accept" or str(b.get("debate_status") or "") in DEBATE_QUALITY_GATE_REASONS:
             # Keep (or refresh) the hold reason while the gate is unmet — a later
             # abstain/need_context turn must NOT downgrade it to "running", which
@@ -2808,6 +2970,49 @@ def load_debate_transcript(session_key: str, *, base_dir: Path | str | None = No
     return turns[-max(1, int(limit)):]
 
 
+def estimate_delta_turn_chars(
+    board: dict[str, Any] | None, turns: list[dict[str, Any]] | None = None
+) -> int:
+    """Estimate chars a follow-up (delta) turn re-reads as recent debate log.
+
+    Board ``plan_debate_log`` is the primary source. When it is absent (older
+    boards, transcript-only sessions) fall back to rendering the transcript
+    turns in the same compact log shape instead of reporting a false zero.
+    """
+    if isinstance(board, dict):
+        try:
+            chars = len(format_plan_debate_log(board, max_entries=6))
+        except Exception:
+            chars = 0
+        if chars > 0:
+            return chars
+    mapped: list[dict[str, Any]] = []
+    for t in turns or []:
+        if not isinstance(t, dict):
+            continue
+        mapped.append(
+            {
+                "round": t.get("round") or 0,
+                "role": t.get("role") or t.get("actor") or "?",
+                "vote": t.get("vote") or t.get("stance") or "pending",
+                "note": t.get("note") or t.get("summary") or "",
+                "plan_hash": t.get("plan_hash") or "",
+                "reasoning": t.get("reasoning") or [],
+                "evidence": t.get("evidence") or [],
+                "what_if_risks": t.get("what_if_risks") or [],
+                "proposed_changes": t.get("proposed_changes") or [],
+                "responses": t.get("responses") or [],
+                "branches": t.get("branches") or [],
+            }
+        )
+    if not mapped:
+        return 0
+    try:
+        return len(format_plan_debate_log({"plan_debate_log": mapped}, max_entries=6))
+    except Exception:
+        return 0
+
+
 def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> str:
     """Compact crystallized decision for the Main IDE — replaces the full packet push.
 
@@ -2842,7 +3047,11 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
     if exec_plan:
         # The executor's own plan is the plan of record: render it verbatim
         # (its reasoning, not a remote thumbnail) so the writer keeps its thinking.
-        lines.append(f"Plan of record: authored by Main IDE (executor), plan_hash={str(exec_plan.get('plan_hash') or board.get('plan_hash') or 'n/a')}")
+        _exec_ph = _normalize_plan_hash(exec_plan.get("plan_hash") or board.get("plan_hash"))
+        lines.append(
+            "Plan of record: authored by Main IDE (executor)"
+            + (f", plan_hash={_exec_ph}" if _exec_ph else "")
+        )
         exec_note_text = " ".join(str(exec_plan.get("note") or exec_plan.get("summary") or "").split())
         exec_plan_slot = len(lines)
         note_lower = exec_note_text.lower()
@@ -2931,7 +3140,7 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
         _btxt = " ".join(str(blind.get("summary") or blind.get("analysis") or "").split())[:160]
         _brisk = (blind.get("risks") or [""])[0]
         lines.append(
-            "Blind pre-analysis (relay, before your plan): "
+            "Blind pre-analysis (challenger, before your plan): "
             + _btxt
             + (f" | top risk: {str(_brisk)[:80]}" if _brisk else "")
         )
@@ -2971,14 +3180,15 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
             lines.append(f"OPEN objections to answer: {', '.join(blocking)}")
         if lapsed:
             lines.append(f"Recorded dissent (window closed, advisory only): {', '.join(lapsed)}")
-    ph = str(board.get("plan_hash") or "")
+    ph = _normalize_plan_hash(board.get("plan_hash"))
     hv = str(board.get("helper_plan_vote") or "pending")
     rv = str(board.get("reviewer_plan_vote") or "pending")
     ev = str(board.get("executor_plan_vote") or "pending")
     rounds = int(board.get("debate_challenge_rounds") or 0)
     lines.append(
-        f"Votes: helper={hv} reviewer={rv} executor={ev} plan_hash={ph or 'n/a'} "
-        f"(challenge rounds {rounds}/{max_challenge_rounds()})"
+        f"Votes: helper={hv} reviewer={rv} executor={ev}"
+        + (f" plan_hash={ph}" if ph else "")
+        + f" (challenge rounds {rounds}/{max_challenge_rounds()})"
     )
     if exec_plan and (hv != "agree" or rv != "agree"):
         lines.append(
@@ -3019,12 +3229,15 @@ def format_debate_packet(board: dict[str, Any], *, compact: bool = False) -> str
     if not isinstance(board, dict):
         return ""
     lines: list[str] = []
-    ph = str(board.get("plan_hash") or "")
+    ph = _normalize_plan_hash(board.get("plan_hash"))
     status = str(board.get("debate_status") or "idle")
     waiting = str(board.get("debate_waiting_for") or "")
     # Keep header + static goal/contract/verification in a byte-stable prefix;
     # mutable counters (status, waiting_for, signoffs, votes, budget) live in the suffix.
-    lines.append(f"[FrostByte Debate Packet | plan_hash={ph or 'n/a'}]")
+    # Never render a placeholder hash: models copy "n/a" into their turn's
+    # plan_hash despite the schema instruction. Omit the field until a real
+    # plan of record exists.
+    lines.append(f"[FrostByte Debate Packet | plan_hash={ph}]" if ph else "[FrostByte Debate Packet]")
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     if goal:
         lines.append(f"Goal: {goal}")
@@ -3118,7 +3331,7 @@ def format_debate_packet(board: dict[str, Any], *, compact: bool = False) -> str
                                 active_files.add(nf)
                     break
 
-# Slice budget: the relay only needs the bodies it is arguing about. Emit at
+# Slice budget: the challenger only needs the bodies it is arguing about. Emit at
             # most 2 ACTIVE slices (referenced by objections/plan) with content; every
             # other slice is a handle it can re-request. This is the difference between
             # a 2.6k packet and a ~1k one, without losing the shared-slice map.
@@ -3135,7 +3348,7 @@ def format_debate_packet(board: dict[str, Any], *, compact: bool = False) -> str
                     active_bodies += 1
                     lines.append(f"--- {ref}\n{content[:600]}")
                 elif not active_files and idx == last_idx and not fallback_done:
-                    # Nothing is under discussion: keep ONE recent body so the relay
+                    # Nothing is under discussion: keep ONE recent body so the challenger
                     # still has ground truth without paying for the whole history.
                     fallback_done = True
                     lines.append(f"--- {ref}\n{content[:600]}")
@@ -3182,7 +3395,6 @@ def set_pending_web_task(
     task_id: str,
     purpose: str = "qa",
     model: str = "auto",
-    relay_id: str = "",
     prompt_preview: str = "",
     hops_used: int = 0,
     max_hops: int = 5,
@@ -3191,25 +3403,10 @@ def set_pending_web_task(
 ) -> dict[str, Any]:
     tid = str(task_id or "").strip()
     st = str(status or "running").strip()
-    if st == "running" and tid and tid != "prespin_pending":
-        try:
-            from . import web_relay_store
-
-            relay_dir = _resolve_sibling_relay_dir(base_dir)
-            t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
-            if isinstance(t_rec, dict):
-                t_st = str(t_rec.get("status") or "")
-                if t_st in ("failed", "error", "cancelled", "timed_out") or (
-                    t_st == "completed" and bool(t_rec.get("collab_done", True))
-                ):
-                    return clear_pending_web_task(session_key, task_id=tid, base_dir=base_dir)
-        except Exception:
-            pass
     pending = {
         "task_id": tid,
         "purpose": str(purpose or "qa").strip(),
         "model": str(model or "auto").strip(),
-        "relay_id": str(relay_id or "").strip(),
         "prompt_preview": " ".join(str(prompt_preview or "").split())[:160],
         "hops_used": max(0, int(hops_used)),
         "max_hops": max(1, int(max_hops)),
@@ -3281,7 +3478,7 @@ def pop_last_audit_plan(
     now: float | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Return and mark consumed an unexpired audit/fix plan handed off from Web Relay."""
+    """Return and mark consumed an unexpired audit/fix plan handed off from the challenger."""
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
     if not bpath.is_file():
@@ -3330,7 +3527,7 @@ def add_advisory_note(
     now = time.time()
     note = {
         "id": f"adv_{uuid.uuid4().hex[:10]}",
-        "source": str(source or "web_relay")[:32],
+        "source": str(source or "challenger")[:32],
         "purpose": str(purpose or "consult")[:32],
         "model": str(model or "")[:48],
         "task_id": str(task_id or "")[:32],

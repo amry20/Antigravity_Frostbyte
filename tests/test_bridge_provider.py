@@ -61,7 +61,7 @@ def test_bridge_provider_falls_back_to_native(monkeypatch):
         return dp.DebateTurnResult(ok=True, provider="native_flash", turn={"actor": actor})
 
     monkeypatch.setattr(dp.NativeFlashDebateProvider, "run_turn", fake_native)
-    res = dp.BridgeDebateProvider(opener=opener).run_turn("p", actor="web_relay")
+    res = dp.BridgeDebateProvider(opener=opener).run_turn("p", actor="challenger")
     assert res.ok and called["prompt"] == "p"
     assert res.session_meta["fallback"] is True
     assert res.session_meta["transport"] == "native_flash"

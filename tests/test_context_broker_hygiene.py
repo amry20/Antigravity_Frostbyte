@@ -1,7 +1,7 @@
 """Regression tests: context-request extraction hygiene and untracked-file
 inclusion in the git diff context packet.
 
-Web Relay feedback (epoch-report session):
+Challenger feedback (epoch-report session):
 1. The broker fed the whole need_context payload (summary + narrative reasoning)
    into the hint extractor, producing false "requested target(s) not yet
    delivered: Perlu, membaca, bagaimana, state, MITM..." warnings and wasted
@@ -71,7 +71,7 @@ class _CapturingProvider:
 class ContextExtractionTests(unittest.TestCase):
     def test_paths_only_from_summary(self) -> None:
         turn = _turn(
-            "web_relay",
+            "challenger",
             "need_context",
             summary="NEEDS_CONTEXT: src/frostbyte/cli.py:244-260",
             reasoning=[
@@ -84,7 +84,7 @@ class ContextExtractionTests(unittest.TestCase):
 
     def test_falls_back_to_reasoning(self) -> None:
         turn = _turn(
-            "web_relay",
+            "challenger",
             "need_context",
             summary="butuh baca file",
             reasoning=["Lihat src/frostbyte/mitm_summarizer.py:FrozenPrefixStore ya"],
@@ -93,11 +93,11 @@ class ContextExtractionTests(unittest.TestCase):
         self.assertIn("mitm_summarizer.py:FrozenPrefixStore", out)
 
     def test_prose_only_returns_empty(self) -> None:
-        turn = _turn("web_relay", "need_context", summary="NEEDS_CONTEXT: bagaimana state MITM epoch/kompaksi")
+        turn = _turn("challenger", "need_context", summary="NEEDS_CONTEXT: bagaimana state MITM epoch/kompaksi")
         self.assertEqual(debate_engine._extract_context_requests(turn), "")
 
     def test_trailing_punctuation_stripped(self) -> None:
-        turn = _turn("web_relay", "need_context", summary="baca src/a.py:1-5, lalu src/b.json.")
+        turn = _turn("challenger", "need_context", summary="baca src/a.py:1-5, lalu src/b.json.")
         out = debate_engine._extract_context_requests(turn)
         self.assertIn("src/a.py:1-5", out)
         self.assertIn("src/b.json", out)
@@ -105,7 +105,7 @@ class ContextExtractionTests(unittest.TestCase):
 
     def test_caps_at_six(self) -> None:
         paths = "\n".join(f"NEEDS_CONTEXT: f{i}.py:1-2" for i in range(9))
-        turn = _turn("web_relay", "need_context", summary=paths)
+        turn = _turn("challenger", "need_context", summary=paths)
         out = debate_engine._extract_context_requests(turn)
         self.assertEqual(len(out.splitlines()), 6)
 
@@ -124,7 +124,7 @@ class BrokerHygieneIntegrationTests(unittest.TestCase):
             {"goal_summary": "test goal", "workspace_cwd": str(self.ws)},
             base_dir=self.cdir,
         )
-        # Flow inversion: the executor authors the plan first; relay turns are challenger turns.
+        # Flow inversion: the executor authors the plan first; reviewer turns are challenger turns.
         cb.record_plan_vote(
             self.sid,
             executor_vote="agree",
@@ -143,15 +143,15 @@ class BrokerHygieneIntegrationTests(unittest.TestCase):
         prov = _CapturingProvider(
             [
                 _turn(
-                    "web_relay",
+                    "challenger",
                     "need_context",
                     summary="NEEDS_CONTEXT: a.py:1-10",
                     reasoning=["Perlu membaca bagaimana state MITM dan epoch/kompaksi", "Executor"],
                 ),
-                _turn("web_relay", "propose"),
+                _turn("challenger", "propose"),
             ]
         )
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 2)
         self.assertIn("L1: line0", prov.prompts[1])
         self.assertNotIn("not yet delivered", prov.prompts[1])
@@ -161,11 +161,11 @@ class BrokerHygieneIntegrationTests(unittest.TestCase):
 
     def test_prose_only_request_breaks_without_extra_call(self) -> None:
         prov = _CapturingProvider(
-            [_turn("web_relay", "need_context", summary="NEEDS_CONTEXT: bagaimana state MITM epoch/kompaksi")]
+            [_turn("challenger", "need_context", summary="NEEDS_CONTEXT: bagaimana state MITM epoch/kompaksi")]
         )
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 1)
-        self.assertEqual(board.get("debate_actor_stance", {}).get("web_relay"), "need_context")
+        self.assertEqual(board.get("debate_actor_stance", {}).get("challenger"), "need_context")
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
 
 

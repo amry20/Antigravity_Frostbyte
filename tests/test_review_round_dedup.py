@@ -3,7 +3,7 @@
 Covers the uji 9 findings:
 1. `try_claim_post_fix_review` checked `review_round >= 2` but never incremented it,
    so the two-round cap was dead (review_round stayed 0 after 4 review tasks).
-2. Web Relay and Helper raised the identical blocker claim and got two board entries
+2. Challenger and Helper raised the identical blocker claim and got two board entries
    (obj-001 == obj-002), double-counting open objections and diluting responses.
 """
 
@@ -131,7 +131,7 @@ class ObjectionContentDedupTests(unittest.TestCase):
     def test_identical_claim_from_other_actor_merges(self) -> None:
         cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "counter", objections=[_obj("blocker", CLAIM_X)]),
+            _turn("challenger", "counter", objections=[_obj("blocker", CLAIM_X)]),
             base_dir=self.cdir,
         )
         self.assertEqual(len(self._obs()), 1, "first claim must be recorded")
@@ -151,7 +151,7 @@ class ObjectionContentDedupTests(unittest.TestCase):
     def test_different_claim_gets_its_own_entry(self) -> None:
         cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "counter", objections=[_obj("blocker", CLAIM_X)]),
+            _turn("challenger", "counter", objections=[_obj("blocker", CLAIM_X)]),
             base_dir=self.cdir,
         )
         cb.record_debate_turn(
@@ -171,7 +171,7 @@ class ObjectionContentDedupTests(unittest.TestCase):
         )
         cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "counter", objections=[_obj("blocker", CLAIM_Y)]),
+            _turn("challenger", "counter", objections=[_obj("blocker", CLAIM_Y)]),
             base_dir=self.cdir,
         )
         obs = self._obs()
@@ -181,13 +181,13 @@ class ObjectionContentDedupTests(unittest.TestCase):
     def test_resolved_claim_raised_again_stays_new(self) -> None:
         cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "counter", objections=[_obj("blocker", CLAIM_X)]),
+            _turn("challenger", "counter", objections=[_obj("blocker", CLAIM_X)]),
             base_dir=self.cdir,
         )
         oid = self._obs()[0]["id"]
         cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "revise", responses=[{"objection_id": oid, "disposition": "resolved", "rationale": "done"}]),
+            _turn("challenger", "revise", responses=[{"objection_id": oid, "disposition": "resolved", "rationale": "done"}]),
             base_dir=self.cdir,
         )
         self.assertEqual(self._obs()[0]["status"], "resolved")

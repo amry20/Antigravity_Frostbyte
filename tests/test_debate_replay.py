@@ -57,7 +57,7 @@ def _converged_transcript() -> list[dict]:
     ev = [{"kind": "file", "ref": "src/frostbyte/collab_blackboard.py:1707", "claim": "reducer", "verified": True}]
     return [
         _turn(
-            actor="web_relay",
+            actor="challenger",
             stance="propose",
             plan_hash="n/a",
             summary="Initial sketch for src/a.py",
@@ -84,7 +84,7 @@ def _converged_transcript() -> list[dict]:
             ],
         ),
         _turn(
-            actor="web_relay",
+            actor="challenger",
             stance="revise",
             plan_hash="TBD",
             summary="Add empty-input guard to src/a.py",
@@ -142,9 +142,9 @@ def test_golden_signature_and_determinism(tmp_path: Path) -> None:
 
     # Verify ordered turn-by-turn arc signature.
     expected_arc = [
-        ("web_relay", "propose", 0, 0, False, "main_not_accepted"),
+        ("challenger", "propose", 0, 0, False, "main_not_accepted"),
         ("helper", "counter", 1, 0, False, "open_objections"),
-        ("web_relay", "revise", 0, 1, True, "main_not_accepted"),
+        ("challenger", "revise", 0, 1, True, "main_not_accepted"),
         ("helper", "accept", 0, 0, False, "main_not_accepted"),
         ("main", "accept", 0, 0, False, "converged"),
     ]
@@ -209,7 +209,7 @@ def test_divergence_detection_all_classes(monkeypatch) -> None:
             ],
         ),
         _turn(
-            actor="web_relay",
+            actor="challenger",
             stance="revise",
             plan_hash="",
             summary="Add failure logging",

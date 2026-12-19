@@ -1,6 +1,6 @@
-"""Regression tests: local context broker for web_relay need_context turns.
+"""Regression tests: local context broker for challenger need_context turns.
 
-Web Relay feedback (post ledger-report session): the remote Reviewer cannot read
+Challenger feedback (post ledger-report session): the remote Reviewer cannot read
 local files, so blockers demanding file verification looped in partially_resolved
 revise rounds. The broker fulfills stance='need_context' requests with bounded,
 secret-redacted workspace slices inside the same debate step, under a per-debate
@@ -49,7 +49,7 @@ def _turn(actor: str, stance: str, **kw) -> dict:
 
 
 def _need(req: str) -> dict:
-    return _turn("web_relay", "need_context", summary=req, reasoning=[req], what_if_risks=[], proposed_changes=[], verification={})
+    return _turn("challenger", "need_context", summary=req, reasoning=[req], what_if_risks=[], proposed_changes=[], verification={})
 
 
 class _CapturingProvider:
@@ -81,7 +81,7 @@ class BrokerTestBase(unittest.TestCase):
             base_dir=self.cdir,
         )
         # Flow inversion: the executor authors the plan of record first, then remote
-        # actors run as challengers (these tests exercise the relay's broker turns).
+        # actors run as challengers (these tests exercise the challenger's broker turns).
         cb.record_plan_vote(
             self.sid,
             executor_vote="agree",
@@ -107,8 +107,8 @@ class BrokerTestBase(unittest.TestCase):
 
 class BrokerFulfillmentTests(BrokerTestBase):
     def test_need_context_fulfilled_then_final_turn_recorded(self) -> None:
-        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-10"), _turn("web_relay", "propose")])
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-10"), _turn("challenger", "propose")])
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 2)
         self.assertIn("Local Context Broker", prov.prompts[1])
         self.assertIn("L1: line0", prov.prompts[1])
@@ -120,13 +120,13 @@ class BrokerFulfillmentTests(BrokerTestBase):
         # A challenger proposal must NOT hijack the executor's plan of record.
         self.assertEqual(board.get("plan_hash"), "seed-plan")
 
-    def test_secrets_redacted_before_relay(self) -> None:
+    def test_secrets_redacted_before_challenger(self) -> None:
         (self.ws / "a.py").write_text(
             "API_KEY=sk-supersecretvalue123456\n" + "\n".join(f"line{i}" for i in range(10)),
             encoding="utf-8",
         )
-        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-5"), _turn("web_relay", "propose")])
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-5"), _turn("challenger", "propose")])
+        debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 2)
         self.assertNotIn("sk-supersecretvalue123456", prov.prompts[1])
         self.assertIn("[REDACTED", prov.prompts[1])
@@ -134,11 +134,11 @@ class BrokerFulfillmentTests(BrokerTestBase):
     def test_outside_workspace_request_not_fulfilled(self) -> None:
         outside = self.base / "outside.py"
         outside.write_text("secret-outside\n", encoding="utf-8")
-        prov = _CapturingProvider([_need("NEEDS_CONTEXT: ../outside.py:1-5"), _turn("web_relay", "propose")])
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: ../outside.py:1-5"), _turn("challenger", "propose")])
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 1)
         self.assertNotIn("secret-outside", prov.prompts[0])
-        self.assertEqual(board.get("debate_actor_stance", {}).get("web_relay"), "need_context")
+        self.assertEqual(board.get("debate_actor_stance", {}).get("challenger"), "need_context")
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
 
 
@@ -149,10 +149,10 @@ class BrokerBudgetTests(BrokerTestBase):
             {"debate_context_budget": {"chars_used": 24000, "slices_used": 0}},
             base_dir=self.cdir,
         )
-        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-10"), _turn("web_relay", "propose")])
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-10"), _turn("challenger", "propose")])
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 1)
-        self.assertEqual(board.get("debate_actor_stance", {}).get("web_relay"), "need_context")
+        self.assertEqual(board.get("debate_actor_stance", {}).get("challenger"), "need_context")
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
 
     def test_exhausted_slice_budget_routes_to_helper(self) -> None:
@@ -162,7 +162,7 @@ class BrokerBudgetTests(BrokerTestBase):
             base_dir=self.cdir,
         )
         prov = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-10")])
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         self.assertEqual(prov.calls, 1)
 
     def test_hop_cap_stops_endless_requests(self) -> None:
@@ -175,9 +175,9 @@ class BrokerBudgetTests(BrokerTestBase):
             ]
         )
         cfg = debate_engine.DebateConfig(context_max_hops=2)
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, config=cfg, base_dir=self.cdir)
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, config=cfg, base_dir=self.cdir)
         self.assertEqual(prov.calls, 3)  # initial + 2 hops
-        self.assertEqual(board.get("debate_actor_stance", {}).get("web_relay"), "need_context")
+        self.assertEqual(board.get("debate_actor_stance", {}).get("challenger"), "need_context")
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
 
     def test_duplicate_request_not_refetched(self) -> None:
@@ -185,10 +185,10 @@ class BrokerBudgetTests(BrokerTestBase):
             [
                 _need("NEEDS_CONTEXT: a.py:1-5"),
                 _need("NEEDS_CONTEXT: a.py:1-5"),
-                _turn("web_relay", "propose"),
+                _turn("challenger", "propose"),
             ]
         )
-        debate_engine.step_debate(self.sid, providers={"web_relay": prov}, base_dir=self.cdir)
+        debate_engine.step_debate(self.sid, providers={"challenger": prov}, base_dir=self.cdir)
         # Second identical request is deduped by seen_ctx -> broker stops, final
         # need_context recorded; no infinite ping-pong.
         self.assertEqual(prov.calls, 2)
@@ -204,20 +204,20 @@ class BrokerBudgetTests(BrokerTestBase):
             base_dir=self.cdir,
         )
         cfg = debate_engine.DebateConfig(context_max_chars=1200, context_max_slices=6, context_max_hops=3)
-        prov = _CapturingProvider([_need("NEEDS_CONTEXT: big.py:1-50"), _turn("web_relay", "propose")])
-        board = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, config=cfg, base_dir=self.cdir)
+        prov = _CapturingProvider([_need("NEEDS_CONTEXT: big.py:1-50"), _turn("challenger", "propose")])
+        board = debate_engine.step_debate(self.sid, providers={"challenger": prov}, config=cfg, base_dir=self.cdir)
         budget = board.get("debate_context_budget") or {}
         self.assertLessEqual(int(budget.get("chars_used") or 0), 1200)
         self.assertEqual(prov.calls, 2)
 
     def test_cross_turn_subrange_dedup_preserves_shared_grounding(self) -> None:
-        prov1 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-20"), _turn("web_relay", "propose")])
-        board1 = debate_engine.step_debate(self.sid, providers={"web_relay": prov1}, base_dir=self.cdir)
+        prov1 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:1-20"), _turn("challenger", "propose")])
+        board1 = debate_engine.step_debate(self.sid, providers={"challenger": prov1}, base_dir=self.cdir)
         self.assertEqual(prov1.calls, 2)
         self.assertTrue(board1.get("debate_shared_slices"))
         # Next step_debate call requesting a sub-range a.py:5-15 must not refetch.
-        prov2 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:5-15"), _turn("web_relay", "accept")])
-        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov2}, base_dir=self.cdir)
+        prov2 = _CapturingProvider([_need("NEEDS_CONTEXT: a.py:5-15"), _turn("challenger", "accept")])
+        board2 = debate_engine.step_debate(self.sid, providers={"challenger": prov2}, base_dir=self.cdir)
         self.assertEqual(prov2.calls, 1)
         refs = [s.get("ref") for s in (board2.get("debate_shared_slices") or []) if isinstance(s, dict)]
         self.assertIn("a.py:1-20", refs)
@@ -232,7 +232,7 @@ class SchedulerAndPromptTests(BrokerTestBase):
                 {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "p"},
                 {"role": "reviewer", "stance": "need_context", "vote": "agree", "note": "NEEDS_CONTEXT: a.py:1-5"},
             ],
-            "debate_actor_stance": {"web_relay": "need_context"},
+            "debate_actor_stance": {"challenger": "need_context"},
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "pending",
@@ -240,13 +240,13 @@ class SchedulerAndPromptTests(BrokerTestBase):
         }
         self.assertEqual(debate_engine.select_next_actor(board), "helper")
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "main"}),
+            debate_engine.select_next_actor(board, available_actors={"challenger", "main"}),
             "main",
         )
 
-    def test_web_relay_prompt_documents_broker(self) -> None:
+    def test_challenger_prompt_documents_broker(self) -> None:
         board = cb.load_blackboard(self.sid, base_dir=self.cdir)
-        prompt = debate_engine.build_debate_prompt(board, "web_relay")
+        prompt = debate_engine.build_debate_prompt(board, "challenger")
         self.assertIn("need_context", prompt)
         self.assertIn("NEEDS_CONTEXT: path/file.py:start-end", prompt)
         self.assertIn("sanitized slices", prompt)
@@ -255,8 +255,8 @@ class SchedulerAndPromptTests(BrokerTestBase):
 
 
 class RawNeedsContextParseTests(unittest.TestCase):
-    def test_bare_needs_context_synthesizes_turn_for_web_relay(self) -> None:
-        res = _parse_turn_result("fake", "NEEDS_CONTEXT: a.py:1-10", actor="web_relay")
+    def test_bare_needs_context_synthesizes_turn_for_challenger(self) -> None:
+        res = _parse_turn_result("fake", "NEEDS_CONTEXT: a.py:1-10", actor="challenger")
         self.assertTrue(res.ok)
         self.assertEqual(res.turn["stance"], "need_context")
         self.assertIn("NEEDS_CONTEXT: a.py:1-10", res.turn["summary"])
@@ -266,7 +266,7 @@ class RawNeedsContextParseTests(unittest.TestCase):
         self.assertFalse(res.ok)
 
     def test_garbage_text_still_malformed(self) -> None:
-        res = _parse_turn_result("fake", "sorry I cannot answer", actor="web_relay")
+        res = _parse_turn_result("fake", "sorry I cannot answer", actor="challenger")
         self.assertFalse(res.ok)
 
 

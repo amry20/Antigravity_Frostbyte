@@ -13,7 +13,6 @@ import pytest
 
 from frostbyte import collab_blackboard as cb
 from frostbyte import debate_engine as de
-from frostbyte import smart_router
 
 
 @pytest.fixture()
@@ -58,22 +57,20 @@ def test_qm_scales_evidence_pack_on(qm):
     assert c.timeout_sec >= 1800
 
 
-def test_qm_never_downgrades_reasoning_tiers(lean, qm):
-    # lean: a plan prompt that mentions tests is quota-downgraded
-    assert smart_router.pick_smart_web_model(
-        "Jalankan smoke test pytest", preferred_model="smart", purpose="qa"
-    ) == ("fast", "low")
-    # quality: reasoning purposes floor at pro, and a tests-only diff review too
-    assert smart_router.pick_smart_web_model(
-        "Apa itu MQTT?", preferred_model="smart", purpose="plan"
-    )[0] == "pro"
-    assert smart_router.pick_smart_web_model(
-        "Modified Files: tests/test_x.py", preferred_model="smart", purpose="post_fix_review"
-    )[0] == "pro"
-    # cheap purposes stay cheap even in Quality Mode
-    assert smart_router.pick_smart_web_model(
-        "Jalankan smoke test pytest", preferred_model="smart", purpose="qa"
-    ) == ("fast", "low")
+def test_qm_challenger_runs_native_flash_not_lite(monkeypatch):
+    # The web-model tier picker is gone: reasoning roles run native
+    # gemini-3-flash (not lite) in both lean and Quality Mode, and the
+    # helper/retriever stays on the lean lite default.
+    from frostbyte import debate_providers as dp
+
+    monkeypatch.delenv("FROSTBYTE_SYNTH_BACKEND", raising=False)
+    for qm_val in ("0", "1"):
+        monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", qm_val)
+        providers = dp.build_default_providers()
+        assert isinstance(providers["challenger"], dp.NativeFlashDebateProvider)
+        assert providers["challenger"].model == "gemini-3-flash"
+        assert "lite" not in providers["challenger"].model
+        assert providers["helper"].model is None  # lite retriever default
 
 
 def test_qm_helper_is_not_a_signatory(qm):
@@ -111,7 +108,7 @@ def test_lean_still_requires_helper(qm, monkeypatch):
 def test_qm_requires_free_form_analysis(qm):
     turn = cb.normalize_debate_turn(
         {
-            "schema": "fb.debate.turn.v1", "actor": "web_relay", "stance": "propose",
+            "schema": "fb.debate.turn.v1", "actor": "challenger", "stance": "propose",
             "plan_hash": "p1", "summary": "s", "reasoning": ["r"],
             "what_if_risks": [{"id": "w1", "scenario": "a", "trigger": "b", "impact": "c", "mitigation": "d"}],
             "evidence": [{"kind": "file", "ref": "src/x.py:1-5", "claim": "c", "verified": True}],
@@ -130,7 +127,6 @@ def test_qm_prompts_ask_for_analysis_and_more_reasoning(qm):
         "debate_actor_stance": {"main": "propose"},
         "plan_open_objections": [], "debate_shared_slices": [],
     }
-    delta = de._build_delta_prompt(board, "web_relay", {})
-    assert "analysis" in delta and "reasoning<=5" in delta
-    full = de._build_full_debate_prompt(board, "web_relay")
+    # One-shot providers: every turn ships the full prompt (no delta mode).
+    full = de._build_full_debate_prompt(board, "challenger")
     assert "analysis" in full

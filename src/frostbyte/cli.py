@@ -209,18 +209,6 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also terminate launched Antigravity IDE when supervisor exits",
     )
-    p_serve.add_argument(
-        "--auto-cdp-login",
-        action="store_true",
-        help="Automatically check/trigger Gemini Web CDP login on startup & periodic expiry",
-    )
-    p_serve.add_argument(
-        "--cdp-refresh-minutes",
-        type=float,
-        default=5.0,
-        help="Periodic Web Relay session keepalive/refresh interval in minutes (0 to disable, default: 5.0)",
-    )
-
     p_checks = sub.add_parser("checks", help="Run independent commands concurrently with <=8.8 KB cap")
     p_checks.add_argument("commands", nargs="+", help="Commands to run concurrently")
     p_checks.add_argument("--cwd", default=None, help="Working directory")
@@ -278,44 +266,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run FrostByte stdio JSON-RPC 2.0 MCP server")
 
-    p_wlogin = sub.add_parser("web-login", help="Open Chromium CDP browser to sign into Gemini Web Relay")
-    p_wlogin.add_argument("--account", default="", help="Web Relay account ID (default: active account)")
-    p_wlogin.add_argument("--authuser", default="0", help="Google authuser index (default: 0)")
-    p_wlogin.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds (default: 180)")
-
-    p_qrep = sub.add_parser("quota-report", help="Show Gemini quota status per Web Relay account")
+    p_qrep = sub.add_parser("quota-report", help="Show Gemini IDE quota status from MITM capture")
     p_qrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON quota report")
     p_qrep.add_argument("--mitm-dir", default=None, help="Override MITM quota directory")
-    p_qrep.add_argument("--web-relay-dir", default=None, help="Override Web Relay directory")
     p_qrep.add_argument("--stale-hours", type=float, default=6.0, help="Hours before quota snapshot is marked stale (default: 6.0)")
-
-    p_rdoc = sub.add_parser("relay-doctor", help="Diagnose Web Relay health (read-only)")
-    p_rdoc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
-    p_rdoc.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
-    p_rdoc.add_argument("--cdp-port", type=int, default=None, help="Loopback CDP port to probe (default: 9222)")
-    p_rdoc.add_argument("--timeout", type=float, default=1.5, help="Passive CDP probe timeout in seconds (default: 1.5)")
-    p_rdoc.add_argument("--cookie-stale-hours", type=float, default=24.0, help="Hours before cookie is marked stale (default: 24.0)")
-    p_rdoc.add_argument("--stale-lock-seconds", type=float, default=180.0, help="Seconds before a held lock is marked stale (default: 180.0)")
-    p_rdoc.add_argument("--stale-task-seconds", type=float, default=900.0, help="Seconds before an orphaned running task is flagged (default: 900.0)")
-
-    p_rhealth = sub.add_parser("relay-health", help="Show read-only Relay Health self-diagnostic (zero relay calls)")
-    p_rhealth.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON report")
-    p_rhealth.add_argument("--data-dir", default=None, help="Override FrostByte data directory")
-    p_rhealth.add_argument("--timeout-sec", type=float, default=1.5, help="Bounded probe timeout in seconds (default: 1.5)")
-    p_rhealth.add_argument("--last-n", type=int, default=5, help="Number of recent debate gate outcomes to show (default: 5)")
-
-    p_raudit = sub.add_parser("relay-audit", help="Audit Web Relay tasks, skips vs failures, and usage (read-only)")
-    p_raudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
-    p_raudit.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
-    p_raudit.add_argument("--limit", type=int, default=200, help="Max recent tasks to scan (0 = all, default: 200)")
-    p_raudit.add_argument("--recent", type=int, default=10, help="Max recent skipped/failed/orphaned items to show (default: 10)")
-    p_raudit.add_argument(
-        "--stale-seconds",
-        type=float,
-        default=1800.0,
-        help="Age threshold in seconds for flagging running tasks/locks as stale (default: 1800.0)",
-    )
-    p_raudit.add_argument("--strict", action="store_true", help="Exit with code 1 if real failures or orphaned running tasks exist")
 
     p_crep = sub.add_parser("collab-report", help="Summarize health of recent collaboration sessions (read-only)")
     p_crep.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to show (default: 10)")
@@ -328,13 +282,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_brep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_brep.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
 
-    p_taudit = sub.add_parser("token-audit", help="Audit token/char consumption across collab boards and Web Relay logs (read-only)")
+    p_taudit = sub.add_parser("token-audit", help="Audit token/char consumption across collab boards (read-only)")
     p_taudit.add_argument("--session", default=None, help="Filter audit to a single session ID")
     p_taudit.add_argument("--limit", type=int, default=10, help="Maximum recent sessions to scan (default: 10)")
     p_taudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
-    p_taudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/ and web_relay/)")
+    p_taudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory (contains collab/)")
     p_taudit.add_argument("--collab-dir", default=None, help="Override collaboration persistence directory")
-    p_taudit.add_argument("--web-relay-dir", default=None, help="Override Web Relay persistence directory")
 
     p_crep2 = sub.add_parser("cost-report", help="Summarize provider usage and prompt-part breakdown across collab boards (read-only)")
     p_crep2.add_argument("--session", default=None, help="Filter report to a single session ID")
@@ -345,14 +298,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_saudit = sub.add_parser(
         "savings-audit",
-        help="Audit condensation savings and Web Relay prompt footprint from persisted data dir (read-only)",
+        help="Audit condensation savings from persisted data dir (read-only)",
     )
     p_saudit.add_argument("--limit", type=int, default=10, help="Maximum sessions/commands to show (default: 10)")
     p_saudit.add_argument(
         "--category",
-        choices=("condenser", "relay", "all"),
+        choices=("condenser", "all"),
         default="all",
-        help="Audit category: condenser, relay, or all (default: all)",
+        help="Audit category: condenser or all (default: all)",
     )
     p_saudit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     p_saudit.add_argument("--data-dir", default=None, help="Override FrostByte data directory")
@@ -412,25 +365,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum conversations to display (default: 20)",
     )
     p_erep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
-
-    p_rrep = sub.add_parser(
-        "route-report",
-        help="Summarize Web Relay auto-routing decisions, models, outcomes, and deduplication (read-only)",
-    )
-    p_rrep.add_argument(
-        "--relay-dir",
-        "--web-relay-dir",
-        dest="relay_dir",
-        default=None,
-        help="Override Web Relay persistence directory (default: %LOCALAPPDATA%\\frostbyte\\web_relay)",
-    )
-    p_rrep.add_argument(
-        "--limit",
-        type=int,
-        default=15,
-        help="Maximum recent entries to display (default: 15; aggregations scan all entries)",
-    )
-    p_rrep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
     p_grep = sub.add_parser(
         "guard-report",
@@ -693,7 +627,7 @@ def _maybe_redispatch_after_agree(
     Returns (dispatched, gate, next_actor). Keeps min_conf=0.85 and all blockers
     intact, bounding retries per plan_hash so it never loops endlessly.
     """
-    from . import collab_blackboard, debate_engine, smart_router, state_store, web_relay_store
+    from . import collab_blackboard, debate_engine, smart_router, state_store
 
     gate = collab_blackboard.compute_debate_quality_gate(board)
     needs_quality = collab_blackboard.debate_needs_redispatch(board)
@@ -713,7 +647,7 @@ def _maybe_redispatch_after_agree(
         )
         return (False, "fused", "")
     next_actor = debate_engine.select_next_actor(board)
-    if next_actor not in ("web_relay", "helper"):
+    if next_actor in ("", "main", "main_ide", "executor", "boss"):
         return (False, gate, next_actor)
     cur_hash = str(board.get("plan_hash") or "").strip()
     retry_map = dict(board.get("gate_hold_redispatch_counts") or {})
@@ -724,13 +658,6 @@ def _maybe_redispatch_after_agree(
 
     ws_raw = str(board.get("workspace_cwd") or "").strip()
     ws_cwd = Path(ws_raw) if ws_raw else Path.cwd()
-    rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=ws_cwd)
-    reneg_model, reneg_effort = smart_router.pick_smart_web_model(
-        f"quality gate {gate}",
-        preferred_model="auto",
-        state=web_relay_store.load_state(),
-        purpose="plan",
-    )
     job = {
         "session_key": sid,
         "purpose": "plan",
@@ -750,16 +677,12 @@ def _maybe_redispatch_after_agree(
                 "to resolve open unverified_claims or ground your verification before raising confidence >= 0.85."
             )
         ),
-        "model": reneg_model,
-        "effort": reneg_effort,
-        "relay_id": rid_ws,
         "max_hops": 4,
         "max_hops_cap": 6,
         "dynamic_max_hops": True,
         "max_loop_seconds": 150,
         "timeout": 90,
         "collab_dir": str(collab_blackboard.resolve_collab_dir()),
-        "relay_dir": str(web_relay_store.resolve_web_relay_dir()),
         "mitm_dir": str(state_store.resolve_mitm_dir()),
         "cwd": str(ws_cwd),
     }
@@ -1036,8 +959,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "explore":
         from . import exploration
         from . import collab_blackboard as _cb
-        from . import web_relay_client as _wrc
-        from . import web_relay_store as _ws
+        from . import debate_providers as _dp
+        import re as _re
 
         bdir = args.base_dir or None
         sid = args.sid
@@ -1073,33 +996,15 @@ def main(argv: list[str] | None = None) -> int:
 
         board = _cb.load_blackboard(sid, base_dir=bdir)
         goal = str(board.get("goal_summary") or board.get("primary_goal") or "")
-        # relay_id must match RELAY_ID_RE (^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$) - no ':' allowed.
-        import re as _re
-        relay_id = ("explore-" + _re.sub(r"[^A-Za-z0-9._-]", "-", str(sid)))[:64]
         try:
-            st = _ws.load_state()
-            exp_model, exp_effort = _ws.clamp_web_model_and_effort(
-                str(st.get("max_web_model") or "fast") or "fast",
-                str(st.get("max_web_effort") or "high") or "high",
-                st,
-            )
+            exp_model = str(_dp.debate_flash_model() or "gemini-3-flash")
         except Exception:
-            exp_model, exp_effort = "fast", "high"
+            exp_model = "gemini-3-flash"
 
-        def _call_relay(prompt: str) -> str:
-            # Round 10: idea generation runs on native Antigravity flash by
-            # default; the web relay is explicit opt-in rollback only
-            # (FROSTBYTE_DEBATE_BACKEND=web_relay). Name kept for the
-            # exploration loop's injected-callable contract.
-            from . import debate_providers as _dp
-
-            if _dp.debate_backend() == "web_relay":
-                res = _wrc.stream_gemini_turn(
-                    prompt=prompt, relay_id=relay_id, model=exp_model, effort=exp_effort,
-                    timeout=180, purpose="expansion", base_dir=None,
-                )
-                summ = (res or {}).get("summary") if isinstance(res, dict) else {}
-                return str((summ or {}).get("text") or (res or {}).get("text") or "")
+        def _call_native(prompt: str) -> str:
+            # Idea generation runs on the native debate backend
+            # (gemini-3-flash; bridge/API only when explicitly opted in
+            # via debate_providers). Empty string on failure.
             try:
                 from . import smart_router as _srf
                 from .state_store import resolve_mitm_dir as _rmdf
@@ -1119,9 +1024,9 @@ def main(argv: list[str] | None = None) -> int:
             return ""
 
         def _call_helper(prompt: str) -> str:
-            # Local Helper (flash-lite via MITM) fallback for idea GENERATION when the sidecar relay
-            # is empty/401 (dead Brave account). Independent of the sidecar roster, so a flaky relay
-            # no longer zeroes out ideation. Returns JSON text shaped like the relay reply.
+            # Local Helper (flash-lite via MITM) fallback for idea GENERATION
+            # when the native call returns nothing. Returns JSON text shaped
+            # like the native reply.
             try:
                 from . import smart_router as _srh
                 from .state_store import resolve_mitm_dir as _rmdh
@@ -1134,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
 
         def _critique(_goal: str, cands: list) -> list:
             # Adversarial per-idea gate run by the LOCAL Helper (cheap, offline-ish) first; falls
-            # back to the Web Relay if Helper is unavailable; fail-open (keep all) if both fail.
+            # back to the native debate model if Helper is unavailable; fail-open (keep all) if both fail.
             listing = "\n".join(f"- {c.get('title')}: {c.get('why')}" for c in cands)
             cprompt = (
                 "You are a strict Senior Engineer reviewing candidate improvements for a Python "
@@ -1168,15 +1073,15 @@ def main(argv: list[str] | None = None) -> int:
                         keep = set(str(x).strip().lower() for x in res["keep"])
             except Exception:
                 keep = None
-            if keep is None:  # Helper unavailable -> ask the relay
-                _d_rel = _cg.check_and_reserve("exploration", estimated_prompt_chars=len(cprompt), model=exp_model)
-                if _d_rel.allowed:
+            if keep is None:  # Helper unavailable -> ask the native model
+                _d_nat = _cg.check_and_reserve("exploration", estimated_prompt_chars=len(cprompt), model=exp_model)
+                if _d_nat.allowed:
                     txt = ""
                     try:
-                        txt = _call_relay(cprompt)
+                        txt = _call_native(cprompt)
                     finally:
                         _cg.commit(
-                            _d_rel.reservation_id,
+                            _d_nat.reservation_id,
                             phase="exploration",
                             prompt_chars=len(cprompt),
                             response_chars=len(txt),
@@ -1201,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
             op = (
                 f"Goal: {(_goal or 'improve this system')[:400]}\nIdeas already collected: {have[:800]}\n"
                 "In ONE short sentence, name the next under-explored angle to ideate on for token "
-                "efficiency / reliability / test coverage of the FrostByte debate+relay pipeline. "
+                "efficiency / reliability / test coverage of the FrostByte debate pipeline. "
                 "Avoid the collected ones. Reply ONLY JSON: {\"focus\":\"...\"}"
             )
             try:
@@ -1216,7 +1121,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             summary = exploration.run_exploration_loop(
-                sid, collab_dir=bdir, goal=goal, call_relay=_call_relay,
+                sid, collab_dir=bdir, goal=goal, call_model=_call_native,
                 max_rounds=args.max_rounds, focus=args.focus or "",
                 critique=(_critique if getattr(args, "critique", True) else None),
                 orchestrate=_orchestrate,
@@ -1437,7 +1342,7 @@ def main(argv: list[str] | None = None) -> int:
                     "id": str(t.get("id") or f"t{idx}"),
                     "repo_map_chars": len(board["debate_repo_map"]),
                     "blind_prompt_chars": len(debate_engine._build_blind_prompt(board)),
-                    "relay_full_prompt_chars": len(debate_engine._build_full_debate_prompt(board, "web_relay")),
+                    "challenger_full_prompt_chars": len(debate_engine._build_full_debate_prompt(board, "challenger")),
                     "brief_chars": len(collab_blackboard.format_execution_brief(board)),
                     "gate_first_chars": len(gate1),
                     "gate_repeat_chars": len(gate2),
@@ -1452,7 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
                 for k in (
                     "repo_map_chars",
                     "blind_prompt_chars",
-                    "relay_full_prompt_chars",
+                    "challenger_full_prompt_chars",
                     "brief_chars",
                     "gate_first_chars",
                     "gate_repeat_chars",
@@ -1495,7 +1400,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "plan-vote":
-        from . import collab_blackboard, smart_router, state_store, web_relay_store
+        from . import collab_blackboard, smart_router, state_store
 
         raw_payload = str(getattr(args, "json_payload", "") or "").strip()
         if raw_payload:
@@ -1572,7 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
             kw["verify_commands"] = verify_list
         b = collab_blackboard.record_plan_vote(args.sid, **kw)
         renegotiated = False
-        reneg_relay_id = ""
+        reneg_session_key = ""
         quality_gate = collab_blackboard.compute_debate_quality_gate(b)
         convergence = collab_blackboard.compute_debate_convergence(dict(b))
         next_actor = ""
@@ -1581,10 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 renegotiated, quality_gate, next_actor = _maybe_redispatch_after_agree(args.sid, b)
                 if renegotiated:
-                    ws_raw = str(b.get("workspace_cwd") or "").strip()
-                    reneg_relay_id = smart_router.build_collab_relay_id(
-                        args.sid, workspace_cwd=(Path(ws_raw) if ws_raw else Path.cwd())
-                    )
+                    reneg_session_key = args.sid
             except Exception as exc:
                 redispatch_error = f"{type(exc).__name__}: {exc}"[:240]
         if args.vote == "object" and args.role == "executor" and not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1593,20 +1495,13 @@ def main(argv: list[str] | None = None) -> int:
 
                 ws_raw = str(b.get("workspace_cwd") or "").strip()
                 ws_cwd = Path(ws_raw) if ws_raw else Path.cwd()
-                rid_ws = smart_router.build_collab_relay_id(args.sid, workspace_cwd=ws_cwd)
-                reneg_relay_id = rid_ws
+                reneg_session_key = args.sid
                 obj_txt = str(args.reason or "Executor objected; revise plan for feasibility.")[:350]
                 next_round = int(b.get("plan_negotiation_round") or 1) + 1
                 debate_ctx = collab_blackboard.format_plan_debate_log(b)
                 debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_ctx}" if debate_ctx else ""
                 use_debate = debate_engine.debate_enabled() or (
                     str(b.get("debate_status") or "").strip().lower() not in ("", "idle")
-                )
-                reneg_model, reneg_effort = smart_router.pick_smart_web_model(
-                    obj_txt,
-                    preferred_model="auto",
-                    state=web_relay_store.load_state(),
-                    purpose="plan",
                 )
                 reneg_job = {
                     "session_key": args.sid,
@@ -1619,9 +1514,6 @@ def main(argv: list[str] | None = None) -> int:
                         "Respond to this objection directly: resolve it with grounded file:line evidence, or dispute it. "
                         "The executor owns the plan of record - do not rewrite it."
                     ),
-                    "model": reneg_model,
-                    "effort": reneg_effort,
-                    "relay_id": rid_ws,
                     "max_hops": 4,
                     "max_hops_cap": 8,
                     "dynamic_max_hops": True,
@@ -1629,7 +1521,6 @@ def main(argv: list[str] | None = None) -> int:
                     "timeout": 90,
                     "negotiation_round": next_round,
                     "collab_dir": str(collab_blackboard.resolve_collab_dir()),
-                    "relay_dir": str(web_relay_store.resolve_web_relay_dir()),
                     "mitm_dir": str(state_store.resolve_mitm_dir()),
                     "cwd": str(ws_cwd),
                 }
@@ -1651,7 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
                     "debate_last_error": b.get("debate_last_error"),
                     "plan_debate_log": list(b.get("plan_debate_log") or [])[-5:],
                     "renegotiated": renegotiated,
-                    "reneg_relay_id": reneg_relay_id,
+                    "reneg_session_key": reneg_session_key,
                     "quality_gate": quality_gate,
                     "convergence": convergence,
                     "next_actor": next_actor,
@@ -1697,14 +1588,6 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.subcommand == "serve":
-        env_cdp = (os.environ.get("FROSTBYTE_AUTO_CDP_LOGIN") or "").strip().lower() in {"1", "true", "yes", "on"}
-        env_int = (os.environ.get("FROSTBYTE_CDP_REFRESH_MINUTES") or "").strip()
-        refresh_mins = float(args.cdp_refresh_minutes)
-        if env_int:
-            try:
-                refresh_mins = max(0.0, float(env_int))
-            except ValueError:
-                pass
         return run_supervisor(
             cfg,
             host=args.host,
@@ -1713,8 +1596,6 @@ def main(argv: list[str] | None = None) -> int:
             open_browser=not args.no_open,
             launch_ide=args.launch_ide,
             kill_ide_on_exit=args.kill_ide_on_exit,
-            auto_cdp_login=bool(args.auto_cdp_login or env_cdp),
-            cdp_refresh_minutes=refresh_mins,
         )
 
     if args.subcommand == "ctx-index":
@@ -1889,23 +1770,6 @@ def main(argv: list[str] | None = None) -> int:
 
         return serve_stdio(cfg)
 
-    if args.subcommand == "web-login":
-        from . import web_relay_cdp
-
-        rdir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (cfg.data_dir / "web_relay")
-        try:
-            res = web_relay_cdp.login_via_browser_blocking(
-                authuser=str(args.authuser or "0"),
-                timeout_seconds=float(args.timeout),
-                account_id=(str(args.account).strip() or None),
-                base_dir=rdir,
-            )
-        except FileNotFoundError as exc:
-            sys.stderr.write(f"frostbyte web-login: {exc}\n")
-            return 1
-        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
-        return 0 if res.get("status") == "logged_in" else 1
-
     if args.subcommand == "quota-report":
         from .quota_tracker import build_quota_report, format_quota_report
 
@@ -1916,16 +1780,9 @@ def main(argv: list[str] | None = None) -> int:
             mdir = Path(env_mitm).expanduser()
         else:
             mdir = cfg.data_dir / "mitm"
-        if args.web_relay_dir:
-            rdir: Path | None = Path(args.web_relay_dir).expanduser()
-        elif (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
-            rdir = None
-        else:
-            rdir = cfg.data_dir / "web_relay"
         stale_sec = max(1.0, float(args.stale_hours) * 3600.0)
         report = build_quota_report(
             mdir,
-            web_relay_dir=rdir,
             stale_after_seconds=stale_sec,
         )
         if args.as_json:
@@ -1933,58 +1790,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_quota_report(report) + "\n")
         return 0
-
-    if args.subcommand == "relay-doctor":
-        from .relay_doctor import build_relay_doctor_report, format_relay_doctor_report
-
-        rdir: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
-        report = build_relay_doctor_report(
-            base_dir=rdir,
-            data_dir=cfg.data_dir,
-            cdp_port=args.cdp_port,
-            cdp_timeout_sec=args.timeout,
-            cookie_stale_hours=args.cookie_stale_hours,
-            stale_lock_seconds=args.stale_lock_seconds,
-            stale_task_seconds=args.stale_task_seconds,
-        )
-        if args.as_json:
-            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-        else:
-            sys.stdout.write(format_relay_doctor_report(report) + "\n")
-        return int(report.get("exit_code", 1))
-
-    if args.subcommand == "relay-health":
-        from .relay_health import build_relay_health_report, format_relay_health_report
-
-        ddir: Path | None = Path(args.data_dir).expanduser() if args.data_dir else cfg.data_dir
-        report = build_relay_health_report(
-            data_dir=ddir,
-            last_n=max(1, int(args.last_n)),
-            timeout_sec=max(0.1, float(args.timeout_sec)),
-        )
-        if args.as_json:
-            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-        else:
-            sys.stdout.write(format_relay_health_report(report) + "\n")
-        return int(report.get("exit_code", 1))
-
-    if args.subcommand == "relay-audit":
-        from .relay_audit import build_relay_audit_report, format_relay_audit_report
-
-        rdir_audit: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
-        report = build_relay_audit_report(
-            base_dir=rdir_audit,
-            data_dir=cfg.data_dir,
-            limit=max(0, int(args.limit)),
-            recent=max(0, int(args.recent)),
-            stale_seconds=max(1.0, float(args.stale_seconds)),
-            strict=bool(args.strict),
-        )
-        if args.as_json:
-            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-        else:
-            sys.stdout.write(format_relay_audit_report(report) + "\n")
-        return int(report.get("exit_code", 0))
 
     if args.subcommand == "collab-report":
         from .collab_report import build_collab_report, format_collab_report
@@ -2038,11 +1843,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
         ddir_t: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
         cdir_t: Path | None = Path(args.collab_dir).expanduser() if args.collab_dir else None
-        rdir_t: Path | None = Path(args.web_relay_dir).expanduser() if args.web_relay_dir else None
         report = build_token_audit_report(
             collab_dir=cdir_t,
-            relay_dir=rdir_t,
-            data_dir=ddir_t if (ddir_t is not None or (cdir_t is None and rdir_t is None)) else None,
+            data_dir=ddir_t if (ddir_t is not None or cdir_t is None) else None,
             limit=int(args.limit),
             session=validated_session_t,
         )
@@ -2129,20 +1932,6 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             sys.stdout.write(format_epoch_report(report) + "\n")
-        return 0
-
-    if args.subcommand == "route-report":
-        from .route_report import build_route_report, format_route_report
-
-        if int(args.limit) <= 0:
-            sys.stderr.write("error: --limit must be >= 1\n")
-            return 2
-        rdir_override: Path | None = Path(args.relay_dir).expanduser() if args.relay_dir else None
-        report = build_route_report(rdir_override, limit=int(args.limit))
-        if args.as_json:
-            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-        else:
-            sys.stdout.write(format_route_report(report) + "\n")
         return 0
 
     if args.subcommand == "guard-report":

@@ -236,11 +236,6 @@ class McpAndCliTests(unittest.TestCase):
                 "fb_read_slices",
                 "fb_apply_edits",
                 "fb_batch_search",
-                "fb_web_login",
-                "fb_web_models",
-                "fb_web_chat",
-                "fb_web_status",
-                "fb_web_reply",
             },
         )
 
@@ -509,169 +504,114 @@ class McpAndCliTests(unittest.TestCase):
         self.assertEqual(second.chunks, first.chunks)
         self.assertTrue(second.reused)
 
-    def test_pre_invocation_main_active_and_idle(self) -> None:
+    def test_pre_invocation_main_idle_fail_open(self) -> None:
         import io
-        from frostbyte import web_relay_store
         from frostbyte.hook import handle_hook_stdin, pre_invocation_main
-
-        relay_dir = Path(self.cfg.data_dir) / "web_relay"
 
         def _run_main(payload: dict[str, object]) -> tuple[int, dict[str, object]]:
             stdin = io.StringIO(json.dumps(payload))
             stdout = io.StringIO()
             with (
-                patch.dict("os.environ", {"FROSTBYTE_WEB_RELAY_DIR": str(relay_dir)}),
+                patch.dict("os.environ", {"FROSTBYTE_DATA_DIR": str(self.cfg.data_dir)}),
                 patch("sys.stdin", stdin),
                 patch("sys.stdout", stdout),
             ):
                 rc = pre_invocation_main()
             return rc, json.loads(stdout.getvalue().strip())
 
-        # 1. Idle: no relay file yet -> fail-open {}, no directory created
+        # Idle (no prompt): fail-open {}, no injection.
         rc, out = _run_main({"conversationId": "conv-pre-missing"})
         self.assertEqual(rc, 0)
         self.assertEqual(out, {})
-        self.assertFalse((relay_dir / "relays").exists())
 
-        # 2. Idle: relay exists with relay_enabled=False -> {}
-        web_relay_store.save_relay(
-            "conv-pre-1",
-            {"relay_enabled": False, "subagent_id": "sub_old"},
-            base_dir=relay_dir,
-        )
-        rc, out = _run_main({"conversationId": "conv-pre-1"})
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, {})
-
-        # 3. Active: relay_enabled=True -> injectSteps with session_key & subagent_id
-        web_relay_store.save_relay(
-            "conv-pre-1",
-            {"relay_enabled": True, "subagent_id": "sub_abc"},
-            base_dir=relay_dir,
-        )
-        rc, out = _run_main({"conversationId": "conv-pre-1"})
-        self.assertEqual(rc, 0)
-        steps = out.get("injectSteps")
-        self.assertIsInstance(steps, list)
-        msg = steps[0]["systemMessage"]["systemMessage"]
-        self.assertIn("[FrostByte Web Relay ACTIVE | session_key=conv-pre-1 | subagent_id=sub_abc]", msg)
-        self.assertIn("fb-web-relay", msg)
-
-        # 4. Active without subagent_id -> subagent_id=none; stdin router also works; invalid id fails open
-        web_relay_store.save_relay(
-            "conv-pre-2",
-            {"relay_enabled": True, "subagent_id": ""},
-            base_dir=relay_dir,
-        )
+        # Stdin router agrees; invalid id also fails open.
         stdin_out = json.loads(
             handle_hook_stdin(
                 json.dumps({"hookEventName": "PreInvocation", "conversationId": "conv-pre-2"}),
                 config=self.cfg,
             )
         )
-        self.assertIn("subagent_id=none", stdin_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(stdin_out, {})
         rc_bad, out_bad = _run_main({"conversationId": "../escape"})
         self.assertEqual(rc_bad, 0)
         self.assertEqual(out_bad, {})
 
     def test_pre_invocation_auto_route_classifier_and_gating(self) -> None:
-        from frostbyte import web_relay_store
-        from frostbyte.hook import classify_web_relay_intent, handle_pre_invocation
+        from frostbyte import smart_router
+        from frostbyte.hook import classify_prompt_intent, handle_pre_invocation
 
-        relay_dir = Path(self.cfg.data_dir) / "web_relay"
-        web_relay_store.update_state(
-            {"logged_in": True, "auto_route": True, "auto_route_model": "pro"},
-            base_dir=relay_dir,
-        )
-
-        # Standalone Q&A routes to web_relay
-        self.assertEqual(classify_web_relay_intent("Jelaskan perbedaan MQTT dan CoAP")[0], "web_relay")
-        out_qa = handle_pre_invocation(
-            {
-                "hookEventName": "PreInvocation",
-                "conversationId": "conv-auto-1",
-                "invocationNum": 0,
-                "lastUserInput": "Jelaskan perbedaan MQTT dan CoAP secara singkat",
-            },
-            config=self.cfg,
-        )
-        msg_qa = out_qa["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("mode=web_relay", msg_qa)
-        self.assertIn("model=pro", msg_qa)
-        self.assertIn("[fb-web-relay]", msg_qa)
-
-        # Ambiguous medium prompt injects decide hint
+        # Deterministic classifier: standalone Q&A -> hybrid_pack, ambiguous
+        # -> auto, tool/file/command prompts -> tools.
+        self.assertEqual(classify_prompt_intent("Jelaskan perbedaan MQTT dan CoAP")[0], "hybrid_pack")
         ambig = "Butuh pertimbangan arsitektur untuk antrean pesan di sistem terdistribusi skala kecil"
-        self.assertEqual(classify_web_relay_intent(ambig)[0], "auto")
-        out_amb = handle_pre_invocation(
-            {
-                "hookEventName": "PreInvocation",
-                "conversationId": "conv-auto-1",
-                "invocationNum": 0,
-                "lastUserInput": ambig,
-            },
-            config=self.cfg,
-        )
-        self.assertIn("mode=decide", out_amb["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-        # Tool / file / command prompts return {} cleanly
+        self.assertEqual(classify_prompt_intent(ambig)[0], "auto")
         for tool_prompt in (
             "Perbaiki bug di src/frostbyte/hook.py",
             "Run pytest dan cek hasilnya",
             "lanjutkan",
-            "[fb-web-relay] Jelaskan perbedaan MQTT dan CoAP",
         ):
-            self.assertEqual(
-                handle_pre_invocation(
+            self.assertEqual(classify_prompt_intent(tool_prompt)[0], "tools", tool_prompt)
+
+        def _decision(route: str) -> dict:
+            return {
+                "route": route,
+                "reason": "test",
+                "router_source": "test",
+                "router_model": "",
+                "helper_error": "",
+                "router_ms": 1,
+            }
+
+        def _handle(prompt: str, route: str, *, inv: int = 0, sid: str = "conv-auto-1") -> dict:
+            with patch.object(
+                smart_router, "classify_prompt_hybrid", return_value=_decision(route)
+            ):
+                return handle_pre_invocation(
                     {
                         "hookEventName": "PreInvocation",
-                        "conversationId": "conv-auto-1",
-                        "invocationNum": 0,
-                        "lastUserInput": tool_prompt,
+                        "conversationId": sid,
+                        "invocationNum": inv,
+                        "lastUserInput": prompt,
                     },
                     config=self.cfg,
+                )
+
+        # Q&A routes to the native hybrid_pack debate.
+        out_qa = _handle("Jelaskan perbedaan MQTT dan CoAP secara singkat", "hybrid_pack")
+        msg_qa = out_qa["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("mode=hybrid_pack", msg_qa)
+        self.assertIn("model=gemini-3-flash", msg_qa)
+
+        # Ambiguous prompt injects the decide hint, no reviewer dispatch.
+        out_amb = _handle(ambig, "auto")
+        self.assertIn("mode=decide", out_amb["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Follow-up invocationNum > 0 returns {} (no advisory pending).
+        self.assertEqual(
+            _handle("Jelaskan perbedaan MQTT dan CoAP", "hybrid_pack", inv=1),
+            {},
+        )
+
+        # Explicit opt-out suppresses auto-routing entirely.
+        with patch.dict("os.environ", {"FROSTBYTE_AUTO_ROUTE": "0"}):
+            self.assertEqual(
+                _handle(
+                    "Jelaskan perbedaan MQTT dan CoAP",
+                    "hybrid_pack",
+                    sid="conv-optout",
                 ),
                 {},
             )
 
-        # Follow-up invocationNum > 0 returns {} even for Q&A
-        self.assertEqual(
-            handle_pre_invocation(
-                {
-                    "hookEventName": "PreInvocation",
-                    "conversationId": "conv-auto-1",
-                    "invocationNum": 1,
-                    "lastUserInput": "Jelaskan perbedaan MQTT dan CoAP",
-                },
-                config=self.cfg,
-            ),
-            {},
-        )
-
-        # Per-session explicit opt-out (relay_enabled=False) suppresses auto_route
-        web_relay_store.save_relay("conv-optout", {"relay_enabled": False}, base_dir=relay_dir)
-        self.assertEqual(
-            handle_pre_invocation(
-                {
-                    "hookEventName": "PreInvocation",
-                    "conversationId": "conv-optout",
-                    "invocationNum": 0,
-                    "lastUserInput": "Jelaskan perbedaan MQTT dan CoAP",
-                },
-                config=self.cfg,
-            ),
-            {},
-        )
-
-        # Verify audit log recorded web_relay, auto, tools, and skipped >0 invocations
-        logs = web_relay_store.list_auto_route_logs(limit=20, base_dir=relay_dir)
-        routes = [ev["route"] for ev in logs]
-        self.assertIn("web_relay", routes)
+        # Audit log recorded the hybrid_pack and auto decisions.
+        log_path = Path(self.cfg.data_dir) / "collab" / "auto_route.jsonl"
+        routes = [
+            json.loads(ln)["route"]
+            for ln in log_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertIn("hybrid_pack", routes)
         self.assertIn("auto", routes)
-        self.assertIn("tools", routes)
-        self.assertIn("skip", routes)
-        self.assertTrue(all(ev["invocation_num"] == 0 for ev in logs if ev["route"] != "skip"))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1555,12 +1555,11 @@ def _build_window_report(
 def build_quota_report(
     mitm_dir: Path | str,
     *,
-    web_relay_dir: Path | str | None = None,
     state_filename: str = QUOTA_STATE_FILENAME,
     stale_after_seconds: float = 21600.0,
     now_ts: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build a safe, non-misleading Gemini quota report per Web Relay account."""
+    """Build a safe, non-misleading Gemini IDE quota report from MITM capture."""
     now = now_ts or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -1638,54 +1637,6 @@ def build_quota_report(
     elif capture_status == "stale":
         warnings.append("Quota snapshot is stale or a reset window has already elapsed; numbers may be outdated.")
 
-    raw_accounts: list[dict[str, Any]] = []
-    try:
-        from . import web_relay_store
-
-        raw_accounts = web_relay_store.list_accounts(base_dir=web_relay_dir)
-    except Exception:
-        raw_accounts = []
-
-    accounts_out: list[dict[str, Any]] = []
-    if raw_accounts:
-        for acct in raw_accounts:
-            usage = acct.get("usage") if isinstance(acct.get("usage"), dict) else {}
-            is_active = bool(acct.get("is_active"))
-            entry: dict[str, Any] = {
-                "account_id": str(acct.get("account_id") or ""),
-                "label": str(acct.get("label") or acct.get("account_email") or acct.get("account_id") or ""),
-                "account_email": str(acct.get("account_email") or ""),
-                "authuser": str(acct.get("authuser") or "0"),
-                "is_active": is_active,
-                "logged_in": bool(acct.get("logged_in")),
-                "registered": True,
-                "relay_quota_status": str(acct.get("quota_status") or "ok"),
-                "cooldown_remaining_sec": int(usage.get("cooldown_remaining_sec") or 0),
-                "last_24h_requests": int(usage.get("last_24h_requests") or 0),
-                "quota_linked": is_active,
-                "quota_note": "active_mitm_capture" if is_active else "not_captured_for_inactive_account",
-                "five_hour": dict(five_hour_rep) if is_active else None,
-                "one_week": dict(one_week_rep) if is_active else None,
-            }
-            accounts_out.append(entry)
-    else:
-        accounts_out.append({
-            "account_id": "default",
-            "label": "default (no Web Relay accounts registered)",
-            "account_email": "",
-            "authuser": "0",
-            "is_active": True,
-            "logged_in": False,
-            "registered": False,
-            "relay_quota_status": "unknown",
-            "cooldown_remaining_sec": 0,
-            "last_24h_requests": 0,
-            "quota_linked": True,
-            "quota_note": "active_mitm_capture",
-            "five_hour": dict(five_hour_rep),
-            "one_week": dict(one_week_rep),
-        })
-
     return {
         "mitm_dir": str(mdir),
         "state_file": str(state_path),
@@ -1696,7 +1647,6 @@ def build_quota_report(
         "tier": tier_info,
         "five_hour": five_hour_rep,
         "one_week": one_week_rep,
-        "accounts": accounts_out,
         "warnings": warnings,
     }
 
@@ -1767,20 +1717,8 @@ def format_quota_report(report: dict[str, Any]) -> str:
         lines.append(f"Warning: {w}")
 
     cap_status = str(report.get("capture_status") or "unknown")
-    for acct in report.get("accounts") or []:
-        role_tag = "ACTIVE" if acct.get("is_active") else "INACTIVE"
-        label = str(acct.get("label") or acct.get("account_id") or "default")
-        email = str(acct.get("account_email") or "").strip()
-        id_str = f"{label} ({email})" if (email and email not in label) else label
-        r_status = str(acct.get("relay_quota_status") or "unknown")
-        cd = int(acct.get("cooldown_remaining_sec") or 0)
-        cd_str = f" (cooldown {_format_duration_compact(cd)})" if cd > 0 else ""
-        lines.append(f"[{role_tag}] {id_str} · relay={r_status}{cd_str}")
-        if acct.get("quota_linked"):
-            lines.append(_format_window_line("5h", acct.get("five_hour"), cap_status))
-            lines.append(_format_window_line("1w", acct.get("one_week"), cap_status))
-        else:
-            lines.append("  5h / 1w: n/a (not captured for inactive account)")
+    lines.append(_format_window_line("5h", report.get("five_hour"), cap_status))
+    lines.append(_format_window_line("1w", report.get("one_week"), cap_status))
 
     return "\n".join(lines)
 

@@ -169,12 +169,8 @@ _SEEN_PATHS_LOG_MAX_BYTES = 1 * 1024 * 1024
 
 
 _FB_SID_RE = re.compile(r"\bfb_sid=([A-Za-z0-9_.-]+)")
-_WR_READY_RE = re.compile(
-    r"\[FrostByte Web Relay ANSWER READY\b[^\]]*\bmodel=([^\s|\]]+)[^\]]*\](?:.*?<<<WEB_RELAY_ANSWER>>>\n(.*?)\n<<<END_WEB_RELAY_ANSWER>>>)",
-    re.DOTALL,
-)
-_WR_PRE_TASK_RE = re.compile(
-    r"\[FrostByte Auto Web-Relay\b[^\]]*\bmode=web_relay\b[^\]]*\bmodel=([^\s|\]]+)[^\]]*\].*?pre_dispatched_task_id=([A-Za-z0-9_.-]+)",
+_REVIEWER_READY_RE = re.compile(
+    r"\[FrostByte Reviewer ANSWER READY\b[^\]]*\bmodel=([^\s|\]]+)[^\]]*\](?:.*?<<<REVIEWER_ANSWER>>>\n(.*?)\n<<<END_REVIEWER_ANSWER>>>)",
     re.DOTALL,
 )
 
@@ -228,11 +224,11 @@ def _build_cloudcode_short_circuit_response(
     pretty_url: str = "",
     task_id: str = "",
 ) -> dict[str, Any]:
-    """Synthesize a CloudCode GenerateContent/StreamGenerateContent response from Web Relay output."""
+    """Synthesize a CloudCode GenerateContent/StreamGenerateContent response from a Reviewer answer."""
     payload = {
         "response": {
-            "responseId": f"fb_wr_{task_id or uuid.uuid4().hex[:10]}",
-            "modelVersion": "frostbyte-web-relay",
+            "responseId": f"fb_rev_{task_id or uuid.uuid4().hex[:10]}",
+            "modelVersion": "frostbyte-reviewer",
             "candidates": [
                 {
                     "finishReason": "STOP",
@@ -346,10 +342,9 @@ class MitmPipeline:
         self.helper_thinking_shape = (
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
         )
-        self.mitm_web_relay_short_circuit = (
-            os.environ.get("FROSTBYTE_MITM_WEB_RELAY_SHORT_CIRCUIT", "1").strip().lower() in {"1", "true", "yes", "on"}
+        self.mitm_short_circuit = (
+            os.environ.get("FROSTBYTE_MITM_SHORT_CIRCUIT", "1").strip().lower() in {"1", "true", "yes", "on"}
         )
-        self._short_circuit_checked_tasks: OrderedDict[str, None] = OrderedDict()
         self._llm_compact_lock = threading.Lock()
         self._llm_compact_done: set[str] = set()
         self._precompact_lock = threading.Lock()
@@ -625,17 +620,16 @@ class MitmPipeline:
         self._append_jsonl(self.usage_path, entry)
 
     def _maybe_trigger_collab_watchdog(self, entry: dict[str, Any]) -> None:
-        """Update Shared Blackboard streaks and trigger async Web Relay consult/peer-check/review."""
+        """Update Shared Blackboard streaks and trigger async Reviewer consult/peer-check/review."""
         try:
             if not isinstance(entry, dict) or entry.get("is_helper") or entry.get("is_checkpoint"):
                 return
             sid = str(entry.get("collab_session_id") or entry.get("session_id") or "").strip()
             if not sid:
                 return
-            from . import collab_blackboard, smart_router, web_relay_store
+            from . import collab_blackboard, smart_router
 
             collab_dir = None if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip() else (self._mitm_dir.parent / "collab")
-            relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (self._mitm_dir.parent / "web_relay")
 
             th_tok = int(entry.get("thoughts_tokens") or 0)
             out_tok = int(entry.get("output_tokens") or 0)
@@ -647,47 +641,18 @@ class MitmPipeline:
                 is_helper=False,
                 base_dir=collab_dir,
             )
-            w_state = web_relay_store.load_state(base_dir=relay_dir)
-            policy = smart_router.normalize_route_policy(
-                w_state.get("auto_route_policy"),
-                auto_route_enabled=w_state.get("auto_route"),
-            )
-            from . import web_relay_client as _wrc
-            if not _wrc.relay_ready_for_dispatch(w_state, relay_dir) or policy not in ("smart", "aggressive"):
+            _enabled, policy = smart_router.auto_route_policy()
+            if not _enabled or policy not in ("smart", "aggressive"):
                 return
 
             board = collab_blackboard.load_blackboard(sid, base_dir=collab_dir)
-            eff_ws_raw = str(board.get("workspace_cwd") or w_state.get("active_workspace_cwd") or "").strip()
-            eff_relay_id = ""
-            if eff_ws_raw:
-                eff_relay_id = smart_router.build_collab_relay_id(sid, workspace_cwd=eff_ws_raw)
-            else:
-                active_ws_rid = str(w_state.get("active_workspace_relay_id") or "").strip()
-                if active_ws_rid:
-                    try:
-                        eff_relay_id = web_relay_store.validate_relay_id(active_ws_rid)
-                    except ValueError:
-                        eff_relay_id = ""
-                if not eff_relay_id:
-                    eff_relay_id = smart_router.build_collab_relay_id(sid, workspace_cwd=None)
-            if eff_ws_raw and not str(board.get("workspace_cwd") or "").strip():
-                board = collab_blackboard.update_blackboard(
-                    sid,
-                    {"workspace_cwd": eff_ws_raw, "workspace_relay_id": eff_relay_id},
-                    base_dir=collab_dir,
-                )
+            eff_ws_raw = str(board.get("workspace_cwd") or "").strip()
             if sig.get("can_consult"):
                 consult_prompt = smart_router.build_stuck_consult_prompt(
                     stuck_reason=str(sig.get("stuck_reason") or "stuck_loop"),
                     recent_usage=[entry],
                     last_user_text=str(board.get("goal_summary") or ""),
                     error_excerpt=str(board.get("last_error_excerpt") or ""),
-                )
-                model_alias, effort = smart_router.pick_smart_web_model(
-                    consult_prompt,
-                    preferred_model="smart",
-                    state=w_state,
-                    purpose="consult",
                 )
                 collab_blackboard.update_blackboard(
                     sid,
@@ -701,13 +666,10 @@ class MitmPipeline:
                     "session_key": sid,
                     "purpose": "consult",
                     "prompt": consult_prompt,
-                    "model": model_alias,
-                    "effort": effort,
-                    "relay_id": eff_relay_id,
                     "max_hops": 5,
                     "timeout": 75,
                     "collab_dir": str(collab_dir) if collab_dir else None,
-                    "relay_dir": str(relay_dir) if relay_dir else None,
+                    "mitm_dir": str(self._mitm_dir),
                 }
                 if eff_ws_raw:
                     consult_job["cwd"] = eff_ws_raw
@@ -788,37 +750,15 @@ class MitmPipeline:
                                 "tools_turn_count": tools_turns,
                                 "mitm_dir": self._mitm_dir,
                                 "collab_dir": collab_dir,
-                                "relay_dir": relay_dir,
                             },
                             daemon=True,
                         )
                         t_hlp.start()
-                    if diff_changed and (diff_block or diff_files) and (
-                        smart_router.is_post_fix_review_running(board)
-                        or web_relay_store.relay_turn_lock_busy(eff_relay_id, relay_dir)
-                    ):
-                        # Stage-2 review owns the persistent relay, or a slow sidecar
-                        # debate turn currently holds its lock: the advisory relay
-                        # mid-check would only queue behind the turn lock and then time
-                        # out. Skip it - the Helper-native mid-check above still ran.
-                        try:
-                            web_relay_store.append_auto_route_log(
-                                {
-                                    "conversation_id": sid,
-                                    "route": "mid_task_check",
-                                    "reason": (
-                                        "skipped_post_fix_review_running"
-                                        if smart_router.is_post_fix_review_running(board)
-                                        else "skipped_relay_busy"
-                                    ),
-                                    "model": "fast",
-                                    "injected": False,
-                                    "outcome": "skipped",
-                                },
-                                base_dir=relay_dir,
-                            )
-                        except Exception:
-                            pass
+                    if diff_changed and (diff_block or diff_files) and smart_router.is_post_fix_review_running(board):
+                        # Stage-2 review is running: skip the advisory mid-check
+                        # so the two reviewer turns do not pile up. The
+                        # Helper-native mid-check above still ran.
+                        pass
                     elif diff_changed and (diff_block or diff_files):
                         mid_prompt = smart_router.build_mid_task_check_prompt(
                             diff_block,
@@ -830,19 +770,15 @@ class MitmPipeline:
                                 f"{', '.join((board.get('expansion_active') or {}).get('files') or [])}"
                             ).strip() if isinstance(board.get("expansion_active"), dict) else "",
                         )
-                        mid_model, mid_effort = web_relay_store.clamp_web_model_and_effort("fast", "low", w_state)
                         smart_router.trigger_collab_job_thread(
                             {
                                 "session_key": sid,
                                 "purpose": "mid_task_check",
                                 "prompt": mid_prompt,
-                                "model": mid_model,
-                                "effort": mid_effort,
-                                "relay_id": eff_relay_id,
                                 "max_hops": 2,
                                 "timeout": 45,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
-                                "relay_dir": str(relay_dir) if relay_dir else None,
+                                "mitm_dir": str(self._mitm_dir),
                                 "cwd": str(ws_path),
                             }
                         )
@@ -897,31 +833,16 @@ class MitmPipeline:
                             error_excerpt=str(board.get("last_error_excerpt") or ""),
                             agreed_contract=board.get("debate_agreed_contract") or [],
                         )
-                        rev_model, rev_effort = smart_router.pick_smart_web_model(
-                            rev_prompt,
-                            preferred_model="smart",
-                            state=w_state,
-                            purpose="post_fix_review",
-                        )
-                        rev_model, rev_effort = web_relay_store.clamp_web_model_and_effort(
-                            rev_model, rev_effort, w_state
-                        )
                         smart_router.trigger_collab_job_thread(
                             {
                                 "session_key": sid,
                                 "purpose": "post_fix_review",
                                 "prompt": rev_prompt,
-                                "model": rev_model,
-                                "effort": rev_effort,
-                                "relay_id": eff_relay_id,
                                 "diff_hash": diff_hash,
                                 "max_hops": 5,
-                                "max_hops_cap": 9,
-                                "dynamic_max_hops": True,
-                                "max_loop_seconds": 300 if rev_model == "pro" else 180,
                                 "timeout": 110,
                                 "collab_dir": str(collab_dir) if collab_dir else None,
-                                "relay_dir": str(relay_dir) if relay_dir else None,
+                                "mitm_dir": str(self._mitm_dir),
                                 "cwd": str(ws_path),
                             }
                         )
@@ -1063,7 +984,7 @@ class MitmPipeline:
             self._codex_resp_to_session.popitem(last=False)
         self._save_codex_resp_map()
 
-    async def _maybe_short_circuit_web_relay(
+    async def _maybe_short_circuit_reviewer_answer(
         self,
         *,
         host: str,
@@ -1073,7 +994,8 @@ class MitmPipeline:
         model_name: str,
         collab_sid: str,
     ) -> dict[str, Any] | None:
-        if not self.mitm_web_relay_short_circuit:
+        """Present a hook-injected Reviewer ANSWER READY without upstream tokens."""
+        if not self.mitm_short_circuit:
             return None
         path_lower = path.lower()
         if ":generatecontent" not in path_lower and ":streamgeneratecontent" not in path_lower:
@@ -1081,114 +1003,28 @@ class MitmPipeline:
         trailing = _extract_trailing_user_text(contents)
         if not trailing:
             return None
-
-        ready_m = _WR_READY_RE.search(trailing)
-        if ready_m:
-            badge = ready_m.group(1).strip() or "auto"
-            ans = ready_m.group(2).strip()
-            if ans and "NEEDS_LOCAL_TOOLS:" not in ans:
-                out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
-                self._record_usage(
-                    {
-                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "host": host,
-                        "path": path.split("?")[0],
-                        "model": "frostbyte-web-relay",
-                        "is_helper": False,
-                        "is_checkpoint": False,
-                        "status_code": 200,
-                        "elapsed_ms": 0.0,
-                        "session_id": collab_sid,
-                        "collab_session_id": collab_sid,
-                        "messages": len(contents),
-                        "turn_kind": "web_relay_short_circuit",
-                        "prompt_tokens": 0,
-                        "cached_tokens": 0,
-                        "candidates_tokens": 0,
-                        "thoughts_tokens": 0,
-                        "output_tokens": 0,
-                        "total_tokens": 0,
-                    }
-                )
-                self._debug_req("POST", host, path, f"WEB-RELAY-SHORT-CIRCUIT ready model={badge} (0 upstream tokens)")
-                return _build_cloudcode_short_circuit_response(out_text, path=path, pretty_url=pretty_url)
+        ready_m = _REVIEWER_READY_RE.search(trailing)
+        if not ready_m:
             return None
-
-        pre_m = _WR_PRE_TASK_RE.search(trailing)
-        if not pre_m:
+        badge = ready_m.group(1).strip() or "gemini-3-flash"
+        ans = ready_m.group(2).strip()
+        if not ans or "NEEDS_LOCAL_TOOLS:" in ans:
             return None
-        target_model = pre_m.group(1).strip() or "auto"
-        task_id = pre_m.group(2).strip()
-        if not task_id:
-            return None
-
-        from . import smart_router, web_relay_client, web_relay_store
-
-        relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (self._mitm_dir.parent / "web_relay")
-        w_state = web_relay_store.load_state(base_dir=relay_dir)
-        policy = smart_router.normalize_route_policy(w_state.get("auto_route_policy"))
-        if not w_state.get("auto_route") or policy not in ("smart", "aggressive"):
-            return None
-
-        t0 = time.monotonic()
-        already_checked = task_id in self._short_circuit_checked_tasks
-        try:
-            default_wait_s = max(0.0, min(45.0, float(os.environ.get("FROSTBYTE_MITM_WR_WAIT_SEC", "22.0") or 22.0)))
-        except ValueError:
-            default_wait_s = 22.0
-        wait_s = 0.0 if already_checked else default_wait_s
-        if not already_checked:
-            self._short_circuit_checked_tasks[task_id] = None
-            while len(self._short_circuit_checked_tasks) > 256:
-                self._short_circuit_checked_tasks.popitem(last=False)
-        task = await asyncio.to_thread(web_relay_client.wait_for_task, task_id, wait_seconds=wait_s, base_dir=relay_dir)
-        if not isinstance(task, dict) or task.get("status") != "completed":
-            return None
-        if bool(task.get("collab_managed")) and not bool(task.get("collab_done")):
-            return None
-        ans = str(task.get("display_text") or task.get("text") or "").strip()
-        if (
-            not ans
-            or "NEEDS_LOCAL_TOOLS:" in ans
-            or "NEEDS_CONTEXT:" in ans
-            or ans.lstrip().upper().startswith("FIX_PLAN:")
-        ):
-            return None
-        badge = web_relay_client.normalize_mode_display(
-            str(task.get("model_display") or task.get("model") or target_model).strip(),
-            fallback=target_model,
-        ) or target_model
-        out_text = f"[Gemini Web Relay · {badge}]\n\n{ans}"
-        if collab_sid:
-            try:
-                from . import collab_blackboard
-
-                collab_dir = None if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip() else (self._mitm_dir.parent / "collab")
-                b_cur = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
-                pt_cur = b_cur.get("pending_web_task") if isinstance(b_cur, dict) else None
-                if isinstance(pt_cur, dict) and pt_cur.get("task_id") == task_id and pt_cur.get("status") == "running":
-                    collab_blackboard.update_blackboard(
-                        collab_sid,
-                        {"pending_web_task": {**pt_cur, "status": "completed", "model": badge}},
-                        base_dir=collab_dir,
-                    )
-            except Exception:
-                pass
-        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        out_text = f"[Senior Reviewer · {badge}]\n\n{ans}"
         self._record_usage(
             {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "host": host,
                 "path": path.split("?")[0],
-                "model": "frostbyte-web-relay",
+                "model": "frostbyte-reviewer",
                 "is_helper": False,
                 "is_checkpoint": False,
                 "status_code": 200,
-                "elapsed_ms": elapsed_ms,
+                "elapsed_ms": 0.0,
                 "session_id": collab_sid,
                 "collab_session_id": collab_sid,
                 "messages": len(contents),
-                "turn_kind": "web_relay_short_circuit",
+                "turn_kind": "reviewer_short_circuit",
                 "prompt_tokens": 0,
                 "cached_tokens": 0,
                 "candidates_tokens": 0,
@@ -1197,8 +1033,8 @@ class MitmPipeline:
                 "total_tokens": 0,
             }
         )
-        self._debug_req("POST", host, path, f"WEB-RELAY-SHORT-CIRCUIT task={task_id} model={badge} ms={elapsed_ms} (0 upstream tokens)")
-        return _build_cloudcode_short_circuit_response(out_text, path=path, pretty_url=pretty_url, task_id=task_id)
+        self._debug_req("POST", host, path, f"REVIEWER-SHORT-CIRCUIT ready model={badge} (0 upstream tokens)")
+        return _build_cloudcode_short_circuit_response(out_text, path=path, pretty_url=pretty_url)
 
     def _resolve_session_key(
         self,
@@ -1660,7 +1496,7 @@ class MitmPipeline:
 
         fb_sid = _extract_fb_session_id(contents)
         if not is_helper and not is_checkpoint and codex_meta is None:
-            sc_resp = await self._maybe_short_circuit_web_relay(
+            sc_resp = await self._maybe_short_circuit_reviewer_answer(
                 host=host,
                 path=path,
                 pretty_url=pretty_url,
@@ -2071,7 +1907,7 @@ class MitmPipeline:
             eff_collab_sid = fb_sid or session_id or ""
             at_user_boundary = (
                 self._is_user_turn_boundary(contents)
-                and not self._has_active_pending_web_task(collab_sid=eff_collab_sid)
+                and not self._has_active_pending_collab_job(collab_sid=eff_collab_sid)
             )
             auto_compact_active = (
                 bool(self.auto_compact)
@@ -3444,8 +3280,8 @@ class MitmPipeline:
         )
         return pair, cstats
 
-    def _has_active_pending_web_task(self, *, collab_sid: str) -> bool:
-        """Return True if a background Web Relay task is currently running for this session."""
+    def _has_active_pending_collab_job(self, *, collab_sid: str) -> bool:
+        """Return True if a background collab job is currently running for this session."""
         if not collab_sid:
             return False
         try:
@@ -3460,31 +3296,14 @@ class MitmPipeline:
             if not bpath.is_file():
                 return False
             board = collab_blackboard.load_blackboard(collab_sid, base_dir=collab_dir)
-            pt = board.get("pending_web_task")
+            # pending_collab_job is current; pending_web_task read for boards
+            # written before the rename.
+            pt = board.get("pending_collab_job") or board.get("pending_web_task")
             if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
                 return False
             created = float(pt.get("created_at") or 0.0)
             if created > 0.0 and (time.time() - created) > float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS):
                 return False
-            tid = str(pt.get("task_id") or "").strip()
-            if tid and tid != "prespin_pending":
-                try:
-                    from . import web_relay_store
-
-                    relay_dir = (
-                        None
-                        if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
-                        else (self._mitm_dir.parent / "web_relay")
-                    )
-                    t_rec = web_relay_store.load_task(tid, base_dir=relay_dir)
-                except Exception:
-                    t_rec = None
-                if isinstance(t_rec, dict):
-                    t_st = str(t_rec.get("status") or "")
-                    if t_st in ("failed", "error", "cancelled", "timed_out"):
-                        return False
-                    if t_st == "completed" and bool(t_rec.get("collab_done", True)):
-                        return False
             return True
         except Exception:
             return False

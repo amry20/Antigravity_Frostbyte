@@ -246,7 +246,7 @@ _PY_MUTATION_RE = re.compile(
     r"|mkdir\s*\(|\.rename\s*\(|\.commit\s*\(|git\s+(?:add|commit|push))"
 )
 _READONLY_MCP_TOOL_NAMES = frozenset(
-    {"fb_read_slices", "fb_batch_search", "fb_search", "fb_stats", "fb_web_status"}
+    {"fb_read_slices", "fb_batch_search", "fb_search", "fb_stats"}
 )
 
 
@@ -692,12 +692,12 @@ def _check_collab_write_lock(sid: str) -> dict[str, Any] | None:
 
 Authority model: the executor authors the plan and challengers only hold the gate
 inside a bounded dissent window. This lock therefore never waits on remote
-liveness - a silent/degraded relay cannot freeze the writer.
+liveness - a silent/degraded reviewer cannot freeze the writer.
 """
     if not sid or sid == "default":
         return None
     try:
-        from . import collab_blackboard, web_relay_store
+        from . import collab_blackboard
 
         cdir = collab_blackboard.resolve_collab_dir()
         bpath, _ = collab_blackboard._board_paths(sid, cdir)
@@ -710,7 +710,7 @@ liveness - a silent/degraded relay cannot freeze the writer.
         plan_round = int(board.get("plan_negotiation_round") or 0)
         if plan_cons == "approved":
             # Approved pre-execution plan opens the write-lock. A still-running read-only
-            # Web Relay audit/QA task must not re-block the executor from applying the fix.
+            # reviewer audit/QA job must not re-block the executor from applying the fix.
             # Bind the approval to this exact plan the first time we see it, so later
             # challenger dissent is post-approval review instead of a re-freeze
             # (a time-based approval - challenger window expired - has no write path).
@@ -740,7 +740,7 @@ liveness - a silent/degraded relay cannot freeze the writer.
             rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
             ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
             if plan_cons != "rejected" and hv == "pending" and rv == "pending":
-                pt_chk = board.get("pending_web_task")
+                pt_chk = board.get("pending_collab_job") or board.get("pending_web_task")
                 if not isinstance(pt_chk, dict) or not pt_chk:
                     if (
                         not debate_live
@@ -754,20 +754,7 @@ liveness - a silent/degraded relay cannot freeze the writer.
                     pt_expired = pt_created > 0.0 and (time.time() - pt_created) >= float(
                         collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS
                     )
-                    pt_tid = str(pt_chk.get("task_id") or "").strip()
-                    pt_failed = False
-                    if pt_tid and pt_tid != "prespin_pending":
-                        try:
-                            t_chk = web_relay_store.load_task(pt_tid)
-                            pt_failed = isinstance(t_chk, dict) and str(t_chk.get("status") or "") in (
-                                "failed",
-                                "error",
-                                "cancelled",
-                                "timed_out",
-                            )
-                        except Exception:
-                            pt_failed = False
-                    if pt_expired or pt_failed:
+                    if pt_expired:
                         # Task died mid-debate: keep the lock closed (the gate-hold
                         # redispatch machinery re-dispatches); releasing here let
                         # Main write files while the reviewer never finished (u15b).
@@ -790,7 +777,7 @@ liveness - a silent/degraded relay cannot freeze the writer.
                     if _cn:
                         _so = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
                         _unsigned = []
-                        for _a, _r in (("helper", "helper"), ("web_relay", "reviewer"), ("main", "executor")):
+                        for _a, _r in (("helper", "helper"), ("challenger", "reviewer"), ("main", "executor")):
                             _conf = {str(x).strip() for x in (_so.get(_a) or [])}
                             if any(n not in _conf for n in _cn):
                                 _unsigned.append(_r)
@@ -802,7 +789,7 @@ liveness - a silent/degraded relay cannot freeze the writer.
                             _min_c, _ = collab_blackboard._debate_thresholds()
                             _confs = board.get("debate_actor_confidence") if isinstance(board.get("debate_actor_confidence"), dict) else {}
                             _low = []
-                            for _a in ("web_relay", "helper", "main"):
+                            for _a in ("challenger", "helper", "main"):
                                 try:
                                     _cv = float(_confs.get(_a))
                                 except (TypeError, ValueError):
@@ -840,30 +827,20 @@ liveness - a silent/degraded relay cannot freeze the writer.
                     "with responses[].disposition='accepted_risk' and a rationale."
                 ),
             }
-        pt = board.get("pending_web_task")
+        pt = board.get("pending_collab_job") or board.get("pending_web_task")
         if not isinstance(pt, dict) or str(pt.get("status") or "") != "running":
             return None
         pt_purpose = str(pt.get("purpose") or "")
         last_route = str(board.get("last_route") or "")
         if pt_purpose == "plan":
             pass
-        elif last_route in ("web_relay", "hybrid_pack") and pt_purpose in ("qa", "hybrid_pack", "needs_context"):
+        elif last_route == "hybrid_pack" and pt_purpose in ("qa", "hybrid_pack", "needs_context"):
             pass
         else:
             return None
         created = float(pt.get("created_at") or 0.0)
         if created > 0.0 and (time.time() - created) >= float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS):
             return None
-        tid = str(pt.get("task_id") or "").strip()
-        if tid and tid != "prespin_pending":
-            try:
-                t_rec = web_relay_store.load_task(tid)
-            except Exception:
-                t_rec = None
-            if isinstance(t_rec, dict) and str(t_rec.get("status") or "") in ("failed", "error", "cancelled", "timed_out"):
-                return None
-            if isinstance(t_rec, dict) and str(t_rec.get("status") or "") == "completed" and bool(t_rec.get("collab_done", True)):
-                return None
         return {
             "decision": "deny",
                 "reason": (
@@ -953,7 +930,7 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
             "Reading a file does not close it (it stays partially_resolved). If it truly cannot be proven locally, "
             "close it explicitly with disposition='accepted_risk' + rationale - that is surfaced in the brief, not hidden.\n"
             "- Challengers cannot freeze you: their objections only hold inside the dissent window; silence, "
-            "a degraded relay, or an exhausted challenge budget never blocks your writes.\n"
+            "a degraded reviewer, or an exhausted challenge budget never blocks your writes.\n"
             "Never vote agree merely to open the write lock."
         )
         # Anti-flood: hash the complete rendered gate instruction (including votes,
@@ -999,15 +976,15 @@ def _maybe_redispatch_gate_hold(
     cdir: Any = None,
     board: dict[str, Any],
     ws_cwd: Path | None = None,
-    rdir: Path | None = None,
     mdir: Path | None = None,
 ) -> bool:
     """Quality gate held approval after unanimous votes: dispatch a targeted
     debate step immediately instead of waiting for the next poll/goal cycle.
 
-    Throttled (45s) and skipped while a web task is already running, so repeated
-    tool calls cannot storm the relay. The debate loop's scheduler routes the
-    turn to the weakest actor (confidence/grounding/unverified claims).
+    Throttled (45s) and skipped while a collab job is already running, so
+    repeated tool calls cannot storm the reviewer. The debate loop's
+    scheduler routes the turn to the weakest actor (confidence/grounding/
+    unverified claims).
     """
     from . import collab_blackboard, smart_router
 
@@ -1018,7 +995,7 @@ def _maybe_redispatch_gate_hold(
         )
         if not votes_agree:
             return False
-        pt = board.get("pending_web_task")
+        pt = board.get("pending_collab_job") or board.get("pending_web_task")
         if isinstance(pt, dict) and str(pt.get("status") or "") == "running":
             return False
         now = time.time()
@@ -1068,7 +1045,6 @@ def _maybe_redispatch_gate_hold(
         except Exception:
             _diag = {}
         collab_blackboard.update_blackboard(sid, {"debate_gate_redispatch_at": now}, base_dir=cdir)
-        rid_ws = smart_router.build_collab_relay_id(sid, workspace_cwd=str(ws_cwd)) if ws_cwd else sid
         _diag_hint = f" Stall diagnosis: {_diag.get('summary')}." if isinstance(_diag, dict) and _diag.get("stalled") else ""
         job = {
             "session_key": sid,
@@ -1077,30 +1053,20 @@ def _maybe_redispatch_gate_hold(
                 f"[FrostByte Quality Gate Hold | status={gate}] Continue the pre-execution debate: "
                 f"the quality gate is unmet (confidence/grounding/unverified claims). Run targeted verification turns.{_diag_hint}"
             ),
-            "model": "fast",
-            "effort": "auto",
-            "relay_id": rid_ws,
             "debate_enabled": True,
             "max_hops": 4,
             "max_hops_cap": 8,
-            "max_loop_seconds": 150,
             "timeout": 90,
             "collab_dir": str(cdir) if cdir else None,
-            "relay_dir": str(rdir) if rdir else None,
             "mitm_dir": str(mdir) if mdir else None,
             "cwd": str(ws_cwd) if ws_cwd else None,
         }
         try:
-            collab_blackboard.set_pending_web_task(
+            collab_blackboard.update_blackboard(
                 sid,
-                task_id="prespin_pending",
-                purpose="plan",
-                model="fast",
-                relay_id=rid_ws,
-                prompt_preview=job["prompt"],
-                hops_used=1,
-                max_hops=4,
-                status="running",
+                {"pending_collab_job": {"purpose": "plan", "prompt_preview": job["prompt"][:280],
+                                        "hops_used": 1, "max_hops": 4, "status": "running",
+                                        "created_at": time.time()}},
                 base_dir=cdir,
             )
         except Exception:
@@ -1108,7 +1074,7 @@ def _maybe_redispatch_gate_hold(
         ok = bool(smart_router.trigger_collab_job_async(job, allow_subprocess=True))
         if not ok:
             try:
-                collab_blackboard.clear_pending_web_task(sid, base_dir=cdir)
+                collab_blackboard.update_blackboard(sid, {"pending_collab_job": {}}, base_dir=cdir)
             except Exception:
                 pass
         return ok
@@ -1219,11 +1185,10 @@ def _record_session_edit_guard(
         pass
 
 
-_CONSECUTIVE_DEDUP_EXEMPT_TOOLS = frozenset({"command_status", "fb_web_status"})
+_CONSECUTIVE_DEDUP_EXEMPT_TOOLS = frozenset({"command_status"})
 _NO_DIFF_EXEMPT_TOOLS = frozenset(
     {
         "command_status",
-        "fb_web_status",
         "send_message",
         "manage_subagents",
         "manage_task",
@@ -1532,7 +1497,7 @@ def _check_consecutive_tool_and_diff_circuit(
             baseline_hash = str(board.get("baseline_diff_hash") or "")
             live_diff = bool(diff_hash) and diff_hash != baseline_hash
             has_modified = bool(board.get("modified_files"))
-            pending_task = board.get("pending_web_task")
+            pending_task = board.get("pending_collab_job") or board.get("pending_web_task")
             review_pending = bool(board.get("requires_post_review")) and (
                 str(board.get("consensus") or "") == "pending"
                 or (
@@ -2552,19 +2517,6 @@ def handle_session_start(
         workspace = _resolve_session_workspace(payload)
         if workspace is None:
             return {}
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
-            try:
-                from . import web_relay_store
-
-                rdir_ss = (Path(cfg.data_dir).expanduser().resolve() / "web_relay").resolve()
-                ws_rid_ss = web_relay_store.build_workspace_relay_id(workspace)
-                if ws_rid_ss.startswith("ws_"):
-                    web_relay_store.update_state(
-                        {"active_workspace_relay_id": ws_rid_ss, "active_workspace_cwd": str(workspace)},
-                        base_dir=rdir_ss,
-                    )
-            except Exception:
-                pass
         reminder = _build_session_tool_reminder(cfg)
         reminder_bytes = len(reminder.encode("utf-8")) + 1
         snapshot = session_snapshot(
@@ -2612,13 +2564,13 @@ def _extract_conversation_id(payload: dict[str, Any] | None) -> str:
     )
 
 
-_WEB_RELAY_TOOL_PATH_RE = re.compile(
+_INTENT_TOOL_PATH_RE = re.compile(
     r"(?:https?://|[A-Za-z]:\\|/(?:src|tests|app|home|users|var|etc|tmp)/|\./[\w.-]+"
     r"|\b[\w.-]+\.(?:py|pyw|c|cc|cpp|cxx|h|hpp|ino|js|jsx|ts|tsx|mjs|cjs|html|css|scss|json|jsonl|yaml|yml|toml|md|txt|log|bin|elf|hex|csv|sql|sh|ps1|bat|cmd)\b"
     r"|`[^`]*(?:[/\\._():]|--)[^`]*`)",
     re.IGNORECASE,
 )
-_WEB_RELAY_TOOL_ACTION_RE = re.compile(
+_INTENT_TOOL_ACTION_RE = re.compile(
     r"\b(?:edit|ubah|ganti|modifikasi|perbaiki|fix|patch|hapus|delete|remove|rename|pindahkan|"
     r"buatkan?\s+file|tulis\s+file|baca|read|cek\s+file|lihat\s+file|inspect|cari\s+di|grep|search|"
     r"audit|refactor|implement|implementasi|kerjakan|tambahkan\s+ke|pasang|tutup\s+temuan|"
@@ -2626,22 +2578,22 @@ _WEB_RELAY_TOOL_ACTION_RE = re.compile(
     r"esp32|stm32|mcu|board|firmware|hardware|git|commit|push|pull|diff|merge|rebase|branch|stash|"
     r"restart|server|proxy|mitm|dashboard|doctor|install|uninstall|pip|npm|npx|pnpm|yarn|cmake|"
     r"idf\.py|cargo|localhost|127\.0\.0\.1|"
-    r"frostbyte|web[\s_-]?relay|subagent|hook|hooks\.json|memory\.md|agents\.md|shaping_config|mcp|cdp|cookie|login)\b",
+    r"frostbyte|subagent|hook|hooks\.json|memory\.md|agents\.md|shaping_config|mcp|cdp|cookie|login)\b",
     re.IGNORECASE,
 )
-_WEB_RELAY_SHORT_CONT_RE = re.compile(
+_INTENT_SHORT_CONT_RE = re.compile(
     r"^(?:lanjut|lanjutkan|continue|coba|cek|cek\s+lagi|ulangi|retry|sudah|oke|ok|ya|iya|sip|gas|"
     r"tidak|bukan|itu|tadi|barusan|kenapa\s+error|masih\s+error|gagal|belum\s+jalan)[!.?]*$",
     re.IGNORECASE,
 )
-_WEB_RELAY_QA_RE = re.compile(
+_INTENT_QA_RE = re.compile(
     r"\b(?:apa\s+itu|apa\s+beda(?:nya)?|perbedaan|jelaskan|ceritakan|rangkum|ringkas|terjemahkan|translate|"
     r"artinya|bagaimana\s+(?:cara|prinsip|kerja)|mengapa|kenapa\s+(?:secara|bisa)|kapan\s+sebaiknya|"
     r"mana\s+yang\s+lebih|bandingkan|compare|explain|what\s+(?:is|are)|why\s+(?:does|do|is|are)|"
     r"how\s+(?:does|do|to)|difference\s+between|summarize|summarise|brainstorm|ide|konsep|teori|rumus|hitung|konversi)\b",
     re.IGNORECASE,
 )
-_WEB_RELAY_QA_STARTER_RE = re.compile(
+_INTENT_QA_STARTER_RE = re.compile(
     r"^(?:apa|siapa|kapan|dimana|di\s+mana|mengapa|kenapa|bagaimana|jelaskan|explain|what|why|how|who|when|where)\b",
     re.IGNORECASE,
 )
@@ -2652,27 +2604,24 @@ _DIRECT_MAIN_IDE_RE = re.compile(
 )
 
 
-def classify_web_relay_intent(prompt: str) -> tuple[str, str]:
-    """Classify user prompt into ('tools' | 'web_relay' | 'auto' | 'skip', reason)."""
+def classify_prompt_intent(prompt: str) -> tuple[str, str]:
+    """Classify user prompt into ('tools' | 'hybrid_pack' | 'auto' | 'skip', reason)."""
     text = (prompt or "").strip()
     if not text:
         return "skip", "empty"
-    low = text.lower()
-    if any(tok in low for tok in ("[fb-web-relay]", "fb_web_chat", "fb_web_status", "fb_web_reply", "fb-web-relay")):
-        return "skip", "internal_relay"
-    if _DIRECT_MAIN_IDE_RE.search(text) and not _WEB_RELAY_TOOL_ACTION_RE.search(text):
+    if _DIRECT_MAIN_IDE_RE.search(text) and not _INTENT_TOOL_ACTION_RE.search(text):
         return "skip", "direct_main_ide"
-    if _WEB_RELAY_TOOL_PATH_RE.search(text):
+    if _INTENT_TOOL_PATH_RE.search(text):
         return "tools", "path_or_code"
-    if _WEB_RELAY_TOOL_ACTION_RE.search(text):
+    if _INTENT_TOOL_ACTION_RE.search(text):
         return "tools", "tool_keyword"
-    if _WEB_RELAY_SHORT_CONT_RE.match(text):
+    if _INTENT_SHORT_CONT_RE.match(text):
         return "tools", "short_continuation"
     words = text.split()
-    if len(words) <= 3 and "?" not in text and not _WEB_RELAY_QA_STARTER_RE.match(text):
+    if len(words) <= 3 and "?" not in text and not _INTENT_QA_STARTER_RE.match(text):
         return "tools", "terse_followup"
-    if _WEB_RELAY_QA_RE.search(text):
-        return "web_relay", "standalone_qa"
+    if _INTENT_QA_RE.search(text):
+        return "hybrid_pack", "standalone_qa"
     return "auto", "ambiguous"
 
 
@@ -2799,15 +2748,34 @@ def _try_dashboard_collab_dispatch(
     return {}
 
 
+def _append_auto_route_log(collab_dir: Any, entry: dict[str, Any]) -> None:
+    """Append one routing decision to <collab_dir>/auto_route.jsonl (best-effort)."""
+    try:
+        from . import collab_blackboard
+
+        base = Path(collab_dir) if collab_dir else collab_blackboard.resolve_collab_dir()
+        base.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}
+        with (base / "auto_route.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def handle_pre_invocation(
     payload: dict[str, Any] | None = None,
     *,
     config: Config | None = None,
-    relay_base_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Build Antigravity PreInvocation injectSteps JSON for smart 3-tier routing & Blackboard advisories (fail-open -> {})."""
+    """Build Antigravity PreInvocation injectSteps JSON for smart routing & Blackboard advisories (fail-open -> {}).
+
+    Routes: tools (Main IDE executes; optional native-debate prespin),
+    hybrid_pack (evidence pack + native gemini-3-flash Senior Reviewer
+    debate, packet returns as a board advisory), helper_direct (flash-lite
+    answers inline), skip/auto (no injection / Main decides).
+    """
     try:
-        from . import collab_blackboard, smart_router, web_relay_store
+        from . import collab_blackboard, smart_router
 
         data = payload if isinstance(payload, dict) else {}
         raw_key = str(
@@ -2816,52 +2784,30 @@ def handle_pre_invocation(
             or data.get("cascadeId")
             or data.get("sessionId")
             or data.get("session_id")
-            or data.get("relayId")
-            or data.get("relay_id")
             or data.get("sessionKey")
             or data.get("session_key")
             or ""
         ).strip()
-
-        env_relay_dir = (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
-        if relay_base_dir is not None:
-            rdir = Path(relay_base_dir).expanduser().resolve()
-        elif env_relay_dir:
-            rdir = Path(env_relay_dir).expanduser().resolve()
-        elif config is not None:
-            rdir = (Path(config.data_dir).expanduser().resolve() / "web_relay").resolve()
-        else:
-            rdir = web_relay_store.resolve_web_relay_dir()
+        rid = collab_blackboard.validate_session_key(raw_key) if raw_key else "default"
 
         env_collab_dir = (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip()
         if env_collab_dir:
             cdir: Path | None = Path(env_collab_dir).expanduser().resolve()
         elif config is not None:
             cdir = (Path(config.data_dir).expanduser().resolve() / "collab").resolve()
-        elif relay_base_dir is not None:
-            cdir = (Path(relay_base_dir).expanduser().resolve().parent / "collab").resolve()
         else:
-            cdir = None
+            cdir = collab_blackboard.resolve_collab_dir()
 
         env_mitm_dir = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
         if env_mitm_dir:
             mdir: Path | None = Path(env_mitm_dir).expanduser().resolve()
         elif config is not None:
             mdir = (Path(config.data_dir).expanduser().resolve() / "mitm").resolve()
-        elif relay_base_dir is not None:
-            mdir = (Path(relay_base_dir).expanduser().resolve().parent / "mitm").resolve()
         else:
             mdir = Config.from_env().data_dir / "mitm"
 
-        rid = web_relay_store.validate_relay_id(raw_key) if raw_key else "default"
-        relay_file = (rdir / "relays" / f"{rid}.json") if raw_key else None
-        relay_state = (
-            web_relay_store.load_relay(rid, base_dir=rdir)
-            if (relay_file is not None and relay_file.is_file())
-            else {}
-        )
         is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        allow_bg = (not is_pytest) and (relay_base_dir is None)
+        allow_bg = not is_pytest
 
         # Heartbeat: stamp the agent's board with the last real turn time so the CIE wake
         # supervisor only launches a headless build worker when the agent is genuinely idle.
@@ -2911,63 +2857,32 @@ def handle_pre_invocation(
             router_source: str = "",
             router_model: str = "",
             helper_error: str = "",
-            web_model: str = "",
-            task_id: str = "",
             outcome: str = "",
             router_ms: int | None = None,
-            relay_target: str = "",
         ) -> None:
-            try:
-                web_relay_store.append_auto_route_log(
-                    {
-                        "conversation_id": rid,
-                        "invocation_num": inv_idx,
-                        "route": route_val,
-                        "reason": reason_val,
-                        "model": model_val,
-                        "injected": injected_val,
-                        "prompt_preview": prompt,
-                        "router_source": router_source,
-                        "router_model": router_model,
-                        "helper_error": helper_error,
-                        "web_model": web_model,
-                        "task_id": task_id,
-                        "outcome": outcome,
-                        "router_ms": router_ms,
-                        "relay_id": relay_target,
-                    },
-                    base_dir=rdir,
-                )
-            except Exception:
-                pass
-
-        if relay_state.get("relay_enabled") is True:
-            sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
-            model_val = str(relay_state.get("model") or "auto").strip() or "auto"
-            msg = (
-                f"[FrostByte Web Relay ACTIVE | session_key={rid} | subagent_id={sub_id}] "
-                "Delegate to flash_lite subagent `fb-web-relay`; "
-                "never poll fb_web_status from main context."
+            _append_auto_route_log(
+                cdir,
+                {
+                    "conversation_id": rid,
+                    "invocation_num": inv_idx,
+                    "route": route_val,
+                    "reason": reason_val,
+                    "model": model_val,
+                    "injected": injected_val,
+                    "prompt_preview": prompt[:280],
+                    "router_source": router_source,
+                    "router_model": router_model,
+                    "helper_error": helper_error,
+                    "outcome": outcome,
+                    "router_ms": router_ms,
+                },
             )
-            if prompt:
-                _log_route("forced_relay", "relay_enabled", model_val, True, 0)
-            return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
-        if relay_state.get("relay_enabled") is False:
-            return {}
-
-        agent_name = str(data.get("agentName") or data.get("agent_name") or "").strip().lower()
         parent_cid = str(data.get("parentConversationId") or data.get("parent_conversation_id") or "").strip()
-        if agent_name == "fb-web-relay" or parent_cid:
+        if parent_cid:
             return {}
 
-        state = web_relay_store.load_state(base_dir=rdir)
-        from . import web_relay_client as _wrc
-        _relay_ready = _wrc.relay_ready_for_dispatch(state, rdir)
-        policy = smart_router.normalize_route_policy(
-            state.get("auto_route_policy"),
-            auto_route_enabled=state.get("auto_route"),
-        )
+        auto_enabled, policy = smart_router.auto_route_policy()
 
         inv_raw = data.get("invocationNum")
         inv_num = 0
@@ -2991,20 +2906,19 @@ def handle_pre_invocation(
             )
         )
 
-        # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up or resumed subagent steps
+        # Non-blocking (<25ms) Shared Blackboard advisory / escalation path for follow-up or resumed steps
         if inv_num != 0 or is_resumed_step:
             board = prev_board
             if board.get("escalation_flag"):
-                reason = str(board.get("last_escalation_reason") or "web_relay_incomplete")
+                reason = str(board.get("last_escalation_reason") or "reviewer_incomplete")
                 collab_blackboard.update_blackboard(rid, {"escalation_flag": False, "last_escalation_reason": ""}, base_dir=cdir)
                 esc_msg = (
                     f"[FrostByte Auto-Escalation | reason={reason} | fb_sid={rid}] "
-                    "Web Relay could not complete with local context. Proceed directly with local workspace tools."
+                    "Senior Reviewer could not complete with local context. Proceed directly with local workspace tools."
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": esc_msg}}]}
             # CIE build tree ready -> surface it at the START of the turn (before any tool-call)
             # so the queued idea tree gets implemented immediately rather than after the turn.
-            # Not spawn-gated (it only drains the board + injects a message, like an advisory).
             if board.get("cie_build_pending"):
                 _cie_note = collab_blackboard.next_cie_build_note(rid, base_dir=cdir)
                 if _cie_note:
@@ -3013,7 +2927,7 @@ def handle_pre_invocation(
             if note:
                 adv_msg = (
                     f"[FrostByte Smart Collab Advisory | purpose={note.get('purpose') or 'consult'} "
-                    f"| source={note.get('source') or 'web_relay'} | model={note.get('model') or 'auto'} | fb_sid={rid}]\n"
+                    f"| source={note.get('source') or 'reviewer'} | model={note.get('model') or 'gemini-3-flash'} | fb_sid={rid}]\n"
                     f"{note.get('text') or ''}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
@@ -3021,14 +2935,15 @@ def handle_pre_invocation(
             # in background while verification/tests continue so review arrives before final summary.
             if (
                 allow_bg
-                and _relay_ready
+                and auto_enabled
                 and policy in ("smart", "aggressive")
                 and (str(board.get("last_route") or "") == "tools" or bool(board.get("requires_post_review")))
                 and bool(board.get("requires_post_review"))
             ):
                 ws_raw = str(board.get("workspace_cwd") or "").strip()
                 ws_path = Path(ws_raw) if ws_raw else None
-                pending_rev = board.get("pending_web_task") if isinstance(board.get("pending_web_task"), dict) else {}
+                pending_rev = board.get("pending_collab_job") or board.get("pending_web_task")
+                pending_rev = pending_rev if isinstance(pending_rev, dict) else {}
                 rev_already_running = (
                     str(pending_rev.get("status") or "") == "running"
                     and str(pending_rev.get("purpose") or "") == "post_fix_review"
@@ -3081,31 +2996,14 @@ def handle_pre_invocation(
                                 test_verified=test_ver,
                                 agreed_contract=board.get("debate_agreed_contract") or [],
                             )
-                            rev_model, rev_effort = smart_router.pick_smart_web_model(
-                                rev_prompt,
-                                preferred_model=("fast" if str(state.get("auto_route_model") or "").strip().lower() == "fast" else "smart"),
-                                state=state,
-                                purpose="post_fix_review",
-                            )
                             rev_job = {
                                 "session_key": rid,
                                 "purpose": "post_fix_review",
                                 "prompt": rev_prompt,
-                                "model": rev_model,
-                                "effort": rev_effort,
-                                "relay_id": smart_router.build_collab_relay_id(
-                                    rid,
-                                    workspace_cwd=board.get("workspace_cwd") or _extract_workspace_cwd(data),
-                                ),
                                 "diff_hash": cur_diff_hash,
                                 "max_hops": 5,
-                                "max_hops_cap": 9,
-                                "dynamic_max_hops": True,
-                                "max_loop_seconds": 360 if rev_model == "pro" else 200,
-                                "timeout": 240 if rev_model == "pro" else 120,
-                                "wait_seconds": 0.0,
+                                "timeout": 180,
                                 "collab_dir": str(cdir) if cdir else None,
-                                "relay_dir": str(rdir) if rdir else None,
                                 "mitm_dir": str(mdir) if mdir else None,
                                 "cwd": str(ws_path),
                             }
@@ -3113,10 +3011,10 @@ def handle_pre_invocation(
                                 smart_router.trigger_collab_job_async(rev_job, allow_subprocess=True)
             return {}
 
-        if not state.get("auto_route") or policy == "off":
+        if not auto_enabled or policy == "off":
             return {}
 
-        # Reset per-turn diff circuit breaker on brand-new user prompts (never inherit stale counts across turns)
+        # Reset per-turn diff circuit breaker on brand-new user prompts
         if rid and rid != "default":
             try:
                 cfg_guard = config if config is not None else Config.from_env()
@@ -3129,23 +3027,16 @@ def handle_pre_invocation(
             except Exception:
                 pass
 
-        model_pref = str(state.get("auto_route_model") or "auto").strip() or "auto"
         if not prompt:
-            return {}
-        if not _relay_ready:
-            _log_route("skip", "not_logged_in", model_pref, False, inv_num)
             return {}
 
         prev_goal = str(prev_board.get("goal_summary") or "")
         prev_route = str(prev_board.get("last_route") or "")
-
         ws_cwd = _extract_workspace_cwd(data)
         decision = smart_router.classify_prompt_hybrid(
             prompt,
             policy=policy,
-            preferred_model=model_pref,
             mitm_dir=mdir,
-            web_state=state,
             prev_goal=prev_goal,
             prev_route=prev_route,
             workspace_name=ws_cwd.name,
@@ -3154,14 +3045,11 @@ def handle_pre_invocation(
         )
         route = decision["route"]
         reason = decision["reason"]
-        target_model = decision["web_model"]
-        target_effort = decision["effort"]
         router_src = decision["router_source"]
         router_mdl = str(decision.get("router_model") or "")
         helper_err = str(decision.get("helper_error") or "")
         router_ms = decision["router_ms"]
-        topic = decision.get("relay_topic") or ""
-        target_rid = smart_router.build_collab_relay_id(rid, workspace_cwd=ws_cwd)
+        reviewer_model = "gemini-3-flash"
         try:
             goal_now = " ".join(prompt.split())[:280]
             prev_primary = str(prev_board.get("primary_goal") or "").strip()
@@ -3172,32 +3060,16 @@ def handle_pre_invocation(
                 p_ttl = float(prev_plan.get("ttl_sec") or 600.0)
                 if p_created > 0.0 and (time.time() - p_created) <= p_ttl:
                     has_active_audit_plan = True
-            _ack_match = re.match(
-                r"^(?:oke|ok|ya)(?:[,.:!\s]+(.*))?$",
-                goal_now,
-                re.IGNORECASE,
-            )
+            _ack_match = re.match(r"^(?:oke|ok|ya)(?:[,.:!\s]+(.*))?$", goal_now, re.IGNORECASE)
             _ack_tail = (_ack_match.group(1) or "").strip() if _ack_match else ""
             _is_ack_followup = bool(_ack_match) and (
                 len(goal_now.split()) <= 7
-                or bool(
-                    re.match(
-                        r"^(?:terapkan|lakukan|lanjut(?:kan)?|kerjakan|perbaiki(?:\s+semua)?|eksekusi)\b",
-                        _ack_tail,
-                        re.IGNORECASE,
-                    )
-                )
+                or bool(re.match(r"^(?:terapkan|lakukan|lanjut(?:kan)?|kerjakan|perbaiki(?:\s+semua)?|eksekusi)\b", _ack_tail, re.IGNORECASE))
             )
             is_followup_msg = (
                 len(goal_now.split()) <= 7
                 or _is_ack_followup
-                or bool(
-                    re.match(
-                        r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua)\b",
-                        goal_now,
-                        re.IGNORECASE,
-                    )
-                )
+                or bool(re.match(r"^(?:ada\s+ide|kenapa|mengapa|bagaimana|gimana|audit\s+lagi|cek\s+lagi|terapkan|lakukan|lanjut|perbaiki\s+semua)\b", goal_now, re.IGNORECASE))
             )
             prev_locked = bool(
                 _READONLY_GOAL_CONSTRAINT_RE.search(prev_primary)
@@ -3216,7 +3088,6 @@ def handle_pre_invocation(
                 "primary_goal": primary_goal_now,
                 "last_route": route,
                 "workspace_cwd": str(ws_cwd),
-                "workspace_relay_id": target_rid,
                 "requires_post_review": (bool(decision.get("requires_post_review")) if route == "tools" else False),
                 "escalation_flag": False,
                 "last_escalation_reason": "",
@@ -3231,15 +3102,13 @@ def handle_pre_invocation(
                 board_patch["helper_summary"] = helper_note_board[:420]
             if route == "tools":
                 board_patch["baseline_diff_hash"] = smart_router.compute_git_diff_hash(ws_cwd)
-            elif route in ("web_relay", "hybrid_pack"):
+            elif route == "hybrid_pack":
                 board_patch["last_audit_plan"] = {}
-            if re.search(r"\b(?:jangan|don'?t|do\s+not|no)\s+(?:edit|ubah|modify|write|tulis)\b", goal_now, re.IGNORECASE):
+            if re.search(r"\b(?:jangan|don't|do\s+not|no)\s+(?:edit|ubah|modify|write|tulis)\b", goal_now, re.IGNORECASE):
                 board_patch["modified_files"] = []
                 board_patch["last_exec_summary"] = {}
                 board_patch["last_peer_check_diff_hash"] = ""
-            prev_plan_cons = (
-                collab_blackboard.compute_plan_consensus(prev_board) if isinstance(prev_board, dict) else "none"
-            )
+            prev_plan_cons = collab_blackboard.compute_plan_consensus(prev_board) if isinstance(prev_board, dict) else "none"
             preserve_plan_votes = bool(
                 (route == "tools" and has_active_audit_plan)
                 or (
@@ -3287,46 +3156,25 @@ def handle_pre_invocation(
                     board_patch["debate_verification"] = {}
                     board_patch["debate_last_error"] = ""
                     board_patch["debate_outcome_reason"] = ""
-            collab_blackboard.update_blackboard(
-                rid,
-                board_patch,
-                base_dir=cdir,
-            )
+            collab_blackboard.update_blackboard(rid, board_patch, base_dir=cdir)
             collab_blackboard.append_recent_turn(
-                rid,
-                role="user",
-                text=goal_now,
-                route=route,
-                source=router_src,
-                base_dir=cdir,
+                rid, role="user", text=goal_now, route=route, source=router_src, base_dir=cdir
             )
-            if allow_bg and target_rid.startswith("ws_"):
-                web_relay_store.update_state(
-                    {"active_workspace_relay_id": target_rid, "active_workspace_cwd": str(ws_cwd)},
-                    base_dir=rdir,
-                )
         except Exception:
             pass
 
         if route == "skip":
-            _log_route(route, reason, target_model, False, inv_num, router_source=router_src, router_model=router_mdl, helper_error=helper_err, web_model=target_model, router_ms=router_ms)
+            _log_route(route, reason, reviewer_model, False, inv_num,
+                       router_source=router_src, router_model=router_mdl,
+                       helper_error=helper_err, router_ms=router_ms)
             return {}
 
         if route == "helper_direct":
             direct_ans = str(decision.get("helper_note") or "").strip()
-            _log_route(
-                route,
-                reason,
-                router_mdl or "gemini-3.5-flash-lite",
-                bool(direct_ans),
-                inv_num,
-                router_source=router_src,
-                router_model=router_mdl,
-                helper_error=helper_err,
-                web_model=target_model,
-                outcome="helper_direct",
-                router_ms=router_ms,
-            )
+            _log_route(route, reason, router_mdl or "gemini-3.5-flash-lite",
+                       bool(direct_ans), inv_num, router_source=router_src,
+                       router_model=router_mdl, helper_error=helper_err,
+                       outcome="helper_direct", router_ms=router_ms)
             if direct_ans:
                 return {
                     "injectSteps": [
@@ -3335,7 +3183,7 @@ def handle_pre_invocation(
                                 "systemMessage": (
                                     f"[FrostByte Helper Direct | mode=helper_direct | model={router_mdl or 'gemini-3.5-flash-lite'} | src={router_src} | fb_sid={rid}] "
                                     "Helper (`gemini-3.5-flash-lite`) answered this prompt directly based on semantic intent. "
-                                    "Do NOT invoke `fb-web-relay` or local tools; present Helper's reply below clearly to the user starting with `[Helper · gemini-3.5-flash-lite]`:\n\n"
+                                    "Do NOT invoke local tools; present Helper's reply below clearly to the user starting with `[Helper · gemini-3.5-flash-lite]`:\n\n"
                                     f"<<<HELPER_DIRECT_ANSWER>>>\n{direct_ans}\n<<<END_HELPER_DIRECT_ANSWER>>>"
                                 )
                             }
@@ -3348,10 +3196,8 @@ def handle_pre_invocation(
             _debate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
         except Exception:
             _debate_board = None
-        # Reliable expansion arming at the most frequent hook point (every tools
-        # call). post_invocation has early-returns that can skip its arming, so arm
-        # here too; the dispatch block just below reads expansion_due from the board.
-        if route == "tools" and isinstance(_debate_board, dict) and not os.environ.get("PYTEST_CURRENT_TEST"):
+        # Reliable expansion arming at the most frequent hook point (every tools call).
+        if route == "tools" and isinstance(_debate_board, dict) and not is_pytest:
             try:
                 _reb = collab_blackboard.maybe_arm_expansion(rid, base_dir=cdir)
                 if isinstance(_reb, dict):
@@ -3363,48 +3209,34 @@ def handle_pre_invocation(
             and isinstance(_debate_board, dict)
             and collab_blackboard.debate_needs_redispatch(_debate_board)
         ):
-            # Gate held approval after unanimous votes: re-dispatch a targeted
-            # verification turn now (throttled) instead of stalling until the
-            # next goal/poll cycle.
-            _maybe_redispatch_gate_hold(rid, cdir=cdir, board=_debate_board, ws_cwd=ws_cwd, rdir=rdir, mdir=mdir)
+            _maybe_redispatch_gate_hold(rid, cdir=cdir, board=_debate_board, ws_cwd=ws_cwd, mdir=mdir)
         if (
             route == "tools"
             and isinstance(_debate_board, dict)
             and bool(_debate_board.get("expansion_due"))
             and str(_debate_board.get("expansion_state") or "") in ("armed", "idle", "")
-            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and not is_pytest
         ):
-            # Ronde B trigger: plan was delivered AND Stage-2 LGTM'd -> ask the
-            # Reviewer for adjacent value (job claims the board atomically). Skip
-            # dispatch while the persistent relay is busy (agent still using it for
-            # review/consult) - firing into contention caused transient RuntimeErrors;
-            # leaving it armed lets a later, idle tool-call dispatch it cleanly.
+            # Ronde B trigger: plan delivered AND Stage-2 LGTM'd -> ask the
+            # Reviewer for adjacent value (job claims the board atomically).
             try:
-                _exp_busy = web_relay_store.relay_turn_lock_busy(target_rid or rid, rdir)
+                smart_router.trigger_collab_job_async({
+                    "session_key": rid,
+                    "purpose": "expansion",
+                    "prompt": "expansion review",
+                    "collab_dir": str(cdir) if cdir else None,
+                    "mitm_dir": str(mdir) if mdir else None,
+                    "cwd": str(ws_cwd) if ws_cwd else None,
+                })
             except Exception:
-                _exp_busy = False
-            if not _exp_busy:
-                try:
-                    smart_router.trigger_collab_job_async({
-                        "session_key": rid,
-                        "purpose": "expansion",
-                        "prompt": "expansion review",
-                        "relay_id": target_rid or rid,
-                        "collab_dir": str(cdir) if cdir else None,
-                        "relay_dir": str(rdir) if rdir else None,
-                        "cwd": str(ws_cwd) if ws_cwd else None,
-                    })
-                except Exception:
-                    pass
+                pass
         if (
             route == "tools"
             and isinstance(_debate_board, dict)
             and str(_debate_board.get("debate_status") or "").strip().lower() == "waiting_main"
         ):
             packet_txt = collab_blackboard.format_execution_brief(_debate_board)
-            import hashlib as _hl
-
-            _pkt_h = _hl.sha1(packet_txt.encode("utf-8", errors="replace")).hexdigest()[:12]
+            _pkt_h = hashlib.sha1(packet_txt.encode("utf-8", errors="replace")).hexdigest()[:12]
             try:
                 _mk = (Path(cdir) if cdir else collab_blackboard.resolve_collab_dir(None)) / f"brief_shown_{rid}.hash"
                 _shown = _mk.exists() and _mk.read_text(encoding="utf-8").strip() == _pkt_h
@@ -3455,60 +3287,38 @@ def handle_pre_invocation(
                 "listed in the brief; a bare agree is rejected as incomplete and the gate stays locked)\n"
                 f"- counter/reject: `python -m frostbyte.cli plan-vote --sid {rid} --vote object --stance counter --reason \"...\"` "
                 "(cite file:line or test results)\n"
-                "- lingering blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, "
-                "do NOT loop revision rounds - verify it yourself and respond with --response-to, or explicitly accept the risk via "
-                "`python -m frostbyte.cli plan-vote --sid " + rid + " --vote agree --json '{...DebateTurn...}'` with "
-                "responses[].disposition='accepted_risk' and a rationale (accepted_risk closes the objection; a bare agree does not).\n"
+                "- lingering blocker: if the Reviewer keeps answering 'partially_resolved' on a blocker that needs local verification, do NOT loop revision rounds - verify it yourself and respond with --response-to, or explicitly accept the risk via a --json DebateTurn payload "
+                "with responses[].disposition='accepted_risk' and a rationale (accepted_risk closes the objection; a bare agree does not).\n"
                 "- silence never blocks you: a challenger holds the gate only inside its dissent window; after that your plan stands "
                 "with the dissent recorded.\n"
             )
-            _log_route(
-                route,
-                reason,
-                target_model,
-                True,
-                inv_num,
-                router_source=router_src,
-                router_model=router_mdl,
-                helper_error=helper_err,
-                web_model=target_model,
-                outcome="debate_waiting_main",
-                router_ms=router_ms,
-                relay_target=target_rid,
-            )
+            _log_route(route, reason, reviewer_model, True, inv_num,
+                       router_source=router_src, router_model=router_mdl,
+                       helper_error=helper_err, outcome="debate_waiting_main",
+                       router_ms=router_ms)
             return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
         if route == "tools":
             det_res = (
                 smart_router.try_run_deterministic_check(prompt, cwd=ws_cwd)
-                if policy in ("smart", "aggressive") and not os.environ.get("PYTEST_CURRENT_TEST")
+                if policy in ("smart", "aggressive") and not is_pytest
                 else None
             )
             if det_res and det_res.get("output"):
                 det_lbl = str(det_res.get("label") or "local_check")
                 det_out = str(det_res.get("output") or "")
-                _log_route(
-                    "direct_runner",
-                    f"deterministic:{det_lbl}",
-                    "local",
-                    True,
-                    inv_num,
-                    router_source=router_src,
-                    router_model=router_mdl,
-                    helper_error=helper_err,
-                    web_model="local",
-                    outcome="direct_runner_answered",
-                    router_ms=router_ms,
-                    relay_target=target_rid,
-                )
+                _log_route("direct_runner", f"deterministic:{det_lbl}", "local", True, inv_num,
+                           router_source=router_src, router_model=router_mdl,
+                           helper_error=helper_err, outcome="direct_runner_answered",
+                           router_ms=router_ms)
                 return {
                     "injectSteps": [
                         {
                             "systemMessage": {
                                 "systemMessage": (
-                                    f"[FrostByte Auto Web-Relay | mode=web_relay | model=local-runner | relay_id={target_rid} | subagent_id=none | src=direct_runner | fb_sid={rid}] "
+                                    f"[FrostByte Reviewer ANSWER READY | mode=direct_runner | model=local-runner | src=direct_runner | fb_sid={rid}] "
                                     f"Deterministic check `{det_lbl}` completed locally (0 IDE API tokens). Present ONLY the output below concisely:\n\n"
-                                    f"ANSWER READY (model=local-runner):\n```text\n{det_out}\n```"
+                                    f"<<<REVIEWER_ANSWER>>>\n```text\n{det_out}\n```\n<<<END_REVIEWER_ANSWER>>>"
                                 )
                             }
                         }
@@ -3520,20 +3330,10 @@ def handle_pre_invocation(
                     collab_blackboard.update_blackboard(rid, {"requires_post_review": True}, base_dir=cdir)
                 except Exception:
                     pass
-                _log_route(
-                    route,
-                    reason,
-                    target_model,
-                    True,
-                    inv_num,
-                    router_source=router_src,
-                    router_model=router_mdl,
-                    helper_error=helper_err,
-                    web_model=target_model,
-                    task_id=str(audit_plan.get("task_id") or ""),
-                    outcome="tools_with_audit_plan",
-                    router_ms=router_ms,
-                )
+                _log_route(route, reason, reviewer_model, True, inv_num,
+                           router_source=router_src, router_model=router_mdl,
+                           helper_error=helper_err, outcome="tools_with_audit_plan",
+                           router_ms=router_ms)
                 gate_board = collab_blackboard.load_blackboard(rid, base_dir=cdir)
                 gate_txt = _plan_gate_instruction(
                     rid,
@@ -3548,77 +3348,41 @@ def handle_pre_invocation(
                 debate_log_txt = collab_blackboard.format_plan_debate_log(gate_board)
                 debate_sec = f"\n\nRecent 3-Party Debate Log:\n{debate_log_txt}" if debate_log_txt else ""
                 plan_msg = (
-                    f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or 'Web Relay'}) | fb_sid={rid}]\n"
+                    f"[FrostByte Mini-Team Handoff | Executor Turn | From Senior Reviewer ({audit_plan.get('model') or reviewer_model}) | fb_sid={rid}]\n"
                     f"{gate_txt}\n\n"
                     "Proposed plan:\n"
                     f"{str(audit_plan.get('text') or '')[:1500]}{debate_sec}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
-            prespin_task_id = ""
+            prespin_dispatched = False
             if decision.get("plan_prespin") and allow_bg:
                 plan_prompt = smart_router.build_prespin_prompt(prompt, hints=decision.get("target_hints"), cwd=ws_cwd)
-                plan_model, plan_effort = smart_router.pick_smart_web_model(
-                    prompt, preferred_model="smart", state=state, purpose="plan"
-                )
                 prespin_job = {
                     "session_key": rid,
                     "purpose": "plan",
                     "prompt": plan_prompt,
-                    "model": plan_model,
-                    "effort": plan_effort,
-                    "relay_id": target_rid,
                     "hints": decision.get("target_hints") or [],
                     "max_hops": 5,
                     "max_hops_cap": 9,
-                    "dynamic_max_hops": True,
-                    "max_loop_seconds": 360 if plan_model == "pro" else 210,
-                    "timeout": 240 if plan_model == "pro" else 150,
-                    "wait_seconds": 0.0,
+                    "timeout": 240,
                     "collab_dir": str(cdir) if cdir else None,
-                    "relay_dir": str(rdir) if rdir else None,
                     "mitm_dir": str(mdir) if mdir else None,
                     "cwd": str(ws_cwd),
                 }
                 try:
-                    collab_blackboard.set_pending_web_task(
+                    collab_blackboard.update_blackboard(
                         rid,
-                        task_id="prespin_pending",
-                        purpose="plan",
-                        model=plan_model,
-                        relay_id=target_rid,
-                        prompt_preview=plan_prompt,
-                        hops_used=1,
-                        max_hops=5,
-                        status="running",
+                        {"pending_collab_job": {"purpose": "plan", "prompt_preview": plan_prompt[:280],
+                                                "hops_used": 1, "max_hops": 5, "status": "running",
+                                                "created_at": time.time()}},
                         base_dir=cdir,
                     )
                 except Exception:
                     pass
-                disp_prespin = _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35)
-                prespin_task_id = str(disp_prespin.get("task_id") or "")
-                dispatched_prespin = bool(prespin_task_id)
-                if prespin_task_id:
-                    try:
-                        if disp_prespin.get("status") in ("completed", "failed", "error", "cancelled", "timed_out"):
-                            collab_blackboard.clear_pending_web_task(rid, task_id=prespin_task_id, base_dir=cdir)
-                        else:
-                            collab_blackboard.set_pending_web_task(
-                                rid,
-                                task_id=prespin_task_id,
-                                purpose="plan",
-                                model=plan_model,
-                                relay_id=target_rid,
-                                prompt_preview=plan_prompt,
-                                hops_used=1,
-                                max_hops=5,
-                                status="running",
-                                base_dir=cdir,
-                            )
-                    except Exception:
-                        pass
-                if not prespin_task_id:
-                    dispatched_prespin = bool(smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True))
-                if dispatched_prespin:
+                prespin_dispatched = bool(
+                    _try_dashboard_collab_dispatch(prespin_job, timeout_sec=0.35).get("task_id")
+                ) or bool(smart_router.trigger_collab_job_async(prespin_job, allow_subprocess=True))
+                if prespin_dispatched:
                     try:
                         cur_b = collab_blackboard.load_blackboard(rid, base_dir=cdir)
                         if int(cur_b.get("plan_negotiation_round") or 0) == 0:
@@ -3634,28 +3398,22 @@ def handle_pre_invocation(
                             )
                     except Exception:
                         pass
-                if not dispatched_prespin:
+                else:
                     try:
-                        collab_blackboard.clear_pending_web_task(rid, base_dir=cdir)
+                        collab_blackboard.update_blackboard(rid, {"pending_collab_job": {}}, base_dir=cdir)
                     except Exception:
                         pass
             _log_route(
-                route,
-                reason,
-                target_model,
-                bool(allow_bg and _relay_ready and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id)),
-                inv_num,
-                router_source=router_src,
-                router_model=router_mdl,
+                route, reason, reviewer_model,
+                bool(allow_bg and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_dispatched)),
+                inv_num, router_source=router_src, router_model=router_mdl,
                 helper_error=helper_err,
-                web_model=target_model,
-                task_id=prespin_task_id,
                 outcome=("tools_with_prespin" if decision.get("plan_prespin") and allow_bg else ("tools_collab" if decision.get("requires_post_review") and allow_bg else "tools_kept")),
                 router_ms=router_ms,
             )
-            if allow_bg and _relay_ready and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_task_id):
-                prev_is_meta = prev_route == "web_relay" and any(
-                    k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "web_relay_client", "smart_router", "hook.py")
+            if allow_bg and policy in ("smart", "aggressive") and (decision.get("requires_post_review") or prespin_dispatched):
+                prev_is_meta = prev_route == "hybrid_pack" and any(
+                    k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "smart_router", "hook.py")
                 )
                 is_external_repo_ctx = prev_is_meta and not any(tok in ws_cwd.name.lower() for tok in ("super rtk", "frostbyte"))
                 gather_brief = (
@@ -3664,7 +3422,7 @@ def handle_pre_invocation(
                     else smart_router.pack_tools_gather_brief(prompt, decision=decision, cwd=ws_cwd)
                 )
                 parts_msg = [
-                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin_task={prespin_task_id or 'none'} | fb_sid={rid}]"
+                    f"[FrostByte Mini-Team | Gather -> Execute -> Verify | prespin={'dispatched' if prespin_dispatched else 'none'} | fb_sid={rid}]"
                 ]
                 helper_note_tools = str(decision.get("helper_note") or "").strip()
                 if helper_note_tools:
@@ -3674,14 +3432,14 @@ def handle_pre_invocation(
                     )
                 if gather_brief:
                     parts_msg.append(gather_brief)
-                if prespin_task_id or decision.get("plan_prespin"):
+                if prespin_dispatched or decision.get("plan_prespin"):
                     prespin_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
                     if prespin_gate_hint:
                         parts_msg.append(prespin_gate_hint)
                 parts_msg.append(
-                    "Collab Gate: Web Relay peer is active for this task. "
-                    "Consult `fb-web-relay` (`Model=\"flash_lite\"`, `model=\"fast\"` or `\"pro\"`) if unexpected anomalies/errors occur, "
-                    "or for a quick final sign-off after non-trivial code edits / live checks when no in-turn review advisory was already injected."
+                    "Collab Gate: Senior Reviewer debate (native gemini-3-flash) is active for this task. "
+                    "Its packet arrives as a board advisory; verify claims locally, cast your plan-vote, "
+                    "and do not edit until the gate approves."
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             helper_note_tools = str(decision.get("helper_note") or "").strip()
@@ -3700,13 +3458,21 @@ def handle_pre_invocation(
                 }
             return {}
 
-        sub_id = str(relay_state.get("subagent_id") or "").strip() or "none"
-        pre_task_id = ""
-        pre_answer_text = ""
-        pre_model_disp = ""
-        clean_q, _ = smart_router.scrub_secrets(prompt)
-        dispatch_prompt = prompt
+        if route != "hybrid_pack":
+            # route == "auto": ambiguous; Main IDE decides, no reviewer dispatch.
+            _log_route(route, reason, reviewer_model, True, inv_num,
+                       router_source=router_src, router_model=router_mdl,
+                       helper_error=helper_err, outcome="decide", router_ms=router_ms)
+            msg = (
+                f"[FrostByte Routing | mode=decide | fb_sid={rid}] "
+                "ROUTING POLICY: Check whether this prompt strictly requires local workspace files, terminal, hardware, or repo tools. "
+                "If YES, handle it directly with local tools. "
+                "If NO (general Q&A, architecture advice, or reasoning without local tools), answer directly and concisely."
+            )
+            return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
+        # ---- hybrid_pack: evidence pack + native Senior Reviewer debate ----
+        clean_q, _ = smart_router.scrub_secrets(prompt)
         ctx_sections: list[str] = []
         is_meta_audit = bool(decision.get("meta_orchestrator_audit"))
         ws_relevant = smart_router.is_workspace_diff_relevant(prompt, None, cwd=ws_cwd) and not (
@@ -3721,134 +3487,66 @@ def handle_pre_invocation(
                     if df not in packed_hints:
                         packed_hints.append(df)
 
-        is_fresh_ws_chat = False
-        if route in ("web_relay", "hybrid_pack") and ws_relevant:
-            try:
-                rel_meta = web_relay_store.load_relay(target_rid, base_dir=rdir)
-                is_fresh_ws_chat = not str(rel_meta.get("conversation_id") or "").strip() or int(rel_meta.get("turn_count") or 0) == 0
-            except Exception:
-                is_fresh_ws_chat = False
         if ws_relevant and (
-            route == "hybrid_pack"
-            or decision.get("needs_local_context")
+            decision.get("needs_local_context")
             or decision.get("needs_project_overview")
-            or is_fresh_ws_chat
+            or packed_hints
         ):
             has_content_ctx = False
-            if route == "hybrid_pack" or decision.get("needs_project_overview") or is_fresh_ws_chat:
-                tree_block, _ = smart_router.pack_workspace_tree(ws_cwd, max_entries=90)
-                if tree_block:
-                    ctx_sections.append(tree_block)
+            tree_block, _ = smart_router.pack_workspace_tree(ws_cwd, max_entries=90)
+            if tree_block:
+                ctx_sections.append(tree_block)
             if decision.get("needs_project_overview"):
                 ov_block, ov_files, _ = smart_router.pack_project_overview(
-                    prompt,
-                    cwd=ws_cwd,
-                    max_files=3,
-                    max_total_bytes=7168,
-                    allow_without_keyword=True,
+                    prompt, cwd=ws_cwd, max_files=3, max_total_bytes=7168, allow_without_keyword=True
                 )
                 if ov_block:
                     has_content_ctx = True
                     lbl = ", ".join(ov_files) if ov_files else "workspace tree"
-                    ctx_sections.append(
-                        f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}"
-                    )
-            pack_hints_filtered, already_seen_files = smart_router.filter_unseen_or_changed_hints(
-                packed_hints,
-                cwd=ws_cwd,
-                relay_id=target_rid,
-                relay_dir=rdir,
-            )
-            if already_seen_files:
-                ctx_sections.append(
-                    f"Already in current Web Relay chat history (unchanged since last sent): {', '.join(already_seen_files)}"
-                )
+                    ctx_sections.append(f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}")
             if mdir is not None and not is_pytest:
                 ctx_block, packed_files, _, _ = smart_router.resolve_needs_context_with_helper(
-                    prompt,
-                    pack_hints_filtered,
-                    cwd=ws_cwd,
-                    mitm_dir=mdir,
-                    max_files=4,
-                    max_total_bytes=10240,
+                    prompt, packed_hints, cwd=ws_cwd, mitm_dir=mdir,
+                    max_files=4, max_total_bytes=10240,
                 )
             else:
                 ctx_block, packed_files, _ = smart_router.pack_local_context(
-                    prompt,
-                    pack_hints_filtered,
-                    cwd=ws_cwd,
-                    max_files=4,
-                    max_total_bytes=10240,
+                    prompt, packed_hints, cwd=ws_cwd, max_files=4, max_total_bytes=10240
                 )
             if ctx_block:
                 has_content_ctx = True
                 ctx_sections.append(
                     f"Relevant read-only local files ({', '.join(packed_files)}, secrets redacted):\n\n{ctx_block}"
                 )
-                if packed_files and target_rid:
-                    try:
-                        fps = smart_router.collect_file_fingerprints(packed_files, cwd=ws_cwd)
-                        if fps:
-                            web_relay_store.mark_relay_seen_files(
-                                target_rid,
-                                fps,
-                                workspace_path=str(ws_cwd),
-                                base_dir=rdir,
-                            )
-                    except Exception:
-                        pass
-            elif route == "hybrid_pack" and not has_content_ctx:
+            elif not has_content_ctx:
                 ov_block, ov_files, _ = smart_router.pack_project_overview(
-                    prompt,
-                    cwd=ws_cwd,
-                    max_files=3,
-                    max_total_bytes=7168,
-                    allow_without_keyword=True,
+                    prompt, cwd=ws_cwd, max_files=3, max_total_bytes=7168, allow_without_keyword=True
                 )
                 if ov_block:
                     lbl = ", ".join(ov_files) if ov_files else "workspace tree"
-                    ctx_sections.append(
-                        f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}"
-                    )
+                    ctx_sections.append(f"Workspace project overview ({lbl}, secrets redacted):\n\n{ov_block}")
 
         needs_runtime = bool(decision.get("needs_runtime_brief"))
-        has_local_evidence = bool(ctx_sections)
-        if route == "hybrid_pack" and not has_local_evidence and not needs_runtime:
-            if not decision.get("target_hints") or is_meta_audit:
-                route = "web_relay"
-                needs_runtime = True
-            else:
-                _log_route(
-                    "tools",
-                    f"{reason}:no_local_evidence",
-                    target_model,
-                    False,
-                    inv_num,
-                    router_source=router_src,
-                    router_model=router_mdl,
-                    helper_error=helper_err,
-                    web_model=target_model,
-                    outcome="hybrid_no_evidence_tools",
-                    router_ms=router_ms,
-                    relay_target=target_rid,
-                )
-                return {}
+        if not ctx_sections and not needs_runtime and decision.get("target_hints") and not is_meta_audit:
+            # Claimed local evidence but none could be packed: Main IDE tools
+            # are the honest path instead of an ungrounded reviewer answer.
+            _log_route("tools", f"{reason}:no_local_evidence", reviewer_model, False, inv_num,
+                       router_source=router_src, router_model=router_mdl,
+                       helper_error=helper_err, outcome="hybrid_no_evidence_tools",
+                       router_ms=router_ms)
+            return {}
 
-        if route in ("web_relay", "hybrid_pack") and (
-            needs_runtime or ctx_sections or policy in ("smart", "aggressive")
-        ):
-            brief = smart_router.pack_collab_brief(
-                session_key=rid,
-                decision=decision,
-                include_logs=needs_runtime,
-                relay_dir=rdir,
-                mitm_dir=mdir,
-                collab_dir=cdir,
-                prev_goal=prev_goal,
-                prev_route=prev_route,
-            )
-            if brief:
-                ctx_sections.insert(0, brief)
+        brief = smart_router.pack_collab_brief(
+            session_key=rid,
+            decision=decision,
+            include_logs=needs_runtime,
+            mitm_dir=mdir,
+            collab_dir=cdir,
+            prev_goal=prev_goal,
+            prev_route=prev_route,
+        )
+        if brief:
+            ctx_sections.insert(0, brief)
 
         tri_role_note = ""
         if bool(decision.get("addressed_to_all_three")):
@@ -3856,212 +3554,86 @@ def handle_pre_invocation(
             helper_opening = " ".join(str(decision.get("helper_note") or "").split())[:1200]
             tri_role_note = (
                 "\n\n[Tri-Role Roundtable - Independent Voice Separation]\n"
-                "- Answer ONLY as `[2. Senior Reviewer - Web Relay]` in candid peer-engineer prose (Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`).\n"
+                "- Answer ONLY as `[2. Senior Reviewer - gemini-3-flash]` in candid peer-engineer prose (Do NOT write `[1. Helper]` or `[3. Main IDE Executor]`).\n"
                 "- Riff like peers at a whiteboard: build on Helper's `[root]` / `[branch-*]` sparks, sprout 1-2 lateral branches (`[branch-1a: ...]`) if adjacent leverage or failure modes appear, prune weak noise, and converge on what's worth building.\n"
-                "- Main IDE will verify locally and may run 1-2 short cross-critique replies before final consensus."
+                "- Main IDE will verify locally before final consensus."
                 + (f"\n- Helper's opening take:\n  {helper_opening}" if helper_opening else "")
                 + (f"\n- Prior Debate Log:\n{debate_ctx}" if debate_ctx else "")
             )
 
-        if ctx_sections:
-            proto_note = ""
-            if decision["route"] == "hybrid_pack" or decision.get("needs_project_overview"):
-                proto_note = (
-                    "\n\n[FrostByte 3-Engineer Protocol]\n"
-                    "- You already have the workspace folder, file list, and persistent workspace chat history above (do NOT re-ask unchanged files already discussed).\n"
-                    "- If you need an unread file, symbol/line slice, or folder before concluding, reply ONLY with: NEEDS_CONTEXT: path/file.py:symbol_or_start-end (Helper gemini-3.5-flash will read and send it).\n"
-                    "- Once you conclude edits or commands by Helper/Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change [exact Target/Replacement patch when slice is in context] | Verify [exact cmd]) so Main Model applies directly without re-reading files.\n"
-                    "- If no local edits/commands are needed, give your final answer directly to the user."
-                )
-            dispatch_prompt = "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}{tri_role_note}"
-            if route == "hybrid_pack":
-                route = "web_relay"
-        elif route == "hybrid_pack":
-            route = "web_relay"
-            dispatch_prompt = f"{clean_q}{tri_role_note}"
-        elif tri_role_note:
-            dispatch_prompt = f"{clean_q}{tri_role_note}"
-
-        collab_purpose = (
-            "hybrid_pack"
-            if (
-                decision["route"] == "hybrid_pack"
-                or bool(decision.get("addressed_to_all_three"))
-                or target_model in ("pro", "thinking")
-            )
-            else "qa"
+        proto_note = (
+            "\n\n[FrostByte 3-Engineer Protocol]\n"
+            "- Ground every claim in the evidence pack above; do NOT assume unseen files.\n"
+            "- If you need an unread file, symbol/line slice, or folder before concluding, reply ONLY with: NEEDS_CONTEXT: path/file.py:symbol_or_start-end (Helper will read and send it).\n"
+            "- Once you conclude edits or commands by Main IDE Model are needed, end with: NEEDS_LOCAL_TOOLS: followed by FIX_PLAN: (File [exact path + symbol/lines] | Root-Cause Idea | Concrete Change | Verify [exact cmd]) so Main Model applies directly without re-reading files.\n"
+            "- If no local edits/commands are needed, give your final answer directly."
         )
-        if route == "web_relay" and allow_bg and policy in ("smart", "aggressive"):
-            grace_s = 3.8 if target_model in ("fast", "flash-lite", "auto") else 0.0
-            disp_res = _try_dashboard_collab_dispatch(
-                {
-                    "session_key": rid,
-                    "purpose": collab_purpose,
-                    "prompt": dispatch_prompt,
-                    "model": target_model,
-                    "effort": target_effort,
-                    "relay_id": target_rid,
-                    "hints": packed_hints,
-                    "max_hops": 6 if (collab_purpose == "hybrid_pack" or target_model == "pro") else 5,
-                    "max_hops_cap": 10,
-                    "dynamic_max_hops": True,
-                    "max_loop_seconds": 360 if target_model == "pro" else 210,
-                    "timeout": 240 if target_model == "pro" else (140 if collab_purpose == "hybrid_pack" else 110),
-                    "wait_seconds": grace_s,
-                    "suppress_advisory": True,
-                    "collab_managed": True,
-                    "collab_dir": str(cdir) if cdir else None,
-                    "relay_dir": str(rdir) if rdir else None,
-                    "mitm_dir": str(mdir) if mdir else None,
-                    "cwd": str(ws_cwd),
-                },
-                timeout_sec=(grace_s + 0.8 if grace_s > 0.0 else 0.65),
-            )
-            pre_task_id = str(disp_res.get("task_id") or "")
-            if disp_res.get("status") == "completed" and disp_res.get("text"):
-                pre_answer_text = str(disp_res.get("text") or "").strip()
-                pre_model_disp = str(disp_res.get("model_display") or "").strip()
-                try:
-                    collab_blackboard.clear_pending_web_task(rid, task_id=pre_task_id, base_dir=cdir)
-                    collab_blackboard.update_blackboard(
-                        rid,
-                        {"reviewer_summary": pre_answer_text[:420]},
-                        base_dir=cdir,
-                    )
-                except Exception:
-                    pass
-            elif pre_task_id and disp_res.get("status") in ("failed", "error", "cancelled", "timed_out"):
-                try:
-                    collab_blackboard.clear_pending_web_task(rid, task_id=pre_task_id, base_dir=cdir)
-                except Exception:
-                    pass
-
-        _log_route(
-            route,
-            reason,
-            target_model,
-            True,
-            inv_num,
-            router_source=router_src,
-            router_model=router_mdl,
-            helper_error=helper_err,
-            web_model=target_model,
-            task_id=pre_task_id,
-            outcome=("inline_answered" if pre_answer_text else ("dispatched" if pre_task_id else "routed")),
-            router_ms=router_ms,
-            relay_target=target_rid,
+        dispatch_prompt = (
+            "\n\n".join(ctx_sections) + f"\n\nUser Prompt:\n{clean_q}{proto_note}{tri_role_note}"
+            if ctx_sections
+            else f"{clean_q}{proto_note}{tri_role_note}"
         )
 
-        if route == "web_relay":
-            is_all_three = bool(decision.get("addressed_to_all_three"))
-            helper_note = str(decision.get("helper_note") or "").strip()
-            helper_block = (
-                f"[1. Helper - gemini-3.5-flash-lite]\n{helper_note}"
-                if helper_note
-                else "[1. Helper - gemini-3.5-flash-lite]\n(Helper routed this prompt to Tri-Role Roundtable.)"
+        dispatched = False
+        if allow_bg and policy in ("smart", "aggressive"):
+            job = {
+                "session_key": rid,
+                "purpose": "hybrid_pack",
+                "prompt": dispatch_prompt,
+                "hints": packed_hints,
+                "max_hops": 6,
+                "max_hops_cap": 10,
+                "timeout": 240,
+                "collab_dir": str(cdir) if cdir else None,
+                "mitm_dir": str(mdir) if mdir else None,
+                "cwd": str(ws_cwd),
+            }
+            dispatched = bool(
+                _try_dashboard_collab_dispatch(job, timeout_sec=0.65).get("task_id")
+            ) or bool(smart_router.trigger_collab_job_async(job, allow_subprocess=True))
+
+        _log_route(route, reason, reviewer_model, True, inv_num,
+                   router_source=router_src, router_model=router_mdl,
+                   helper_error=helper_err,
+                   outcome=("dispatched" if dispatched else "routed"),
+                   router_ms=router_ms)
+
+        is_all_three = bool(decision.get("addressed_to_all_three"))
+        helper_note = str(decision.get("helper_note") or "").strip()
+        helper_block = (
+            f"[1. Helper - gemini-3.5-flash-lite]\n{helper_note}"
+            if helper_note
+            else "[1. Helper - gemini-3.5-flash-lite]\n(Helper routed this prompt to the Senior Reviewer debate.)"
+        )
+        if is_all_three:
+            msg = (
+                f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={reviewer_model} | src={router_src} | fb_sid={rid}] "
+                "This question is addressed to ALL THREE independent roles. Present THREE separate labeled sections plus final consensus:\n"
+                f"1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
+                f"2) `[2. Senior Reviewer - {reviewer_model}]`: the native debate {'was dispatched' if dispatched else 'could not be dispatched'} with the evidence pack; "
+                "its packet arrives as a [FrostByte Smart Collab Advisory] - verify read-only meanwhile and fold the packet in when it lands; "
+                "if it has not landed after your verification, state the Reviewer section is pending instead of inventing it.\n"
+                "3) Add `[3. Main IDE Executor]` after verifying Helper claims against local code/tests: think like a peer at a whiteboard "
+                "(divergent -> convergent), follow root causes or adjacent leverage outside Prompt A if code evidence points there, prune weak branches, "
+                "then distill `[4. Konsensus Diskusi 3-Engineer]`. "
+                "If the Reviewer packet says NEEDS_LOCAL_TOOLS:/FIX_PLAN:, preserve that directive verbatim in the Reviewer section and execute it via "
+                "local tools after the plan gate - a fix plan inside the roundtable answer does not hijack the tri-role presentation."
             )
-            if pre_answer_text:
-                m_badge = pre_model_disp or target_model
-                needs_exec = ("NEEDS_LOCAL_TOOLS:" in pre_answer_text) or ("FIX_PLAN:" in pre_answer_text.upper())
-                if is_all_three:
-                    debate_tail = collab_blackboard.format_plan_debate_log(
-                        collab_blackboard.load_blackboard(rid, base_dir=cdir)
-                    )
-                    debate_hint = f"\nShared Debate Log:\n{debate_tail}\n" if debate_tail else ""
-                    exec_addon = ""
-                    if needs_exec:
-                        plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
-                        exec_addon = (
-                            "\n"
-                            + (f"{plan_gate_hint}\n" if plan_gate_hint else "")
-                            + "- Note: Web Relay also included concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` steps above; verify and apply them after `[3. Main IDE Executor]` & `[4. Konsensus Diskusi 3-Engineer]`."
-                        )
-                    msg = (
-                        f"[FrostByte Tri-Role Roundtable ANSWER READY | mode=tri_role_qa | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
-                        "1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim from below (do NOT rewrite or summarize Helper's own words):\n"
-                        f"{helper_block}\n\n"
-                        f"2) Present `[2. Senior Reviewer - Web Relay ({m_badge})]` cleanly from `<<<WEB_RELAY_ANSWER>>>` below:\n"
-                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>\n\n"
-                        f"{debate_hint}"
-                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests if needed. "
-                        "Think like curious peers at a whiteboard ('Yes, and...' / `[branch-*]`): do NOT stop at Prompt A if the code reveals adjacent leverage, hidden root causes, or better UX/architecture branches — prune weak tangents and graft the strongest 1-2 branches back into `[root]`. "
-                        f"If you find a factual gap, tradeoff, or a promising new branch worth riffing on, send a natural follow-up to `fb-web-relay` (`Model=\"flash_lite\"`, `relay_id=\"{target_rid}\"`, capped at 1-2 cross-critique exchanges) so Senior Reviewer can build on it before you distill the strongest branches into `[4. Konsensus Diskusi 3-Engineer]`."
-                        f"{exec_addon}"
-                    )
-                elif needs_exec:
-                    plan_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
-                    plan_gate_sec = f"{plan_gate_hint}\n\n" if plan_gate_hint else ""
-                    exec_lead = (
-                        "Respect the Pre-Execution Gate above before editing; once approved, execute"
-                        if plan_gate_sec
-                        else "Execute"
-                    )
-                    msg = (
-                        f"[FrostByte Web Relay PLAN READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        f"{plan_gate_sec}"
-                        "Web Relay concluded with concrete `NEEDS_LOCAL_TOOLS` / `FIX_PLAN` directives. "
-                        f"{exec_lead} the exact file/symbol/idea instructions below directly using local tools (do NOT re-scan the repo for files already specified) and verify before Stage-2 consolidation:\n\n"
-                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
-                    )
-                else:
-                    msg = (
-                        f"[FrostByte Web Relay ANSWER READY | mode=web_relay | model={m_badge} | task_id={pre_task_id} | src={router_src} | fb_sid={rid}] "
-                        + (
-                            f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note}\n"
-                            "Tampilkan juga posisi penengah ini secara singkat dengan label `**Penengah (gemini-3.5-flash-lite):**` di balasan ke user.\n"
-                            if helper_note
-                            else ""
-                        )
-                        + "Web Relay has ALREADY answered this prompt during 3-tier collaboration dispatch. "
-                        "Do NOT invoke `fb-web-relay` or call any local tools (unless the answer says `NEEDS_LOCAL_TOOLS:`). "
-                        f"Present the answer below clearly to the user starting with `[Gemini Web Relay · {m_badge}]`:\n\n"
-                        f"<<<WEB_RELAY_ANSWER>>>\n{pre_answer_text}\n<<<END_WEB_RELAY_ANSWER>>>"
-                    )
-            else:
-                if pre_task_id and pre_task_id != "prespin_pending":
-                    task_instr = (
-                        f"Task already pre-dispatched (`pre_dispatched_task_id={pre_task_id}`). "
-                        f"Call `fb_web_status(task_id=\"{pre_task_id}\", wait_seconds=25)` directly "
-                        "(do NOT spawn a `fb-web-relay` subagent and do NOT call `fb_web_chat`); "
-                        "if `status == \"running\"` (multi-hop `NEEDS_CONTEXT` may still be running), "
-                        "poll `fb_web_status` up to 3 times (`wait_seconds=25`); "
-                        "escalate immediately to local tools + Helper ONLY if `status` is `timed_out`/`failed`/`cancelled`, "
-                        "or `status == \"completed\"` with empty `display_text`, or still `running` after 3 polls"
-                    )
-                else:
-                    task_instr = (
-                        "Delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix prompt with `[fb-web-relay]`) "
-                        f"so it calls `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`)"
-                    )
-                if is_all_three:
-                    msg = (
-                        f"[FrostByte Tri-Role Roundtable | mode=tri_role_qa | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                        "This question is addressed to ALL THREE independent roles (interactive 3-engineer cross-critique enabled). Present THREE separate labeled sections plus final consensus:\n"
-                        f"1) Present `[1. Helper - gemini-3.5-flash-lite]` verbatim:\n{helper_block}\n"
-                        f"2) Gather `[2. Senior Reviewer - Web Relay ({target_model})]` via {task_instr} (instruct Web Relay to answer ONLY as `[2. Senior Reviewer - Web Relay]` as a candid peer engineer exploring divergent angles/tensions before converging — do NOT write Helper's or Main IDE's part).\n"
-                        "3) Add `[3. Main IDE Executor]` after verifying Helper & Reviewer claims against local code/tests: think like a peer at a whiteboard (divergent -> convergent), follow root causes or adjacent leverage outside Prompt A if code evidence points there, prune weak branches, and run 1-2 candid cross-critique exchanges via `fb-web-relay` before distilling `[4. Konsensus Diskusi 3-Engineer]`."
-                    )
-                else:
-                    msg = (
-                        f"[FrostByte Auto Web-Relay | mode=web_relay | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                        + (
-                            f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note}\n"
-                            "Tampilkan juga posisi penengah ini secara singkat dengan label `**Penengah (gemini-3.5-flash-lite):**` di balasan ke user.\n"
-                            if helper_note
-                            else ""
-                        )
-                        + f"MANDATORY ROUTING POLICY: Do NOT answer this prompt directly from your own knowledge. "
-                        f"You MUST fulfill it via Gemini Web Relay: {task_instr}, then begin your final reply with `[Gemini Web Relay · {target_model}]` followed by the Gemini Web Relay response. "
-                        "Auto-escalation guard: ONLY if Web Relay explicitly fails/times out or says `NEEDS_LOCAL_TOOLS:`, take over directly using local workspace tools."
-                    )
         else:
             msg = (
-                f"[FrostByte Auto Web-Relay | mode=decide | model={target_model} | relay_id={target_rid} | subagent_id={sub_id} | src={router_src} | fb_sid={rid}] "
-                "ROUTING POLICY: Check whether this prompt strictly requires local workspace files, terminal, hardware, or repo tools. "
-                "If YES, handle it directly with local tools. "
-                "If NO (general Q&A, architecture advice, or reasoning without local tools), do NOT answer from your own memory - "
-                f"delegate to subagent `fb-web-relay` (`Model=\"flash_lite\"`, prefix `[fb-web-relay]`) via `fb_web_chat` (`relay_id=\"{target_rid}\"`, `model=\"{target_model}\"`) and begin your final reply with `[Gemini Web Relay · {target_model}]`."
+                f"[FrostByte Hybrid Pack | mode=hybrid_pack | model={reviewer_model} | src={router_src} | fb_sid={rid}] "
+                + (
+                    f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note}\n"
+                    "Tampilkan juga posisi penengah ini secara singkat dengan label `**Penengah (gemini-3.5-flash-lite):**` di balasan ke user.\n"
+                    if helper_note
+                    else ""
+                )
+                + f"Senior Reviewer debate (native gemini-3-flash) {'was dispatched' if dispatched else 'could not be dispatched'} with a packed evidence brief; "
+                "its packet arrives as a [FrostByte Smart Collab Advisory] on a following invocation. "
+                "Meanwhile verify the relevant claims read-only with local tools; when the packet lands, present the grounded answer "
+                f"starting with `[Senior Reviewer · {reviewer_model}]` plus your own verification. "
+                "If no packet has landed after verification, answer directly from the evidence and note the Reviewer packet is pending - do not invent it. "
+                "If the packet says NEEDS_LOCAL_TOOLS:/FIX_PLAN:, execute it via local tools after the plan gate."
             )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
     except Exception:
@@ -4195,29 +3767,17 @@ def handle_post_invocation(
                     if isinstance(_ab, dict) and _ab.get("expansion_due") and str(_ab.get("expansion_state") or "") == "armed":
                         _ek = f"expansion_dispatched:{conv_id}:{int(_ab.get('expansion_round') or 0)}"
                         if not state.get(_ek):
-                            from . import smart_router as _sr0, web_relay_store as _wrs0
+                            from . import smart_router as _sr0
 
-                            try:
-                                _rd0 = _wrs0.resolve_web_relay_dir()
-                            except Exception:
-                                _rd0 = None
-                            _rid0 = str(_ab.get("workspace_relay_id") or conv_id)
-                            try:
-                                _busy0 = _wrs0.relay_turn_lock_busy(_rid0, _rd0)
-                            except Exception:
-                                _busy0 = False
-                            if not _busy0:
-                                _sr0.trigger_collab_job_async({
-                                    "session_key": conv_id,
-                                    "purpose": "expansion",
-                                    "prompt": "expansion review",
-                                    "relay_id": _rid0,
-                                    "collab_dir": str(_cdir0),
-                                    "relay_dir": str(_rd0) if _rd0 else None,
-                                    "cwd": str(_ab.get("workspace_cwd") or "") or None,
-                                })
-                                state[_ek] = 1
-                                _save_post_invocation_state(state_path, state)
+                            _sr0.trigger_collab_job_async({
+                                "session_key": conv_id,
+                                "purpose": "expansion",
+                                "prompt": "expansion review",
+                                "collab_dir": str(_cdir0),
+                                "cwd": str(_ab.get("workspace_cwd") or "") or None,
+                            })
+                            state[_ek] = 1
+                            _save_post_invocation_state(state_path, state)
         except Exception:
             pass
 
@@ -4293,7 +3853,8 @@ def handle_post_invocation(
                     _approvedD = str(_bD.get("approved_plan_hash") or "").strip()
                     _modsD = _bD.get("modified_files") or []
                     _rrD = int(_bD.get("review_round") or 0)
-                    _pw = _bD.get("pending_web_task") if isinstance(_bD.get("pending_web_task"), dict) else {}
+                    _pw = _bD.get("pending_collab_job") or _bD.get("pending_web_task")
+                    _pw = _pw if isinstance(_pw, dict) else {}
                     _review_pending = str(_pw.get("purpose") or "") == "post_fix_review"
                     if _approvedD and _modsD and _rrD == 0 and not _review_pending:
                         _dkey = f"delivery_nudge:{conv_id}:{_hld.sha1(_approvedD.encode()).hexdigest()[:12]}"
@@ -4410,7 +3971,7 @@ def handle_post_invocation(
                 state.pop(conv_id, None)
                 _save_post_invocation_state(state_path, state)
             try:
-                from . import collab_blackboard, web_relay_client, web_relay_store
+                from . import collab_blackboard
 
                 cdir = collab_blackboard.resolve_collab_dir()
                 bpath, _ = collab_blackboard._board_paths(conv_id, cdir)
@@ -4433,21 +3994,14 @@ def handle_post_invocation(
                             _rnd = int(_armed.get("expansion_round") or 0)
                             _ekey = f"expansion_dispatched:{conv_id}:{_rnd}"
                             if not state.get(_ekey):
-                                from . import smart_router, web_relay_store
+                                from . import smart_router
 
-                                _rid = str(_armed.get("workspace_relay_id") or conv_id)
                                 _ws = str(_armed.get("workspace_cwd") or "")
-                                try:
-                                    _rdir = web_relay_store.resolve_web_relay_dir()
-                                except Exception:
-                                    _rdir = None
                                 smart_router.trigger_collab_job_async({
                                     "session_key": conv_id,
                                     "purpose": "expansion",
                                     "prompt": "expansion review",
-                                    "relay_id": _rid,
                                     "collab_dir": str(cdir) if cdir else None,
-                                    "relay_dir": str(_rdir) if _rdir else None,
                                     "cwd": _ws or None,
                                 })
                                 state[_ekey] = 1
@@ -4458,17 +4012,13 @@ def handle_post_invocation(
                         bool(board.get("requires_post_review"))
                         or (bool(board.get("modified_files")) and cons_entry != "approved")
                     ):
-                        pt = board.get("pending_web_task")
-                        rev_still_running = False
-                        if str(board.get("consensus") or "") == "pending":
-                            if isinstance(pt, dict) and pt.get("purpose") == "post_fix_review" and pt.get("task_id"):
-                                done_rev = web_relay_client.wait_for_task(str(pt["task_id"]), wait_seconds=6.0)
-                                if isinstance(done_rev, dict) and str(done_rev.get("status") or "") == "running":
-                                    rev_still_running = True
-                                else:
-                                    t_chk = web_relay_store.load_task(str(pt["task_id"]))
-                                    rev_still_running = isinstance(t_chk, dict) and str(t_chk.get("status") or "") == "running"
-                                board = collab_blackboard.load_blackboard(conv_id, base_dir=cdir)
+                        pt = board.get("pending_collab_job") or board.get("pending_web_task")
+                        rev_still_running = bool(
+                            str(board.get("consensus") or "") == "pending"
+                            and isinstance(pt, dict)
+                            and pt.get("purpose") == "post_fix_review"
+                            and str(pt.get("status") or "") == "running"
+                        )
                         gate_key = f"consensus:{conv_id}"
                         cons_now = str(board.get("consensus") or "")
                         if cons_now in ("rejected", "disputed"):
@@ -4478,7 +4028,7 @@ def handle_post_invocation(
                                 _save_post_invocation_state(state_path, state)
                                 note_txt = str(board.get("helper_summary") or board.get("signoff_note") or "").strip()
                                 gate_lbl = "FIX_NEEDED" if cons_now == "rejected" else "DISPUTED"
-                                gate_who = "Web Relay reviewer rejected this patch" if cons_now == "rejected" else (
+                                gate_who = "Senior Reviewer rejected this patch" if cons_now == "rejected" else (
                                     f"3-Engineer consensus is DISPUTED (Executor={bool(board.get('executor_verified'))}, "
                                     f"Reviewer={board.get('reviewer_signoff')}, Helper={board.get('helper_signoff')})"
                                 )
@@ -4515,8 +4065,8 @@ def handle_post_invocation(
                                                     {
                                                         "text": (
                                                             "[FrostByte 3-Engineer Consensus Gate | REVIEW_IN_PROGRESS] "
-                                                            f"Stage-2 Web Relay post-fix review (`task_id={pt.get('task_id')}`) is still completing. "
-                                                            "Check/await team consensus (`fb_web_status` or final verification) before reporting final results to the user."
+                                                            "Stage-2 Senior Reviewer post-fix review is still completing. "
+                                                            "Check/await team consensus (`frostbyte advisory` or final verification) before reporting final results to the user."
                                                         )
                                                     }
                                                 ]
@@ -4565,7 +4115,8 @@ def handle_post_invocation(
                                 base_dir=cdir,
                             )
                             try:
-                                web_relay_store.append_auto_route_log(
+                                _append_auto_route_log(
+                                    cdir,
                                     {
                                         "conversation_id": conv_id,
                                         "route": "finish_gate_helper",
@@ -4575,7 +4126,7 @@ def handle_post_invocation(
                                         "prompt_preview": hlp_nt[:180],
                                         "router_source": hlp_fg.get("source") or "helper_llm",
                                         "outcome": ("blocked" if hlp_so == "objected" else "approved"),
-                                    }
+                                    },
                                 )
                             except Exception:
                                 pass

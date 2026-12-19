@@ -57,7 +57,6 @@ def test_step_debate_stamps_waiting_main_since(tmp_path: Path) -> None:
     session = "wd-stamp-1"
     with (
         patch.object(debate_engine, "_maybe_prefetch_goal_context", lambda sk, b, cfg, base_dir=None: b),
-        patch.object(debate_engine, "_sync_relay_chat", lambda sk, b, prov, base_dir=None: b),
     ):
         board = debate_engine.step_debate(
             session, providers={}, actor="main", base_dir=tmp_path, config=_cfg(240.0)
@@ -76,7 +75,6 @@ def test_step_debate_preserves_original_park_time(tmp_path: Path) -> None:
     )
     with (
         patch.object(debate_engine, "_maybe_prefetch_goal_context", lambda sk, b, cfg, base_dir=None: b),
-        patch.object(debate_engine, "_sync_relay_chat", lambda sk, b, prov, base_dir=None: b),
     ):
         board = debate_engine.step_debate(
             session, providers={}, actor="main", base_dir=tmp_path, config=_cfg(240.0)

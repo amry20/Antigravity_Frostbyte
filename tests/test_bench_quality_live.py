@@ -89,8 +89,8 @@ def test_state_checkpoint_skips_finished_call(tmp_path, monkeypatch):
         return "done", len(prompt), True
     monkeypatch.setattr(bench, "call", fake)
     st = bench.State(tmp_path / "s.json")
-    bench.cached_call(st, "k", "p", model="fast", effort="low", relay="r")
-    bench.cached_call(st, "k", "p", model="fast", effort="low", relay="r")
+    bench.cached_call(st, "k", "p", model="fast", effort="low")
+    bench.cached_call(st, "k", "p", model="fast", effort="low")
     assert len(calls) == 1
 
 
@@ -134,21 +134,21 @@ def test_round11_slim_prompts_and_citation_rule():
 
 def test_round12_disagreement_trigger():
     # Convergent: same root-cause substance, line-cited evidence, no new scope.
-    blind = ("1. Periodic timer in src/frostbyte/web_relay_client.py triggers "
+    blind = ("1. Periodic timer in src/frostbyte/debate_engine.py triggers "
              "mid_task_check unconditionally without diff gating.\n"
-             "2. State store src/frostbyte/web_relay_store.py lacks diff hash "
+             "2. State store src/frostbyte/collab_blackboard.py lacks diff hash "
              "tracking to skip unchanged diffs.")
-    plan = ("ROOT CAUSE: periodic timer in web_relay_client.py triggers "
+    plan = ("ROOT CAUSE: periodic timer in debate_engine.py triggers "
             "mid_task_check unconditionally without diff gating; the state "
             "store lacks diff hash tracking to skip unchanged diffs.\n"
-            "EVIDENCE: src/frostbyte/web_relay_client.py:120, "
-            "src/frostbyte/web_relay_store.py:40\n"
-            "DECISION: gate on diff hash in web_relay_store.py.")
+            "EVIDENCE: src/frostbyte/debate_engine.py:120, "
+            "src/frostbyte/collab_blackboard.py:40\n"
+            "DECISION: gate on diff hash in collab_blackboard.py.")
     trig = bench.blind_plan_disagreement(blind, plan)
     assert trig["triggered"] is False and trig["reasons"] == []
     # No line citations -> adversary must run even if files agree.
-    no_lines = plan.replace("web_relay_client.py:120", "web_relay_client.py")
-    no_lines = no_lines.replace("web_relay_store.py:40", "web_relay_store.py")
+    no_lines = plan.replace("debate_engine.py:120", "debate_engine.py")
+    no_lines = no_lines.replace("collab_blackboard.py:40", "collab_blackboard.py")
     trig = bench.blind_plan_disagreement(blind, no_lines)
     assert trig["triggered"] is True
     assert "plan_no_line_citations" in trig["reasons"]
@@ -160,9 +160,9 @@ def test_round12_disagreement_trigger():
     assert trig["triggered"] is True
     assert "root_cause_divergence" in trig["reasons"]
     # Ignored blind hypothesis: second hypothesis vanishes from the plan.
-    partial = ("ROOT CAUSE: periodic timer in web_relay_client.py triggers "
+    partial = ("ROOT CAUSE: periodic timer in debate_engine.py triggers "
                "mid_task_check unconditionally without diff gating.\n"
-               "EVIDENCE: src/frostbyte/web_relay_client.py:120\n"
+               "EVIDENCE: src/frostbyte/debate_engine.py:120\n"
                "DECISION: remove the timer.")
     trig = bench.blind_plan_disagreement(blind, partial)
     assert trig["triggered"] is True

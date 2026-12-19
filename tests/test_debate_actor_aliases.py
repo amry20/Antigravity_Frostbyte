@@ -1,9 +1,12 @@
 """Regression tests: actor alias normalization, no-plan scheduling, repetition
 fuse, and cumulative plan-scoped evidence grounding.
 
-Live session 5048e1bd showed three failure modes:
-1. Web Relay returned actor='web_relay_proposer'/'reviewer' -> every turn was
-   rejected as bad_actor, so no proposal was ever recorded.
+This is the intentional legacy-migration suite: boards/transcripts written
+before the web-relay removal named the challenger actor "web_relay" (and
+variants). Those names are read-only aliases onto "challenger" now; nothing
+emits them. Live session 5048e1bd showed three failure modes:
+1. The reviewer returned actor='web_relay_proposer'/'reviewer' -> every turn
+   was rejected as bad_actor, so no proposal was ever recorded.
 2. With no proposal recorded, the scheduler kept handing the floor to Helper,
    producing 13 consecutive 'verify' turns that the signature-based no-progress
    fuse never caught (note text/confidence jitter kept signatures distinct).
@@ -53,7 +56,7 @@ def _turn(actor: str, stance: str, **kw) -> dict:
 
 
 class ActorAliasTests(unittest.TestCase):
-    def test_web_relay_aliases_normalize(self) -> None:
+    def test_legacy_relay_aliases_normalize_to_challenger(self) -> None:
         for alias in (
             "web_relay_proposer",
             "web_relay_challenger",
@@ -64,7 +67,7 @@ class ActorAliasTests(unittest.TestCase):
             "WebRelay",
         ):
             norm = cb.normalize_debate_turn(_turn(alias, "propose"))
-            self.assertEqual(norm["actor"], "web_relay", alias)
+            self.assertEqual(norm["actor"], "challenger", alias)
 
     def test_main_and_helper_aliases_normalize(self) -> None:
         for alias in ("executor", "main_ide", "lead_engineer", "ide"):
@@ -74,9 +77,9 @@ class ActorAliasTests(unittest.TestCase):
 
     def test_case_whitespace_and_separators(self) -> None:
         norm = cb.normalize_debate_turn(_turn("  Web_Relay_Proposer  ", "propose"))
-        self.assertEqual(norm["actor"], "web_relay")
+        self.assertEqual(norm["actor"], "challenger")
         norm2 = cb.normalize_debate_turn(_turn("Senior Reviewer", "accept"))
-        self.assertEqual(norm2["actor"], "web_relay")
+        self.assertEqual(norm2["actor"], "challenger")
 
     def test_unknown_actor_stays_invalid(self) -> None:
         norm = cb.normalize_debate_turn(_turn("robot", "accept"))
@@ -90,10 +93,50 @@ class ActorAliasTests(unittest.TestCase):
 
     def test_prompt_names_exact_actor_value(self) -> None:
         board = {"goal_summary": "test goal", "plan_debate_log": []}
-        for actor in ("web_relay", "helper", "main"):
+        for actor in ("challenger", "helper", "main"):
             prompt = debate_engine.build_debate_prompt(board, actor)
             self.assertIn(f'"actor":"{actor}"', prompt)
             self.assertIn(f'MUST be exactly "{actor}"', prompt)
+
+
+class LegacyBoardMigrationTests(unittest.TestCase):
+    """Pre-removal boards on disk must load as canonical challenger state."""
+
+    def test_legacy_board_keys_and_actor_migrate_on_read(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            board = {
+                "session_key": "legacy-1",
+                "debate_actor_stance": {"web_relay": "counter", "helper": "accept"},
+                "debate_actor_confidence": {"web_relay": 0.9},
+                "debate_waiting_for": "web_relay",
+                "plan_author": "web_relay",
+                "plan_debate_log": [
+                    {"actor": "web_relay", "role": "reviewer", "stance": "counter", "note": "n"}
+                ],
+                "plan_open_objections": [
+                    {"id": "obj-001", "raised_by": "web_relay", "target_actor": "main",
+                     "also_raised_by": ["web_relay_proposer"]}
+                ],
+                "debate_preflight": "failed",
+                "debate_relay_degraded": True,
+                "debate_sidecar_session_id": "stale",
+                "pending_web_task": {"status": "running", "relay_id": "ws_old"},
+            }
+            (cdir / "legacy-1.json").write_text(json.dumps(board), encoding="utf-8")
+            loaded = cb.load_blackboard("legacy-1", base_dir=cdir)
+        self.assertEqual(loaded["debate_actor_stance"], {"challenger": "counter", "helper": "accept"})
+        self.assertEqual(loaded["debate_actor_confidence"], {"challenger": 0.9})
+        self.assertEqual(loaded["debate_waiting_for"], "challenger")
+        self.assertEqual(loaded["plan_author"], "challenger")
+        self.assertEqual(loaded["plan_debate_log"][0]["actor"], "challenger")
+        self.assertEqual(loaded["plan_open_objections"][0]["raised_by"], "challenger")
+        self.assertEqual(loaded["plan_open_objections"][0]["also_raised_by"], ["challenger"])
+        for key in ("debate_preflight", "debate_relay_degraded", "debate_sidecar_session_id"):
+            self.assertNotIn(key, loaded)
+        self.assertNotIn("relay_id", loaded.get("pending_web_task") or {})
 
 
 class NoPlanSchedulingTests(unittest.TestCase):
@@ -132,7 +175,7 @@ class NoPlanSchedulingTests(unittest.TestCase):
                 {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
                 {"role": "helper", "stance": "verify", "vote": "pending", "note": "v"},
             ],
-            "debate_actor_stance": {"web_relay": "propose", "helper": "verify"},
+            "debate_actor_stance": {"challenger": "propose", "helper": "verify"},
             "helper_plan_vote": "pending",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "pending",
@@ -227,7 +270,7 @@ class CumulativeGroundingTests(unittest.TestCase):
                 },
             ],
         }
-        incoming = _turn("web_relay", "revise", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
+        incoming = _turn("challenger", "revise", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
         q = cb.compute_debate_quality(board, incoming)
         self.assertEqual(q["grounded_ratio"], 1.0)
         self.assertEqual(q["ungrounded_refs"], [])
@@ -263,7 +306,7 @@ class CumulativeGroundingTests(unittest.TestCase):
                 },
             ],
         }
-        incoming = _turn("web_relay", "accept", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
+        incoming = _turn("challenger", "accept", evidence=[{"kind": "file", "ref": "a.py:1-5", "claim": "c"}])
         q = cb.compute_debate_quality(board, incoming)
         self.assertEqual(q["grounded_ratio"], 1.0)
         self.assertEqual(q["ungrounded_refs"], [])

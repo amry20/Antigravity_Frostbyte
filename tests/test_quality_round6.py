@@ -19,7 +19,7 @@ def qm(monkeypatch):
 
 def test_blind_turn_is_selected_before_any_plan(qm):
     board = {"goal_summary": "g", "plan_debate_log": [], "plan_consensus": "none", "debate_repo_map": "a -> b"}
-    assert de.select_next_actor(board) == "web_relay"
+    assert de.select_next_actor(board) == "challenger"
 
 
 def test_blind_turn_runs_once_then_executor_authors(qm, monkeypatch):
@@ -28,7 +28,7 @@ def test_blind_turn_runs_once_then_executor_authors(qm, monkeypatch):
     cb.update_blackboard(sid, {"goal_summary": "g", "debate_repo_map": "a -> b"}, base_dir=cdir)
     turn = {
         "schema": "fb.debate.turn.v1",
-        "actor": "web_relay",
+        "actor": "challenger",
         "stance": "verify",
         "plan_hash": "blind-v1",
         "summary": "independent read",
@@ -60,7 +60,7 @@ def test_blind_prompt_has_no_other_actor_context(qm):
     assert "Recent Debate Log" not in prompt
 
 
-def test_qm_relay_prompt_is_architect_adversary(qm):
+def test_qm_challenger_prompt_is_architect_adversary(qm):
     board = {
         "goal_summary": "g",
         "plan_author": "main",
@@ -69,7 +69,7 @@ def test_qm_relay_prompt_is_architect_adversary(qm):
         "plan_debate_log": [{"role": "executor", "stance": "propose", "note": "plan", "plan_hash": "p1"}],
         "debate_actor_stance": {"main": "propose"},
     }
-    prompt = de._build_full_debate_prompt(board, "web_relay")
+    prompt = de._build_full_debate_prompt(board, "challenger")
     assert "ARCHITECT + ADVERSARY" in prompt
 
 
@@ -100,7 +100,7 @@ def test_bench_dry_run_writes_report(tmp_path, monkeypatch):
     assert rc == 0
     rep = json.loads(out.read_text(encoding="utf-8"))
     assert rep["tasks"][0]["id"] == "t1"
-    for key in ("repo_map_chars", "blind_prompt_chars", "relay_full_prompt_chars", "brief_chars", "gate_first_chars"):
+    for key in ("repo_map_chars", "blind_prompt_chars", "challenger_full_prompt_chars", "brief_chars", "gate_first_chars"):
         assert isinstance(rep["totals"][key], (int, float))
     assert rep["tasks"][0]["gate_first_chars"] > rep["tasks"][0]["gate_repeat_chars"]
 

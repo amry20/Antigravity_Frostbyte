@@ -1060,7 +1060,7 @@
     overflow: auto;
   }
 
-  /* Web Relay Engineer Group Chat */
+  /* Challenger Engineer Group Chat */
   .wr-chat-feed {
     max-height: 460px;
     overflow-y: auto;
@@ -1079,7 +1079,7 @@
     padding: 10px 12px;
     background: var(--surface);
   }
-  .wr-chat-msg.role-web_relay {
+  .wr-chat-msg.role-challenger {
     border-left-color: var(--purple);
     background: rgba(167, 139, 250, 0.08);
   }
@@ -1214,7 +1214,7 @@
   .office3d-card.role-boss { border-left-color: var(--green); }
   .office3d-card.role-main_ide { border-left-color: var(--accent); }
   .office3d-card.role-helper { border-left-color: var(--amber); }
-  .office3d-card.role-web_relay { border-left-color: var(--purple); }
+  .office3d-card.role-challenger { border-left-color: var(--purple); }
     background: var(--surface-inset);
     padding: 10px 14px;
     font-family: var(--mono);
@@ -1511,7 +1511,6 @@
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="prompt" onclick="setTab('prompt', this)">Prompt Inspector</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="webrelay" onclick="setTab('webrelay', this)">Web Relay</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="office3d" onclick="setTab('office3d', this)">3D Office</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="config" onclick="setTab('config', this)">Config</button>
     </nav>
@@ -1962,7 +1961,6 @@
             <button type="button" class="chip active" data-uprov="all" aria-pressed="true" onclick="setUsageProvider('all', this)">All Providers</button>
             <button type="button" class="chip" data-uprov="gemini" aria-pressed="false" onclick="setUsageProvider('gemini', this)">Gemini</button>
             <button type="button" class="chip" data-uprov="codex" aria-pressed="false" onclick="setUsageProvider('codex', this)">Codex</button>
-            <button type="button" class="chip" data-uprov="web_relay" aria-pressed="false" onclick="setUsageProvider('web_relay', this)">Web Relay</button>
           </div>
           <div class="chip-group" role="group" aria-label="Filter usage model scope">
             <button type="button" class="chip active" data-usage="main" aria-pressed="true" onclick="setUsageScope('main', this)">Main Model</button>
@@ -2288,264 +2286,6 @@
     </article>
   </section>
 
-  <!-- Gemini Web Relay Tab Section -->
-  <section id="sec-webrelay" class="grid-12 is-hidden" aria-label="Gemini Web Relay configuration">
-    <article id="panel-webrelay" class="panel span-12">
-      <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h2>Gemini Web Relay &amp; Browser Session</h2>
-          <span id="wr-meta" class="panel-meta">Local isolated browser profile &amp; cookie store</span>
-        </div>
-        <div class="toolbar">
-          <button id="btn-wr-browser-login" type="button" class="btn active" onclick="startWebRelayBrowserLogin()">Login via Browser (CDP)</button>
-          <button id="btn-wr-browser-cancel" type="button" class="btn is-hidden" onclick="cancelWebRelayBrowserLogin()">Cancel Browser Login</button>
-          <button id="btn-wr-verify-saved" type="button" class="btn" onclick="verifySavedWebRelayCookie()">Verify Saved</button>
-          <button id="btn-wr-refresh-models" type="button" class="btn" onclick="refreshWebRelayModels()">Refresh Models</button>
-          <button id="btn-wr-logout" type="button" class="btn" onclick="logoutWebRelay()">Clear Cookie</button>
-        </div>
-      </div>
-      <div class="panel-body cfg-stack">
-        <div class="usage-stats">
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch eff"></span>Session Status</span>
-            <span id="wr-session-status" class="stat-tile-val">Not Logged In</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch mitm"></span>Active Account</span>
-            <span id="wr-account-email" class="stat-tile-val">-</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch cli"></span>Cookie Health</span>
-            <span id="wr-cookie-health" class="stat-tile-val">No cookie</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch think"></span>Recommended Model</span>
-            <span id="wr-recommended" class="stat-tile-val">auto (auto)</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch main"></span>Web Relay Usage</span>
-            <span id="wr-usage-summary" class="stat-tile-val">0 req (0 Pro)</span>
-          </div>
-          <div class="stat-tile">
-            <span class="stat-tile-lbl"><span class="swatch cache"></span>Quota / Rate Limit</span>
-            <span id="wr-quota-status" class="stat-tile-val">Healthy</span>
-          </div>
-        </div>
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-account-select">Active Web Relay Account</label>
-            <select id="wr-account-select" class="cfg-select" onchange="selectWebRelayAccount(this.value)">
-              <option value="default">default</option>
-            </select>
-            <span id="wr-account-hint" class="cfg-hint">Setiap akun punya cookie, state, profil browser CDP, &amp; statistik usage terpisah.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-new-account-id">Manage Web Relay Accounts</label>
-            <div style="display:flex;gap:8px;align-items:center">
-              <input id="wr-new-account-id" type="text" class="cfg-input mono" placeholder="e.g. akun2 / backup" />
-              <button id="btn-wr-add-account" type="button" class="btn active" onclick="addWebRelayAccount()">+ Add Account</button>
-              <button id="btn-wr-del-account" type="button" class="btn" onclick="deleteWebRelayAccount()">Delete</button>
-            </div>
-            <span class="cfg-hint">Tambah akun lalu klik <strong>Login via Browser (CDP)</strong> atau tempel cookie untuk akun terpilih.</span>
-          </div>
-        </div>
-
-        <div id="wr-browser-status" class="cfg-callout">
-          Klik <strong>Login via Browser (CDP)</strong> untuk membuka jendela browser profil terisolasi FrostByte langsung ke <code>gemini.google.com</code>. Setelah selesai sign-in Google, cookie diambil otomatis via DevTools loopback dan diverifikasi tanpa perlu Copy as cURL manual.
-        </div>
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-authuser">Google Account Index (<code>authuser</code>)</label>
-            <input id="wr-authuser" type="text" class="cfg-input mono" value="0" placeholder="0" />
-            <span class="cfg-hint">Gunakan <code>0</code> untuk akun utama, atau <code>1</code> / <code>2</code> jika multi-login.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-synced-at">Last Synced</label>
-            <input id="wr-synced-at" type="text" class="cfg-input mono" value="-" readonly />
-            <span id="wr-browser-detected" class="cfg-hint">Detecting local Chromium browser...</span>
-          </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-auto-route">Auto-Route Prompt &rarr; Web Relay</label>
-            <select id="wr-auto-route" class="cfg-select">
-              <option value="false">OFF (Manual / Per-Session relay_enabled)</option>
-              <option value="true">ON (3-Tier Smart Collab Active)</option>
-            </select>
-            <span class="cfg-hint">Saat ON dan login aktif, hook <code>PreInvocation</code> + Shared Blackboard menghubungkan Helper, Web Relay, dan Model Utama.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-auto-route-policy">Collab Policy</label>
-            <select id="wr-auto-route-policy" class="cfg-select">
-              <option value="smart">Smart (Hybrid Gatekeeper + Pre-Spin + Consult)</option>
-              <option value="conservative">Conservative (Standalone Q&amp;A Only)</option>
-              <option value="aggressive">Aggressive (Quota Saver &amp; Hybrid Pack)</option>
-              <option value="off">Off</option>
-            </select>
-            <span class="cfg-hint">Mengatur agresivitas Stage B Helper router, Async Pre-Spin, dan konsultasi otomatis saat stuck/kuota rendah.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-auto-route-model">Auto-Route Model</label>
-            <select id="wr-auto-route-model" class="cfg-select">
-              <option value="smart">Smart (Auto: Fast / Pro / Thinking)</option>
-              <option value="auto">Auto</option>
-              <option value="fast">Fast (4 Hydrogen)</option>
-              <option value="pro">Pro (4 Neon)</option>
-              <option value="thinking">Thinking (Deep Reason)</option>
-            </select>
-            <span class="cfg-hint"><code>Smart</code> memilih otomatis <code>fast</code> (Q&amp;A ringan), <code>pro</code> (arsitektur), atau <code>thinking</code> (debug/math).</span>
-          </div>
-        </div>
-
-        <div class="cfg-row">
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-min-web-model">Min Web Model (floor)</label>
-            <select id="wr-min-web-model" class="cfg-select">
-              <option value="">(none)</option>
-              <option value="fast">Fast (4 Hydrogen)</option>
-              <option value="hydrogen-thinking">Hydrogen Thinking (High)</option>
-              <option value="pro">Pro (4 Neon)</option>
-              <option value="thinking">Thinking (Deep Reason)</option>
-            </select>
-            <span class="cfg-hint">Model minimum yang boleh dipakai Web Relay.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-max-web-model">Max Web Model (cap)</label>
-            <select id="wr-max-web-model" class="cfg-select">
-              <option value="">No cap (follow Auto-Route Model)</option>
-              <option value="fast">Fast (4 Hydrogen)</option>
-              <option value="hydrogen-thinking">Hydrogen Thinking (High)</option>
-              <option value="pro">Pro (4 Neon)</option>
-              <option value="thinking">Thinking (Deep Reason)</option>
-            </select>
-            <span class="cfg-hint">Batas atas model Web Relay. Kosong = tidak membatasi.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-min-web-effort">Min Thinking Effort</label>
-            <select id="wr-min-web-effort" class="cfg-select">
-              <option value="">(none)</option>
-              <option value="auto">Auto</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="max">Max</option>
-            </select>
-            <span class="cfg-hint">Level thinking minimum untuk semua task Web Relay.</span>
-          </div>
-          <div class="cfg-field">
-            <label class="cfg-label" for="wr-max-web-effort">Max Thinking Effort</label>
-            <select id="wr-max-web-effort" class="cfg-select">
-              <option value="">(default high)</option>
-              <option value="auto">Auto</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="max">Max</option>
-            </select>
-            <span class="cfg-hint">Batas atas level thinking Web Relay.</span>
-          </div>
-        </div>
-
-        <div class="cfg-actions">
-          <span id="wr-collab-summary" class="status-text">Blackboard: 0 active · 0 pending · 0 consults.</span>
-          <button id="btn-wr-save-auto-route" type="button" class="btn" onclick="saveWebRelayAutoRoute()">Save Auto-Route</button>
-        </div>
-
-        <div id="wr-relay-health-panel" class="cfg-field" style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2, rgba(255,255,255,0.02))">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-            <label class="cfg-label" style="margin:0">Relay Health (Read-Only)</label>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span id="wr-rh-transport" class="pill">-</span>
-              <span id="wr-rh-sidecar" class="pill">sidecar: uncached</span>
-              <span id="wr-rh-login" class="pill">logged_in: -</span>
-              <button id="btn-wr-refresh-health" type="button" class="btn" onclick="refreshWebRelay()">Refresh</button>
-            </div>
-          </div>
-          <div id="wr-rh-expansion" class="status-text" style="margin-bottom:6px">Expansion: idle</div>
-          <div id="wr-rh-gates" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <span class="status-text">Debate gates: none</span>
-          </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-field">
-          <label class="cfg-label" for="wr-cookie-input">Manual Fallback: Paste <code>Copy as cURL</code> / Header <code>Cookie:</code></label>
-          <textarea id="wr-cookie-input" class="cfg-textarea mono" rows="4" placeholder="Tempel Copy as cURL (bash/cmd/PowerShell), Cookie: SID=...; __Secure-1PSID=..., atau raw cookie string..."></textarea>
-          <span class="cfg-hint">Input langsung diekstrak ke file lokal <code>web_relay/cookie.txt</code> dan kolom ini otomatis dikosongkan. Nilai cookie tidak pernah dikirim balik ke browser atau AI prompt.</span>
-        </div>
-
-        <div class="cfg-actions">
-          <span id="wr-save-status" class="status-text">Ready.</span>
-          <button id="btn-wr-save-cookie" type="button" class="btn" onclick="submitWebRelayCookie()">Save &amp; Verify Cookie</button>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-field">
-          <label class="cfg-label">Web Relay Accounts &amp; Usage (<span id="wr-accounts-count">1</span>)</label>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Account</th><th>Email</th><th>Session</th><th>Usage (Auto / Fast / Pro)</th><th>Est. Tokens</th><th>Quota Status</th><th>Action</th></tr></thead>
-              <tbody id="tbl-wr-accounts"><tr><td colspan="7" class="empty-cell">No accounts configured.</td></tr></tbody>
-            </table>
-          </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-field">
-          <label class="cfg-label">Synced Gemini Web Models (<span id="wr-models-count">0</span>)</label>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Model ID</th><th>Label</th><th>Default</th></tr></thead>
-              <tbody id="tbl-wr-models"><tr><td colspan="3" class="empty-cell">No models synced yet.</td></tr></tbody>
-            </table>
-          </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-field">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-            <label class="cfg-label" style="margin:0">Engineer Group Chat &amp; Web Relay Response Print (<span id="wr-chat-count">0</span>)</label>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button id="btn-wr-chat-all" type="button" class="btn" onclick="setWrChatFilter('all')">All</button>
-              <button id="btn-wr-chat-relay" type="button" class="btn" onclick="setWrChatFilter('web_relay')">Web Relay Only</button>
-              <button id="btn-wr-chat-eng" type="button" class="btn" onclick="setWrChatFilter('engineers')">Other Engineers</button>
-              <button type="button" class="btn" onclick="refreshWebRelay()">Refresh</button>
-            </div>
-          </div>
-          <div id="wr-group-chat-feed" class="wr-chat-feed">
-            <div class="empty-cell">No group chat messages or Web Relay responses yet.</div>
-          </div>
-        </div>
-
-        <hr class="cfg-divider" />
-
-        <div class="cfg-field">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-            <label class="cfg-label" style="margin:0">Auto-Route Audit Log (<span id="wr-route-logs-count">0</span>) &middot; <code id="wr-route-log-path">auto_route.jsonl</code></label>
-            <div style="display:flex;gap:6px">
-              <button id="btn-wr-refresh-route-logs" type="button" class="btn" onclick="refreshWebRelay()">Refresh</button>
-              <button id="btn-wr-clear-route-logs" type="button" class="btn" onclick="clearWebRelayRouteLogs()">Clear Log</button>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Time</th><th>Route</th><th>Reason</th><th>Model</th><th>Session</th><th>Prompt Preview</th></tr></thead>
-              <tbody id="tbl-wr-route-logs"><tr><td colspan="6" class="empty-cell">No auto-route events logged yet.</td></tr></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </article>
-  </section>
 
   <!-- 3D Engineer Office Tab Section -->
   <section id="sec-office3d" class="grid-12 is-hidden" aria-label="3D Engineer Office">
@@ -2591,12 +2331,12 @@
               </div>
               <div id="office3d-det-helper" class="mono" style="font-size:11.5px;color:var(--muted)">Syncing...</div>
             </div>
-            <div id="office3d-card-web_relay" class="office3d-card role-web_relay" onclick="focusOffice3dAgent('web_relay')">
+            <div id="office3d-card-challenger" class="office3d-card role-challenger" onclick="focusOffice3dAgent('challenger')">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-                <strong id="office3d-title-web_relay">Web Relay Reviewer</strong>
-                <span id="office3d-st-web_relay" class="pill purple">...</span>
+                <strong id="office3d-title-challenger">Challenger Reviewer</strong>
+                <span id="office3d-st-challenger" class="pill purple">...</span>
               </div>
-              <div id="office3d-det-web_relay" class="mono" style="font-size:11.5px;color:var(--muted)">Syncing...</div>
+              <div id="office3d-det-challenger" class="mono" style="font-size:11.5px;color:var(--muted)">Syncing...</div>
             </div>
             <div id="office3d-telemetry-bar" class="cfg-callout" style="margin-top:auto">
               Syncing live proxy &amp; session telemetry...
@@ -2772,7 +2512,6 @@ function setTab(tab, el) {
   const secQuota = document.getElementById('sec-quota');
   const insights = document.getElementById('sec-insights');
   const secConfig = document.getElementById('sec-config');
-  const secWebRelay = document.getElementById('sec-webrelay');
   const secOffice3d = document.getElementById('sec-office3d');
   const secPrompt = document.getElementById('sec-prompt');
   const pCliRec = document.getElementById('panel-cli-recent');
@@ -2785,7 +2524,6 @@ function setTab(tab, el) {
     p.classList.remove('is-hidden', 'span-4', 'span-5', 'span-7', 'span-8');
   });
   if (secConfig) secConfig.classList.add('is-hidden');
-  if (secWebRelay) secWebRelay.classList.add('is-hidden');
   if (secOffice3d) secOffice3d.classList.add('is-hidden');
   if (secPrompt) secPrompt.classList.add('is-hidden');
 
@@ -2815,14 +2553,11 @@ function setTab(tab, el) {
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secPrompt) secPrompt.classList.remove('is-hidden');
-  } else if (tab === 'webrelay') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
     if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
-    if (secWebRelay) secWebRelay.classList.remove('is-hidden');
-    refreshWebRelay();
   } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -3625,7 +3360,7 @@ function renderOutputUsage(d) {
   const allRows = outU.recent || [];
   const mainTurns = Number(mainU.turns || 0);
   const helperTurns = Number(outU.helper_turns || 0);
-  const wrTurns = allRows.filter(r => r.is_web_relay || r.provider === 'web_relay').length;
+  const wrTurns = allRows.filter(r => r.is_challenger || r.provider === 'challenger').length;
   const anomaliesCount = Number(outU.cache_drops || 0) + Number(outU.high_thought_turns || 0);
   const upDrops = Number(outU.upstream_cache_drops || 0);
   const driftDrops = Number(outU.replica_drift_drops || 0);
@@ -3639,7 +3374,7 @@ function renderOutputUsage(d) {
     : '';
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
-    (wrTurns > 0 ? ` · ${fmtNum(wrTurns)} web_relay` : '') +
+    (wrTurns > 0 ? ` · ${fmtNum(wrTurns)} challenger` : '') +
     ` · ${usageProviderFilter} · ${usageScopeFilter}` +
     (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts${dropBreakdown}` : '') +
     (ttlExpiredCount > 0 ? ` · ${fmtNum(ttlExpiredCount)} ttl` : '');
@@ -3655,27 +3390,27 @@ function renderOutputUsage(d) {
     const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));
     if (usageProviderFilter !== 'all' && rProv !== usageProviderFilter) return false;
     if (usageScopeFilter === 'main') return !r.is_helper;
-    if (usageScopeFilter === 'anomalies') return Boolean(r.cache_drop || r.high_thoughts || r.turn_kind === 'tool_error' || r.web_relay_status === 'failed' || r.web_relay_status === 'timed_out');
+    if (usageScopeFilter === 'anomalies') return Boolean(r.cache_drop || r.high_thoughts || r.turn_kind === 'tool_error' || r.challenger_status === 'failed' || r.challenger_status === 'timed_out');
     return true;
   });
 
   document.getElementById('tbl-usage').innerHTML = usageRows.map(r => {
     const rProv = String(r.provider || ((String(r.host || '').includes('chatgpt') || String(r.host || '').includes('openai')) ? 'codex' : 'gemini'));
-    const isWr = Boolean(r.is_web_relay || rProv === 'web_relay');
+    const isWr = Boolean(r.is_challenger || rProv === 'challenger');
     const tk = String(r.turn_kind || 'reasoning');
     let turnPill;
     if (isWr) {
-      const wrStatus = String(r.web_relay_status || 'completed');
+      const wrStatus = String(r.challenger_status || 'completed');
       const statusCls = wrStatus === 'completed' ? 'muted' : (wrStatus === 'running' ? 'blue' : (wrStatus === 'requires_input' ? 'amber' : 'red'));
-      turnPill = `<span class="pill green">web_relay</span> <span class="pill ${statusCls}">${esc(wrStatus)}</span>`;
-      if (r.auto_routed) turnPill += ` <span class="pill purple" title="${esc(r.auto_route_reason || 'Auto-routed to Web Relay')}">auto-route</span>`;
+      turnPill = `<span class="pill green">challenger</span> <span class="pill ${statusCls}">${esc(wrStatus)}</span>`;
+      if (r.auto_routed) turnPill += ` <span class="pill purple" title="${esc(r.auto_route_reason || 'Auto-routed to Challenger')}">auto-route</span>`;
     } else {
       turnPill = r.is_helper
         ? '<span class="pill">helper</span>'
         : `<span class="pill blue">${esc(tk)}</span>`;
       if (!r.is_helper && tk === 'routine_tool') turnPill = '<span class="pill green">routine_tool</span>';
       else if (!r.is_helper && tk === 'tool_error') turnPill = '<span class="pill red">tool_error</span>';
-      if (r.web_relay_routed) turnPill += ` <span class="pill purple" title="Auto-routed prompt to Web Relay (${esc(r.auto_route_reason || '')})">&rarr; web_relay:${esc(r.web_relay_model || 'auto')}</span>`;
+      if (r.challenger_routed) turnPill += ` <span class="pill purple" title="Auto-routed prompt to Challenger (${esc(r.auto_route_reason || '')})">&rarr; challenger:${esc(r.challenger_model || 'auto')}</span>`;
       if (r.budget_shaped) turnPill += ' <span class="pill amber">shaped</span>';
       if (r.compacted) turnPill += ' <span class="pill blue">compact</span>';
       if (r.stripped_count > 0) turnPill += ` <span class="pill purple">-${fmtNum(Math.round((r.stripped_chars || 0) / 4))} stripped</span>`;
@@ -3697,15 +3432,15 @@ function renderOutputUsage(d) {
       }
       if (r.high_thoughts) turnPill += ' <span class="pill amber">high think</span>';
     }
-    const provPill = rProv === 'web_relay'
-      ? '<span class="pill purple" style="padding:1px 5px;font-size:10px;margin-right:4px;">web-relay</span>'
+    const provPill = rProv === 'challenger'
+      ? '<span class="pill purple" style="padding:1px 5px;font-size:10px;margin-right:4px;">challenger</span>'
       : (rProv === 'codex'
         ? '<span class="pill green" style="padding:1px 5px;font-size:10px;margin-right:4px;">codex</span>'
         : '<span class="pill blue" style="padding:1px 5px;font-size:10px;margin-right:4px;">gemini</span>');
     let mdl = String(r.model || '-').replace(/^models\//, '');
     if (isWr) {
-      const reqM = String(r.web_relay_requested_model || '').trim();
-      const eff = String(r.web_relay_effort || '').trim();
+      const reqM = String(r.challenger_requested_model || '').trim();
+      const eff = String(r.challenger_effort || '').trim();
       if (reqM && reqM.toLowerCase() !== mdl.toLowerCase()) mdl = `${mdl} (${reqM})`;
       if (eff) mdl = `${mdl} [${eff}]`;
     }
@@ -4821,459 +4556,12 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && autoRefresh) refreshNow();
 });
 
-let wrPollTimer = null;
-
-function renderWebRelay(d) {
-  if (!d) return;
-  const sessEl = document.getElementById('wr-session-status');
-  const emailEl = document.getElementById('wr-account-email');
-  const healthEl = document.getElementById('wr-cookie-health');
-  const recEl = document.getElementById('wr-recommended');
-  const authEl = document.getElementById('wr-authuser');
-  const syncEl = document.getElementById('wr-synced-at');
-  const brDetEl = document.getElementById('wr-browser-detected');
-  const brBox = document.getElementById('wr-browser-status');
-  const btnLogin = document.getElementById('btn-wr-browser-login');
-  const btnCancel = document.getElementById('btn-wr-browser-cancel');
-
-  if (sessEl) sessEl.textContent = d.logged_in ? 'Logged In' : (d.has_cookie ? 'Cookie Saved (Unverified)' : 'Not Logged In');
-  const activeAcct = String(d.active_account_id || 'default');
-  if (emailEl) emailEl.textContent = d.account_email ? `${activeAcct} (${d.account_email})` : activeAcct;
-  const usageEl = document.getElementById('wr-usage-summary');
-  const quotaEl = document.getElementById('wr-quota-status');
-  const u = (d.usage && typeof d.usage === 'object') ? d.usage : {};
-  const byM = (u.by_model && typeof u.by_model === 'object') ? u.by_model : {};
-  const cAuto = (byM.auto && byM.auto.requests) || 0;
-  const cFast = (byM.fast && byM.fast.requests) || 0;
-  const cPro = (byM.pro && byM.pro.requests) || 0;
-  const estTok = Number(u.est_total_tokens || 0);
-  const tokLabel = estTok >= 1000 ? `${(estTok / 1000).toFixed(1)}k` : String(estTok);
-  if (usageEl) usageEl.textContent = `${u.total_requests || 0} req (A:${cAuto} F:${cFast} P:${cPro}) · ~${tokLabel} tok`;
-  if (quotaEl) {
-    const qs = String(u.quota_status || 'ok');
-    quotaEl.textContent = qs === 'rate_limited'
-      ? (u.quota_reason || 'Rate Limited')
-      : (qs === 'warning' ? (u.quota_reason || 'High Pro Usage') : `Healthy (${u.last_24h_pro_requests || 0} Pro/24h)`);
-  }
-
-  const accounts = Array.isArray(d.accounts) ? d.accounts : [];
-  const acctSel = document.getElementById('wr-account-select');
-  const delBtn = document.getElementById('btn-wr-del-account');
-  if (acctSel && accounts.length) {
-    const prevFocus = document.activeElement === acctSel;
-    acctSel.innerHTML = accounts.map(a => {
-      const aid = String(a.account_id || 'default');
-      const mail = a.account_email ? ` (${a.account_email})` : '';
-      const stTxt = a.logged_in ? 'Logged In' : (a.has_cookie ? 'Cookie' : 'Not Logged In');
-      const au = a.usage || {};
-      const qTxt = a.quota_status === 'rate_limited' ? ' · RATE LIMITED' : (a.quota_status === 'warning' ? ' · WARN' : '');
-      return `<option value="${esc(aid)}">${esc(aid)}${esc(mail)} — ${esc(stTxt)} · ${au.total_requests || 0} req${esc(qTxt)}</option>`;
-    }).join('');
-    if (!prevFocus) acctSel.value = activeAcct;
-  }
-  if (delBtn) delBtn.disabled = accounts.length <= 1;
-  const acEl = document.getElementById('wr-accounts-count');
-  if (acEl) acEl.textContent = String(accounts.length);
-  const tblAccts = document.getElementById('tbl-wr-accounts');
-  if (tblAccts) {
-    tblAccts.innerHTML = accounts.map(a => {
-      const aid = String(a.account_id || 'default');
-      const au = a.usage || {};
-      const abm = au.by_model || {};
-      const nA = (abm.auto && abm.auto.requests) || 0;
-      const nF = (abm.fast && abm.fast.requests) || 0;
-      const nP = (abm.pro && abm.pro.requests) || 0;
-      const tok = Number(au.est_total_tokens || 0);
-      const qst = String(a.quota_status || au.quota_status || 'ok');
-      const qPill = qst === 'rate_limited'
-        ? `<span class="pill red">${esc(au.quota_reason || 'Rate Limited')}</span>`
-        : (qst === 'warning' ? `<span class="pill amber">${esc(au.quota_reason || 'Warning')}</span>` : '<span class="pill green">OK</span>');
-      const sessPill = a.logged_in
-        ? '<span class="pill green">Logged In</span>'
-        : (a.has_cookie ? '<span class="pill amber">Unverified</span>' : '<span class="pill">Logged Out</span>');
-      const actBtn = a.is_active
-        ? '<span class="pill green">Active</span>'
-        : `<button type="button" class="btn" onclick="selectWebRelayAccount('${esc(aid)}')">Use</button>`;
-      return `<tr>
-        <td class="mono">${esc(aid)}</td>
-        <td>${esc(a.account_email || '-')}</td>
-        <td>${sessPill}</td>
-        <td class="mono">${au.total_requests || 0} (${nA} / ${nF} / ${nP})</td>
-        <td class="mono">${tok.toLocaleString()}</td>
-        <td>${qPill}</td>
-        <td>${actBtn}</td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="7" class="empty-cell">No accounts configured.</td></tr>';
-  }
-  const ch = d.cookie_health || {};
-  if (healthEl) {
-    if (!d.has_cookie && !ch.cookie_count) {
-      healthEl.textContent = 'No cookie';
-    } else {
-      const parts = [];
-      if (ch.has_1psid) parts.push('1PSID');
-      if (ch.has_1psidts) parts.push('1PSIDTS');
-      if (ch.has_sid) parts.push('SID');
-      healthEl.textContent = `${parts.join('+') || 'partial'} (${ch.cookie_count || 0})`;
-    }
-  }
-  const rec = d.recommended || {};
-  if (recEl) recEl.textContent = `${rec.model || 'auto'} (${rec.effort || 'auto'})`;
-  if (authEl && document.activeElement !== authEl && d.authuser !== undefined) {
-    authEl.value = d.authuser || '0';
-  }
-  if (syncEl) syncEl.value = d.synced_at || '-';
-  const arEl = document.getElementById('wr-auto-route');
-  const arpEl = document.getElementById('wr-auto-route-policy');
-  const armEl = document.getElementById('wr-auto-route-model');
-  if (arEl && document.activeElement !== arEl && d.auto_route !== undefined) {
-    arEl.value = d.auto_route ? 'true' : 'false';
-  }
-  if (arpEl && document.activeElement !== arpEl && d.auto_route_policy !== undefined) {
-    arpEl.value = String(d.auto_route_policy || (d.auto_route ? 'smart' : 'off'));
-  }
-  if (armEl && document.activeElement !== armEl && d.auto_route_model !== undefined) {
-    const val = String(d.auto_route_model || 'auto');
-    if (!Array.from(armEl.options).some(o => o.value === val)) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = val;
-      armEl.appendChild(opt);
-    }
-    armEl.value = val;
-  }
-  const _setSelectVal = (id, rawVal) => {
-    const el = document.getElementById(id);
-    if (!el || document.activeElement === el) return;
-    const val = String(rawVal || '');
-    if (!Array.from(el.options).some(o => o.value === val)) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = val || '(none)';
-      el.appendChild(opt);
-    }
-    el.value = val;
-  };
-  if (d.min_web_model !== undefined) _setSelectVal('wr-min-web-model', d.min_web_model);
-  if (d.max_web_model !== undefined) _setSelectVal('wr-max-web-model', d.max_web_model);
-  if (d.min_web_effort !== undefined) _setSelectVal('wr-min-web-effort', d.min_web_effort);
-  if (d.max_web_effort !== undefined) _setSelectVal('wr-max-web-effort', d.max_web_effort);
-  const cbSumEl = document.getElementById('wr-collab-summary');
-  if (cbSumEl && d.collab && typeof d.collab === 'object') {
-    const cb = d.collab;
-    cbSumEl.textContent = `Blackboard: ${cb.active_boards || 0} active · ${cb.pending_tasks || 0} pending · ${cb.unconsumed_advisories || 0} advisories · ${cb.total_consults || 0} consults`;
-  }
-
-  const rh = d.relay_health;
-  if (rh && typeof rh === 'object') {
-    const trEl = document.getElementById('wr-rh-transport');
-    const scEl = document.getElementById('wr-rh-sidecar');
-    const lgEl = document.getElementById('wr-rh-login');
-    const expEl = document.getElementById('wr-rh-expansion');
-    const gatesEl = document.getElementById('wr-rh-gates');
-    if (trEl) {
-      trEl.className = 'pill';
-      trEl.textContent = `mode: ${rh.transport_mode || 'unknown'}`;
-    }
-    if (scEl) {
-      const sc = rh.sidecar || {};
-      const reach = sc.reachable === true ? 'ok' : (sc.reachable === false ? 'down' : 'uncached');
-      const ageTxt = sc.cache_age_sec !== null && sc.cache_age_sec !== undefined ? `${sc.cache_age_sec}s` : 'n/a';
-      scEl.className = `pill ${sc.reachable === true ? 'green' : (sc.reachable === false ? 'red' : 'amber')}`;
-      scEl.textContent = `sidecar: ${reach} (age ${ageTxt})`;
-    }
-    if (lgEl) {
-      const rl = rh.relay || {};
-      lgEl.className = `pill ${rl.logged_in ? 'green' : 'amber'}`;
-      lgEl.textContent = `logged_in: ${rl.logged_in ? 'yes' : 'no'}`;
-    }
-    if (expEl) {
-      const ex = rh.last_expansion || {};
-      const rsn = ex.reason ? ` — ${ex.reason}` : '';
-      expEl.textContent = `Last expansion: ${ex.outcome || 'none'}${rsn}`;
-    }
-    if (gatesEl) {
-      const gates = Array.isArray(rh.debate_gates) ? rh.debate_gates : [];
-      if (!gates.length) {
-        gatesEl.innerHTML = '<span class="status-text">Debate gates: none</span>';
-      } else {
-        gatesEl.innerHTML = '<span class="status-text">Debate gates:</span> ' + gates.map((g) => {
-          const gVal = String(g.gate || 'unknown');
-          const cls = gVal === 'converged' ? 'green' : (gVal === 'no_challenge' || gVal === 'no_evolution' || gVal === 'contract_unconfirmed' ? 'amber' : '');
-          const sidShort = String(g.session_key || '').slice(0, 8);
-          return `<span class="pill ${cls}" title="${esc(g.session_key || '')}">${esc(sidShort ? sidShort + ':' : '')}${esc(gVal)}</span>`;
-        }).join('');
-      }
-    }
-  }
-
-  const bl = d.browser_login || {};
-  if (brDetEl) {
-    brDetEl.textContent = bl.browser_available
-      ? `Detected browser: ${bl.browser_detected || 'Chromium'} (${bl.browser_path || ''})`
-      : 'No Chromium browser auto-detected; set FROSTBYTE_CDP_BROWSER or use manual cURL paste.';
-  }
-  if (btnLogin) {
-    btnLogin.disabled = Boolean(bl.active);
-    btnLogin.textContent = bl.active ? 'Waiting for Browser Login...' : 'Login via Browser (CDP)';
-  }
-  if (btnCancel) {
-    btnCancel.classList.toggle('is-hidden', !bl.active);
-  }
-  if (brBox) {
-    if (bl.error) {
-      brBox.textContent = `Browser login error: ${bl.error}`;
-    } else if (bl.message) {
-      brBox.textContent = bl.message;
-    }
-  }
-
-  const models = Array.isArray(d.models) ? d.models : [];
-  const mcEl = document.getElementById('wr-models-count');
-  if (mcEl) mcEl.textContent = String(models.length);
-  const tblModels = document.getElementById('tbl-wr-models');
-  if (tblModels) {
-    tblModels.innerHTML = models.map(m => `<tr>
-      <td class="mono">${esc(m.id || '-')}</td>
-      <td>${esc(m.label || m.name || '-')}</td>
-      <td>${(m.is_default || String(m.name || '').toLowerCase() === 'auto') ? '<span class="pill green">default</span>' : '-'}</td>
-    </tr>`).join('') || '<tr><td colspan="3" class="empty-cell">No models synced yet.</td></tr>';
-  }
-
-  const routeLogs = Array.isArray(d.auto_route_logs) ? d.auto_route_logs : [];
-  const rlcEl = document.getElementById('wr-route-logs-count');
-  if (rlcEl) rlcEl.textContent = String(routeLogs.length);
-  const rlpEl = document.getElementById('wr-route-log-path');
-  if (rlpEl && d.auto_route_log_path) rlpEl.textContent = d.auto_route_log_path;
-  const tblRouteLogs = document.getElementById('tbl-wr-route-logs');
-  if (tblRouteLogs) {
-    tblRouteLogs.innerHTML = routeLogs.map(ev => {
-      const route = String(ev.route || '-');
-      const pillCls = (route === 'web_relay' || route === 'forced_relay') ? 'green' : ((route === 'auto' || route === 'decide') ? 'amber' : '');
-      const srcLabel = ev.router_model ? `${ev.router_source} (${ev.router_model})` : (ev.router_source || '');
-      const srcTag = ev.router_source ? ` <span class="pill" style="padding:1px 5px;font-size:10px" title="${esc(srcLabel)}">${esc(ev.router_model || ev.router_source)}</span>` : '';
-      const errTag = ev.helper_error ? ` <span class="pill red" style="padding:1px 5px;font-size:10px" title="Helper router fallback cause">${esc(ev.helper_error)}</span>` : '';
-      const mdlTxt = ev.web_model && ev.web_model !== ev.model ? `${ev.web_model} (${ev.model || 'auto'})` : (ev.web_model || ev.model || 'auto');
-      return `<tr>
-        <td class="mono">${esc(ev.ts || '-')}</td>
-        <td><span class="pill ${pillCls}">${esc(route)}</span>${srcTag}${errTag}</td>
-        <td class="mono">${esc(ev.reason || '-')}</td>
-        <td class="mono">${esc(mdlTxt)}</td>
-        <td class="mono">${esc(ev.conversation_id || '-')}</td>
-        <td>${esc(ev.prompt_preview || '-')}</td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="6" class="empty-cell">No auto-route events logged yet.</td></tr>';
-  }
-
-  window._wrGroupChatItems = Array.isArray(d.group_chat) ? d.group_chat : [];
-  renderWrGroupChat();
-
-  if (bl.active) {
-    if (!wrPollTimer) {
-      wrPollTimer = setInterval(() => { refreshWebRelay(); }, 1500);
-    }
-  } else if (wrPollTimer) {
-    clearInterval(wrPollTimer);
-    wrPollTimer = null;
-  }
-}
-
-async function refreshWebRelay() {
-  try {
-    const res = await fetch('/api/web-relay', { cache: 'no-store' });
-    const data = await res.json();
-    if (res.ok && data.ok) renderWebRelay(data);
-  } catch (_) {}
-}
-
-window._wrChatFilter = 'all';
-window._wrGroupChatItems = [];
-
-function setWrChatFilter(filter) {
-  window._wrChatFilter = filter || 'all';
-  renderWrGroupChat();
-}
-
-function renderWrGroupChat() {
-  const feed = document.getElementById('wr-group-chat-feed');
-  const cntEl = document.getElementById('wr-chat-count');
-  if (!feed) return;
-  const all = Array.isArray(window._wrGroupChatItems) ? window._wrGroupChatItems : [];
-  const flt = window._wrChatFilter || 'all';
-  const items = all.filter((m) => {
-    if (flt === 'web_relay') return m.sender_role === 'web_relay';
-    if (flt === 'engineers') return m.sender_role !== 'web_relay';
-    return true;
-  }).slice(0, 15);
-  if (cntEl) cntEl.textContent = String(items.length);
-
-  const btnMap = {
-    all: document.getElementById('btn-wr-chat-all'),
-    web_relay: document.getElementById('btn-wr-chat-relay'),
-    engineers: document.getElementById('btn-wr-chat-eng'),
-  };
-  Object.entries(btnMap).forEach(([k, btn]) => {
-    if (!btn) return;
-    btn.style.borderColor = (k === flt) ? 'var(--accent)' : '';
-    btn.style.color = (k === flt) ? 'var(--accent)' : '';
-  });
-
-  if (!items.length) {
-    feed.innerHTML = '<div class="empty-cell">No group chat messages or Web Relay responses yet.</div>';
-    return;
-  }
-
-  const roleBadge = (role, label) => {
-    if (role === 'web_relay') return `<span class="pill purple">WEB RELAY</span><span>${esc(label || 'Web Relay · Gemini')}</span>`;
-    if (role === 'main_engineer') return `<span class="pill blue">ENGINEER</span><span>${esc(label || 'Main IDE Engineer')}</span>`;
-    if (role === 'helper_llm') return `<span class="pill amber">HELPER LLM</span><span>${esc(label || 'Helper LLM')}</span>`;
-    if (role === 'orchestrator') return `<span class="pill green">STAGE-2 GATE</span><span>${esc(label || 'Stage-2 Consensus Gate')}</span>`;
-    return `<span class="pill muted">${esc(role || 'PEER')}</span><span>${esc(label || '')}</span>`;
-  };
-
-  feed.innerHTML = items.map((m) => {
-    const role = String(m.sender_role || 'main_engineer');
-    const modelTag = m.model_tag ? `<span class="pill muted">${esc(m.model_tag)}</span>` : '';
-    const purposeTag = m.purpose ? `<span class="pill muted">${esc(m.purpose)}</span>` : '';
-    const statusCls = (m.status === 'failed' || m.status === 'fix_needed') ? 'red' : ((m.status === 'completed' || m.status === 'verified' || m.status === 'approved' || m.status === 'routed') ? 'green' : 'muted');
-    const statusTag = m.status ? `<span class="pill ${statusCls}">${esc(m.status)}</span>` : '';
-    const promptHtml = m.prompt_preview ? `<div class="wr-chat-prompt">Prompt: ${esc(m.prompt_preview)}</div>` : '';
-    const tsShort = String(m.ts_iso || '').replace('T', ' ').replace('Z', '');
-    return `<div class="wr-chat-msg role-${esc(role)}">
-      <div class="wr-chat-hdr">
-        <div class="wr-chat-sender">${roleBadge(role, m.sender_label)} ${modelTag} ${purposeTag} ${statusTag}</div>
-        <div class="wr-chat-meta">${esc(tsShort)}${m.session_id ? ' &middot; ' + esc(String(m.session_id).slice(0, 18)) : ''}</div>
-      </div>
-      ${promptHtml}
-      <pre class="wr-chat-body">${esc(m.body || '')}</pre>
-    </div>`;
-  }).join('');
-}
-
-async function _postWebRelay(endpoint, payload, statusMsg) {
-  const st = document.getElementById('wr-save-status');
-  if (st && statusMsg) st.textContent = statusMsg;
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || ('HTTP ' + res.status));
-    }
-    showBanner('', false);
-    renderWebRelay(data);
-    if (st) st.textContent = 'Updated.';
-    return data;
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    if (st) st.textContent = 'Error: ' + msg;
-    showBanner('Web Relay error: ' + msg, true);
-    return null;
-  }
-}
-
-function _getWebRelayAuthuser() {
-  const el = document.getElementById('wr-authuser');
-  return ((el && el.value) || '0').trim() || '0';
-}
-
-function _getWebRelayAccountId() {
-  const el = document.getElementById('wr-account-select');
-  return ((el && el.value) || '').trim();
-}
-
-async function selectWebRelayAccount(accountId) {
-  const aid = String(accountId || '').trim();
-  if (!aid) return;
-  await _postWebRelay('/api/web-relay/accounts/select', { account_id: aid }, `Switching Web Relay account to ${aid}...`);
-}
-
-async function addWebRelayAccount() {
-  const inp = document.getElementById('wr-new-account-id');
-  const aid = inp ? inp.value.trim() : '';
-  if (!aid) {
-    showBanner('Enter an account ID (e.g. akun2 or work) first.', true);
-    return;
-  }
-  const ok = await _postWebRelay('/api/web-relay/accounts/add', { account_id: aid, authuser: _getWebRelayAuthuser(), activate: true }, `Adding account ${aid}...`);
-  if (ok && inp) inp.value = '';
-}
-
-async function deleteWebRelayAccount() {
-  const aid = _getWebRelayAccountId();
-  if (!aid) return;
-  await _postWebRelay('/api/web-relay/accounts/delete', { account_id: aid }, `Deleting account ${aid}...`);
-}
-
-async function startWebRelayBrowserLogin() {
-  await _postWebRelay('/api/web-relay/browser-login', { authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId() }, 'Launching isolated browser...');
-}
-
-async function cancelWebRelayBrowserLogin() {
-  await _postWebRelay('/api/web-relay/browser-cancel', {}, 'Cancelling browser login...');
-}
-
-async function submitWebRelayCookie() {
-  const ta = document.getElementById('wr-cookie-input');
-  const raw = ta ? ta.value.trim() : '';
-  if (!raw) {
-    showBanner('Paste Copy as cURL or Cookie header first.', true);
-    return;
-  }
-  const ok = await _postWebRelay('/api/web-relay/login', { cookie: raw, authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId(), verify: true }, 'Saving & verifying cookie...');
-  if (ok && ta) ta.value = '';
-}
-
-async function verifySavedWebRelayCookie() {
-  await _postWebRelay('/api/web-relay/login', { authuser: _getWebRelayAuthuser(), account_id: _getWebRelayAccountId(), verify: true }, 'Verifying saved cookie...');
-}
-
-async function refreshWebRelayModels() {
-  await _postWebRelay('/api/web-relay/models/refresh', { account_id: _getWebRelayAccountId() }, 'Refreshing models...');
-}
-
-async function saveWebRelayAutoRoute() {
-  const arEl = document.getElementById('wr-auto-route');
-  const arpEl = document.getElementById('wr-auto-route-policy');
-  const armEl = document.getElementById('wr-auto-route-model');
-  const auto_route = arEl ? arEl.value === 'true' : false;
-  let auto_route_policy = arpEl ? (arpEl.value || 'smart') : (auto_route ? 'smart' : 'off');
-  if (!auto_route) auto_route_policy = 'off';
-  else if (auto_route && auto_route_policy === 'off') auto_route_policy = 'smart';
-  const auto_route_model = armEl ? (armEl.value || 'auto') : 'auto';
-  const min_web_model = (document.getElementById('wr-min-web-model') || {}).value || '';
-  const max_web_model = (document.getElementById('wr-max-web-model') || {}).value || '';
-  const min_web_effort = (document.getElementById('wr-min-web-effort') || {}).value || '';
-  const max_web_effort = (document.getElementById('wr-max-web-effort') || {}).value || '';
-  await _postWebRelay('/api/web-relay/auto-route', {
-    auto_route,
-    auto_route_policy,
-    auto_route_model,
-    min_web_model,
-    max_web_model,
-    min_web_effort,
-    max_web_effort,
-  }, 'Saving auto-route settings...');
-}
-
-async function clearWebRelayRouteLogs() {
-  await _postWebRelay('/api/web-relay/auto-route/clear', {}, 'Clearing auto-route logs...');
-}
-
-async function logoutWebRelay() {
-  await _postWebRelay('/api/web-relay/logout', { account_id: _getWebRelayAccountId() }, 'Clearing cookie...');
-}
 
 refreshNow();
-refreshWebRelay();
 refreshOffice3d();
 setInterval(() => {
   if (autoRefresh && !document.hidden) {
     refreshNow();
-    if (activeTab === 'webrelay') refreshWebRelay();
     if (activeTab === 'office3d') refreshOffice3d();
   }
 }, 2000);
@@ -5727,7 +5015,7 @@ function _buildHumanAvatar(THREE, opts) {
     eye.position.set(ex, 0.135, 0.152);
     headPivot.add(eye);
   });
-  if (opts.id === 'boss' || opts.id === 'web_relay') {
+  if (opts.id === 'boss' || opts.id === 'challenger') {
     const glassRim = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.04, 0.02), new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.5 }));
     glassRim.position.set(0, 0.138, 0.162);
     headPivot.add(glassRim);
@@ -6151,7 +5439,7 @@ async function initOffice3d() {
   foliage.position.set(-3.7, 0.66, 5.4);
   scene.add(foliage);
 
-  // Stage-2 Consensus Gate Pillar beside Web Relay Cubicle
+  // Stage-2 Consensus Gate Pillar beside Challenger Cubicle
   const gateMat = new THREE.MeshStandardMaterial({ color: 0xa78bfa, emissive: 0xa78bfa, emissiveIntensity: 0.25 });
   const gate = new THREE.Mesh(new THREE.BoxGeometry(0.38, 1.55, 0.38), gateMat);
   gate.position.set(8.2, 0.775, -4.85);
@@ -6161,18 +5449,18 @@ async function initOffice3d() {
   // Workstations: 3 Wall Cubicles + Boss Executive Desk + Workshop Workbench
   const wsMainCub = _buildWorkstation(THREE, { x: -6.2, z: -4.75, rotY: 0.0, accent: 0x38bdf8 });
   const wsHelperCub = _buildWorkstation(THREE, { x: 0.0, z: -4.75, rotY: 0.0, accent: 0xf59e0b });
-  const wsRelayCub = _buildWorkstation(THREE, { x: 6.0, z: -4.75, rotY: 0.0, accent: 0xa78bfa });
+  const wsChallengerCub = _buildWorkstation(THREE, { x: 6.0, z: -4.75, rotY: 0.0, accent: 0xa78bfa });
   const wsBoss = _buildWorkstation(THREE, { x: -0.2, z: 3.85, rotY: Math.PI, accent: 0x22c55e, deskColor: 0x9c764c });
   const wsWorkshop = _buildWorkstation(THREE, { x: 5.8, z: 2.8, rotY: -0.45, accent: 0x38bdf8, deskColor: 0xcbd5e1 });
-  [wsMainCub, wsHelperCub, wsRelayCub, wsBoss, wsWorkshop].forEach(w => scene.add(w.grp));
-  _office3d.stations = { mainCub: wsMainCub, helperCub: wsHelperCub, relayCub: wsRelayCub, boss: wsBoss, workshop: wsWorkshop };
+  [wsMainCub, wsHelperCub, wsChallengerCub, wsBoss, wsWorkshop].forEach(w => scene.add(w.grp));
+  _office3d.stations = { mainCub: wsMainCub, helperCub: wsHelperCub, challengerCub: wsChallengerCub, boss: wsBoss, workshop: wsWorkshop };
 
   // Four Human Avatars (Boss + 3 Engineers — initial rest positions match real Break Lounge seats)
   const avBoss = _buildHumanAvatar(THREE, { id: 'boss', x: wsBoss.seat.x, z: wsBoss.seat.z, rotY: wsBoss.seat.rotY, shirt: 0x16a34a, screenMat: wsBoss.screenMat });
   const avMain = _buildHumanAvatar(THREE, { id: 'main_ide', x: -5.65, z: 4.92, rotY: Math.PI + 0.14, shirt: 0x0284c7, screenMat: wsWorkshop.screenMat });
   const avHelper = _buildHumanAvatar(THREE, { id: 'helper', x: -6.65, z: 2.75, rotY: 0.85, shirt: 0xd97706, screenMat: wsHelperCub.screenMat });
-  const avRelay = _buildHumanAvatar(THREE, { id: 'web_relay', x: -4.55, z: 4.92, rotY: Math.PI - 0.14, shirt: 0x7c3aed, screenMat: wsRelayCub.screenMat });
-  [avBoss, avMain, avHelper, avRelay].forEach((av) => {
+  const avChallenger = _buildHumanAvatar(THREE, { id: 'challenger', x: -4.55, z: 4.92, rotY: Math.PI - 0.14, shirt: 0x7c3aed, screenMat: wsChallengerCub.screenMat });
+  [avBoss, avMain, avHelper, avChallenger].forEach((av) => {
     scene.add(av.root);
     _office3d.avatars[av.id] = av;
   });
@@ -6414,7 +5702,7 @@ function _applyOffice3dState(d) {
   const b = agents.boss || {};
   const m = agents.main_ide || {};
   const h = agents.helper || {};
-  const w = agents.web_relay || {};
+  const w = agents.challenger || {};
   const tel = d.telemetry || {};
   const ho = d.active_handover || {};
 
@@ -6446,7 +5734,7 @@ function _applyOffice3dState(d) {
   setTitle('boss', b.session_count ? `Boss · ${b.session_count} session(s)` : 'Boss · Prompt Dispatch');
   setTitle('main_ide', m.model ? `Main IDE (${m.model})` : 'Main IDE Engineer');
   setTitle('helper', h.model ? `Helper (${h.model})` : (h.route_policy ? `Helper (${h.route_policy})` : 'Helper Router'));
-  setTitle('web_relay', w.model ? `Web Relay (${w.model}${w.effort ? ` · ${w.effort}` : ''})` : 'Web Relay Reviewer');
+  setTitle('challenger', w.model ? `Challenger (${w.model}${w.effort ? ` · ${w.effort}` : ''})` : 'Challenger Reviewer');
 
   const setCard = (id, info, detail) => {
     const stEl = document.getElementById(`office3d-st-${id}`);
@@ -6474,7 +5762,7 @@ function _applyOffice3dState(d) {
     wUsage.total_requests ? `${wUsage.total_requests} reqs` : '',
     w.bubble,
   ].filter(Boolean).join(' · ');
-  setCard('web_relay', w, wExtra);
+  setCard('challenger', w, wExtra);
 
   const metaEl = document.getElementById('office3d-meta');
   if (metaEl) {
@@ -6494,7 +5782,7 @@ function _applyOffice3dState(d) {
       b.state === 'dispatching' ? 'boss' : '',
       m.state && m.state !== 'idle' ? 'main_ide' : '',
       h.state && h.state !== 'idle' ? 'helper' : '',
-      w.state && !['standby', 'disconnected'].includes(w.state) ? 'web_relay' : '',
+      w.state && !['standby', 'disconnected'].includes(w.state) ? 'challenger' : '',
     ].filter(Boolean);
     pill.textContent = ho.active ? ho.label : (active ? `Active: ${activeNames.join(', ')}` : `Idle · ${d.ts ? d.ts.slice(11, 19) + 'Z' : ''}`);
     pill.className = `pill ${ho.active ? 'amber' : (active ? 'green' : 'muted')}`;
@@ -6511,7 +5799,7 @@ function _applyOffice3dState(d) {
         `PROXY :${tel.proxy_port || '-'} [${tel.proxy_online ? 'ONLINE' : 'OFFLINE'}]  REQS:${tel.requests_recent || 0}  BOARDS:${tel.boards_count || 0}`,
         `IDE   ${m.model || 'unassigned'} · ${m.state || 'idle'} @ ${m.location || 'rest_room'}`,
         `ROUTE ${h.model || h.route_policy || 'auto'} · ${h.state || 'idle'} (${tel.routes_count || 0} logs)`,
-        `RELAY ${w.model || 'none'}/${w.effort || '-'} · ${w.state || 'disconnected'}`,
+        `CHALLENGER ${w.model || 'none'}/${w.effort || '-'} · ${w.state || 'disconnected'}`,
         `FLOW  ${ho.active ? ho.label : 'No active handover · Engineers resting'}`,
       ],
       ho.active ? '#f59e0b' : (tel.proxy_online ? '#38bdf8' : '#ef4444')
@@ -6526,7 +5814,7 @@ function _applyOffice3dState(d) {
       [
         `MAIN IDE : ${m.state || 'idle'} (${m.tokens_total || 0} tok)`,
         `HELPER   : ${h.state || 'idle'} (${h.routes_count || 0} routes)`,
-        `WEB RELAY: ${w.logged_in ? 'Logged In' : 'Offline'} (${wUsage.total_requests || 0} reqs)`,
+        `CHALLENGER: ${w.logged_in ? 'Logged In' : 'Offline'} (${wUsage.total_requests || 0} reqs)`,
         `GATE     : ${w.consensus || 'none'} · TASKS: ${tel.running_tasks || 0}/${tel.total_tasks || 0}`,
       ],
       w.logged_in ? '#22c55e' : '#f59e0b'
@@ -6669,11 +5957,11 @@ function _applyOffice3dState(d) {
     avH.screenMat.emissiveIntensity = h.state === 'idle' ? (h.rest_activity === 'desk_check' ? 0.45 : 0.2) : 0.85;
   }
 
-  // Web Relay: Boss Room (reporting) / Review Cubicle / Handover Counter / Rest Room
-  const avW = _office3d.avatars.web_relay;
+  // Challenger: Boss Room (reporting) / Review Cubicle / Handover Counter / Rest Room
+  const avW = _office3d.avatars.challenger;
   if (avW) {
     avW.body.visible = w.state !== 'disconnected';
-    avW.folder.visible = Boolean((ho.active && ho.from === 'web_relay') || w.location === 'boss_room');
+    avW.folder.visible = Boolean((ho.active && ho.from === 'challenger') || w.location === 'boss_room');
     if (w.location === 'boss_room') {
       _setDest(avW, 0.28, 2.25, 0.0);
       avW.pose = { torsoX: 0.04, headY: 0, headX: -0.04, shLX: -0.24, shRX: -0.56, elLX: -0.55, elRX: -0.95, hipX: 0, kneeX: 0, bodyY: 0.74, resting: true };
@@ -6681,8 +5969,8 @@ function _applyOffice3dState(d) {
       _setDest(avW, 0.0, -2.32, 0);
       avW.pose = { torsoX: 0.05, headY: 0, headX: 0, shLX: -0.25, shRX: -0.5, elLX: -0.45, elRX: -0.9, hipX: 0, kneeX: 0, bodyY: 0.74 };
     } else if (w.location === 'rest_room') {
-      if (w.rest_activity === 'desk_check' && st.relayCub) {
-        _setDest(avW, st.relayCub.seat.x, st.relayCub.seat.z, st.relayCub.seat.rotY);
+      if (w.rest_activity === 'desk_check' && st.challengerCub) {
+        _setDest(avW, st.challengerCub.seat.x, st.challengerCub.seat.z, st.challengerCub.seat.rotY);
         avW.pose = { torsoX: -0.06, headY: 0, headX: 0.02, shLX: -0.25, shRX: -0.28, elLX: -0.9, elRX: -0.95, hipX: -1.42, kneeX: 1.42, bodyY: 0.50, resting: true };
       } else if (w.rest_activity === 'pantry_coffee') {
         _setDest(avW, -8.15, 1.35, -Math.PI / 2);
@@ -6691,8 +5979,8 @@ function _applyOffice3dState(d) {
         _setDest(avW, -4.55, 4.92, Math.PI - 0.14);
         avW.pose = { torsoX: -0.12, headY: -0.10, headX: -0.02, shLX: -0.22, shRX: -0.38, elLX: -0.75, elRX: -1.12, hipX: -1.38, kneeX: 1.38, bodyY: 0.46, resting: true, hasMug: true };
       }
-    } else if (st.relayCub) {
-      _setDest(avW, st.relayCub.seat.x, st.relayCub.seat.z, st.relayCub.seat.rotY);
+    } else if (st.challengerCub) {
+      _setDest(avW, st.challengerCub.seat.x, st.challengerCub.seat.z, st.challengerCub.seat.rotY);
       avW.pose = { torsoX: 0.14, headY: 0, headX: 0.08, shLX: -0.45, shRX: -0.45, elLX: -1.05, elRX: -1.05, hipX: -1.45, kneeX: 1.45, bodyY: 0.52, deskActive: w.state === 'reviewing' };
     }
     avW.screenMat.emissiveIntensity = w.state === 'disconnected' ? 0.05 : (w.state === 'standby' ? (w.rest_activity === 'desk_check' ? 0.45 : 0.22) : 0.85);

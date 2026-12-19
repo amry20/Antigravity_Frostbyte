@@ -21,21 +21,28 @@ from typing import Any
 
 from . import collab_blackboard
 
-# Round 10 (2026-12-20): the web relay is off the critical path. Benchmark v2
-# proved the relay's pro tier too unreliable to complete Quality Mode debates
-# (B complete 3/10), so the reviewer/challenger/idea roles now run on a native
-# Antigravity flash model (not lite) via the helper endpoint. Spike evidence:
-# "gemini-3.5-flash" is deprecated server-side ("no longer available, switch
-# to Gemini 3.7 Flash") and 3.6/3.7/3.8-flash 404 on this endpoint, while
-# "gemini-3-flash" answers in ~1s with modelVersion confirmed. The model is
-# env-configurable so a future flash id is a config change, not a code change.
-# Rollback: FROSTBYTE_DEBATE_BACKEND=web_relay restores the relay provider.
+# Round 10 (2026-12-20): debate roles moved to a native Antigravity flash
+# model (not lite) via the helper endpoint after benchmark v2 showed the
+# previous transport too unreliable to complete Quality Mode debates
+# (B complete 3/10). Spike evidence: "gemini-3.5-flash" is deprecated
+# server-side ("no longer available, switch to Gemini 3.7 Flash") and
+# 3.6/3.7/3.8-flash 404 on this endpoint, while "gemini-3-flash" answers
+# in ~1s with modelVersion confirmed. The model is env-configurable so a
+# future flash id is a config change, not a code change.
+# The legacy web-relay transport was removed entirely (operator order
+# 2026-12-20); there is no rollback env. Synthesis/challenger escalation
+# stays opt-in via the bridge/API backends below (synth_backend()).
 DEFAULT_DEBATE_FLASH_MODEL = "gemini-3-flash"
 
 
 def debate_backend() -> str:
-    raw = str(os.environ.get("FROSTBYTE_DEBATE_BACKEND") or "").strip().lower()
-    return "web_relay" if raw in ("web_relay", "relay", "web") else "native_flash"
+    """Debate transport is native-only.
+
+    The legacy FROSTBYTE_DEBATE_BACKEND selector was removed together with
+    the web-relay transport; any stale/unknown value in the environment is
+    ignored and resolves to the native flash backend.
+    """
+    return "native_flash"
 
 
 def debate_flash_model() -> str:
@@ -89,7 +96,7 @@ def _parse_turn_result(provider: str, raw: Any, *, actor: str, latency_ms: int =
         # A bare NEEDS_CONTEXT reply (no JSON) from the remote Reviewer is a
         # valid context request, not a malformed turn: synthesize a
         # need_context turn so the engine's local broker can fulfill it.
-        if actor == "web_relay":
+        if actor == "challenger":
             from . import smart_router
 
             text = raw if isinstance(raw, str) else str(raw or "")
@@ -190,144 +197,11 @@ class HelperDebateProvider(DebateProvider):
         return _parse_turn_result(self.name, res, actor=actor, latency_ms=latency_ms)
 
 
-class WebRelayDebateProvider(DebateProvider):
-    """Proposer/challenger actor backed by the Gemini Web Relay session."""
-
-    name = "web_relay"
-
-    def __init__(
-        self,
-        *,
-        relay_dir: Path | str | None = None,
-        relay_id: str = "",
-        model: str = "fast",
-        effort: str = "low",
-        timeout_sec: int = 180,
-        max_retries: int = 3,
-        retry_intervals: tuple[float, ...] = (1.0, 1.5, 2.0),
-    ):
-        self.relay_dir = Path(relay_dir) if relay_dir is not None else None
-        self.relay_id = relay_id
-        self.model = model
-        self.effort = effort
-        self.timeout_sec = int(timeout_sec)
-        self.max_retries = max(0, int(max_retries))
-        self.retry_intervals = tuple(float(x) for x in retry_intervals) if retry_intervals else (1.0, 1.5, 2.0)
-
-    def run_turn(self, prompt: str, *, actor: str = "web_relay", packet: dict[str, Any] | None = None) -> DebateTurnResult:
-        import time
-
-        from . import smart_router, web_relay_client, web_relay_store
-
-        t0 = time.monotonic()
-        relay_dir = self.relay_dir
-        if relay_dir is None:
-            try:
-                relay_dir = web_relay_store.resolve_web_relay_dir()
-            except Exception:
-                relay_dir = None
-        relay_id = self.relay_id
-        if not relay_id and isinstance(packet, dict):
-            relay_id = str(packet.get("relay_id") or packet.get("session_key") or "").strip()
-        pkt_board = packet.get("board") if isinstance(packet, dict) and isinstance(packet.get("board"), dict) else {}
-        sidecar_session_id = str(
-            (packet or {}).get("debate_sidecar_session_id")
-            or pkt_board.get("debate_sidecar_session_id")
-            or ""
-        ).strip()
-
-        max_attempts = 1 + self.max_retries
-        deadline = t0 + max(15.0, float(self.timeout_sec))
-        last_error = "web_relay_failed"
-
-        for attempt in range(max_attempts):
-            if attempt > 0:
-                rem = deadline - time.monotonic()
-                if rem <= 1.0:
-                    break
-                delay = min(self.retry_intervals[min(attempt - 1, len(self.retry_intervals) - 1)], max(0.0, rem - 1.0))
-                if delay > 0:
-                    time.sleep(delay)
-                try:
-                    acct_id = web_relay_store.get_active_account_id(relay_dir)
-                    web_relay_client._recover_cdp_session_with_backoff(
-                        account_id=acct_id,
-                        base_dir=relay_dir,
-                        rem_fn=lambda min_s=0: max(int(min_s), int(deadline - time.monotonic())),
-                        max_attempts=1,
-                    )
-                except Exception:
-                    pass
-                if deadline - time.monotonic() <= 1.0:
-                    break
-
-            attempt_timeout = max(5, int(deadline - time.monotonic()))
-            try:
-                task = web_relay_client.start_background_turn(
-                    prompt=prompt,
-                    model=self.model,
-                    effort=self.effort,
-                    relay_id=relay_id,
-                    timeout=attempt_timeout,
-                    base_dir=relay_dir,
-                    session_id=sidecar_session_id,
-                )
-                task_id = str(task.get("task_id") or "")
-                if not task_id:
-                    last_error = "web_relay_no_task_id"
-                    continue
-                done = smart_router._wait_until_terminal(task_id, timeout_s=attempt_timeout, base_dir=relay_dir)
-            except Exception as exc:
-                last_error = f"web_relay_exception:{type(exc).__name__}"
-                continue
-
-            if not isinstance(done, dict):
-                last_error = "web_relay_missing"
-                continue
-            status = str(done.get("status") or "")
-            if status != "completed":
-                if status == "running" and task_id:
-                    try:
-                        web_relay_client.cancel_task(
-                            task_id,
-                            status="timed_out",
-                            reason="Debate attempt timed out",
-                            base_dir=relay_dir,
-                        )
-                    except Exception:
-                        pass
-                last_error = f"web_relay_{status or 'failed'}"
-                continue
-            text = str(done.get("display_text") or done.get("text") or "").strip()
-            if not text:
-                last_error = "web_relay_empty"
-                continue
-            if web_relay_client.is_canned_gemini_error_text(text):
-                last_error = "web_relay_canned_error"
-                continue
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            parsed_res = _parse_turn_result(self.name, text, actor=actor, latency_ms=latency_ms)
-            parsed_res.session_meta = {
-                "sidecar_session_id": str(done.get("sidecar_session_id") or sidecar_session_id or ""),
-                "gemini_cid": str(done.get("conversation_id") or ""),
-                "rollover": bool(done.get("sidecar_rollover")),
-                "compressed": bool(done.get("sidecar_compressed")),
-            }
-            return parsed_res
-
-        return DebateTurnResult(
-            ok=False,
-            provider=self.name,
-            error=last_error,
-            latency_ms=int((time.monotonic() - t0) * 1000),
-        )
-
-
 class NativeFlashDebateProvider(HelperDebateProvider):
-    """Reviewer/challenger/idea actor on native Antigravity flash (not lite).
+    """Challenger/reviewer/idea actor on native Antigravity flash (not lite).
 
-    Occupies the legacy "web_relay" actor slot so board votes, blind analysis
-    and consensus logic are unchanged; only the transport/model changed.
+    Occupies the canonical "challenger" actor slot (board role "reviewer");
+    blind analysis and consensus logic key off that actor name.
     """
 
     name = "native_flash"
@@ -536,7 +410,7 @@ class ApiDebateProvider(DebateProvider):
         self.timeout_sec = timeout_sec
         self.opener = opener
 
-    def run_turn(self, prompt: str, *, actor: str = "web_relay",
+    def run_turn(self, prompt: str, *, actor: str = "challenger",
                  packet: dict[str, Any] | None = None) -> DebateTurnResult:
         kind = "challenge" if "challenge" in str(actor).lower() else "synthesis"
         text, meta = api_chat(prompt, model=self.model, timeout_sec=self.timeout_sec,
@@ -637,7 +511,7 @@ class BridgeDebateProvider(DebateProvider):
         # session object every call stays fresh (benchmark behaviour).
         self.session = session if bridge_session_per_task() else None
 
-    def run_turn(self, prompt: str, *, actor: str = "web_relay",
+    def run_turn(self, prompt: str, *, actor: str = "challenger",
                  packet: dict[str, Any] | None = None) -> DebateTurnResult:
         if self.session is not None:
             text, meta = self.session.chat(prompt, step=actor)
@@ -661,49 +535,23 @@ class BridgeDebateProvider(DebateProvider):
 def build_default_providers(
     *,
     mitm_dir: Path | str | None = None,
-    relay_dir: Path | str | None = None,
-    relay_id: str = "",
-    web_model: str = "fast",
-    web_effort: str = "low",
     helper_timeout_sec: float | None = None,
 ) -> dict[str, DebateProvider]:
-    # The pre-execution debate is the quality-critical path, so honor the operator's
-    # configured MAX model/effort (set in the web UI) instead of the hardcoded floor.
-    # clamp_web_model_and_effort normalizes aliases (e.g. hydrogen-thinking -> fast/high)
-    # and maps to a real sidecar model, so this cannot produce an unknown model name.
-    try:
-        from . import web_relay_store
+    """Default debate providers, keyed by canonical actor name.
 
-        st = web_relay_store.load_state()
-        max_m = str(st.get("max_web_model") or "").strip()
-        max_e = str(st.get("max_web_effort") or "").strip()
-        # The quality-critical debate aims at the operator's configured MAX model/effort
-        # when set; otherwise it starts from the floor default. clamp_web_model_and_effort
-        # ALWAYS runs (not only when a MAX exists) so a min-only config (min_web_model /
-        # min_web_effort, e.g. "medium") is actually honored instead of the turn silently
-        # staying at "low".
-        target_model = max_m or web_model
-        target_effort = max_e or web_effort
-        web_model, web_effort = web_relay_store.clamp_web_model_and_effort(
-            target_model, target_effort, st
-        )
-    except Exception:
-        pass
+    "challenger" runs native flash (gemini-3-flash) unless synthesis
+    escalation is explicitly opted into: FROSTBYTE_SYNTH_BACKEND=api or
+    =bridge swaps in that provider (both fall back to native flash on
+    failure). "helper" is the retrieval/fact-check actor. There is no
+    web-relay provider anymore.
+    """
     helper = HelperDebateProvider(mitm_dir=mitm_dir, timeout_sec=helper_timeout_sec)
-    if debate_backend() == "web_relay":
-        # Explicit opt-in rollback only; never the default critical path.
-        return {
-            "web_relay": WebRelayDebateProvider(
-                relay_dir=relay_dir, relay_id=relay_id, model=web_model, effort=web_effort
-            ),
-            "helper": helper,
-        }
     if synth_backend() == "api":
-        return {"web_relay": ApiDebateProvider(mitm_dir=mitm_dir), "helper": helper}
+        return {"challenger": ApiDebateProvider(mitm_dir=mitm_dir), "helper": helper}
     if synth_backend() == "bridge":
         # Explicit escalation opt-in; native fallback inside the provider.
-        return {"web_relay": BridgeDebateProvider(mitm_dir=mitm_dir), "helper": helper}
+        return {"challenger": BridgeDebateProvider(mitm_dir=mitm_dir), "helper": helper}
     return {
-        "web_relay": NativeFlashDebateProvider(mitm_dir=mitm_dir),
+        "challenger": NativeFlashDebateProvider(mitm_dir=mitm_dir),
         "helper": helper,
     }

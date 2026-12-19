@@ -18,7 +18,7 @@ _ERROR_TEXT_RE = re.compile(
 # Strict tool-failure signals used ONLY by classify_turn_kind. The broad
 # _ERROR_TEXT_RE (kept for other telemetry) over-triggers on benign tool output
 # that merely contains the words "error/failed/timeout/denied" or a non-zero exit
-# code from grep/git - which inflated tool_error_streak and fired spurious relay
+# code from grep/git - which inflated tool_error_streak and fired spurious reviewer
 # consults. classify_turn_kind must react only to GENUINE tool failures.
 _TOOL_FAIL_TEXT_RE = re.compile(
     r"(?i)(traceback \(most recent call last\)"
@@ -31,7 +31,7 @@ _TOOL_FAIL_TEXT_RE = re.compile(
 )
 # Denials emitted by FrostByte's OWN pre-execution gate are not executor tool
 # failures. Counting them as tool_error made the gate's correct "no" raise the
-# streak and trigger a relay consult about a "loop" that never happened.
+# streak and trigger a reviewer consult about a "loop" that never happened.
 _GATE_DENY_RE = re.compile(
     r"(?i)(pre-execution .{0,24}gate|write-lock|awaiting agree from"
     r"|contract sign-off missing|plan gate|blocked file mutation"

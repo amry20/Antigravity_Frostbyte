@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
-from .web_relay_store import file_flock
+from .collab_blackboard import file_flock
 
 
 _SKIP_DIRS = {

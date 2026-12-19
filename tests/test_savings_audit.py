@@ -1,4 +1,4 @@
-"""Regression tests for frostbyte savings-audit and relay context_slices_chars reduction."""
+"""Regression tests for frostbyte savings-audit and challenger context_slices_chars reduction."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def test_savings_audit_empty_dir_is_ok_and_readonly(tmp_path: Path) -> None:
     assert report["status"] == "ok"
     assert report["condenser"]["cli_ledger"]["entries"] == 0
     assert report["condenser"]["mitm_condensation"]["entries"] == 0
-    assert report["relay"]["sessions_scanned"] == 0
+    assert report["category"] == "all"
     assert list(data_dir.iterdir()) == []
 
 
@@ -71,15 +71,12 @@ def test_savings_audit_corrupt_files_exit_2_without_crash(tmp_path: Path) -> Non
     assert report["condenser"]["cli_ledger"]["corrupt_lines"] == 2
     assert report["condenser"]["cli_ledger"]["incomplete_tail_line"] is True
 
-    # 100% corrupt collab board
-    collab_dir = data_dir / "collab"
-    collab_dir.mkdir()
-    (collab_dir / "bad_session.json").write_text("{truncated", encoding="utf-8")
-    relay_rep = build_savings_audit(data_dir=data_dir, category="relay")
-    assert relay_rep["exit_code"] == EXIT_UNREADABLE
+    # Unknown categories are rejected, not silently audited.
+    with pytest.raises(ValueError):
+        build_savings_audit(data_dir=data_dir, category="legacy")
 
 
-def test_savings_audit_healthy_condenser_and_relay_cli_json(
+def test_savings_audit_healthy_condenser_cli_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     data_dir = tmp_path / "fb_healthy"
@@ -141,7 +138,7 @@ def test_savings_audit_healthy_condenser_and_relay_cli_json(
         data_dir / "collab" / "sess1.json",
         {
             "session_key": "sess1",
-            "goal_summary": "Test healthy relay",
+            "goal_summary": "Test healthy debate",
             "debate_status": "converged",
             "debate_repo_map": "src/a.py: foo",
             "debate_budget": {"provider_calls": 2, "chars_used": 3000, "tokens_est": 750},
@@ -163,12 +160,7 @@ def test_savings_audit_healthy_condenser_and_relay_cli_json(
     assert cond["mitm_condensation"]["frozen_hits"] == 1
     assert cond["mitm_condensation"]["chars_saved"] == 4000
     assert cond["mitm_condensation"]["prefix_saved_chars"] == 4000
-    relay = payload["relay"]
-    assert relay["unit"] == "chars"
-    assert relay["total_calls"] == 2
-    assert relay["avg_turn_chars_per_call"] == 1500.0
-    assert relay["per_turn_avg_by_part"]["context_slices_chars"] == 400.0
-
+    assert payload["category"] == "all"
 
 def test_savings_audit_waste_above_threshold_exits_1(tmp_path: Path) -> None:
     data_dir = tmp_path / "fb_waste"
@@ -193,7 +185,7 @@ def test_savings_audit_waste_above_threshold_exits_1(tmp_path: Path) -> None:
 
 
 class _NeedContextThenAcceptProvider:
-    name = "web_relay"
+    name = "challenger"
 
     def __init__(self, target_file: str) -> None:
         self.target_file = target_file
@@ -206,7 +198,7 @@ class _NeedContextThenAcceptProvider:
                 ok=True,
                 turn={
                     "schema": "fb.debate.turn.v1",
-                    "actor": "web_relay",
+                    "actor": "challenger",
                     "stance": "need_context",
                     "plan_hash": "p1",
                     "summary": f"NEEDS_CONTEXT: {self.target_file}:1-400",
@@ -216,7 +208,7 @@ class _NeedContextThenAcceptProvider:
             ok=True,
             turn={
                 "schema": "fb.debate.turn.v1",
-                "actor": "web_relay",
+                "actor": "challenger",
                 "stance": "propose",
                 "plan_hash": "p1",
                 "summary": "Proposed after bounded slice",
@@ -233,7 +225,7 @@ class _NeedContextThenAcceptProvider:
         )
 
 
-def test_relay_context_slices_chars_capped_and_measured(tmp_path: Path) -> None:
+def test_challenger_context_slices_chars_capped_and_measured(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
     # Create a >16 KB file so an unbounded hop would have hit 12,288 chars
@@ -250,8 +242,8 @@ def test_relay_context_slices_chars_capped_and_measured(tmp_path: Path) -> None:
     provider = _NeedContextThenAcceptProvider("src/big_mod.py")
     board = debate_engine.step_debate(
         "s_ctx",
-        providers={"web_relay": provider},
-        actor="web_relay",
+        providers={"challenger": provider},
+        actor="challenger",
         base_dir=collab_dir,
     )
 
@@ -264,8 +256,10 @@ def test_relay_context_slices_chars_capped_and_measured(tmp_path: Path) -> None:
     # Grounding & contract pinning remain intact
     assert len(board.get("debate_agreed_contract") or []) == 1
     assert len(provider.prompts) == 2
-    assert "Newly delivered slices:" in provider.prompts[1]
+    assert "Newly delivered slices (ground truth; do not re-request them):" in provider.prompts[1]
 
-    # Measure via savings-audit
-    audit = build_savings_audit(data_dir=data_dir, category="relay")
-    assert audit["relay"]["totals_by_part"]["context_slices_chars"] == ctx_chars
+    # Measure via token-audit (collab-board categories)
+    from frostbyte.token_audit import build_token_audit_report
+
+    audit = build_token_audit_report(data_dir=data_dir)
+    assert audit["totals_by_category"]["context_slices_chars"] == ctx_chars

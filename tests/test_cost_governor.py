@@ -142,12 +142,12 @@ def test_debate_step_not_frozen_when_governor_exhausted(tmp_path: Path, monkeypa
             called["count"] += 1
             return debate_providers.DebateTurnResult(ok=True, provider="helper", turn={"stance": "verify"})
 
-    providers = {"helper": _DummyProvider(), "web_relay": _DummyProvider()}
+    providers = {"helper": _DummyProvider(), "challenger": _DummyProvider()}
     board = debate_engine.step_debate(
         "sess-deb",
         providers=providers,
         config=debate_engine.DebateConfig(),
-        actor="web_relay",
+        actor="challenger",
         base_dir=tmp_path,
     )
     # Governor ceiling (1 call) is exceeded, yet the mandatory debate proceeds.
@@ -158,26 +158,21 @@ def test_debate_step_not_frozen_when_governor_exhausted(tmp_path: Path, monkeypa
 def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FROSTBYTE_COST_MAX_CALLS", "1")
     with mock.patch.object(
-        smart_router.web_relay_client,
-        "start_background_turn",
-        return_value={"task_id": "t-1"},
-    ) as m_start, mock.patch.object(
         smart_router,
-        "_wait_until_terminal",
-        return_value={"status": "completed", "display_text": "LGTM: looks good", "sent_model": "gemini-4-hydrogen"},
-    ):
+        "_call_native_reviewer",
+        return_value=("LGTM: looks good", "gemini-3-flash", ""),
+    ) as m_call:
         res1 = smart_router.run_collab_job(
             {
                 "session_key": "sess-s2",
                 "collab_dir": str(tmp_path),
                 "purpose": "post_fix_review",
                 "prompt": "Review diff",
-                "model": "fast",
                 "max_hops": 1,
             }
         )
         assert res1["ok"] is True
-        assert m_start.call_count == 1
+        assert m_call.call_count == 1
 
         # Mandatory stage2_review is fail-open past the ceiling: the second call still
         # runs (a mandatory review must never be silently dropped by the budget).
@@ -187,16 +182,15 @@ def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch:
                 "collab_dir": str(tmp_path),
                 "purpose": "post_fix_review",
                 "prompt": "Review diff 2",
-                "model": "fast",
                 "max_hops": 1,
             }
         )
         assert res2["ok"] is True
-        assert m_start.call_count == 2
+        assert m_call.call_count == 2
 
     snap = CostGovernor("sess-s2", collab_dir=tmp_path).snapshot()
     assert snap["phases"]["stage2_review"]["calls"] == 2
-    assert snap["models"]["gemini-4-hydrogen"]["calls"] == 2
+    assert snap["models"]["gemini-3-flash"]["calls"] == 2
 
 
 def test_expansion_job_hard_stops_on_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,14 +207,12 @@ def test_expansion_job_hard_stops_on_budget(tmp_path: Path, monkeypatch: pytest.
     )
     calls = {"n": 0}
 
-    def _fake_stream(**kwargs):
+    def _fake_reviewer(prompt, **kwargs):
         calls["n"] += 1
-        return {"text": "", "sent_model": "fast"}
+        return "", "gemini-3-flash", ""
 
-    with mock.patch.object(smart_router.web_relay_client, "stream_gemini_turn", side_effect=_fake_stream), mock.patch.object(
-        smart_router.time, "sleep", return_value=None
-    ):
-        res = smart_router._run_expansion_job("sess-exp", tmp_path, "relay-exp", None)
+    with mock.patch.object(smart_router, "_call_native_reviewer", side_effect=_fake_reviewer):
+        res = smart_router._run_expansion_job("sess-exp", tmp_path)
 
     assert calls["n"] == 1  # stopped after 1 call instead of retrying 3-5 times
     assert res["ok"] is False
@@ -229,23 +221,23 @@ def test_expansion_job_hard_stops_on_budget(tmp_path: Path, monkeypatch: pytest.
 
 def test_exploration_loop_hard_stop_and_budget_report(tmp_path: Path) -> None:
     gov = CostGovernor("sess-cie", collab_dir=tmp_path, calls_limit=2, chars_limit=100000)
-    relay_calls = {"n": 0}
+    model_calls = {"n": 0}
 
-    def _fake_relay(prompt: str) -> str:
-        relay_calls["n"] += 1
-        return json.dumps({"proposals": [{"title": f"Idea {relay_calls['n']}", "why": "useful", "files": ["src/a.py"]}]})
+    def _fake_model(prompt: str) -> str:
+        model_calls["n"] += 1
+        return json.dumps({"proposals": [{"title": f"Idea {model_calls['n']}", "why": "useful", "files": ["src/a.py"]}]})
 
     summary = exploration.run_exploration_loop(
         "sess-cie",
         collab_dir=tmp_path,
         goal="improve frostbyte",
-        call_relay=_fake_relay,
+        call_model=_fake_model,
         max_rounds=10,
         round_pause=0.0,
         sleep_fn=lambda _: None,
         governor=gov,
     )
-    assert relay_calls["n"] == 2
+    assert model_calls["n"] == 2
     assert summary["rounds"] == 2
     assert summary["stopped_by"] == "budget_exhausted"
     assert summary["budget"]["calls_used"] == 2

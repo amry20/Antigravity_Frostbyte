@@ -270,8 +270,6 @@ def _summarize_budget_session(
             degraded_reasons.append("escalation_flag")
         if last_error:
             degraded_reasons.append("debate_last_error")
-        if bool(board.get("debate_relay_degraded")) or str(board.get("debate_preflight") or "").strip().lower() == "failed":
-            degraded_reasons.append("relay_degraded")
 
     degraded = len(degraded_reasons) > 0
 

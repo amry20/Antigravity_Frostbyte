@@ -60,8 +60,8 @@ class PhaseAwareClaimTests(unittest.TestCase):
 
 def _gate_board(claims: list[str]) -> dict:
     return {
-        "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9, "main": 0.9},
-        "debate_unverified_claims": {"web_relay": claims},
+        "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9, "main": 0.9},
+        "debate_unverified_claims": {"challenger": claims},
         "debate_quality": {"grounded_ratio": 1.0},
     }
 
@@ -75,7 +75,7 @@ class GateReasonTests(unittest.TestCase):
 
     def test_low_confidence_still_wins_first(self) -> None:
         b = _gate_board([FUTURE_CLAIM])
-        b["debate_actor_confidence"]["web_relay"] = 0.7
+        b["debate_actor_confidence"]["challenger"] = 0.7
         self.assertEqual(cb.compute_debate_quality_gate(b), "low_confidence")
 
 

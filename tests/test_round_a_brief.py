@@ -78,7 +78,7 @@ class GroundedFirstPromptTests(unittest.TestCase):
             "plan_consensus": "none",
             "debate_repo_map": "src/frostbyte/ledger.py (10L): MAX_ROWS@L1, load@L4",
         }
-        p = debate_engine.build_debate_prompt(board, "web_relay")
+        p = debate_engine.build_debate_prompt(board, "challenger")
         self.assertIn("Grounded-first", p)
         self.assertIn("Repo Map", p)
         self.assertIn("MAX_ROWS@L1", p)

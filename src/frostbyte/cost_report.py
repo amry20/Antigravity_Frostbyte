@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from .collab_blackboard import SESSION_KEY_RE, format_debate_packet, format_plan_debate_log
+from .collab_blackboard import SESSION_KEY_RE, estimate_delta_turn_chars, format_debate_packet
 from .collab_report import (
     DEFAULT_LIMIT,
     _compact_text,
@@ -174,10 +174,10 @@ def _summarize_cost_session(
             initial_packet_chars = len(format_debate_packet(board))
         except Exception:
             initial_packet_chars = 0
-        try:
-            delta_turn_chars = len(format_plan_debate_log(board, max_entries=6))
-        except Exception:
-            delta_turn_chars = 0
+        delta_turn_chars = estimate_delta_turn_chars(board, turns)
+
+    if not delta_turn_chars and turns:
+        delta_turn_chars = estimate_delta_turn_chars(board, turns)
 
     what_if_risks_chars = sum(_json_len(t.get("what_if_risks")) for t in turns if t.get("what_if_risks"))
     contract_turn_chars = sum(

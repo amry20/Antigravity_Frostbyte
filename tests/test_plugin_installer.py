@@ -22,7 +22,7 @@ def _make_fake_repo(root: Path) -> Path:
     (plugin / "plugin.json").write_text('{"name": "frostbyte"}', encoding="utf-8")
     (plugin / "hooks.json").write_text(json.dumps({"PreToolUse": []}), encoding="utf-8")
     (plugin / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
-    (plugin / "agents" / "fb-web-relay.md").write_text("---\nname: fb-web-relay\n---\n", encoding="utf-8")
+    (plugin / "agents" / "fb-challenger.md").write_text("---\nname: fb-challenger\n---\n", encoding="utf-8")
     (plugin / "scripts" / "hook_entry.py").write_text("# entry\n", encoding="utf-8")
 
     pkg = root / "src" / "frostbyte"
@@ -48,14 +48,14 @@ def test_detects_plugin_and_pkg_drift(tmp_path: Path) -> None:
 
     # Modify repo plugin file, agent file, & pkg file
     (repo / "plugin" / "rules" / "AGENTS.md").write_text("# Updated Rules\n", encoding="utf-8")
-    (repo / "plugin" / "agents" / "fb-web-relay.md").write_text("---\nname: fb-web-relay\n---\nupdated\n", encoding="utf-8")
+    (repo / "plugin" / "agents" / "fb-challenger.md").write_text("---\nname: fb-challenger\n---\nupdated\n", encoding="utf-8")
     (repo / "src" / "frostbyte" / "hook.py").write_text("def run(): return 2\n", encoding="utf-8")
 
     issues = validate_plugin_dir(target, check_sync=True, source_root=repo)
     assert len(issues) == 1
     assert "out of sync" in issues[0]
     assert "plugin/rules/AGENTS.md" in issues[0]
-    assert "plugin/agents/fb-web-relay.md" in issues[0]
+    assert "plugin/agents/fb-challenger.md" in issues[0]
     assert "frostbyte/hook.py" in issues[0]
 
 

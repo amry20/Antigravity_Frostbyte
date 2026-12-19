@@ -72,6 +72,12 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
 - **Actual cache telemetry**: Displays prompt, cached, and uncached input tokens from `usageMetadata`; logs a short hash of request configuration without logging its content.
 
+### Native Quality Mode Debate
+
+On top of the condenser layers, FrostByte runs a native 3-engineer debate for plan quality: the Main IDE (executor) authors the plan of record, a **challenger** actor stress-tests it, and the helper acts as retrieval-only broker/verifier. All debate turns run on the native Antigravity flash backend (`debate_providers`, model env-configurable via `FROSTBYTE_DEBATE_FLASH_MODEL`); there is no browser-based transport. Synthesis and challenger turns may optionally escalate to a stronger model via the bridge or OpenAI-compatible API backends (`--synth-backend bridge|api` in the live benchmark), falling back to native flash on failure.
+
+Quality Mode is on by default (`FROSTBYTE_QUALITY_MODE=0` opts out to lean mode): blind pre-analysis, a bounded evidence pack, an external verifier, and `frostbyte accept` as the mandatory definition-of-done gate (approved plan + real passing tests) before a commit counts as accepted. Debate state lives on the collab blackboard (`collab/*.json`, routing decisions in `collab/auto_route.jsonl`) and is auditable read-only via `frostbyte collab-report`, `budget-report`, `token-audit`, `cost-report`, and `hook-stats`.
+
 ### Operations & Live Telemetry
 - **Single-window Windows supervisor (`frostbyte serve`)**: Runs the MITM proxy (hidden via `CREATE_NO_WINDOW`) and the live web monitor in one process bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Closing the console window cleanly terminates all child processes with zero orphans.
 - **Built-in Web Dashboard (`http://127.0.0.1:8787/`)**: Zero-dependency live observability UI with CLI + MITM token savings KPIs, savings breakdown chart, filterable command/log tables, cache-hit pulse sparkline, and dark/light theme support.
@@ -138,6 +144,10 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 | `frostbyte flush` | Clear the idempotent command TTL cache |
 | `frostbyte install-plugin` | Bundle & install the plugin into `~/.gemini/config/plugins/frostbyte/` |
 | `frostbyte doctor` | Inspect CLI, ledger, and plugin health |
+| `frostbyte plan-vote` / `plan-debate-log` | Record a 3-party plan consensus vote / print the debate log + execution brief |
+| `frostbyte accept` | Definition-of-done gate: approved plan + real passing tests, then mark accepted |
+| `frostbyte collab-report` / `budget-report` / `token-audit` / `cost-report` / `hook-stats` | Read-only audits of debate boards, provider budget, prompt chars, and hook routing |
+| `frostbyte savings-audit [--category condenser\|all]` | Read-only audit of condensation savings |
 
 ---
 

@@ -1,4 +1,4 @@
-"""Round 3 leak closure tests: D1 (web_relay mid_task_check pull-only) & D2 (executor gate compact slices)."""
+"""Round 3 leak closure tests: D1 (mid_task_check pull-only) & D2 (executor gate compact slices)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from frostbyte import collab_blackboard as cb
-from frostbyte import debate_engine, hook, smart_router, web_relay_client
+from frostbyte import debate_engine, hook, smart_router
 
 
 def _make_board_with_3_slices(cdir: pathlib.Path, sid: str) -> dict:
@@ -30,28 +30,15 @@ def _make_board_with_3_slices(cdir: pathlib.Path, sid: str) -> dict:
 
 
 class TestRound3LeakClosure(unittest.TestCase):
-    def test_d1_web_relay_mid_task_check_is_pull_only(self) -> None:
+    def test_d1_mid_task_check_is_pull_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cdir = pathlib.Path(td) / "collab"
-            rdir = pathlib.Path(td) / "relay"
             cdir.mkdir(parents=True)
-            rdir.mkdir(parents=True)
             sid = "11111111-2222-3333-4444-555555555555"
-            with (
-                patch.object(
-                    web_relay_client,
-                    "start_background_turn",
-                    return_value={"task_id": "task_r3_mid", "status": "running"},
-                ),
-                patch.object(
-                    web_relay_client,
-                    "wait_for_task",
-                    return_value={
-                        "task_id": "task_r3_mid",
-                        "status": "completed",
-                        "display_text": "WATCH_OUT: check slice compaction.",
-                    },
-                ),
+            with patch.object(
+                smart_router,
+                "_call_native_reviewer",
+                return_value=("WATCH_OUT: check slice compaction.", "gemini-3-flash", ""),
             ):
                 smart_router.run_collab_job(
                     {
@@ -59,20 +46,19 @@ class TestRound3LeakClosure(unittest.TestCase):
                         "purpose": "mid_task_check",
                         "prompt": "diff",
                         "collab_dir": str(cdir),
-                        "relay_dir": str(rdir),
                     }
                 )
             self.assertIsNone(cb.pop_next_advisory_note(sid, base_dir=cdir))
             notes = cb.pull_advisory_notes(sid, purpose="mid_task_check", base_dir=cdir)
             self.assertEqual(len(notes), 1)
             self.assertTrue(notes[0]["pull_only"])
-            self.assertEqual(notes[0]["source"], "web_relay")
+            self.assertEqual(notes[0]["source"], "reviewer")
             self.assertEqual(float(notes[0]["ttl_sec"]), 180.0)
             self.assertIn("WATCH_OUT", notes[0]["text"])
             board = cb.load_blackboard(sid, base_dir=cdir)
             self.assertIn("WATCH_OUT", str(board.get("reviewer_summary") or ""))
 
-    def test_d2_executor_gate_uses_compact_slices_while_relay_keeps_full(self) -> None:
+    def test_d2_executor_gate_uses_compact_slices_while_packet_keeps_full(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cdir = pathlib.Path(td)
             sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -91,7 +77,7 @@ class TestRound3LeakClosure(unittest.TestCase):
             self.assertLess(len(p_comp), len(p_full))
             self.assertLess(len(gate), 3000)
 
-            # Relay packet: only the slice under discussion (or the latest one when
+            # Challenger packet: only the slice under discussion (or the latest one when
             # nothing is referenced) keeps its body; older slices become handles.
             self.assertIn("C" * 600, p_full)
             self.assertNotIn("A" * 700, p_full)

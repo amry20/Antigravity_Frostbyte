@@ -1,17 +1,19 @@
 """FrostByte Continuous Ideation Engine (CIE / "exploration mode").
 
-Runs an OPEN-ENDED, BRANCHING ideation loop: the Web Relay (with a Helper fallback so a
-401/dead sidecar does not zero out the run) proposes NEW adjacent improvements, and each
+Runs an OPEN-ENDED, BRANCHING ideation loop: an injected native/bridge/API model call
+(with a Helper fallback so a failed call does not zero out the run) proposes NEW adjacent
+improvements, and each
 accepted idea is DRILLED DOWN into concrete sub-ideas (a tree that "spreads like roots and
 branches"), quality/dedup-filtered and accumulated, until the USER stops it (a stop file) or a
 hard round cap is hit. Unlike the one-shot expansion review, CIE does NOT terminate on the
 first "good enough" plan or on the fuse - it keeps generating and branching ideas.
 
 Design notes:
-- The relay call is INJECTED (``call_relay``) so the loop is unit-testable without a live
-  sidecar; ``call_helper`` (optional) is a local fallback used when the relay returns empty.
-- Empty/failed relay rounds are RETRIED (resilient to the intermittent relay availability we
-  observed: 401-flapping / slow / empty bodies), never treated as a stop signal.
+- The model call is INJECTED (``call_model``; native/bridge/API backend chosen by the
+  caller) so the loop is unit-testable; ``call_helper`` (optional) is a local fallback
+  used when the primary call returns empty.
+- Empty/failed rounds are RETRIED (resilient to intermittent backend availability:
+  slow / empty bodies), never treated as a stop signal.
 - Novelty: every call's prompt lists already-accepted idea titles and forbids repeats; accepted
   ideas are also deduped again on ingest (defence in depth).
 - Branching (``branch=True``): each accepted idea spawns up to ``branch_top`` children per level,
@@ -56,7 +58,7 @@ def build_exploration_prompt(goal: str, known_titles: list[str], focus: str = ""
     return (
         "FrostByte CONTINUOUS IDEATION. You are the Senior Reviewer. Original goal: "
         f"{(goal or 'general engineering quality')[:600]}\n"
-        f"Focus this round: {(focus or 'token efficiency and reliability of the FrostByte debate/relay pipeline')[:200]}\n\n"
+        f"Focus this round: {(focus or 'token efficiency and reliability of the FrostByte debate pipeline')[:200]}\n\n"
         "Already-collected ideas (DO NOT repeat or trivially reword these):\n"
         f"{known_block}\n\n"
         "Propose AT MOST 3 GENUINELY NEW adjacent improvements the user did not ask for but will likely "
@@ -105,7 +107,7 @@ def run_exploration_loop(
     *,
     collab_dir: Path | str | None,
     goal: str,
-    call_relay: Callable[[str], str],
+    call_model: Callable[[str], str],
     stop_path: Path | str | None = None,
     focus: str = "",
     max_rounds: int = DEFAULT_MAX_ROUNDS,
@@ -122,8 +124,9 @@ def run_exploration_loop(
 ) -> dict[str, Any]:
     """Loop generating + branching ideas until the stop file appears or max_rounds is reached.
 
-    ``call_relay(prompt) -> str`` returns raw reply text ("" on failure/empty).
-    ``call_helper(prompt) -> str`` (optional) is a local fallback used when the relay is empty.
+    ``call_model(prompt) -> str`` returns raw reply text ("" on failure/empty); the
+    caller wires it to a native/bridge/API backend.
+    ``call_helper(prompt) -> str`` (optional) is a local fallback used when it is empty.
     Returns a summary dict {rounds, added, empty_rounds, stopped_by, total_ideas, max_depth, budget}.
     """
     from .cost_governor import CostGovernor
@@ -149,11 +152,11 @@ def run_exploration_loop(
         )
 
     def _gen(prompt: str) -> str:
-        # Relay first; on empty/failure fall back to the local Helper (immune to sidecar 401/dead
-        # accounts) so a flaky relay no longer zeroes out the whole ideation run.
+        # Primary model first; on empty/failure fall back to the local Helper so a
+        # flaky backend no longer zeroes out the whole ideation run.
         t = ""
         try:
-            t = str(call_relay(prompt) or "")
+            t = str(call_model(prompt) or "")
         except Exception:
             t = ""
         if not t.strip() and call_helper is not None:

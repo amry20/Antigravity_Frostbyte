@@ -22,7 +22,7 @@ def test_hook_stats_empty_missing_data_dir_is_readonly(tmp_path: Path) -> None:
     assert report["exit_code"] == 0
     assert report["routes"]["total"] == 0
     assert report["routes"]["tools"] == 0
-    assert report["routes"]["web_relay"] == 0
+    assert report["routes"]["debate"] == 0
     assert report["routes"]["helper"] == 0
     assert report["routes"]["skip"] == 0
     assert report["gates"]["held"] == 0
@@ -34,16 +34,14 @@ def test_hook_stats_empty_missing_data_dir_is_readonly(tmp_path: Path) -> None:
 
 def test_hook_stats_aggregates_routes_gates_expansion_and_condensation(tmp_path: Path) -> None:
     data_dir = tmp_path / "fb_data"
-    relay_dir = data_dir / "web_relay"
     collab_dir = data_dir / "collab"
     guard_dir = data_dir / "cache" / "guard_sessions"
-    relay_dir.mkdir(parents=True)
     collab_dir.mkdir(parents=True)
     guard_dir.mkdir(parents=True)
 
     auto_route_rows = [
         {"ts": "2026-12-17T01:00:00Z", "conversation_id": "s1", "route": "tools", "injected": False, "router_ms": 10},
-        {"ts": "2026-12-17T01:00:01Z", "conversation_id": "s1", "route": "web_relay", "injected": True, "router_ms": 30},
+        {"ts": "2026-12-17T01:00:01Z", "conversation_id": "s1", "route": "mid_task_check", "injected": True, "router_ms": 30},
         {"ts": "2026-12-17T01:00:02Z", "conversation_id": "s1", "route": "hybrid_pack", "injected": True, "router_ms": 20},
         {"ts": "2026-12-17T01:00:03Z", "conversation_id": "s1", "route": "helper_direct", "injected": True},
         {"ts": "2026-12-17T01:00:04Z", "conversation_id": "s1", "route": "mid_task_helper", "injected": True, "outcome": "on_track"},
@@ -51,7 +49,7 @@ def test_hook_stats_aggregates_routes_gates_expansion_and_condensation(tmp_path:
         {"ts": "2026-12-17T01:00:06Z", "conversation_id": "s1", "route": "finish_gate_helper", "injected": True, "outcome": "blocked"},
         {"ts": "2026-12-17T01:00:07Z", "conversation_id": "s1", "route": "finish_gate_helper", "injected": False, "outcome": "approved"},
     ]
-    (relay_dir / "auto_route.jsonl").write_text(
+    (collab_dir / "auto_route.jsonl").write_text(
         "\n".join(json.dumps(r) for r in auto_route_rows) + "\n",
         encoding="utf-8",
     )
@@ -115,7 +113,7 @@ def test_hook_stats_aggregates_routes_gates_expansion_and_condensation(tmp_path:
     assert report["exit_code"] == 0
     assert report["routes"]["total"] == 8
     assert report["routes"]["tools"] == 1
-    assert report["routes"]["web_relay"] == 2
+    assert report["routes"]["debate"] == 2
     assert report["routes"]["helper"] == 4
     assert report["routes"]["skip"] == 1
     assert report["routes"]["by_outcome"] == {"approved": 1, "blocked": 1, "on_track": 1}
@@ -146,19 +144,17 @@ def test_hook_stats_aggregates_routes_gates_expansion_and_condensation(tmp_path:
     assert report["condensation"]["cache_hits"] == 1
 
     text = format_hook_stats_report(report)
-    assert "Routes (total=8): tools=1 web_relay=2 helper=4 skip=1" in text
+    assert "Routes (total=8): tools=1 debate=2 helper=4 skip=1 other=0" in text
     assert "Gates: held=2 released=2" in text
     assert "est_chars_saved=750" in text
 
 
 def test_hook_stats_handles_corrupt_and_truncated_data_safely(tmp_path: Path) -> None:
     data_dir = tmp_path / "corrupt_data"
-    relay_dir = data_dir / "web_relay"
     collab_dir = data_dir / "collab"
-    relay_dir.mkdir(parents=True)
     collab_dir.mkdir(parents=True)
 
-    (relay_dir / "auto_route.jsonl").write_text(
+    (collab_dir / "auto_route.jsonl").write_text(
         '{"route": "tools", "injected": false}\n'
         '{"route": "broken_truncated"\n'
         '{"route": "skip", "router_ms": NaN}\n'

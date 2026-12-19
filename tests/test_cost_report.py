@@ -46,13 +46,13 @@ def test_cost_report_aggregates_usage_and_breakdown(tmp_path: Path) -> None:
             "session_key": sid,
             "plan_hash": "plan-cost-1",
             "debate_status": "converged",
-            "goal_summary": "Measure relay cost",
+            "goal_summary": "Measure debate cost",
             "updated_at": 1120.0,
             "debate_budget": {"chars_used": 4200, "provider_calls": 4, "started_at": 1000.0, "tokens_est": 1050},
             "debate_context_budget": {"chars_used": 1800, "slices_used": 2},
             "debate_repo_map": "src/frostbyte/cli.py (100L): main@L1",
             "debate_agreed_contract": [{"type": "flag", "name": "--limit", "value": "bounded"}],
-            "plan_debate_log": [_sample_turn("web_relay", "propose"), _sample_turn("helper", "accept")],
+            "plan_debate_log": [_sample_turn("challenger", "propose"), _sample_turn("helper", "accept")],
         },
     )
 
@@ -98,7 +98,7 @@ def test_cost_report_readonly_missing_and_corrupt_safe(tmp_path: Path) -> None:
     (collab_dir / "debate").mkdir(parents=True)
     (collab_dir / "bad-board.json").write_text("{truncated json", encoding="utf-8")
     (collab_dir / "debate" / "bad-board.jsonl").write_text(
-        json.dumps(_sample_turn("web_relay", "propose")) + "\n{corrupt_line\n",
+        json.dumps(_sample_turn("challenger", "propose")) + "\n{corrupt_line\n",
         encoding="utf-8",
     )
 
@@ -165,7 +165,7 @@ def test_format_plan_debate_log_dedupes_identical_evidence() -> None:
 
     board = {
         "plan_debate_log": [
-            _sample_turn("web_relay", "propose"),
+            _sample_turn("challenger", "propose"),
             _sample_turn("helper", "accept"),
         ]
     }

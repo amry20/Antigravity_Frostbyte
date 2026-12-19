@@ -16,9 +16,9 @@ from .config import Config
 DEFAULT_LIMIT = 20
 
 _TOOLS_ROUTES = frozenset({"tools"})
-_WEB_RELAY_ROUTES = frozenset({"web_relay", "hybrid_pack", "forced_relay", "mid_task_check"})
+_DEBATE_ROUTES = frozenset({"hybrid_pack", "mid_task_check"})
 _HELPER_ROUTES = frozenset({"helper", "helper_direct", "mid_task_helper", "finish_gate_helper"})
-_SKIP_ROUTES = frozenset({"skip"})
+_SKIP_ROUTES = frozenset({"skip", "auto"})
 _HELD_DEBATE_STATUSES = frozenset(
     set(DEBATE_ACTIVE_STATUSES) | {"fused", "deadlocked", "no_progress", "budget_exhausted", "escalated"}
 )
@@ -69,8 +69,8 @@ def _classify_route(raw_route: str) -> str:
     r = raw_route.strip().lower()
     if r in _TOOLS_ROUTES:
         return "tools"
-    if r in _WEB_RELAY_ROUTES:
-        return "web_relay"
+    if r in _DEBATE_ROUTES:
+        return "debate"
     if r in _HELPER_ROUTES:
         return "helper"
     if r in _SKIP_ROUTES:
@@ -151,16 +151,17 @@ def build_hook_stats_report(
 
     data_dir_exists = base_data_dir.is_dir()
 
-    # 1. Route & finish-gate events from web_relay/auto_route.jsonl
-    auto_route_path = base_data_dir / "web_relay" / "auto_route.jsonl"
+    # 1. Route & finish-gate events from collab/auto_route.jsonl
+    # (hook._append_auto_route_log writes routing decisions there).
+    auto_route_path = base_data_dir / "collab" / "auto_route.jsonl"
     route_records, route_corrupt, auto_route_present = _read_jsonl_safe(
-        auto_route_path, issues, "web_relay/auto_route.jsonl"
+        auto_route_path, issues, "collab/auto_route.jsonl"
     )
     corrupt_lines += route_corrupt
 
     route_counts: dict[str, int] = {
         "tools": 0,
-        "web_relay": 0,
+        "debate": 0,
         "helper": 0,
         "skip": 0,
         "other": 0,
@@ -427,7 +428,7 @@ def build_hook_stats_report(
         "routes": {
             "total": len(route_records),
             "tools": route_counts["tools"],
-            "web_relay": route_counts["web_relay"],
+            "debate": route_counts["debate"],
             "helper": route_counts["helper"],
             "skip": route_counts["skip"],
             "other": route_counts["other"],
@@ -492,7 +493,7 @@ def format_hook_stats_report(report: dict[str, Any]) -> str:
         (
             f"Routes (total={int(routes.get('total', 0) or 0)}): "
             f"tools={int(routes.get('tools', 0) or 0)} "
-            f"web_relay={int(routes.get('web_relay', 0) or 0)} "
+            f"debate={int(routes.get('debate', 0) or 0)} "
             f"helper={int(routes.get('helper', 0) or 0)} "
             f"skip={int(routes.get('skip', 0) or 0)} "
             f"other={int(routes.get('other', 0) or 0)}"

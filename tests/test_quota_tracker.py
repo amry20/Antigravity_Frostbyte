@@ -162,23 +162,22 @@ def test_quota_report_missing_corrupt_and_never_captured(tmp_path: Path) -> None
     from frostbyte.quota_tracker import build_quota_report, format_quota_report
 
     mitm_dir = tmp_path / "mitm"
-    relay_dir = tmp_path / "web_relay"
     mitm_dir.mkdir()
     now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
 
     # 1. Missing quota_state.json
-    rep_missing = build_quota_report(mitm_dir, web_relay_dir=relay_dir, now_ts=now)
+    rep_missing = build_quota_report(mitm_dir, now_ts=now)
     assert rep_missing["capture_status"] == "missing"
     assert rep_missing["five_hour"]["remaining_pct"] is None
     assert rep_missing["one_week"]["remaining_pct"] is None
-    assert rep_missing["accounts"] and rep_missing["accounts"][0]["account_id"] == "default"
+    assert "accounts" not in rep_missing
     txt_missing = format_quota_report(rep_missing)
     assert "[MISSING]" in txt_missing
     assert "n/a (missing)" in txt_missing
 
     # 2. Corrupt quota_state.json
     (mitm_dir / QUOTA_STATE_FILENAME).write_bytes(b"\xff\xfe{corrupt")
-    rep_corrupt = build_quota_report(mitm_dir, web_relay_dir=relay_dir, now_ts=now)
+    rep_corrupt = build_quota_report(mitm_dir, now_ts=now)
     assert rep_corrupt["capture_status"] == "corrupt"
     assert rep_corrupt["five_hour"]["remaining_pct"] is None
     txt_corrupt = format_quota_report(rep_corrupt)
@@ -187,36 +186,19 @@ def test_quota_report_missing_corrupt_and_never_captured(tmp_path: Path) -> None
 
     # 3. Never captured (default_quota_state on disk)
     (mitm_dir / QUOTA_STATE_FILENAME).write_text(json.dumps(default_quota_state()), encoding="utf-8")
-    rep_never = build_quota_report(mitm_dir, web_relay_dir=relay_dir, now_ts=now)
+    rep_never = build_quota_report(mitm_dir, now_ts=now)
     assert rep_never["capture_status"] == "never_captured"
     txt_never = format_quota_report(rep_never)
     assert "[NEVER_CAPTURED]" in txt_never
     assert "n/a (never_captured)" in txt_never
 
 
-def test_quota_report_fresh_stale_expired_and_multi_account(tmp_path: Path) -> None:
+def test_quota_report_fresh_stale_and_expired(tmp_path: Path) -> None:
     from datetime import datetime, timezone
-    from frostbyte import web_relay_store
     from frostbyte.quota_tracker import build_quota_report, format_quota_report
 
     mitm_dir = tmp_path / "mitm"
-    relay_dir = tmp_path / "web_relay"
     mitm_dir.mkdir()
-
-    # Register two Web Relay accounts: acct_a (active), acct_b (inactive)
-    web_relay_store.save_cookie("SID=a", base_dir=relay_dir, account_id="acct_a")
-    web_relay_store.save_cookie("SID=b", base_dir=relay_dir, account_id="acct_b")
-    web_relay_store.update_state(
-        {"account_email": "alpha@example.com", "logged_in": True},
-        base_dir=relay_dir,
-        account_id="acct_a",
-    )
-    web_relay_store.update_state(
-        {"account_email": "beta@example.com", "logged_in": True},
-        base_dir=relay_dir,
-        account_id="acct_b",
-    )
-    web_relay_store.set_active_account("acct_a", base_dir=relay_dir)
 
     state = {
         "updated_at": "2026-12-16T11:30:00+00:00",
@@ -249,30 +231,21 @@ def test_quota_report_fresh_stale_expired_and_multi_account(tmp_path: Path) -> N
 
     # Fresh check
     now_fresh = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
-    rep_fresh = build_quota_report(mitm_dir, web_relay_dir=relay_dir, now_ts=now_fresh)
+    rep_fresh = build_quota_report(mitm_dir, now_ts=now_fresh)
     assert rep_fresh["capture_status"] == "fresh"
     assert rep_fresh["stale"] is False
     assert rep_fresh["tier"]["name"] == "Google AI Pro"
     assert rep_fresh["tier"]["credits_remaining"] == 42
-    by_id = {a["account_id"]: a for a in rep_fresh["accounts"]}
-    assert by_id["acct_a"]["is_active"] is True
-    assert by_id["acct_a"]["quota_linked"] is True
-    assert by_id["acct_a"]["five_hour"]["remaining_pct"] == 55.5
-    assert by_id["acct_b"]["is_active"] is False
-    assert by_id["acct_b"]["quota_linked"] is False
-    assert by_id["acct_b"]["five_hour"] is None
-
     txt_fresh = format_quota_report(rep_fresh)
     assert "[FRESH" in txt_fresh
     assert "Google AI Pro (g1-pro-tier)" in txt_fresh
     assert "credits=42" in txt_fresh
     assert "55.5% left (44.5% used)" in txt_fresh
     assert "88.0% left (12.0% used)" in txt_fresh
-    assert "not captured for inactive account" in txt_fresh
 
     # Stale / expired check (past 5h reset_at)
     now_expired = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
-    rep_stale = build_quota_report(mitm_dir, web_relay_dir=relay_dir, now_ts=now_expired)
+    rep_stale = build_quota_report(mitm_dir, now_ts=now_expired)
     assert rep_stale["capture_status"] == "stale"
     assert rep_stale["stale"] is True
     assert rep_stale["five_hour"]["expired"] is True
@@ -297,7 +270,7 @@ def test_quota_report_sanitizes_nan_inf_and_cli_json(
         encoding="utf-8",
     )
 
-    rc = cli.main(["quota-report", "--mitm-dir", str(mitm_dir), "--web-relay-dir", str(data_dir / "web_relay"), "--json"])
+    rc = cli.main(["quota-report", "--mitm-dir", str(mitm_dir), "--json"])
     assert rc == 0
     out = capsys.readouterr().out
     parsed = json.loads(out)
@@ -306,7 +279,7 @@ def test_quota_report_sanitizes_nan_inf_and_cli_json(
     assert parsed["one_week"]["available"] is False
     assert parsed["one_week"]["used_pct"] is None
 
-    rc_txt = cli.main(["quota-report", "--mitm-dir", str(mitm_dir), "--web-relay-dir", str(data_dir / "web_relay")])
+    rc_txt = cli.main(["quota-report", "--mitm-dir", str(mitm_dir)])
     assert rc_txt == 0
     txt = capsys.readouterr().out
     assert "Gemini Quota Report" in txt
@@ -320,7 +293,7 @@ def test_quota_report_sanitizes_nan_inf_and_cli_json(
         }),
         encoding="utf-8",
     )
-    rc_part = cli.main(["quota-report", "--mitm-dir", str(mitm_dir), "--web-relay-dir", str(data_dir / "web_relay")])
+    rc_part = cli.main(["quota-report", "--mitm-dir", str(mitm_dir)])
     assert rc_part == 0
     txt_part = capsys.readouterr().out
     assert "70.0% left (30.0% used)" in txt_part

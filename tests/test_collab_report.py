@@ -99,7 +99,7 @@ def test_corrupt_middle_lines_in_transcript_and_board_without_transcript(tmp_pat
             json.dumps({"actor": "helper", "stance": "propose", "summary": "turn 1"}),
             "{broken json line in middle",
             "[]",
-            json.dumps({"actor": "web_relay", "stance": "accept", "summary": "turn 2"}),
+            json.dumps({"actor": "challenger", "stance": "accept", "summary": "turn 2"}),
         ],
     )
 
@@ -155,7 +155,7 @@ def test_orphan_transcript_and_hanging_claims_aggregation(tmp_path: Path) -> Non
             ),
             json.dumps(
                 {
-                    "actor": "web_relay",
+                    "actor": "challenger",
                     "summary": "Latest turn summary",
                     "unverified_claims": ["Still unverified claim"],
                 }
@@ -177,7 +177,7 @@ def test_orphan_transcript_and_hanging_claims_aggregation(tmp_path: Path) -> Non
             ],
             "debate_unverified_claims": {
                 "helper": ["Claim A", "Claim A"],
-                "web_relay": ["Claim B"],
+                "challenger": ["Claim B"],
             },
             "debate_budget": {"provider_calls": 2, "chars_used": 900, "deadline_at": 9999.0},
         },
@@ -193,7 +193,7 @@ def test_orphan_transcript_and_hanging_claims_aggregation(tmp_path: Path) -> Non
     assert orphan["goal"] == "Latest turn summary"
     assert orphan["hanging_claims"]["source"] == "transcript_fallback"
     assert orphan["hanging_claims"]["unverified_claims"] == [
-        {"actor": "web_relay", "claim": "Still unverified claim"}
+        {"actor": "challenger", "claim": "Still unverified claim"}
     ]
 
     hanging = by_key["hanging_sess"]
@@ -252,7 +252,7 @@ def test_cli_collab_report_is_strictly_readonly_and_supports_json_and_text(
             "plan_consensus": "approved",
             "debate_turn_index": 3,
             "debate_budget": {"provider_calls": 4, "chars_used": 1500},
-            "pending_web_task": {"task_id": "task_123", "status": "running", "created_at": 1.0},
+            "pending_collab_job": {"task_id": "task_123", "status": "running", "created_at": 1.0},
         },
     )
     before_bytes = bpath.read_bytes()

@@ -74,7 +74,7 @@ class ContractPinningTests(unittest.TestCase):
     def test_propose_pins_contract_and_packet_renders_it(self) -> None:
         b = cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "propose", contract=CONTRACT),
+            _turn("challenger", "propose", contract=CONTRACT),
             base_dir=self.cdir,
         )
         self.assertEqual(b.get("debate_agreed_contract"), CONTRACT)
@@ -88,7 +88,7 @@ class ContractPinningTests(unittest.TestCase):
         # A BARE accept (no contract_confirmed) is auto-signed against the pinned contract, so an
         # actor who agrees cannot strand the write-gate (the "agreed but never signed" deadlock that
         # forced a manual unlock). An explicit but INCOMPLETE list is still rejected (rigor kept).
-        cb.record_debate_turn(self.sid, _turn("web_relay", "propose", contract=CONTRACT), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "propose", contract=CONTRACT), base_dir=self.cdir)
         res = cb.record_debate_turn(self.sid, _turn("helper", "accept"), base_dir=self.cdir)
         self.assertNotIn("accept_contract_unconfirmed", str(res.get("debate_last_error") or ""))
         b = cb.load_blackboard(self.sid, base_dir=self.cdir)
@@ -98,13 +98,13 @@ class ContractPinningTests(unittest.TestCase):
         self.assertIn("accept_contract_unconfirmed", str(res2.get("debate_last_error") or ""))
 
     def test_accept_with_confirmation_valid_and_converges_after_signoffs(self) -> None:
-        cb.record_debate_turn(self.sid, _turn("web_relay", "propose", contract=CONTRACT), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "propose", contract=CONTRACT), base_dir=self.cdir)
         b = cb.record_debate_turn(
             self.sid,
-            _turn("web_relay", "accept", contract_confirmed=["--limit", "exit_code"]),
+            _turn("challenger", "accept", contract_confirmed=["--limit", "exit_code"]),
             base_dir=self.cdir,
         )
-        self.assertEqual(b.get("debate_contract_signoffs", {}).get("web_relay"), ["--limit", "exit_code"])
+        self.assertEqual(b.get("debate_contract_signoffs", {}).get("challenger"), ["--limit", "exit_code"])
         # helper + main confirm; executor vote recorded via payload accept
         b = cb.record_debate_turn(
             self.sid,
@@ -120,8 +120,8 @@ class ContractPinningTests(unittest.TestCase):
         self.assertEqual(b.get("debate_status"), "converged")
 
     def test_convergence_holds_until_every_actor_signs(self) -> None:
-        cb.record_debate_turn(self.sid, _turn("web_relay", "propose", contract=CONTRACT), base_dir=self.cdir)
-        cb.record_debate_turn(self.sid, _turn("web_relay", "accept", contract_confirmed=["--limit", "exit_code"]), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "propose", contract=CONTRACT), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "accept", contract_confirmed=["--limit", "exit_code"]), base_dir=self.cdir)
         b = cb.record_debate_turn(
             self.sid,
             _turn("main", "accept", contract_confirmed=["--limit", "exit_code"]),
@@ -144,12 +144,12 @@ class RetractionTests(unittest.TestCase):
                 "goal_summary": "test",
                 "plan_hash": "coord-v1",
                 "debate_status": "running",
-                "debate_actor_confidence": {"helper": 0.9, "web_relay": 0.9, "main": 0.9},
+                "debate_actor_confidence": {"helper": 0.9, "challenger": 0.9, "main": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
             },
             base_dir=self.cdir,
         )
-        cb.record_debate_turn(self.sid, _turn("web_relay", "propose"), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn("challenger", "propose"), base_dir=self.cdir)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -188,7 +188,7 @@ class TargetedObjectionTests(unittest.TestCase):
                     "evidence_ref": "src/a.py:1",
                     "requested_change": "fix",
                     "status": "open",
-                    "raised_by": "web_relay",
+                    "raised_by": "challenger",
                     "target_actor": "helper",
                 }
             ],
@@ -205,8 +205,8 @@ class TargetedObjectionTests(unittest.TestCase):
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "agree",
-            "debate_actor_stance": {"main": "accept", "web_relay": "accept", "helper": "counter"},
-            "debate_actor_confidence": {"helper": 0.80, "web_relay": 0.95, "main": 0.94},
+            "debate_actor_stance": {"main": "accept", "challenger": "accept", "helper": "counter"},
+            "debate_actor_confidence": {"helper": 0.80, "challenger": 0.95, "main": 0.94},
             "debate_quality": {"grounded_ratio": 1.0},
             "debate_verification": {"commands": ["pytest"]},
         }
@@ -235,9 +235,9 @@ class DegradedQuorumTests(unittest.TestCase):
             "helper_plan_vote": "agree",
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "agree",
-            "debate_actor_stance": {"main": "accept", "web_relay": "accept", "helper": "abstain"},
-            "debate_actor_confidence": {"helper": 0.0, "web_relay": 0.95, "main": 0.94},
-            "debate_unverified_claims": {"web_relay": [], "helper": [], "main": []},
+            "debate_actor_stance": {"main": "accept", "challenger": "accept", "helper": "abstain"},
+            "debate_actor_confidence": {"helper": 0.0, "challenger": 0.95, "main": 0.94},
+            "debate_unverified_claims": {"challenger": [], "helper": [], "main": []},
             "debate_quality": {"grounded_ratio": 1.0},
             "debate_verification": {"commands": ["pytest"]},
         }

@@ -2,7 +2,7 @@
 fuse, and the Main arbitration escape hatch (accepted_risk).
 
 Live session c9114add showed a partially_resolved loop: blockers demanded local
-file verification, the remote Web Relay could only promise 'will verify at
+file verification, the remote challenger could only promise 'will verify at
 execution', partially_resolved never closes an objection, and the scheduler kept
 routing back to the same remote reviser (5 identical revises). Interleaved Main
 vote entries masked the loop from the repetition fuse.
@@ -49,11 +49,11 @@ def _board(**kw) -> dict:
         "plan_debate_log": [
             {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
         ],
-        "debate_actor_stance": {"web_relay": "revise"},
+        "debate_actor_stance": {"challenger": "revise"},
         "helper_plan_vote": "pending",
         "reviewer_plan_vote": "agree",
         "executor_plan_vote": "pending",
-        "plan_open_objections": [_blocker("obj-001", "web_relay"), _blocker("obj-003", "helper")],
+        "plan_open_objections": [_blocker("obj-001", "challenger"), _blocker("obj-003", "helper")],
         "debate_budget": {"deadline_at": time.time() + 600, "provider_calls": 0, "chars_used": 0},
         "debate_progress_history": [f"sig-{i}" for i in range(8)],
     }
@@ -73,8 +73,8 @@ class StalledRoutingTests(unittest.TestCase):
     def test_single_stalled_revise_keeps_normal_routing(self) -> None:
         log = _board()["plan_debate_log"] + [_revise_entry("reviewer", "obj-001")]
         b = _board(plan_debate_log=log)
-        # Last blocker raised_by=helper -> normal rule sends to web_relay.
-        self.assertEqual(debate_engine.select_next_actor(b), "web_relay")
+        # Last blocker raised_by=helper -> normal rule sends to challenger.
+        self.assertEqual(debate_engine.select_next_actor(b), "challenger")
 
     def test_helper_also_stalled_routes_to_main(self) -> None:
         log = _board()["plan_debate_log"] + [
@@ -93,7 +93,7 @@ class StalledRoutingTests(unittest.TestCase):
         ]
         b = _board(plan_debate_log=log)
         self.assertEqual(
-            debate_engine.select_next_actor(b, available_actors={"web_relay", "main"}),
+            debate_engine.select_next_actor(b, available_actors={"challenger", "main"}),
             "main",
         )
 
@@ -105,12 +105,12 @@ class StalledRoutingTests(unittest.TestCase):
         b = _board(
             plan_debate_log=log,
             plan_open_objections=[
-                _blocker("obj-001", "web_relay", status="resolved"),
+                _blocker("obj-001", "challenger", status="resolved"),
                 _blocker("obj-003", "helper", status="accepted_risk"),
             ],
         )
         # No open blockers -> stall rule inert; normal challenger-after-revise flow.
-        self.assertEqual(debate_engine.select_next_actor(b), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(b), "challenger")
 
     def test_helper_prompt_mentions_local_verification_when_blockers_open(self) -> None:
         b = _board()
@@ -128,7 +128,7 @@ class ProviderRepetitionFuseTests(unittest.TestCase):
         for i in range(5):
             log.append(_revise_entry("reviewer", "obj-001"))
             log.append({"role": "executor", "stance": "", "vote": "object" if i % 2 == 0 else "agree", "note": "vote"})
-        b = _board(plan_debate_log=log, plan_open_objections=[_blocker("obj-001", "web_relay")])
+        b = _board(plan_debate_log=log, plan_open_objections=[_blocker("obj-001", "challenger")])
         self.assertEqual(debate_engine.check_debate_fuses(b, debate_engine.DebateConfig()), "no_progress")
 
     def test_four_revises_do_not_fuse_yet(self) -> None:
@@ -136,7 +136,7 @@ class ProviderRepetitionFuseTests(unittest.TestCase):
         for i in range(4):
             log.append(_revise_entry("reviewer", "obj-001"))
             log.append({"role": "executor", "stance": "", "vote": "agree", "note": "vote"})
-        b = _board(plan_debate_log=log, plan_open_objections=[_blocker("obj-001", "web_relay")])
+        b = _board(plan_debate_log=log, plan_open_objections=[_blocker("obj-001", "challenger")])
         self.assertIsNone(debate_engine.check_debate_fuses(b, debate_engine.DebateConfig()))
 
     def test_pure_vote_entries_are_not_turns(self) -> None:
@@ -168,7 +168,7 @@ class MainArbitrationInstructionTests(unittest.TestCase):
                 "helper_plan_vote": "pending",
                 "reviewer_plan_vote": "agree",
                 "executor_plan_vote": "pending",
-                "plan_open_objections": [_blocker("obj-001", "web_relay")],
+                "plan_open_objections": [_blocker("obj-001", "challenger")],
             },
             base_dir=self.cdir,
         )
@@ -194,14 +194,14 @@ class StallDiagnosisRecoveryTests(unittest.TestCase):
             executor_plan_vote="agree",
             reviewer_plan_vote="agree",
             helper_plan_vote="pending",
-            debate_actor_stance={"main": "accept", "web_relay": "accept"},
+            debate_actor_stance={"main": "accept", "challenger": "accept"},
             plan_debate_log=[
                 {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
                 {"role": "reviewer", "stance": "accept", "vote": "agree", "note": "checked"},
             ],
             plan_open_objections=[],
         )
-        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "web_relay", "main"})
+        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "challenger", "main"})
         self.assertTrue(diag["stalled"])
         self.assertEqual(diag["kind"], "waiting_main_already_accepted")
         self.assertEqual(diag["recovery_action"], "reroute")
@@ -212,8 +212,8 @@ class StallDiagnosisRecoveryTests(unittest.TestCase):
             helper_plan_vote="agree",
             reviewer_plan_vote="agree",
             executor_plan_vote="agree",
-            debate_actor_stance={"main": "accept", "helper": "accept", "web_relay": "accept"},
-            debate_actor_confidence={"main": 0.9, "helper": 0.9, "web_relay": 0.9},
+            debate_actor_stance={"main": "accept", "helper": "accept", "challenger": "accept"},
+            debate_actor_confidence={"main": 0.9, "helper": 0.9, "challenger": 0.9},
             debate_quality={"grounded_ratio": 1.0},
             plan_debate_log=[
                 {"role": "reviewer", "stance": "propose", "vote": "agree", "note": "plan"},
@@ -224,19 +224,19 @@ class StallDiagnosisRecoveryTests(unittest.TestCase):
             debate_revise_count=1,
             debate_verification={},
         )
-        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "web_relay", "main"})
+        diag = debate_engine.diagnose_debate_stall(b, available_actors={"helper", "challenger", "main"})
         self.assertTrue(diag["stalled"])
         self.assertEqual(diag["kind"], "waiting_main_already_accepted")
         self.assertEqual(diag["recovery_action"], "reroute")
         self.assertEqual(diag["next_actor"], "helper")
 
-    def test_diagnose_exhausted_helper_falls_back_to_web_relay(self) -> None:
+    def test_diagnose_exhausted_helper_falls_back_to_challenger(self) -> None:
         b = _board(
             helper_plan_vote="agree",
             reviewer_plan_vote="agree",
             executor_plan_vote="agree",
-            debate_actor_stance={"main": "accept", "helper": "accept", "web_relay": "accept"},
-            debate_actor_confidence={"main": 0.9, "helper": 0.9, "web_relay": 0.9},
+            debate_actor_stance={"main": "accept", "helper": "accept", "challenger": "accept"},
+            debate_actor_confidence={"main": 0.9, "helper": 0.9, "challenger": 0.9},
             debate_quality={"grounded_ratio": 0.4},
             plan_open_objections=[],
             debate_objections_raised=1,
@@ -248,7 +248,7 @@ class StallDiagnosisRecoveryTests(unittest.TestCase):
                 {"role": "helper", "stance": "abstain", "note": "provider_error:timeout"},
             ],
         )
-        self.assertEqual(debate_engine.select_next_actor(b, available_actors={"helper", "web_relay", "main"}), "web_relay")
+        self.assertEqual(debate_engine.select_next_actor(b, available_actors={"helper", "challenger", "main"}), "challenger")
 
     def test_recover_debate_stall_bounded_cap_and_quality_gate_immutable(self) -> None:
         cb.update_blackboard(
@@ -261,8 +261,8 @@ class StallDiagnosisRecoveryTests(unittest.TestCase):
                 "executor_plan_vote": "agree",
                 "reviewer_plan_vote": "agree",
                 "helper_plan_vote": "pending",
-                "debate_actor_stance": {"main": "accept", "web_relay": "accept"},
-                "plan_open_objections": [_blocker("obj-001", "web_relay", status="open")],
+                "debate_actor_stance": {"main": "accept", "challenger": "accept"},
+                "plan_open_objections": [_blocker("obj-001", "challenger", status="open")],
                 "debate_budget": {"deadline_at": time.time() + 600, "provider_calls": 0, "chars_used": 0},
             },
             base_dir=self.cdir,
@@ -309,7 +309,7 @@ class AntiChurnResignGuardTests(unittest.TestCase):
         b1 = cb.record_debate_turn(
             self.sid,
             {
-                "actor": "web_relay",
+                "actor": "challenger",
                 "stance": "propose",
                 "summary": "Initial plan",
                 "reasoning": ["grounded initial proposal"],
@@ -345,7 +345,7 @@ class AntiChurnResignGuardTests(unittest.TestCase):
         b = cb.record_debate_turn(
             self.sid,
             {
-                "actor": "web_relay",
+                "actor": "challenger",
                 "stance": "revise",
                 "summary": "Clarify wording only",
                 "reasoning": ["wording refinement only"],
@@ -370,7 +370,7 @@ class AntiChurnResignGuardTests(unittest.TestCase):
         b = cb.record_debate_turn(
             self.sid,
             {
-                "actor": "web_relay",
+                "actor": "challenger",
                 "stance": "revise",
                 "summary": "Change target file",
                 "reasoning": ["changed target file"],

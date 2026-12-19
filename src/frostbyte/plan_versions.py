@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import collab_blackboard
-from .web_relay_store import file_flock
+from .collab_blackboard import file_flock
 
 PLAN_VERSION_SCHEMA = "fb.plan.version.v1"
 MAX_VERSIONS_PER_SESSION = 50

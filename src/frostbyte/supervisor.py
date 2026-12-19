@@ -277,8 +277,6 @@ def run_supervisor(
     open_browser: bool = True,
     launch_ide: bool = False,
     kill_ide_on_exit: bool = False,
-    auto_cdp_login: bool = False,
-    cdp_refresh_minutes: float = 5.0,
 ) -> int:
     """Run MITM proxy + Web UI in a single foreground console window."""
     stop_event = Event()
@@ -291,8 +289,6 @@ def run_supervisor(
     ui_server: ThreadingHTTPServer | None = None
     ui_thread: Thread | None = None
     ctrl_handler_ref = None
-    sidecar_thread: Thread | None = None
-    sidecar_state: dict = {}
 
     def _request_stop(*_args: object) -> None:
         stop_event.set()
@@ -330,28 +326,9 @@ def run_supervisor(
             ctrl_handler_ref = None
 
     def _cleanup() -> None:
-        try:
-            from . import web_relay_cdp
-
-            if web_relay_cdp.get_browser_login_status().get("active"):
-                web_relay_cdp.cancel_browser_login()
-        except Exception:
-            pass
         _terminate_proc(mitm_proc)
         if kill_ide_on_exit:
             _terminate_proc(ide_proc)
-        if sidecar_thread is not None:
-            try:
-                stop_event.set()
-                sidecar_thread.join(timeout=6.0)
-            except Exception:
-                pass
-            try:
-                from . import sidecar_manager
-
-                sidecar_manager.stop_process(sidecar_state.get("proc"))
-            except Exception:
-                pass
         if ui_server is not None:
             try:
                 ui_server.shutdown()
@@ -414,18 +391,6 @@ def run_supervisor(
                     print(f"[ok] MITM Proxy started on http://{host}:{mitm_port} (no extra window)", flush=True)
 
         # 2. Start Web Monitor UI in-process
-        try:
-            from . import web_relay_store
-
-            relay_dir_reap = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (config.data_dir / "web_relay")
-            reaped_tasks = web_relay_store.reap_orphaned_running_tasks(
-                max_age_seconds=0.0,
-                base_dir=relay_dir_reap,
-            )
-            if reaped_tasks > 0:
-                print(f"[ok] Reaped {reaped_tasks} orphaned Web Relay task(s).", flush=True)
-        except Exception:
-            pass
         if _is_port_open(host, ui_port):
             url = f"http://{host}:{ui_port}/"
             if _probe_frostbyte_ui(host, ui_port):
@@ -454,70 +419,6 @@ def run_supervisor(
                 webbrowser.open(url)
             except Exception:
                 pass
-
-        if auto_cdp_login or cdp_refresh_minutes > 0:
-            try:
-                from . import web_relay_cdp
-
-                relay_dir = None if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip() else (config.data_dir / "web_relay")
-                web_relay_cdp.start_web_relay_keepalive_thread(
-                    stop_event=stop_event,
-                    base_dir=relay_dir,
-                    auto_cdp_login=bool(auto_cdp_login),
-                    interval_minutes=float(cdp_refresh_minutes),
-                    on_log=lambda msg: print(msg, flush=True),
-                )
-                print(
-                    f"[ok] Web Relay keepalive active (interval={float(cdp_refresh_minutes):.1f}m, auto_cdp_login={bool(auto_cdp_login)})",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(f"[warn] Web Relay keepalive failed to start: {exc}", flush=True)
-
-        # 2b. Sidecar relay transport (gemini-web2api exe) when enabled.
-        try:
-            from . import sidecar_manager, web_relay_store
-
-            if sidecar_manager.enabled():
-                relay_dir_sc = (
-                    None
-                    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip()
-                    else (config.data_dir / "web_relay")
-                )
-                try:
-                    cookie_file = str(relay_dir_sc / "cookie.txt") if relay_dir_sc else str(web_relay_store.resolve_web_relay_dir() / "cookie.txt")
-                except Exception:
-                    cookie_file = ""
-                sc_port = sidecar_manager.sidecar_port()
-                sidecar_thread, sidecar_state = sidecar_manager.start_sidecar_supervisor(
-                    stop_event=stop_event,
-                    cookie_file=cookie_file,
-                    port=sc_port,
-                    on_log=lambda m: print(m, flush=True),
-                    on_spawn=(lambda p: assign_process_to_job(job_handle, p)) if job_handle else None,
-                )
-                for _ in range(24):
-                    if sidecar_state.get("api_key") or stop_event.is_set():
-                        break
-                    stop_event.wait(0.5)
-                if sidecar_state.get("api_key"):
-                    try:
-                        web_relay_store.update_state(
-                            {
-                                "sidecar_url": f"http://127.0.0.1:{sc_port}",
-                                "sidecar_api_key": str(sidecar_state.get("api_key") or ""),
-                                "sidecar_port": sc_port,
-                                "sidecar_default_model": sidecar_manager.DEFAULT_MODEL,
-                            },
-                            base_dir=relay_dir_sc,
-                        )
-                    except Exception:
-                        pass
-                    print(f"[ok] Web Relay sidecar transport active on http://127.0.0.1:{sc_port}", flush=True)
-                else:
-                    print("[warn] sidecar did not report a key; sidecar transport may not connect.", flush=True)
-        except Exception as exc:
-            print(f"[warn] Web Relay sidecar supervisor failed to start: {exc}", flush=True)
 
         # 2b. CIE wake-from-idle supervisor (bounded, idle-gated; disable with FROSTBYTE_CIE_WAKE=0)
         try:

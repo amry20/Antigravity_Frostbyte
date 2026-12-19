@@ -301,20 +301,18 @@ class HopCapTests(unittest.TestCase):
             )
             prompts: list[str] = []
 
-            class FakeWeb:
-                name = "web_relay"
-                relay_id = ""
-                relay_dir = None
+            class FakeChallenger:
+                name = "challenger"
 
                 def run_turn(self, prompt, *, actor="", packet=None):
                     prompts.append(prompt)
                     if len(prompts) == 1:
                         return DebateTurnResult(
                             ok=True,
-                            provider="web_relay",
+                            provider="native_flash",
                             turn={
                                 "schema": "fb.debate.turn.v1",
-                                "actor": "web_relay",
+                                "actor": "challenger",
                                 "stance": "need_context",
                                 "plan_hash": "",
                                 "summary": "NEEDS_CONTEXT: src/frostbyte/big.py:1-600",
@@ -324,10 +322,10 @@ class HopCapTests(unittest.TestCase):
                         )
                     return DebateTurnResult(
                         ok=True,
-                        provider="web_relay",
+                        provider="native_flash",
                         turn={
                             "schema": "fb.debate.turn.v1",
-                            "actor": "web_relay",
+                            "actor": "challenger",
                             "stance": "propose",
                             "plan_hash": "hop-v1",
                             "summary": "plan",
@@ -343,8 +341,7 @@ class HopCapTests(unittest.TestCase):
 
             board0 = cb.load_blackboard(sid, base_dir=cdir)
             board0 = de._maybe_prefetch_goal_context(sid, board0, de.DebateConfig(), base_dir=cdir)
-            cb.update_blackboard(sid, {"debate_ctx_marker": {}}, base_dir=cdir)
-            de.step_debate(sid, providers={"web_relay": FakeWeb()}, config=de.DebateConfig(), actor="web_relay", base_dir=cdir)
+            de.step_debate(sid, providers={"challenger": FakeChallenger()}, config=de.DebateConfig(), actor="challenger", base_dir=cdir)
             self.assertGreaterEqual(len(prompts), 2)
             self.assertLessEqual(len(prompts[1]), 13500)  # hop cap + header/shape
             self.assertIn("truncated", prompts[1])

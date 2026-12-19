@@ -39,14 +39,14 @@ class HoldStatusSurvivalTests(unittest.TestCase):
                 "executor_plan_vote": "agree",
                 "plan_consensus": "negotiating",
                 "debate_status": "low_confidence",
-                "debate_actor_confidence": {"web_relay": 0.6, "helper": 0.9, "main": 0.9},
+                "debate_actor_confidence": {"challenger": 0.6, "helper": 0.9, "main": 0.9},
                 "debate_quality": {"grounded_ratio": 1.0},
                 "debate_verification": {"commands": ["pytest"]},
                 "plan_debate_log": [
                     {"role": "reviewer", "stance": "propose", "note": "p", "confidence": 0.6, "contract": [{"name": "--x"}]},
                 ],
                 "debate_agreed_contract": [{"name": "--x"}],
-                "debate_contract_signoffs": {"web_relay": ["--x"], "helper": ["--x"], "main": ["--x"]},
+                "debate_contract_signoffs": {"challenger": ["--x"], "helper": ["--x"], "main": ["--x"]},
             },
             base_dir=cdir,
         )
@@ -58,7 +58,7 @@ class HoldStatusSurvivalTests(unittest.TestCase):
             self._seed_held(cdir, sid)
             b = cb.record_debate_turn(
                 sid,
-                _turn("web_relay", "need_context", summary="NEEDS_CONTEXT: src/frostbyte/cli.py:1-10", reasoning=["butuh cli"], confidence=0.6),
+                _turn("challenger", "need_context", summary="NEEDS_CONTEXT: src/frostbyte/cli.py:1-10", reasoning=["butuh cli"], confidence=0.6),
                 base_dir=cdir,
             )
             self.assertEqual(b.get("debate_status"), "low_confidence")
@@ -71,7 +71,7 @@ class HoldStatusSurvivalTests(unittest.TestCase):
             self._seed_held(cdir, sid)
             b = cb.record_debate_turn(
                 sid,
-                _turn("web_relay", "abstain", summary="skip", reasoning=["provider error"], confidence=0.0),
+                _turn("challenger", "abstain", summary="skip", reasoning=["provider error"], confidence=0.0),
                 base_dir=cdir,
             )
             self.assertEqual(b.get("debate_status"), "low_confidence")
@@ -82,17 +82,17 @@ class HoldStatusSurvivalTests(unittest.TestCase):
             "reviewer_plan_vote": "agree",
             "executor_plan_vote": "agree",
             "debate_status": "running",
-            "debate_actor_confidence": {"web_relay": 0.6, "helper": 0.9, "main": 0.9},
+            "debate_actor_confidence": {"challenger": 0.6, "helper": 0.9, "main": 0.9},
             "debate_quality": {"grounded_ratio": 1.0},
             "debate_verification": {"commands": ["pytest"]},
             "plan_debate_log": [{"role": "reviewer", "stance": "propose", "note": "p", "confidence": 0.6}],
             "plan_open_objections": [],
         }
-        # unanimous votes, gate unmet (web_relay 0.6), status label "running" ->
+        # unanimous votes, gate unmet (challenger 0.6), status label "running" ->
         # the u15 stall case: redispatch must fire on substance, not label
         self.assertTrue(cb.debate_needs_redispatch(dict(base)))
         b1 = dict(base)
-        b1["debate_actor_confidence"] = {"web_relay": 0.9, "helper": 0.9, "main": 0.9}
+        b1["debate_actor_confidence"] = {"challenger": 0.9, "helper": 0.9, "main": 0.9}
         b1["plan_debate_log"] = [{"role": "reviewer", "stance": "propose", "note": "p", "confidence": 0.9}]
         self.assertFalse(cb.debate_needs_redispatch(b1))  # converged -> no
         b2 = dict(base)
@@ -151,16 +151,16 @@ class SensitiveOutlineTests(unittest.TestCase):
             prompts: list[str] = []
 
             class FakeWeb:
-                name = "web_relay"
+                name = "challenger"
 
                 def run_turn(self, prompt, *, actor="", packet=None):
                     prompts.append(prompt)
                     if len(prompts) == 1:
                         return DebateTurnResult(
                             ok=True,
-                            provider="web_relay",
+                            provider="native_flash",
                             turn=_turn(
-                                "web_relay",
+                                "challenger",
                                 "need_context",
                                 plan_hash="",
                                 summary="NEEDS_CONTEXT: src/frostbyte/state_store.py:1-10\nNEEDS_CONTEXT: src/frostbyte/app.py:1-5",
@@ -170,9 +170,9 @@ class SensitiveOutlineTests(unittest.TestCase):
                         )
                     return DebateTurnResult(
                         ok=True,
-                        provider="web_relay",
+                        provider="native_flash",
                         turn=_turn(
-                            "web_relay",
+                            "challenger",
                             "propose",
                             plan_hash="p1",
                             summary="plan",
@@ -192,9 +192,9 @@ class SensitiveOutlineTests(unittest.TestCase):
             )
             debate_engine.step_debate(
                 sid,
-                providers={"web_relay": FakeWeb()},
+                providers={"challenger": FakeWeb()},
                 config=debate_engine.DebateConfig(),
-                actor="web_relay",
+                actor="challenger",
                 base_dir=cdir,
             )
             self.assertTrue(len(prompts) >= 2, "hop lanjutan harus terjadi")

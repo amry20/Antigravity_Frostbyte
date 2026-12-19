@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import __version__, collab_blackboard, relay_health, smart_router, web_relay_cdp, web_relay_client, web_relay_store
+from . import __version__, collab_blackboard, smart_router
 from .codex_chain_compactor import CHAIN_STATE_FILENAME as CODEX_CHAIN_STATE_FILENAME
 from .config import Config
 from .context_store import ContextStore
@@ -1006,7 +1006,7 @@ def collect_metrics(
                     "cache_hit_pct": round((m_cached / m_prompt) * 100.0, 1) if m_prompt > 0 else 0.0,
                 },
                 "shaping_config": shaping_cfg,
-                "recent": _annotate_and_merge_web_relay_turns(annotated_usage, config),
+                "recent": [dict(row) for row in reversed(annotated_usage[-40:])],
             },
         },
         "context_store": ContextStore(config.context_db_path).stats(),
@@ -1022,10 +1022,10 @@ _RECENT_COLLAB_LOCK = threading.Lock()
 _RECENT_COLLAB_DISPATCHES: dict[str, tuple[float, str]] = {}
 
 
-def _dedup_collab_dispatch(relay_id: str, purpose: str, prompt_val: str, *, diff_hash: str = "") -> str:
+def _dedup_collab_dispatch(session_key: str, purpose: str, prompt_val: str, *, diff_hash: str = "") -> str:
     """Return existing task_id if an identical collab dispatch arrived recently or was already answered."""
     key = (
-        f"{relay_id}|{purpose}|{diff_hash}|"
+        f"{session_key}|{purpose}|{diff_hash}|"
         f"{hashlib.sha256(prompt_val.encode('utf-8', errors='replace')).hexdigest()[:16]}"
     )
     now = time.monotonic()
@@ -1041,7 +1041,7 @@ def _dedup_collab_dispatch(relay_id: str, purpose: str, prompt_val: str, *, diff
 
 
 def _remember_collab_dispatch(
-    relay_id: str,
+    session_key: str,
     purpose: str,
     prompt_val: str,
     task_id: str,
@@ -1051,130 +1051,17 @@ def _remember_collab_dispatch(
     if not task_id:
         return
     key = (
-        f"{relay_id}|{purpose}|{diff_hash}|"
+        f"{session_key}|{purpose}|{diff_hash}|"
         f"{hashlib.sha256(prompt_val.encode('utf-8', errors='replace')).hexdigest()[:16]}"
     )
     with _RECENT_COLLAB_LOCK:
         _RECENT_COLLAB_DISPATCHES[key] = (time.monotonic(), task_id)
 
 
-def _web_relay_base_dir(config: Config) -> Path | None:
-    if (os.environ.get("FROSTBYTE_WEB_RELAY_DIR") or "").strip():
-        return None
-    return (Path(config.data_dir).expanduser().resolve() / "web_relay").resolve()
-
-
 def _collab_base_dir(config: Config) -> Path | None:
     if (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip():
         return None
     return (Path(config.data_dir).expanduser().resolve() / "collab").resolve()
-
-
-def _annotate_and_merge_web_relay_turns(
-    annotated_usage: list[dict[str, Any]],
-    config: Config,
-    *,
-    limit: int = 50,
-) -> list[dict[str, Any]]:
-    recent_usage = [dict(row) for row in reversed(annotated_usage[-40:])]
-    rdir = _web_relay_base_dir(config)
-    auto_logs = web_relay_store.list_auto_route_logs(limit=60, base_dir=rdir)
-    tasks = web_relay_store.list_tasks(limit=40, base_dir=rdir)
-
-    routed_logs: list[tuple[float, dict[str, Any]]] = []
-    for lg in auto_logs:
-        if not isinstance(lg, dict):
-            continue
-        route_val = str(lg.get("route") or "")
-        if route_val not in ("web_relay", "web_relay_active") or not lg.get("injected"):
-            continue
-        lts = _parse_iso_ts(lg.get("ts"))
-        if lts is not None:
-            routed_logs.append((lts, lg))
-
-    if routed_logs and recent_usage:
-        usage_chron = [
-            (_parse_iso_ts(row.get("ts")) or 0.0, row)
-            for row in reversed(recent_usage)
-            if not row.get("is_helper") and not row.get("is_web_relay")
-        ]
-        used_indices: set[int] = set()
-        for lts, lg in reversed(routed_logs):
-            for idx, (uts, row) in enumerate(usage_chron):
-                if idx in used_indices:
-                    continue
-                win_max = max(30.0, (float(row.get("elapsed_ms") or 0) / 1000.0) + 15.0)
-                if 0.0 <= (uts - lts) <= win_max:
-                    used_indices.add(idx)
-                    row["web_relay_routed"] = True
-                    row["web_relay_model"] = str(lg.get("model") or "auto")
-                    row["auto_route_reason"] = str(lg.get("reason") or "")
-                    break
-
-    if not tasks:
-        return recent_usage
-
-    wr_rows: list[dict[str, Any]] = []
-    for t in tasks:
-        if not isinstance(t, dict):
-            continue
-        ts = str(t.get("updated_at") or t.get("created_at") or "")
-        created_ts = _parse_iso_ts(t.get("created_at") or ts) or 0.0
-        matched_log: dict[str, Any] | None = None
-        for lts, lg in routed_logs:
-            if -5.0 <= (created_ts - lts) <= 90.0:
-                matched_log = lg
-                break
-        req_model = str(t.get("model") or "auto").strip() or "auto"
-        disp_model = web_relay_client.normalize_mode_display(str(t.get("model_display") or "").strip(), req_model)
-        effort = str(t.get("effort") or "").strip()
-        prompt_txt = str(t.get("prompt") or "")
-        out_txt = str(t.get("display_text") or t.get("text") or "")
-        wr_status = str(t.get("status") or "").strip()
-        raw_http = str(t.get("http_status") or "").strip()
-        http_num = int(raw_http) if raw_http.isdigit() else 0
-        if wr_status in ("completed", "requires_input"):
-            wr_status_code: int | None = http_num if 200 <= http_num < 600 else 200
-        elif wr_status in ("running", "pending", "queued", ""):
-            wr_status_code = None
-        else:
-            wr_status_code = http_num if http_num >= 400 else 0
-        wr_rows.append(
-            {
-                "ts": ts,
-                "provider": "web_relay",
-                "is_web_relay": True,
-                "is_helper": False,
-                "turn_kind": "web_relay",
-                "web_relay_status": wr_status,
-                "web_relay_task_id": str(t.get("task_id") or ""),
-                "web_relay_relay_id": str(t.get("relay_id") or ""),
-                "web_relay_requested_model": req_model,
-                "web_relay_effort": effort,
-                "auto_routed": matched_log is not None,
-                "auto_route_reason": str((matched_log or {}).get("reason") or ""),
-                "model": disp_model or req_model,
-                "status_code": wr_status_code,
-                "error": None,
-                "mitm_rewritten": False,
-                "tail_rewritten": False,
-                "cache_drop_reason": None,
-                "prompt_tokens": 0,
-                "cached_tokens": 0,
-                "uncached_tokens": 0,
-                "candidates_tokens": 0,
-                "thoughts_tokens": 0,
-                "output_tokens": 0,
-                "prompt_chars": len(prompt_txt),
-                "output_chars": len(out_txt),
-                "elapsed_ms": int(round(float(t.get("elapsed") or 0.0) * 1000.0)),
-                "prompt_preview": " ".join(prompt_txt.split())[:120],
-            }
-        )
-
-    combined = recent_usage + wr_rows
-    combined.sort(key=lambda r: _parse_iso_ts(r.get("ts")) or 0.0, reverse=True)
-    return combined[:limit]
 
 
 def _ts_epoch(val: Any) -> float:
@@ -1191,269 +1078,14 @@ def _ts_epoch(val: Any) -> float:
     return 0.0
 
 
-def _collect_web_relay_group_chat(rdir: Path, cdir: Path, *, limit: int = 15) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-
-    # 1. Web Relay responses (and their triggering prompts) from task store
-    try:
-        tasks = web_relay_store.list_tasks(limit=40, base_dir=rdir)
-    except Exception:
-        tasks = []
-    for t in tasks:
-        if not isinstance(t, dict):
-            continue
-        tid = str(t.get("task_id") or "")
-        status = str(t.get("status") or "unknown")
-        model = str(t.get("model") or "auto")
-        effort = str(t.get("effort") or "")
-        model_disp = str(t.get("model_display") or "")
-        relay_id = str(t.get("relay_id") or "")
-        purpose = "collab_relay" if t.get("collab_managed") else (relay_id or "web_relay")
-        raw_prompt = str(t.get("prompt") or "").strip()
-        prompt_prev = raw_prompt[:240] + ("..." if len(raw_prompt) > 240 else "")
-        body = str(t.get("display_text") or t.get("text") or "").strip()
-        if not body:
-            err = str(t.get("error") or "").strip()
-            if err:
-                body = f"[Error] {err}"
-            elif status == "running":
-                body = "Waiting for Gemini Web Relay response..."
-            else:
-                body = f"(status: {status})"
-        if len(body) > 4000:
-            body = body[:4000] + "\n... [truncated]"
-        ts_str = str(t.get("updated_at") or t.get("created_at") or "")
-        # Prefer the exact wire model string (includes resolved @think=N) so the panel shows
-        # the ACTUAL reasoning depth FrostByte requested, not just the alias tier.
-        sent_model = str(t.get("sent_model") or "").strip()
-        badge_model = (
-            (f"{sent_model} · {effort}" if (sent_model and effort) else sent_model)
-            or model_disp
-            or (f"{model} · {effort}" if effort else model)
-        )
-        messages.append({
-            "id": f"task:{tid}",
-            "ts": _ts_epoch(ts_str),
-            "ts_iso": ts_str,
-            "sender_role": "web_relay",
-            "sender_label": "Web Relay · Gemini",
-            "model_tag": badge_model,
-            "purpose": purpose,
-            "status": status,
-            "session_id": str(t.get("conversation_id") or tid),
-            "prompt_preview": prompt_prev,
-            "body": body,
-        })
-
-    # 2. Helper LLM routing decisions (auto_route.jsonl)
-    try:
-        route_logs = web_relay_store.list_auto_route_logs(limit=30, base_dir=rdir)
-    except Exception:
-        route_logs = []
-    for idx, ev in enumerate(route_logs):
-        if not isinstance(ev, dict):
-            continue
-        ts_str = str(ev.get("ts") or "")
-        route = str(ev.get("route") or "local")
-        reason = str(ev.get("reason") or "").strip()
-        src = str(ev.get("router_model") or ev.get("source") or "helper_llm")
-        helper_err = str(ev.get("helper_error") or "").strip()
-        body_parts = [f"Route -> {route}"]
-        if reason:
-            body_parts.append(f"Reason: {reason}")
-        if helper_err:
-            body_parts.append(f"Helper error: {helper_err}")
-        messages.append({
-            "id": f"route:{ts_str}:{idx}",
-            "ts": _ts_epoch(ts_str),
-            "ts_iso": ts_str,
-            "sender_role": "helper_llm",
-            "sender_label": f"Helper LLM ({src})",
-            "model_tag": str(ev.get("model") or ""),
-            "purpose": "auto_route",
-            "status": "routed" if route in ("web_relay", "forced_relay") else "local",
-            "session_id": str(ev.get("fb_sid") or ev.get("session_id") or ""),
-            "prompt_preview": str(ev.get("prompt_preview") or "")[:200],
-            "body": " | ".join(body_parts),
-        })
-
-    # 3. Other engineers & Stage-2 gate from Shared Blackboard
-    try:
-        boards = collab_blackboard.list_blackboards(limit=20, base_dir=cdir)
-    except Exception:
-        boards = []
-    for b in boards:
-        if not isinstance(b, dict):
-            continue
-        sid = str(b.get("session_key") or "")
-        ts_iso = str(b.get("updated_at_iso") or b.get("updated_at") or "")
-        base_ts = _ts_epoch(ts_iso)
-        goal = str(b.get("goal_summary") or "").strip()
-        if goal:
-            goal_ts_iso = str(b.get("created_at_iso") or ts_iso)
-            goal_ts = _ts_epoch(goal_ts_iso)
-            mod_files = [str(f) for f in (b.get("modified_files") or []) if f]
-            suffix = f"\nModified: {', '.join(mod_files[:8])}" if mod_files else ""
-            messages.append({
-                "id": f"bb_goal:{sid}",
-                "ts": max(0.0, goal_ts - 0.02),
-                "ts_iso": goal_ts_iso,
-                "sender_role": "main_engineer",
-                "sender_label": "Main IDE Engineer",
-                "model_tag": "Executor",
-                "purpose": "task_goal",
-                "status": "info",
-                "session_id": sid,
-                "prompt_preview": "",
-                "body": goal[:1200] + suffix,
-            })
-        test_ev = b.get("last_test_summary")
-        if isinstance(test_ev, dict) and test_ev.get("command"):
-            verified = bool(test_ev.get("verified"))
-            exit_code = test_ev.get("exit_code")
-            cmd = str(test_ev.get("command") or "")
-            summary = str(test_ev.get("summary") or "").strip()
-            ev_ts = str(test_ev.get("updated_at_iso") or test_ev.get("ts") or ts_iso)
-            ev_epoch = _ts_epoch(ev_ts) if ev_ts else max(0.0, base_ts - 0.01)
-            messages.append({
-                "id": f"bb_test:{sid}:{ev_ts}",
-                "ts": ev_epoch,
-                "ts_iso": ev_ts,
-                "sender_role": "main_engineer",
-                "sender_label": "Main IDE Engineer",
-                "model_tag": "Test Runner",
-                "purpose": "test_evidence",
-                "status": "verified" if verified else "failed",
-                "session_id": sid,
-                "prompt_preview": "",
-                "body": f"$ {cmd} -> exit={exit_code} ({'VERIFIED' if verified else 'FAILED'})\n{summary}".strip(),
-            })
-        consensus = str(b.get("consensus") or "").strip()
-        verdict = str(b.get("last_review_verdict") or "").strip()
-        if consensus in ("approved", "fix_needed") or verdict:
-            gate_ts_iso = str(b.get("review_updated_at_iso") or ts_iso)
-            messages.append({
-                "id": f"bb_gate:{sid}",
-                "ts": _ts_epoch(gate_ts_iso),
-                "ts_iso": gate_ts_iso,
-                "sender_role": "orchestrator",
-                "sender_label": "Stage-2 Consensus Gate",
-                "model_tag": consensus or "pending",
-                "purpose": "consensus",
-                "status": consensus or "info",
-                "session_id": sid,
-                "prompt_preview": "",
-                "body": verdict or f"Consensus: {consensus}",
-            })
-
-    messages.sort(key=lambda m: (float(m.get("ts") or 0.0), str(m.get("id") or "")), reverse=True)
-    return messages[:max(1, int(limit))]
-
-
-def _collect_web_relay_status(config: Config) -> dict[str, Any]:
-    rdir = _web_relay_base_dir(config)
-    active_acct_id = web_relay_store.get_active_account_id(base_dir=rdir)
-    accounts = web_relay_store.list_accounts(base_dir=rdir)
-    state = web_relay_store.load_state(base_dir=rdir, account_id=active_acct_id)
-    cookie_str = web_relay_store.load_cookie(base_dir=rdir, account_id=active_acct_id)
-    usage = web_relay_store.summarize_account_usage(state)
-    usage_totals = {
-        "accounts_count": len(accounts),
-        "logged_in_accounts": sum(1 for a in accounts if a.get("logged_in")),
-        "total_requests": sum(int((a.get("usage") or {}).get("total_requests") or 0) for a in accounts),
-        "pro_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("pro") or {}).get("requests") or 0) for a in accounts),
-        "fast_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("fast") or {}).get("requests") or 0) for a in accounts),
-        "auto_requests": sum(int((((a.get("usage") or {}).get("by_model") or {}).get("auto") or {}).get("requests") or 0) for a in accounts),
-        "est_total_tokens": sum(int((a.get("usage") or {}).get("est_total_tokens") or 0) for a in accounts),
-        "rate_limited_accounts": sum(1 for a in accounts if a.get("quota_status") == "rate_limited"),
-    }
-    health = (
-        web_relay_client.check_cookie_health(web_relay_client.cookie_to_dict(cookie_str))
-        if cookie_str
-        else {
-            "has_1psid": False,
-            "has_1psidts": False,
-            "has_sid": False,
-            "cookie_count": 0,
-            "healthy": False,
-        }
-    )
-    best_model, best_effort = web_relay_client.pick_best_account_model(state)
-    models = state.get("available_models") or []
-    relays_raw = web_relay_store.list_relays(base_dir=rdir)
-    relays = [
-        {
-            "relay_id": str(r.get("relay_id") or ""),
-            "relay_enabled": bool(r.get("relay_enabled")),
-            "subagent_id": str(r.get("subagent_id") or ""),
-            "model": str(r.get("model") or ""),
-            "effort": str(r.get("effort") or ""),
-            "updated_at": str(r.get("updated_at") or ""),
-        }
-        for r in relays_raw[:20]
-    ]
-    cdir = _collab_base_dir(config)
-    policy = smart_router.normalize_route_policy(
-        state.get("auto_route_policy"),
-        auto_route_enabled=state.get("auto_route"),
-    )
-    return {
-        "ok": True,
-        "active_account_id": active_acct_id,
-        "accounts": accounts,
-        "usage": usage,
-        "usage_totals": usage_totals,
-        "logged_in": bool(state.get("logged_in")),
-        "has_cookie": bool(cookie_str),
-        "account_email": str(state.get("account_email") or ""),
-        "account_locale": str(state.get("account_locale") or ""),
-        "authuser": str(state.get("authuser") or "0"),
-        "synced_at": str(state.get("synced_at") or ""),
-        "last_error": str(state.get("last_error") or ""),
-        "cookie_health": state.get("cookie_health") if (state.get("logged_in") and isinstance(state.get("cookie_health"), dict)) else health,
-        "recommended": {"model": best_model, "effort": best_effort},
-        "auto_route": bool(state.get("auto_route")),
-        "auto_route_policy": policy,
-        "auto_route_model": str(state.get("auto_route_model") or "auto"),
-        "min_web_model": str(state.get("min_web_model") or ""),
-        "max_web_model": str(state.get("max_web_model") or ""),
-        "min_web_effort": str(state.get("min_web_effort") or ""),
-        "max_web_effort": str(state.get("max_web_effort") or ""),
-        "auto_route_log_path": str(web_relay_store.auto_route_log_path(rdir)),
-        "auto_route_logs": web_relay_store.list_auto_route_logs(limit=30, base_dir=rdir),
-        "collab": collab_blackboard.summarize_collab_stats(base_dir=cdir),
-        "models": models,
-        "relays": relays,
-        "group_chat": _collect_web_relay_group_chat(rdir, cdir),
-        "browser_login": web_relay_cdp.get_browser_login_status(),
-        "relay_transport": web_relay_client._relay_transport_mode(),
-        "sidecar": {
-            "enabled": web_relay_client._relay_transport_mode() == "sidecar",
-            "url": str(state.get("sidecar_url") or ""),
-            "port": int(state.get("sidecar_port") or 0),
-            "default_model": str(state.get("sidecar_default_model") or ""),
-        },
-        "relay_health": relay_health.get_relay_health_status(
-            relay_dir=rdir,
-            collab_dir=cdir,
-            data_dir=config.data_dir,
-        ),
-    }
-
-
 def _collect_office_state(
     config: Config,
     *,
     mitm_dir: Path | None = None,
     mitm_port: int = 8082,
 ) -> dict[str, Any]:
-    rdir = _web_relay_base_dir(config)
     cdir = _collab_base_dir(config)
     m_dir = mitm_dir or (config.data_dir / "mitm")
-    active_acct_id = web_relay_store.get_active_account_id(base_dir=rdir)
-    state = web_relay_store.load_state(base_dir=rdir, account_id=active_acct_id)
-    tasks = web_relay_store.list_tasks(limit=20, base_dir=rdir)
-    route_logs = web_relay_store.list_auto_route_logs(limit=20, base_dir=rdir)
     boards = collab_blackboard.list_blackboards(limit=10, base_dir=cdir)
 
     # Read recent MITM usage turns (fast tail read — zero static fallback values)
@@ -1555,77 +1187,70 @@ def _collect_office_state(
     else:
         main_bubble = "Standby · Relaxing"
 
-    # 2. Helper LLM (real auto-route + helper turn telemetry)
-    latest_route = route_logs[0] if route_logs else {}
-    route_ts_iso = str(latest_route.get("ts") or "")
-    route_epoch = _ts_epoch(route_ts_iso) if route_ts_iso else 0.0
-    route_age = max(0.0, now - route_epoch) if route_epoch else 9999.0
-    route_fresh = bool(route_epoch >= boot_ts and route_age <= 10.0)
-    route_val = str(latest_route.get("route") or "local")
-    route_target = "web_relay" if route_val in ("web_relay", "forced_relay") else "main_ide"
+    # 2. Helper LLM (real helper-turn telemetry from MITM usage)
     needs_ctx = str(latest_board.get("needs_context") or "").strip()
-    helper_model = str(
-        latest_route.get("model")
-        or latest_helper_turn.get("model")
-        or state.get("auto_route_model")
-        or ""
-    )
-    helper_policy = smart_router.normalize_route_policy(
-        state.get("auto_route_policy"),
-        auto_route_enabled=state.get("auto_route"),
-    )
+    helper_model = str(latest_helper_turn.get("model") or "")
     helper_elapsed_ms = int(latest_helper_turn.get("elapsed_ms") or 0)
-    if route_fresh:
+    helper_ts_iso = str(latest_helper_turn.get("ts") or "")
+    helper_epoch = _ts_epoch(helper_ts_iso) if helper_ts_iso else 0.0
+    helper_age = max(0.0, now - helper_epoch) if helper_epoch else 9999.0
+    helper_fresh = bool(helper_epoch >= boot_ts and helper_age <= 10.0)
+    if helper_fresh:
         helper_state = "routing"
     elif needs_ctx and board_fresh:
         helper_state = "fetching_file"
     else:
         helper_state = "idle"
 
-    if helper_state == "routing" and latest_route:
-        helper_bubble = f"Route -> {route_val} ({latest_route.get('reason') or 'auto'})"
+    if helper_state == "routing":
+        helper_bubble = f"Helper turn ({helper_model or 'flash-lite'})"
     elif helper_state == "fetching_file":
         helper_bubble = f"Reading {needs_ctx[:60]}"
     else:
         helper_bubble = "Standby · Ready"
 
-    # 3. Web Relay (real login, account, quota, task telemetry)
-    logged_in = web_relay_client.relay_ready_for_dispatch(state, rdir)
-    running_tasks = [t for t in tasks if isinstance(t, dict) and t.get("status") == "running"]
-    latest_task = running_tasks[0] if running_tasks else (tasks[0] if tasks else {})
-    task_ts_iso = str(latest_task.get("updated_at") or latest_task.get("created_at") or "")
-    task_epoch = _ts_epoch(task_ts_iso) if task_ts_iso else 0.0
-    task_age = max(0.0, now - task_epoch) if task_epoch else 9999.0
-    task_fresh = bool(task_epoch >= boot_ts and task_age <= 16.0)
-    consensus = str(latest_board.get("consensus") or "")
-    if not logged_in and not running_tasks:
-        wr_state = "disconnected"
-    elif running_tasks:
-        wr_state = "reviewing"
-    elif task_fresh and latest_task.get("status") == "completed":
-        wr_state = "verdict_sent"
-    else:
-        wr_state = "standby"
+    # 3. Challenger / Senior Reviewer (native gemini-3-flash debate; the
+    # web-relay transport is gone, so state comes from the blackboard:
+    # a running collab job means it is reviewing, a fresh consensus means
+    # its verdict packet has been handed to Main, otherwise it stands by).
+    try:
+        from .debate_providers import debate_flash_model
 
-    wr_usage = web_relay_store.summarize_account_usage(state)
-    wr_model = str(latest_task.get("model") or state.get("min_web_model") or "")
-    wr_effort = str(latest_task.get("effort") or state.get("min_web_effort") or "")
-    wr_purpose = str(latest_task.get("relay_id") or ("collab" if latest_task.get("collab_managed") else "web_relay"))
-    if wr_state == "reviewing":
-        wr_bubble = f"Reviewing ({wr_model or 'auto'} · {wr_effort or 'default'})..."
-    elif wr_state == "verdict_sent" and latest_task.get("display_text"):
-        wr_bubble = str(latest_task.get("display_text") or "").strip().splitlines()[0][:90]
-    elif wr_state == "standby":
-        wr_bubble = f"Standby · {wr_usage.get('total_requests', 0)} reqs" if wr_usage.get("total_requests") else "Standby · Logged in"
+        challenger_model = debate_flash_model()
+    except Exception:
+        challenger_model = "gemini-3-flash"
+    pending_job = latest_board.get("pending_collab_job") if isinstance(latest_board.get("pending_collab_job"), dict) else {}
+    debate_status = str(latest_board.get("debate_status") or "").strip().lower()
+    consensus = str(latest_board.get("plan_consensus") or latest_board.get("consensus") or "").strip().lower()
+    reviewer_summary = str(latest_board.get("reviewer_summary") or "").strip()
+    challenger_stance = ""
+    _stances = latest_board.get("debate_actor_stance")
+    if isinstance(_stances, dict):
+        challenger_stance = str(_stances.get("challenger") or "").strip().lower()
+    job_running = str(pending_job.get("status") or "").strip().lower() == "running"
+    board_recent = bool(board_epoch >= boot_ts and board_age <= 240.0)
+    if job_running and board_recent:
+        challenger_state = "reviewing"
+        challenger_loc = "review_room"
+        _purpose = str(pending_job.get("purpose") or "debate").strip()
+        challenger_bubble = f"Reviewing ({_purpose}) · {challenger_model}"
+    elif board_recent and board_age <= 60.0 and (
+        consensus in ("approved", "rejected") or debate_status in ("converged", "waiting_main")
+    ):
+        challenger_state = "verdict_sent"
+        challenger_loc = "handover_counter"
+        challenger_bubble = reviewer_summary[:120] or f"Verdict sent · {consensus or debate_status}"
     else:
-        wr_bubble = "Disconnected"
+        challenger_state = "standby"
+        challenger_loc = "rest_room"
+        challenger_bubble = "Standby · Ready"
 
     # 4. Spatial Zones & Active Handover Choreography
     if main_state == "reporting":
         main_loc = "boss_room"
     elif main_state in ("coding", "testing", "verified_ok", "error_check"):
         main_loc = "workshop"
-    elif wr_state == "verdict_sent" or (helper_state == "routing" and route_target == "main_ide"):
+    elif helper_state == "routing":
         main_loc = "handover_counter"
     else:
         main_loc = "rest_room"
@@ -1633,21 +1258,12 @@ def _collect_office_state(
     if helper_state == "fetching_file":
         helper_loc = "file_cabinet"
     elif helper_state == "routing":
-        helper_loc = "review_room" if route_target == "web_relay" else "handover_counter"
+        helper_loc = "handover_counter"
     else:
         helper_loc = "rest_room"
 
-    if wr_state == "disconnected":
-        wr_loc = "review_room"
-    elif wr_state == "verdict_sent":
-        wr_loc = "boss_room" if (task_age > 6.0 and consensus == "approved") else "handover_counter"
-    elif wr_state == "reviewing":
-        wr_loc = "review_room"
-    else:
-        wr_loc = "rest_room"
-
-    boss_receiving = (main_loc == "boss_room" or wr_loc == "boss_room")
-    boss_active = bool(board_fresh or route_fresh or (main_turn_fresh and main_turn_age <= 6.0))
+    boss_receiving = main_loc == "boss_room"
+    boss_active = bool(board_fresh or helper_fresh or (main_turn_fresh and main_turn_age <= 6.0))
     boss_prompt = str(latest_board.get("last_user_prompt") or "").strip()
     if boss_receiving:
         boss_state = "reviewing_report"
@@ -1659,38 +1275,37 @@ def _collect_office_state(
         boss_state = "idle"
         boss_bubble = "Standby · Boss Office"
 
-    if helper_state == "routing":
+    if challenger_state == "verdict_sent" and not boss_receiving:
+        active_handover = {
+            "active": True,
+            "from": "challenger",
+            "to": "main_ide",
+            "kind": "verdict",
+            "label": "Challenger verdict -> main_ide",
+        }
+    elif helper_state == "routing":
         active_handover = {
             "active": True,
             "from": "helper",
-            "to": route_target,
+            "to": "main_ide",
             "kind": "prompt_dispatch",
-            "label": f"Handover -> {route_target}",
+            "label": "Handover -> main_ide",
         }
     elif helper_state == "fetching_file":
         active_handover = {
             "active": True,
             "from": "helper",
-            "to": "web_relay",
+            "to": "main_ide",
             "kind": "context_slice",
             "label": f"Searching Cabinet: {needs_ctx[:36]}",
         }
     elif boss_receiving:
-        presenter = "main_ide" if main_loc == "boss_room" else "web_relay"
         active_handover = {
             "active": True,
-            "from": presenter,
+            "from": "main_ide",
             "to": "boss",
             "kind": "report_presentation",
             "label": "Presenting Result -> Boss",
-        }
-    elif wr_state == "verdict_sent":
-        active_handover = {
-            "active": True,
-            "from": "web_relay",
-            "to": "main_ide",
-            "kind": "lgtm_signoff" if consensus == "approved" else "fix_plan",
-            "label": "LGTM Sign-off" if consensus == "approved" else "FIX_PLAN Handover",
         }
     else:
         active_handover = {"active": False, "from": "", "to": "", "kind": "", "label": ""}
@@ -1717,14 +1332,16 @@ def _collect_office_state(
         main_turn_ts if main_turn_ts >= boot_ts else 0.0,
     )
     helper_last_ep = max(
-        route_epoch if route_epoch >= boot_ts else 0.0,
+        helper_epoch if helper_epoch >= boot_ts else 0.0,
         board_epoch if (board_epoch >= boot_ts and needs_ctx) else 0.0,
     )
-    wr_last_ep = task_epoch if task_epoch >= boot_ts else 0.0
 
     main_idle_s, main_rest_act = _idle_meta(main_last_ep, 0.0) if main_loc == "rest_room" else (0.0, "active")
     helper_idle_s, helper_rest_act = _idle_meta(helper_last_ep, 20.0) if helper_loc == "rest_room" else (0.0, "active")
-    wr_idle_s, wr_rest_act = _idle_meta(wr_last_ep, 38.0) if (wr_loc == "rest_room" and wr_state == "standby") else (0.0, "active")
+    challenger_last_ep = board_epoch if board_epoch >= boot_ts else 0.0
+    challenger_idle_s, challenger_rest_act = (
+        _idle_meta(challenger_last_ep, 40.0) if challenger_loc == "rest_room" else (0.0, "active")
+    )
 
     _rest_labels = {
         "desk_check": "Standby · Desk Check",
@@ -1735,8 +1352,8 @@ def _collect_office_state(
         main_bubble = _rest_labels[main_rest_act]
     if helper_loc == "rest_room" and helper_rest_act in _rest_labels:
         helper_bubble = _rest_labels[helper_rest_act]
-    if wr_loc == "rest_room" and wr_rest_act in _rest_labels:
-        wr_bubble = _rest_labels[wr_rest_act]
+    if challenger_loc == "rest_room" and challenger_rest_act in _rest_labels:
+        challenger_bubble = _rest_labels[challenger_rest_act]
 
     return {
         "ok": True,
@@ -1749,7 +1366,7 @@ def _collect_office_state(
                 "bubble": boss_bubble,
                 "session_count": len(boards),
                 "prompt_age_s": round(board_age, 1) if board_epoch > 0 else None,
-                "updated_at": board_ts_iso or route_ts_iso,
+                "updated_at": board_ts_iso or helper_ts_iso,
             },
             "main_ide": {
                 "state": main_state,
@@ -1777,44 +1394,42 @@ def _collect_office_state(
                 "idle_seconds": helper_idle_s,
                 "bubble": helper_bubble,
                 "model": helper_model,
-                "route_policy": helper_policy,
-                "routes_count": len(route_logs),
                 "elapsed_ms": helper_elapsed_ms,
-                "target": route_target,
+                "target": "main_ide",
                 "context_file": needs_ctx[:120],
-                "updated_at": route_ts_iso,
+                "updated_at": helper_ts_iso,
             },
-            "web_relay": {
-                "state": wr_state,
-                "location": wr_loc,
-                "rest_activity": wr_rest_act,
-                "idle_seconds": wr_idle_s,
-                "logged_in": logged_in,
-                "account_id": active_acct_id,
-                "model": wr_model,
-                "effort": wr_effort,
-                "purpose": wr_purpose,
+            "challenger": {
+                "state": challenger_state,
+                "location": challenger_loc,
+                "rest_activity": challenger_rest_act,
+                "idle_seconds": challenger_idle_s,
+                "bubble": challenger_bubble,
+                "model": challenger_model,
                 "consensus": consensus,
-                "usage": wr_usage,
-                "bubble": wr_bubble,
-                "updated_at": task_ts_iso,
+                "debate_status": debate_status,
+                "stance": challenger_stance,
+                "target": "main_ide",
+                "updated_at": board_ts_iso,
             },
         },
         "telemetry": {
             "proxy_port": int(mitm_port),
             "proxy_online": proxy_online,
             "requests_recent": len(usage_tail),
-            "running_tasks": len(running_tasks),
-            "total_tasks": len(tasks),
             "boards_count": len(boards),
-            "routes_count": len(route_logs),
             "tokens_last": main_tokens,
             "cache_ratio": main_cache_ratio,
         },
         "active_handover": active_handover,
         "active_links": [
-            {"from": "helper", "to": route_target, "kind": "route", "active": route_fresh},
-            {"from": "web_relay", "to": "main_ide", "kind": "verdict", "active": wr_state in ("reviewing", "verdict_sent")},
+            {"from": "helper", "to": "main_ide", "kind": "route", "active": helper_fresh},
+            {
+                "from": "challenger",
+                "to": "main_ide",
+                "kind": "verdict",
+                "active": challenger_state in ("reviewing", "verdict_sent"),
+            },
         ],
     }
 
@@ -1884,9 +1499,6 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 payload = collect_metrics(config, mitm_dir=m_dir, mitm_port=mitm_port)
                 _maybe_schedule_quota_refresh(payload)
                 self._send_json(HTTPStatus.OK, payload)
-                return
-            if path == "/api/web-relay":
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
                 return
             if path == "/api/office-state":
                 self._send_json(HTTPStatus.OK, _collect_office_state(config, mitm_dir=m_dir, mitm_port=mitm_port))
@@ -1973,198 +1585,6 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 else:
                     self._send_json(HTTPStatus.BAD_GATEWAY, res)
                 return
-            if path == "/api/web-relay/accounts/select":
-                body = self._read_json_body(max_bytes=16384)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                acct_id = str(body.get("account_id") or "").strip()
-                try:
-                    web_relay_store.set_active_account(acct_id, base_dir=rdir)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/accounts/add":
-                body = self._read_json_body(max_bytes=16384)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                acct_id = str(body.get("account_id") or "").strip()
-                label = str(body.get("label") or "").strip()
-                authuser = str(body.get("authuser") or "0").strip() or "0"
-                activate = bool(body.get("activate", True))
-                try:
-                    web_relay_store.create_or_update_account(
-                        acct_id,
-                        label=label,
-                        authuser=authuser,
-                        activate=activate,
-                        base_dir=rdir,
-                    )
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/accounts/delete":
-                body = self._read_json_body(max_bytes=16384)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                acct_id = str(body.get("account_id") or "").strip()
-                try:
-                    web_relay_store.delete_account(acct_id, base_dir=rdir)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/browser-login":
-                body = self._read_json_body(max_bytes=16384)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                authuser = str(body.get("authuser") or "0").strip() or "0"
-                raw_acct = str(body.get("account_id") or "").strip()
-                try:
-                    active_acct = web_relay_store.get_active_account_id(base_dir=rdir)
-                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else active_acct
-                    cdp_kw: dict[str, Any] = {"authuser": authuser, "base_dir": rdir}
-                    if raw_acct and acct_id != active_acct:
-                        cdp_kw["account_id"] = acct_id
-                    web_relay_cdp.start_browser_login(**cdp_kw)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                except FileNotFoundError as exc:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
-                    return
-                except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/browser-cancel":
-                web_relay_cdp.cancel_browser_login()
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/login":
-                body = self._read_json_body(max_bytes=262144)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                raw_cookie = str(body.get("cookie") or "").strip()
-                authuser = str(body.get("authuser") or "0").strip() or "0"
-                verify = bool(body.get("verify", True))
-                raw_acct = str(body.get("account_id") or "").strip()
-                try:
-                    active_acct = web_relay_store.get_active_account_id(base_dir=rdir)
-                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else active_acct
-                    if raw_cookie:
-                        parsed = web_relay_client.parse_cookie_input(raw_cookie)
-                        web_relay_store.save_cookie(parsed, base_dir=rdir, account_id=acct_id)
-                    else:
-                        parsed = web_relay_store.load_cookie(base_dir=rdir, account_id=acct_id)
-                    if not parsed:
-                        self._send_json(
-                            HTTPStatus.BAD_REQUEST,
-                            {"ok": False, "error": "No cookie provided and no saved cookie found."},
-                        )
-                        return
-                    if verify:
-                        if raw_acct and acct_id != active_acct:
-                            web_relay_client.sync_session(parsed, authuser=authuser, account_id=acct_id, base_dir=rdir)
-                        else:
-                            web_relay_client.sync_session(parsed, authuser=authuser, base_dir=rdir)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/models/refresh":
-                body = self._read_json_body(max_bytes=16384) or {}
-                rdir = _web_relay_base_dir(config)
-                raw_acct = str(body.get("account_id") or "").strip()
-                try:
-                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else web_relay_store.get_active_account_id(base_dir=rdir)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                state = web_relay_store.load_state(base_dir=rdir, account_id=acct_id)
-                cookie_str = web_relay_store.load_cookie(base_dir=rdir, account_id=acct_id)
-                if not cookie_str:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {"ok": False, "error": "Not logged in. Sign in via browser or paste a cookie first."},
-                    )
-                    return
-                try:
-                    models = web_relay_client.fetch_available_models(
-                        cookie_str=cookie_str,
-                        bl=str(state.get("bl") or web_relay_client.DEFAULT_BL),
-                        f_sid=str(state.get("f_sid") or ""),
-                        snlm0e=str(state.get("snlm0e") or ""),
-                        rpc_prefix=web_relay_client.normalize_rpc_prefix(
-                            str(state.get("rpc_prefix") or web_relay_client.DEFAULT_RPC_PREFIX)
-                        ),
-                    )
-                    if models:
-                        web_relay_store.update_state({"available_models": models}, base_dir=rdir, account_id=acct_id)
-                except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/auto-route":
-                body = self._read_json_body(max_bytes=16384)
-                if body is None:
-                    return
-                rdir = _web_relay_base_dir(config)
-                patch: dict[str, Any] = {}
-                if "auto_route_policy" in body:
-                    raw_pol = str(body.get("auto_route_policy") or "smart").strip().lower()
-                    if raw_pol not in smart_router.VALID_ROUTE_POLICIES:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid policy: {raw_pol}"})
-                        return
-                    patch["auto_route_policy"] = raw_pol
-                    if "auto_route" not in body:
-                        patch["auto_route"] = raw_pol != "off"
-                if "auto_route" in body:
-                    en = bool(body.get("auto_route"))
-                    patch["auto_route"] = en
-                    if not en:
-                        patch["auto_route_policy"] = "off"
-                    elif patch.get("auto_route_policy") in (None, "off"):
-                        cur_st = web_relay_store.load_state(base_dir=rdir)
-                        prev_pol = str(cur_st.get("auto_route_policy") or "").strip().lower()
-                        patch["auto_route_policy"] = prev_pol if prev_pol in ("smart", "conservative", "aggressive") else "smart"
-                if "auto_route_model" in body:
-                    patch["auto_route_model"] = str(body.get("auto_route_model") or "auto").strip() or "auto"
-                allowed_models = {"", "auto", "fast", "hydrogen-thinking", "hydrogen-thinking-high", "flash-lite", "fast-dynamic", "flash-plus", "pro", "thinking", "ultra"}
-                for fld in ("min_web_model", "max_web_model"):
-                    if fld in body:
-                        val = str(body.get(fld) or "").strip().lower()
-                        if val not in allowed_models:
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid {fld}: {val}"})
-                            return
-                        patch[fld] = val
-                allowed_efforts = {"", "auto", "low", "medium", "high", "max"}
-                for fld in ("min_web_effort", "max_web_effort"):
-                    if fld in body:
-                        val = str(body.get(fld) or "").strip().lower()
-                        if val not in allowed_efforts:
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid {fld}: {val}"})
-                            return
-                        patch[fld] = val
-                if patch:
-                    web_relay_store.update_state(patch, base_dir=rdir)
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
             if path == "/api/collab/dispatch":
                 body = self._read_json_body(max_bytes=65536)
                 if body is None:
@@ -2173,24 +1593,25 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 if not prompt_val:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "prompt is required"})
                     return
-                rdir = _web_relay_base_dir(config)
                 cdir = _collab_base_dir(config)
                 job = dict(body)
-                if not job.get("relay_dir") and rdir is not None:
-                    job["relay_dir"] = str(rdir)
+                # Native debate (gemini-3-flash) / opt-in bridge-API only:
+                # never pre-create a provider task here; the collab job
+                # schedules its own turn. Drop legacy provider-routing keys
+                # a stale caller may still send.
+                for legacy_key in ("task_id", "wait_seconds"):
+                    job.pop(legacy_key, None)
                 if not job.get("collab_dir") and cdir is not None:
                     job["collab_dir"] = str(cdir)
                 if not job.get("mitm_dir"):
                     job["mitm_dir"] = str((Path(config.data_dir).expanduser().resolve() / "mitm"))
-                eff_rdir = Path(job["relay_dir"]) if job.get("relay_dir") else rdir
-                eff_relay_id = str(job.get("relay_id") or job.get("session_key") or "default")
-                if job.get("cwd") and not eff_relay_id.startswith("ws_"):
-                    eff_relay_id = smart_router.build_collab_relay_id(eff_relay_id, workspace_cwd=str(job["cwd"]))
-                job["relay_id"] = eff_relay_id
+                session_key = str(job.get("session_key") or "default")
+                job["session_key"] = session_key
                 eff_purpose = str(job.get("purpose") or "qa")
+                job["purpose"] = eff_purpose
                 if eff_purpose in ("mid_task_check", "post_fix_review"):
                     try:
-                        sess_k = collab_blackboard.validate_session_key(str(job.get("session_key") or "default"))
+                        sess_k = collab_blackboard.validate_session_key(session_key)
                         bpath, _ = collab_blackboard._board_paths(sess_k, cdir)
                         if bpath.is_file():
                             board_now = collab_blackboard.load_blackboard(sess_k, base_dir=cdir)
@@ -2211,118 +1632,19 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     except Exception:
                         pass
                 eff_diff_hash = str(job.get("diff_hash") or "").strip()
-                task_id = str(job.get("task_id") or "").strip()
-                # Pre-execution plan jobs driven by the Thinking Engineers debate
-                # engine schedule their own one-shot provider turns. Pre-creating a
-                # raw Web Relay task here would orphan it (the debate path never
-                # consumes job["task_id"]), wasting a call and stalling revision
-                # rounds. Hand the job straight to run_collab_job and report the
-                # existing `prespin_pending` marker so callers do not double-dispatch.
-                from . import debate_engine
-
-                debate_plan_job = (
-                    eff_purpose in ("plan", "hybrid_pack")
-                    and not task_id
-                    and (
-                        job.get("debate_enabled") is True
-                        or (job.get("debate_enabled") is None and debate_engine.debate_enabled())
-                    )
-                )
-                if debate_plan_job:
-                    smart_router.trigger_collab_job_thread(job)
+                dup_tid = _dedup_collab_dispatch(session_key, eff_purpose, prompt_val, diff_hash=eff_diff_hash)
+                if dup_tid:
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "task_id": "prespin_pending", "status": "running", "debate_managed": True},
+                        {"ok": True, "task_id": dup_tid, "status": "running", "deduplicated": True},
                     )
                     return
-                if not task_id:
-                    dup_tid = _dedup_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, diff_hash=eff_diff_hash)
-                    if dup_tid:
-                        existing_t = web_relay_store.load_task(dup_tid, base_dir=eff_rdir)
-                        existing_st = str(existing_t.get("status") or "") if isinstance(existing_t, dict) else ""
-                        if existing_st in ("running", "completed", "done"):
-                            self._send_json(
-                                HTTPStatus.OK,
-                                {"ok": True, "task_id": dup_tid, "status": existing_st, "deduplicated": True},
-                            )
-                            return
-                    task = web_relay_client.start_background_turn(
-                        prompt=prompt_val,
-                        model=str(job.get("model") or "auto"),
-                        effort=str(job.get("effort") or "auto"),
-                        relay_id=eff_relay_id,
-                        timeout=max(20, min(600, int(job.get("timeout") or (240 if str(job.get("model") or "").strip().lower() == "pro" else 120)))),
-                        collab_managed=True,
-                        base_dir=eff_rdir,
-                        purpose=eff_purpose,
-                    )
-                    task_id = str(task.get("task_id") or "")
-                    job["task_id"] = task_id
-                    _remember_collab_dispatch(eff_relay_id, eff_purpose, prompt_val, task_id, diff_hash=eff_diff_hash)
                 smart_router.trigger_collab_job_thread(job)
-                resp_payload: dict[str, Any] = {"ok": True, "task_id": task_id, "status": "running"}
-                try:
-                    wait_s = min(4.5, max(0.0, float(body.get("wait_seconds") or 0.0)))
-                except (TypeError, ValueError):
-                    wait_s = 0.0
-                if wait_s > 0.0 and task_id:
-                    done = web_relay_client.wait_for_task(task_id, wait_seconds=wait_s, base_dir=eff_rdir)
-                    if isinstance(done, dict):
-                        st_val = str(done.get("status") or "running")
-                        ans = str(done.get("display_text") or done.get("text") or "").strip()
-                        if st_val == "completed" and ans and smart_router._NEEDS_CONTEXT_REPLY_RE.search(ans):
-                            resp_payload["status"] = "running"
-                        else:
-                            resp_payload["status"] = st_val
-                            if st_val == "completed" and ans:
-                                resp_payload["text"] = ans[:16000]
-                                resp_payload["model_display"] = web_relay_client.normalize_mode_display(
-                                    str(done.get("model_display") or done.get("model") or "")
-                                )
-                            eff_cdir = Path(job["collab_dir"]) if job.get("collab_dir") else cdir
-                            sess_k = str(job.get("session_key") or "").strip()
-                            if sess_k and (
-                                st_val in ("failed", "error", "cancelled", "timed_out")
-                                or (st_val == "completed" and bool(done.get("collab_done", True)))
-                            ):
-                                try:
-                                    collab_blackboard.clear_pending_web_task(
-                                        sess_k,
-                                        task_id=task_id,
-                                        base_dir=eff_cdir,
-                                    )
-                                except Exception:
-                                    pass
-                self._send_json(HTTPStatus.OK, resp_payload)
-                return
-            if path == "/api/web-relay/auto-route/clear":
-                rdir = _web_relay_base_dir(config)
-                web_relay_store.clear_auto_route_logs(base_dir=rdir)
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
-                return
-            if path == "/api/web-relay/logout":
-                body = self._read_json_body(max_bytes=16384) or {}
-                rdir = _web_relay_base_dir(config)
-                raw_acct = str(body.get("account_id") or "").strip()
-                try:
-                    acct_id = web_relay_store.validate_account_id(raw_acct) if raw_acct else web_relay_store.get_active_account_id(base_dir=rdir)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                web_relay_store.clear_cookie(base_dir=rdir, account_id=acct_id)
-                web_relay_store.update_state(
-                    {
-                        "logged_in": False,
-                        "snlm0e": "",
-                        "f_sid": "",
-                        "account_email": "",
-                        "available_models": [],
-                        "synced_at": "",
-                    },
-                    base_dir=rdir,
-                    account_id=acct_id,
+                _remember_collab_dispatch(session_key, eff_purpose, prompt_val, "prespin_pending", diff_hash=eff_diff_hash)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "task_id": "prespin_pending", "status": "running", "debate_managed": True},
                 )
-                self._send_json(HTTPStatus.OK, _collect_web_relay_status(config))
                 return
             if path != "/api/shaping":
                 self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
@@ -2532,13 +1854,6 @@ def serve_dashboard(
     open_browser: bool = True,
 ) -> int:
     """Start the blocking HTTP dashboard server until interrupted."""
-    try:
-        web_relay_store.reap_orphaned_running_tasks(
-            max_age_seconds=0.0,
-            base_dir=_web_relay_base_dir(config),
-        )
-    except Exception:
-        pass
     server = ThreadingHTTPServer((host, port), make_handler(config, mitm_port=mitm_port))
     url = f"http://{host}:{server.server_port}/"
     print(f"AntigravityFrostByte Monitor running at {url} (Press Ctrl+C to stop)", flush=True)

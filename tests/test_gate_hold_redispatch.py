@@ -98,7 +98,8 @@ class GateHoldRedispatchTests(unittest.TestCase):
         self.assertEqual(job["session_key"], self.sid)
         b2 = cb.load_blackboard(self.sid, base_dir=self.cdir)
         self.assertGreater(float(b2.get("debate_gate_redispatch_at") or 0), 0)
-        self.assertEqual((b2.get("pending_web_task") or {}).get("task_id"), "prespin_pending")
+        self.assertEqual((b2.get("pending_collab_job") or {}).get("status"), "running")
+        self.assertEqual((b2.get("pending_collab_job") or {}).get("purpose"), "plan")
 
     def test_throttle_blocks_immediate_second_dispatch(self) -> None:
         board = cb.load_blackboard(self.sid, base_dir=self.cdir)
@@ -110,16 +111,10 @@ class GateHoldRedispatchTests(unittest.TestCase):
         self.assertEqual(m.call_count, 1)
 
     def test_running_pending_task_blocks_dispatch(self) -> None:
-        cb.set_pending_web_task(
+        cb.update_blackboard(
             self.sid,
-            task_id="task_x",
-            purpose="plan",
-            model="fast",
-            relay_id="ws_x",
-            prompt_preview="p",
-            hops_used=1,
-            max_hops=5,
-            status="running",
+            {"pending_collab_job": {"purpose": "plan", "prompt_preview": "p",
+                                    "hops_used": 1, "max_hops": 5, "status": "running"}},
             base_dir=self.cdir,
         )
         board = cb.load_blackboard(self.sid, base_dir=self.cdir)
@@ -142,7 +137,7 @@ class GateHoldRedispatchTests(unittest.TestCase):
             ok = hook._maybe_redispatch_gate_hold(self.sid, cdir=self.cdir, board=board, ws_cwd=self.cdir)
         self.assertFalse(ok)
         b2 = cb.load_blackboard(self.sid, base_dir=self.cdir)
-        pt = b2.get("pending_web_task") or {}
+        pt = b2.get("pending_collab_job") or {}
         self.assertNotEqual(pt.get("status"), "running")
 
 

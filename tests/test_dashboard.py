@@ -1180,194 +1180,30 @@ class TestDashboard(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
-    def test_web_relay_api_and_ui_round_trip(self) -> None:
+    def test_office_state_and_collab_status_round_trip(self) -> None:
         from unittest.mock import patch
-        from frostbyte import web_relay_cdp, web_relay_client, web_relay_store
 
         with tempfile.TemporaryDirectory() as tmp_str:
             cfg, mitm_dir = self._seed_data(Path(tmp_str))
-            relay_dir = Path(cfg.data_dir) / "web_relay"
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
             port = server.server_port
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                # 1. HTML includes Web Relay tab and browser-login + manual fallback controls
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
-                    html = resp.read().decode("utf-8")
-                    self.assertIn('data-tab="webrelay"', html)
-                    self.assertIn('id="btn-wr-browser-login"', html)
-                    self.assertIn('id="wr-cookie-input"', html)
-                    self.assertIn('id="btn-wr-logout"', html)
-
-                # 2. Initial GET /api/web-relay is clean and idle
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
-                    st = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(st["ok"])
-                    self.assertFalse(st["logged_in"])
-                    self.assertFalse(st["has_cookie"])
-
-                # 3. POST /api/web-relay/login accepts Copy as cURL, saves cookie, never leaks raw cookie in JSON
-                def _fake_sync(cookie_str: str, authuser: str = "0", base_dir=None):
-                    return web_relay_store.update_state(
-                        {
-                            "logged_in": True,
-                            "authuser": authuser,
-                            "account_email": "tester@gmail.com",
-                            "account_locale": "en",
-                            "available_models": [{"id": "3.0-pro", "label": "Gemini Pro", "is_default": True}],
-                            "synced_at": "2026-12-14T10:00:00Z",
-                            "cookie_health": {"has_1psid": True, "has_1psidts": True, "has_sid": True, "cookie_count": 3, "healthy": True},
-                        },
-                        base_dir=base_dir,
-                    )
-
-                curl_payload = "curl 'https://gemini.google.com/app' -H 'Cookie: SID=secret_sid; __Secure-1PSID=secret_1psid; __Secure-1PSIDTS=secret_ts'"
-                with patch.object(web_relay_client, "sync_session", side_effect=_fake_sync):
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/web-relay/login",
-                        data=json.dumps({"cookie": curl_payload, "authuser": "0", "verify": True}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        raw_txt = resp.read().decode("utf-8")
-                        self.assertNotIn("secret_1psid", raw_txt)
-                        self.assertNotIn("secret_sid", raw_txt)
-                        body = json.loads(raw_txt)
-                        self.assertTrue(body["logged_in"])
-                        self.assertTrue(body["has_cookie"])
-                        self.assertEqual(body["account_email"], "tester@gmail.com")
-                        self.assertEqual(len(body["models"]), 1)
-
-                self.assertIn("__Secure-1PSID=secret_1psid", web_relay_store.load_cookie(base_dir=relay_dir))
-
-                # 4. POST /api/web-relay/browser-login & browser-cancel delegate to web_relay_cdp
-                with (
-                    patch.object(web_relay_cdp, "start_browser_login", return_value={"status": "waiting_login", "active": True}) as m_start,
-                    patch.object(web_relay_cdp, "cancel_browser_login", return_value={"status": "cancelled", "active": False}) as m_cancel,
-                ):
-                    breq = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/web-relay/browser-login",
-                        data=json.dumps({"authuser": "1"}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(breq, timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                    m_start.assert_called_once()
-                    creq = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/web-relay/browser-cancel",
-                        data=b"{}",
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(creq, timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                    m_cancel.assert_called_once()
-
-                # 4b. POST /api/web-relay/auto-route toggles auto_route & model round-trip
-                ar_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/auto-route",
-                    data=json.dumps({"auto_route": True, "auto_route_model": "pro"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(ar_req, timeout=3) as resp:
-                    ar_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(ar_body["auto_route"])
-                    self.assertEqual(ar_body["auto_route_model"], "pro")
-                ar_off_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/auto-route",
-                    data=json.dumps({"auto_route": False, "auto_route_model": "auto"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(ar_off_req, timeout=3) as resp:
-                    ar_off_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertFalse(ar_off_body["auto_route"])
-                    self.assertEqual(ar_off_body["auto_route_model"], "auto")
-
-                # 4c. Auto-route logs exposed via GET /api/web-relay & cleared via POST /api/web-relay/auto-route/clear
-                web_relay_store.append_auto_route_log(
-                    {
-                        "conversation_id": "conv-log-1",
-                        "route": "web_relay",
-                        "reason": "standalone_qa",
-                        "model": "auto",
-                        "injected": True,
-                        "prompt_preview": "Apa beda MQTT dan CoAP?",
-                    },
-                    base_dir=relay_dir,
-                )
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
-                    st_logs = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(len(st_logs["auto_route_logs"]), 1)
-                    self.assertEqual(st_logs["auto_route_logs"][0]["route"], "web_relay")
-                clr_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/auto-route/clear",
-                    data=b"{}",
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(clr_req, timeout=3) as resp:
-                    clr_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(clr_body["auto_route_logs"], [])
-
-                # 4d. Multi-account CRUD + usage/quota status round-trip via /api/web-relay/accounts/*
-                add_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/accounts/add",
-                    data=json.dumps({"account_id": "akun2", "label": "Work", "authuser": "1", "activate": True}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(add_req, timeout=3) as resp:
-                    add_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(add_body["active_account_id"], "akun2")
-                    self.assertEqual(len(add_body["accounts"]), 2)
-                web_relay_store.record_web_relay_usage(
-                    model="fast",
-                    status="completed",
-                    prompt_chars=120,
-                    output_chars=240,
-                    http_status="200",
-                    account_id="akun2",
-                    base_dir=relay_dir,
-                )
-                sel_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/accounts/select",
-                    data=json.dumps({"account_id": "default"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(sel_req, timeout=3) as resp:
-                    sel_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(sel_body["active_account_id"], "default")
-                    self.assertEqual(sel_body["usage_totals"]["total_requests"], 1)
-                    self.assertEqual(sel_body["usage_totals"]["fast_requests"], 1)
-                del_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/accounts/delete",
-                    data=json.dumps({"account_id": "akun2"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(del_req, timeout=3) as resp:
-                    del_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(del_body["active_account_id"], "default")
-                    self.assertEqual(len(del_body["accounts"]), 1)
-
-                # Dashboard HTML includes multi-account dropdown, usage/quota tiles, and group chat feed
+                # HTML includes the 3D office tab; collab status/budget APIs answer.
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     html_txt = resp.read().decode("utf-8")
-                    self.assertIn("wr-account-select", html_txt)
-                    self.assertIn("wr-usage-summary", html_txt)
-                    self.assertIn("wr-quota-status", html_txt)
-                    self.assertIn("tbl-wr-accounts", html_txt)
-                    self.assertIn("wr-group-chat-feed", html_txt)
-                    self.assertIn("renderWrGroupChat", html_txt)
-                    self.assertIn('data-tab="office3d"', html_txt)
-                    self.assertIn("sec-office3d", html_txt)
-                    self.assertIn("initOffice3d", html_txt)
+                self.assertIn('data-tab="office3d"', html_txt)
+                self.assertIn("sec-office3d", html_txt)
+                self.assertIn("initOffice3d", html_txt)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/collab/status", timeout=3) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st["ok"])
+                self.assertIn("stats", st)
+                self.assertIn("boards", st)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/collab/budget", timeout=3) as resp:
+                    budget = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(budget["ok"])
 
                 # /api/office-state returns telemetry-driven states, locations, and active_handover
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/office-state", timeout=3) as resp:
@@ -1377,10 +1213,10 @@ class TestDashboard(unittest.TestCase):
                 self.assertIn("telemetry", off_body)
                 self.assertIn("proxy_port", off_body["telemetry"])
                 self.assertIn("active_handover", off_body)
-                self.assertEqual(set(off_body["agents"].keys()), {"boss", "main_ide", "helper", "web_relay"})
+                self.assertEqual(set(off_body["agents"].keys()), {"boss", "main_ide", "helper", "challenger"})
                 for ag in off_body["agents"].values():
                     self.assertIn("location", ag)
-                self.assertIn(off_body["agents"]["web_relay"]["state"], ("disconnected", "standby", "reviewing", "verdict_sent"))
+                self.assertIn(off_body["agents"]["challenger"]["state"], ("disconnected", "standby", "reviewing", "verdict_sent"))
                 self.assertIn("Workshop", html_txt)
                 self.assertIn("active_handover", html_txt)
                 self.assertIn("rest_room", html_txt)
@@ -1450,188 +1286,9 @@ class TestDashboard(unittest.TestCase):
                 self.assertEqual(rep_off["active_handover"]["to"], "boss")
                 self.assertEqual(rep_off["active_handover"]["kind"], "report_presentation")
 
-                # Group chat feed includes Web Relay responses + other engineer roles distinctly
-                from frostbyte import collab_blackboard
-                t_rec = web_relay_store.create_task(
-                    prompt="Review auth flow",
-                    model="fast",
-                    effort="medium",
-                    relay_id="post_fix_review",
-                    collab_managed=True,
-                    base_dir=relay_dir,
-                )
-                web_relay_store.update_task(
-                    t_rec["task_id"],
-                    {"status": "completed", "display_text": "LGTM: Auth flow verified."},
-                    base_dir=relay_dir,
-                )
-                web_relay_store.append_auto_route_log(
-                    {
-                        "ts": "2026-12-14T19:00:00Z",
-                        "route": "web_relay",
-                        "reason": "complex_review",
-                        "router_model": "gemini-3.5-flash-lite",
-                        "model": "fast",
-                        "prompt_preview": "Review auth flow",
-                    },
-                    base_dir=relay_dir,
-                )
-                collab_dir = Path(tmp_str) / "collab"
-                collab_blackboard.update_blackboard(
-                    "sess-chat-1",
-                    {
-                        "goal_summary": "Audit auth middleware",
-                        "consensus": "approved",
-                        "last_review_verdict": "LGTM: clean",
-                    },
-                    base_dir=collab_dir,
-                )
-                with patch("frostbyte.dashboard._collab_base_dir", return_value=collab_dir):
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
-                        gc_body = json.loads(resp.read().decode("utf-8"))
-                gc = gc_body.get("group_chat") or []
-                self.assertLessEqual(len(gc), 15)
-                self.assertGreaterEqual(len(gc), 4)
-                self.assertGreaterEqual(float(gc[0]["ts"]), float(gc[-1]["ts"]))
-                roles = {m.get("sender_role") for m in gc}
-                self.assertIn("web_relay", roles)
-                self.assertIn("helper_llm", roles)
-                self.assertIn("main_engineer", roles)
-                self.assertIn("orchestrator", roles)
-                relay_msgs = [m for m in gc if m.get("sender_role") == "web_relay"]
-                self.assertTrue(any("LGTM: Auth flow verified." in str(m.get("body") or "") for m in relay_msgs))
-
-                # Older last_test_summary must keep its own updated_at_iso and NOT jump above newer relay messages
-                collab_blackboard.update_blackboard(
-                    "sess-chat-1",
-                    {
-                        "last_test_summary": {
-                            "command": "python -m pytest -q",
-                            "summary": "56 passed",
-                            "exit_code": 0,
-                            "verified": True,
-                            "updated_at_iso": "2020-01-01T00:00:00Z",
-                        },
-                    },
-                    base_dir=collab_dir,
-                )
-                with patch("frostbyte.dashboard._collab_base_dir", return_value=collab_dir):
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web-relay", timeout=3) as resp:
-                        gc_body2 = json.loads(resp.read().decode("utf-8"))
-                gc2 = gc_body2.get("group_chat") or []
-                test_msgs = [m for m in gc2 if m.get("purpose") == "test_evidence"]
-                self.assertEqual(len(test_msgs), 1)
-                self.assertEqual(test_msgs[0]["ts_iso"], "2020-01-01T00:00:00Z")
-                self.assertNotEqual(gc2[0]["purpose"], "test_evidence")
-
-                # 5. POST /api/web-relay/logout clears cookie & state cleanly (round-trip)
-                lreq = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/web-relay/logout",
-                    data=b"{}",
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(lreq, timeout=3) as resp:
-                    lbody = json.loads(resp.read().decode("utf-8"))
-                    self.assertFalse(lbody["logged_in"])
-                    self.assertFalse(lbody["has_cookie"])
-                    self.assertEqual(lbody["models"], [])
-                self.assertEqual(web_relay_store.load_cookie(base_dir=relay_dir), "")
             finally:
                 server.shutdown()
                 server.server_close()
-
-    def test_overview_turn_log_includes_web_relay_turns_and_models(self) -> None:
-        import os
-        from unittest.mock import patch
-
-        from frostbyte import web_relay_store
-        from frostbyte.dashboard import collect_metrics, render_dashboard_html
-
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp_path = Path(tmp_str)
-            cfg, mitm_dir = self._seed_data(tmp_path)
-            relay_dir = tmp_path / "web_relay"
-            (mitm_dir / "usage.jsonl").write_text(
-                json.dumps({
-                    "ts": "2026-12-14T10:00:04Z",
-                    "session_id": "sess-wr-1",
-                    "model": "gemini-4-hydrogen",
-                    "prompt_tokens": 2000,
-                    "cached_tokens": 1500,
-                    "candidates_tokens": 80,
-                    "thoughts_tokens": 10,
-                    "output_tokens": 90,
-                    "elapsed_ms": 1400,
-                    "turn_kind": "reasoning",
-                    "is_helper": False,
-                }) + "\n",
-                encoding="utf-8",
-            )
-            web_relay_store.append_auto_route_log(
-                {
-                    "ts": "2026-12-14T10:00:00Z",
-                    "conversation_id": "conv-wr-1",
-                    "route": "web_relay",
-                    "reason": "standalone_qa",
-                    "model": "pro",
-                    "injected": True,
-                    "prompt_preview": "Jelaskan gelombang P",
-                },
-                base_dir=relay_dir,
-            )
-            task = web_relay_store.create_task(
-                prompt="Jelaskan gelombang P",
-                model="pro",
-                effort="high",
-                relay_id="conv-wr-1",
-                base_dir=relay_dir,
-            )
-            web_relay_store.update_task(
-                task["task_id"],
-                {
-                    "created_at": "2026-12-14T10:00:02Z",
-                    "status": "completed",
-                    "model_display": "Gemini 3 Pro",
-                    "elapsed": 6.2,
-                    "display_text": "Gelombang P adalah gelombang primer.",
-                    "text": "Gelombang P adalah gelombang primer.",
-                },
-                base_dir=relay_dir,
-            )
-
-            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
-                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
-
-            recent = metrics["mitm"]["output_usage"]["recent"]
-            self.assertEqual(len(recent), 2)
-            wr_row = next(r for r in recent if r.get("is_web_relay"))
-            self.assertEqual(wr_row["provider"], "web_relay")
-            self.assertEqual(wr_row["model"], "Gemini 3 Pro")
-            self.assertEqual(wr_row["web_relay_requested_model"], "pro")
-            self.assertEqual(wr_row["web_relay_effort"], "high")
-            self.assertEqual(wr_row["web_relay_status"], "completed")
-            self.assertTrue(wr_row["auto_routed"])
-            self.assertEqual(wr_row["elapsed_ms"], 6200)
-            self.assertEqual(wr_row["output_chars"], len("Gelombang P adalah gelombang primer."))
-
-            gem_row = next(r for r in recent if not r.get("is_web_relay"))
-            self.assertTrue(gem_row.get("web_relay_routed"))
-            self.assertEqual(gem_row.get("web_relay_model"), "pro")
-            self.assertEqual(gem_row.get("auto_route_reason"), "standalone_qa")
-
-            html = render_dashboard_html()
-            self.assertIn('data-uprov="web_relay"', html)
-            self.assertIn("web_relay_routed", html)
-
-    def test_web_relay_tab_hides_active_recent_relays_panel(self) -> None:
-        from frostbyte.dashboard import render_dashboard_html
-
-        html = render_dashboard_html()
-        self.assertIn("Synced Gemini Web Models", html)
-        self.assertIn("Engineer Group Chat &amp; Web Relay Response Print", html)
-        self.assertNotIn("Active &amp; Recent Relays", html)
-        self.assertNotIn("tbl-wr-relays", html)
 
     def test_non_200_zero_token_turn_not_counted_as_cache_drop(self) -> None:
         import os
@@ -1677,8 +1334,7 @@ class TestDashboard(unittest.TestCase):
             ]
             usage_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
 
-            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
-                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
 
             ou = metrics["mitm"]["output_usage"]
             self.assertEqual(ou["cache_drops"], 0)
@@ -1686,18 +1342,12 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(ou["upstream_errors"], 0)
             self.assertFalse(any(r.get("cache_drop") for r in ou["recent"]))
 
-    def test_collect_metrics_counts_upstream_errors_and_normalizes_web_relay_rows(self) -> None:
-        import os
-        from unittest.mock import patch
-        from frostbyte import web_relay_store
-
+    def test_collect_metrics_counts_upstream_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cfg = Config(data_dir=base)
             mitm_dir = base / "mitm"
-            relay_dir = base / "web_relay"
             mitm_dir.mkdir(parents=True, exist_ok=True)
-            relay_dir.mkdir(parents=True, exist_ok=True)
             (mitm_dir / "debug.jsonl").write_text(
                 "18:36:44 GET aicode.googleapis.com/v1alpha:fetchConfig :: UPSTREAM-ERROR status=0 err=Client disconnected.\n",
                 encoding="utf-8",
@@ -1718,78 +1368,10 @@ class TestDashboard(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            task = web_relay_store.create_task(
-                prompt="cek status",
-                model="fast",
-                effort="low",
-                relay_id="ws_norm_1",
-                base_dir=relay_dir,
-            )
-            web_relay_store.update_task(
-                task["task_id"],
-                {
-                    "created_at": "2026-12-15T11:38:19Z",
-                    "updated_at": "2026-12-15T11:38:19Z",
-                    "status": "completed",
-                    "display_text": "ok",
-                },
-                base_dir=relay_dir,
-            )
-            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
-                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
             ou = metrics["mitm"]["output_usage"]
             self.assertEqual(ou["upstream_errors"], 1)
             self.assertEqual(ou["debug_upstream_errors"], 1)
-            wr_row = next(r for r in ou["recent"] if r.get("is_web_relay"))
-            self.assertEqual(wr_row["status_code"], 200)
-            self.assertIs(wr_row["mitm_rewritten"], False)
-            self.assertIs(wr_row["tail_rewritten"], False)
-
-    def test_web_relay_running_status_code_and_mode_category_normalization(self) -> None:
-        import os
-        from unittest.mock import patch
-        from frostbyte import web_relay_store
-        from frostbyte.config import Config
-        from frostbyte.dashboard import collect_metrics
-
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            cfg = Config(data_dir=base)
-            mitm_dir = base / "mitm"
-            relay_dir = base / "web_relay"
-            mitm_dir.mkdir(parents=True, exist_ok=True)
-            relay_dir.mkdir(parents=True, exist_ok=True)
-
-            t_run = web_relay_store.create_task(prompt="running task", model="fast", relay_id="r_run", base_dir=relay_dir)
-            web_relay_store.update_task(
-                t_run["task_id"],
-                {"status": "running", "model_display": "MODE_CATEGORY_FAST", "updated_at": "2026-12-15T12:00:02Z"},
-                base_dir=relay_dir,
-            )
-            t_req = web_relay_store.create_task(prompt="needs input", model="pro", relay_id="r_req", base_dir=relay_dir)
-            web_relay_store.update_task(
-                t_req["task_id"],
-                {"status": "requires_input", "model_display": "MODE_CATEGORY_PRO", "updated_at": "2026-12-15T12:00:01Z"},
-                base_dir=relay_dir,
-            )
-            t_fail = web_relay_store.create_task(prompt="failed task", model="fast", relay_id="r_fail", base_dir=relay_dir)
-            web_relay_store.update_task(
-                t_fail["task_id"],
-                {"status": "failed", "model_display": "MODE_CATEGORY_FAST", "updated_at": "2026-12-15T12:00:00Z"},
-                base_dir=relay_dir,
-            )
-
-            with patch.dict(os.environ, {"FROSTBYTE_WEB_RELAY_DIR": ""}, clear=False):
-                metrics = collect_metrics(cfg, mitm_dir=mitm_dir)
-            ou = metrics["mitm"]["output_usage"]
-            self.assertEqual(ou["upstream_errors"], 0)
-            by_id = {r["web_relay_task_id"]: r for r in ou["recent"] if r.get("is_web_relay")}
-            self.assertIsNone(by_id[t_run["task_id"]]["status_code"])
-            self.assertEqual(by_id[t_run["task_id"]]["model"], "fast")
-            self.assertEqual(by_id[t_req["task_id"]]["status_code"], 200)
-            self.assertEqual(by_id[t_req["task_id"]]["model"], "pro")
-            self.assertEqual(by_id[t_fail["task_id"]]["status_code"], 0)
-            self.assertEqual(by_id[t_fail["task_id"]]["model"], "fast")
 
     def test_read_jsonl_incremental_cache_append_and_truncate(self) -> None:
         from frostbyte.dashboard import _read_jsonl

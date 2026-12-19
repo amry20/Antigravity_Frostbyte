@@ -7,7 +7,6 @@ hook/CLI (`debate_status=waiting_main`), never executed here.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -106,41 +105,72 @@ def _open_blockers(board: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _relay_degraded(log: list[Any]) -> bool:
-    """True when the remote Reviewer cannot carry the debate: >=2 consecutive
-    provider-error/lock failures, OR >=4 reviewer turns that never produced a
-    propose/revise (hop-thrashing on an aging chat while the plan hangs)."""
+def _challenger_degraded(log: list[Any]) -> bool:
+    """True when the challenger cannot carry the debate: >=2 consecutive
+    provider-error failures, OR >=4 challenger turns that never produced a
+    propose/revise (thrashing while the plan hangs). Legacy log entries
+    (role "reviewer" / actor alias) count via _log_actor()."""
     streak = 0
-    relay_turns = 0
-    relay_proposed = False
+    turns = 0
+    proposed = False
     for item in log:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or _log_actor(item) != "challenger":
             continue
-        role = str(item.get("role") or item.get("actor") or "").strip().lower()
-        if role not in ("reviewer", "web_relay"):
-            continue
-        relay_turns += 1
-        stance = str(item.get("stance") or "").strip().lower()
-        note = str(item.get("note") or "")
-        if stance in ("propose", "revise"):
-            relay_proposed = True
-    if relay_turns >= 4 and not relay_proposed:
+        turns += 1
+        if str(item.get("stance") or "").strip().lower() in ("propose", "revise"):
+            proposed = True
+    if turns >= 4 and not proposed:
         return True
     for item in reversed(log):
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or item.get("actor") or "").strip().lower()
-        if role not in ("reviewer", "web_relay"):
+        if not isinstance(item, dict) or _log_actor(item) != "challenger":
             continue
         stance = str(item.get("stance") or "").strip().lower()
         note = str(item.get("note") or "")
-        if stance == "abstain" and (
-            note.startswith("provider_error") or note.startswith("relay_lock_busy")
-        ):
+        if stance == "abstain" and note.startswith("provider_error"):
             streak += 1
         else:
             break
     return streak >= 2
+
+
+def _broker_recent_log(board: dict[str, Any], *, max_entries: int = 6) -> str:
+    """Compact debate-log headers for a broker hop prompt.
+
+    The hop prompt is stateless, so it needs continuity (who said what,
+    stance, plan hash) - but NOT the full reasoning/what_if narrative.
+    Echoing that prose back wastes tokens and lets narrative words from a
+    need_context turn masquerade as context targets; the delivered slices
+    below are the ground truth for this hop.
+    """
+    raw = board.get("plan_debate_log") if isinstance(board, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return ""
+    lines: list[str] = []
+    for item in [x for x in raw[-max(1, int(max_entries)):] if isinstance(x, dict)]:
+        actor = _log_actor(item) or str(item.get("role") or "?").strip() or "?"
+        stance = str(item.get("stance") or item.get("vote") or "pending").strip()
+        note = " ".join(str(item.get("note") or item.get("summary") or "").split())[:200]
+        ph = str(item.get("plan_hash") or "").strip()[:8]
+        line = f"- [R{int(item.get('round') or 0)}] {actor} ({stance}" + (f", hash={ph}" if ph else "") + ")"
+        if note:
+            line += f": {note}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _log_actor(item: dict[str, Any]) -> str:
+    """Canonical actor for a debate-log entry, tolerating legacy names.
+
+    Entries carry role ("reviewer"/"helper"/"executor") and sometimes actor;
+    pre-removal boards used the legacy challenger name, mapped by
+    collab_blackboard's alias table.
+    """
+    actor = collab_blackboard._normalize_debate_actor(item.get("actor"))
+    if actor in collab_blackboard.DEBATE_ACTORS:
+        return actor
+    return collab_blackboard._ROLE_TO_ACTOR.get(
+        str(item.get("role") or "").strip().lower(), ""
+    )
 
 
 def _actor_is_exhausted(
@@ -150,17 +180,17 @@ def _actor_is_exhausted(
     available_actors: set[str] | None = None,
 ) -> bool:
     """True when *actor* has no usable turns left (unavailable or error-streaked)."""
-    a = str(actor or "").strip().lower()
+    a = collab_blackboard._normalize_debate_actor(actor)
     if not a:
         return True
-    if available_actors is not None and a not in available_actors:
+    if available_actors is not None and a not in {
+        collab_blackboard._normalize_debate_actor(x) for x in available_actors
+    }:
         return True
-    if a == "web_relay":
+    if a == "challenger":
         log = list(board.get("plan_debate_log") or [])
         return (
-            str(board.get("debate_preflight") or "") == "failed"
-            or bool(board.get("debate_relay_degraded"))
-            or _relay_degraded(log)
+            _challenger_degraded(log)
             or collab_blackboard._actor_provider_error_streak(board, "reviewer") >= 2
         )
     if a == "helper":
@@ -173,23 +203,27 @@ def select_next_actor(
     *,
     available_actors: set[str] | None = None,
 ) -> str:
-    """Pick the next actor; degrade to local actors while the relay is failing."""
+    """Pick the next actor; degrade to local actors while the challenger is failing."""
+    if available_actors is not None:
+        available_actors = {
+            collab_blackboard._normalize_debate_actor(a) for a in available_actors
+        }
     choice = _select_next_actor_raw(board, available_actors=available_actors)
     if (
-        choice == "web_relay"
+        choice == "challenger"
         and collab_blackboard.plan_author(board) == "main"
         and int(board.get("debate_challenge_rounds") or 0) >= collab_blackboard.max_challenge_rounds()
     ):
         # Bounded challenger: its window/budget is spent; the executor proceeds
         # with the dissent recorded instead of looping remote rounds forever.
         return "main"
-    if choice == "web_relay":
+    if choice == "challenger":
         helper_avail = available_actors is None or ("helper" in available_actors)
         log = list(board.get("plan_debate_log") or [])
-        degraded = str(board.get("debate_preflight") or "") == "failed" or _relay_degraded(log)
+        degraded = _challenger_degraded(log)
         if helper_avail and degraded and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
             # u21 fix: hand the floor to Helper ONCE (to author the plan); after
-            # Helper has spoken, a degraded relay's turns go to Main instead of
+            # Helper has spoken, a degraded challenger's turns go to Main instead of
             # ping-ponging the same actor in a loop. If Main has already accepted,
             # route back to Helper for any remaining local action (challenge/revise/signoff).
             helper_spoke = any(
@@ -209,8 +243,8 @@ def select_next_actor(
         if degraded:
             return "main"
     if choice == "helper" and _actor_is_exhausted(board, "helper", available_actors=available_actors):
-        if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
-            return "web_relay"
+        if not _actor_is_exhausted(board, "challenger", available_actors=available_actors):
+            return "challenger"
         return "main"
     return choice
 
@@ -225,7 +259,7 @@ def _select_next_actor_raw(
     plan_cons = str(board.get("plan_consensus") or "none")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     helper_avail = available_actors is None or ("helper" in available_actors)
-    # Quality Mode: one independent relay read BEFORE the executor's plan exists,
+    # Quality Mode: one independent challenger read BEFORE the executor's plan exists,
     # so the first proposal is not the anchor for everyone else. Runs once.
     if (
         collab_blackboard.quality_mode()
@@ -233,12 +267,12 @@ def _select_next_actor_raw(
         and not board.get("blind_analysis")
         and not any(
             isinstance(item, dict)
-            and str(item.get("role") or item.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
+            and _log_actor(item) == "challenger"
             and str(item.get("stance") or "").strip().lower() in ("verify", "abstain")
             for item in log
         )
     ):
-        return "web_relay"
+        return "challenger"
     # No plan of record → the Main IDE proposes. It is the only actor with live
     # workspace truth; remote/helper actors may only challenge what it authored.
     if not log and plan_cons in ("none", ""):
@@ -295,18 +329,18 @@ def _select_next_actor_raw(
             return "main"
         # Targeted objection: the author explicitly aimed it at one actor - that
         # actor answers directly instead of the generic raised_by routing.
-        tgt = str(open_blockers[-1].get("target_actor") or "").strip().lower()
-        if tgt in ("helper", "web_relay", "main"):
+        tgt = collab_blackboard._normalize_debate_actor(open_blockers[-1].get("target_actor"))
+        if tgt in ("helper", "challenger", "main"):
             if tgt == "helper" and not helper_avail:
                 pass
             else:
                 return tgt
-        raised_by = str(open_blockers[-1].get("raised_by") or "").strip().lower()
-        if raised_by == "web_relay":
+        raised_by = collab_blackboard._normalize_debate_actor(open_blockers[-1].get("raised_by"))
+        if raised_by == "challenger":
             if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
                 return "helper"
             return "main"
-        return "web_relay"
+        return "challenger"
     # Fast-track re-poll: all blocker/major objections resolved and every vote
     # already agrees - give the floor to the actor that has not updated its own
     # stance/confidence yet (e.g. still `counter` or confidence < threshold) so
@@ -322,52 +356,50 @@ def _select_next_actor_raw(
             except (TypeError, ValueError):
                 return 0.0
 
-        weak = [a for a in ("web_relay", "helper", "main") if str(stances.get(a) or "").strip().lower() not in ("accept", "propose", "revise") or _conf(a) < min_conf]
+        weak = [a for a in ("challenger", "helper", "main") if str(stances.get(a) or "").strip().lower() not in ("accept", "propose", "revise") or _conf(a) < min_conf]
         if weak:
             if "helper" in weak and not helper_avail:
                 weak = [a for a in weak if a != "helper"]
             if weak:
                 return min(weak, key=_conf)
-    # Unfulfilled need_context from the remote Reviewer (read budget exhausted
+    # Unfulfilled need_context from the challenger (read budget exhausted
     # or unresolvable path): local verification belongs to Helper, not another
-    # remote round.
+    # challenger round.
     last_entry = log[-1] if log else None
     if (
         isinstance(last_entry, dict)
-        and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer")
+        and _log_actor(last_entry) == "challenger"
         and str(last_entry.get("stance") or "").strip().lower() == "need_context"
     ):
         return "helper" if helper_avail else "main"
     # All objections resolved but the reviewer vote is still a stale `object`
-    # (e.g. the executor requested a re-vote): give Web Relay the floor to
+    # (e.g. the executor requested a re-vote): give Challenger the floor to
     # re-vote instead of bouncing back to Main, which stalls the revision round.
     if str(board.get("reviewer_plan_vote") or "").strip().lower() == "object":
-        return "web_relay"
-    # One independent CHALLENGER turn after each Web Relay proposal/revision,
-    # before helper fact-check or Main sign-off (design §5.1 step 2). Web Relay
+        return "challenger"
+    # One independent CHALLENGER turn after each Challenger proposal/revision,
+    # before helper fact-check or Main sign-off (design §5.1 step 2). Challenger
     # first red-teams its OWN proposal (adds objections/what_if_risks), then
     # accepts; helper/main engage afterward. This self-challenger step is intended.
     last_entry = log[-1] if log else None
-    if isinstance(last_entry, dict) and str(last_entry.get("actor") or last_entry.get("role") or "").strip().lower() in ("web_relay", "reviewer"):
+    if isinstance(last_entry, dict) and _log_actor(last_entry) == "challenger":
         last_stance = str(last_entry.get("stance") or "").strip().lower()
         if last_stance == "propose" or (
             last_stance == "revise" and int(board.get("debate_objections_raised") or 0) < 1
         ):
-            return "web_relay"
-    # If a non-web_relay actor proposed/revised last, give web_relay a CHALLENGER turn before helper/main.
+            return "challenger"
+    # If a non-challenger actor proposed/revised last, give challenger a CHALLENGER turn before helper/main.
     last_proposer = ""
     for item in reversed(log):
         if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
-            last_proposer = str(item.get("actor") or item.get("role") or "").strip().lower()
-            if last_proposer == "reviewer":
-                last_proposer = "web_relay"
+            last_proposer = _log_actor(item)
             break
     if (
         last_proposer
-        and last_proposer != "web_relay"
-        and str(stances.get("web_relay") or "").strip().lower() not in ("accept", "counter", "reject")
+        and last_proposer != "challenger"
+        and str(stances.get("challenger") or "").strip().lower() not in ("accept", "counter", "reject")
     ):
-        return "web_relay"
+        return "challenger"
     # Helper fact-check BEFORE Main sign-off when helper is available.
     # Quality Mode: helper is retrieval-only, so it never gets the floor just to sign.
     if (
@@ -388,8 +420,8 @@ def _select_next_actor_raw(
         if gate == "ungrounded_evidence":
             if helper_avail and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
                 return "helper"
-            if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
-                return "web_relay"
+            if not _actor_is_exhausted(board, "challenger", available_actors=available_actors):
+                return "challenger"
             return "main"
         if gate == "unverified_claims":
             unv = board.get("debate_unverified_claims") if isinstance(board.get("debate_unverified_claims"), dict) else {}
@@ -402,7 +434,7 @@ def _select_next_actor_raw(
                 and str(sl.get("ref") or "").strip()
                 and "outline only" not in str(sl.get("content") or "").lower()
             }
-            for a in ("web_relay", "helper", "main"):
+            for a in ("challenger", "helper", "main"):
                 if a == "helper" and not helper_avail:
                     continue
                 if _actor_is_exhausted(board, a, available_actors=available_actors):
@@ -423,7 +455,7 @@ def _select_next_actor_raw(
                     return 0.0
 
             cands = [
-                a for a in ("web_relay", "helper", "main")
+                a for a in ("challenger", "helper", "main")
                 if not _actor_is_exhausted(board, a, available_actors=available_actors)
             ] or ["main"]
             return min(cands, key=_conf)
@@ -441,7 +473,7 @@ def _select_next_actor_raw(
             quorum_pre = collab_blackboard._degraded_quorum_check(board)
             waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
             signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
-            for a in ("helper", "web_relay", "main"):
+            for a in ("helper", "challenger", "main"):
                 if a in waived:
                     continue
                 if a == "helper" and not helper_avail:
@@ -459,7 +491,7 @@ def _select_next_actor_raw(
         and collab_blackboard._require_challenge()
         and int(board.get("debate_objections_raised") or 0) < 1
     ):
-        return "web_relay"
+        return "challenger"
     # Evolution routing (production): objections raised but the plan was never REVISED
     # -> convergence holds on no_evolution. Send the floor back to the last PROPOSER to
     # fold the critique into a revised plan, so the debate actually develops ideas.
@@ -472,15 +504,13 @@ def _select_next_actor_raw(
         _last_prop = ""
         for item in reversed(board.get("plan_debate_log") or []):
             if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
-                _last_prop = str(item.get("actor") or item.get("role") or "").strip().lower()
-                if _last_prop == "reviewer":
-                    _last_prop = "web_relay"
+                _last_prop = _log_actor(item)
                 break
-        if _last_prop in ("web_relay", "helper", "main"):
+        if _last_prop in ("challenger", "helper", "main"):
             if _last_prop == "helper" and not helper_avail:
-                return "web_relay"
+                return "challenger"
             return _last_prop
-        return "web_relay"
+        return "challenger"
     # Plan present, no objections, main hasn't accepted -> Main gets the floor.
     if str(stances.get("main") or "").strip().lower() != "accept":
         return "main"
@@ -488,9 +518,9 @@ def _select_next_actor_raw(
     if helper_avail and not _actor_is_exhausted(board, "helper", available_actors=available_actors):
         if str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
             return "helper"
-    if not _actor_is_exhausted(board, "web_relay", available_actors=available_actors):
+    if not _actor_is_exhausted(board, "challenger", available_actors=available_actors):
         if str(board.get("reviewer_plan_vote") or "pending").strip().lower() != "agree":
-            return "web_relay"
+            return "challenger"
     return "main"
 
 
@@ -570,264 +600,6 @@ def _phase_move_hint(board: dict[str, Any]) -> str:
         "pins, include numeric confidence (>=0.85 only if verified against inspected file:line evidence) and "
         "structured evidence[] refs, and add at most 1-2 short reasoning bullets on why you're confident."
     )
-
-
-def _item_digest(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
-
-
-def _open_objections_map(board: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
-    out: dict[str, tuple[dict[str, Any], str]] = {}
-    for o in board.get("plan_open_objections") or []:
-        if not isinstance(o, dict):
-            continue
-        oid = str(o.get("id") or "").strip()
-        if not oid:
-            continue
-        st = str(o.get("status") or "open").strip()
-        if st in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES:
-            continue
-        dg = _item_digest(
-            {
-                "status": st,
-                "severity": str(o.get("severity") or "").strip(),
-                "claim": str(o.get("claim") or "").strip(),
-                "target": str(o.get("target") or "").strip(),
-                "requested_change": str(o.get("requested_change") or "").strip(),
-            }
-        )
-        out[oid] = (o, dg)
-    return out
-
-
-def _resolved_objection_ids(board: dict[str, Any]) -> list[str]:
-    ids: list[str] = []
-    for o in board.get("plan_open_objections") or []:
-        if not isinstance(o, dict):
-            continue
-        oid = str(o.get("id") or "").strip()
-        if not oid:
-            continue
-        st = str(o.get("status") or "open").strip()
-        if st in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES:
-            ids.append(oid)
-    return sorted(set(ids))
-
-
-def _contract_map(board: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
-    out: dict[str, tuple[dict[str, Any], str]] = {}
-    for c in board.get("debate_agreed_contract") or []:
-        if not isinstance(c, dict):
-            continue
-        name = str(c.get("name") or "").strip()
-        if not name:
-            continue
-        dg = _item_digest(
-            {
-                "type": str(c.get("type") or "").strip(),
-                "value": str(c.get("value") or "").strip(),
-                "target": str(c.get("target") or "").strip(),
-                "check": str(c.get("check") or "").strip(),
-            }
-        )
-        out[name] = (c, dg)
-    return out
-
-
-def _context_fingerprint(board: dict[str, Any]) -> dict[str, Any]:
-    """Build a deterministic fingerprint of the board state delivered to the relay."""
-    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
-    last_ts = str(log[-1].get("ts") or "") if log else ""
-    refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:8]
-    open_fp = {oid: dg for oid, (_, dg) in sorted(_open_objections_map(board).items())}
-    resolved_ids = _resolved_objection_ids(board)
-    contract_fp = {cname: dg for cname, (_, dg) in sorted(_contract_map(board).items())}
-    core = {
-        "plan_hash": str(board.get("plan_hash") or "").strip(),
-        "open_objections": open_fp,
-        "resolved_ids": resolved_ids,
-        "contract": contract_fp,
-        "refs": refs,
-        "log_len": len(log),
-        "last_ts": last_ts,
-    }
-    return {
-        "v": 2,
-        "gen": int(board.get("debate_relay_gen") or 0),
-        "sidecar_sid": str(board.get("debate_sidecar_session_id") or "").strip(),
-        "gemini_cid": str(board.get("debate_gemini_cid") or "").strip(),
-        **core,
-        "fp": _item_digest(core),
-    }
-
-
-def _should_send_delta(board: dict[str, Any], marker: Any) -> tuple[bool, str]:
-    """Check whether delta mode is valid; otherwise return (False, fallback_reason)."""
-    if not isinstance(marker, dict):
-        return False, "no_marker"
-    last_ts = str(marker.get("last_ts") or "")
-    log_len = int(marker.get("log_len") or 0)
-    if not last_ts and log_len <= 0:
-        return False, "no_marker"
-    if int(marker.get("gen") or -1) != int(board.get("debate_relay_gen") or 0):
-        return False, "gen_changed"
-    cur_sid = str(board.get("debate_sidecar_session_id") or "").strip()
-    prev_sid = str(marker.get("sidecar_sid") or "").strip()
-    if (cur_sid or prev_sid) and cur_sid != prev_sid:
-        return False, "sidecar_session_changed"
-    cur_cid = str(board.get("debate_gemini_cid") or "").strip()
-    prev_cid = str(marker.get("gemini_cid") or "").strip()
-    if cur_cid and prev_cid and cur_cid != prev_cid:
-        return False, "gemini_cid_changed"
-    if bool(board.get("debate_relay_fresh_chat")):
-        return False, "sidecar_fresh_chat"
-    return True, ""
-
-
-def build_context_delta(board: dict[str, Any], marker: dict[str, Any]) -> dict[str, Any]:
-    """Deterministically compute only the new/changed slices since ``marker``."""
-    last_ts = str(marker.get("last_ts") or "")
-    marker_log_len = int(marker.get("log_len") or 0)
-    seen_refs = {str(r) for r in (marker.get("refs") or [])}
-    log = [x for x in (board.get("plan_debate_log") or []) if isinstance(x, dict)]
-    if last_ts:
-        new_entries = [x for x in log if str(x.get("ts") or "") > last_ts][-6:]
-    elif marker_log_len > 0:
-        new_entries = log[marker_log_len:][-6:]
-    else:
-        new_entries = []
-
-    new_slices = [
-        s
-        for s in (board.get("debate_shared_slices") or [])
-        if isinstance(s, dict) and str(s.get("ref") or "") not in seen_refs
-    ][-3:]
-
-    open_map = _open_objections_map(board)
-    prev_open_raw = marker.get("open_objections")
-    prev_open = prev_open_raw if isinstance(prev_open_raw, dict) else {}
-    new_objections = [o for oid, (o, dg) in sorted(open_map.items()) if prev_open.get(oid) != dg]
-
-    resolved_ids = _resolved_objection_ids(board)
-    prev_resolved = {str(x) for x in (marker.get("resolved_ids") or [])}
-    newly_resolved_ids = [oid for oid in resolved_ids if oid not in prev_resolved]
-
-    contract_map = _contract_map(board)
-    prev_contract_raw = marker.get("contract")
-    prev_contract = prev_contract_raw if isinstance(prev_contract_raw, dict) else {}
-    revised_contract = [c for cname, (c, dg) in sorted(contract_map.items()) if prev_contract.get(cname) != dg]
-
-    # Stale-delta guard: never silently drop a pinned contract item or an open objection.
-    emitted_open_ids = {str(o.get("id") or "").strip() for o in new_objections}
-    emitted_contract_names = {str(c.get("name") or "").strip() for c in revised_contract}
-    guard_ok = True
-    if (prev_open_raw is not None and not isinstance(prev_open_raw, dict)) or (
-        prev_contract_raw is not None and not isinstance(prev_contract_raw, dict)
-    ):
-        guard_ok = False
-    for oid, (_, dg) in open_map.items():
-        if prev_open.get(oid) != dg and oid not in emitted_open_ids:
-            guard_ok = False
-            break
-    if guard_ok:
-        for cname, (_, dg) in contract_map.items():
-            if prev_contract.get(cname) != dg and cname not in emitted_contract_names:
-                guard_ok = False
-                break
-
-    return {
-        "new_entries": new_entries,
-        "new_slices": new_slices,
-        "new_objections": new_objections,
-        "newly_resolved_ids": newly_resolved_ids,
-        "revised_contract": revised_contract,
-        "pinned_contract_names": sorted(contract_map.keys()),
-        "guard_ok": guard_ok,
-    }
-
-
-def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any]) -> str:
-    """Compact continuation turn for the persistent relay chat: only what is
-    NEW since the last delivered turn (log entries, slices, objections,
-    resolved ids, revised contract lines) plus a 3-line schema reminder."""
-    delta = build_context_delta(board, marker)
-    lines = [
-        f"[FrostByte Debate | DELTA turn | plan_hash={str(board.get('plan_hash') or '(unset)')} | fb_sid={str(board.get('session_key') or '')}]",
-        "Earlier context is already in this chat - do NOT restate it and do NOT re-request slices listed as delivered.",
-    ]
-    new_entries = delta["new_entries"]
-    if new_entries:
-        lines.append("New since your last turn:")
-        for it in new_entries:
-            role = str(it.get("role") or it.get("actor") or "?")
-            st = str(it.get("stance") or "vote")
-            note = str(it.get("note") or "").strip().replace("\n", " ")[:180]
-            extra = ""
-            if it.get("objections"):
-                extra += f" (raises: {', '.join(str(o.get('id')) for o in it['objections'] if isinstance(o, dict))})"
-            if it.get("responses"):
-                extra += f" (answers: {', '.join(str(r.get('objection_id')) for r in it['responses'] if isinstance(r, dict))})"
-            if it.get("branches"):
-                extra += f" (branches: {', '.join(str(b.get('id') or '?') + ':' + str(b.get('status') or 'open') for b in it['branches'] if isinstance(b, dict))})"
-            lines.append(f"- {role} {st}: {note}{extra}")
-    else:
-        lines.append("New since your last turn: (none - following up on the open thread above; share your take or next move.)")
-    if delta["new_objections"]:
-        lines.append("New/updated open objections:")
-        for o in delta["new_objections"][:6]:
-            oid = str(o.get("id") or "")
-            sev = str(o.get("severity") or "major")
-            claim = str(o.get("claim") or "").strip().replace("\n", " ")[:160]
-            lines.append(f"- {oid} [{sev}]: {claim}")
-    if delta["newly_resolved_ids"]:
-        lines.append(f"Resolved objection IDs: {', '.join(delta['newly_resolved_ids'])}")
-    if delta["revised_contract"]:
-        lines.append("New/revised pinned contract items:")
-        for c in delta["revised_contract"][:8]:
-            cname = str(c.get("name") or "").strip()
-            ctype = str(c.get("type") or "spec").strip()
-            cval = str(c.get("value") or "").strip().replace("\n", " ")[:140]
-            lines.append(f"- [{ctype}] {cname} = {cval}")
-    if delta["pinned_contract_names"]:
-        lines.append(f"Pinned contract (must confirm all in contract_confirmed on accept): {', '.join(delta['pinned_contract_names'])}")
-    new_slices = delta["new_slices"]
-    if new_slices:
-        lines.append("New slices delivered locally (ground truth):")
-        for s in new_slices:
-            # Quality Mode delivers bigger slices (2k) so the remote can reason over
-            # real bodies instead of 600-char teasers.
-            _cap = 2000 if collab_blackboard.quality_mode() else 600
-            lines.append(f"--- {s.get('ref')}\n{str(s.get('content') or '')[:_cap]}")
-    open_ids = [
-        str(o.get("id") or "")
-        for o in (board.get("plan_open_objections") or [])
-        if isinstance(o, dict)
-        and str(o.get("severity") or "") in ("blocker", "major")
-        and str(o.get("status") or "open") not in collab_blackboard.DEBATE_CLOSED_OBJECTION_STATUSES
-    ]
-    lines.append(_board_state_line(board))
-    qfb = _debate_quality_feedback(board).strip()
-    if qfb:
-        lines.append(qfb)
-    lines.append(_phase_move_hint(board))
-    _qm = collab_blackboard.quality_mode()
-    _analysis_rule = (
-        'ALWAYS include "analysis": free-form reasoning (>=200 words) - state the hypotheses you '
-        "considered and rejected and why - BEFORE the verdict fields. "
-        if _qm
-        else ""
-    )
-    _reason_cap = "reasoning<=5" if _qm else "reasoning<=2"
-    _evidence_cap = "evidence<=8" if _qm else "evidence<=3"
-    lines.append(
-        f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash [never "n/a"], summary, '
-        f"{_analysis_rule}{_reason_cap}, {_evidence_cap} [verified:true only for seen file:line slices], what_if_risks>=1 new delta risk, "
-        "responses per objection ID, confidence>=0.85 only when grounded [else <0.85 + unverified_claims[]], "
-        "optional branches[] for root-anchored sub-ideas; keep every field natural and concise). "
-        + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
-    )
-    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -991,7 +763,7 @@ def repair_citations(text: str, evidence: str = "", repo: Path | None = None) ->
 
 
 def _build_blind_prompt(board: dict[str, Any]) -> str:
-    """Quality Mode: the relay's independent read, taken before any plan exists.
+    """Quality Mode: the challenger's independent read, taken before any plan exists.
 
     No debate log, no packet, no other actor's plan: only the goal and the repo
     map. This is the anti-anchoring baseline the later plan is compared against.
@@ -999,14 +771,14 @@ def _build_blind_prompt(board: dict[str, Any]) -> str:
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     repo_map = str(board.get("debate_repo_map") or "").strip()[:4000]  # round 11: slim blind
     return (
-        "You are the Web Relay ARCHITECT doing an INDEPENDENT first read.\n"
+        "You are the Challenger ARCHITECT doing an INDEPENDENT first read.\n"
         "You have NOT seen any other engineer's plan, and you must not assume one exists.\n"
         "Before anything else, give your own diagnosis: the 3 most likely failure modes or root "
         "causes for the goal, what evidence would confirm or falsify each, and the smallest change "
         "you would make. Be concrete and cite paths from the Repo Map only; if you need to read a "
         "file, use NEEDS_CONTEXT with an explicit range.\n"
         'Reply ONLY with one fb.debate.turn.v1 JSON: {"schema":"fb.debate.turn.v1",'
-        '"actor":"web_relay","stance":"verify","plan_hash":"blind-v1","summary":"...",'
+        '"actor":"challenger","stance":"verify","plan_hash":"blind-v1","summary":"...",'
         '"analysis":"<=150 words: hypotheses considered, what would falsify each, why alternatives were rejected; cite file paths only, never invent file:line you have not seen>",'
         '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"evidence":[{"kind":"file|reasoning","ref":"...","claim":"...","verified":false}],'
@@ -1020,7 +792,7 @@ def _build_blind_prompt(board: dict[str, Any]) -> str:
 def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     log = board.get("plan_debate_log") or []
     if (
-        actor == "web_relay"
+        actor == "challenger"
         and collab_blackboard.quality_mode()
         and not board.get("blind_analysis")
         and collab_blackboard.plan_author(board) != "main"
@@ -1030,7 +802,7 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     plan_text = ""
     plan_from_recent_log = False
     log = board.get("plan_debate_log") or []
-    max_log_entries = 6 if actor == "web_relay" else 12
+    max_log_entries = 6 if actor == "challenger" else 12
     for idx in range(len(log) - 1, -1, -1):
         item = log[idx]
         if isinstance(item, dict) and str(item.get("stance") or "") in ("propose", "revise"):
@@ -1039,30 +811,30 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             break
     if not plan_text and isinstance(board.get("last_audit_plan"), dict):
         plan_text = str(board.get("last_audit_plan", {}).get("text") or "")
-    # Remote actor prompts stay lean: fewer history entries (the persistent
-    # relay chat already remembers earlier turns) to cut generation latency.
+    # Challenger prompts stay lean: fewer history entries to cut latency;
+    # the packet + recent log carry the state (providers are one-shot).
     debate_ctx = collab_blackboard.format_plan_debate_log(
         board, max_entries=max_log_entries
     )
     packet = collab_blackboard.format_debate_packet(board)
     repo_map = str(board.get("debate_repo_map") or "").strip()
-    if actor == "web_relay":
+    if actor == "challenger":
         open_blockers = _open_blockers(board)
         executor_owns_plan = collab_blackboard.plan_author(board) == "main"
         has_proposal = any(
             isinstance(x, dict) and str(x.get("stance") or "") in ("propose", "revise") for x in log
         )
         if executor_owns_plan:
-            # Flow inversion: the executor authored the plan. The remote actor is a
+            # Flow inversion: the executor authored the plan. The challenger is a
             # BOUNDED CHALLENGER - it may object, ask for slices, or accept; it never
             # rewrites the plan of record (its proposals are advisory suggestions).
             _qm_prefix = (
-                "You are the Web Relay ARCHITECT + ADVERSARY (Quality Mode): your job is to find the flaw "
+                "You are the Challenger ARCHITECT + ADVERSARY (Quality Mode): your job is to find the flaw "
                 "a single strong model would miss, not to agree politely. "
                 if collab_blackboard.quality_mode()
                 else ""
             )
-            web_role_line = (
+            challenger_role_line = (
                 _qm_prefix
                 + "The Main IDE (executor) authored the plan of record and has full "
                 "repo access; you do NOT. Attack it: find a concrete failure mode, unstated assumption, or missing test "
@@ -1077,8 +849,8 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             # until a proposal EXISTS on the board this turn is PROPOSER work
             # (u18: need_context hops were being answered with a CHALLENGER
             # wrapper, so nobody ever proposed).
-            web_role_line = (
-                "You are the Web Relay PROPOSER. Produce a concrete initial plan with proposed_changes, "
+            challenger_role_line = (
+                "You are the Challenger PROPOSER. Produce a concrete initial plan with proposed_changes, "
                 "assumptions, trade-offs, and verification.commands/expected using stance='propose'. "
                 "Grounded-first: locate the relevant modules in the Repo Map below; if a core claim concerns a file "
                 "you have not seen a slice of yet, spend need_context reads on it BEFORE proposing (budget is limited "
@@ -1086,19 +858,19 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
                 "anything else goes in unverified_claims - never assert schema/field/file facts from memory."
             )
         elif open_blockers:
-            web_role_line = (
-                "You are the Web Relay REVISER. Address every open blocker/major objection via responses[] "
+            challenger_role_line = (
+                "You are the Challenger REVISER. Address every open blocker/major objection via responses[] "
                 "(objection_id, disposition, rationale, evidence_refs) and emit stance='revise' or 'counter'."
             )
         else:
-            web_role_line = (
-                "You are the Web Relay CHALLENGER. Critique assumptions, edge cases, and missing tests with "
+            challenger_role_line = (
+                "You are the Challenger ADVERSARY. Critique assumptions, edge cases, and missing tests with "
                 "concrete evidence; emit stance='counter' with objections[] if gaps exist, or 'accept' noting remaining risks."
             )
     else:
-        web_role_line = ""
+        challenger_role_line = ""
     role_line = {
-        "web_relay": web_role_line,
+        "challenger": challenger_role_line,
         "helper": (
             "You are the Helper actor (RETRIEVER & Fact Checker). In Quality Mode you do not approve designs: "
             "your job is to fetch the exact slices, verify factual claims against them, and report verified=true/false. "
@@ -1123,7 +895,7 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             "read the cited file:line slices yourself and respond to EVERY open objection ID "
             "(disposition='resolved' with verified evidence, or 'disputed' with counter-evidence)."
         )
-    if actor == "web_relay":
+    if actor == "challenger":
         role_line += (
         " If a local file slice is truly required, emit stance='need_context' with "
         "`NEEDS_CONTEXT: path/file.py:start-end` (or :symbol) in summary - several requests per turn are allowed; "
@@ -1156,7 +928,7 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         '"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
         '"assumptions":["..."],'
         '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
-        '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|web_relay"}],'
+        '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|challenger"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'
         '"proposed_changes":[{"file":"...","symbol":"...","change":"...","verify":"..."}],'
         '"branches":[{"id":"br-1","parent_id":"root","angle":"...","idea":"...","status":"open|grafted|pruned"}],'
@@ -1180,46 +952,15 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
 
 
 def build_debate_prompt(board: dict[str, Any], actor: str) -> str:
-    """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON."""
-    # Protocol v2: the relay chat is persistent - once the full context was
-    # delivered for the CURRENT conversation/session, later turns ship only
-    # the delta (short prompts => short generations => no timeouts).
-    if actor == "web_relay":
-        marker = board.get("debate_ctx_marker")
-        ok_delta, _ = _should_send_delta(board, marker)
-        if ok_delta and isinstance(marker, dict):
-            delta = build_context_delta(board, marker)
-            if delta.get("guard_ok"):
-                return _build_delta_prompt(board, actor, marker)
-    return _build_full_debate_prompt(board, actor)
+    """Build a self-contained prompt instructing the actor to emit a DebateTurn JSON.
 
-
-def measure_delta_savings(board: dict[str, Any], actor: str = "web_relay") -> dict[str, Any]:
-    """Pure, bounded chars-per-turn comparison between actual prompt and full resend."""
-    prompt = build_debate_prompt(board, actor)
-    full_prompt = _build_full_debate_prompt(board, actor)
-    if actor == "web_relay":
-        marker = board.get("debate_ctx_marker")
-        ok_delta, reason = _should_send_delta(board, marker)
-        if ok_delta and isinstance(marker, dict):
-            if not build_context_delta(board, marker).get("guard_ok"):
-                ok_delta, reason = False, "stale_guard"
-        mode = "delta" if ok_delta else "full"
-    else:
-        mode = "full"
-        reason = "non_relay_actor"
-    p_len = len(prompt)
-    f_len = len(full_prompt)
-    saved = max(0, f_len - p_len)
-    pct = round((saved / f_len) * 100.0, 1) if f_len > 0 else 0.0
-    return {
-        "mode": mode,
-        "fallback_reason": reason,
-        "prompt_chars": p_len,
-        "full_prompt_chars": f_len,
-        "saved_chars": saved,
-        "saving_pct": pct,
-    }
+    Providers are one-shot/stateless (native flash by default), so every
+    turn ships the full packet; there is no persistent-chat delta mode.
+    Legacy actor names are normalized to the canonical actor.
+    """
+    return _build_full_debate_prompt(
+        board, collab_blackboard._normalize_debate_actor(actor)
+    )
 
 
 def _debate_quality_feedback(board: dict[str, Any]) -> str:
@@ -1278,7 +1019,7 @@ def check_debate_fuses(
     if int(budget.get("chars_used") or 0) > int(budget.get("effective_chars_limit") or config.budget_chars):
         return "budget_exhausted"
     # cost_governor cross-phase exhaustion is intentionally NOT a debate fuse. The
-    # governor counts ALL relay traffic (context slices, review, expansion, ideation)
+    # governor counts ALL provider traffic (context slices, review, expansion, ideation)
     # against one global ceiling; a productive debate must never be frozen because an
     # optional phase spent the chars. Mandatory phases are also fail-open inside the
     # governor itself. The debate's real bounds are progress-based: the dynamic
@@ -1346,7 +1087,7 @@ def _missing_actors_for_convergence(board: dict[str, Any], conv: str) -> list[st
     quorum_pre = collab_blackboard._degraded_quorum_check(dict(board))
     waived = {str(quorum_pre.get("actor") or "")} if quorum_pre else set()
     if conv == "votes_pending":
-        role_map = (("helper", "helper"), ("reviewer", "web_relay"), ("executor", "main"))
+        role_map = (("helper", "helper"), ("reviewer", "challenger"), ("executor", "main"))
         return [
             actor
             for role, actor in role_map
@@ -1360,7 +1101,7 @@ def _missing_actors_for_convergence(board: dict[str, Any], conv: str) -> list[st
         ]
         signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
         missing: list[str] = []
-        for actor in ("helper", "web_relay", "main"):
+        for actor in ("helper", "challenger", "main"):
             if actor in waived:
                 continue
             confirmed = {str(x).strip() for x in (signoffs.get(actor) or [])}
@@ -1395,7 +1136,7 @@ def diagnose_debate_stall(
             "summary": "no board",
         }
     status = str(board.get("debate_status") or "").strip().lower()
-    waiting_for = str(board.get("debate_waiting_for") or "").strip().lower()
+    waiting_for = collab_blackboard._normalize_debate_actor(board.get("debate_waiting_for"))
     conv = collab_blackboard.compute_debate_convergence(dict(board))
     if status in collab_blackboard.DEBATE_TERMINAL_STATUSES or conv == "converged":
         return {
@@ -1442,7 +1183,7 @@ def diagnose_debate_stall(
     # Deadlock: parked on Main (or select_next_actor returned Main) even though Main already accepted.
     if (status == "waiting_main" or waiting_for == "main" or chosen == "main") and main_accepted:
         fallback = ""
-        for cand in (chosen, "helper", "web_relay"):
+        for cand in (chosen, "helper", "challenger"):
             if cand and cand != "main" and not _actor_is_exhausted(board, cand, available_actors=available_actors):
                 fallback = cand
                 break
@@ -1473,7 +1214,7 @@ def diagnose_debate_stall(
     # Waiting on or routed to an actor that has no usable turn left.
     if status == "waiting_provider" or _actor_is_exhausted(board, chosen, available_actors=available_actors):
         fallback = ""
-        for cand in ("helper", "web_relay", "main"):
+        for cand in ("helper", "challenger", "main"):
             if cand == "main" and main_accepted:
                 continue
             if not _actor_is_exhausted(board, cand, available_actors=available_actors):
@@ -1598,7 +1339,7 @@ _CONTEXT_TARGET_RE = re.compile(
     r"(?::GREP:[^\s:]+|:\d+(?:-\d+)?|:[A-Za-z_][\w.]*)?"
 )
 
-# Broker primitives v2 (relay request): structured read-only targets beyond raw
+# Broker primitives v2 (challenger request): structured read-only targets beyond raw
 # line ranges. All are LOCAL, cheap, and charged to the same context budget.
 _SPECIAL_TARGET_RE = re.compile(
     r"(?im)^\s*(?:NEEDS_CONTEXT:\s*)?(GLOB:[^\s]+|GIT:WORKSPACE|LEDGER:TAIL|BOARD:STATE|PYTEST:[^\s]+)\s*$"
@@ -1606,7 +1347,7 @@ _SPECIAL_TARGET_RE = re.compile(
 
 
 def _board_state_line(board: dict[str, Any]) -> str:
-    """Compact 'where the debate stands' summary for the persistent relay:
+    """Compact 'where the debate stands' summary for the challenger:
     pinned contract, per-actor sign-offs, delivered slice refs, votes."""
     contract = [
         str(c.get("name") or "").strip()
@@ -1620,7 +1361,7 @@ def _board_state_line(board: dict[str, Any]) -> str:
             "contract[" + ", ".join(contract[:8]) + "] signoffs: "
             + "/".join(
                 f"{a}={'Y' if len([x for x in (sign.get(a) or [])]) >= len(contract) else len(sign.get(a) or [])}"
-                for a in ("web_relay", "helper", "main")
+                for a in ("challenger", "helper", "main")
             )
         )
     refs = [str(s.get("ref") or "") for s in (board.get("debate_shared_slices") or []) if isinstance(s, dict)][:6]
@@ -1686,12 +1427,12 @@ def _goal_keywords(goal: str) -> list[str]:
     return out[:6]
 
 
-# Auth/relay-adjacent modules: their raw bodies are heavy in credential/session
-# vocabulary that trips provider content-safety filters on BOTH sides (relay
-# context and Main IDE echoes). Structure (symbols/constants) is safe and almost
+# Auth-adjacent modules: their raw bodies are heavy in credential/session
+# vocabulary that trips provider content-safety filters on BOTH sides
+# (provider context and Main IDE echoes). Structure (symbols/constants) is safe and almost
 # always sufficient for planning; bodies stay local. Disable via
 # FROSTBYTE_DEBATE_SENSITIVE_OUTLINE=0.
-_SENSITIVE_OUTLINE_RE = re.compile(r"(web_relay_[a-z]+|state_store|quota_auth|mitm_auth)", re.I)
+_SENSITIVE_OUTLINE_RE = re.compile(r"(state_store|quota_auth|mitm_auth)", re.I)
 
 
 def _sensitive_outline_enabled() -> bool:
@@ -1740,7 +1481,7 @@ def _outline_single_file(workspace: Path, target: str) -> str:
 def build_repo_map(workspace: Path, *, max_files: int = 50, max_chars: int = 2800, goal_keywords: list[str] | None = None) -> str:
     """Deterministic module -> top-level symbols outline, built once per debate.
 
-    Gives remote actors (Web Relay has no filesystem) the repo structure for
+    Gives provider actors (no filesystem access) the repo structure for
     free: first-pass proposals hit real files instead of burning need_context
     hops on guesses. AST parse, no LLM, capped output. Goal-matching files are
     ranked FIRST (reverse-alphabet fallback would truncate them out of the cap).
@@ -2006,183 +1747,6 @@ def _maybe_prefetch_goal_context(
         return board
 
 
-def _relay_preflight(
-    session_key: str, board: dict[str, Any], providers: dict[str, Any], *, base_dir: Path | str | None = None
-) -> dict[str, Any]:
-    """Cheap 15s PING before the first REAL relay turn of a debate (user idea,
-    post-u21): a throttled Gemini account answers even fresh chats with canned
-    errors - better to learn that for 1 small call than to burn a 13k prompt +
-    retries. Marked once per debate; failure degrades the relay up front."""
-    if str(board.get("debate_preflight") or ""):
-        return board
-    prov = providers.get("web_relay") if isinstance(providers, dict) else None
-    rid = str(getattr(prov, "relay_id", "") or "").strip()
-    if not rid:
-        return collab_blackboard.update_blackboard(session_key, {"debate_preflight": "skipped"}, base_dir=base_dir)
-    ok = False
-    from .cost_governor import CostGovernor
-
-    gov = CostGovernor(session_key, collab_dir=base_dir)
-    try:
-        from . import web_relay_client, web_relay_cdp
-
-        # Transport host: make sure the relay browser exists so the PING (and
-        # every later relay call) runs in a real browser context (u22 fix).
-        # The sidecar and plain-HTTP transports need no browser at all.
-        try:
-            if web_relay_client._relay_transport_mode() not in ("http", "sidecar"):
-                web_relay_cdp.ensure_relay_browser(getattr(prov, "relay_dir", None))
-        except Exception:
-            pass
-
-        res = None
-        ping_prompt = "Reply with exactly one word: PONG"
-        for _attempt in range(3):
-            dec = gov.check_and_reserve(
-                "debate",
-                estimated_prompt_chars=len(ping_prompt),
-                model="fast",
-            )
-            if not dec.allowed:
-                return collab_blackboard.update_blackboard(
-                    session_key,
-                    {
-                        "debate_preflight": "budget_exhausted",
-                        "debate_relay_degraded": True,
-                        "debate_status": "budget_exhausted",
-                        "debate_outcome_reason": f"cost_governor:{dec.reason}",
-                    },
-                    base_dir=base_dir,
-                )
-            res_ok = False
-            res_chars = 0
-            sent_m = "fast"
-            try:
-                res = web_relay_client.stream_gemini_turn(
-                    prompt=ping_prompt,
-                    relay_id=rid,
-                    model="fast",
-                    effort="low",
-                    timeout=40,
-                    purpose="preflight",
-                    base_dir=getattr(prov, "relay_dir", None),
-                )
-                summ0 = (res or {}).get("summary") if isinstance(res, dict) else None
-                txt0 = str(
-                    (res or {}).get("display_text")
-                    or (res or {}).get("text")
-                    or (summ0 or {}).get("display_text")
-                    or (summ0 or {}).get("text")
-                    or ""
-                ) if isinstance(res, dict) else ""
-                res_chars = len(txt0)
-                if isinstance(res, dict):
-                    sent_m = str(res.get("sent_model") or (summ0 or {}).get("sent_model") or "fast")
-                res_ok = bool(txt0) and "pong" in txt0.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(txt0)
-            finally:
-                gov.commit(
-                    dec.reservation_id,
-                    phase="debate",
-                    prompt_chars=len(ping_prompt),
-                    response_chars=res_chars,
-                    model=sent_m,
-                    ok=res_ok,
-                )
-            if res_ok:
-                break
-            # A single transient sidecar restart (reload/crash) must NOT permanently degrade the
-            # whole debate - back off briefly and re-probe before giving up.
-            if _attempt < 2:
-                time.sleep(4)
-        summ = (res or {}).get("summary") if isinstance(res, dict) else None
-        text = str(
-            (res or {}).get("display_text")
-            or (res or {}).get("text")
-            or (summ or {}).get("display_text")
-            or (summ or {}).get("text")
-            or ""
-        ) if isinstance(res, dict) else ""
-        ok = bool(text) and "pong" in text.lower()[:40] and not web_relay_client.is_canned_gemini_error_text(text)
-    except Exception:
-        ok = False
-    patch: dict[str, Any] = {"debate_preflight": "ok" if ok else "failed"}
-    if not ok:
-        patch["debate_relay_degraded"] = True
-    try:
-        budget = dict(board.get("debate_budget") or {})
-        budget["provider_calls"] = int(budget.get("provider_calls") or 0) + 1
-        patch["debate_budget"] = budget
-    except (TypeError, ValueError):
-        pass
-    return collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
-
-
-def _sync_relay_chat(session_key: str, board: dict[str, Any], providers: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
-    """Protocol v2 transport hygiene: track the relay conversation generation
-    and start every NEW debate on a fresh chat. Aged conversations are the
-    main cause of slow/timed-out relay turns (user's manual chats are fast
-    precisely because they are new)."""
-    prov = providers.get("web_relay") if isinstance(providers, dict) else None
-    rid = str(getattr(prov, "relay_id", "") or "").strip()
-    if not rid:
-        return board
-    try:
-        from . import web_relay_store
-
-        rdir = getattr(prov, "relay_dir", None)
-        rel = web_relay_store.load_relay(rid, rdir)
-        gen = int(rel.get("generation") or 0)
-    except Exception:
-        return board
-    patch: dict[str, Any] = {}
-    prev_gen = int(board.get("debate_relay_gen") or -1)
-    if gen != prev_gen:
-        patch["debate_relay_gen"] = gen
-        patch["debate_ctx_marker"] = {}  # new conversation: delta history invalid
-    relay_has_turn = any(
-        isinstance(x, dict) and str(x.get("role") or x.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
-        for x in (board.get("plan_debate_log") or [])
-    )
-    if not relay_has_turn and int(board.get("debate_start_gen") or -1) != gen:
-        patch["debate_start_gen"] = gen
-        eff_gen = gen
-        try:
-            goal_txt = str(board.get("goal_summary") or board.get("primary_goal") or "")[:1200]
-            rel2 = web_relay_store.rotate_relay_session(
-                rid,
-                summary=f"[fb-debate {session_key}] A new pre-execution plan debate starts now (fresh chat by design). Goal: {goal_txt}",
-                reason="debate_start",
-                base_dir=rdir,
-            )
-            if isinstance(rel2, dict):
-                eff_gen = int(rel2.get("generation") or gen)
-                patch["debate_relay_gen"] = eff_gen
-        except Exception:
-            pass
-        patch["debate_sidecar_session_id"] = f"{rid}:{eff_gen}"
-    elif not str(board.get("debate_sidecar_session_id") or "").strip():
-        patch["debate_sidecar_session_id"] = f"{rid}:{gen}"
-    if patch:
-        board = collab_blackboard.update_blackboard(session_key, patch, base_dir=base_dir)
-    return board
-
-
-def _mark_relay_ctx(session_key: str, board: dict[str, Any], *, base_dir: Path | str | None = None) -> dict[str, Any]:
-    """Record a deterministic context fingerprint of what the relay chat now
-    contains so the next turn can ship a delta instead of the whole world."""
-    try:
-        fp = _context_fingerprint(board)
-        if not fp.get("last_ts") and int(fp.get("log_len") or 0) <= 0:
-            return board
-        return collab_blackboard.update_blackboard(
-            session_key,
-            {"debate_ctx_marker": fp, "debate_relay_fresh_chat": False},
-            base_dir=base_dir,
-        )
-    except Exception:
-        return board
-
-
 _SLICE_RANGE_RE = re.compile(r"^(.+?):[lL]?(\d+)\s*-\s*[lL]?(\d+)$")
 
 
@@ -2232,7 +1796,12 @@ def step_debate(
 ) -> dict[str, Any]:
     """Run one debate step (schedule one actor), record its turn, and apply fuses."""
     cfg = config or debate_config_from_env()
-    providers = providers or {}
+    # Normalize provider keys so a caller still keying the challenger by its
+    # legacy name lands on the canonical actor.
+    providers = {
+        collab_blackboard._normalize_debate_actor(k): v
+        for k, v in (providers or {}).items()
+    }
     board = collab_blackboard.load_blackboard(session_key, base_dir=base_dir)
     budget = init_debate_budget(board, cfg)
     collab_blackboard.update_blackboard(session_key, {"debate_budget": budget}, base_dir=base_dir)
@@ -2257,19 +1826,10 @@ def step_debate(
 
         # Zero-hop grounding before round 1: seed shared slices from the goal.
         board = _maybe_prefetch_goal_context(session_key, board, cfg, base_dir=base_dir)
-        board = _sync_relay_chat(session_key, board, providers, base_dir=base_dir)
-        if "web_relay" in providers and str(board.get("debate_preflight") or "") == "" and not any(
-            isinstance(x, dict)
-            and str(x.get("role") or x.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
-            for x in (board.get("plan_debate_log") or [])
-        ):
-            board = _relay_preflight(session_key, board, providers, base_dir=base_dir)
 
-        chosen = str(actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})).strip().lower()
-        if chosen == "helper" and _relay_degraded(list(board.get("plan_debate_log") or [])):
-            collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": True}, base_dir=base_dir)
-        elif chosen == "web_relay" and board.get("debate_relay_degraded"):
-            collab_blackboard.update_blackboard(session_key, {"debate_relay_degraded": False}, base_dir=base_dir)
+        chosen = collab_blackboard._normalize_debate_actor(
+            actor or select_next_actor(board, available_actors=set(providers.keys()) | {"main"})
+        )
         if chosen == "main":
             stances_now = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
             main_accepted = (
@@ -2318,39 +1878,10 @@ def step_debate(
                     base_dir=base_dir,
                 )
         prompt = build_debate_prompt(board, chosen)
-        if chosen == "web_relay":
-            try:
-                m_snap = measure_delta_savings(board, chosen)
-                prev_m = dict(board.get("debate_delta_metrics") or {})
-                turns = int(prev_m.get("turns") or 0) + 1
-                delta_turns = int(prev_m.get("delta_turns") or 0) + (1 if m_snap["mode"] == "delta" else 0)
-                full_turns = int(prev_m.get("full_turns") or 0) + (1 if m_snap["mode"] == "full" else 0)
-                tot_sent = int(prev_m.get("total_sent_chars") or 0) + int(m_snap["prompt_chars"])
-                tot_full = int(prev_m.get("total_full_equiv_chars") or 0) + int(m_snap["full_prompt_chars"])
-                saved = max(0, tot_full - tot_sent)
-                board = collab_blackboard.update_blackboard(
-                    session_key,
-                    {
-                        "debate_delta_metrics": {
-                            "turns": turns,
-                            "delta_turns": delta_turns,
-                            "full_turns": full_turns,
-                            "total_sent_chars": tot_sent,
-                            "total_full_equiv_chars": tot_full,
-                            "avg_chars_before": round(tot_full / turns, 1),
-                            "avg_chars_after": round(tot_sent / turns, 1),
-                            "saved_chars": saved,
-                            "saving_pct": round((saved / tot_full) * 100.0, 1) if tot_full > 0 else 0.0,
-                        }
-                    },
-                    base_dir=base_dir,
-                )
-            except Exception:
-                pass
         from .cost_governor import CostGovernor
 
         gov = CostGovernor(session_key, collab_dir=base_dir)
-        turn_model = str(getattr(provider, "web_model", "") or getattr(provider, "name", "") or chosen)
+        turn_model = str(getattr(provider, "model", "") or "" or getattr(provider, "name", "") or chosen)
         dec_turn = gov.check_and_reserve(
             "debate",
             estimated_prompt_chars=len(prompt),
@@ -2382,7 +1913,7 @@ def step_debate(
                 model=str(_smeta0.get("sent_model") or turn_model),
                 ok=bool(getattr(locals().get("result", None), "ok", False)),
             )
-        # Local context broker: fulfill web_relay need_context requests with
+        # Local context broker: fulfill challenger need_context requests with
         # bounded, secret-redacted workspace slices (reuses the legacy
         # NEEDS_CONTEXT machinery), within a per-debate read budget. When the
         # budget is exhausted or a path is unresolvable, the need_context turn
@@ -2403,7 +1934,7 @@ def step_debate(
         seen_ctx: set[str] = set(delivered_refs)
         seen_reqs: set[str] = set()
         while (
-            chosen == "web_relay"
+            chosen == "challenger"
             and getattr(result, "ok", False)
             and isinstance(getattr(result, "turn", None), dict)
             and str(result.turn.get("stance") or "").strip().lower() == "need_context"
@@ -2434,7 +1965,7 @@ def step_debate(
             hop_cap = min(4096, rem_chars)
             from . import smart_router
 
-            # Sensitive-module policy: auth/relay files return structure only.
+            # Sensitive-module policy: auth files return structure only.
             _lines = [ln.strip() for ln in str(req_text or "").splitlines() if ln.strip()]
             special_blocks: list[str] = []
             file_lines: list[str] = []
@@ -2520,11 +2051,18 @@ def step_debate(
             collab_blackboard.try_acquire_debate_step_lease(
                 session_key, holder, ttl_sec=cfg.step_lease_ttl_sec, base_dir=base_dir
             )
+            # One-shot provider: no chat memory, so the hop prompt must be
+            # self-contained (goal + compact log headers + delivered slices).
+            _broker_ph = collab_blackboard._normalize_plan_hash(board.get("plan_hash"))
             prompt = (
-                f"[Local Context Broker hop {ctx_hops}/{int(cfg.context_max_hops)} "
-                f"| plan_hash={str(board.get('plan_hash') or 'n/a')}]\n"
-                "Your earlier turns and the previously delivered slices are already in this chat - do NOT restate or re-request them.\n"
-                "Newly delivered slices:\n"
+                f"[Local Context Broker hop {ctx_hops}/{int(cfg.context_max_hops)}"
+                + (f" | plan_hash={_broker_ph}" if _broker_ph else "")
+                + "]\n"
+                "You are the Challenger in a pre-execution plan debate. "
+                f"Goal: {str(board.get('goal_summary') or board.get('primary_goal') or '').strip()[:600]}\n"
+                "Recent debate log:\n"
+                + (_broker_recent_log(board, max_entries=6) or "(none yet)")
+                + "\nNewly delivered slices (ground truth; do not re-request them):\n"
                 + ctx_block
                 + "\n"
                 + _phase_move_hint(board)
@@ -2532,7 +2070,7 @@ def step_debate(
                 "least one reasoning item AND a verification object (commands+expected), otherwise the turn is rejected. "
                 "Keep it compact: summary <=300 chars, reasoning 1-2 items, evidence refs only for what these slices prove; "
                 "only emit another need_context if a listed target above was NOT delivered. "
-                'Shape: {"schema":"fb.debate.turn.v1","actor":"web_relay","stance":"propose|revise|counter|accept",'
+                'Shape: {"schema":"fb.debate.turn.v1","actor":"challenger","stance":"propose|revise|counter|accept",'
                 '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[],"responses":[],'
                 '"verification":{"commands":["python -m pytest -q"],"expected":["..."]},"confidence":0.0}'
             )
@@ -2565,25 +2103,6 @@ def step_debate(
             if not turn.get("plan_hash"):
                 turn["plan_hash"] = str(board.get("plan_hash") or "")
         board = collab_blackboard.record_debate_turn(session_key, turn, base_dir=base_dir)
-        if chosen == "web_relay" and getattr(result, "ok", False) and getattr(result, "turn", None):
-            smeta = getattr(result, "session_meta", None) or {}
-            new_cid = str(smeta.get("gemini_cid") or "").strip()
-            prev_cid = str(board.get("debate_gemini_cid") or "").strip()
-            fresh_chat = bool(smeta.get("rollover")) or (bool(prev_cid) and bool(new_cid) and new_cid != prev_cid)
-            if new_cid and new_cid != prev_cid:
-                board = collab_blackboard.update_blackboard(
-                    session_key, {"debate_gemini_cid": new_cid}, base_dir=base_dir
-                )
-            if fresh_chat:
-                board = collab_blackboard.update_blackboard(
-                    session_key,
-                    {"debate_ctx_marker": {}, "debate_relay_fresh_chat": True},
-                    base_dir=base_dir,
-                )
-            else:
-                # The relay chat now contains everything up to this turn: arm the
-                # delta mode for the next relay turn (Protocol v2).
-                board = _mark_relay_ctx(session_key, board, base_dir=base_dir)
         fuse = check_debate_fuses(board, cfg)
         if fuse:
             board = collab_blackboard.update_blackboard(
@@ -2622,7 +2141,7 @@ def _generate_main_memo(session_key: str, board: dict[str, Any], *, base_dir: Pa
         prompt = (
             "You are the Helper writing a handoff for the Main IDE executor who did NOT follow this debate.\n"
             f"Execution brief:\n{brief}\n\nRecent debate log:\n{log_txt}\n\n"
-            'Reply ONLY JSON {"memo":"<=320 chars: key design decisions already settled by Web Relay so the executor can apply directly without re-thinking",'
+            'Reply ONLY JSON {"memo":"<=320 chars: key design decisions already settled by the debate so the executor can apply directly without re-thinking",'
             '"focus":"<=140 chars: the single most likely weak point the executor should watch during implementation, or none"}.'
         )
         from .cost_governor import CostGovernor

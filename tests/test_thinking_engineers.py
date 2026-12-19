@@ -18,7 +18,7 @@ def _turn(**kw):
     base = {
         "schema": cb.DEBATE_TURN_SCHEMA,
         "round": 1,
-        "actor": "web_relay",
+        "actor": "challenger",
         "model": "test",
         "stance": "propose",
         "plan_hash": "h1",
@@ -88,7 +88,7 @@ class DebateSchemaTests(unittest.TestCase):
             self.assertNotIn("what_if_risks_insufficient", cb.validate_debate_turn(turn))
 
     def test_build_debate_prompt_includes_what_if_risks_requirement(self) -> None:
-        prompt = debate_engine.build_debate_prompt({"goal_summary": "test goal"}, "web_relay")
+        prompt = debate_engine.build_debate_prompt({"goal_summary": "test goal"}, "challenger")
         self.assertIn("what_if_risks", prompt)
         self.assertIn(">= 5", prompt)
         self.assertIn("delta", prompt)
@@ -144,7 +144,7 @@ class DebateBlackboardTests(unittest.TestCase):
         self.assertIn(long_reason, tpath.read_text(encoding="utf-8"))
 
     def test_main_accept_without_responses_is_fail_closed(self) -> None:
-        # Web Relay raises a blocker objection.
+        # Challenger raises a blocker objection.
         counter = _turn(
             stance="counter",
             objections=[
@@ -182,7 +182,7 @@ class DebateBlackboardTests(unittest.TestCase):
             base_dir=self.cdir,
         )
         cb.record_debate_turn(self.sid, _turn(actor="helper", stance="accept", reasoning=["verified"]), base_dir=self.cdir)
-        cb.record_debate_turn(self.sid, _turn(actor="web_relay", stance="accept", reasoning=["ok"]), base_dir=self.cdir)
+        cb.record_debate_turn(self.sid, _turn(actor="challenger", stance="accept", reasoning=["ok"]), base_dir=self.cdir)
         board = cb.record_debate_turn(
             self.sid,
             _turn(actor="main", stance="accept", reasoning=["independent analysis"], responses=[]),
@@ -222,7 +222,7 @@ class DebateEngineTests(unittest.TestCase):
 
     def test_step_records_provider_turn_and_schedules_main_next(self) -> None:
         class FakeProvider:
-            name = "web_relay"
+            name = "challenger"
 
             def __init__(self):
                 self.calls = 0
@@ -231,37 +231,37 @@ class DebateEngineTests(unittest.TestCase):
                 self.calls += 1
                 stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
+                    ok=True, provider="native_flash", turn=_turn(actor="challenger", stance=stance)
                 )
 
         prov = FakeProvider()
         board = debate_engine.step_debate(
-            self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir
+            self.sid, providers={"challenger": prov}, actor="challenger", base_dir=self.cdir
         )
         self.assertEqual(board["reviewer_plan_vote"], "agree")
         self.assertEqual(int(board["debate_turn_index"]), 1)
 
-        # Next step: independent CHALLENGER turn for web_relay before helper/main.
-        board2 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="web_relay", base_dir=self.cdir)
-        self.assertEqual(board2["debate_actor_stance"].get("web_relay"), "accept")
+        # Next step: independent CHALLENGER turn before helper/main.
+        board2 = debate_engine.step_debate(self.sid, providers={"challenger": prov}, actor="challenger", base_dir=self.cdir)
+        self.assertEqual(board2["debate_actor_stance"].get("challenger"), "accept")
         self.assertEqual(int(board2["debate_turn_index"]), 2)
 
         # Then Main gets the floor → engine sets waiting_main without calling a provider.
-        board3 = debate_engine.step_debate(self.sid, providers={"web_relay": prov}, actor="main", base_dir=self.cdir)
+        board3 = debate_engine.step_debate(self.sid, providers={"challenger": prov}, actor="main", base_dir=self.cdir)
         self.assertEqual(board3["debate_status"], "waiting_main")
         self.assertEqual(board3["debate_waiting_for"], "main")
 
     def test_provider_failure_becomes_abstain_not_accept(self) -> None:
         class FailingProvider:
-            name = "web_relay"
+            name = "challenger"
 
             def run_turn(self, prompt, *, actor="", packet=None):
-                return debate_providers.DebateTurnResult(ok=False, provider="web_relay", error="timeout")
+                return debate_providers.DebateTurnResult(ok=False, provider="native_flash", error="timeout")
 
         board = debate_engine.step_debate(
-            self.sid, providers={"web_relay": FailingProvider()}, actor="web_relay", base_dir=self.cdir
+            self.sid, providers={"challenger": FailingProvider()}, actor="challenger", base_dir=self.cdir
         )
-        self.assertEqual(board["debate_actor_stance"].get("web_relay"), "abstain")
+        self.assertEqual(board["debate_actor_stance"].get("challenger"), "abstain")
         self.assertNotEqual(board["reviewer_plan_vote"], "agree")
 
     def test_fuses(self) -> None:
@@ -440,43 +440,42 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.cdir = Path(self._tmp.name) / "collab"
-        self.rdir = Path(self._tmp.name) / "relay"
         self.sid = "wire-sess"
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_select_next_actor_runs_helper_before_main_and_routes_web_relay_blocker(self) -> None:
+    def test_select_next_actor_runs_helper_before_main_and_routes_challenger_blocker(self) -> None:
         board = {
             "plan_consensus": "pending",
-            "plan_debate_log": [{"actor": "web_relay", "stance": "propose", "note": "plan"}],
-            "debate_actor_stance": {"web_relay": "propose"},
+            "plan_debate_log": [{"actor": "challenger", "stance": "propose", "note": "plan"}],
+            "debate_actor_stance": {"challenger": "propose"},
             "plan_open_objections": [],
         }
-        # After a Web Relay proposal, an independent CHALLENGER turn comes first.
+        # After a challenger proposal, an independent CHALLENGER turn comes first.
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
-            "web_relay",
+            debate_engine.select_next_actor(board, available_actors={"challenger", "helper", "main"}),
+            "challenger",
         )
-        board["plan_debate_log"].append({"actor": "web_relay", "stance": "accept", "note": "challenged"})
-        board["debate_actor_stance"]["web_relay"] = "accept"
+        board["plan_debate_log"].append({"actor": "challenger", "stance": "accept", "note": "challenged"})
+        board["debate_actor_stance"]["challenger"] = "accept"
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            debate_engine.select_next_actor(board, available_actors={"challenger", "helper", "main"}),
             "helper",
         )
         board["plan_open_objections"] = [
-            {"id": "obj-001", "severity": "blocker", "status": "open", "raised_by": "web_relay"}
+            {"id": "obj-001", "severity": "blocker", "status": "open", "raised_by": "challenger"}
         ]
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            debate_engine.select_next_actor(board, available_actors={"challenger", "helper", "main"}),
             "helper",
         )
         board["helper_plan_vote"] = "agree"
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
+            debate_engine.select_next_actor(board, available_actors={"challenger", "helper", "main"}),
             "main",
         )
-        # Non-web_relay proposer triggers CHALLENGER turn for web_relay.
+        # Non-challenger proposer triggers CHALLENGER turn for challenger.
         board_cc = {
             "plan_consensus": "negotiating",
             "plan_debate_log": [{"actor": "main", "stance": "propose", "note": "alt plan"}],
@@ -484,15 +483,15 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             "plan_open_objections": [],
         }
         self.assertEqual(
-            debate_engine.select_next_actor(board_cc, available_actors={"web_relay", "helper", "main"}),
-            "web_relay",
+            debate_engine.select_next_actor(board_cc, available_actors={"challenger", "helper", "main"}),
+            "challenger",
         )
         board["plan_open_objections"] = [
             {"id": "obj-002", "severity": "blocker", "status": "open", "raised_by": "helper"}
         ]
         self.assertEqual(
-            debate_engine.select_next_actor(board, available_actors={"web_relay", "helper", "main"}),
-            "web_relay",
+            debate_engine.select_next_actor(board, available_actors={"challenger", "helper", "main"}),
+            "challenger",
         )
 
     def test_helper_provider_uses_4096_max_tokens(self) -> None:
@@ -511,8 +510,8 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
     def test_run_collab_job_wires_debate_engine_when_enabled(self) -> None:
         from frostbyte import smart_router
 
-        class FakeWebProvider:
-            name = "web_relay"
+        class FakeChallengerProvider:
+            name = "challenger"
 
             def __init__(self):
                 self.calls = 0
@@ -521,7 +520,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                 self.calls += 1
                 stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
+                    ok=True, provider="native_flash", turn=_turn(actor="challenger", stance=stance)
                 )
 
         class FakeHelperProvider:
@@ -538,10 +537,9 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                 "purpose": "plan",
                 "prompt": "Audit and fix debate wiring",
                 "collab_dir": str(self.cdir),
-                "relay_dir": str(self.rdir),
                 "debate_enabled": True,
                 "debate_providers": {
-                    "web_relay": FakeWebProvider(),
+                    "challenger": FakeChallengerProvider(),
                     "helper": FakeHelperProvider(),
                 },
             }
@@ -556,8 +554,8 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
     def test_run_collab_job_hybrid_pack_wires_debate_without_write_lock(self) -> None:
         from frostbyte import collab_blackboard as cb, smart_router
 
-        class FakeWebProvider:
-            name = "web_relay"
+        class FakeChallengerProvider:
+            name = "challenger"
 
             def __init__(self):
                 self.calls = 0
@@ -566,7 +564,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                 self.calls += 1
                 stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
+                    ok=True, provider="native_flash", turn=_turn(actor="challenger", stance=stance)
                 )
 
         class FakeHelperProvider:
@@ -583,8 +581,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                 "purpose": "hybrid_pack",
                 "prompt": "Analyze architecture options",
                 "collab_dir": str(self.cdir),
-                "relay_dir": str(self.rdir),
-                "debate_providers": {"web_relay": FakeWebProvider(), "helper": FakeHelperProvider()},
+                "debate_providers": {"challenger": FakeChallengerProvider(), "helper": FakeHelperProvider()},
             }
         )
         self.assertTrue(res["ok"])
@@ -598,18 +595,6 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         # the executor until it proposes (zero remote turns recorded).
         self.assertEqual(list(b["plan_debate_log"]), [])
 
-    def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
-        from frostbyte import web_relay_client
-
-        with patch.object(web_relay_client, "_get_relay_lock", side_effect=TimeoutError("locked")):
-            with self.assertRaises(TimeoutError) as ctx:
-                web_relay_client.stream_gemini_turn(
-                    prompt="hi",
-                    relay_id="ws_busy",
-                    timeout=60,
-                    base_dir=self.rdir,
-                )
-        self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
 
     def test_debate_enabled_defaults_true_and_honors_zero_override(self) -> None:
         import os
@@ -621,8 +606,8 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
         with patch.dict(os.environ, {"FROSTBYTE_DEBATE_ENABLED": "0"}):
             self.assertFalse(debate_engine.debate_enabled())
 
-        class FakeWebProvider:
-            name = "web_relay"
+        class FakeChallengerProvider:
+            name = "challenger"
 
             def __init__(self):
                 self.calls = 0
@@ -631,7 +616,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                 self.calls += 1
                 stance = "propose" if self.calls == 1 else "accept"
                 return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
+                    ok=True, provider="native_flash", turn=_turn(actor="challenger", stance=stance)
                 )
 
         with patch.dict(os.environ, env_clean, clear=True):
@@ -641,84 +626,22 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
                     "purpose": "plan",
                     "prompt": "Default debate loop check",
                     "collab_dir": str(self.cdir),
-                    "relay_dir": str(self.rdir),
-                    "debate_providers": {"web_relay": FakeWebProvider()},
+                    "debate_providers": {"challenger": FakeChallengerProvider()},
                 }
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["debate_status"], "waiting_main")
 
-    def test_run_collab_job_hybrid_pack_wires_debate_without_write_lock(self) -> None:
-        from frostbyte import collab_blackboard as cb, smart_router
 
-        class FakeWebProvider:
-            name = "web_relay"
-
-            def __init__(self):
-                self.calls = 0
-
-            def run_turn(self, prompt, *, actor="", packet=None):
-                self.calls += 1
-                stance = "propose" if self.calls == 1 else "accept"
-                return debate_providers.DebateTurnResult(
-                    ok=True, provider="web_relay", turn=_turn(actor="web_relay", stance=stance)
-                )
-
-        class FakeHelperProvider:
-            name = "helper"
-
-            def run_turn(self, prompt, *, actor="", packet=None):
-                return debate_providers.DebateTurnResult(
-                    ok=True, provider="helper", turn=_turn(actor="helper", stance="accept")
-                )
-
-        res = smart_router.run_collab_job(
-            {
-                "session_key": f"{self.sid}-hybrid",
-                "purpose": "hybrid_pack",
-                "prompt": "Analyze architecture options",
-                "collab_dir": str(self.cdir),
-                "relay_dir": str(self.rdir),
-                "debate_providers": {"web_relay": FakeWebProvider(), "helper": FakeHelperProvider()},
-            }
-        )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["purpose"], "hybrid_pack")
-        self.assertEqual(res["debate_status"], "waiting_main")
-        # hybrid_pack must NOT activate the pre-execution file write-lock.
-        b = cb.load_blackboard(f"{self.sid}-hybrid", base_dir=self.cdir)
-        self.assertEqual(b["plan_consensus"], "none")
-        self.assertEqual(b["plan_negotiation_round"], 0)
-        # Flow inversion: remote providers do not author a plan; the job parks on
-        # the executor until it proposes (zero remote turns recorded).
-        self.assertEqual(list(b["plan_debate_log"]), [])
-
-    def test_stream_gemini_turn_fails_fast_on_relay_lock_timeout(self) -> None:
-        from frostbyte import web_relay_client
-
-        with patch.object(web_relay_client, "_get_relay_lock", side_effect=TimeoutError("locked")):
-            with self.assertRaises(TimeoutError) as ctx:
-                web_relay_client.stream_gemini_turn(
-                    prompt="hi",
-                    relay_id="ws_busy",
-                    timeout=60,
-                    base_dir=self.rdir,
-                )
-        self.assertIn("relay_lock_busy:ws_busy", str(ctx.exception))
 
     def test_hook_keeps_conceptual_hybrid_pack_and_tri_role_qa_in_debate_purpose(self) -> None:
         import os
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             tp = Path(tmp)
-            rdir = tp / "web_relay"
             cdir = tp / "collab"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart", "auto_route_model": "smart"},
-                base_dir=rdir,
-            )
             dispatched: list[dict[str, object]] = []
 
             def fake_dispatch(job, *, timeout_sec=0.0):
@@ -728,9 +651,7 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             fake_dec = {
                 "route": "hybrid_pack",
                 "reason": "arch_tradeoff",
-                "web_model": "thinking",
                 "effort": "high",
-                "relay_topic": "arch",
                 "needs_local_context": False,
                 "needs_project_overview": False,
                 "needs_runtime_brief": False,
@@ -748,7 +669,6 @@ class DebateWiringAndSchedulingTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, env_no_pytest, clear=True),
                 patch.object(Config, "from_env", return_value=Config(data_dir=tp)),
-                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
                 patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
                 patch.object(hook, "_try_dashboard_collab_dispatch", side_effect=fake_dispatch),
@@ -821,13 +741,12 @@ class AuditAnomalyFixTests(unittest.TestCase):
 
     def test_hook_injects_debate_packet_when_waiting_main(self) -> None:
         import os
-        from frostbyte import hook, smart_router, web_relay_store
+        from frostbyte import hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "web_relay"
             sid = "hook-wait-main"
             prompt = "lanjutkan perbaikan"
             cb.update_blackboard(
@@ -844,13 +763,8 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 },
                 base_dir=cdir,
             )
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
                 "route": "tools",
-                "web_model": "fast",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -861,7 +775,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 os.environ,
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 },
                 clear=False,
@@ -876,7 +789,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                         "workspacePath": str(base),
                     },
                     config=Config(data_dir=base / "data"),
-                    relay_base_dir=rdir,
                 )
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("FrostByte Execution Brief", msg)
@@ -946,24 +858,19 @@ class AuditAnomalyFixTests(unittest.TestCase):
     def test_followup_tools_turn_resets_stale_rejected_prespin_without_active_plan(self) -> None:
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             sid = "sess-stale-prespin"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             collab_blackboard.update_blackboard(
                 sid,
                 {
                     "goal_summary": "Audit arsitektur",
                     "primary_goal": "Audit arsitektur",
-                    "last_route": "web_relay",
+                    "last_route": "hybrid_pack",
                     "last_audit_plan": {},
                 },
                 base_dir=cdir,
@@ -978,7 +885,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
             )
             fake_dec = {
                 "route": "tools",
-                "web_model": "fast",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -989,7 +895,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 os.environ,
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 },
                 clear=False,
@@ -1004,31 +909,24 @@ class AuditAnomalyFixTests(unittest.TestCase):
                         "workspacePath": str(base),
                     },
                     config=Config(data_dir=base / "data"),
-                    relay_base_dir=rdir,
                 )
             board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
             self.assertEqual(collab_blackboard.compute_plan_consensus(board), "none")
             self.assertEqual(board.get("helper_plan_vote"), "pending")
             self.assertEqual(board.get("plan_hash"), "")
 
-    def test_pre_dispatched_task_avoids_subagent_spawn_and_timed_out_prespin_fails_open(self) -> None:
+    def test_pre_dispatched_job_avoids_subagent_spawn_and_timed_out_prespin_fails_open(self) -> None:
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             sid = "sess-anti-stall"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
-                "route": "web_relay",
-                "web_model": "fast",
+                "route": "hybrid_pack",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -1040,7 +938,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
             env_no_pytest.update(
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 }
             )
@@ -1048,8 +945,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 os.environ,
                 env_no_pytest,
                 clear=True,
-            ), patch.object(
-                web_relay_store, "resolve_web_relay_dir", return_value=rdir
             ), patch.object(
                 collab_blackboard, "resolve_collab_dir", return_value=cdir
             ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
@@ -1065,56 +960,45 @@ class AuditAnomalyFixTests(unittest.TestCase):
                     config=Config(data_dir=base / "data"),
                 )
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("pre_dispatched_task_id=task_pre_999", msg)
-            self.assertIn("do NOT spawn a `fb-web-relay` subagent", msg)
+            self.assertIn("mode=tri_role_qa", msg)
+            self.assertIn("native debate was dispatched", msg)
 
-            # Timed-out prespin task with pending votes must fail open on write-gate instead of deadlocking.
-            collab_blackboard.set_pending_web_task(
-                sid,
-                task_id="task_prespin_timeout",
-                purpose="plan",
-                model="fast",
-                relay_id="ws_test",
-                status="running",
-                base_dir=cdir,
-            )
+            # Timed-out prespin job with pending votes must fail open on write-gate instead of deadlocking.
+            import time as _time
+
             collab_blackboard.update_blackboard(
                 sid,
                 {
                     "plan_negotiation_round": 1,
                     "helper_plan_vote": "pending",
                     "reviewer_plan_vote": "pending",
+                    "debate_status": "idle",
+                    "plan_debate_log": [],
+                    "pending_collab_job": {
+                        "task_id": "task_prespin_timeout",
+                        "purpose": "plan",
+                        "status": "running",
+                        "created_at": _time.time() - 3600.0,
+                    },
                 },
                 base_dir=cdir,
             )
-            with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir), patch.object(
-                web_relay_store, "resolve_web_relay_dir", return_value=rdir
-            ), patch.object(
-                web_relay_store,
-                "load_task",
-                return_value={"task_id": "task_prespin_timeout", "status": "timed_out"},
-            ):
+            with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir):
                 gate_res = hook._check_collab_write_lock(sid)
             self.assertIsNone(gate_res)
 
     def test_tools_turn0_prespin_activates_gate_and_running_debate_status(self) -> None:
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             sid = "sess-tools-turn0"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
                 "route": "tools",
-                "web_model": "fast",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -1127,7 +1011,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
             env_no_pytest.update(
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 }
             )
@@ -1136,8 +1019,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 env_no_pytest,
                 clear=True,
             ), patch.object(
-                web_relay_store, "resolve_web_relay_dir", return_value=rdir
-            ), patch.object(
                 collab_blackboard, "resolve_collab_dir", return_value=cdir
             ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
                 hook, "_try_dashboard_collab_dispatch", return_value={"task_id": "task_prespin_1", "status": "running"}
@@ -1145,7 +1026,7 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 out = hook.handle_pre_invocation(
                     {
                         "conversationId": sid,
-                        "prompt": "Audit dan perbaiki timeout di src/frostbyte/web_relay_client.py",
+                        "prompt": "Audit dan perbaiki timeout di src/frostbyte/smart_router.py",
                         "invocationNum": 0,
                         "workspacePath": str(base),
                     },
@@ -1161,13 +1042,12 @@ class AuditAnomalyFixTests(unittest.TestCase):
         import json
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             sid = "sess-brand-new-after-ss"
             tpath = base / "transcript.jsonl"
             tpath.write_text(
@@ -1178,7 +1058,7 @@ class AuditAnomalyFixTests(unittest.TestCase):
                                 "step_index": 0,
                                 "source": "USER_EXPLICIT",
                                 "type": "USER_INPUT",
-                                "content": "<USER_REQUEST>\nAudit koneksi putus di web_relay_client.py\n</USER_REQUEST>",
+                                "content": "<USER_REQUEST>\nAudit koneksi putus di smart_router.py\n</USER_REQUEST>",
                             }
                         ),
                         json.dumps(
@@ -1194,13 +1074,8 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
                 "route": "tools",
-                "web_model": "fast",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -1213,7 +1088,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
             env_no_pytest.update(
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 }
             )
@@ -1221,8 +1095,6 @@ class AuditAnomalyFixTests(unittest.TestCase):
                 os.environ,
                 env_no_pytest,
                 clear=True,
-            ), patch.object(
-                web_relay_store, "resolve_web_relay_dir", return_value=rdir
             ), patch.object(
                 collab_blackboard, "resolve_collab_dir", return_value=cdir
             ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
@@ -1242,155 +1114,20 @@ class AuditAnomalyFixTests(unittest.TestCase):
             self.assertIn("Pre-Execution Gate: ACTIVE", msg)
 
 
-class TestWebRelayProviderRecovery(unittest.TestCase):
-    def test_retries_3_times_with_cdp_recovery_and_1_to_2s_intervals_before_succeeding(self) -> None:
-        from frostbyte import smart_router, web_relay_client, web_relay_store
-
-        provider = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=30)
-        valid_turn = json.dumps(_turn(actor="web_relay", stance="propose"))
-        outcomes = [
-            {"status": "completed", "display_text": ""},
-            {"status": "timed_out", "display_text": ""},
-            {"status": "failed", "display_text": ""},
-            {"status": "completed", "display_text": valid_turn},
-        ]
-        sleep_calls: list[float] = []
-        cdp_calls: list[dict] = []
-
-        def fake_start(**_kw):
-            return {"task_id": f"t_{len(sleep_calls)}"}
-
-        def fake_wait(_tid, **_kw):
-            return outcomes.pop(0)
-
-        def fake_recover(**kw):
-            cdp_calls.append(kw)
-            return {"triggered": True, "logged_in": True}
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
-            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
-            patch.object(web_relay_client, "start_background_turn", side_effect=fake_start) as m_start,
-            patch.object(smart_router, "_wait_until_terminal", side_effect=fake_wait),
-            patch.object(web_relay_client, "_recover_cdp_session_with_backoff", side_effect=fake_recover),
-            patch("time.sleep", side_effect=lambda s: sleep_calls.append(float(s))),
-        ):
-            res = provider.run_turn("review this", actor="web_relay")
-
-        self.assertTrue(res.ok)
-        self.assertIsNotNone(res.turn)
-        self.assertEqual(m_start.call_count, 4)
-        self.assertEqual(sleep_calls, [1.0, 1.5, 2.0])
-        self.assertEqual(len(cdp_calls), 3)
-
-    def test_exhausts_3_retries_and_returns_not_ok_without_approving(self) -> None:
-        from frostbyte import smart_router, web_relay_client, web_relay_store
-
-        provider = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=30)
-        sleep_calls: list[float] = []
-        cdp_calls: list[dict] = []
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
-            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
-            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "t_1"}) as m_start,
-            patch.object(smart_router, "_wait_until_terminal", return_value={"status": "completed", "display_text": ""}),
-            patch.object(
-                web_relay_client,
-                "_recover_cdp_session_with_backoff",
-                side_effect=lambda **kw: cdp_calls.append(kw) or {"triggered": True, "logged_in": False},
-            ),
-            patch("time.sleep", side_effect=lambda s: sleep_calls.append(float(s))),
-        ):
-            res = provider.run_turn("review this", actor="web_relay")
-
-        self.assertFalse(res.ok)
-        self.assertEqual(res.error, "web_relay_empty")
-        self.assertEqual(m_start.call_count, 4)
-        self.assertEqual(sleep_calls, [1.0, 1.5, 2.0])
-        self.assertEqual(len(cdp_calls), 3)
-
-    def test_honors_zero_retries_and_tight_deadline_skips_cdp_recovery(self) -> None:
-        from frostbyte import smart_router, web_relay_client, web_relay_store
-
-        p0 = debate_providers.WebRelayDebateProvider(relay_id="r0", timeout_sec=30, max_retries=0)
-        self.assertEqual(p0.max_retries, 0)
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
-            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
-            patch.object(web_relay_client, "start_background_turn", return_value={"task_id": "t_0"}) as m_start,
-            patch.object(smart_router, "_wait_until_terminal", return_value={"status": "failed", "display_text": ""}),
-            patch.object(web_relay_client, "_recover_cdp_session_with_backoff") as m_cdp,
-            patch("time.sleep") as m_sleep,
-        ):
-            res0 = p0.run_turn("review this", actor="web_relay")
-
-        self.assertFalse(res0.ok)
-        self.assertEqual(res0.error, "web_relay_failed")
-        self.assertEqual(m_start.call_count, 1)
-        self.assertEqual(m_cdp.call_count, 0)
-        self.assertEqual(m_sleep.call_count, 0)
-
-        # Near deadline (<12s left): rem_fn(0) returns < 12 and cancels orphaned running task
-        p1 = debate_providers.WebRelayDebateProvider(relay_id="r1", timeout_sec=15, max_retries=1, retry_intervals=(0.01,))
-        self.assertEqual(p1.max_retries, 1)
-        clock = {"t": 100.0}
-
-        def fake_mono() -> float:
-            return clock["t"]
-
-        def fake_wait_seq(_tid, **_kw):
-            if len(observed_rem) == 0 and _tid == "t_a":
-                clock["t"] += 10.0  # only 5s left (< 12s CDP threshold)
-                return {"status": "running", "display_text": ""}
-            return {"status": "completed", "display_text": valid_turn}
-
-        observed_rem: list[int] = []
-
-        def fake_cdp(**kw):
-            observed_rem.append(int(kw["rem_fn"](0)))
-            return {"triggered": False, "status": "skipped", "logged_in": False}
-
-        valid_turn = json.dumps(_turn(actor="web_relay", stance="propose"))
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(web_relay_store, "resolve_web_relay_dir", return_value=Path(tmp)),
-            patch.object(web_relay_store, "get_active_account_id", return_value="acct_1"),
-            patch.object(web_relay_client, "start_background_turn", side_effect=[{"task_id": "t_a"}, {"task_id": "t_b"}]),
-            patch.object(smart_router, "_wait_until_terminal", side_effect=fake_wait_seq),
-            patch.object(web_relay_client, "cancel_task") as m_cancel,
-            patch.object(web_relay_client, "_recover_cdp_session_with_backoff", side_effect=fake_cdp),
-            patch("time.monotonic", side_effect=fake_mono),
-            patch("time.sleep"),
-        ):
-            res1 = p1.run_turn("review this", actor="web_relay")
-
-        self.assertTrue(res1.ok)
-        self.assertEqual(observed_rem, [5])
-        m_cancel.assert_called_once()
 
 
 class TriRoleNaturalFlowTests(unittest.TestCase):
-    def test_prespin_pending_does_not_leak_to_fb_web_status_instruction(self) -> None:
+    def test_prespin_pending_does_not_leak_to_status_instruction(self) -> None:
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
-                "route": "web_relay",
-                "web_model": "fast",
+                "route": "hybrid_pack",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -1403,13 +1140,11 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             env_no_pytest.update(
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 }
             )
             with (
                 patch.dict(os.environ, env_no_pytest, clear=True),
-                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
                 patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
                 patch.object(
@@ -1429,13 +1164,12 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                 )
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertNotIn("prespin_pending", msg)
-            self.assertNotIn("fb_web_status(task_id=\"prespin_pending\"", msg)
-            self.assertIn("fb-web-relay", msg)
+            self.assertIn("[2. Senior Reviewer", msg)
 
     def test_helper_note_allows_1200_chars_for_addressed_to_all_three(self) -> None:
         import os
 
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         long_note = " ".join(f"branch{i}" for i in range(180))  # > 1200 chars
@@ -1443,14 +1177,9 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             mdir = base / "mitm"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_resp = {
-                "route": "web_relay",
+                "route": "hybrid_pack",
                 "mutates_or_executes": False,
                 "needs_project_overview": False,
                 "needs_local_context": False,
@@ -1459,7 +1188,6 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                 "meta_orchestrator_audit": False,
                 "addressed_to_all_three": True,
                 "target_hints": [],
-                "web_model": "fast",
                 "plan_prespin": False,
                 "requires_post_review": False,
                 "helper_note": long_note,
@@ -1470,7 +1198,6 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                     "Kalian bertiga bahas ide ini",
                     workspace_cwd=base,
                     mitm_dir=mdir,
-                    web_state={"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
                 )
             note = str(dec.get("helper_note") or "")
             self.assertGreater(len(note), 1000)
@@ -1486,7 +1213,6 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, env_no_pytest, clear=True),
                 patch.object(Config, "from_env", return_value=Config(data_dir=base / "data")),
-                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
                 patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=dec),
                 patch.object(hook, "_try_dashboard_collab_dispatch", side_effect=fake_dispatch),
@@ -1511,7 +1237,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             base = Path(tmp)
             tri_brief = smart_router.pack_collab_brief(
                 session_key="sess-tri-brief",
-                decision={"route": "hybrid_pack", "addressed_to_all_three": True, "web_model": "fast"},
+                decision={"route": "hybrid_pack", "addressed_to_all_three": True},
                 collab_dir=base / "collab",
             )
             self.assertIn("Roundtable Mode (Natural Root-Branching)", tri_brief)
@@ -1520,7 +1246,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
 
             normal_brief = smart_router.pack_collab_brief(
                 session_key="sess-normal-brief",
-                decision={"route": "web_relay", "addressed_to_all_three": False, "web_model": "pro"},
+                decision={"route": "hybrid_pack", "addressed_to_all_three": False},
                 collab_dir=base / "collab",
             )
             self.assertIn("fb.debate.turn.v1", normal_brief)
@@ -1528,20 +1254,14 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
 
     def test_tri_role_qa_not_hijacked_when_answer_includes_fix_plan(self) -> None:
         import os
-        from frostbyte import collab_blackboard, hook, smart_router, web_relay_store
+        from frostbyte import collab_blackboard, hook, smart_router
         from frostbyte.config import Config
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
-            web_relay_store.update_state(
-                {"logged_in": True, "auto_route": True, "auto_route_policy": "smart"},
-                base_dir=rdir,
-            )
             fake_dec = {
-                "route": "web_relay",
-                "web_model": "fast",
+                "route": "hybrid_pack",
                 "effort": "low",
                 "router_source": "test",
                 "router_ms": 1,
@@ -1554,13 +1274,11 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             env_no_pytest.update(
                 {
                     "FROSTBYTE_COLLAB_DIR": str(cdir),
-                    "FROSTBYTE_WEB_RELAY_DIR": str(rdir),
                     "FROSTBYTE_MITM_DIR": str(base / "mitm"),
                 }
             )
             with (
                 patch.dict(os.environ, env_no_pytest, clear=True),
-                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
                 patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
                 patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec),
                 patch.object(
@@ -1606,10 +1324,10 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                     "reviewer_plan_vote": "agree",
                     "executor_plan_vote": "agree",
                     "debate_status": "low_confidence",
-                    "debate_actor_confidence": {"web_relay": 0.82, "helper": 0.92, "main": 0.92},
+                    "debate_actor_confidence": {"challenger": 0.82, "helper": 0.92, "main": 0.92},
                     "debate_quality": {"grounded_ratio": 1.0},
                     "debate_agreed_contract": [{"name": "c1"}],
-                    "debate_contract_signoffs": {"helper": ["c1"], "web_relay": ["c1"], "main": ["c1"]},
+                    "debate_contract_signoffs": {"helper": ["c1"], "challenger": ["c1"], "main": ["c1"]},
                 },
                 base_dir=cdir,
             )
@@ -1618,16 +1336,15 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             self.assertIsNotNone(denial)
             reason = str(denial.get("reason") or "")
             self.assertIn("low_confidence", reason)
-            self.assertIn("web_relay=0.82<0.85", reason)
+            self.assertIn("challenger=0.82<0.85", reason)
             self.assertNotIn("plan_hash mismatch", reason)
 
     def test_plan_vote_agree_redispatches_bounded_when_low_confidence(self) -> None:
-        from frostbyte import cli, collab_blackboard, smart_router, web_relay_store
+        from frostbyte import cli, collab_blackboard, smart_router
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cdir = base / "collab"
-            rdir = base / "relay"
             mdir = base / "mitm"
             sid = "sess-agree-wake"
             board = collab_blackboard.update_blackboard(
@@ -1641,10 +1358,10 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                     "reviewer_plan_vote": "agree",
                     "executor_plan_vote": "agree",
                     "debate_status": "low_confidence",
-                    "debate_actor_confidence": {"web_relay": 0.82, "helper": 0.92, "main": 0.92},
+                    "debate_actor_confidence": {"challenger": 0.82, "helper": 0.92, "main": 0.92},
                     "debate_quality": {"grounded_ratio": 1.0},
                     "debate_agreed_contract": [{"name": "c1"}],
-                    "debate_contract_signoffs": {"helper": ["c1"], "web_relay": ["c1"], "main": ["c1"]},
+                    "debate_contract_signoffs": {"helper": ["c1"], "challenger": ["c1"], "main": ["c1"]},
                 },
                 base_dir=cdir,
             )
@@ -1656,7 +1373,6 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
 
             with (
                 patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir),
-                patch.object(web_relay_store, "resolve_web_relay_dir", return_value=rdir),
                 patch.object(smart_router, "trigger_collab_job_async", side_effect=_fake_trigger),
             ):
                 d1, g1, a1 = cli._maybe_redispatch_after_agree(sid, board, max_retries=2)
@@ -1668,7 +1384,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
             self.assertTrue(d2)
             self.assertFalse(d3)
             self.assertEqual(g1, "low_confidence")
-            self.assertEqual(a1, "web_relay")
+            self.assertEqual(a1, "challenger")
             self.assertEqual(len(dispatched), 2)
             self.assertEqual(collab_blackboard.compute_debate_quality_gate(b3), "low_confidence")
 
@@ -1687,45 +1403,44 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                 "helper_plan_vote": "agree",
                 "reviewer_plan_vote": "agree",
                 "executor_plan_vote": "agree",
-                "debate_actor_stance": {"web_relay": "accept", "helper": "accept", "main": "accept"},
-                "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92, "main": 0.92},
+                "debate_actor_stance": {"challenger": "accept", "helper": "accept", "main": "accept"},
+                "debate_actor_confidence": {"challenger": 0.92, "helper": 0.92, "main": 0.92},
                 "debate_shared_slices": [{"ref": "src/shared.py:1-1", "content": "x = 1"}],
                 "debate_unverified_claims": {
-                    "web_relay": ["src/shared.py:1 is already shared"],
+                    "challenger": ["src/shared.py:1 is already shared"],
                     "helper": ["src/missing_secret.py:99 needs verification"],
                 },
                 "plan_debate_log": [
-                    {"role": "web_relay", "stance": "propose", "note": "p"},
+                    {"role": "challenger", "stance": "propose", "note": "p"},
                     {"role": "helper", "stance": "accept", "note": "ok"},
                 ],
             }
             self.assertEqual(debate_engine.select_next_actor(board), "helper")
 
-    def test_delta_prompt_and_pack_collab_brief_preserve_gate_constraints(self) -> None:
+    def test_debate_prompt_and_pack_collab_brief_preserve_gate_constraints(self) -> None:
         from frostbyte import debate_engine, smart_router
 
         board = {
-            "session_key": "sess-delta-cons",
+            "session_key": "sess-gate-cons",
             "plan_hash": "",
             "plan_negotiation_round": 2,
-            "debate_actor_confidence": {"web_relay": 0.78, "helper": 0.92, "main": 0.92},
+            "debate_actor_confidence": {"challenger": 0.78, "helper": 0.92, "main": 0.92},
             "debate_agreed_contract": [{"name": "pytest", "type": "exit_code", "value": "0"}],
             "plan_debate_log": [{"role": "helper", "stance": "accept", "note": "ok"}],
             "debate_shared_slices": [],
             "plan_open_objections": [],
         }
-        marker = {"log_len": 0, "slice_refs": [], "objection_sigs": [], "contract_items": [], "closed_objection_ids": []}
-        dp = debate_engine._build_delta_prompt(board, "web_relay", marker)
+        dp = debate_engine.build_debate_prompt(board, "challenger")
         self.assertNotIn("plan_hash=n/a", dp)
         self.assertIn("contract_confirmed", dp)
         self.assertIn("what_if_risks", dp)
-        self.assertIn("confidence>=0.85", dp)
+        self.assertIn("confidence", dp)
         self.assertIn("low_confidence", dp)
 
         with tempfile.TemporaryDirectory() as tmp:
             brief = smart_router.pack_collab_brief(
                 session_key="sess-brief-cons",
-                decision={"route": "web_relay", "addressed_to_all_three": False},
+                decision={"route": "hybrid_pack", "addressed_to_all_three": False},
                 collab_dir=Path(tmp),
             )
         self.assertIn("what_if_risks[]", brief)
@@ -1747,7 +1462,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                     "helper_plan_vote": "agree",
                     "reviewer_plan_vote": "agree",
                     "executor_plan_vote": "agree",
-                    "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92, "main": 0.92},
+                    "debate_actor_confidence": {"challenger": 0.92, "helper": 0.92, "main": 0.92},
                     "debate_quality": {"grounded_ratio": 1.0},
                     "debate_verification": {},
                 },
@@ -1778,7 +1493,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                     "plan_consensus": "negotiating",
                     "helper_plan_vote": "agree",
                     "reviewer_plan_vote": "agree",
-                    "debate_actor_confidence": {"web_relay": 0.92, "helper": 0.92},
+                    "debate_actor_confidence": {"challenger": 0.92, "helper": 0.92},
                     "debate_quality": {"grounded_ratio": 1.0},
                 },
                 base_dir=cdir,
@@ -1886,7 +1601,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
                 {"type": "spec", "name": "b_item", "value": "2"},
                 {"type": "flag", "name": "a_item", "value": "1"},
             ],
-            "debate_contract_signoffs": {"web_relay": ["a_item"]},
+            "debate_contract_signoffs": {"challenger": ["a_item"]},
             "plan_open_objections": [
                 {"id": "obj-1", "severity": "major", "status": "open", "claim": "check old_1", "evidence_ref": "src/old_1.py:3"}
             ],
@@ -1899,7 +1614,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
         self.assertNotIn("OLD_CONTENT_0_", pkt1)
         # old_1 is referenced by the open objection -> kept in full (body budget)
         self.assertIn("OLD_CONTENT_1_", pkt1)
-        # Unreferenced history is a handle, not a body: the relay re-requests on need.
+        # Unreferenced history is a handle, not a body: the challenger re-requests on need.
         for idx in (2, 3, 4, 5):
             self.assertIn(f"src/old_{idx}.py:1-10 [sha256:", pkt1)
             self.assertNotIn(f"OLD_CONTENT_{idx}_", pkt1)
@@ -1908,7 +1623,7 @@ class TriRoleNaturalFlowTests(unittest.TestCase):
         board_t2 = dict(board_t1)
         board_t2["debate_status"] = "waiting_main"
         board_t2["debate_waiting_for"] = "main"
-        board_t2["debate_contract_signoffs"] = {"web_relay": ["a_item", "b_item"], "helper": ["a_item", "b_item"]}
+        board_t2["debate_contract_signoffs"] = {"challenger": ["a_item", "b_item"], "helper": ["a_item", "b_item"]}
         board_t2["debate_budget"] = {"provider_calls": 3, "chars_used": 1800}
         pkt2 = cb.format_debate_packet(board_t2)
 

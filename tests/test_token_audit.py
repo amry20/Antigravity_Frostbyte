@@ -1,4 +1,4 @@
-"""Regression tests for `frostbyte token-audit` (Bagian A) and relay token optimizations (Bagian B)."""
+"""Regression tests for `frostbyte token-audit` and debate token optimizations."""
 
 from __future__ import annotations
 
@@ -35,10 +35,9 @@ def _sample_turn(actor: str, stance: str, *, what_if: list[dict[str, str]] | Non
     }
 
 
-def test_token_audit_aggregates_categories_and_relay_tasks(tmp_path: Path) -> None:
+def test_token_audit_aggregates_categories(tmp_path: Path) -> None:
     data_dir = tmp_path / "fb_data"
     collab_dir = data_dir / "collab"
-    relay_dir = data_dir / "web_relay"
     sid = "sess-audit-1"
 
     _write_json(
@@ -58,35 +57,10 @@ def test_token_audit_aggregates_categories_and_relay_tasks(tmp_path: Path) -> No
     tpath = collab_dir / "debate" / f"{sid}.jsonl"
     tpath.parent.mkdir(parents=True, exist_ok=True)
     turns = [
-        _sample_turn("web_relay", "propose"),
+        _sample_turn("challenger", "propose"),
         _sample_turn("helper", "accept"),
     ]
     tpath.write_text("\n".join(json.dumps(t) for t in turns) + "\n", encoding="utf-8")
-
-    _write_json(
-        relay_dir / "tasks" / "t1.json",
-        {
-            "task_id": "t1",
-            "purpose": "",
-            "model": "fast",
-            "status": "completed",
-            "created_at": 910.0,
-            "prompt": "You are the Web Relay PROPOSER.\nplan_hash=plan-opt-1\nRepo Map (x):\n[FrostByte Debate Packet | plan_hash=plan-opt-1]",
-            "text": '{"stance":"propose"}',
-        },
-    )
-    _write_json(
-        relay_dir / "tasks" / "t2.json",
-        {
-            "task_id": "t2",
-            "purpose": "",
-            "model": "fast",
-            "status": "completed",
-            "created_at": 920.0,
-            "prompt": f"[FrostByte Debate | DELTA turn | plan_hash=plan-opt-1 | fb_sid={sid}]\nNew since your last turn:",
-            "text": '{"stance":"accept"}',
-        },
-    )
 
     rep = token_audit.build_token_audit_report(data_dir=data_dir, limit=5)
     assert rep["exit_code"] == 0
@@ -100,8 +74,6 @@ def test_token_audit_aggregates_categories_and_relay_tasks(tmp_path: Path) -> No
     assert cats["contract_chars"] > 0
     assert cats["reasoning_chars"] > 0
     assert rep["avg_chars_per_turn"] > 0.0
-    assert rep["relay_summary"]["initial_packet_tasks"] == 1
-    assert rep["relay_summary"]["delta_turn_tasks"] == 1
     json.dumps(rep, allow_nan=False)
 
 
@@ -114,24 +86,20 @@ def test_token_audit_readonly_missing_and_corrupt_safe(tmp_path: Path) -> None:
 
     data_dir = tmp_path / "corrupt_data"
     collab_dir = data_dir / "collab"
-    relay_dir = data_dir / "web_relay"
     collab_dir.mkdir(parents=True)
     (collab_dir / "debate").mkdir(parents=True)
-    (relay_dir / "tasks").mkdir(parents=True)
 
     (collab_dir / "bad-board.json").write_text("{truncated json", encoding="utf-8")
     (collab_dir / "debate" / "bad-board.jsonl").write_text(
-        json.dumps(_sample_turn("web_relay", "propose")) + "\n{corrupt_line\n",
+        json.dumps(_sample_turn("challenger", "propose")) + "\n{corrupt_line\n",
         encoding="utf-8",
     )
     (collab_dir / "legacy-sess.json").write_text(json.dumps({"session_key": "legacy-sess"}), encoding="utf-8")
-    (relay_dir / "tasks" / "bad_task.json").write_text("{bad", encoding="utf-8")
 
     rep = token_audit.build_token_audit_report(data_dir=data_dir, limit=10)
     assert rep["exit_code"] == 0
     assert rep["corrupt_boards"] == 1
     assert rep["corrupt_transcript_lines"] == 1
-    assert rep["relay_summary"]["corrupt_tasks"] == 1
     by_sid = {s["session_key"]: s for s in rep["sessions"]}
     assert "legacy-sess" in by_sid
     assert "debate_budget" in by_sid["legacy-sess"]["missing_fields"]
@@ -214,148 +182,6 @@ def test_opt_format_plan_debate_log_dedupes_repeated_what_if() -> None:
     assert formatted.count("Non-finite float in ratio") == 1
     # Original board log remains untouched
     assert len(board["plan_debate_log"][1]["what_if_risks"]) == 3
-
-
-def test_delta_builder_deterministic_and_emits_only_changes() -> None:
-    from frostbyte import debate_engine
-
-    base_board = {
-        "session_key": "s-det",
-        "goal_summary": "Audit and optimize relay context delta",
-        "plan_hash": "delta-v1",
-        "debate_relay_gen": 3,
-        "debate_sidecar_session_id": "ws1:3",
-        "debate_gemini_cid": "cid-abc",
-        "debate_repo_map": "src/frostbyte/debate_engine.py (1600 lines)\n" * 40,
-        "debate_shared_slices": [
-            {"ref": "src/frostbyte/a.py:1-50", "content": "def old_fn():\n    return 1\n" * 20}
-        ],
-        "plan_open_objections": [
-            {"id": "obj-1", "severity": "major", "status": "open", "claim": "Old claim"},
-        ],
-        "debate_agreed_contract": [
-            {"type": "spec", "name": "pin_a", "value": "v1"},
-        ],
-        "plan_debate_log": [
-            {"round": 0, "role": "reviewer", "stance": "propose", "note": "Initial plan " * 30, "ts": "2026-12-17T10:00:00Z"},
-        ],
-    }
-    marker = debate_engine._context_fingerprint(base_board)
-
-    next_board = {
-        **base_board,
-        "debate_shared_slices": [
-            *base_board["debate_shared_slices"],
-            {"ref": "src/frostbyte/b.py:10-20", "content": "def new_fn(): return 2"},
-        ],
-        "plan_open_objections": [
-            {"id": "obj-1", "severity": "major", "status": "resolved", "claim": "Old claim"},
-            {"id": "obj-2", "severity": "blocker", "status": "open", "claim": "New blocker claim"},
-        ],
-        "debate_agreed_contract": [
-            {"type": "spec", "name": "pin_a", "value": "v2-revised"},
-            {"type": "file", "name": "pin_b", "value": "tests/test_token_audit.py"},
-        ],
-        "plan_debate_log": [
-            *base_board["plan_debate_log"],
-            {"round": 1, "role": "helper", "stance": "counter", "note": "Raised obj-2", "ts": "2026-12-17T10:01:00Z"},
-        ],
-        "debate_ctx_marker": marker,
-    }
-
-    p1 = debate_engine.build_debate_prompt(next_board, "web_relay")
-    p2 = debate_engine.build_debate_prompt(next_board, "web_relay")
-    assert p1 == p2  # deterministic
-    assert "DELTA turn" in p1
-    assert "obj-2" in p1
-    assert "Resolved objection IDs: obj-1" in p1
-    assert "pin_a = v2-revised" in p1
-    assert "pin_b = tests/test_token_audit.py" in p1
-    assert "src/frostbyte/b.py:10-20" in p1
-    assert "src/frostbyte/a.py:1-50" not in p1
-
-    metrics = debate_engine.measure_delta_savings(next_board, "web_relay")
-    assert metrics["mode"] == "delta"
-    assert metrics["prompt_chars"] < metrics["full_prompt_chars"]
-    assert metrics["saving_pct"] > 30.0
-
-
-def test_delta_full_resend_on_session_change_rollover_and_stale_guard() -> None:
-    from frostbyte import debate_engine
-
-    board = {
-        "session_key": "s-rst",
-        "goal_summary": "g",
-        "plan_hash": "p1",
-        "debate_relay_gen": 4,
-        "debate_sidecar_session_id": "ws1:4",
-        "debate_gemini_cid": "cid-1",
-        "plan_open_objections": [{"id": "obj-9", "severity": "major", "status": "open", "claim": "c"}],
-        "debate_agreed_contract": [{"type": "spec", "name": "pin_x", "value": "val"}],
-        "plan_debate_log": [{"round": 0, "role": "reviewer", "stance": "propose", "note": "p", "ts": "2026-12-17T10:00:00Z"}],
-    }
-    marker = debate_engine._context_fingerprint(board)
-    board["debate_ctx_marker"] = marker
-    assert "DELTA turn" in debate_engine.build_debate_prompt(board, "web_relay")
-
-    # 1. Sidecar session id change -> full resend
-    b_sid = {**board, "debate_sidecar_session_id": "ws1:5"}
-    assert "DELTA turn" not in debate_engine.build_debate_prompt(b_sid, "web_relay")
-    assert debate_engine.measure_delta_savings(b_sid, "web_relay")["fallback_reason"] == "sidecar_session_changed"
-
-    # 2. Gemini CID change -> full resend
-    b_cid = {**board, "debate_gemini_cid": "cid-2"}
-    assert "DELTA turn" not in debate_engine.build_debate_prompt(b_cid, "web_relay")
-    assert debate_engine.measure_delta_savings(b_cid, "web_relay")["fallback_reason"] == "gemini_cid_changed"
-
-    # 3. Sidecar reported fresh chat / rollover -> full resend
-    b_fresh = {**board, "debate_relay_fresh_chat": True}
-    assert "DELTA turn" not in debate_engine.build_debate_prompt(b_fresh, "web_relay")
-    assert debate_engine.measure_delta_savings(b_fresh, "web_relay")["fallback_reason"] == "sidecar_fresh_chat"
-
-    # 4. Stale-delta guard: corrupted contract/open_objections in marker -> full resend
-    b_corrupt = {**board, "debate_ctx_marker": {**marker, "contract": "corrupt"}}
-    assert "DELTA turn" not in debate_engine.build_debate_prompt(b_corrupt, "web_relay")
-    assert debate_engine.measure_delta_savings(b_corrupt, "web_relay")["fallback_reason"] == "stale_guard"
-
-
-def test_sidecar_headers_capture_cid_and_rollover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import json as _json
-    import time as _time
-    from frostbyte import web_relay_client, web_relay_store
-
-    web_relay_store.save_cookie("__Secure-1PSID=a; SAPISID=b", base_dir=tmp_path)
-
-    def _fake_post_hdrs(url: str, api_key: str, payload: dict, timeout: int, session_id: str = ""):
-        body = _json.dumps(
-            {
-                "id": "chatcmpl-1",
-                "model": "gemini-4-hydrogen",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-            }
-        )
-        return 200, body, {"x-gemini-session-id": "cid-fresh-99", "x-gemini-session-rollover": "true"}
-
-    monkeypatch.setattr(web_relay_client, "_sidecar_post_with_headers", _fake_post_hdrs)
-    res = web_relay_client._stream_gemini_turn_sidecar(
-        prompt="hi",
-        model="fast",
-        mode_id=None,
-        effort="low",
-        relay_id="ws1",
-        base_dir=tmp_path,
-        account_id=None,
-        timeout=60,
-        deadline=_time.monotonic() + 60,
-        cancel_event=None,
-        workspace_path=str(tmp_path),
-        session_id="ws1:1",
-    )
-    assert res["ok"] is True
-    assert res["summary"]["conversationId"] == "cid-fresh-99"
-    assert res["meta"]["gemini_cid"] == "cid-fresh-99"
-    assert res["meta"]["sidecar_rollover"] is True
-    assert res["meta"]["session_id"] == "ws1:1"
 
 
 def test_format_plan_debate_log_compacts_older_entries_preserving_exec_evidence() -> None:

@@ -1,6 +1,6 @@
 """Regression: write-lock leaks (u13/u14/u15b) — grace window and dead-task
 release must NOT open the lock while a debate is live; post-invocation net
-warns on unsanctioned diffs; relay rotates proactively sooner."""
+warns on unsanctioned diffs; challenger prompt log stays trimmed."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ class GraceWindowLeakTests(unittest.TestCase):
                 sid,
                 debate_status="running",
                 plan_debate_log=[{"role": "reviewer", "stance": "propose", "note": "p"}],
-                pending_web_task=dead_pt,
+                pending_collab_job=dead_pt,
             )
             with patch.object(cb, "resolve_collab_dir", return_value=cdir):
                 res = hook._check_collab_write_lock(sid)
@@ -144,19 +144,8 @@ class PostInvocationNetTests(unittest.TestCase):
             self.assertNotIn("Gate Violation", str(out2))
 
 
-class RotationDefaultsTests(unittest.TestCase):
-    def test_proactive_defaults_lower_than_hard_cap(self) -> None:
-        from frostbyte import web_relay_store
-
-        self.assertLessEqual(web_relay_store.DEFAULT_RELAY_MAX_CHARS, 300_000)
-        self.assertLessEqual(web_relay_store.DEFAULT_RELAY_MAX_TURNS, 150)
-        need, reason = web_relay_store.should_rotate_relay(
-            {"conversation_id": "c1", "turn_count": 0, "approx_chars": 300_001}
-        )
-        self.assertTrue(need)
-        self.assertIn("char_limit", reason)
-
-    def test_relay_prompt_log_trimmed(self) -> None:
+class ChallengerPromptTrimTests(unittest.TestCase):
+    def test_challenger_prompt_log_trimmed(self) -> None:
         from frostbyte import debate_engine
 
         board = {
@@ -167,10 +156,9 @@ class RotationDefaultsTests(unittest.TestCase):
             "plan_consensus": "negotiating",
             "plan_hash": "h1",
         }
-        p_relay = debate_engine.build_debate_prompt(board, "web_relay")
+        p_challenger = debate_engine.build_debate_prompt(board, "challenger")
         p_helper = debate_engine.build_debate_prompt(board, "helper")
-        self.assertLess(len(p_relay), len(p_helper))
-
+        self.assertLess(len(p_challenger), len(p_helper))
 
 if __name__ == "__main__":
     unittest.main()
