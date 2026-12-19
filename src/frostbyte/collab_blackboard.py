@@ -59,6 +59,18 @@ _ROLE_TO_ACTOR = {"executor": "main", "reviewer": "web_relay", "helper": "helper
 _ACTOR_TO_ROLE = {"main": "executor", "web_relay": "reviewer", "helper": "helper"}
 
 
+def quality_mode() -> bool:
+    """Opt-in Quality Mode (FROSTBYTE_QUALITY_MODE=1).
+
+    Lean is the default: cheap tiers, small context, terse turns. Quality Mode
+    trade token budget for real reasoning: bigger evidence pack, forced strong
+    tiers for reasoning work, helper reduced to retrieval (no sign-off), and a
+    free-form ``analysis`` field before the JSON verdict.
+    """
+    raw = os.environ.get("FROSTBYTE_QUALITY_MODE")
+    return str(raw or "").strip().lower() not in ("", "0", "false", "off", "no")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -178,6 +190,10 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "debate_turn_index": 0,
         "debate_actor_stance": {},
         "debate_verification": {},
+        # Quality Mode: independent pre-plan read from the relay (anti-anchoring),
+        # and the external verifier's real command result (not a model claim).
+        "blind_analysis": {},
+        "external_verification": {},
         "debate_last_error": "",
         "debate_outcome_reason": "",
     }
@@ -647,6 +663,10 @@ def executor_plan_authorized(board: dict[str, Any], *, now: float | None = None)
     if not capped and active_open_objections(board, now=now):
         return False
     for actor in ("web_relay", "helper"):
+        if quality_mode() and actor == "helper":
+            # Retrieval-only role: no sign-off, no gate hold. Its claims still block
+            # via active_open_objections().
+            continue
         if _effective_plan_vote(board, _ACTOR_TO_ROLE[actor]) == "agree":
             continue
         if _actor_dissent_answered(board, actor):
@@ -659,6 +679,12 @@ def executor_plan_authorized(board: dict[str, Any], *, now: float | None = None)
         if not _actor_out_of_window(board, actor, now=now):
             return False
     return True
+
+
+def _votes_all_agree(board: dict[str, Any]) -> bool:
+    """QM-aware unanimous agreement (helper is not a signatory in Quality Mode)."""
+    roles = ("reviewer", "executor") if quality_mode() else ("helper", "reviewer", "executor")
+    return all(str(board.get(f"{r}_plan_vote") or "pending").strip().lower() == "agree" for r in roles)
 
 
 def compute_plan_consensus(board: dict[str, Any]) -> str:
@@ -674,6 +700,11 @@ def compute_plan_consensus(board: dict[str, Any]) -> str:
         str(board.get("reviewer_plan_vote") or "pending").strip().lower(),
         str(board.get("executor_plan_vote") or "pending").strip().lower(),
     )
+    if quality_mode():
+        # Quality Mode: the flash-lite helper is RETRIEVAL, not a signatory. Its vote
+        # no longer approves or rejects; its grounded objections still block through
+        # active_open_objections().
+        votes = ("agree", votes[1], votes[2])
     _p_hash = str(board.get("plan_hash") or "").strip()
     _a_hash = str(board.get("plan_approved_hash") or "").strip()
     _voted_hash = str(board.get("approved_plan_hash") or "").strip()
@@ -982,11 +1013,7 @@ def record_plan_vote(
             merged.extend(n for n in cc if n not in merged)
             sign[actor_key] = merged[:24]
             b["debate_contract_signoffs"] = sign
-        if (
-            b.get("helper_plan_vote") == "agree"
-            and b.get("reviewer_plan_vote") == "agree"
-            and b.get("executor_plan_vote") == "agree"
-        ):
+        if _votes_all_agree(b):
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
         if apply_debate_deadline_if_expired(b) or str(b.get("debate_status") or "") == "fused":
@@ -1368,6 +1395,9 @@ def normalize_debate_turn(turn: dict[str, Any]) -> dict[str, Any]:
         "stance": str(src.get("stance") or "").strip().lower(),
         "plan_hash": str(src.get("plan_hash") or "").strip()[:64],
         "summary": str(src.get("summary") or "").strip()[:DEBATE_MAX_FIELD_CHARS],
+        # Free-form thinking before the verdict (Quality Mode). Kept out of the
+        # consensus machinery on purpose: it is reasoning, not a vote.
+        "analysis": str(src.get("analysis") or "").strip()[:4000],
         "reasoning": _debate_str_list(src.get("reasoning")),
         "evidence": evidence,
         "assumptions": _debate_str_list(src.get("assumptions")),
@@ -1413,6 +1443,11 @@ def validate_debate_turn(
         errors.append("reasoning_empty")
     if stance == "abstain" and not reasoning:
         errors.append("abstain_requires_reason")
+    if quality_mode() and stance in ("propose", "revise", "counter", "reject"):
+        # Quality Mode: think first, then fill the form. A terse JSON-only turn is
+        # the exact failure mode this mode exists to avoid.
+        if len(str(turn.get("analysis") or "").strip()) < 120:
+            errors.append("quality_analysis_missing")
     objections = turn.get("objections") or []
     evidence = turn.get("evidence") or []
     evidence_refs = {str(e.get("ref") or "").strip() for e in evidence if isinstance(e, dict)}
@@ -1878,6 +1913,9 @@ def compute_debate_quality_gate(board: dict[str, Any]) -> str:
             # challenger's low confidence must not re-freeze the executor's plan.
             if _actor_out_of_window(board, _a, now=_now) or _actor_dissent_answered(board, _a):
                 waived.add(_a)
+    if quality_mode():
+        # Helper is retrieval-only in Quality Mode: its confidence is not a verdict.
+        waived.add("helper")
     for actor in ("helper", "web_relay", "main"):
         if actor in waived:
             continue
@@ -2132,10 +2170,9 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     if open_blockers:
         return "open_objections"
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
-    votes_agree = all(
-        _effective_plan_vote(board, r) == "agree"
-        for r in ("helper", "reviewer", "executor")
-    )
+    # Quality Mode: the helper is retrieval-only and does not sign off.
+    _voters = ("reviewer", "executor") if quality_mode() else ("helper", "reviewer", "executor")
+    votes_agree = all(_effective_plan_vote(board, r) == "agree" for r in _voters)
     if str(stances.get("main") or "").strip().lower() != "accept" and not votes_agree and not authorized:
         return "main_not_accepted"
     # Contract pinning: every actor must have confirmed every pinned contract
@@ -2157,7 +2194,7 @@ def compute_debate_convergence(board: dict[str, Any]) -> str:
     if contract:
         signoffs = board.get("debate_contract_signoffs") if isinstance(board.get("debate_contract_signoffs"), dict) else {}
         for a in ("helper", "web_relay", "main"):
-            if a in waived:
+            if a in waived or (quality_mode() and a == "helper"):
                 continue
             confirmed = {str(x).strip() for x in (signoffs.get(a) or [])}
             if any(str(c.get("name") or "").strip() not in confirmed for c in contract):
@@ -2285,6 +2322,21 @@ def record_debate_turn(
         except OSError:
             pass
         b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
+        if (
+            quality_mode()
+            and actor == "web_relay"
+            and norm.get("stance") == "verify"
+            and not b.get("blind_analysis")
+            and not b.get("plan_author")
+        ):
+            # First relay turn of a QM session: an independent read taken BEFORE the
+            # executor's plan exists. Stored for divergence, never used as a vote.
+            b["blind_analysis"] = {
+                "analysis": str(norm.get("analysis") or "")[:4000],
+                "summary": str(norm.get("summary") or "")[:600],
+                "risks": [str(w.get("scenario") or "")[:200] for w in (norm.get("what_if_risks") or []) if isinstance(w, dict)][:6],
+                "ts": _utc_now_iso(),
+            }
         # Reduce responses into objections.
         obs = [dict(o) for o in (b.get("plan_open_objections") or []) if isinstance(o, dict)]
         _empirical = 0
@@ -2684,11 +2736,7 @@ def record_debate_turn(
         log.append(entry)
         b["plan_debate_log"] = log[-12:]
         # Approval hash + consensus.
-        if (
-            b.get("helper_plan_vote") == "agree"
-            and b.get("reviewer_plan_vote") == "agree"
-            and b.get("executor_plan_vote") == "agree"
-        ):
+        if _votes_all_agree(b):
             b["approved_plan_hash"] = str(b.get("plan_hash") or "").strip()
         b["plan_consensus"] = compute_plan_consensus(b)
         conv = compute_debate_convergence(b)
@@ -2869,6 +2917,21 @@ def format_execution_brief(board: dict[str, Any], *, max_chars: int = 1600) -> s
         if ver.get("executed_at"):
             _exec_note = f"  [executed exit={ver.get('executed_exit_code')} at {str(ver.get('executed_at'))[:19]}]"
         lines.append("Verify: " + " && ".join(cmds)[:200] + _exec_note)
+    ext = board.get("external_verification") if isinstance(board.get("external_verification"), dict) else {}
+    if ext.get("cmd"):
+        lines.append(
+            f"External verifier: {'PASS' if ext.get('ok') else 'FAIL'} exit={ext.get('exit_code')} "
+            f"({str(ext.get('cmd'))[:90]})"
+        )
+    blind = board.get("blind_analysis") if isinstance(board.get("blind_analysis"), dict) else {}
+    if blind.get("summary") or blind.get("analysis"):
+        _btxt = " ".join(str(blind.get("summary") or blind.get("analysis") or "").split())[:160]
+        _brisk = (blind.get("risks") or [""])[0]
+        lines.append(
+            "Blind pre-analysis (relay, before your plan): "
+            + _btxt
+            + (f" | top risk: {str(_brisk)[:80]}" if _brisk else "")
+        )
     accepted = [
         o
         for o in (board.get("plan_open_objections") or [])

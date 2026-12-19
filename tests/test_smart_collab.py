@@ -60,8 +60,18 @@ class TestSmartCollab(unittest.TestCase):
 
     def test_smart_web_model_selection_and_capability_guard(self) -> None:
         self.assertEqual(smart_router.pick_smart_web_model("Apa itu MQTT?", preferred_model="smart"), ("fast", "low"))
+        # Quota downgrade applies to test RUNS, not to reasoning prompts that merely
+        # mention tests: a plan/debate must not run on the weakest reviewer tier.
         self.assertEqual(
             smart_router.pick_smart_web_model("Jalankan smoke test dan review test code pytest", preferred_model="smart", purpose="plan"),
+            ("pro", "medium"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Jalankan smoke test pytest", preferred_model="pro", purpose="plan"),
+            ("pro", "medium"),
+        )
+        self.assertEqual(
+            smart_router.pick_smart_web_model("Jalankan smoke test pytest", preferred_model="smart", purpose="qa"),
             ("fast", "low"),
         )
         self.assertEqual(

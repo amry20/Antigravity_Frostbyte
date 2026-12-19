@@ -227,6 +227,16 @@ def pick_smart_web_model(
         header_text,
     )
     is_test_prompt = bool(_TEST_OR_SMOKE_RE.search(test_probe_text))
+    # Quota-saving heuristic: a prompt that merely MENTIONS tests is not a test run.
+    # For reasoning work (plan/debate/hybrid_pack) downgrading to fast/low is a quality
+    # bug: the reviewer ends up weaker than the writer. Only actual test-run purposes
+    # keep the downgrade.
+    _reasoning_purposes = {"plan", "hybrid_pack"}
+    _qm = collab_blackboard.quality_mode()
+    if _qm:
+        # Quality Mode never lets reasoning work run on the cheapest tier.
+        _reasoning_purposes |= {"post_fix_review"}
+    test_downgrade = bool(is_test_prompt) and str(purpose or "").strip().lower() not in _reasoning_purposes
 
     def _apply_max_cap(m_alias: str, eff: str) -> tuple[str, str]:
         st_cap = state if isinstance(state, dict) else {}
@@ -234,7 +244,7 @@ def pick_smart_web_model(
 
     pref = str(preferred_model or "auto").strip().lower()
     if pref and pref not in ("auto", "smart"):
-        if is_test_prompt and pref in ("pro", "4-neon", "neon", "thinking", "ultra"):
+        if test_downgrade and pref in ("pro", "4-neon", "neon", "thinking", "ultra"):
             return _apply_max_cap("fast", "low")
         if pref == "thinking":
             return _apply_max_cap(pref, "high")
@@ -245,7 +255,7 @@ def pick_smart_web_model(
         return _apply_max_cap(pref, "auto")
 
     hint = str(router_hint or "").strip().lower()
-    if purpose == "post_fix_review":
+    if purpose == "post_fix_review" and not _qm:
         m_mod = re.search(r"(?im)^Modified Files:\s*(.+)$", header_text)
         if m_mod:
             mod_items = [x.strip().replace("\\", "/") for x in m_mod.group(1).split(",") if x.strip()]
@@ -254,7 +264,7 @@ def pick_smart_web_model(
                 for p in mod_items
             ):
                 return _apply_max_cap("fast", "low")
-    if is_test_prompt:
+    if test_downgrade:
         return _apply_max_cap("fast", "low")
     rank = {"fast": 1, "pro": 2, "thinking": 3}
     if purpose == "hybrid_pack" or _THINKING_HINT_RE.search(test_probe_text) or _ALL_THREE_TEAM_RE.search(test_probe_text):
@@ -267,6 +277,9 @@ def pick_smart_web_model(
     chosen = floor
     if hint in rank and rank[hint] > rank[floor]:
         chosen = hint
+    if _qm and str(purpose or "").strip().lower() in _reasoning_purposes and rank.get(chosen, 1) < rank["pro"]:
+        # Quality Mode floor for reasoning work: never below 'pro'.
+        chosen = "pro"
 
     effort_map = {"fast": "low", "pro": "medium", "thinking": "high"}
     effort = effort_map.get(chosen, "auto")

@@ -48,15 +48,18 @@ def debate_config_from_env() -> DebateConfig:
         except (TypeError, ValueError):
             return default
 
+    qm = collab_blackboard.quality_mode()
     return DebateConfig(
-        timeout_sec=_f("FROSTBYTE_DEBATE_TIMEOUT_SEC", 900.0),
-        budget_chars=_i("FROSTBYTE_DEBATE_BUDGET_CHARS", 400000),
-        budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 40),
+        timeout_sec=_f("FROSTBYTE_DEBATE_TIMEOUT_SEC", 1800.0 if qm else 900.0),
+        budget_chars=_i("FROSTBYTE_DEBATE_BUDGET_CHARS", 600000 if qm else 400000),
+        budget_calls=_i("FROSTBYTE_DEBATE_BUDGET_CALLS", 60 if qm else 40),
         no_progress_window=_i("FROSTBYTE_DEBATE_NO_PROGRESS_WINDOW", 5),
         step_lease_ttl_sec=_f("FROSTBYTE_DEBATE_STEP_LEASE_TTL", 240.0),
-        context_max_hops=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_HOPS", 3),
-        context_max_chars=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_CHARS", 24000),
-        context_max_slices=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_SLICES", 6),
+        # Quality Mode: an 8-hop / 96k-char / 16-slice evidence pack instead of the
+        # lean 24k / 6 / 3, so the debaters can actually reach root cause.
+        context_max_hops=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_HOPS", 8 if qm else 3),
+        context_max_chars=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_CHARS", 96000 if qm else 24000),
+        context_max_slices=_i("FROSTBYTE_DEBATE_CONTEXT_MAX_SLICES", 16 if qm else 6),
         main_grace_sec=_f("FROSTBYTE_DEBATE_MAIN_GRACE_SEC", 240.0),
     )
 
@@ -222,6 +225,20 @@ def _select_next_actor_raw(
     plan_cons = str(board.get("plan_consensus") or "none")
     stances = board.get("debate_actor_stance") if isinstance(board.get("debate_actor_stance"), dict) else {}
     helper_avail = available_actors is None or ("helper" in available_actors)
+    # Quality Mode: one independent relay read BEFORE the executor's plan exists,
+    # so the first proposal is not the anchor for everyone else. Runs once.
+    if (
+        collab_blackboard.quality_mode()
+        and collab_blackboard.plan_author(board) != "main"
+        and not board.get("blind_analysis")
+        and not any(
+            isinstance(item, dict)
+            and str(item.get("role") or item.get("actor") or "").strip().lower() in ("reviewer", "web_relay")
+            and str(item.get("stance") or "").strip().lower() in ("verify", "abstain")
+            for item in log
+        )
+    ):
+        return "web_relay"
     # No plan of record → the Main IDE proposes. It is the only actor with live
     # workspace truth; remote/helper actors may only challenge what it authored.
     if not log and plan_cons in ("none", ""):
@@ -352,7 +369,12 @@ def _select_next_actor_raw(
     ):
         return "web_relay"
     # Helper fact-check BEFORE Main sign-off when helper is available.
-    if helper_avail and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree":
+    # Quality Mode: helper is retrieval-only, so it never gets the floor just to sign.
+    if (
+        not collab_blackboard.quality_mode()
+        and helper_avail
+        and str(board.get("helper_plan_vote") or "pending").strip().lower() != "agree"
+    ):
         return "helper"
     # Confidence & Evidence-Grounding Gate: votes may agree while confidence or
     # grounding is still below threshold. Route a targeted extra turn to the
@@ -751,7 +773,10 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     if new_slices:
         lines.append("New slices delivered locally (ground truth):")
         for s in new_slices:
-            lines.append(f"--- {s.get('ref')}\n{str(s.get('content') or '')[:600]}")
+            # Quality Mode delivers bigger slices (2k) so the remote can reason over
+            # real bodies instead of 600-char teasers.
+            _cap = 2000 if collab_blackboard.quality_mode() else 600
+            lines.append(f"--- {s.get('ref')}\n{str(s.get('content') or '')[:_cap]}")
     open_ids = [
         str(o.get("id") or "")
         for o in (board.get("plan_open_objections") or [])
@@ -764,9 +789,18 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     if qfb:
         lines.append(qfb)
     lines.append(_phase_move_hint(board))
+    _qm = collab_blackboard.quality_mode()
+    _analysis_rule = (
+        'ALWAYS include "analysis": free-form reasoning (>=200 words) - state the hypotheses you '
+        "considered and rejected and why - BEFORE the verdict fields. "
+        if _qm
+        else ""
+    )
+    _reason_cap = "reasoning<=5" if _qm else "reasoning<=2"
+    _evidence_cap = "evidence<=8" if _qm else "evidence<=3"
     lines.append(
         f'Reply ONLY with one compact fb.debate.turn.v1 JSON (actor="{actor}", stance, plan_hash [never "n/a"], summary, '
-        "reasoning<=2, evidence<=3 [verified:true only for seen file:line slices], what_if_risks>=1 new delta risk, "
+        f"{_analysis_rule}{_reason_cap}, {_evidence_cap} [verified:true only for seen file:line slices], what_if_risks>=1 new delta risk, "
         "responses per objection ID, confidence>=0.85 only when grounded [else <0.85 + unverified_claims[]], "
         "optional branches[] for root-anchored sub-ideas; keep every field natural and concise). "
         + (f"Open blocker/major threads to address before accept: {', '.join(open_ids)}" if open_ids else "")
@@ -774,7 +808,42 @@ def _build_delta_prompt(board: dict[str, Any], actor: str, marker: dict[str, Any
     return "\n".join(lines)
 
 
+def _build_blind_prompt(board: dict[str, Any]) -> str:
+    """Quality Mode: the relay's independent read, taken before any plan exists.
+
+    No debate log, no packet, no other actor's plan: only the goal and the repo
+    map. This is the anti-anchoring baseline the later plan is compared against.
+    """
+    goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
+    repo_map = str(board.get("debate_repo_map") or "").strip()
+    return (
+        "You are the Web Relay ARCHITECT doing an INDEPENDENT first read.\n"
+        "You have NOT seen any other engineer's plan, and you must not assume one exists.\n"
+        "Before anything else, give your own diagnosis: the 5 most likely failure modes or root "
+        "causes for the goal, what evidence would confirm or falsify each, and the smallest change "
+        "you would make. Be concrete and cite paths from the Repo Map only; if you need to read a "
+        "file, use NEEDS_CONTEXT with an explicit range.\n"
+        'Reply ONLY with one fb.debate.turn.v1 JSON: {"schema":"fb.debate.turn.v1",'
+        '"actor":"web_relay","stance":"verify","plan_hash":"blind-v1","summary":"...",'
+        '"analysis":"<>=200 words: hypotheses considered, what would falsify each, why alternatives were rejected>",'
+        '"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
+        '"evidence":[{"kind":"file|reasoning","ref":"...","claim":"...","verified":false}],'
+        '"unverified_claims":["..."],"confidence":0.6}.\n'
+        "Do NOT emit votes, objections or proposed_changes on this turn - it is not a plan.\n\n"
+        f"User Goal:\n{goal}\n"
+        + (f"\nRepo Map:\n{repo_map}\n" if repo_map else "")
+    )
+
+
 def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
+    log = board.get("plan_debate_log") or []
+    if (
+        actor == "web_relay"
+        and collab_blackboard.quality_mode()
+        and not board.get("blind_analysis")
+        and collab_blackboard.plan_author(board) != "main"
+    ):
+        return _build_blind_prompt(board)
     goal = str(board.get("goal_summary") or board.get("primary_goal") or "").strip()
     plan_text = ""
     plan_from_recent_log = False
@@ -805,8 +874,15 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             # Flow inversion: the executor authored the plan. The remote actor is a
             # BOUNDED CHALLENGER - it may object, ask for slices, or accept; it never
             # rewrites the plan of record (its proposals are advisory suggestions).
+            _qm_prefix = (
+                "You are the Web Relay ARCHITECT + ADVERSARY (Quality Mode): your job is to find the flaw "
+                "a single strong model would miss, not to agree politely. "
+                if collab_blackboard.quality_mode()
+                else ""
+            )
             web_role_line = (
-                "You are the Web Relay CHALLENGER. The Main IDE (executor) authored the plan of record and has full "
+                _qm_prefix
+                + "The Main IDE (executor) authored the plan of record and has full "
                 "repo access; you do NOT. Attack it: find a concrete failure mode, unstated assumption, or missing test "
                 "and raise it via objections[] with evidence_ref file:line you actually saw, or emit stance='accept' if "
                 "it holds. Do NOT emit proposed_changes as a replacement plan - if you believe something must change, put "
@@ -842,10 +918,17 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     role_line = {
         "web_relay": web_role_line,
         "helper": (
-            "You are the Helper actor (Context Broker/Fact Checker). Verify factual claims against the "
-            "repo/test described above by reading the actual cited file:line slices, return evidence with "
-            "verified=true/false based on what you read, and emit stance='accept' "
-            "when claims check out without blockers (or stance='counter' with objections[] and evidence if a claim fails)."
+            "You are the Helper actor (RETRIEVER & Fact Checker). In Quality Mode you do not approve designs: "
+            "your job is to fetch the exact slices, verify factual claims against them, and report verified=true/false. "
+            "You may emit stance='counter' with evidence if a factual claim is wrong; do not sign off, do not raise "
+            "confidence on anyone's behalf."
+            if collab_blackboard.quality_mode()
+            else (
+                "You are the Helper actor (Context Broker/Fact Checker). Verify factual claims against the "
+                "repo/test described above by reading the actual cited file:line slices, return evidence with "
+                "verified=true/false based on what you read, and emit stance='accept' "
+                "when claims check out without blockers (or stance='counter' with objections[] and evidence if a claim fails)."
+            )
         ),
         "main": (
             "You are the Main IDE actor (Lead Engineer). Provide independent reasoning + evidence, respond to every "
@@ -879,8 +962,17 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         f"{role_line}\n"
         "Reply ONLY with one JSON object matching schema fb.debate.turn.v1. "
         f'The "actor" field MUST be exactly "{actor}" (not your role name). '
-        '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
-        '"plan_hash":"...","summary":"...","reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
+        + (
+            # Quality Mode: free-form thinking BEFORE the verdict, carried in `analysis`.
+            "Put your thinking in the `analysis` field FIRST (>=200 words: hypotheses you considered, "
+            "what evidence would falsify each, why you rejected alternatives), then the verdict fields. "
+            if collab_blackboard.quality_mode()
+            else ""
+        )
+        + '{"schema":"fb.debate.turn.v1","actor":"' + actor + '","stance":"<propose|revise|accept|counter|reject|need_context|verify|abstain>",'
+        + '"plan_hash":"...","summary":"...",'
+        + ('"analysis":"...",' if collab_blackboard.quality_mode() else "")
+        + '"reasoning":["..."],"evidence":[{"kind":"file|test|diff|runtime_log|doc|reasoning","ref":"...","claim":"...","verified":true}],'
         '"assumptions":["..."],"what_if_risks":[{"id":"wi-1","scenario":"...","trigger":"...","impact":"...","mitigation":"..."}],'
         '"objections":[{"id":"obj-001","severity":"blocker|major|minor|question","claim":"...","evidence_ref":"...","requested_change":"...","target_actor":"helper|main|web_relay"}],'
         '"responses":[{"objection_id":"...","disposition":"resolved|partially_resolved|disputed|accepted_risk","rationale":"...","evidence_refs":["..."]}],'

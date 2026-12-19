@@ -9,6 +9,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 from . import __version__
@@ -149,6 +151,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_adv.add_argument("--purpose", default="mid_task_check", help="Filter by purpose (default: mid_task_check; empty = all)")
     p_adv.add_argument("--keep", action="store_true", help="Do not mark the notes as consumed")
     p_adv.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
+
+    p_bench = sub.add_parser("bench", help="Dry-run prompt/token budget benchmark per task (no LLM calls)")
+    p_bench.add_argument("--tasks", required=True, help="JSON file: {\"tasks\":[{\"id\":\"t1\",\"goal\":\"...\"}]} or a list")
+    p_bench.add_argument("--repo", default="", help="Workspace root used for the repo map (default: cwd)")
+    p_bench.add_argument("--out", default="reports/bench_report.json", help="Where to write the JSON report")
+    p_bench.add_argument("--limit", type=int, default=0, help="Max tasks (0 = all)")
+
+    p_verify = sub.add_parser("verify", help="Run an external verification command and record the REAL result on the board")
+    p_verify.add_argument("--sid", required=True, help="Collab blackboard session key")
+    p_verify.add_argument("--cmd", required=True, help="Command to run (external verifier)")
+    p_verify.add_argument("--timeout", default="", help="Unused placeholder; the runner applies its own caps")
+    p_verify.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
+
+    p_accept = sub.add_parser("accept", help="Definition-of-done verifier: approved plan + REAL passing tests, then mark accepted")
+    p_accept.add_argument("--sid", required=True, help="Collab blackboard session key")
+    p_accept.add_argument("--manifest", default="", help="Optional acceptance manifest JSON (tests.cmd, changes[])")
+    p_accept.add_argument("--tests-cmd", default="", help="Test command to actually run (overrides manifest)")
+    p_accept.add_argument("--json", dest="json_out", action="store_true", help="Machine-readable output")
 
     p_replay = sub.add_parser("replay", help="Deterministically replay a debate transcript offline (zero LLM calls) and optionally diff two sessions")
     p_replay.add_argument("sid", help="Session key or path to .jsonl debate transcript")
@@ -1254,6 +1274,162 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{n.get('purpose') or '?'} | source={n.get('source') or '?'} | model={n.get('model') or 'auto'}]\n"
                 f"{n.get('text') or ''}\n\n"
             )
+        return 0
+
+    if args.subcommand == "accept":
+        from . import collab_blackboard
+
+        board = collab_blackboard.load_blackboard(args.sid)
+        checks: list[dict[str, object]] = []
+
+        def _check(name: str, ok: bool, detail: str = "") -> None:
+            checks.append({"name": name, "ok": bool(ok), "detail": detail[:300]})
+
+        approved = collab_blackboard.compute_plan_consensus(board) == "approved"
+        _check("plan_approved", approved, str(board.get("plan_consensus") or ""))
+        fresh = collab_blackboard.active_open_objections(board)
+        _check("no_fresh_objections", not fresh, ",".join(str(o.get("id")) for o in fresh))
+        manifest: dict = {}
+        if args.manifest:
+            try:
+                manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                _check("manifest_readable", False, str(exc))
+        if manifest:
+            missing = [k for k in ("tests", "changes", "unfinished") if k not in manifest]
+            _check("manifest_keys", not missing, ",".join(missing))
+        tests_cmd = str(args.tests_cmd or ((manifest.get("tests") or {}).get("cmd") if isinstance(manifest.get("tests"), dict) else "") or "")
+        _check("tests_cmd_present", bool(tests_cmd.strip()), tests_cmd[:120])
+        tests_ok = False
+        if tests_cmd.strip():
+            ws = str(board.get("workspace_cwd") or "").strip() or str(Path.cwd())
+            exit_code, output = run_wrapped_command(tests_cmd, config=cfg, cwd=ws, session_id=args.sid)
+            tests_ok = int(exit_code) == 0
+            _check("tests_pass", tests_ok, f"exit={exit_code} tail={str(output or '')[-160:]}")
+        accepted = all(c["ok"] for c in checks)
+        report = {
+            "sid": args.sid,
+            "accepted": accepted,
+            "checks": checks,
+            "tests_cmd": tests_cmd,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        patch: dict = {"accept_report": report}
+        if accepted:
+            patch["accepted_at"] = report["ts"]
+        collab_blackboard.update_blackboard(args.sid, patch)
+        if getattr(args, "json_out", False):
+            sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(f"accept: {'PASS' if accepted else 'FAIL'}\n")
+            for c in checks:
+                sys.stdout.write(f"  [{'ok' if c['ok'] else 'FAIL'}] {c['name']} {c['detail']}\n")
+        return 0 if accepted else 1
+
+    if args.subcommand == "verify":
+        from . import collab_blackboard
+
+        board = collab_blackboard.load_blackboard(args.sid)
+        ws = str(board.get("workspace_cwd") or "").strip() or str(Path.cwd())
+        exit_code, output = run_wrapped_command(
+            args.cmd,
+            config=cfg,
+            cwd=ws,
+            session_id=args.sid,
+        )
+        rec = {
+            "cmd": str(args.cmd),
+            "cwd": ws,
+            "exit_code": int(exit_code),
+            "ok": int(exit_code) == 0,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tail": str(output or "")[-2000:],
+        }
+        collab_blackboard.update_blackboard(args.sid, {"external_verification": rec})
+        if getattr(args, "json_out", False):
+            sys.stdout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(
+                f"external verification: {'PASS' if rec['ok'] else 'FAIL'} (exit={rec['exit_code']})\n"
+                f"cmd: {rec['cmd']}\n"
+            )
+            if rec["tail"]:
+                sys.stdout.write(rec["tail"][-1200:] + ("\n" if not rec["tail"].endswith("\n") else ""))
+        return 0 if rec["ok"] else 1
+
+    if args.subcommand == "bench":
+        from . import collab_blackboard, debate_engine, hook
+
+        tasks_path = Path(args.tasks).expanduser()
+        raw_tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
+        tasks = raw_tasks.get("tasks") if isinstance(raw_tasks, dict) else raw_tasks
+        if not isinstance(tasks, list):
+            sys.stderr.write("bench: tasks file must be a list or {\"tasks\": [...]}\n")
+            return 2
+        repo = Path(args.repo).expanduser() if args.repo else Path.cwd()
+        rows = []
+        for idx, t in enumerate(tasks):
+            if not isinstance(t, dict):
+                continue
+            if args.limit and idx >= int(args.limit):
+                break
+            goal = str(t.get("goal") or "").strip()
+            if not goal:
+                continue
+            board = {
+                "goal_summary": goal,
+                "workspace_cwd": str(repo),
+                "debate_repo_map": debate_engine.build_repo_map(
+                    repo, goal_keywords=debate_engine._goal_keywords(goal)
+                ),
+                "plan_hash": "bench-plan",
+                "plan_author": "main",
+                "executor_plan": {
+                    "note": goal[:400],
+                    "reasoning": ["bench fixture"],
+                    "verification": {"commands": ["python -m pytest -q"]},
+                    "plan_hash": "bench-plan",
+                },
+                "debate_verification": {"commands": ["python -m pytest -q"]},
+                "debate_status": "converged",
+            }
+            with tempfile.TemporaryDirectory() as td:
+                cdir = Path(td)
+                sid = f"bench{idx}"
+                (cdir / f"{sid}.json").write_text(json.dumps({**board, "session_key": sid}), encoding="utf-8")
+                gate1 = hook._plan_gate_instruction(sid, cdir=cdir)
+                gate2 = hook._plan_gate_instruction(sid, cdir=cdir)
+            rows.append(
+                {
+                    "id": str(t.get("id") or f"t{idx}"),
+                    "repo_map_chars": len(board["debate_repo_map"]),
+                    "blind_prompt_chars": len(debate_engine._build_blind_prompt(board)),
+                    "relay_full_prompt_chars": len(debate_engine._build_full_debate_prompt(board, "web_relay")),
+                    "brief_chars": len(collab_blackboard.format_execution_brief(board)),
+                    "gate_first_chars": len(gate1),
+                    "gate_repeat_chars": len(gate2),
+                }
+            )
+        report = {
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "quality_mode": collab_blackboard.quality_mode(),
+            "tasks": rows,
+            "totals": {
+                k: (round(sum(r[k] for r in rows) / len(rows), 1) if rows else 0)
+                for k in (
+                    "repo_map_chars",
+                    "blind_prompt_chars",
+                    "relay_full_prompt_chars",
+                    "brief_chars",
+                    "gate_first_chars",
+                    "gate_repeat_chars",
+                )
+            },
+        }
+        out = Path(args.out).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sys.stdout.write(json.dumps({"out": str(out), "tasks": len(rows), "totals": report["totals"]}, ensure_ascii=False) + "\n")
         return 0
 
     if args.subcommand == "plan-debate-log":
