@@ -46,3 +46,52 @@ jalankan `bench_quality_live.py --synth-backend api --limit 10
 --budget-chars 5000 --out reports/bench_api_v10.jsonl`, lalu vonis
 kriteria sempurna dari artefaknya. Key yang pernah tertulis di chat
 sebaiknya dirotasi setelah pengujian.
+
+## Hasil spike terautentikasi + benchmark v10 (2026-12-20)
+
+Key disediakan Bokir eksplisit di chat dan dipakai hanya sebagai env var
+proses benchmark; tidak ditulis ke file/repo/log/laporan ini. Rotasi key
+disarankan setelah pengujian karena pernah tertulis di chat.
+
+- `GET /v1/models`: HTTP 200. Model tersedia: `auto`,
+  `deepseek-v4.1-flash`, `model-nakal`, `gpt-6-luna`, `gpt-6.1-sol`,
+  `glm-5.3-flash`, `deepseek-v4-1-flash-uncensored`,
+  `deepseek-v4.1-flash-1214`, `gpt-6-astra`, `kimi-k3.1-pro`.
+- Probe chat kecil: `gpt-6.1-sol` menjawab ~2,9 dtk, `gpt-6-astra`
+  ~1,9 dtk, `kimi-k3.1-pro` HTTP 502. Dipilih `gpt-6.1-sol` sebagai
+  kandidat terkuat yang menjawab stabil pada probe.
+- Benchmark: 10 tugas, budget 5.000, arm A/C/judge/rubrik sama seperti
+  v5/v6, sintesis+challenger API, blind/plan native flash. Valid 10/10,
+  total prompt chars 213.575, durasi tercatat ~403 dtk.
+- Wins: B2/A2/C2/disagreement4. Rata-rata skor B 15,70 vs A 20,75 vs
+  C 20,60; B-A = -5,05. Per tugas B hanya unggul jelas t02/t10
+  (23/23), kalah telak t01/t03/t05/t07 (9,5-13,5 melawan A 21,5-24,5).
+- Biaya prompt B 10.648 chars/tugas = 2,03x A (5.236).
+- Panggilan API: 14 percobaan (10 sintesis + 4 challenge terpicu),
+  10 berhasil dijawab API (71%), 4 sintesis jatuh ke fallback native
+  flash (t02/t04/t07/t08; alasan fallback tidak tercatat rinci di
+  artefak). Latency API berhasil median 8,9 dtk (5,6-12,0).
+- Usage API tercatat: 8.473 token total (5.440 prompt + 3.033
+  completion) untuk 10 panggilan berhasil.
+
+### Perbandingan dan vonis
+
+| Run | Wins B | B | A | C | B-A | Biaya B/A |
+|---|---|---|---|---|---|---|
+| Native agregat v5+v6 | 8/20 | 18,88 | 18,18 | 19,08 | +0,70 | 2,17x |
+| Bridge v9 | 4/10 | 18,55 | 18,20 | 17,85 | +0,35 | 2,18x |
+| API v10 (gpt-6.1-sol) | 2/10 | 15,70 | 20,75 | 20,60 | -5,05 | 2,03x |
+
+Kriteria sempurna TIDAK terpenuhi: mayoritas gagal (2/10), selisih
+-5,05 jauh di bawah +2,0, biaya 2,03x sedikit di atas 2,0x, kekalahan
+telak terjadi berulang. Yang tercapai hanya valid 10/10.
+Transport API jauh lebih andal daripada bridge (71% vs 3/17), tetapi
+model sintesis ini menghasilkan jawaban yang dinilai judge jauh lebih
+lemah — sebagian sintesis bahkan fallback native, jadi ini bukan bukti
+murni mutu model, namun jelas bukan peningkatan.
+
+Vonis: API ini dengan model `gpt-6.1-sol` TIDAK layak jadi default
+sintesis/challenger; tetap opt-in eksplisit. Konfigurasi native flash
+tetap yang terbaik terbukti. Model lain di katalog yang sama
+(mis. `gpt-6-astra`) belum teruji di benchmark; satu run per model
+juga rentan noise judge, jadi klaim dibatasi pada konfigurasi ini.
