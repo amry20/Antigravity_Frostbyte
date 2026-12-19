@@ -1302,8 +1302,16 @@ def main(argv: list[str] | None = None) -> int:
         _check("tests_cmd_present", bool(tests_cmd.strip()), tests_cmd[:120])
         tests_ok = False
         if tests_cmd.strip():
+            from .runner import destructive_command_reason
+            refusal = destructive_command_reason(tests_cmd)
+            _check("tests_cmd_safe", not refusal, refusal)
             ws = str(board.get("workspace_cwd") or "").strip() or str(Path.cwd())
-            exit_code, output = run_wrapped_command(tests_cmd, config=cfg, cwd=ws, session_id=args.sid)
+            if refusal:
+                exit_code, output = 126, refusal
+            else:
+                # fresh=True: a cached exit 0 is not proof tests ran now.
+                exit_code, output = run_wrapped_command(
+                    tests_cmd, config=cfg, cwd=ws, session_id=args.sid, fresh=True)
             tests_ok = int(exit_code) == 0
             _check("tests_pass", tests_ok, f"exit={exit_code} tail={str(output or '')[-160:]}")
         accepted = all(c["ok"] for c in checks)

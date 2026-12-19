@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe = Join-Path $dir 'gemini-web2api.exe'
 $cfg = Join-Path $dir 'config.json'
@@ -21,7 +21,7 @@ $env:HTTPS_PROXY = ''
 $env:ALL_PROXY = ''
 $env:NO_PROXY = ''
 
-$proc = Start-Process -FilePath $exe -ArgumentList @('--config', $cfg) -WorkingDirectory $dir `
+$proc = Start-Process -FilePath $exe -ArgumentList @('--config', ('"' + $cfg + '"')) -WorkingDirectory $dir `
     -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
 Set-Content -Path $pidFile -Value $proc.Id -Encoding ASCII
 
@@ -41,3 +41,4 @@ if (Test-Path $errLog) {
     $recent = Get-Content $errLog -Tail 10 -ErrorAction SilentlyContinue
     if ($recent) { Write-Host "--- stderr (tail) ---"; $recent | ForEach-Object { Write-Host $_ } }
 }
+

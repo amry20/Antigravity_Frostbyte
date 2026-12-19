@@ -137,6 +137,27 @@ def execute_raw_command(
         return 124, partial + timeout_msg
 
 
+_DESTRUCTIVE_CMD_RE = None  # built lazily to keep import cheap
+
+
+def destructive_command_reason(cmd: str) -> str:
+    """Return why a command is refused as destructive, or '' if allowed.
+
+    Shared guard for CLI entry points (accept/verify) that execute a
+    caller-supplied command without going through the hook.
+    """
+    global _DESTRUCTIVE_CMD_RE
+    if _DESTRUCTIVE_CMD_RE is None:
+        import re as _re
+        _DESTRUCTIVE_CMD_RE = _re.compile(
+            r"(?i)(\brm\s+-[a-z]*r[a-z]*f|\bRemove-Item\b[^|;]*-Recurse|"
+            r"\bdel\s+/[sq]|\brmdir\s+/s|\bformat\s+[a-z]:|\bmkfs\b|"
+            r"\bdd\s+if=|\bgit\s+reset\s+--hard|\bgit\s+clean\s+-[a-z]*f|"
+            r"\bshutdown\b|\bStop-Computer\b|\bRestart-Computer\b)")
+    m = _DESTRUCTIVE_CMD_RE.search(cmd or "")
+    return f"destructive command refused: {m.group(0)!r}" if m else ""
+
+
 def run_wrapped_command(
     cmd: str,
     *,
@@ -144,8 +165,14 @@ def run_wrapped_command(
     cwd: str | None = None,
     shell_mode: str = "auto",
     session_id: str = "",
+    fresh: bool = False,
 ) -> tuple[int, str]:
-    """Run command through cache + condenser + ledger pipeline."""
+    """Run command through cache + condenser + ledger pipeline.
+
+    fresh=True skips the cache read: callers that must prove a command
+    really ran just now (frostbyte accept) must never accept a cached
+    exit code as evidence.
+    """
     effective_cwd = str(Path(cwd).resolve()) if cwd else str(Path.cwd())
 
     if config.bypass:
@@ -168,7 +195,7 @@ def run_wrapped_command(
         return exit_code, raw_output
 
     cache = CommandCache(config.cache_dir, ttl_seconds=config.cache_ttl_seconds)
-    cached = cache.get(cmd, effective_cwd)
+    cached = None if fresh else cache.get(cmd, effective_cwd)
     if cached is not None:
         est_saved = max(0, (cached.raw_bytes - cached.out_bytes) // 4)
         SavingsLedger(config.ledger_path).record(

@@ -2733,6 +2733,34 @@ def _sidecar_post_with_headers(
     try:
         with opener.open(req, timeout=max(5, int(timeout))) as resp:
             hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            if "text/event-stream" in str(hdrs.get("content-type") or ""):
+                # SSE: the socket timeout applies per read, so a slow-but-alive
+                # generation survives as long as tokens keep flowing (idle
+                # timeout) instead of dying at a total-duration cap.
+                parts: list[str] = []
+                model_name = ""
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data)
+                    except Exception:
+                        continue
+                    model_name = str(obj.get("model") or model_name)
+                    for choice in obj.get("choices") or []:
+                        delta = choice.get("delta") or choice.get("message") or {}
+                        content = delta.get("content")
+                        if isinstance(content, str):
+                            parts.append(content)
+                body = json.dumps({
+                    "model": model_name,
+                    "choices": [{"message": {"content": "".join(parts)}}],
+                }, ensure_ascii=False)
+                return int(resp.status), body, hdrs
             return int(resp.status), resp.read().decode("utf-8", "replace"), hdrs
     except urllib.error.HTTPError as exc:
         try:
@@ -2866,7 +2894,7 @@ def _stream_gemini_turn_sidecar(
         payload = {
             "model": side_model,
             "messages": [{"role": "user", "content": prompt}],
-            "stream": False,
+            "stream": os.environ.get("FROSTBYTE_SIDECAR_STREAM", "1") != "0",
             "user": relay_id or "frostbyte-relay",
         }
         rem = max(5, int(deadline - time.monotonic()))

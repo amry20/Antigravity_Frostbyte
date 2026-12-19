@@ -1,22 +1,31 @@
-"""Live QM-vs-single-strong-model benchmark (blind scored), resumable.
+"""Live benchmark v2 (round 9): fair arms, reliable judging, resumable.
 
-QM-sim arm uses the relay only (the harness cannot drive the Main IDE):
-  blind read (thinking/high) -> plan (thinking/high) -> adversarial challenge (pro)
-Baseline arm: one thinking/high call with the same goal + repo map.
-Judge: pro/medium, outputs anonymized and order-randomized per task.
+Arms (same evidence pack, same output contract, prompt-char budget capped):
+  A single    : one thinking/high call
+  C single+vf : thinking/high plan -> fast verification/revision call
+  B qm        : blind read -> plan -> adversarial challenge -> SYNTHESIS
+                (only the synthesis is judged, never plan+challenge glued)
+
+Judging: two independent fast/low judges, output order rotated between
+them, decision rubric, strict JSON. A failed judge is "invalid", never a
+tie. Full arm outputs are stored in the record so judging can be repeated
+with --judge-only without re-running the expensive arms. Per-call
+checkpoints in <out>.state.json make resume skip finished calls.
 """
 
 import argparse
 import hashlib
 import json
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from frostbyte import debate_engine, web_relay_client  # noqa: E402
 
-REPO = str(Path(__file__).resolve().parents[1])
+REPO = Path(__file__).resolve().parents[1]
 
 TASKS = [
     {"id": "t01", "goal": "Instrument per-call prompt_bytes_sent for relay tasks and expose it in cost-report."},
@@ -31,145 +40,319 @@ TASKS = [
     {"id": "t10", "goal": "Add live mode to `frostbyte bench` that runs tasks through the debate and scores them."},
 ]
 
+CONTRACT = (
+    "Reply with exactly these sections, <=350 words total:\n"
+    "ROOT CAUSE: ...\nEVIDENCE: file:line references that discriminate hypotheses\n"
+    "DECISION: the minimal change\nRISKS: ...\nVERIFY: one runnable command and expected result\n"
+)
 
-def call(prompt: str, *, model: str, effort: str, relay: str, timeout: int = 75, retries: int = 2) -> tuple[str, int]:
+RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
+
+
+def call(prompt, *, model, effort, relay, timeout=150, retries=1):
+    """One relay call. Returns (text, prompt_chars, ok)."""
     last = ""
     for attempt in range(retries):
         try:
             res = web_relay_client.stream_gemini_turn(
-                prompt=prompt, relay_id=relay, model=model, effort=effort, timeout=timeout + attempt * 20
-            )
+                prompt=prompt, relay_id=relay, model=model, effort=effort,
+                timeout=timeout + attempt * 30,
+                session_id=f"bench-{relay}-{uuid.uuid4().hex[:12]}")
             if isinstance(res, dict):
                 if res.get("ok") is False:
                     last = f"not_ok:{res.get('status')}:{str(res.get('stderr') or '')[:120]}"
                     time.sleep(2)
                     continue
-                txt = str((res.get("summary") or {}).get("text") or res.get("text") or res.get("display_text") or "")
-                if not txt:
-                    txt = json.dumps(res)[:4000]
-                return txt.strip(), len(prompt)
+                txt = str((res.get("summary") or {}).get("text") or res.get("text")
+                          or res.get("display_text") or "")
+                if txt.strip():
+                    return txt.strip(), len(prompt), True
+                last = "empty_text"
         except Exception as exc:  # noqa: BLE001
             last = f"{type(exc).__name__}: {exc}"
             time.sleep(2)
-    return f"(error) {last}", len(prompt)
+    return f"(error) {last}", len(prompt), False
 
 
-def baseline_prompt(goal: str, repo_map: str) -> str:
+# ---------------------------------------------------------------- evidence
+def build_evidence(goal, *, max_chars=16000, repo=REPO):
+    """Deterministic shared evidence: goal-aware repo map + keyword slices."""
+    keywords = debate_engine._goal_keywords(goal)
+    repo_map = debate_engine.build_repo_map(repo, goal_keywords=keywords)
+    parts = [f"Repo map:\n{repo_map}"]
+    used = len(parts[0])
+    if keywords:
+        pat = re.compile("|".join(re.escape(k) for k in keywords if len(k) > 3), re.I)
+        scored = []
+        for path in sorted((repo / "src").rglob("*.py")):
+            try:
+                lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            hits = [i for i, ln in enumerate(lines) if pat.search(ln)]
+            if hits:
+                scored.append((len(hits), path, lines, hits))
+        scored.sort(key=lambda t: -t[0])
+        for _, path, lines, hits in scored[:6]:
+            rel = path.relative_to(repo)
+            seen = set()
+            for i in hits[:4]:
+                lo, hi = max(0, i - 3), min(len(lines), i + 4)
+                if lo in seen:
+                    continue
+                seen.add(lo)
+                chunk = f"\n--- {rel}:{lo + 1} ---\n" + "\n".join(lines[lo:hi])
+                if used + len(chunk) > max_chars:
+                    return "\n".join(parts)[:max_chars]
+                parts.append(chunk)
+                used += len(chunk)
+    return "\n".join(parts)[:max_chars]
+
+
+# ---------------------------------------------------------------- prompts
+def single_prompt(goal, evidence):
+    return ("You are a senior engineer working alone. Produce the best decision you can.\n"
+            + CONTRACT + f"\nGoal: {goal}\n\nEvidence:\n{evidence}\n")
+
+
+def verify_prompt(goal, evidence, plan):
+    return ("You are a verifier. Check this plan against the evidence: wrong file:line, "
+            "unstated assumptions, missing risks, unrunnable verification. Then output the "
+            "CORRECTED final decision only (not a critique).\n" + CONTRACT +
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nEvidence:\n{evidence[:4000]}\n")
+
+
+def blind_prompt(goal, evidence):
+    return ("INDEPENDENT first read; no plan exists yet. In <=250 words: 5 most likely root "
+            "causes/failure modes, evidence that confirms or falsifies each, smallest change.\n"
+            f"\nGoal: {goal}\n\nEvidence:\n{evidence}\n")
+
+
+def plan_prompt(goal, evidence, blind):
+    return ("You are the architect. An independent first read is quoted (not a plan).\n"
+            + CONTRACT + f"\nGoal: {goal}\n\nIndependent read:\n{blind[:2500]}\n\nEvidence:\n{evidence}\n")
+
+
+def challenge_prompt(goal, plan):
+    return ("You are the adversary. In <=150 words: 3 strongest concrete objections "
+            "(what breaks, unstated assumption) and the verification exposing each.\n"
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n")
+
+
+def synthesis_prompt(goal, evidence, plan, challenge):
+    return ("You are the synthesizer. Produce ONE final decision that survives the "
+            "adversarial review; drop or fix anything it refuted. Output only the final "
+            "decision, no meta-commentary about the debate.\n" + CONTRACT +
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nAdversarial review:\n{challenge[:2000]}"
+            f"\n\nEvidence:\n{evidence[:4000]}\n")
+
+
+def judge_prompt(goal, outputs, ground_truth=""):
+    """outputs: list of (label, text) already rotated/anonymized by caller."""
+    body = "\n\n".join(f"--- Output {i + 1} ---\n{t[:3500]}" for i, (_, t) in enumerate(outputs))
+    truth = f"\nSealed ground truth (judge only): {ground_truth}\n" if ground_truth else ""
+    keys = ",".join(f'"{k}":n' for k in RUBRIC)
     return (
-        "You are a senior engineer working alone. Produce the best plan you can.\n"
-        "Reply in <=250 words: root-cause hypotheses, the minimal change (file-level), the risks you "
-        "would guard against, and how you would verify it.\n\n"
-        f"Goal: {goal}\n\nRepo map:\n{repo_map}\n"
-    )
+        "You are a blind judge. Engineers answered the same goal; identities hidden. "
+        "Score each output 1-5 per rubric key: root_cause correctness, evidence quality "
+        "(discriminating file:line), decision quality, risk coverage, verification that "
+        "could prove it wrong. Penalize verbosity with no decision value. "
+        "Reply ONLY JSON:\n"
+        '{"scores":{"1":{' + keys + '},"2":{...},"3":{...}},"winner":"1|2|3|tie","why":"<=40 words"}\n'
+        f"\nGoal: {goal}\n{truth}\n{body}\n")
 
 
-def qm_blind_prompt(goal: str, repo_map: str) -> str:
-    return (
-        "You are doing an INDEPENDENT first read. No other engineer has proposed anything.\n"
-        "In <=250 words: the 5 most likely failure modes or root causes, what evidence would confirm "
-        "or falsify each, and the smallest change you would make.\n\n"
-        f"Goal: {goal}\n\nRepo map:\n{repo_map}\n"
-    )
+def parse_judge(raw, n_outputs=3):
+    """Strict parse; returns dict or None (invalid, never silently a tie)."""
+    if not raw or "{" not in raw:
+        return None
+    try:
+        jd = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        scores = jd["scores"]
+        for i in range(1, n_outputs + 1):
+            s = scores[str(i)]
+            for k in RUBRIC:
+                v = int(s[k])
+                if not 1 <= v <= 5:
+                    return None
+        if str(jd.get("winner")) not in {str(i) for i in range(1, n_outputs + 1)} | {"tie"}:
+            return None
+        return {"scores": scores, "winner": str(jd["winner"]), "why": str(jd.get("why") or "")[:300]}
+    except Exception:  # noqa: BLE001
+        return None
 
 
-def qm_plan_prompt(goal: str, repo_map: str, blind: str) -> str:
-    return (
-        "You are the architect. An independent first read is quoted below (not a plan).\n"
-        "In <=300 words write the plan: root cause, minimal change (file:line where possible), risks, "
-        "and a runnable verification command.\n\n"
-        f"Goal: {goal}\n\nIndependent read:\n{blind[:2500]}\n\nRepo map:\n{repo_map}\n"
-    )
+# ---------------------------------------------------------------- state
+class State:
+    """Per-call checkpoint so resume never re-pays a finished call."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = {}
+        if self.path.is_file():
+            try:
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                self.data = {}
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def put(self, key, value):
+        self.data[key] = value
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
 
 
-def qm_challenge_prompt(goal: str, plan: str) -> str:
-    return (
-        "You are the adversary. In <=150 words give the 3 strongest concrete objections to this plan "
-        "(what breaks, which assumption is unstated) and the verification that would expose each.\n\n"
-        f"Goal: {goal}\n\nPlan:\n{plan[:2500]}\n"
-    )
+def cached_call(state, key, prompt, **kw):
+    hit = state.get(key)
+    if hit and hit.get("ok"):
+        return hit["text"], hit["chars"], True
+    text, chars, ok = call(prompt, **kw)
+    state.put(key, {"text": text, "chars": chars, "ok": ok})
+    return text, chars, ok
 
 
-def judge_prompt(goal: str, out1: str, out2: str) -> str:
-    return (
-        "You are a blind judge. Two engineers answered the same goal; identities are hidden.\n"
-        "Score each 1-5 on correctness, specificity/actionability, and risk+counterargument coverage.\n"
-        "Penalize verbosity that adds no decision value. Reply ONLY JSON:\n"
-        '{"scores":{"1":{"correctness":n,"specificity":n,"risk":n},"2":{...}},'
-        '"winner":"1|2|tie","why":"<=60 words"}\n\n'
-        f"Goal: {goal}\n\n--- Output 1 ---\n{out1[:3500]}\n\n--- Output 2 ---\n{out2[:3500]}\n"
-    )
+# ---------------------------------------------------------------- arms
+def run_arms(task, evidence, state, budget_chars):
+    goal, tid = task["goal"], task["id"]
+    arms, calls = {}, []
+
+    def step(name, prompt, model, effort, relay):
+        text, chars, ok = cached_call(state, f"{tid}:{name}", prompt,
+                                      model=model, effort=effort, relay=relay)
+        calls.append({"step": name, "model": model, "effort": effort,
+                      "prompt_chars": chars, "ok": ok})
+        return text, ok
+
+    ev = evidence[:budget_chars]
+    a, ok_a = step("A", single_prompt(goal, ev), "pro", "medium", "bench-a")
+    arms["A"] = {"text": a, "ok": ok_a}
+
+    # C reuses A's identical single call: paying twice for the same
+    # prompt+model would be exactly the waste this benchmark measures.
+    c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low", "bench-c")
+    arms["C"] = {"text": c, "ok": ok_a and ok2}
+
+    blind, ok1 = step("B-blind", blind_prompt(goal, ev), "pro", "medium", "bench-b")
+    plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium", "bench-b")
+    chal, ok3 = step("B-challenge", challenge_prompt(goal, plan), "pro", "medium", "bench-b")
+    synth, ok4 = step("B", synthesis_prompt(goal, ev, plan, chal), "pro", "medium", "bench-b")
+    arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
+                 "intermediates": {"blind": blind, "plan": plan, "challenge": chal}}
+    return arms, calls
 
 
-def main() -> int:
+def judge_task(task, arms, state):
+    """Two fast judges, rotated order. Returns judgments + validity."""
+    labels = [k for k in ("A", "B", "C") if arms.get(k, {}).get("ok")]
+    if len(labels) < 2:
+        return {"valid": False, "reason": "arm_failure", "judgments": [], "winner": "invalid"}
+    seed = int(hashlib.sha1(task["id"].encode()).hexdigest(), 16)
+    judgments = []
+    for j in range(2):
+        order = labels[seed % len(labels):] + labels[:seed % len(labels)]
+        if j == 1:
+            order = list(reversed(order))
+        outputs = [(k, arms[k]["text"]) for k in order]
+        prompt = judge_prompt(task["goal"], outputs, task.get("ground_truth", ""))
+        raw, chars, ok = cached_call(state, f"{task['id']}:judge{j}", prompt,
+                                     model="fast", effort="low", relay=f"bench-judge{j}",
+                                     timeout=60, retries=3)
+        parsed = parse_judge(raw, len(outputs)) if ok else None
+        if parsed is None:
+            judgments.append({"judge": j, "valid": False, "raw": raw[:500],
+                              "prompt_chars": chars})
+            continue
+        by_arm = {order[i]: parsed["scores"][str(i + 1)] for i in range(len(order))}
+        winner = "tie" if parsed["winner"] == "tie" else order[int(parsed["winner"]) - 1]
+        judgments.append({"judge": j, "valid": True, "order": order, "scores": by_arm,
+                          "winner": winner, "why": parsed["why"], "prompt_chars": chars})
+    valid = [x for x in judgments if x["valid"]]
+    return {"valid": bool(valid), "judgments": judgments,
+            "winner": valid[0]["winner"] if valid and all(
+                x["winner"] == valid[0]["winner"] for x in valid) else
+            ("disagreement" if valid else "invalid")}
+
+
+def summarize(records):
+    valid = [r for r in records if r["judging"]["valid"]]
+    wins = {}
+    for r in valid:
+        w = r["judging"]["winner"]
+        wins[w] = wins.get(w, 0) + 1
+    return {"tasks": len(records), "valid": len(valid),
+            "valid_rate": round(len(valid) / len(records), 3) if records else 0,
+            "wins": wins,
+            "total_prompt_chars": sum(c["prompt_chars"] for r in records for c in r["calls"])}
+
+
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--tasks", help="JSON file [{id,goal,ground_truth?}]; default built-in")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--budget-chars", type=int, default=5000,
+                    help="evidence char cap shared by all arms")
+    ap.add_argument("--judge-only", action="store_true",
+                    help="re-judge stored arm outputs from --out records")
+    ap.add_argument("--skip-preflight", action="store_true")
     args = ap.parse_args()
+
     out = Path(args.out)
-    done = set()
+    state = State(str(out) + ".state.json")
+    tasks = json.loads(Path(args.tasks).read_text(encoding="utf-8")) if args.tasks else TASKS
+    tasks = tasks[args.start: args.start + args.limit]
+
+    if not args.skip_preflight and not args.judge_only:
+        ready = getattr(web_relay_client, "relay_ready_for_dispatch", lambda: True)()
+        if not ready:
+            print("preflight: relay not ready; aborting before burning quota", flush=True)
+            return 3
+
+    existing = {}
     if out.is_file():
         for ln in out.read_text(encoding="utf-8").splitlines():
             try:
-                done.add(json.loads(ln)["id"])
-            except Exception:
+                rec = json.loads(ln)
+                existing[rec["id"]] = rec
+            except Exception:  # noqa: BLE001
                 pass
-    repo_map = debate_engine.build_repo_map(Path(REPO), goal_keywords=[])
-    results = []
-    for idx, task in enumerate(TASKS):
-        if idx < args.start or task["id"] in done or idx >= args.start + args.limit:
+
+    records = []
+    for task in tasks:
+        if not args.judge_only and task["id"] in existing:
+            print(f"{task['id']}: already recorded, skipped", flush=True)
+            records.append(existing[task["id"]])
             continue
         t0 = time.time()
-        relay = f"bench-{task['id']}"
-        base, b_chars = call(baseline_prompt(task["goal"], repo_map), model="thinking", effort="high", relay="bench-base")
-        blind, bl_chars = call(qm_blind_prompt(task["goal"], repo_map), model="thinking", effort="high", relay="bench-qm")
-        plan, p_chars = call(qm_plan_prompt(task["goal"], repo_map, blind), model="thinking", effort="high", relay="bench-qm")
-        chal, c_chars = call(qm_challenge_prompt(task["goal"], plan), model="pro", effort="medium", relay="bench-qm")
-        qm_out = plan + "\n\nADVERSARIAL REVIEW:\n" + chal
-        flip = int(hashlib.sha1(task["id"].encode()).hexdigest(), 16) % 2
-        o1, o2 = (qm_out, base) if flip else (base, qm_out)
-        jr, j_chars = call(judge_prompt(task["goal"], o1, o2), model="pro", effort="medium", relay="bench-judge")
-        if "{" not in jr:
-            jr2, _ = call(
-                judge_prompt(task["goal"], o1, o2)
-                + "\nSTRICT: reply with the JSON object and nothing else.",
-                model="pro",
-                effort="medium",
-                relay="bench-judge",
-            )
-            if "{" in jr2:
-                jr = jr2
-        winner_raw = ""
-        scores = {}
-        try:
-            start = jr.find("{")
-            jd = json.loads(jr[start : jr.rfind("}") + 1]) if start >= 0 else {}
-            winner_raw = str(jd.get("winner") or "")
-            scores = jd.get("scores") or {}
-            why = str(jd.get("why") or "")
-        except Exception:
-            why = jr[:300]
-        qm_label = "1" if flip else "2"
-        winner = "qm" if winner_raw == qm_label else ("baseline" if winner_raw in ("1", "2") else "tie")
-        rec = {
-            "id": task["id"],
-            "goal": task["goal"],
-            "winner": winner,
-            "winner_raw": winner_raw,
-            "scores": scores,
-            "why": why,
-            "judge_raw": jr[:800],
-            "out_preview": {"1": o1[:200], "2": o2[:200]},
-            "qcalls": 3,
-            "chars": {"baseline": b_chars, "blind": bl_chars, "plan": p_chars, "challenge": c_chars, "judge": j_chars},
-            "out_chars": {"baseline": len(base), "qm": len(qm_out)},
-            "secs": round(time.time() - t0, 1),
-        }
-        results.append(rec)
-        with out.open("a", encoding="utf-8") as fh:
+        if args.judge_only:
+            rec = existing.get(task["id"])
+            if not rec or "arms" not in rec:
+                print(f"{task['id']}: no stored arms, skipped", flush=True)
+                continue
+            arms, calls = rec["arms"], rec.get("calls", [])
+        else:
+            evidence = build_evidence(task["goal"], max_chars=args.budget_chars)
+            arms, calls = run_arms(task, evidence, state, args.budget_chars)
+        judging = judge_task(task, arms, state)
+        rec = {"id": task["id"], "goal": task["goal"], "arms": arms, "calls": calls,
+               "judging": judging, "secs": round(time.time() - t0, 1)}
+        records.append(rec)
+        print(json.dumps({"id": task["id"], "winner": judging["winner"],
+                          "valid": judging["valid"]}), flush=True)
+
+    mode = "w"
+    with out.open(mode, encoding="utf-8") as fh:
+        for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(json.dumps({k: rec[k] for k in ("id", "winner", "secs")}, ensure_ascii=False), flush=True)
-    print(f"done {len(results)} tasks -> {out}", flush=True)
+    summary = summarize(records)
+    print("SUMMARY " + json.dumps(summary), flush=True)
+    if records and summary["valid_rate"] < 0.8:
+        print("measurement failed: valid_rate < 0.8; do not use as a verdict", flush=True)
+        return 3
     return 0
 
 

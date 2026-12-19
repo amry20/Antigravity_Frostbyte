@@ -83,7 +83,7 @@ def test_sidecar_turn_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert calls[0]["api_key"] == "sk-gemini"
     assert calls[0]["payload"]["model"] == "gemini-4-hydrogen@think=0"
     assert calls[0]["payload"]["user"] == "ws1"
-    assert calls[0]["payload"]["stream"] is False
+    assert calls[0]["payload"]["stream"] is True
 
 
 def test_sidecar_turn_retries_canned_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
