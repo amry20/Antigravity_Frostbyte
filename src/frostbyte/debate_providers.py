@@ -8,7 +8,12 @@ blackboard, not by any provider process.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -336,6 +341,138 @@ class NativeFlashDebateProvider(HelperDebateProvider):
         )
 
 
+# Round 14 (2026-12-20): bridge escalation. Native flash variance is the
+# remaining quality bottleneck (aggregate v5+v6 B-A +0.70 at 2.17x), so the
+# synthesis/challenger roles may escalate to the stronger Gemini web model
+# behind the local gemini-web-bridge-cli OpenAI adapter (127.0.0.1:18765).
+# Blind/plan stay native flash for cost. Default stays native: the bridge is
+# an explicit opt-in (FROSTBYTE_SYNTH_BACKEND=bridge) with native fallback,
+# never a hard dependency. The bridge token is read from env or the bridge
+# secrets file at call time and is never logged or returned in metadata.
+DEFAULT_BRIDGE_MODEL = "gemini-4-neon-medium"
+DEFAULT_BRIDGE_URL = "http://127.0.0.1:18765/v1"
+DEFAULT_BRIDGE_SECRETS = r"D:\gemini-web-bridge-cli\secrets.json"
+_CONTEXT_FOOTER_RE = re.compile(r"\n*> \[Context:.*$", re.S)
+
+
+def synth_backend() -> str:
+    raw = str(os.environ.get("FROSTBYTE_SYNTH_BACKEND") or "").strip().lower()
+    return "bridge" if raw in ("bridge", "web_bridge", "gemini_web") else "native"
+
+
+def bridge_model() -> str:
+    return str(os.environ.get("FROSTBYTE_BRIDGE_MODEL") or "").strip() or DEFAULT_BRIDGE_MODEL
+
+
+def bridge_timeout_sec() -> float:
+    try:
+        return max(30.0, float(os.environ.get("FROSTBYTE_BRIDGE_TIMEOUT_SEC") or 180))
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def _bridge_token() -> str:
+    tok = str(os.environ.get("FROSTBYTE_BRIDGE_TOKEN") or "").strip()
+    if tok:
+        return tok
+    path = Path(str(os.environ.get("FROSTBYTE_BRIDGE_SECRETS") or DEFAULT_BRIDGE_SECRETS))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+
+    def find(obj: Any) -> str:
+        if isinstance(obj, dict):
+            for key, val in obj.items():
+                if isinstance(val, str) and val and ("token" in key.lower() or "api_key" in key.lower()):
+                    return val
+                found = find(val)
+                if found:
+                    return found
+        return ""
+
+    return find(data)
+
+
+def bridge_chat(prompt: str, *, model: str | None = None, timeout_sec: float | None = None,
+                new_chat: bool = True, opener: Any = None) -> tuple[str, dict[str, Any]]:
+    """One bridge chat completion. Returns (text, meta); text empty on failure.
+
+    meta carries latency/model/error only -- never the token. A fresh web
+    chat per call (x_new_chat) prevents cross-task session contamination,
+    which the round-14 spike confirmed happens in the shared chat.
+    """
+    model = model or bridge_model()
+    timeout = timeout_sec if timeout_sec is not None else bridge_timeout_sec()
+    base = str(os.environ.get("FROSTBYTE_BRIDGE_URL") or DEFAULT_BRIDGE_URL).rstrip("/")
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}],
+            "stream": False, "x_new_chat": bool(new_chat)}
+    headers = {"Content-Type": "application/json"}
+    tok = _bridge_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(f"{base}/chat/completions",
+                                 data=json.dumps(body).encode("utf-8"), headers=headers)
+    op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    t0 = time.monotonic()
+    try:
+        with op.open(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except urllib.error.HTTPError as exc:
+        return "", {"ok": False, "model": model, "error": f"bridge_http_{exc.code}",
+                    "latency_ms": int((time.monotonic() - t0) * 1000)}
+    except Exception as exc:  # noqa: BLE001
+        return "", {"ok": False, "model": model, "error": f"bridge_{type(exc).__name__}",
+                    "latency_ms": int((time.monotonic() - t0) * 1000)}
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    try:
+        text = str(payload["choices"][0]["message"]["content"] or "")
+    except Exception:
+        return "", {"ok": False, "model": model, "error": "bridge_malformed",
+                    "latency_ms": latency_ms}
+    text = _CONTEXT_FOOTER_RE.sub("", text).strip()
+    if not text:
+        return "", {"ok": False, "model": model, "error": "bridge_empty",
+                    "latency_ms": latency_ms}
+    return text, {"ok": True, "model": str(payload.get("model") or model),
+                  "latency_ms": latency_ms}
+
+
+class BridgeDebateProvider(DebateProvider):
+    """Challenger/synthesis escalation via the local Gemini web bridge.
+
+    Falls back to native flash on any bridge failure; the fallback and its
+    reason are recorded in session_meta so audits can see which transport
+    actually produced the turn.
+    """
+
+    name = "bridge"
+
+    def __init__(self, *, mitm_dir: Path | str | None = None, model: str | None = None,
+                 timeout_sec: float | None = None, opener: Any = None):
+        self.mitm_dir = mitm_dir
+        self.model = model
+        self.timeout_sec = timeout_sec
+        self.opener = opener
+
+    def run_turn(self, prompt: str, *, actor: str = "web_relay",
+                 packet: dict[str, Any] | None = None) -> DebateTurnResult:
+        text, meta = bridge_chat(prompt, model=self.model,
+                                 timeout_sec=self.timeout_sec, opener=self.opener)
+        if meta.get("ok"):
+            res = _parse_turn_result(self.name, text, actor=actor,
+                                     latency_ms=int(meta.get("latency_ms") or 0))
+            res.session_meta = {"transport": "bridge", "model": meta.get("model"),
+                                "fallback": False}
+            return res
+        fallback = NativeFlashDebateProvider(mitm_dir=self.mitm_dir).run_turn(
+            prompt, actor=actor, packet=packet)
+        fallback.session_meta = {"transport": "native_flash", "fallback": True,
+                                 "bridge_error": meta.get("error"),
+                                 "bridge_latency_ms": meta.get("latency_ms")}
+        return fallback
+
+
 def build_default_providers(
     *,
     mitm_dir: Path | str | None = None,
@@ -376,6 +513,9 @@ def build_default_providers(
             ),
             "helper": helper,
         }
+    if synth_backend() == "bridge":
+        # Explicit escalation opt-in; native fallback inside the provider.
+        return {"web_relay": BridgeDebateProvider(mitm_dir=mitm_dir), "helper": helper}
     return {
         "web_relay": NativeFlashDebateProvider(mitm_dir=mitm_dir),
         "helper": helper,

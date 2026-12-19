@@ -50,6 +50,7 @@ RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
 
 
 BACKEND = "native"  # round 10: native Antigravity flash; --backend relay = legacy
+SYNTH_BACKEND = "native"  # round 14: bridge = synthesis+challenge via Gemini web bridge
 
 
 def call(prompt, *, model, effort, relay, timeout=150, retries=1):
@@ -99,6 +100,28 @@ def call(prompt, *, model, effort, relay, timeout=150, retries=1):
             last = f"{type(exc).__name__}: {exc}"
             time.sleep(2)
     return f"(error) {last}", len(prompt), False
+
+
+
+def call_escalated(prompt):
+    """Synthesis/challenge call honoring SYNTH_BACKEND.
+
+    Bridge failures fall back to native flash; meta records transport,
+    model, latency and fallback so the artifact shows what actually ran.
+    Returns (text, prompt_chars, ok, meta).
+    """
+    if SYNTH_BACKEND != "bridge":
+        text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+        return text, chars, ok, {"transport": "native_flash", "fallback": False}
+    text, meta = debate_providers.bridge_chat(prompt)
+    if meta.get("ok"):
+        return text, len(prompt), True, {"transport": "bridge", "fallback": False,
+                                         "model": meta.get("model"),
+                                         "latency_ms": meta.get("latency_ms")}
+    text, chars, ok = call(prompt, model="pro", effort="medium", relay="bench-b")
+    return text, chars, ok, {"transport": "native_flash", "fallback": True,
+                             "bridge_error": meta.get("error"),
+                             "bridge_latency_ms": meta.get("latency_ms")}
 
 
 # ---------------------------------------------------------------- evidence
@@ -291,6 +314,17 @@ def run_arms(task, evidence, state, budget_chars):
                       "prompt_chars": chars, "ok": ok})
         return text, ok
 
+    def step_escalated(name, prompt):
+        hit = state.get(f"{tid}:{name}")
+        if hit and hit.get("ok"):
+            text, chars, ok, meta = hit["text"], hit["chars"], True, hit.get("meta") or {}
+        else:
+            text, chars, ok, meta = call_escalated(prompt)
+            state.put(f"{tid}:{name}", {"text": text, "chars": chars, "ok": ok, "meta": meta})
+        calls.append({"step": name, "model": meta.get("model") or SYNTH_BACKEND,
+                      "effort": "-", "prompt_chars": chars, "ok": ok, **meta})
+        return text, ok
+
     ev = evidence[:budget_chars]
     a, ok_a = step("A", single_prompt(goal, ev), "pro", "medium", "bench-a")
     arms["A"] = {"text": a, "ok": ok_a}
@@ -313,7 +347,7 @@ def run_arms(task, evidence, state, budget_chars):
     trigger = blind_plan_disagreement(blind, plan)
     disagreement = bool(trigger["triggered"])
     if disagreement:
-        chal, ok3 = step("B-challenge", challenge_prompt(goal, plan, ev), "pro", "medium", "bench-b")
+        chal, ok3 = step_escalated("B-challenge", challenge_prompt(goal, plan, ev))
     else:
         chal, ok3 = ("No material disagreement: independent blind read and plan converge "
                      "in root-cause substance with line-cited evidence. Keep plan "
@@ -321,7 +355,7 @@ def run_arms(task, evidence, state, budget_chars):
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
     anchors = ", ".join(debate_engine.evidence_citations(ev))
-    synth, ok4 = step("B", synthesis_prompt(goal, "", plan, chal, anchors), "pro", "medium", "bench-b")
+    synth, ok4 = step_escalated("B", synthesis_prompt(goal, "", plan, chal, anchors))
     synth, synth_gate = debate_engine.repair_citations(synth, ev, REPO)
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
                  "intermediates": {"blind": blind, "plan": plan, "challenge": chal,
@@ -386,11 +420,14 @@ def main():
     ap.add_argument("--judge-only", action="store_true",
                     help="re-judge stored arm outputs from --out records")
     ap.add_argument("--skip-preflight", action="store_true")
+    ap.add_argument("--synth-backend", choices=("native", "bridge"), default="native",
+                    help="bridge = B synthesis+challenge via Gemini web bridge (round 14)")
     ap.add_argument("--backend", choices=("native", "relay"), default="native",
                     help="native = Antigravity flash (default, round 10); relay = legacy web relay")
     args = ap.parse_args()
-    global BACKEND
+    global BACKEND, SYNTH_BACKEND
     BACKEND = args.backend
+    SYNTH_BACKEND = args.synth_backend
 
     out = Path(args.out)
     state = State(str(out) + ".state.json")
