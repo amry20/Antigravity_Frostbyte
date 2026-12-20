@@ -298,3 +298,47 @@ def test_quota_report_sanitizes_nan_inf_and_cli_json(
     txt_part = capsys.readouterr().out
     assert "70.0% left (30.0% used)" in txt_part
     assert "85.0% left (15.0% used)" in txt_part
+
+
+def test_group_quota_wins_over_newer_partial_model_quota() -> None:
+    """fetchAvailableModels is partial: only Claude models carry a 5h
+    bucket (100%) while Gemini models carry only weekly. Preferring the
+    newer model capture made the 5h meter flip between the Gemini group
+    value and Claude 100%; groups must stay authoritative."""
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 20, 21, 5, tzinfo=timezone.utc)
+    groups = quota_tracker.extract_antigravity_quota(
+        "/v1internal:retrieveUserQuotaSummary",
+        {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"displayName": "Five Hour Limit Remaining",
+                 "remainingFraction": 0.956, "resetTime": "2026-12-21T01:46:51Z"},
+                {"displayName": "Weekly Limit Remaining",
+                 "remainingFraction": 0.136, "resetTime": "2026-12-22T15:45:06Z"},
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"displayName": "Five Hour Limit Remaining",
+                 "remainingFraction": 1.0},
+            ]},
+        ]},
+        now_ts=now,
+    )
+    models = quota_tracker.extract_antigravity_quota(
+        "/v1internal:fetchAvailableModels",
+        {"models": {
+            "claude-opus": {"displayName": "Claude Opus",
+                            "quotaInfo": {"remainingFraction": 1.0,
+                                          "resetTime": "2026-12-21T02:05:33Z"}},
+            "gemini-helium": {"displayName": "Gemini Helium",
+                              "quotaInfo": {"remainingFraction": 0.136,
+                                            "resetTime": "2026-12-22T15:45:06Z"}},
+        }},
+        now_ts=now,
+    )
+    state = merge_quota_state(None, groups, now_ts=now)
+    assert state["five_hour"]["remaining_pct"] == 95.6
+    # Model capture arriving later must not flip the meter to Claude 100%.
+    state = merge_quota_state(state, models, now_ts=now)
+    assert state["five_hour"]["remaining_pct"] == 95.6
+    assert state["one_week"]["remaining_pct"] == 13.6

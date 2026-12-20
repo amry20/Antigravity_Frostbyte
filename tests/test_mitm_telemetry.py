@@ -1002,8 +1002,10 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(reloaded["one_week"]["reset_at"], "2026-12-08T16:00:00Z")
             self.assertEqual(len(reloaded["groups"]), 2)
 
-            # Newer fetchAvailableModels must refresh 5h meter even when older groups exist,
-            # while preserving 1w meter from retrieveUserQuotaSummary.
+            # retrieveUserQuotaSummary groups stay authoritative for the 5h meter:
+            # fetchAvailableModels quotaInfo is partial per model (only some
+            # models carry a 5h bucket), so a newer model capture must not
+            # flip the meter away from the group value.
             later_dt = datetime(2026, 12, 3, 16, 5, 0, tzinfo=timezone.utc)
             newer_models_payload = {
                 "models": {
@@ -1019,8 +1021,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 now_ts=later_dt,
             )
             self.assertTrue(s4["five_hour"]["available"])
-            self.assertEqual(s4["five_hour"]["remaining_pct"], 35.0)
-            self.assertEqual(s4["five_hour"]["source"], "fetchAvailableModels")
+            self.assertEqual(s4["five_hour"]["remaining_pct"], 40.0)
+            self.assertEqual(s4["five_hour"]["source"], "retrieveUserQuotaSummary")
             self.assertTrue(s4["one_week"]["available"])
             self.assertEqual(s4["one_week"]["remaining_pct"], 82.0)
 
