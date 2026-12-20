@@ -468,8 +468,8 @@ def default_shaping_config() -> dict[str, Any]:
             if os.environ.get("FROSTBYTE_MITM_COMPACT_MODE", "llm_fallback").strip().lower() == "deterministic"
             else "llm_fallback"
         ),
-        "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-2.5-flash-lite").strip()
-        or "gemini-2.5-flash-lite",
+        "compact_llm_model": os.environ.get("FROSTBYTE_MITM_COMPACT_LLM_MODEL", "gemini-3-flash").strip()
+        or "gemini-3-flash",
         "compact_min_messages": max(10, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_MESSAGES", "96"))),
         "compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_MIN_CHARS", "420000"))),
         "compact_min_savings_ratio": max(

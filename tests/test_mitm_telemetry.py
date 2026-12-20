@@ -335,7 +335,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertFalse(defaults["auto_compact"])
             self.assertEqual(defaults["compactor_priority"], "native_only")
             self.assertEqual(defaults["compact_mode"], "llm_fallback")
-            self.assertEqual(defaults["compact_llm_model"], "gemini-2.5-flash-lite")
+            self.assertEqual(defaults["compact_llm_model"], "gemini-3-flash")
             self.assertEqual(defaults["thinking_budget_cap"], 8192)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
             self.assertEqual(defaults["compact_min_messages"], 96)

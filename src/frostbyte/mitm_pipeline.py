@@ -605,7 +605,7 @@ class MitmPipeline:
         self.drop_old_thoughts = bool(cfg.get("drop_old_thoughts", True))
         self.compactor_priority = str(cfg.get("compactor_priority") or "frostbyte_first")
         self.compact_mode = str(cfg.get("compact_mode") or "llm_fallback")
-        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-2.5-flash-lite")
+        self.compact_llm_model = str(cfg.get("compact_llm_model") or "gemini-3-flash")
         self.compact_min_messages = int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))
         self.compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
         self.compact_min_savings_ratio = float(cfg.get("compact_min_savings_ratio", 3.0))
