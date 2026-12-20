@@ -1441,6 +1441,8 @@ def _check_consecutive_tool_and_diff_circuit(
         or is_readonly_git_cmd
         or is_introspect_cmd
         or is_readonly_mcp
+        or tool_name in _READ_TOOL_NAMES
+        or tool_name in _DISCOVERY_TOOL_NAMES
         or (readonly_goal and not is_write_tool)
     )
 
@@ -1474,23 +1476,40 @@ def _check_consecutive_tool_and_diff_circuit(
     elif gate_closed_now:
         state["no_diff_tool_turns"] = 0
     elif not is_circuit_exempt:
+        # Progress is not only a working-tree diff (2026-12-20): read-only
+        # analysis (score computation, artifact comparison, suite runs)
+        # legitimately produces new tool results for many turns without
+        # touching the tree, and the old diff-only counter blocked exactly
+        # that closing work. Only an identical tool call repeated with
+        # identical arguments and no diff change is a real loop; any new
+        # tool/arguments is new information and resets the streak.
         prev_hash = str(state.get("last_diff_hash") or "")
+        prev_sig = str(state.get("last_tool_sig") or "")
         if diff_hash and diff_hash != prev_hash:
             state["no_diff_tool_turns"] = 0
             state["last_diff_hash"] = diff_hash
-        else:
+        elif prev_sig and prev_sig == sig:
             no_diff_turns = int(state.get("no_diff_tool_turns", 0) or 0) + 1
             state["no_diff_tool_turns"] = no_diff_turns
             max_turns = int(getattr(cfg, "guard_max_no_diff_turns", 16) or 0)
-            if max_turns > 0 and no_diff_turns >= max_turns:
+            if max_turns > 0 and no_diff_turns >= max(2, max_turns):
                 _save_session_guard(path, state)
                 return {
                     "decision": "deny",
                     "reason": (
-                        f"Circuit breaker: {no_diff_turns} consecutive tool turns without any working tree diff change "
-                        f"(limit={max_turns}). Stop looping, summarize current findings, or report the blocker."
+                        f"Circuit breaker: identical tool call (`{tool_name}` with identical arguments) "
+                        f"repeated {no_diff_turns} times without any working tree diff change "
+                        f"(limit={max_turns}). Reuse the prior output, change the arguments, "
+                        "or pivot to a different action; read-only analysis with new "
+                        "arguments is not blocked."
                     ),
                 }
+        else:
+            # First occurrence of a new call: streak of 1, never a deny by
+            # itself (effective limit is at least 2 identical repeats).
+            state["no_diff_tool_turns"] = 1
+            if diff_hash:
+                state["last_diff_hash"] = diff_hash
 
     raw_step = payload.get("stepIdx")
     cur_step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None

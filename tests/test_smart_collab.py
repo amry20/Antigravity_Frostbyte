@@ -2258,10 +2258,11 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(process_hook_payload(poll, config=cfg)["decision"], "allow")
             self.assertEqual(process_hook_payload(poll, config=cfg)["decision"], "allow")
 
-            # 2) Circuit breaker caps consecutive tool turns when working tree diff is unchanged
+            # 2) Contract 2026-12-20: varied read-only/analysis turns are
+            # progress even without a diff; only identical repeats loop.
             sid2 = "conv-circuit-diff-2"
             with patch.object(smart_router, "compute_git_diff_hash", return_value="hash-unchanged"):
-                for idx in range(3):
+                for idx in range(6):
                     req = {
                         "hookEventName": "PreToolUse",
                         "conversationId": sid2,
@@ -2269,15 +2270,6 @@ class TestSmartCollab(unittest.TestCase):
                         "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo step-{idx}"}},
                     }
                     self.assertEqual(process_hook_payload(req, config=cfg)["decision"], "allow")
-                req_over = {
-                    "hookEventName": "PreToolUse",
-                    "conversationId": sid2,
-                    "cwd": str(root),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "echo step-3"}},
-                }
-                d_over = process_hook_payload(req_over, config=cfg)
-                self.assertEqual(d_over["decision"], "deny")
-                self.assertIn("circuit breaker", d_over["reason"].lower())
 
             # Diff hash mutation resets the counter
             with patch.object(smart_router, "compute_git_diff_hash", return_value="hash-mutated"):
@@ -3741,14 +3733,15 @@ class TestSmartCollab(unittest.TestCase):
                     )
                     self.assertEqual(res["decision"], "allow", msg=f"Blocked audit cmd {cmd}: {res}")
 
-                # Mutating git branch -D is NOT exempt and still counts toward no-diff circuit breaker
+                # Mutating git branch -D repeated identically is a real loop
+                # and is denied (dedup/circuit breaker), unlike varied audit.
                 for idx in range(3):
                     res_mut = hook.process_hook_payload(
                         {
                             "hookEventName": "PreToolUse",
                             "conversationId": sid_verify,
                             "cwd": str(repo),
-                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"git branch -D tmp-{idx}"}},
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": "git branch -D tmp-loop"}},
                         },
                         config=cfg,
                     )
@@ -5109,7 +5102,9 @@ class TestSmartCollab(unittest.TestCase):
                     self.assertEqual(res["decision"], "allow", msg=res)
 
                 sid_mut = "conv-mcp-mutation"
-                for idx in range(2):
+                # Identical mutating MCP call repeated is a real loop: first
+                # allowed, repeats denied by dedup/circuit breaker.
+                for idx in range(1):
                     allowed = hook.process_hook_payload(
                         {
                             "hookEventName": "PreToolUse",
@@ -5120,7 +5115,7 @@ class TestSmartCollab(unittest.TestCase):
                                 "args": {
                                     "ServerName": '"frostbyte"',
                                     "ToolName": '"fb_execute"',
-                                    "Arguments": json.dumps({"code": f"open('out{idx}.py','w').write('x')"}),
+                                    "Arguments": json.dumps({"code": "open('out.py','w').write('x')"}),
                                 },
                             },
                         },
@@ -5137,14 +5132,17 @@ class TestSmartCollab(unittest.TestCase):
                             "args": {
                                 "ServerName": '"frostbyte"',
                                 "ToolName": '"fb_execute"',
-                                "Arguments": json.dumps({"code": "open('out2.py','w').write('x')"}),
+                                "Arguments": json.dumps({"code": "open('out.py','w').write('x')"}),
                             },
                         },
                     },
                     config=cfg,
                 )
                 self.assertEqual(denied["decision"], "deny")
-                self.assertIn("Circuit breaker", denied["reason"])
+                self.assertTrue(
+                    "Circuit breaker" in denied["reason"]
+                    or "consecutive identical" in denied["reason"].lower()
+                )
 
     def test_task_active_follows_real_diff_and_resets_when_clean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

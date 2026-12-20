@@ -63,7 +63,9 @@ class NoDiffBreakerGateTests(unittest.TestCase):
                 results = _calls(_cfg(root), sid, ws, 6)
             self.assertFalse(any(r and "Circuit breaker" in str(r.get("reason", "")) for r in results))
 
-    def test_breaker_still_fires_without_debate(self) -> None:
+    def test_breaker_still_fires_on_identical_loop_without_debate(self) -> None:
+        # Contract updated 2026-12-20: only an identical repeated call is a
+        # loop. Varied read-only analysis must never trip the breaker.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cdir = root / "collab"
@@ -76,9 +78,56 @@ class NoDiffBreakerGateTests(unittest.TestCase):
                 {"goal_summary": "g", "workspace_cwd": str(ws), "debate_status": "idle"},
                 base_dir=cdir,
             )
+            cfg = _cfg(root)
             with patch.object(cb, "resolve_collab_dir", return_value=cdir):
-                results = _calls(_cfg(root), sid, ws, 6)
+                results = [
+                    hook._check_consecutive_tool_and_diff_circuit(
+                        cfg,
+                        sid=sid,
+                        tool_name="run_command",
+                        args={"command": "python scripts/compare_v18_v17.py"},
+                        payload={"cwd": str(ws)},
+                    )
+                    for _ in range(6)
+                ]
             self.assertTrue(any(r and "Circuit breaker" in str(r.get("reason", "")) for r in results))
+
+    def test_varied_readonly_analysis_never_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "collab"
+            cdir.mkdir()
+            ws = root / "ws"
+            ws.mkdir()
+            sid = "ndc3"
+            cb.update_blackboard(
+                sid,
+                {"goal_summary": "g", "workspace_cwd": str(ws), "debate_status": "idle"},
+                base_dir=cdir,
+            )
+            cfg = _cfg(root)
+            cmds = [
+                "python scripts/compare_v18_v17.py --scores",
+                "python scripts/compare_v18_v17.py --ratio",
+                "python scripts/compare_v18_v17.py --citations",
+                "python -m pytest -q",
+                "git status",
+                "python scripts/summarize.py reports/bench_native_v18.jsonl",
+                "python scripts/summarize.py reports/bench_native_v17.jsonl",
+                "cmd /c echo closing",
+            ]
+            with patch.object(cb, "resolve_collab_dir", return_value=cdir):
+                results = [
+                    hook._check_consecutive_tool_and_diff_circuit(
+                        cfg,
+                        sid=sid,
+                        tool_name="run_command",
+                        args={"command": c},
+                        payload={"cwd": str(ws)},
+                    )
+                    for c in cmds
+                ]
+            self.assertFalse(any(r and "Circuit breaker" in str(r.get("reason", "")) for r in results))
 
 
 class DenyAutonomyTextTests(unittest.TestCase):
