@@ -13,6 +13,7 @@ Converts short free-form user prompts into structured working prompts while:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -29,6 +30,7 @@ from .epoch_memory import verify_summary_grounding
 from .safe_mode import detect_safe_mode
 
 REPORT_FORMAT = "ROOT CAUSE / EVIDENCE / DECISION / RISKS / VERIFY / IDEAS / UNVERIFIED"
+PROMPT_IMPROVE_MARKER = "[FROSTBYTE_PROMPT_IMPROVE]"
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
 _FILE_PATH_RE = re.compile(
@@ -36,6 +38,25 @@ _FILE_PATH_RE = re.compile(
     r"[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|json|jsonl|md|toml|yaml|yml|html|css|bat|sh|sql|db)(?::\d+)?)"
 )
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,_]\d+)?%?\b")
+_WORD_RE = re.compile(r"[A-Za-z0-9_/-]{2,}")
+_LEADING_PREFIX_RE = re.compile(r"^\s*\+\+\s+(.*\S)\s*$", re.DOTALL)
+
+_STOPWORDS = frozenset({
+    "yang", "dan", "atau", "di", "ke", "dari", "untuk", "dengan", "pada", "ini", "itu",
+    "ada", "bisa", "akan", "sudah", "belum", "tidak", "jangan", "tanpa", "masalah",
+    "perbaiki", "fix", "cek", "tolong", "buat", "bangun", "update", "ubah", "audit",
+    "the", "and", "for", "with", "that", "this", "from", "into", "bug", "error", "issue",
+})
+
+_DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "cache": ("cache", "ttl", "prune", "pruning", "impas", "breakeven", "expiry", "cached", "drop", "restart", "hit", "resilience"),
+    "memory": ("memory", "epoch", "slot", "slot-fill", "grounding", "verify", "digest"),
+    "backoff": ("backoff", "401", "403", "cooldown", "retry", "900", "300"),
+    "401": ("401", "403", "backoff", "slot-fill", "helper", "proxyhandler", "generatecontent"),
+    "dashboard": ("dashboard", "panel", "tab", "composer", "html", "dropdown", "8787"),
+    "compact": ("compact", "compaction", "breakeven", "impas", "prune", "hard-size", "expiry"),
+    "helper": ("helper", "slot-fill", "proxyhandler", "generatecontent", "flash-lite", "flash"),
+}
 
 _NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(rf"\b{w}\b", re.IGNORECASE)
@@ -135,18 +156,26 @@ class PromptEvidence:
     mode: str  # "repo_with_memory" | "repo_no_memory" | "no_repo"
     cwd: str
     memory_md: str = ""
+    memory_facts: list[str] = field(default_factory=list)
+    memory_constraints: list[str] = field(default_factory=list)
     git_status: str = ""
     git_log: str = ""
     repo_map: str = ""
+    epoch_facts: list[str] = field(default_factory=list)
+    epoch_constraints: list[str] = field(default_factory=list)
     epoch_memory_text: str = ""
     known_files: list[str] = field(default_factory=list)
 
     def combined_source_text(self) -> str:
         parts = [
             self.memory_md,
+            "\n".join(self.memory_facts),
+            "\n".join(self.memory_constraints),
             self.git_status,
             self.git_log,
             self.repo_map,
+            "\n".join(self.epoch_facts),
+            "\n".join(self.epoch_constraints),
             self.epoch_memory_text,
             "\n".join(self.known_files),
         ]
@@ -307,56 +336,166 @@ def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, l
     return "Top-level: " + ", ".join(entries), known_files
 
 
-def _extract_memory_excerpt(path: Path, *, max_chars: int = 1600) -> str:
+def extract_prefix_trigger(text: str) -> tuple[bool, str]:
+    """Return ``(has_prefix, stripped_prompt)`` for Tahap 2 opt-in ``++ `` prefix."""
+    m = _LEADING_PREFIX_RE.match(str(text or ""))
+    if not m:
+        return False, str(text or "")
+    return True, m.group(1).strip()
+
+
+def prompt_improve_mode() -> str:
+    """Read ``FROSTBYTE_PROMPT_IMPROVE`` mode (``off`` | ``prefix`` | ``auto``; default ``prefix``)."""
+    raw = os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "prefix").strip().lower()
+    if raw in {"off", "0", "false", "no"}:
+        return "off"
+    if raw == "auto":
+        return "auto"
+    return "prefix"
+
+
+def _extract_goal_keywords(goal: str) -> set[str]:
+    norm = _normalize_light_typos(goal).lower()
+    kws: set[str] = set()
+    for tok in _WORD_RE.findall(norm):
+        clean = tok.strip(".,:;()[]`\"'")
+        if len(clean) >= 2 and clean not in _STOPWORDS:
+            kws.add(clean)
+            for syn_key, syns in _DOMAIN_SYNONYMS.items():
+                if syn_key in clean:
+                    kws.update(syns)
+    return kws
+
+
+def _is_complete_line(text: str) -> bool:
+    """Reject mid-sentence wrapped fragments so broken text never leaks into output."""
+    s = " ".join(str(text or "").split()).strip()
+    if len(s) < 16:
+        return False
+    # Wrapped fragments from multi-line prompts start with lowercase words (e.g. "perbaikan, nyatakan...")
+    if s[0].islower():
+        return False
+    if s.endswith((":", "/", ",", "-", ";", "...")):
+        return False
+    # Reject hook/system-injected lines and truncated wrapped fragments without terminal punctuation
+    if s.startswith("[FrostByte Tool Policy]"):
+        return False
+    if not s.endswith((".", "!", "?", ")", "`", "]")):
+        return False
+    if re.match(r"^[a-z][a-z0-9_-]{2,}\.\s+[A-Z]", s):
+        return False
+    if re.match(r"^(?:dan|atau|dengan|untuk|pada|yang|serta|karena|bila|jika|sebelum|sesudah|melalui)\b", s, re.IGNORECASE):
+        return False
+    if re.search(r"/\s*$", s):
+        return False
+    if s.count("`") % 2 != 0:
+        return False
+    return True
+
+
+def _score_text_relevance(text: str, keywords: set[str]) -> int:
+    if not keywords:
+        return 0
+    low = text.lower()
+    score = 0
+    for kw in keywords:
+        if kw in low:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low):
+                score += 3
+            else:
+                score += 1
+    return score
+
+
+def _parse_memory_md(path: Path) -> tuple[str, list[str], list[str]]:
+    """Read FULL MEMORY.md bullets without slicing sentences mid-way."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return ""
+        return "", [], []
     if not text:
-        return ""
-    keep_lines: list[str] = []
+        return "", [], []
+    facts: list[str] = []
+    constraints: list[str] = []
+    section = ""
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.startswith(("#", "- ")):
-            keep_lines.append(line[:220])
-        if sum(len(x) + 1 for x in keep_lines) >= max_chars:
-            break
-    return "\n".join(keep_lines)[:max_chars]
+        if line.startswith("#"):
+            section = line.lstrip("#").strip().lower()
+            continue
+        if not line.startswith("- "):
+            continue
+        bullet = line[2:].strip()
+        if not bullet or not _is_complete_line(bullet):
+            continue
+        if any(w in section for w in ("batasan", "constraint", "rule", "larangan", "safety", "discipline")):
+            constraints.append(bullet)
+        else:
+            facts.append(bullet)
+    return text, facts, constraints
 
 
-def _load_epoch_memory_text(context_db_path: Path | None, sid: str = "") -> str:
-    if context_db_path is None or not context_db_path.exists():
-        return ""
-    try:
-        store = ContextStore(context_db_path)
-        rec = store.load_epoch_memory(sid) if sid else None
-        if rec is None:
-            sessions = store.list_epoch_memories(limit=1)
-            if sessions:
-                rec = store.load_epoch_memory(str(sessions[0].get("session_key") or ""))
-        if not isinstance(rec, dict):
-            return ""
-        mem = rec.get("memory")
-        if not isinstance(mem, dict):
-            return ""
-        lines: list[str] = []
-        for sec in ("constraints", "decisions", "risks", "unverified", "open_tasks", "verify"):
-            items = mem.get(sec)
-            if isinstance(items, list):
-                for it in items[:4]:
+def _candidate_context_dbs(explicit: Path | None) -> list[Path]:
+    out: list[Path] = []
+    if explicit is not None:
+        out.append(explicit)
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        p = Path(local_app) / "frostbyte" / "context.db"
+        if p not in out:
+            out.append(p)
+    home_db = Path.home() / ".frostbyte" / "context.db"
+    if home_db not in out:
+        out.append(home_db)
+    return [p for p in out if p.exists()]
+
+
+def _load_epoch_memory_items(
+    context_db_path: Path | None,
+    sid: str = "",
+) -> tuple[list[str], list[str]]:
+    """Load structured epoch memory separated cleanly into (facts, constraints)."""
+    for db_path in _candidate_context_dbs(context_db_path):
+        try:
+            store = ContextStore(db_path)
+            rec = store.load_epoch_memory(sid) if sid else None
+            if rec is None:
+                sessions = store.list_epoch_memories(limit=1)
+                if sessions:
+                    rec = store.load_epoch_memory(str(sessions[0].get("session_key") or ""))
+            if not isinstance(rec, dict):
+                continue
+            mem = rec.get("memory")
+            if not isinstance(mem, dict):
+                continue
+            facts: list[str] = []
+            constraints: list[str] = []
+            for sec in ("decisions", "open_tasks", "risks", "unverified"):
+                items = mem.get(sec)
+                if isinstance(items, list):
+                    for it in items:
+                        txt = str(it.get("text") if isinstance(it, dict) else it).strip()
+                        if txt and _is_complete_line(txt):
+                            facts.append(f"[{sec}] {txt}")
+            nums = [str(x).strip() for x in (mem.get("numbers") or []) if str(x).strip()]
+            if nums:
+                facts.append(f"[numbers] {', '.join(nums[:12])}")
+            hashes = [str(x).strip() for x in (mem.get("hashes") or []) if str(x).strip()]
+            if hashes:
+                facts.append(f"[hashes] {', '.join(hashes[:10])}")
+            raw_cons = mem.get("constraints")
+            if isinstance(raw_cons, list):
+                for it in raw_cons:
                     txt = str(it.get("text") if isinstance(it, dict) else it).strip()
-                    if txt:
-                        lines.append(f"- [{sec}] {txt[:200]}")
-        ideas = mem.get("ideas")
-        if isinstance(ideas, list):
-            for it in ideas[:3]:
-                if isinstance(it, dict) and str(it.get("status") or "open") == "open":
-                    lines.append(f"- [idea:open] {str(it.get('text') or '').strip()[:200]}")
-        return "\n".join(lines)[:1200]
-    except Exception:
-        return ""
+                    if txt and _is_complete_line(txt):
+                        constraints.append(txt)
+            if facts or constraints:
+                return facts, constraints
+        except Exception:
+            continue
+    return [], []
 
 
 def collect_prompt_evidence(
@@ -365,7 +504,7 @@ def collect_prompt_evidence(
     context_db_path: Path | None = None,
     sid: str = "",
 ) -> PromptEvidence:
-    """Assemble bounded, deterministic evidence without reading any credential files."""
+    """Assemble complete, deterministic evidence without reading any credential files."""
     target = Path(cwd).resolve() if cwd else Path.cwd().resolve()
     if not target.exists() or not target.is_dir():
         return PromptEvidence(mode="no_repo", cwd=str(target))
@@ -381,22 +520,117 @@ def collect_prompt_evidence(
         )
 
     mem_path = target / "MEMORY.md"
-    mem_excerpt = _extract_memory_excerpt(mem_path) if mem_path.exists() else ""
+    mem_raw, mem_facts, mem_constraints = _parse_memory_md(mem_path) if mem_path.exists() else ("", [], [])
     git_status = _run_git(target, ["status", "-sb"])
     git_log = _run_git(target, ["log", "-n", "5", "--oneline"])
-    epoch_txt = _load_epoch_memory_text(context_db_path, sid=sid)
+    epoch_facts, epoch_constraints = _load_epoch_memory_items(context_db_path, sid=sid)
 
-    mode = "repo_with_memory" if mem_excerpt else "repo_no_memory"
+    mode = "repo_with_memory" if mem_raw else "repo_no_memory"
     return PromptEvidence(
         mode=mode,
         cwd=str(target),
-        memory_md=mem_excerpt,
+        memory_md=mem_raw,
+        memory_facts=mem_facts,
+        memory_constraints=mem_constraints,
         git_status=git_status[:500],
         git_log=git_log[:600],
-        repo_map=repo_map[:800],
-        epoch_memory_text=epoch_txt,
+        repo_map=repo_map,
+        epoch_facts=epoch_facts,
+        epoch_constraints=epoch_constraints,
+        epoch_memory_text="\n".join(epoch_facts),
         known_files=known_files,
     )
+
+
+def _select_relevant_facts(goal: str, evidence: PromptEvidence, *, limit: int = 6) -> list[str]:
+    """Select relevant, complete facts from MEMORY.md and structured epoch memory."""
+    if evidence.mode == "no_repo":
+        return ["Fakta project: kosong (tidak ada repo terdeteksi)."]
+
+    kws = _extract_goal_keywords(goal)
+    scored: list[tuple[int, int, str]] = []
+    for idx, line in enumerate(evidence.memory_facts):
+        sc = _score_text_relevance(line, kws)
+        if sc > 0:
+            scored.append((sc + 1, -idx, line))
+    for idx, line in enumerate(evidence.epoch_facts):
+        sc = _score_text_relevance(line, kws)
+        if sc > 0:
+            scored.append((sc, -idx - 1000, line))
+
+    scored.sort(reverse=True)
+    selected: list[str] = []
+    seen: set[str] = set()
+    for _sc, _ord, line in scored:
+        key = line.lower()
+        if key not in seen:
+            seen.add(key)
+            selected.append(line)
+        if len(selected) >= limit:
+            break
+
+    if evidence.mode == "repo_no_memory":
+        selected.insert(0, "MEMORY.md: tidak ditemukan; fakta hanya berasal dari repo map/git.")
+    if evidence.git_status:
+        selected.append(f"Git: {evidence.git_status.splitlines()[0]}")
+    if evidence.git_log:
+        selected.append(f"Commit terakhir: {evidence.git_log.splitlines()[0]}")
+    return selected
+
+
+def _build_specific_tasks(
+    clean_goal: str,
+    evidence: PromptEvidence,
+    relevant_facts: list[str],
+) -> list[str]:
+    """Derive goal-specific numbered tasks from keywords, matched files, and facts."""
+    if evidence.mode == "no_repo":
+        return [
+            "Petakan keadaan dan struktur direktori/file yang relevan terlebih dahulu.",
+            f"Kerjakan tujuan utama: {clean_goal}",
+            "Verifikasi hasil dengan pemeriksaan nyata lalu laporkan bukti keluaran apa adanya.",
+        ]
+
+    kws = _extract_goal_keywords(clean_goal)
+    matched_paths: list[str] = []
+    _code_exts = (".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".toml", ".bat", ".sh", ".sql")
+    for fact in relevant_facts:
+        for p in _extract_paths(fact):
+            base_p = p.split(":", 1)[0].lower()
+            if p not in matched_paths and base_p.endswith(_code_exts):
+                matched_paths.append(p)
+        if len(matched_paths) >= 4:
+            break
+
+    if "cache" in kws:
+        target_files = ", ".join(matched_paths[:3]) or "mitm_pipeline.py, context_store.py"
+        return [
+            "Inspeksi log `usage.jsonl` dan `debug.jsonl` untuk label cache drop, TTL idle (`270s`), dan status pendamping `auth_changed`/`headers_changed`.",
+            f"Periksa alur cache di {target_files} (ambang TTL per model, prune persisten `prune_expired_tool_outputs`/`prune_restart_context`, dan pagar titik impas).",
+            "Identifikasi akar penyebab cache miss/drop atau penghematan negatif sebelum mengubah kode.",
+            f"Terapkan perbaikan minimal untuk: {clean_goal}, lalu verifikasi ulang hit rate dan suite test terkait.",
+        ]
+
+    if "401" in kws or "backoff" in kws:
+        return [
+            "Bandingkan bentuk request (path, wrapper envelope, header exclude-list, `ProxyHandler({})`) terhadap helper yang terbukti `200` tanpa membaca nilai kredensial.",
+            "Cek catatan status HTTP di `usage.jsonl` dan `err_info` di `debug.jsonl` serta pastikan backoff `900s`/`300s` menahan pengulangan.",
+            f"Perbaiki akar masalah untuk: {clean_goal} dan tambahkan test regresi untuk kode error tersebut.",
+        ]
+
+    if matched_paths:
+        files_str = ", ".join(matched_paths[:3])
+        return [
+            f"Inspeksi file relevan ({files_str}) dan bukti terkait di `MEMORY.md`/log sebelum mengedit.",
+            f"Terapkan perubahan minimal yang diperlukan untuk: {clean_goal}.",
+            "Jalankan test spesifik untuk file yang berubah lalu verifikasi suite penuh.",
+        ]
+
+    return [
+        f"Belum ada fakta/file spesifik yang cocok otomatis untuk `{clean_goal}`; gunakan helper slot-fill atau inspeksi repo map untuk menentukan target file.",
+        f"Kerjakan tujuan utama secara minimal dan terukur: {clean_goal}.",
+        "Verifikasi hasil dengan pengujian/pemeriksaan yang menentukan lalu laporkan bukti nyata.",
+    ]
 
 
 def detect_ambiguous_typos(original: str, evidence: PromptEvidence) -> list[str]:
@@ -570,27 +804,7 @@ def call_prompt_slot_fill_helper(
 
 def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, Any]:
     clean_goal = _normalize_light_typos(" ".join(original.split()).strip())
-    konteks: list[str] = []
-    if evidence.mode == "no_repo":
-        konteks.append("Fakta project: kosong (tidak ada repo terdeteksi).")
-    elif evidence.mode == "repo_no_memory":
-        konteks.append("MEMORY.md: tidak ditemukan; fakta hanya berasal dari repo map/git.")
-        if evidence.git_status:
-            konteks.append(f"Git: {evidence.git_status.splitlines()[0][:180]}")
-        if evidence.git_log:
-            konteks.append(f"Commit terakhir: {evidence.git_log.splitlines()[0][:180]}")
-        if evidence.repo_map:
-            konteks.append(evidence.repo_map[:220])
-    else:
-        if evidence.git_status:
-            konteks.append(f"Git: {evidence.git_status.splitlines()[0][:180]}")
-        if evidence.git_log:
-            konteks.append(f"Commit terakhir: {evidence.git_log.splitlines()[0][:180]}")
-        if evidence.repo_map:
-            konteks.append(evidence.repo_map[:220])
-        if evidence.epoch_memory_text:
-            for ln in evidence.epoch_memory_text.splitlines()[:3]:
-                konteks.append(ln.lstrip("- ").strip()[:200])
+    konteks = _select_relevant_facts(clean_goal, evidence, limit=6)
 
     batasan = [
         "Prompt asli pengguna menang bila terjadi konflik.",
@@ -598,18 +812,18 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
     ]
     if evidence.mode != "no_repo":
         batasan.append("Snapshot git status/mtime sebelum mengedit; jangan timpa kerja belum ter-commit.")
-    # Preserve explicit prohibitions/negations from the original prompt as explicit constraints
+    for c in evidence.memory_constraints[:3]:
+        if c not in batasan:
+            batasan.append(c)
+    for c in evidence.epoch_constraints[:3]:
+        if c not in batasan:
+            batasan.append(c)
     for neg in _extract_negations(original):
-        batasan.append(f"Pertahankan batasan `{neg}` sesuai prompt asli.")
+        rule = f"Pertahankan batasan `{neg}` sesuai prompt asli."
+        if rule not in batasan:
+            batasan.append(rule)
 
-    tugas: list[str] = []
-    if evidence.mode == "no_repo":
-        tugas.append("Petakan keadaan dan struktur direktori/file yang relevan terlebih dahulu.")
-    else:
-        tugas.append("Inspeksi file dan log terkait sebelum menyimpulkan akar masalah atau mengedit.")
-    tugas.append(f"Kerjakan tujuan utama: {clean_goal}")
-    tugas.append("Verifikasi hasil dengan pengujian/pemeriksaan yang menentukan lalu laporkan apa adanya.")
-
+    tugas = _build_specific_tasks(clean_goal, evidence, konteks)
     bukti_lulus = [
         "Semua larangan, angka, dan path dari prompt asli tetap utuh.",
         "Fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
@@ -675,6 +889,10 @@ def validate_and_merge_slots(
             if not it:
                 continue
             if field_name != "keraguan_typo":
+                if not _is_complete_line(it):
+                    stats["rejected"] += 1
+                    stats["rejected_items"].append({"field": field_name, "item": it[:160], "ungrounded": ["incomplete_fragment"]})
+                    continue
                 ok, rep = verify_summary_grounding(it, source_text)
                 if not ok:
                     stats["rejected"] += 1

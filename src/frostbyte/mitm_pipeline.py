@@ -875,6 +875,153 @@ class MitmPipeline:
                     return {"injected": True, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
         return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
 
+    def _apply_prompt_improve_supplement(
+        self,
+        contents: list[Any],
+        *,
+        method: str,
+        host: str,
+        path: str,
+        pretty_url: str,
+        headers: Mapping[str, str],
+        body: Any,
+        wrapper: Any,
+        session_key: tuple[str, ...] | None,
+        fb_sid: str,
+    ) -> bool:
+        """Append-only, byte-stable Tahap 2 opt-in prompt improvement (``++ ``).
+
+        - Controlled by ``FROSTBYTE_PROMPT_IMPROVE=off|prefix|auto`` (default ``prefix``).
+        - Without ``++ `` in ``prefix`` mode, does zero helper calls and modifies nothing.
+        - Caches exact supplement text per ``(scope, user_step_hash)`` and re-applies it
+          to the same user message across tool-loop turns so prompt cache prefix stays
+          100% byte-identical.
+        - Fail-open: any helper error/timeout leaves the prompt untouched.
+        """
+        from frostbyte.prompt_improve import (
+            PROMPT_IMPROVE_MARKER,
+            call_prompt_slot_fill_helper,
+            extract_prefix_trigger,
+            improve_prompt,
+            prompt_improve_mode,
+        )
+
+        mode = prompt_improve_mode()
+        if mode == "off" or not isinstance(contents, list) or not contents:
+            return False
+
+        # Find most recent real user prompt message (skip functionResponse-only turns)
+        target_msg: dict[str, Any] | None = None
+        target_text = ""
+        for msg in reversed(contents):
+            if not isinstance(msg, dict):
+                continue
+            if str(msg.get("role") or "user").strip().lower() != "user":
+                continue
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                continue
+            if any(isinstance(p, dict) and "functionResponse" in p for p in parts):
+                continue
+            txt_parts = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER not in p["text"]
+            ]
+            joined = "\n".join(txt_parts).strip()
+            if joined:
+                target_msg = msg
+                target_text = joined
+                break
+
+        if target_msg is None or not target_text:
+            return False
+
+        # Already contains supplement marker
+        if any(
+            isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER in p["text"]
+            for p in target_msg.get("parts") or []
+        ):
+            return False
+
+        has_prefix, clean_prompt = extract_prefix_trigger(target_text)
+        if mode == "prefix" and not has_prefix:
+            return False
+        if not clean_prompt:
+            return False
+
+        scope = str(session_key or fb_sid or host or "default")
+        step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        cache: dict[tuple[str, str], str] = getattr(self, "_prompt_improve_cache", None)
+        if cache is None:
+            cache = {}
+            self._prompt_improve_cache = cache
+
+        cache_key = (scope, step_hash)
+        if cache_key in cache:
+            cached_block = cache[cache_key]
+            if cached_block:
+                target_msg["parts"].append({"text": cached_block})
+                return True
+            return False
+
+        pi_model = os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or self.compact_llm_model or "gemini-3.5-flash-lite"
+        outer_env = body if isinstance(body, dict) else (wrapper if isinstance(wrapper, dict) else None)
+        err_info: list[str] = []
+
+        def _invoke_pi(_p: str) -> dict[str, Any]:
+            try:
+                return call_prompt_slot_fill_helper(
+                    _p,
+                    upstream_url=pretty_url,
+                    headers=headers,
+                    wrapper_template=outer_env,
+                    model=pi_model,
+                    record_usage=self._record_usage,
+                )
+            except urllib.error.HTTPError as _he:
+                err_info.append(f"HTTP:{int(getattr(_he, 'code', 0) or 0)}")
+                raise
+            except Exception as _exc:
+                err_info.append(type(_exc).__name__)
+                raise
+
+        try:
+            res = improve_prompt(
+                clean_prompt,
+                cwd=os.getcwd(),
+                sid=fb_sid,
+                slot_filler=_invoke_pi if pretty_url else None,
+                use_helper=bool(pretty_url),
+            )
+        except Exception as _exc:
+            err_info.append(type(_exc).__name__)
+            res = None
+
+        if res is None or res.status in {"skipped", "flagged"}:
+            cache[cache_key] = ""
+            return False
+
+        m = res.metrics or {}
+        err_tag = f" err_info={','.join(err_info[:2])}" if err_info else ""
+        self._debug_req(
+            method,
+            host,
+            path,
+            f"PROMPT-IMPROVE mode={mode} status={res.status} model={pi_model} "
+            f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
+            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{err_tag}",
+        )
+        # Fail-open on helper error: leave original prompt untouched
+        if res.status == "fallback":
+            cache[cache_key] = ""
+            return False
+
+        block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.improved}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
+        cache[cache_key] = block
+        target_msg["parts"].append({"text": block})
+        return True
+
     def _call_slot_fill_helper(
         self,
         prompt: str,
@@ -3232,9 +3379,28 @@ class MitmPipeline:
                 allow_reset=False,
             )
 
+        prompt_improved = False
+        if not is_helper and not is_checkpoint and isinstance(wrapper.get("contents"), list):
+            prompt_improved = self._apply_prompt_improve_supplement(
+                wrapper["contents"],
+                method=method,
+                host=host,
+                path=path,
+                pretty_url=pretty_url,
+                headers=req_headers,
+                body=body,
+                wrapper=wrapper,
+                session_key=session_key,
+                fb_sid=fb_sid,
+            )
+            if prompt_improved:
+                ext_modified = True
+                outcome.metadata["frostbyte_mitm"] = True
+
         if (
             rewritten_applied
             or ext_modified
+            or prompt_improved
             or shaping["shaped"]
             or model_forced
             or checkpoint_shaped

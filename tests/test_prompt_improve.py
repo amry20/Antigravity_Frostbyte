@@ -75,7 +75,7 @@ def test_evidence_modes(tmp_path: Path) -> None:
     store = ContextStore(tmp_path / "context.db")
     store.save_epoch_memory("s1", extract_structured_memory("## DECISIONS\n- Use ProxyHandler({}) for helpers\n"))
     r_full = improve_prompt(
-        "Perbaiki bug timeout di src/frostbyte/mitm_pipeline.py tanpa menyentuh gemini-web2api/.",
+        "Perbaiki bug timeout helper ProxyHandler di src/frostbyte/mitm_pipeline.py tanpa menyentuh gemini-web2api/.",
         cwd=REPO_ROOT,
         context_db_path=tmp_path / "context.db",
         sid="s1",
@@ -284,3 +284,130 @@ def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
         assert res.missing_numbers == [], f"lost numbers {res.missing_numbers} for: {p}"
         assert res.missing_paths == [], f"lost paths {res.missing_paths} for: {p}"
         assert REPORT_FORMAT in res.improved
+
+
+def test_cache_prompt_returns_relevant_facts_no_fragments_and_specific_tasks() -> None:
+    res = improve_prompt("perbaki masalah cache", cwd=REPO_ROOT, use_helper=False)
+    assert res.status == "improved"
+    assert "perbaiki masalah cache" in res.slots["tujuan"].lower()
+    # Must contain actual cache facts from MEMORY.md
+    low = res.improved.lower()
+    assert "270" in low or "ttl" in low
+    assert "prune" in low
+    assert "impas" in low or "breakeven" in low
+    # Must NOT leak wrapped lowercase fragments from constraints
+    assert "eksternal. Jangan sentuh" not in res.improved
+    assert "perbaikan, nyatakan belum terbukti" not in res.improved
+    assert "field wajib, format request" not in res.improved
+    assert "pertama, hormati backoff" not in res.improved
+    # Must NOT include prose slashes like drop/harga in target files / tasks
+    tugas_text = "\n".join(res.slots["tugas"]).lower()
+    assert "drop/harga" not in tugas_text
+    assert "api/cache-resilience" not in tugas_text
+    # Tasks must be cache-specific (not generic 3-step template)
+    assert "cache" in tugas_text and "usage.jsonl" in tugas_text
+
+
+def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import frostbyte.prompt_improve as pi
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "prefix")
+    calls = {"n": 0}
+
+    def _fake_helper(*args, **kwargs):
+        calls["n"] += 1
+        return {
+            "text": json.dumps({
+                "tujuan": "Perbaiki masalah cache",
+                "konteks": ["Cek usage.jsonl untuk cache drop."],
+                "batasan": ["Jangan mengubah default tanpa bukti."],
+                "tugas": ["Inspeksi cache hit rate di usage.jsonl."],
+                "bukti_lulus": ["Suite lulus."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 110,
+            "output_tokens": 45,
+            "latency_ms": 120,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+
+    # 1. Without `++ ` prefix -> zero helper calls, untouched
+    contents_plain = [{"role": "user", "parts": [{"text": "perbaki masalah cache"}]}]
+    changed_plain = pipe._apply_prompt_improve_supplement(
+        contents_plain,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s1",),
+        fb_sid="fb1",
+    )
+    assert changed_plain is False
+    assert calls["n"] == 0
+    assert len(contents_plain[0]["parts"]) == 1
+
+    # 2. With `++ ` prefix -> exactly 1 helper call, append-only marker added
+    contents_opt = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache"}]}]
+    changed_1 = pipe._apply_prompt_improve_supplement(
+        contents_opt,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s1",),
+        fb_sid="fb1",
+    )
+    assert changed_1 is True
+    assert calls["n"] == 1
+    assert len(contents_opt[0]["parts"]) == 2
+    assert pi.PROMPT_IMPROVE_MARKER in contents_opt[0]["parts"][1]["text"]
+    first_bytes = contents_opt[0]["parts"][1]["text"]
+
+    # 3. Turn 2 (tool loop) with same user message -> exact cached bytes, NO second helper call
+    contents_t2 = [
+        {"role": "user", "parts": [{"text": "++ perbaki masalah cache"}]},
+        {"role": "model", "parts": [{"text": "checking..."}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {}}}]},
+    ]
+    changed_2 = pipe._apply_prompt_improve_supplement(
+        contents_t2,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s1",),
+        fb_sid="fb1",
+    )
+    assert changed_2 is True
+    assert calls["n"] == 1
+    assert contents_t2[0]["parts"][1]["text"] == first_bytes
+    # 4. Mode off disables completely
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "off")
+    contents_off = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        contents_off,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s1",),
+        fb_sid="fb1",
+    ) is False
+
