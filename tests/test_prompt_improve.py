@@ -333,6 +333,31 @@ def test_mitm_prompt_improve_uses_flash_lite_and_backoff_on_401(
     assert len(c2[0]["parts"]) == 1
 
 
+def test_extract_prefix_trigger_handles_user_request_envelope() -> None:
+    from frostbyte.prompt_improve import extract_prefix_trigger
+
+    wrapped = (
+        "<USER_REQUEST>\n"
+        "++ perbaiki maslah boros token\n"
+        "</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\n"
+        "The current local time is: 2026-12-21T06:07:00+07:00.\n"
+        "</ADDITIONAL_METADATA>"
+    )
+    has_p, body = extract_prefix_trigger(wrapped)
+    assert has_p is True
+    assert body == "perbaiki maslah boros token"
+
+    plain_wrapped = (
+        "<USER_REQUEST>\n"
+        "perbaiki maslah boros token\n"
+        "</USER_REQUEST>"
+    )
+    has_p2, body2 = extract_prefix_trigger(plain_wrapped)
+    assert has_p2 is False
+    assert body2 == "perbaiki maslah boros token"
+
+
 def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
     assert len(HISTORICAL_10_PROMPTS) == 10
     for p in HISTORICAL_10_PROMPTS:

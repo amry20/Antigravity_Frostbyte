@@ -40,6 +40,10 @@ _FILE_PATH_RE = re.compile(
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,_]\d+)?%?\b")
 _WORD_RE = re.compile(r"[A-Za-z0-9_/-]{2,}")
 _LEADING_PREFIX_RE = re.compile(r"^\s*\+\+\s+(.*\S)\s*$", re.DOTALL)
+_USER_REQUEST_BLOCK_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _STOPWORDS = frozenset({
     "yang", "dan", "atau", "di", "ke", "dari", "untuk", "dengan", "pada", "ini", "itu",
@@ -338,10 +342,17 @@ def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, l
 
 
 def extract_prefix_trigger(text: str) -> tuple[bool, str]:
-    """Return ``(has_prefix, stripped_prompt)`` for Tahap 2 opt-in ``++ `` prefix."""
-    m = _LEADING_PREFIX_RE.match(str(text or ""))
+    """Return ``(has_prefix, stripped_prompt)`` for Tahap 2 opt-in ``++ `` prefix.
+
+    Handles both plain prompts and Antigravity IDE envelopes wrapped in
+    ``<USER_REQUEST>...</USER_REQUEST>`` with trailing metadata/system blocks.
+    """
+    raw = str(text or "")
+    matches = _USER_REQUEST_BLOCK_RE.findall(raw)
+    candidate = matches[-1].strip() if matches else raw
+    m = _LEADING_PREFIX_RE.match(candidate)
     if not m:
-        return False, str(text or "")
+        return False, candidate
     return True, m.group(1).strip()
 
 
