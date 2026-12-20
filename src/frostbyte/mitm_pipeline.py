@@ -875,6 +875,31 @@ class MitmPipeline:
                     return {"injected": True, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
         return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
 
+    def _load_prompt_improve_cache(self) -> dict[str, str]:
+        p = self._mitm_dir / "prompt_improve_cache.json"
+        if not p.exists():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_prompt_improve_cache(self, cache: dict[str, str]) -> None:
+        p = self._mitm_dir / "prompt_improve_cache.json"
+        try:
+            # Keep bounded to the 100 most recent entries so file stays tiny
+            if len(cache) > 100:
+                keys = list(cache.keys())[-100:]
+                cache = {k: cache[k] for k in keys}
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
+        except OSError:
+            pass
+
     def _apply_prompt_improve_supplement(
         self,
         contents: list[Any],
@@ -889,13 +914,13 @@ class MitmPipeline:
         session_key: tuple[str, ...] | None,
         fb_sid: str,
     ) -> bool:
-        """Append-only, byte-stable Tahap 2 opt-in prompt improvement (``++ ``).
+        """Append-only, byte-stable, restart-safe Tahap 2 opt-in prompt improvement (``++ ``).
 
         - Controlled by ``FROSTBYTE_PROMPT_IMPROVE=off|prefix|auto`` (default ``prefix``).
         - Without ``++ `` in ``prefix`` mode, does zero helper calls and modifies nothing.
-        - Caches exact supplement text per ``(scope, user_step_hash)`` and re-applies it
-          to the same user message across tool-loop turns so prompt cache prefix stays
-          100% byte-identical.
+        - Persists exact supplement bytes per ``(scope, user_step_hash)`` to
+          ``prompt_improve_cache.json`` and re-applies them to ALL matching historical
+          user messages on every turn so restarts never drop prefix cache (``msg[i]_changed``).
         - Fail-open: any helper error/timeout leaves the prompt untouched.
         """
         from frostbyte.prompt_improve import (
@@ -906,11 +931,53 @@ class MitmPipeline:
             prompt_improve_mode,
         )
 
-        mode = prompt_improve_mode()
-        if mode == "off" or not isinstance(contents, list) or not contents:
+        if not isinstance(contents, list) or not contents:
             return False
 
-        # Find most recent real user prompt message (skip functionResponse-only turns
+        scope = str(session_key or fb_sid or host or "default")
+        cache: dict[str, str] | None = getattr(self, "_prompt_improve_cache", None)
+        if cache is None:
+            cache = self._load_prompt_improve_cache()
+            self._prompt_improve_cache = cache
+
+        def _msg_user_text(msg: dict[str, Any]) -> str | None:
+            if str(msg.get("role") or "user").strip().lower() != "user":
+                return None
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                return None
+            if any(isinstance(p, dict) and "functionResponse" in p for p in parts):
+                return None
+            if any(isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER in p["text"] for p in parts):
+                return None
+            txt_parts = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
+            joined = "\n".join(txt_parts).strip()
+            return joined or None
+
+        # Step 1: Always re-apply previously persisted supplements to ALL historical
+        # matching user messages so restarts never mutate earlier messages in the prefix.
+        reapplied_any = False
+        for msg in contents:
+            if not isinstance(msg, dict):
+                continue
+            joined = _msg_user_text(msg)
+            if not joined:
+                continue
+            sh = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:16]
+            ck = f"{scope}::{sh}"
+            if ck in cache and cache[ck]:
+                msg["parts"].append({"text": cache[ck]})
+                reapplied_any = True
+
+        mode = prompt_improve_mode()
+        if mode == "off":
+            return reapplied_any
+
+        # Step 2: Find most recent real user prompt message (skip functionResponse-only turns
         # and trailing hook-injected <SYSTEM_MESSAGE> user messages that follow <USER_REQUEST>).
         target_msg: dict[str, Any] | None = None
         target_text = ""
@@ -919,19 +986,7 @@ class MitmPipeline:
         for msg in reversed(contents):
             if not isinstance(msg, dict):
                 continue
-            if str(msg.get("role") or "user").strip().lower() != "user":
-                continue
-            parts = msg.get("parts")
-            if not isinstance(parts, list):
-                continue
-            if any(isinstance(p, dict) and "functionResponse" in p for p in parts):
-                continue
-            txt_parts = [
-                p["text"]
-                for p in parts
-                if isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER not in p["text"]
-            ]
-            joined = "\n".join(txt_parts).strip()
+            joined = _msg_user_text(msg)
             if not joined:
                 continue
             if fallback_msg is None and "<SYSTEM_MESSAGE>" not in joined.upper():
@@ -947,35 +1002,18 @@ class MitmPipeline:
             target_text = fallback_text
 
         if target_msg is None or not target_text:
-            return False
-
-        # Already contains supplement marker
-        if any(
-            isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER in p["text"]
-            for p in target_msg.get("parts") or []
-        ):
-            return False
+            return reapplied_any
 
         has_prefix, clean_prompt = extract_prefix_trigger(target_text)
         if mode == "prefix" and not has_prefix:
-            return False
+            return reapplied_any
         if not clean_prompt:
-            return False
+            return reapplied_any
 
-        scope = str(session_key or fb_sid or host or "default")
         step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
-        cache: dict[tuple[str, str], str] = getattr(self, "_prompt_improve_cache", None)
-        if cache is None:
-            cache = {}
-            self._prompt_improve_cache = cache
-
-        cache_key = (scope, step_hash)
+        cache_key = f"{scope}::{step_hash}"
         if cache_key in cache:
-            cached_block = cache[cache_key]
-            if cached_block:
-                target_msg["parts"].append({"text": cached_block})
-                return True
-            return False
+            return reapplied_any
 
         pi_backoff_map: dict[str, float] = getattr(self, "_prompt_improve_backoff_until", None)
         if pi_backoff_map is None:
@@ -990,7 +1028,7 @@ class MitmPipeline:
                 path,
                 f"PROMPT-IMPROVE mode={mode} status=backoff model={pi_model} helper=False",
             )
-            return False
+            return reapplied_any
 
         outer_env = body if isinstance(body, dict) else (wrapper if isinstance(wrapper, dict) else None)
         err_codes: list[int] = []
@@ -1029,7 +1067,8 @@ class MitmPipeline:
 
         if res is None or res.status in {"skipped", "flagged"}:
             cache[cache_key] = ""
-            return False
+            self._save_prompt_improve_cache(cache)
+            return reapplied_any
 
         m = res.metrics or {}
         err_tag = f" err_info={','.join(err_info[:2])}" if err_info else ""
@@ -1077,10 +1116,12 @@ class MitmPipeline:
             _cooldown = 900.0 if any(c in (401, 403) for c in err_codes) else 300.0
             pi_backoff_map[scope] = _pi_now + _cooldown
             cache[cache_key] = ""
-            return False
+            self._save_prompt_improve_cache(cache)
+            return reapplied_any
 
         block = f"\n\n{PROMPT_IMPROVE_MARKER}\n{res.improved}\n[/{PROMPT_IMPROVE_MARKER.strip('[]')}]"
         cache[cache_key] = block
+        self._save_prompt_improve_cache(cache)
         target_msg["parts"].append({"text": block})
         return True
 

@@ -464,6 +464,39 @@ def test_mitm_prompt_improve_skips_trailing_system_message(
     assert pi.PROMPT_IMPROVE_MARKER in contents[0]["parts"][1]["text"]
     assert len(contents[1]["parts"]) == 1  # trailing <SYSTEM_MESSAGE> untouched
 
+    # Simulate proxy restart: fresh MitmPipeline instance MUST re-apply persisted
+    # supplement to historical msg[0] with zero extra helper calls (prevents msg[i]_changed cache drop!).
+    first_block = contents[0]["parts"][1]["text"]
+    pipe_after_restart = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    contents_after_restart = [
+        {
+            "role": "user",
+            "parts": [{"text": "<USER_REQUEST>\n++ perbaiki maslah boros token\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>"}],
+        },
+        {"role": "model", "parts": [{"text": "done"}]},
+        {
+            "role": "user",
+            "parts": [{"text": "<USER_REQUEST>\nperbaiki msalh cache\n</USER_REQUEST>"}],
+        },
+    ]
+    changed_r = pipe_after_restart._apply_prompt_improve_supplement(
+        contents_after_restart,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_sysmsg",),
+        fb_sid="fb_sysmsg",
+    )
+    assert changed_r is True
+    assert calls["n"] == 1  # zero extra helper call!
+    assert len(contents_after_restart[0]["parts"]) == 2
+    assert contents_after_restart[0]["parts"][1]["text"] == first_block
+    assert len(contents_after_restart[2]["parts"]) == 1  # new plain prompt untouched
+
 
 def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
     assert len(HISTORICAL_10_PROMPTS) == 10
@@ -671,9 +704,9 @@ def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
     assert changed_2 is True
     assert calls["n"] == 1
     assert contents_t2[0]["parts"][1]["text"] == first_bytes
-    # 4. Mode off disables completely
+    # 4. Mode off disables NEW improvements completely (does not mutate uncached new prompts)
     monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "off")
-    contents_off = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache"}]}]
+    contents_off = [{"role": "user", "parts": [{"text": "++ prompt baru saat mode off"}]}]
     assert pipe._apply_prompt_improve_supplement(
         contents_off,
         method="POST",
@@ -686,4 +719,6 @@ def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
         session_key=("s1",),
         fb_sid="fb1",
     ) is False
+    assert calls["n"] == 1
+    assert len(contents_off[0]["parts"]) == 1
 
