@@ -195,6 +195,7 @@ def test_stage2_collab_job_hard_stop_and_accounting(tmp_path: Path, monkeypatch:
 
 def test_expansion_job_hard_stops_on_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FROSTBYTE_COST_MAX_CALLS", "1")
+    monkeypatch.setattr(smart_router.time, "sleep", lambda _s: None)
     collab_blackboard.update_blackboard(
         "sess-exp",
         {
