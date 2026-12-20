@@ -11,6 +11,16 @@ from frostbyte import cli, collab_blackboard as cb
 from frostbyte import debate_engine as de
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 @pytest.fixture()
 def qm(monkeypatch):
     # Round-6 blind/adversary contract now lives behind the explicit

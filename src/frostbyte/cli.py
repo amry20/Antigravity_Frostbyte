@@ -1216,11 +1216,11 @@ def main(argv: list[str] | None = None) -> int:
         def _check(name: str, ok: bool, detail: str = "") -> None:
             checks.append({"name": name, "ok": bool(ok), "detail": detail[:300]})
 
-        if collab_blackboard.has_plan(board):
+        if collab_blackboard.has_plan(board) and collab_blackboard.architecture_mode() == "collaboration":
             approved = collab_blackboard.compute_plan_consensus(board) == "approved"
             _check("plan_approved", approved, str(board.get("plan_consensus") or ""))
         else:
-            _check("plan_approved", True, "no_plan (ad-hoc)")
+            _check("plan_approved", True, "no_plan_or_verifier_architecture")
         fresh = collab_blackboard.active_open_objections(board)
         _check("no_fresh_objections", not fresh, ",".join(str(o.get("id")) for o in fresh))
         manifest: dict = {}
@@ -1279,6 +1279,10 @@ def main(argv: list[str] | None = None) -> int:
         patch: dict = {"accept_report": report}
         if accepted:
             patch["accepted_at"] = report["ts"]
+        else:
+            # A failed accept revokes any earlier PASS: stale accepted_at
+            # must not keep blessing the session.
+            patch["accepted_at"] = ""
         collab_blackboard.update_blackboard(args.sid, patch)
         if getattr(args, "json_out", False):
             sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")

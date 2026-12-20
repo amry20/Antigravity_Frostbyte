@@ -311,6 +311,7 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "consensus": "none",
         "executor_verified": False,
         "reviewer_signoff": "pending",
+        "reviewer_signoff_at": 0.0,
         # Expansion Loop (Ronde B): post-delivery value ratchet, budget ISOLATED
         # from the pre-execution debate fuse.
         "expansion_state": "idle",
@@ -324,6 +325,8 @@ def _empty_board(session_key: str) -> dict[str, Any]:
         "expansion_budget": {"calls": 0, "chars": 0},
         "cost_governor": {},
         "helper_signoff": "pending",
+        "helper_signoff_at": 0.0,
+        "accepted_at": "",
         "approved_diff_hash": "",
         "review_round": 0,
         "signoff_note": "",
@@ -513,6 +516,7 @@ def load_blackboard(session_key: str, *, base_dir: Path | str | None = None) -> 
     merged["task_active"] = bool(merged.get("task_active", False))
     if _reconcile_pending_web_task(merged, base_dir=base_dir):
         _persist_reconciled_pending_web_task(sk, base_dir=base_dir)
+    _reconcile_pending_collab_job(merged)
     return merged
 
 
@@ -530,6 +534,30 @@ def update_blackboard(
         merged = _migrate_legacy_board(
             {**_empty_board(sk), **cur, **updates, "session_key": sk}
         )
+        _pj = merged.get("pending_collab_job")
+        if isinstance(_pj, dict) and _pj and not float(_pj.get("created_at") or 0.0):
+            _pj = dict(_pj)
+            _pj["created_at"] = now
+            merged["pending_collab_job"] = _pj
+        for _role in ("reviewer", "helper"):
+            _k = f"{_role}_signoff"
+            if _k in updates and str(updates.get(_k) or "") != str(cur.get(_k) or ""):
+                merged[f"{_role}_signoff_at"] = now
+        if updates.get("accepted_at"):
+            # Deterministic accept PASS is the latest evidence: objections
+            # raised before it (or legacy objections with no timestamp)
+            # must not block forever. Fresh objections re-raised after
+            # accept carry a newer timestamp and still block.
+            _acc = _accepted_epoch(merged)
+            for _role in ("reviewer", "helper"):
+                _k = f"{_role}_signoff"
+                if str(merged.get(_k) or "").lower() in ("objected", "rejected"):
+                    _at = float(merged.get(f"{_role}_signoff_at") or 0.0)
+                    if _at <= 0.0 or (_acc and _at <= _acc):
+                        merged[_k] = "pending"
+                        merged[f"{_role}_signoff_at"] = now
+            if str(merged.get("consensus") or "").lower() in ("disputed", "rejected"):
+                merged["consensus"] = "pending"
         merged["updated_at"] = now
         merged["updated_at_iso"] = _utc_now_iso()
         merged["advisory_notes"] = _prune_notes(merged.get("advisory_notes"), now=now)
@@ -762,9 +790,16 @@ def active_open_objections(board: dict[str, Any], *, now: float | None = None) -
         if str(o.get("status") or "open") in DEBATE_CLOSED_OBJECTION_STATUSES:
             continue
         created = _objection_epoch(o)
-        # Legacy objections without a timestamp stay active (conservative).
         if created and (now - created) >= grace:
             continue
+        if not created:
+            # Legacy objection with no timestamp: it cannot block forever.
+            # It lapses once the board is older than the dissent window or
+            # a deterministic accept PASS post-dates the board state.
+            _acc = _accepted_epoch(board)
+            _upd = float(board.get("updated_at") or board.get("created_at") or 0.0)
+            if _acc or (_upd and (now - _upd) >= grace):
+                continue
         out.append(o)
     return out
 
@@ -3606,6 +3641,67 @@ def add_advisory_note(
     return note
 
 
+
+def _accepted_epoch(board: dict[str, Any]) -> float:
+    """Epoch of the latest deterministic accept PASS, or 0."""
+    if not isinstance(board, dict):
+        return 0.0
+    rep = board.get("accept_report") if isinstance(board.get("accept_report"), dict) else {}
+    raw = str(board.get("accepted_at") or rep.get("ts") or "").strip()
+    if not raw:
+        return 0.0
+    if rep and rep.get("accepted") is False:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def effective_signoffs(board: dict[str, Any]) -> tuple[str, str]:
+    """Reviewer/helper sign-offs with stale objections lapsed.
+
+    An objection older than the latest accept PASS -- or a legacy
+    objection with no timestamp on a board that has since passed
+    accept -- is recorded dissent, not a live block. Fresh objections
+    (timestamped after accept) still block. In verifier architecture
+    the helper is retrieval-only and never a signatory.
+    """
+    rev = str(board.get("reviewer_signoff") or "pending").strip().lower() or "pending"
+    hlp = str(board.get("helper_signoff") or "pending").strip().lower() or "pending"
+    acc = _accepted_epoch(board)
+    if acc:
+        for role, val in (("reviewer", rev), ("helper", hlp)):
+            if val in ("objected", "rejected"):
+                at = float(board.get(f"{role}_signoff_at") or 0.0)
+                if at <= 0.0 or at <= acc:
+                    if role == "reviewer":
+                        rev = "pending"
+                    else:
+                        hlp = "pending"
+    if architecture_mode() != "collaboration" and hlp == "objected":
+        # Helper objections are advisory in verifier architecture; its
+        # grounded claims still surface via active_open_objections().
+        hlp = "pending"
+    return rev, hlp
+
+
+def _reconcile_pending_collab_job(board: dict[str, Any]) -> bool:
+    """Clear a stale pending_collab_job in-memory (TTL, like web task)."""
+    pt = board.get("pending_collab_job")
+    if not isinstance(pt, dict) or str(pt.get("status") or "running") != "running":
+        return False
+    created = float(pt.get("created_at") or 0.0)
+    if created <= 0.0 or (time.time() - created) > DEFAULT_PENDING_TASK_TTL_SECONDS:
+        board["pending_collab_job"] = {}
+        return True
+    return False
+
+
 def compute_tri_consensus(board: dict[str, Any]) -> str:
     """Compute 3-engineer consensus across Executor, Reviewer, and Helper.
 
@@ -3615,8 +3711,7 @@ def compute_tri_consensus(board: dict[str, Any]) -> str:
     """
     if not isinstance(board, dict):
         return "none"
-    rev = str(board.get("reviewer_signoff") or "pending").strip().lower()
-    hlp = str(board.get("helper_signoff") or "pending").strip().lower()
+    rev, hlp = effective_signoffs(board)
     exe = bool(board.get("executor_verified"))
     if rev == "rejected":
         return "rejected"
@@ -3670,10 +3765,12 @@ def set_consensus_state(
             rs = str(reviewer_signoff or "pending").strip().lower()
             if rs in ("pending", "approved", "objected", "rejected"):
                 merged["reviewer_signoff"] = rs
+                merged["reviewer_signoff_at"] = now
         if helper_signoff is not None:
             hs = str(helper_signoff or "pending").strip().lower()
             if hs in ("pending", "approved", "objected"):
                 merged["helper_signoff"] = hs
+                merged["helper_signoff_at"] = now
         if helper_summary is not None:
             merged["helper_summary"] = str(helper_summary or "").strip()[:420]
         merged["consensus"] = val

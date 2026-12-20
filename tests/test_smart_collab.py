@@ -29,6 +29,17 @@ from frostbyte.quota_tracker import save_quota_auth  # noqa: E402
 
 
 class TestSmartCollab(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # This file is the collaboration-architecture contract suite;
+        # production default is verifier architecture (2026-12-20).
+        cls._arch_env = patch.dict(os.environ, {"FROSTBYTE_ARCHITECTURE": "collaboration"})
+        cls._arch_env.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._arch_env.stop()
+
     def test_secret_scrubber_and_sensitive_files(self) -> None:
         raw = (
             "Authorization: Bearer super-secret-jwt-123456\n"

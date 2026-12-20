@@ -28,8 +28,22 @@ class TriConsensusQualityModeTests(unittest.TestCase):
                 "approved",
             )
 
-    def test_quality_mode_still_disputes_on_helper_objection(self) -> None:
+    def test_helper_objection_disputes_only_in_collaboration(self) -> None:
+        # Verifier architecture (default): helper is retrieval-only, its
+        # objection is advisory and must not dispute/block. Collaboration
+        # opt-in keeps the old disputed semantics.
         with patch.dict(os.environ, {"FROSTBYTE_QUALITY_MODE": "1"}):
+            self.assertEqual(
+                cb.compute_tri_consensus(
+                    {
+                        "executor_verified": True,
+                        "reviewer_signoff": "approved",
+                        "helper_signoff": "objected",
+                    }
+                ),
+                "approved",
+            )
+        with patch.dict(os.environ, {"FROSTBYTE_QUALITY_MODE": "1", "FROSTBYTE_ARCHITECTURE": "collaboration"}):
             self.assertEqual(
                 cb.compute_tri_consensus(
                     {

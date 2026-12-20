@@ -154,6 +154,10 @@ def _resolve_gate_sid(payload: dict[str, Any], sid: str, tool_name: str) -> str:
     try:
         from . import collab_blackboard as _cb
 
+        if _cb.architecture_mode() != "collaboration":
+            # Verifier architecture has no plan-vote gate to resolve;
+            # a stale collaboration board must never gate this session.
+            return ""
         cdir = _cb.resolve_collab_dir()
         cands: list[tuple[float, str, str]] = []
         for bf in sorted(cdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
@@ -486,7 +490,7 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return {
+            _loaded = {
                 "last_edit_ts": float(data.get("last_edit_ts", 0.0) or 0.0),
                 "ledger_offset": max(0, int(data.get("ledger_offset", 0) or 0)),
                 "discovery_streak": max(0, int(data.get("discovery_streak", 0) or 0)),
@@ -505,9 +509,42 @@ def _load_session_guard(path: Path) -> dict[str, Any]:
                 "last_diff_hash": str(data.get("last_diff_hash") or ""),
                 "last_user_marker": str(data.get("last_user_marker") or ""),
             }
+            return _reset_stale_session_guard(_loaded)
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         pass
     return default_state
+
+
+def _reset_stale_session_guard(state: dict[str, Any]) -> dict[str, Any]:
+    """Lapse guard streaks from a previous sitting.
+
+    Discovery/circuit streaks describe one continuous burst; carrying
+    them across a long idle gap blocks the first innocent call of the
+    next sitting. TTL: FROSTBYTE_GUARD_SESSION_TTL (default 300s).
+    """
+    try:
+        ttl = max(0, int(os.environ.get("FROSTBYTE_GUARD_SESSION_TTL") or 300))
+    except ValueError:
+        ttl = 300
+    if ttl <= 0:
+        return state
+    newest = max(
+        float(state.get("last_tool_sig_epoch") or 0.0),
+        float(state.get("prev_tool_sig_epoch") or 0.0),
+        float(state.get("last_edit_ts") or 0.0),
+    )
+    calls = state.get("discovery_calls") if isinstance(state.get("discovery_calls"), dict) else {}
+    for v in calls.values():
+        if isinstance(v, dict):
+            newest = max(newest, float(v.get("ts") or 0.0))
+    if newest > 0.0 and (time.time() - newest) > ttl:
+        state = dict(state)
+        state["discovery_streak"] = 0
+        state["discovery_calls"] = {}
+        state["last_tool_sig"] = ""
+        state["prev_tool_sig"] = ""
+        state["no_diff_tool_turns"] = 0
+    return state
 
 
 def _save_session_guard(path: Path, state: dict[str, Any]) -> None:
@@ -704,6 +741,11 @@ liveness - a silent/degraded reviewer cannot freeze the writer.
         if not bpath.is_file():
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        if collab_blackboard.architecture_mode() != "collaboration":
+            # Verifier architecture (default): no blind/challenger votes
+            # exist to wait for. Plan consensus/sign-off state from a
+            # collaboration-era board must never freeze file edits.
+            return None
         _sync_verification_execution(sid, cdir, board)
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
         plan_cons = collab_blackboard.compute_plan_consensus(board)
@@ -872,6 +914,8 @@ def _plan_gate_instruction(sid: str, *, cdir: Any = None, plan_hash: str = "") -
     try:
         from . import collab_blackboard
 
+        if collab_blackboard.architecture_mode() != "collaboration":
+            return ""
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir) if cdir else collab_blackboard.load_blackboard(sid)
         cons = collab_blackboard.compute_plan_consensus(board)
         round_n = int(board.get("plan_negotiation_round") or 0)
@@ -1128,8 +1172,7 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
         if bool(board.get("escalation_flag")):
             return None
         accepted_ok = bool(str(board.get("accepted_at") or "").strip())
-        rev_signoff = str(board.get("reviewer_signoff") or "pending").strip().lower()
-        hlp_signoff = str(board.get("helper_signoff") or "pending").strip().lower()
+        rev_signoff, hlp_signoff = collab_blackboard.effective_signoffs(board)
         explicitly_blocked = rev_signoff in ("rejected", "objected") or hlp_signoff == "objected"
         if (bool(board.get("requires_post_review")) or bool(board.get("modified_files"))) and collab_blackboard.compute_tri_consensus(board) != "approved":
             explicit_commit_with_exec_rev_ok = (
@@ -1141,7 +1184,7 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
                 badge = collab_blackboard.format_consensus_badge(board)
                 return {
                     "decision": "deny",
-                    "reason": f"Blocked git commit: explicit reviewer/helper objection stands ({badge}). Resolve the objection or run frostbyte accept after fixing it.",
+                    "reason": f"Blocked git commit: fresh explicit reviewer/helper objection stands ({badge}). Resolve it, or re-run frostbyte accept after fixing it -- accept PASS lapses objections raised before it.",
                 }
         # Definition of done: a session with actual work is not "done" until the
         # external verifier ran the tests (`frostbyte accept`). Confidence and
@@ -1209,6 +1252,11 @@ def _record_session_edit_guard(
                 patch_b["last_test_summary"] = {}
             patch_b["reviewer_signoff"] = "pending"
             patch_b["helper_signoff"] = "pending"
+            # A new edit invalidates any earlier accept PASS: stale
+            # accepted_at must not bless unverified new work.
+            if cur.get("accepted_at"):
+                patch_b["accepted_at"] = ""
+                patch_b["accept_report"] = {}
             if cur_cons == "approved":
                 patch_b["consensus"] = "pending"
                 patch_b["approved_diff_hash"] = ""
@@ -4046,7 +4094,7 @@ def handle_post_invocation(
                                 _save_post_invocation_state(state_path, state)
                     except Exception:
                         pass
-                    if (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and (
+                    if collab_blackboard.architecture_mode() == "collaboration" and (str(board.get("last_route") or "") == "tools" or bool(board.get("modified_files"))) and (
                         bool(board.get("requires_post_review"))
                         or (bool(board.get("modified_files")) and cons_entry != "approved")
                     ):

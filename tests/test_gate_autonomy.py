@@ -14,6 +14,16 @@ from frostbyte import hook
 from frostbyte.config import Config
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _cfg(root: Path) -> Config:
     import dataclasses
 

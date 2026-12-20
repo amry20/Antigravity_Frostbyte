@@ -7,6 +7,16 @@ from frostbyte import collab_blackboard as cb
 from frostbyte import hook
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 class Round2LeakageTests(unittest.TestCase):
     def _write_waiting_board(self, sid: str, cdir: Path, **overrides: object) -> None:
         board = cb.load_blackboard(sid, base_dir=cdir)

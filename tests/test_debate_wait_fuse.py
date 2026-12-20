@@ -13,6 +13,16 @@ from frostbyte import collab_blackboard as cb
 from frostbyte import debate_engine
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 class WaitPauseTests(unittest.TestCase):
     def _board(self, status: str, started: float, deadline: float, waiting_since=None) -> dict:
         return {

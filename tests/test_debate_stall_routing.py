@@ -20,6 +20,16 @@ from frostbyte import debate_engine
 from frostbyte import hook
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _blocker(oid: str, raised_by: str, status: str = "partially_resolved") -> dict:
     return {
         "id": oid,

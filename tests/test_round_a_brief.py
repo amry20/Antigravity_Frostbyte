@@ -11,6 +11,16 @@ from frostbyte import collab_blackboard as cb
 from frostbyte import debate_engine
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _mk_ws(root: Path) -> None:
     src = root / "src" / "frostbyte"
     src.mkdir(parents=True)

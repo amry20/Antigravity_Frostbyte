@@ -14,6 +14,16 @@ from frostbyte import collab_blackboard as cb
 from frostbyte import hook
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _board(cdir: Path, sid: str, **over) -> None:
     base = {
         "goal_summary": "g",

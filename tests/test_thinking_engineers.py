@@ -14,6 +14,16 @@ from frostbyte import debate_engine, debate_providers
 from frostbyte.composite_tools import _search_python_fallback, apply_edits, read_slices
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _turn(**kw):
     base = {
         "schema": cb.DEBATE_TURN_SCHEMA,

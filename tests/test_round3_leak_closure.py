@@ -11,6 +11,16 @@ from frostbyte import collab_blackboard as cb
 from frostbyte import debate_engine, hook, smart_router
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _collaboration_architecture(monkeypatch):
+    """Collaboration-contract suite; production default is verifier."""
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
+
+
+
 def _make_board_with_3_slices(cdir: pathlib.Path, sid: str) -> dict:
     cb.update_blackboard(
         sid,
