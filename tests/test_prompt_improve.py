@@ -722,3 +722,18 @@ def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
     assert calls["n"] == 1
     assert len(contents_off[0]["parts"]) == 1
 
+
+def test_save_prompt_improve_cache_trims_in_place(tmp_path: Path) -> None:
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    cache = {f"k{i}": f"v{i}" for i in range(105)}
+    pipe._save_prompt_improve_cache(cache)
+
+    assert len(cache) == 100
+    assert "k0" not in cache and "k4" not in cache
+    assert "k5" in cache and "k104" in cache
+
+    on_disk = json.loads((tmp_path / "mitm" / "prompt_improve_cache.json").read_text(encoding="utf-8"))
+    assert on_disk == cache
+

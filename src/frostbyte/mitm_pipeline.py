@@ -890,10 +890,11 @@ class MitmPipeline:
     def _save_prompt_improve_cache(self, cache: dict[str, str]) -> None:
         p = self._mitm_dir / "prompt_improve_cache.json"
         try:
-            # Keep bounded to the 100 most recent entries so file stays tiny
+            # Keep bounded to the 100 most recent entries in-place so memory and disk stay in sync
             if len(cache) > 100:
-                keys = list(cache.keys())[-100:]
-                cache = {k: cache[k] for k in keys}
+                for old_k in list(cache.keys())[:-100]:
+                    cache.pop(old_k, None)
+            p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
             tmp.replace(p)

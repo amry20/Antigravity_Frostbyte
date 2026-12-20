@@ -1137,6 +1137,242 @@
     word-break: break-word;
   }
 
+  /* Prompt Composer & History Viewer */
+  .pi-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    flex: 1;
+  }
+  .pi-textarea {
+    width: 100%;
+    min-height: 210px;
+    resize: vertical;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.5;
+    outline: none;
+    transition: border-color 0.14s ease;
+  }
+  .pi-textarea:focus,
+  .pi-input:focus {
+    border-color: rgba(56, 189, 248, 0.52);
+  }
+  .pi-textarea.output {
+    min-height: 266px;
+  }
+  .pi-controls {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .pi-input {
+    flex: 1;
+    min-width: 180px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+  }
+  .pi-warnings {
+    white-space: pre-wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+  .pi-warnings:empty {
+    display: none;
+  }
+  .pi-history-grid {
+    display: grid;
+    grid-template-columns: minmax(300px, 0.92fr) minmax(0, 1.4fr);
+    gap: 12px;
+    padding: 12px 14px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .pi-history-grid { grid-template-columns: 1fr; }
+  }
+  .pi-log-list {
+    max-height: 460px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 2px;
+  }
+  .pi-log-item {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: 100%;
+    height: auto;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-family: inherit;
+    text-align: left;
+    white-space: normal;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+  .pi-log-item:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+  .pi-log-item.active {
+    background: var(--accent-soft);
+    border-color: rgba(56, 189, 248, 0.48);
+  }
+  .pi-log-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .pi-log-ts {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .pi-badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .pi-chip {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 2px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .pi-chip.ok {
+    border-color: rgba(34, 197, 94, 0.34);
+    background: var(--green-soft);
+    color: var(--green);
+  }
+  .pi-chip.warn {
+    border-color: rgba(245, 158, 11, 0.34);
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+  .pi-chip.err {
+    border-color: rgba(239, 68, 68, 0.34);
+    background: rgba(239, 68, 68, 0.12);
+    color: var(--red);
+  }
+  .pi-chip.accent {
+    border-color: rgba(56, 189, 248, 0.32);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pi-log-prompt {
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text);
+    word-break: break-word;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .pi-log-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .pi-detail {
+    max-height: 460px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-size: 12px;
+  }
+  .pi-detail-empty {
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 8px 2px;
+  }
+  .pi-detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .pi-detail-kv {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-2);
+  }
+  .pi-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pi-section-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .pi-pre {
+    margin: 0;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
   /* 3D Engineer Office */
   .office3d-layout {
     display: grid;
@@ -2025,14 +2261,14 @@
         </div>
         <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Perbaiki Prompt</button>
       </div>
-      <div style="display:flex;flex-direction:column;gap:10px;padding:12px;">
+      <div class="pi-body">
         <label class="cfg-label" for="composer-input">Prompt pendek</label>
-        <textarea id="composer-input" rows="8" class="mono" style="width:100%;resize:vertical;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Contoh: Perbaiki bug backoff 401 di mitm_pipeline.py, jangan ubah model default."></textarea>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <input id="composer-cwd" type="text" class="mono" placeholder="Repo dir (opsional)" style="flex:1;min-width:160px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);" />
+        <textarea id="composer-input" rows="10" class="mono pi-textarea" placeholder="Contoh: Perbaiki bug backoff 401 di mitm_pipeline.py, jangan ubah model default."></textarea>
+        <div class="pi-controls">
+          <input id="composer-cwd" type="text" class="mono pi-input" placeholder="Repo dir (opsional)" />
           <span id="composer-status" class="panel-meta">Siap</span>
         </div>
-        <div id="composer-warnings" class="panel-meta" style="white-space:pre-wrap;color:#d97706;"></div>
+        <div id="composer-warnings" class="pi-warnings"></div>
       </div>
     </article>
     <article class="panel span-7">
@@ -2043,8 +2279,8 @@
         </div>
         <button id="btn-composer-copy" type="button" class="btn" onclick="copyImprovedPrompt()">Salin</button>
       </div>
-      <div style="padding:12px;">
-        <textarea id="composer-output" rows="16" class="mono" style="width:100%;resize:vertical;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Hasil improvement akan muncul di sini dan bisa diedit sebelum disalin."></textarea>
+      <div class="pi-body">
+        <textarea id="composer-output" rows="12" class="mono pi-textarea output" placeholder="Hasil improvement akan muncul di sini dan bisa diedit sebelum disalin."></textarea>
       </div>
     </article>
     <article class="panel span-12">
@@ -2055,11 +2291,13 @@
         </div>
         <button id="btn-composer-log-refresh" type="button" class="btn" onclick="loadPromptImproveLog()">Refresh</button>
       </div>
-      <div style="display:grid;grid-template-columns:minmax(280px,1fr) minmax(320px,1.4fr);gap:12px;padding:12px;">
-        <div id="composer-log-list" style="max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:6px;">
-          <div class="panel-meta">Belum ada riwayat prompt improvement.</div>
+      <div class="pi-history-grid">
+        <div id="composer-log-list" class="pi-log-list">
+          <div class="pi-detail-empty">Belum ada riwayat prompt improvement.</div>
         </div>
-        <div id="composer-log-detail" class="mono" style="max-height:360px;overflow:auto;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);white-space:pre-wrap;font-size:12px;">Pilih salah satu item di kiri untuk melihat detail hasil improvement &amp; alasan penolakan validator.</div>
+        <div id="composer-log-detail" class="pi-detail">
+          <div class="pi-detail-empty">Pilih salah satu item di kiri untuk melihat detail hasil improvement &amp; alasan penolakan validator.</div>
+        </div>
       </div>
     </article>
   </section>
@@ -2731,6 +2969,65 @@ async function runPromptImprove() {
 }
 
 let _composerLogItems = [];
+let _composerLogSelectedIdx = -1;
+
+function _escPi(val) {
+  return String(val == null ? '' : val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function _piStatusTone(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'improved') return 'ok';
+  if (s === 'fallback' || s === 'flagged' || s === 'error') return 'err';
+  if (s === 'skipped' || s === 'backoff') return 'warn';
+  return '';
+}
+
+function _renderComposerLogList() {
+  const listEl = document.getElementById('composer-log-list');
+  if (!listEl) return;
+  if (!_composerLogItems.length) {
+    listEl.innerHTML = '<div class="pi-detail-empty">Belum ada riwayat prompt improvement.</div>';
+    return;
+  }
+  listEl.innerHTML = _composerLogItems.map((it, idx) => {
+    const ts = _escPi(String(it.ts || '').replace('T', ' ').replace('Z', ''));
+    const mode = _escPi(it.mode || '-');
+    const status = String(it.status || '-');
+    const statusTone = _piStatusTone(status);
+    const model = _escPi(it.model || '-');
+    const orig = _escPi(String(it.original || '').trim() || '(kosong)');
+    const rejCount = Number(it.rejected || 0);
+    const rejChips = Array.isArray(it.rejected_meta)
+      ? it.rejected_meta.slice(0, 3).map(r =>
+          `<span class="pi-chip warn">${_escPi(`${r.field}:${r.reason}`)}</span>`
+        ).join('')
+      : '';
+    const activeCls = idx === _composerLogSelectedIdx ? ' active' : '';
+    return `<button type="button" class="pi-log-item${activeCls}" onclick="selectPromptImproveLog(${idx})">` +
+      `<div class="pi-log-top">` +
+        `<span class="pi-log-ts">${ts}</span>` +
+        `<div class="pi-badges">` +
+          `<span class="pi-chip">${mode}</span>` +
+          `<span class="pi-chip ${statusTone}">${_escPi(status)}</span>` +
+        `</div>` +
+      `</div>` +
+      `<div class="pi-log-prompt mono">${orig}</div>` +
+      `<div class="pi-log-meta">` +
+        `<span>${model}</span>` +
+        `<span>pt=${Number(it.prompt_tokens || 0)} ot=${Number(it.output_tokens || 0)}</span>` +
+        `<span>${Number(it.latency_ms || 0)}ms</span>` +
+        `<span>acc=${Number(it.accepted || 0)} rej=${rejCount}</span>` +
+      `</div>` +
+      (rejChips ? `<div class="pi-badges">${rejChips}</div>` : '') +
+      `</button>`;
+  }).join('');
+}
 
 async function loadPromptImproveLog() {
   const listEl = document.getElementById('composer-log-list');
@@ -2746,19 +3043,15 @@ async function loadPromptImproveLog() {
     _composerLogItems = Array.isArray(data.items) ? data.items : [];
     if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
     if (!_composerLogItems.length) {
-      listEl.innerHTML = '<div class="panel-meta">Belum ada riwayat prompt improvement.</div>';
+      _composerLogSelectedIdx = -1;
+      _renderComposerLogList();
       return;
     }
-    listEl.innerHTML = _composerLogItems.map((it, idx) => {
-      const ts = String(it.ts || '').replace('T', ' ').replace('Z', '');
-      const orig = String(it.original || '').replace(/</g, '&lt;').replace(/>/g, '&gt;').slice(0, 72);
-      const rejMeta = Array.isArray(it.rejected_meta) ? it.rejected_meta.map(r => `${r.field}:${r.reason}`).join(', ') : '';
-      return `<button type="button" class="btn" style="text-align:left;display:flex;flex-direction:column;gap:2px;padding:8px;" onclick="selectPromptImproveLog(${idx})">` +
-        `<span style="font-size:11px;opacity:.8;">${ts} · ${it.mode || '-'} · ${it.status || '-'} · ${it.model || '-'}</span>` +
-        `<span class="mono" style="font-size:12px;">${orig || '(kosong)'}</span>` +
-        `<span style="font-size:11px;opacity:.85;">pt=${it.prompt_tokens || 0} ot=${it.output_tokens || 0} ms=${it.latency_ms || 0} · acc=${it.accepted || 0} rej=${it.rejected || 0}${rejMeta ? ' · ' + rejMeta : ''}</span>` +
-        `</button>`;
-    }).join('');
+    if (_composerLogSelectedIdx < 0 || _composerLogSelectedIdx >= _composerLogItems.length) {
+      _composerLogSelectedIdx = 0;
+    }
+    _renderComposerLogList();
+    selectPromptImproveLog(_composerLogSelectedIdx);
   } catch (e) {
     if (metaEl) metaEl.textContent = 'Error memuat log';
   }
@@ -2766,27 +3059,77 @@ async function loadPromptImproveLog() {
 
 function selectPromptImproveLog(idx) {
   const detEl = document.getElementById('composer-log-detail');
-  if (!detEl) return;
   const it = _composerLogItems[idx];
   if (!it) return;
-  const lines = [
-    `TS: ${it.ts || '-'} | mode=${it.mode || '-'} | status=${it.status || '-'} | model=${it.model || '-'}`,
-    `TOKENS: pt=${it.prompt_tokens || 0} ot=${it.output_tokens || 0} | ms=${it.latency_ms || 0} | acc=${it.accepted || 0} rej=${it.rejected || 0}`,
+  _composerLogSelectedIdx = idx;
+  _renderComposerLogList();
+  if (!detEl) return;
+
+  const ts = _escPi(String(it.ts || '-').replace('T', ' ').replace('Z', ''));
+  const status = String(it.status || '-');
+  const statusTone = _piStatusTone(status);
+  const rejItems = Array.isArray(it.rejected_meta) ? it.rejected_meta : [];
+  const errInfo = Array.isArray(it.err_info) ? it.err_info : [];
+  const typoWarn = Array.isArray(it.typo_warnings) ? it.typo_warnings : [];
+  const staleWarn = Array.isArray(it.stale_warnings) ? it.stale_warnings : [];
+
+  const parts = [
+    `<div class="pi-detail-head">` +
+      `<div class="pi-badges">` +
+        `<span class="pi-chip ${statusTone}">${_escPi(status)}</span>` +
+        `<span class="pi-chip">${_escPi(it.mode || '-')}</span>` +
+        `<span class="pi-chip accent">${_escPi(it.model || '-')}</span>` +
+      `</div>` +
+      `<span class="pi-log-ts">${ts}</span>` +
+    `</div>`,
+    `<div class="pi-detail-kv">` +
+      `<span>pt=<b>${Number(it.prompt_tokens || 0)}</b></span>` +
+      `<span>ot=<b>${Number(it.output_tokens || 0)}</b></span>` +
+      `<span>latency=<b>${Number(it.latency_ms || 0)}ms</b></span>` +
+      `<span>acc=<b>${Number(it.accepted || 0)}</b></span>` +
+      `<span>rej=<b>${Number(it.rejected || 0)}</b></span>` +
+      `<span>evidence=<b>${_escPi(it.evidence_mode || '-')}</b></span>` +
+    `</div>`,
   ];
-  if (Array.isArray(it.rejected_meta) && it.rejected_meta.length) {
-    lines.push('REJECTED META (tanpa konten sensitif): ' + it.rejected_meta.map(r => `${r.field}:${r.reason}`).join(', '));
+
+  if (rejItems.length) {
+    parts.push(
+      `<div class="pi-section">` +
+        `<div class="pi-section-title">Rejected Meta (tanpa konten sensitif)</div>` +
+        `<div class="pi-badges">` +
+          rejItems.map(r => `<span class="pi-chip warn">${_escPi(`${r.field}:${r.reason}`)}</span>`).join('') +
+        `</div>` +
+      `</div>`
+    );
   }
-  if (Array.isArray(it.err_info) && it.err_info.length) {
-    lines.push('ERR INFO: ' + it.err_info.join(', '));
+  if (errInfo.length) {
+    parts.push(
+      `<div class="pi-section">` +
+        `<div class="pi-section-title">Error Info</div>` +
+        `<div class="pi-badges">${errInfo.map(e => `<span class="pi-chip err">${_escPi(e)}</span>`).join('')}</div>` +
+      `</div>`
+    );
   }
-  if (Array.isArray(it.typo_warnings) && it.typo_warnings.length) {
-    lines.push('TYPO WARNINGS: ' + it.typo_warnings.join(' | '));
+  if (typoWarn.length || staleWarn.length) {
+    const warns = [...typoWarn, ...staleWarn].map(w => `<span class="pi-chip warn">${_escPi(w)}</span>`).join('');
+    parts.push(
+      `<div class="pi-section">` +
+        `<div class="pi-section-title">Peringatan</div>` +
+        `<div class="pi-badges">${warns}</div>` +
+      `</div>`
+    );
   }
-  if (Array.isArray(it.stale_warnings) && it.stale_warnings.length) {
-    lines.push('STALE WARNINGS: ' + it.stale_warnings.join(' | '));
-  }
-  lines.push('', '=== PROMPT ASLI ===', String(it.original || ''), '', '=== HASIL IMPROVEMENT ===', String(it.improved || ''));
-  detEl.textContent = lines.join('\n');
+  parts.push(
+    `<div class="pi-section">` +
+      `<div class="pi-section-title">Prompt Asli</div>` +
+      `<pre class="pi-pre">${_escPi(it.original || '')}</pre>` +
+    `</div>`,
+    `<div class="pi-section">` +
+      `<div class="pi-section-title">Hasil Improvement</div>` +
+      `<pre class="pi-pre">${_escPi(it.improved || '')}</pre>` +
+    `</div>`
+  );
+  detEl.innerHTML = parts.join('');
 }
 
 async function copyImprovedPrompt() {
