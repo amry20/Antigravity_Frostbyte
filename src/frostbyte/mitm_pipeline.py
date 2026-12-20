@@ -24,6 +24,7 @@ from frostbyte.context_store import (
     ContextStore,
     externalize_large_function_responses,
     prune_expired_tool_outputs,
+    prune_restart_context,
 )
 from frostbyte.hook import record_compaction_epoch
 from frostbyte.mitm_summarizer import (
@@ -390,6 +391,10 @@ class MitmPipeline:
             "expiry_compactions": 0,
             "expiry_chars_saved": 0,
             "expiry_stubs_created": 0,
+            "restart_deep_prunes": 0,
+            "restart_chars_saved": 0,
+            "restart_tool_stubs": 0,
+            "restart_model_summaries": 0,
         }
         self.codex_chain_manager = CodexChainManager(
             d,
@@ -530,6 +535,19 @@ class MitmPipeline:
         )
         self.compaction_on_expiry_min_chars = max(
             120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "500"))
+        )
+        self.restart_deep_prune_enabled = (
+            os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self.restart_deep_prune_keep_tail_msgs = max(
+            0, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_KEEP_TAIL_MSGS", "6"))
+        )
+        self.restart_deep_prune_min_tool_chars = max(
+            120, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_TOOL_CHARS", "400"))
+        )
+        self.restart_deep_prune_min_model_chars = max(
+            400, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_MODEL_CHARS", "1200"))
         )
         self.frostshield_enabled = bool(cfg.get("frostshield_enabled", True))
         self.frostshield_checkpoint_preslim = bool(cfg.get("frostshield_checkpoint_preslim", True))
@@ -2005,6 +2023,17 @@ class MitmPipeline:
                     or idle_seconds >= self.restart_compact_min_idle_sec
                 )
             )
+            restart_detected = (
+                bool(self.restart_deep_prune_enabled)
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and not is_prewarm_req
+                and session_key is not None
+                and last_resp_mono is None
+                and last_resp_wall is not None
+                and session_key not in self._restart_compact_checked
+            )
             if session_key is not None and not is_prewarm_req:
                 self._restart_compact_checked.add(session_key)
             if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
@@ -2017,7 +2046,41 @@ class MitmPipeline:
                 "source_ids": [],
                 "preserved_last_test_idx": None,
             }
-            if (
+            restart_prune_res: dict[str, Any] = {
+                "stubs_count": 0,
+                "tool_stubs_count": 0,
+                "model_summaries_count": 0,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "saved_chars": 0,
+                "source_ids": [],
+                "preserved_last_test_idx": None,
+            }
+            if restart_detected:
+                restart_prune_res = prune_restart_context(
+                    contents,
+                    self._get_context_store(),
+                    keep_tail_msgs=self.restart_deep_prune_keep_tail_msgs,
+                    min_tool_chars=self.restart_deep_prune_min_tool_chars,
+                    min_model_chars=self.restart_deep_prune_min_model_chars,
+                )
+                if int(restart_prune_res["stubs_count"]) > 0:
+                    ext_modified = True
+                    outcome.metadata["frostbyte_mitm"] = True
+                    self.stats["restart_deep_prunes"] += 1
+                    self.stats["restart_chars_saved"] += int(restart_prune_res["saved_chars"])
+                    self.stats["restart_tool_stubs"] += int(restart_prune_res["tool_stubs_count"])
+                    self.stats["restart_model_summaries"] += int(restart_prune_res["model_summaries_count"])
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"RESTART-DEEP-PRUNE chars={restart_prune_res['raw_chars']}->{restart_prune_res['out_chars']} "
+                        f"saved={restart_prune_res['saved_chars']} est_tok_saved={int(restart_prune_res['saved_chars']) // 4} "
+                        f"tool_stubs={restart_prune_res['tool_stubs_count']} "
+                        f"model_summaries={restart_prune_res['model_summaries_count']}",
+                    )
+            elif (
                 self.compaction_on_expiry_enabled
                 and codex_meta is None
                 and not is_helper

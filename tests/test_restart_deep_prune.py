@@ -1,0 +1,174 @@
+"""Controlled tests for Tahap 3: deep pruning on first request after restart."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from frostbyte.context_store import ContextStore, prune_restart_context
+from frostbyte.mitm_pipeline import MitmPipeline
+
+
+def _build_large_session_contents() -> list[dict[str, object]]:
+    """Build a realistic ~80K-token (~320K-char) conversation with tool logs & long AI replies."""
+    big_tool_log_a = "line ok: processing seismic trace buffer\n" * 2400  # ~93K chars
+    big_tool_log_b = "INFO frame=1024 status=ok payload=nominal\n" * 2400  # ~96K chars
+    long_model_reply = (
+        "Analisis panjang investigasi cache drop:\n"
+        + ("narasi pengantar detail tanpa nilai baru dalam sesi pengujian.\n" * 800)
+        + "ROOT CAUSE: urutan label auth_changed menutupi pemeriksaan hash per-pesan di src/frostbyte/mitm_pipeline.py:2895.\n"
+        + "DECISION: pertahankan ambang 270 detik sampai sampel >=180s mencukupi.\n"
+        + "DILARANG KERAS: menangkap, menyimpan, memakai ulang, atau mencegat refresh token autentikasi.\n"
+        + "VERIFY: 1030 passed, 1 warning in 62.47s; commit aeeb695 dan f6bd981; auth_changed drop 79196 tokens.\n"
+        + ("detail tambahan panjang untuk mensimulasikan balasan AI besar.\n" * 800)
+    )
+    return [
+        {
+            "role": "user",
+            "parts": [{"text": "Tugas utama: tekan harga cache drop tanpa menangkap refresh token."}],
+        },
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "scan-a"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "c1", "name": "run_command", "response": {"output": big_tool_log_a}}}],
+        },
+        {
+            "role": "model",
+            "parts": [{"text": long_model_reply}],
+        },
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": "c2", "name": "run_command", "args": {"CommandLine": "scan-b"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "c2", "name": "run_command", "response": {"output": big_tool_log_b}}}],
+        },
+        # Recent tail (6 messages kept intact)
+        {"role": "model", "parts": [{"text": "Langkah lanjutan sudah siap."}]},
+        {"role": "user", "parts": [{"text": "Lanjut ke tahap berikutnya."}]},
+        {"role": "model", "parts": [{"text": "Membaca konfigurasi aktif."}]},
+        {"role": "user", "parts": [{"text": "Pastikan ambang tidak berubah."}]},
+        {"role": "model", "parts": [{"text": "Ambang tetap 270 detik."}]},
+        {"role": "user", "parts": [{"text": "Ringkas status terbaru."}]},
+    ]
+
+
+def _total_chars(contents: list[dict[str, object]]) -> int:
+    return len(json.dumps(contents, ensure_ascii=False))
+
+
+def test_controlled_restart_deep_prune_reduces_uncached_and_preserves_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    store = ContextStore(tmp_path / "context.db")
+    contents = _build_large_session_contents()
+    before_chars = _total_chars(contents)
+
+    res = prune_restart_context(contents, store, keep_tail_msgs=6, min_tool_chars=400, min_model_chars=1200)
+    after_chars = _total_chars(contents)
+
+    assert res["tool_stubs_count"] == 2
+    assert res["model_summaries_count"] == 1
+    assert res["stubs_count"] == 3
+    assert before_chars >= 280_000  # ~70K+ tokens
+    assert after_chars < before_chars * 0.05  # >95% reduction
+
+    # Memory preservation: decisions, exact numbers, hashes, file:line, and constraints remain intact
+    model_summary = contents[3]["parts"][0]["text"]
+    assert "ROOT CAUSE:" in model_summary
+    assert "src/frostbyte/mitm_pipeline.py:2895" in model_summary
+    assert "DECISION:" in model_summary
+    assert "DILARANG KERAS:" in model_summary
+    assert "1030 passed" in model_summary
+    assert "79196" in model_summary
+    assert "aeeb695" in model_summary
+    assert "f6bd981" in model_summary
+
+    # Re-readability: both archived tool output and full model reply are retrievable
+    m = re.search(r"source #(\d+)", model_summary)
+    assert m is not None
+    sid = int(m.group(1))
+    hits = store.search(["Analisis panjang investigasi cache drop"], source_id=sid, max_bytes=4000)
+    assert hits and "Analisis panjang investigasi cache drop" in str(hits)
+
+    # User message and tail remain untouched
+    assert "tanpa menangkap refresh token" in contents[0]["parts"][0]["text"]
+    assert contents[-1]["parts"][0]["text"] == "Ringkas status terbaru."
+
+    # Idempotency: running again performs 0 further prunes/summaries
+    res2 = prune_restart_context(contents, store, keep_tail_msgs=6, min_tool_chars=400, min_model_chars=1200)
+    assert res2["stubs_count"] == 0
+    assert res2["saved_chars"] == 0
+
+
+def test_mitm_pipeline_triggers_restart_deep_prune_once_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    # 1. Process A warms the session and records last_resp_wall on disk
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer tok-1"}
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+    # Process A has last_resp_mono in memory -> NOT a restart -> no restart prune
+    assert addon_a.stats["restart_deep_prunes"] == 0
+
+    # 2. Process B simulates supervisor/IDE restart (fresh MitmPipeline loading persisted session_cache_tracks.json)
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    assert addon_b.stats["restart_tool_stubs"] == 2
+    assert addon_b.stats["restart_model_summaries"] == 1
+    assert addon_b.stats["restart_chars_saved"] > 250_000
+    assert r1.rewritten_text is not None
+    assert len(r1.rewritten_text) < len(body) * 0.15
+
+
+def test_restart_deep_prune_rollback_env_disables_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer tok-1"}
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 0
+    assert addon_b.stats["restart_chars_saved"] == 0

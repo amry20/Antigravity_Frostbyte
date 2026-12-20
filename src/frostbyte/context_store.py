@@ -1139,6 +1139,135 @@ def prune_expired_tool_outputs(
     }
 
 
+_RESTART_SUMMARY_MARKER = "[summarized from turn #"
+_IMPORTANT_LINE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:root\s+cause|decision|keputusan|result|verify|verified|pass|passed|fail|failed|risks?|unverified|"
+    r"dilarang|wajib|jangan|must\s+not|never|constraint|rollback|commit|accept)\b"
+    r"|\b[0-9a-f]{7,40}\b"
+    r"|\b\d[\d,._]*\s*(?:passed|failed|tokens?|tok|detik|sec|ms|s|files?|lines?|bytes?|chars?|KB|MB|K)\b"
+    r"|[A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json|jsonl|md|bat|toml|ya?ml)(?::\d+(?:-\d+)?)?"
+    r")"
+)
+
+
+def _summarize_long_model_reply(
+    raw_text: str,
+    *,
+    turn_idx: int,
+    source_id: int,
+    max_summary_chars: int = 1600,
+) -> str:
+    """Compact a long assistant reply into a structured summary preserving key facts."""
+    lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
+    picked: list[str] = []
+    seen: set[str] = set()
+    budget = max(320, int(max_summary_chars) - 260)
+    used = 0
+    for ln in lines:
+        if not _IMPORTANT_LINE_RE.search(ln):
+            continue
+        clipped = ln[:260] + ("..." if len(ln) > 260 else "")
+        key = clipped.lower()
+        if key in seen:
+            continue
+        if used + len(clipped) + 1 > budget:
+            break
+        seen.add(key)
+        picked.append(clipped)
+        used += len(clipped) + 1
+    if not picked and lines:
+        for ln in lines[:3]:
+            clipped = ln[:220] + ("..." if len(ln) > 220 else "")
+            picked.append(clipped)
+    body = "\n".join(f"- {ln}" for ln in picked)
+    header = f"{_RESTART_SUMMARY_MARKER}{turn_idx} ({len(raw_text):,} chars -> structured summary)]:"
+    footer = (
+        f"[archived full reply in ContextStore source #{source_id}; re-read via "
+        f"fb_read_slices(requests=[{{'source_id': {source_id}, 'start_line': 1, 'end_line': 200}}]) "
+        f"or fb_search(source_id={source_id}, queries=[...]) if needed]"
+    )
+    return f"{header}\n{body}\n{footer}" if body else f"{header}\n{footer}"
+
+
+def prune_restart_context(
+    contents: list[Any],
+    store: ContextStore,
+    *,
+    keep_tail_msgs: int = 6,
+    min_tool_chars: int = 400,
+    min_model_chars: int = 1200,
+    preserve_last_test_result: bool = True,
+) -> dict[str, Any]:
+    """Deep-prune context on the first request after an IDE/supervisor restart.
+
+    1. Reuses ``prune_expired_tool_outputs`` to stub old ``functionResponse`` payloads.
+    2. Compacts long ``role == "model"`` text replies outside ``keep_tail_msgs`` into
+       structured summaries that preserve decisions, exact numbers, hashes, changed
+       files, live ``file:line`` evidence, and goal constraints.
+    Never modifies user messages, thought parts, recent tail messages, or the latest
+    test/accept result. Idempotent and fully re-readable via ``ContextStore``.
+    """
+    tool_res = prune_expired_tool_outputs(
+        contents,
+        store,
+        keep_tail_msgs=keep_tail_msgs,
+        min_chars=min_tool_chars,
+        preserve_last_test_result=preserve_last_test_result,
+    )
+    tool_stubs = int(tool_res["stubs_count"])
+    raw_chars_total = int(tool_res["raw_chars"])
+    out_chars_total = int(tool_res["out_chars"])
+    saved_chars_total = int(tool_res["saved_chars"])
+    source_ids = list(tool_res["source_ids"])
+    preserved_last_test_idx = tool_res["preserved_last_test_idx"]
+
+    model_summaries = 0
+    if isinstance(contents, list) and len(contents) > max(0, int(keep_tail_msgs)):
+        cutoff = len(contents) - max(0, int(keep_tail_msgs))
+        eff_min_model = max(400, int(min_model_chars))
+        for msg_idx in range(cutoff):
+            msg = contents[msg_idx]
+            if not isinstance(msg, dict):
+                continue
+            if str(msg.get("role") or "").strip().lower() != "model":
+                continue
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                continue
+            turn_num = msg_idx + 1
+            for part in parts:
+                if not isinstance(part, dict) or part.get("thought") is True:
+                    continue
+                txt = part.get("text")
+                if not isinstance(txt, str) or len(txt) < eff_min_model:
+                    continue
+                if _RESTART_SUMMARY_MARKER in txt or _EXPIRY_PRUNED_MARKER in txt or _ARCHIVED_MARKER in txt:
+                    continue
+                ctype = "markdown" if ("\n#" in txt or txt.lstrip().startswith("#")) else "text"
+                res = store.index_text(f"restart:turn{turn_num}:model", txt, source_type=ctype)
+                summary = _summarize_long_model_reply(txt, turn_idx=turn_num, source_id=int(res.source_id))
+                if len(summary) >= len(txt):
+                    continue
+                part["text"] = summary
+                model_summaries += 1
+                raw_chars_total += len(txt)
+                out_chars_total += len(summary)
+                saved_chars_total += max(0, len(txt) - len(summary))
+                source_ids.append(int(res.source_id))
+
+    return {
+        "stubs_count": tool_stubs + model_summaries,
+        "tool_stubs_count": tool_stubs,
+        "model_summaries_count": model_summaries,
+        "raw_chars": raw_chars_total,
+        "out_chars": out_chars_total,
+        "saved_chars": saved_chars_total,
+        "source_ids": source_ids,
+        "preserved_last_test_idx": preserved_last_test_idx,
+    }
+
+
 class _HTMLToMarkdownParser:
     """Minimal stdlib HTML -> Markdown converter for fetch_and_index."""
 
