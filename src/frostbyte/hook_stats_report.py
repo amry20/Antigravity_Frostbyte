@@ -227,6 +227,7 @@ def build_hook_stats_report(
     expansion_armed_or_active = 0
     expansion_done_boards = 0
     expansion_proposals_done = 0
+    expansion_proposals_rolled_back = 0
     expansion_proposals_deferred = 0
     redispatches = 0
     advisory_notes_queued = 0
@@ -299,6 +300,11 @@ def build_hook_stats_report(
                     1
                     for item in exp_hist
                     if isinstance(item, dict) and str(item.get("status") or "").strip().lower() == "done"
+                )
+                expansion_proposals_rolled_back += sum(
+                    1
+                    for item in exp_hist
+                    if isinstance(item, dict) and str(item.get("status") or "").strip().lower() == "rolled_back"
                 )
             exp_queue = board.get("expansion_queue")
             if isinstance(exp_queue, list):
@@ -459,6 +465,7 @@ def build_hook_stats_report(
             "expansion_armed_or_active": expansion_armed_or_active,
             "expansion_done_boards": expansion_done_boards,
             "expansion_proposals_done": expansion_proposals_done,
+            "expansion_proposals_rolled_back": expansion_proposals_rolled_back,
             "expansion_proposals_deferred": expansion_proposals_deferred,
             "redispatches": redispatches,
         },

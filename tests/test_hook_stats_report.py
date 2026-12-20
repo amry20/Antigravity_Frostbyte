@@ -134,6 +134,7 @@ def test_hook_stats_aggregates_routes_gates_expansion_and_condensation(tmp_path:
     assert report["advisories"]["expansion_rounds"] == 2
     assert report["advisories"]["expansion_chars"] == 4500
     assert report["advisories"]["expansion_proposals_done"] == 1
+    assert report["advisories"]["expansion_proposals_rolled_back"] == 0
     assert report["advisories"]["expansion_proposals_deferred"] == 1
     assert report["advisories"]["redispatches"] == 1
 
