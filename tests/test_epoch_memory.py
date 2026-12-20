@@ -394,6 +394,7 @@ def test_dashboard_epoch_memory_endpoints(tmp_path: Path) -> None:
     cfg = Config(data_dir=tmp_path)
     store = ContextStore(cfg.context_db_path)
     store.save_epoch_memory("dash-sess", extract_structured_memory(_real_incident_report()))
+    store.put_slot_fill_cache("h1", "{}", model="gemini-3-flash", prompt_tokens=120, output_tokens=30, latency_ms=250)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_port=0))
     port = server.server_address[1]
@@ -404,11 +405,18 @@ def test_dashboard_epoch_memory_endpoints(tmp_path: Path) -> None:
             data = json.loads(resp.read().decode("utf-8"))
         assert data["ok"] is True
         assert any(s["session_key"] == "dash-sess" for s in data["sessions"])
+        assert data["slot_fill_stats"] == {
+            "entries": 1,
+            "prompt_tokens": 120,
+            "output_tokens": 30,
+            "latency_ms": 250,
+        }
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/epoch-memory?sid=dash-sess") as resp:
             one = json.loads(resp.read().decode("utf-8"))
         assert one["ok"] is True
         assert one["session_key"] == "dash-sess"
+        assert one["slot_fill_stats"]["entries"] == 1
 
         # Round-trip status update: open -> done -> open
         for target_status in ("done", "open"):
@@ -643,5 +651,77 @@ def test_mitm_pipeline_wires_slot_fill_and_fails_open(
     assert r2.rewritten_text is not None
     c2 = json.loads(r2.rewritten_text)["request"]["contents"]
     assert json.dumps(c2[:4], ensure_ascii=False, sort_keys=True) == prefix_1
+
+
+def test_slot_fill_cache_ttl_pruning(tmp_path: Path) -> None:
+    store = ContextStore(tmp_path / "context.db")
+    base_ts = 1_700_000_000.0
+    day = 86400.0
+
+    # Insert old (40 days ago) and recent (5 days ago) entries with auto-prune disabled for explicit check
+    store.put_slot_fill_cache("old-1", "{}", model="gemini-3-flash", prompt_tokens=100, output_tokens=20, latency_ms=200, ttl_sec=0, now=base_ts - 40 * day)
+    store.put_slot_fill_cache("recent-1", "{}", model="gemini-3-flash", prompt_tokens=50, output_tokens=10, latency_ms=100, ttl_sec=0, now=base_ts - 5 * day)
+
+    # Explicit prune removes only the 40-day-old row
+    deleted = store.prune_slot_fill_cache(ttl_sec=30 * day, now=base_ts)
+    assert deleted == 1
+    assert store.get_slot_fill_cache("old-1") is None
+    assert store.get_slot_fill_cache("recent-1") is not None
+
+    # Auto-prune on put removes entries older than 30 days automatically
+    store.put_slot_fill_cache("fresh-1", "{}", model="gemini-3-flash", prompt_tokens=80, output_tokens=15, latency_ms=150, now=base_ts + 26 * day)
+    assert store.get_slot_fill_cache("recent-1") is None  # now 31 days old -> pruned
+    assert store.get_slot_fill_cache("fresh-1") is not None
+    assert store.get_slot_fill_stats()["entries"] == 1
+
+
+def test_call_slot_fill_helper_strips_heavy_wrapper_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import urllib.request
+
+    captured: dict[str, bytes] = {}
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=10.0):
+        captured["data"] = req.data
+        return _FakeResp(json.dumps({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                "usageMetadata": {"promptTokenCount": 55, "candidatesTokenCount": 5},
+            }
+        }).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    huge_wrapper = {
+        "project": "proj-1",
+        "userAgent": "ide",
+        "contents": [{"role": "user", "parts": [{"text": "X" * 200_000}]}],
+        "tools": [{"name": "huge_tool", "description": "Y" * 50_000}],
+        "systemInstruction": {"parts": [{"text": "Z" * 50_000}]},
+    }
+    res = pipe._call_slot_fill_helper(
+        "extract slots",
+        upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        headers={"authorization": "Bearer tok"},
+        wrapper_template=huge_wrapper,
+        model="gemini-3-flash",
+    )
+    sent = json.loads(captured["data"].decode("utf-8"))
+    assert len(captured["data"]) < 2048  # never 300 KB!
+    assert sent["project"] == "proj-1"
+    assert sent["model"] == "gemini-3-flash"
+    assert "contents" not in sent
+    assert "tools" not in sent
+    assert "systemInstruction" not in sent
+    assert res["prompt_tokens"] == 55
+    assert res["output_tokens"] == 5
 
 

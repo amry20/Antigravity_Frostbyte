@@ -1746,15 +1746,16 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             limit = int(raw_lim)
                         except ValueError:
                             limit = 50
+                sf_stats = store.get_slot_fill_stats()
                 if sid:
                     rec = store.load_epoch_memory(sid)
                     if rec is None:
-                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found", "slot_fill_stats": sf_stats})
                         return
-                    self._send_json(HTTPStatus.OK, {"ok": True, **rec})
+                    self._send_json(HTTPStatus.OK, {"ok": True, **rec, "slot_fill_stats": sf_stats})
                     return
                 sessions = store.list_epoch_memories(limit=limit)
-                self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions})
+                self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions, "slot_fill_stats": sf_stats})
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 

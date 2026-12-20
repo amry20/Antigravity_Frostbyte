@@ -352,6 +352,7 @@ class ContextStore:
         prompt_tokens: int = 0,
         output_tokens: int = 0,
         latency_ms: int = 0,
+        ttl_sec: float = 30 * 86400.0,
         now: float | None = None,
     ) -> None:
         th = str(text_hash or "").strip()
@@ -373,6 +374,26 @@ class ContextStore:
                 """,
                 (th, str(model or ""), str(slots_json or ""), int(prompt_tokens), int(output_tokens), int(latency_ms), ts),
             )
+            if ttl_sec > 0:
+                conn.execute(
+                    "DELETE FROM slot_fill_cache WHERE created_at < ?",
+                    (ts - float(ttl_sec),),
+                )
+
+    def prune_slot_fill_cache(
+        self,
+        *,
+        ttl_sec: float = 30 * 86400.0,
+        now: float | None = None,
+    ) -> int:
+        """Delete ``slot_fill_cache`` entries older than ``ttl_sec`` (default 30 days)."""
+        if ttl_sec <= 0:
+            return 0
+        ts = float(now if now is not None else time.time())
+        cutoff = ts - float(ttl_sec)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM slot_fill_cache WHERE created_at < ?", (cutoff,))
+            return int(cur.rowcount or 0)
 
     def get_slot_fill_stats(self) -> dict[str, int]:
         with self._connect() as conn:

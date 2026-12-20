@@ -905,11 +905,13 @@ class MitmPipeline:
             "generationConfig": gen_cfg,
         }
         if wrapper_template is not None:
-            payload = dict(wrapper_template)
+            # Never copy full request fields (contents/tools/systemInstruction) into helper payload.
+            # Keep only lightweight outer CloudCode envelope keys so payload stays small (~2-4 KB).
+            _env_allow = {"project", "userAgent", "requestType", "sessionId"}
+            payload = {k: v for k, v in wrapper_template.items() if k in _env_allow}
             payload["model"] = model
             payload["request"] = inner_req
-            if "requestId" in payload:
-                payload["requestId"] = f"slotfill-{uuid.uuid4()}"
+            payload["requestId"] = f"slotfill-{uuid.uuid4()}"
         else:
             payload = dict(inner_req)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -2490,44 +2492,15 @@ class MitmPipeline:
                     prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
                     prune_kwargs = {}
                 _pre_prune_mem: dict[str, Any] | None = None
+                _pre_prune_slice: list[Any] | None = None
                 if not is_reapply:
-                    from frostbyte.epoch_memory import (
-                        extract_memory_from_contents as _extract_mem,
-                        run_slot_fill_with_cache as _run_slot_fill,
-                    )
+                    from frostbyte.epoch_memory import extract_memory_from_contents as _extract_mem
 
                     _pre_prune_slice = contents[: max(0, prune_cutoff)]
                     _pre_prune_mem = _extract_mem(
                         _pre_prune_slice,
                         expansion_proposals=self._load_expansion_proposals_safe(fb_sid),
                     )
-                    _slot_fill_on = os.environ.get("FROSTBYTE_EPOCH_SLOT_FILL", "1").strip().lower() not in {"0", "false", "no", "off"}
-                    if _slot_fill_on and pretty_url:
-                        _sf_model = self.compact_llm_model or "gemini-3-flash"
-                        _pre_prune_mem, _sf_metrics = _run_slot_fill(
-                            _pre_prune_slice,
-                            _pre_prune_mem,
-                            store=self._get_context_store(),
-                            slot_filler=lambda _p: self._call_slot_fill_helper(
-                                _p,
-                                upstream_url=pretty_url,
-                                headers=req_headers,
-                                wrapper_template=wrapper if isinstance(wrapper, dict) else None,
-                                model=_sf_model,
-                            ),
-                            model=_sf_model,
-                        )
-                        if _sf_metrics["calls"] or _sf_metrics["cache_hits"] or _sf_metrics["errors"]:
-                            self._debug_req(
-                                method,
-                                host,
-                                path,
-                                f"SLOT-FILL model={_sf_model} calls={_sf_metrics['calls']} "
-                                f"hits={_sf_metrics['cache_hits']} err={_sf_metrics['errors']} "
-                                f"acc={_sf_metrics['accepted']} rej={_sf_metrics['rejected']} "
-                                f"pt={_sf_metrics['prompt_tokens']} ot={_sf_metrics['output_tokens']} "
-                                f"ms={_sf_metrics['latency_ms']}",
-                            )
                 if hard_size_triggered and not restart_detected and not is_reapply:
                     # Break-even gate on hard size cap: run on a copy first and commit only
                     # when high-reduction criteria pass.
@@ -2570,6 +2543,57 @@ class MitmPipeline:
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
+                    # Run optional slot-fill ONLY AFTER compaction/break-even gate succeeds,
+                    # and honor failure cooldown so repeated 401/errors never hammer upstream.
+                    if not is_reapply and _pre_prune_slice is not None and _pre_prune_mem is not None:
+                        _slot_fill_on = os.environ.get("FROSTBYTE_EPOCH_SLOT_FILL", "1").strip().lower() not in {"0", "false", "no", "off"}
+                        _sf_backoff_map = getattr(self, "_slot_fill_backoff_until", None)
+                        if _sf_backoff_map is None:
+                            _sf_backoff_map = {}
+                            self._slot_fill_backoff_until = _sf_backoff_map
+                        _sf_scope = str(session_key or fb_sid or host or "default")
+                        _sf_now = time.monotonic()
+                        if _slot_fill_on and pretty_url and _sf_now >= float(_sf_backoff_map.get(_sf_scope, 0.0)):
+                            from frostbyte.epoch_memory import run_slot_fill_with_cache as _run_slot_fill
+
+                            _sf_model = self.compact_llm_model or "gemini-3-flash"
+                            _sf_outer_env = body if isinstance(body, dict) else (wrapper if isinstance(wrapper, dict) else None)
+                            _sf_last_err_code: list[int] = []
+
+                            def _sf_invoke(_p: str) -> dict[str, Any]:
+                                try:
+                                    return self._call_slot_fill_helper(
+                                        _p,
+                                        upstream_url=pretty_url,
+                                        headers=req_headers,
+                                        wrapper_template=_sf_outer_env,
+                                        model=_sf_model,
+                                    )
+                                except urllib.error.HTTPError as _he:
+                                    _sf_last_err_code.append(int(getattr(_he, "code", 0) or 0))
+                                    raise
+
+                            _pre_prune_mem, _sf_metrics = _run_slot_fill(
+                                _pre_prune_slice,
+                                _pre_prune_mem,
+                                store=self._get_context_store(),
+                                slot_filler=_sf_invoke,
+                                model=_sf_model,
+                            )
+                            if _sf_metrics["errors"]:
+                                _cooldown = 900.0 if any(c in (401, 403) for c in _sf_last_err_code) else 300.0
+                                _sf_backoff_map[_sf_scope] = _sf_now + _cooldown
+                            if _sf_metrics["calls"] or _sf_metrics["cache_hits"] or _sf_metrics["errors"]:
+                                self._debug_req(
+                                    method,
+                                    host,
+                                    path,
+                                    f"SLOT-FILL model={_sf_model} calls={_sf_metrics['calls']} "
+                                    f"hits={_sf_metrics['cache_hits']} err={_sf_metrics['errors']} "
+                                    f"acc={_sf_metrics['accepted']} rej={_sf_metrics['rejected']} "
+                                    f"pt={_sf_metrics['prompt_tokens']} ot={_sf_metrics['output_tokens']} "
+                                    f"ms={_sf_metrics['latency_ms']}",
+                                )
                     _pinned_mem_block = str(prune_epoch.get("memory_block") or "") if (is_reapply and prune_epoch is not None) else ""
                     _mem_info = self._apply_epoch_memory_supplement(
                         contents,
