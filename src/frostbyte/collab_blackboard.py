@@ -4193,11 +4193,15 @@ def record_expansion_proposals(
         if stop:
             merged["expansion_state"] = "done"
             merged["expansion_active"] = None
+            merged["expansion_run_active"] = False
+            merged["expansion_completed"] = True
             merged["expansion_report"] = _expansion_build_report(merged, stop)
         elif any(q.get("status") == "approved" for q in queue):
             merged["expansion_state"] = "queued"
         else:
             merged["expansion_state"] = "done"
+            merged["expansion_run_active"] = False
+            merged["expansion_completed"] = True
             merged["expansion_report"] = _expansion_build_report(merged, "queue_empty")
         merged["updated_at"] = time.time()
         merged["updated_at_iso"] = _utc_now_iso()
@@ -4216,6 +4220,8 @@ def pop_next_expansion(session_key: str, *, base_dir: Path | str | None = None) 
         nxt = next((q for q in queue if str(q.get("status") or "") == "approved"), None)
         if nxt is None:
             merged["expansion_state"] = "done"
+            merged["expansion_run_active"] = False
+            merged["expansion_completed"] = True
             merged["expansion_report"] = merged.get("expansion_report") or _expansion_build_report(merged, "queue_empty")
             _write_json_unlocked(bpath, merged)
             return None

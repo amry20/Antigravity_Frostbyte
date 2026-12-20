@@ -283,6 +283,44 @@ class PostCommitExpansionTests(unittest.TestCase):
             self.assertFalse(b3.get("expansion_due"))
             self.assertEqual(b3.get("expansion_state"), "done")
 
+    def test_all_deferred_proposals_set_expansion_completed_and_block_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "all-deferred"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "main task",
+                    "modified_files": ["src/a.py"],
+                    "accept_report": {"accepted": True},
+                    "expansion_state": "reviewing",
+                    "expansion_run_active": True,
+                },
+                base_dir=cdir,
+            )
+            cb.update_blackboard(sid, {"main_task_committed": True, "main_commit_sha": "abc1111"}, base_dir=cdir)
+            payload = {
+                "proposals": [
+                    {
+                        "title": "Too large item",
+                        "why": "spans many files",
+                        "files": ["src/a.py", "src/b.py", "src/c.py"],
+                        "evidence": "src/a.py:1",
+                    }
+                ],
+                "nothing_above_value": False,
+            }
+            b = cb.record_expansion_proposals(sid, payload, base_dir=cdir)
+            self.assertEqual(b.get("expansion_state"), "done")
+            self.assertFalse(b.get("expansion_run_active"))
+            self.assertTrue(b.get("expansion_completed"))
+            # Subsequent commit cannot overwrite main_commit_sha
+            cb.record_main_commit(sid, "xyz9999", base_dir=cdir)
+            b2 = cb.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b2.get("main_commit_sha"), "abc1111")
+            b3 = cb.maybe_arm_expansion(sid, base_dir=cdir)
+            self.assertFalse(b3.get("expansion_due"))
+
 
 class ProposalFilterTests(unittest.TestCase):
     def _board(self, cdir: Path, sid: str) -> None:

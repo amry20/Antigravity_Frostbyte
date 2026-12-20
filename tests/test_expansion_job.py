@@ -72,6 +72,7 @@ def test_expansion_unparseable_reply_is_inconclusive_with_observability(
     collab_dir = _arm_board(tmp_path, "sess-bad")
     monkeypatch.setenv("FROSTBYTE_EXPANSION_ENABLED", "1")
     monkeypatch.setenv("FROSTBYTE_EXPANSION_ATTEMPTS", "3")
+    monkeypatch.setattr(smart_router.time, "sleep", lambda _s: None)
 
     calls: list[str] = []
 
