@@ -290,11 +290,17 @@ def test_cache_prompt_returns_relevant_facts_no_fragments_and_specific_tasks() -
     res = improve_prompt("perbaki masalah cache", cwd=REPO_ROOT, use_helper=False)
     assert res.status == "improved"
     assert "perbaiki masalah cache" in res.slots["tujuan"].lower()
-    # Must contain actual cache facts from MEMORY.md
+    # Must contain actual per-model TTL cache facts from refreshed MEMORY.md
     low = res.improved.lower()
-    assert "270" in low or "ttl" in low
+    assert "helium" in low and "180" in low
+    assert "hydrogen" in low and "1800" in low
+    assert "160000" in low
     assert "prune" in low
     assert "impas" in low or "breakeven" in low
+    # Must NOT present uniform 270s as an active fact inside FAKTA TERBUKTI
+    facts_text = "\n".join(res.slots["konteks"]).lower()
+    assert "idle_sec=270" not in facts_text
+    assert "270s" not in facts_text
     # Must NOT leak wrapped lowercase fragments from constraints
     assert "eksternal. Jangan sentuh" not in res.improved
     assert "perbaikan, nyatakan belum terbukti" not in res.improved
@@ -304,8 +310,54 @@ def test_cache_prompt_returns_relevant_facts_no_fragments_and_specific_tasks() -
     tugas_text = "\n".join(res.slots["tugas"]).lower()
     assert "drop/harga" not in tugas_text
     assert "api/cache-resilience" not in tugas_text
+    assert "270s" not in tugas_text
     # Tasks must be cache-specific (not generic 3-step template)
     assert "cache" in tugas_text and "usage.jsonl" in tugas_text
+
+
+def test_stale_270s_memory_md_is_excluded_and_flagged(tmp_path: Path) -> None:
+    from frostbyte.prompt_improve import improve_prompt as _imp
+
+    repo = tmp_path / "stale_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "MEMORY.md").write_text(
+        "# Memory\n"
+        "## Cache\n"
+        "- Ambang default tetap FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC=270 untuk semua model.\n"
+        "- **Ambang TTL per Model (`36c949e`)**: helium=180s dan hydrogen=1800s.\n",
+        encoding="utf-8",
+    )
+    res = _imp("perbaki masalah cache", cwd=repo, use_helper=False)
+    facts_text = "\n".join(res.slots["konteks"])
+    assert "270" not in facts_text
+    assert "helium=180s" in facts_text
+    assert res.stale_warnings
+    assert "CATATAN KESEGARAN MEMORY.md:" in res.improved
+    assert any("270" in w for w in res.stale_warnings)
+
+
+def test_accept_warns_when_decision_diff_missing_memory_md(tmp_path: Path) -> None:
+    from frostbyte.prompt_improve import check_memory_md_warning
+
+    repo = tmp_path / "acc_repo"
+    (repo / "src" / "frostbyte").mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "MEMORY.md").write_text("# Memory\n- Initial state.\n", encoding="utf-8")
+    (repo / "src" / "frostbyte" / "cache_cfg.py").write_text("DEFAULT_TTL = 270\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    # Modify threshold without touching MEMORY.md -> warning must fire
+    (repo / "src" / "frostbyte" / "cache_cfg.py").write_text("DEFAULT_TTL = 180\n", encoding="utf-8")
+    warn = check_memory_md_warning(repo)
+    assert warn and "MEMORY.md" in warn
+
+    # Once MEMORY.md is also updated -> warning clears
+    (repo / "MEMORY.md").write_text("# Memory\n- Updated DEFAULT_TTL to 180.\n", encoding="utf-8")
+    assert check_memory_md_warning(repo) == ""
 
 
 def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(

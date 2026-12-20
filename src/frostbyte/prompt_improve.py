@@ -35,7 +35,7 @@ PROMPT_IMPROVE_MARKER = "[FROSTBYTE_PROMPT_IMPROVE]"
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
 _FILE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])((?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+(?::\d+)?|"
-    r"[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|json|jsonl|md|toml|yaml|yml|html|css|bat|sh|sql|db)(?::\d+)?)"
+    r"[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|json|jsonl|md|toml|yaml|yml|html|css|bat|sh|sql|db)(?![A-Za-z0-9_])(?::\d+)?)"
 )
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,_]\d+)?%?\b")
 _WORD_RE = re.compile(r"[A-Za-z0-9_/-]{2,}")
@@ -198,6 +198,7 @@ class PromptImproveResult:
     missing_numbers: list[str]
     missing_paths: list[str]
     metrics: dict[str, Any]
+    stale_warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -542,18 +543,71 @@ def collect_prompt_evidence(
     )
 
 
-def _select_relevant_facts(goal: str, evidence: PromptEvidence, *, limit: int = 6) -> list[str]:
-    """Select relevant, complete facts from MEMORY.md and structured epoch memory."""
+_SUPERSEDED_MARKER_RE = re.compile(r"\b(tergantikan|superseded|obsolete|deprecated|basi)\b", re.IGNORECASE)
+_UNIFORM_270_RE = re.compile(r"(?i)(?:idle_sec\s*=\s*270|\bambang\s+(?:default\s+)?(?:tetap\s+)?270\s*s?\b|\b270\s*detik\b)")
+_PER_MODEL_TTL_RE = re.compile(r"(?i)(?:per[- ]model.*ttl|ttl.*per[- ]model|helium\s*=?\s*180|hydrogen\s*=?\s*1800|36c949e)")
+
+
+def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str]]:
+    """Detect superseded or stale MEMORY.md facts relative to newer decisions/commits.
+
+    Returns ``(stale_fact_lines_lower, stale_warnings)`` so stale entries are never
+    injected into ``FAKTA TERBUKTI`` and staleness is always stated explicitly.
+    """
+    stale_lines: set[str] = set()
+    warnings: list[str] = []
+    newer_ctx = "\n".join([
+        evidence.git_log,
+        "\n".join(evidence.epoch_facts),
+        "\n".join(f for f in evidence.memory_facts if not _UNIFORM_270_RE.search(f)),
+    ])
+    has_per_model_ttl = bool(_PER_MODEL_TTL_RE.search(newer_ctx))
+
+    for fact in evidence.memory_facts:
+        low = fact.lower()
+        if _SUPERSEDED_MARKER_RE.search(fact):
+            stale_lines.add(low)
+            warnings.append("Fakta bertanda TERGANTIKAN di MEMORY.md disaring agar tidak masuk sebagai fakta aktif.")
+            continue
+        if has_per_model_ttl and _UNIFORM_270_RE.search(fact):
+            stale_lines.add(low)
+            warnings.append(
+                "Fakta basi ambang TTL seragam 270s di MEMORY.md tidak disisipkan; "
+                "digantikan keputusan TTL per model (helium=180s, hydrogen=1800s, commit 36c949e)."
+            )
+
+    dedup_warn: list[str] = []
+    seen_w: set[str] = set()
+    for w in warnings:
+        if w not in seen_w:
+            seen_w.add(w)
+            dedup_warn.append(w)
+    return stale_lines, dedup_warn
+
+
+def _select_relevant_facts(
+    goal: str,
+    evidence: PromptEvidence,
+    *,
+    limit: int = 6,
+    stale_lines: set[str] | None = None,
+) -> list[str]:
+    """Select relevant, complete, FRESH facts from MEMORY.md and structured epoch memory."""
     if evidence.mode == "no_repo":
         return ["Fakta project: kosong (tidak ada repo terdeteksi)."]
 
+    stale_set = stale_lines if stale_lines is not None else check_memory_freshness(evidence)[0]
     kws = _extract_goal_keywords(goal)
     scored: list[tuple[int, int, str]] = []
     for idx, line in enumerate(evidence.memory_facts):
+        if line.lower() in stale_set:
+            continue
         sc = _score_text_relevance(line, kws)
         if sc > 0:
             scored.append((sc + 1, -idx, line))
     for idx, line in enumerate(evidence.epoch_facts):
+        if _SUPERSEDED_MARKER_RE.search(line):
+            continue
         sc = _score_text_relevance(line, kws)
         if sc > 0:
             scored.append((sc, -idx - 1000, line))
@@ -605,8 +659,8 @@ def _build_specific_tasks(
     if "cache" in kws:
         target_files = ", ".join(matched_paths[:3]) or "mitm_pipeline.py, context_store.py"
         return [
-            "Inspeksi log `usage.jsonl` dan `debug.jsonl` untuk label cache drop, TTL idle (`270s`), dan status pendamping `auth_changed`/`headers_changed`.",
-            f"Periksa alur cache di {target_files} (ambang TTL per model, prune persisten `prune_expired_tool_outputs`/`prune_restart_context`, dan pagar titik impas).",
+            "Inspeksi log `usage.jsonl` dan `debug.jsonl` untuk label cache drop, ambang TTL per model (`helium=180s`, `hydrogen=1800s`), dan status pendamping `auth_changed`/`headers_changed`.",
+            f"Periksa alur cache di {target_files} (ambang TTL per model `36c949e`, batas keras `160000` token, prune persisten `prune_expired_tool_outputs`/`prune_restart_context`, dan pagar titik impas).",
             "Identifikasi akar penyebab cache miss/drop atau penghematan negatif sebelum mengubah kode.",
             f"Terapkan perbaikan minimal untuk: {clean_goal}, lalu verifikasi ulang hit rate dan suite test terkait.",
         ]
@@ -804,7 +858,8 @@ def call_prompt_slot_fill_helper(
 
 def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, Any]:
     clean_goal = _normalize_light_typos(" ".join(original.split()).strip())
-    konteks = _select_relevant_facts(clean_goal, evidence, limit=6)
+    stale_lines, stale_warnings = check_memory_freshness(evidence)
+    konteks = _select_relevant_facts(clean_goal, evidence, limit=6, stale_lines=stale_lines)
 
     batasan = [
         "Prompt asli pengguna menang bila terjadi konflik.",
@@ -835,6 +890,7 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
         "tugas": tugas,
         "bukti_lulus": bukti_lulus,
         "keraguan_typo": detect_ambiguous_typos(original, evidence),
+        "stale_warnings": stale_warnings,
     }
 
 
@@ -944,6 +1000,11 @@ def render_improved_prompt(
     for x in (slots.get("bukti_lulus") or []):
         if str(x).strip():
             lines.append(f"- {str(x).strip()}")
+
+    stale_warnings = [str(x).strip() for x in (slots.get("stale_warnings") or []) if str(x).strip()]
+    if stale_warnings:
+        lines.extend(["", "CATATAN KESEGARAN MEMORY.md:"])
+        lines.extend(f"- {x}" for x in stale_warnings)
 
     typos = [str(x).strip() for x in (slots.get("keraguan_typo") or []) if str(x).strip()]
     if typos:
@@ -1096,6 +1157,45 @@ def improve_prompt(
         missing_numbers=m_num,
         missing_paths=m_path,
         metrics=metrics,
+        stale_warnings=list(slots.get("stale_warnings") or []),
+    )
+
+
+_DECISION_DIFF_RE = re.compile(
+    r"(?im)^[+-][^+-].*(?<![a-z0-9])("
+    r"ttl|threshold|default_|frostbyte_|hard_size|160000|180\.0|1800\.0|"
+    r"backoff|cooldown|architecture|model_cache_ttl|compact_llm_model|prompt_improve|slot_fill"
+    r")(?![a-z0-9])"
+)
+
+
+def check_memory_md_warning(repo_dir: Path) -> str:
+    """Return a non-blocking warning if git diff alters decisions/thresholds without MEMORY.md."""
+    if not repo_dir.exists() or not (repo_dir / "MEMORY.md").exists():
+        return ""
+    names_raw = _run_git(repo_dir, ["diff", "--name-only", "HEAD"])
+    if not names_raw:
+        names_raw = "\n".join(filter(None, [
+            _run_git(repo_dir, ["diff", "--name-only"]),
+            _run_git(repo_dir, ["diff", "--cached", "--name-only"]),
+        ]))
+    changed = [line.strip().replace("\\", "/") for line in names_raw.splitlines() if line.strip()]
+    if not changed:
+        return ""
+    if any(p.lower() == "memory.md" for p in changed):
+        return ""
+    code_changed = [p for p in changed if p.startswith("src/frostbyte/")]
+    if not code_changed:
+        return ""
+    diff_txt = _run_git(repo_dir, ["diff", "-U0", "HEAD", "--", *code_changed[:12]])
+    if not diff_txt:
+        diff_txt = _run_git(repo_dir, ["diff", "-U0", "--", *code_changed[:12]])
+    m = _DECISION_DIFF_RE.search(diff_txt)
+    if not m:
+        return ""
+    return (
+        f"Diff menyentuh keputusan/ambang (`{m.group(1)}`) di {', '.join(code_changed[:3])}, "
+        "tetapi MEMORY.md belum ikut diperbarui. Segarkan MEMORY.md sebelum commit."
     )
 
 

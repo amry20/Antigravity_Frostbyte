@@ -1292,10 +1292,18 @@ def main(argv: list[str] | None = None) -> int:
             tests_ok = int(exit_code) == 0
             _check("tests_pass", tests_ok, f"exit={exit_code} tail={str(output or '')[-160:]}")
         accepted = all(c["ok"] for c in checks)
+        warnings: list[str] = []
+        if repo_path is not None:
+            from .prompt_improve import check_memory_md_warning
+
+            mem_warn = check_memory_md_warning(repo_path)
+            if mem_warn:
+                warnings.append(mem_warn)
         report = {
             "sid": args.sid,
             "accepted": accepted,
             "checks": checks,
+            "warnings": warnings,
             "tests_cmd": tests_cmd,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
@@ -1313,6 +1321,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(f"accept: {'PASS' if accepted else 'FAIL'}\n")
             for c in checks:
                 sys.stdout.write(f"  [{'ok' if c['ok'] else 'FAIL'}] {c['name']} {c['detail']}\n")
+            for w in warnings:
+                sys.stdout.write(f"  [warn] memory_md_stale {w}\n")
         return 0 if accepted else 1
 
     if args.subcommand == "verify":
