@@ -681,28 +681,37 @@ def test_call_slot_fill_helper_strips_heavy_wrapper_fields(
     import io
     import urllib.request
 
-    captured: dict[str, bytes] = {}
+    captured: dict[str, object] = {}
 
     class _FakeResp(io.BytesIO):
+        status = 200
+
         def __enter__(self):
             return self
         def __exit__(self, *args):
             return False
 
-    def _fake_urlopen(req, timeout=10.0):
-        captured["data"] = req.data
-        return _FakeResp(json.dumps({
-            "response": {
-                "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
-                "usageMetadata": {"promptTokenCount": 55, "candidatesTokenCount": 5},
-            }
-        }).encode("utf-8"))
+    class _FakeOpener:
+        def open(self, req, timeout=10.0):
+            captured["data"] = req.data
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            return _FakeResp(json.dumps({
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                    "usageMetadata": {"promptTokenCount": 55, "candidatesTokenCount": 5},
+                }
+            }).encode("utf-8"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    def _fake_build_opener(*handlers):
+        captured["handlers"] = handlers
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fake_build_opener)
     pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
     huge_wrapper = {
         "project": "proj-1",
         "userAgent": "ide",
+        "requestType": "agent",
         "contents": [{"role": "user", "parts": [{"text": "X" * 200_000}]}],
         "tools": [{"name": "huge_tool", "description": "Y" * 50_000}],
         "systemInstruction": {"parts": [{"text": "Z" * 50_000}]},
@@ -710,18 +719,78 @@ def test_call_slot_fill_helper_strips_heavy_wrapper_fields(
     res = pipe._call_slot_fill_helper(
         "extract slots",
         upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-        headers={"authorization": "Bearer tok"},
+        headers={
+            "authorization": "Bearer dummy",
+            "x-client-metadata": "kept-value",
+            "content-length": "999999",
+            "host": "daily-cloudcode-pa.googleapis.com",
+            "accept-encoding": "gzip",
+            "connection": "keep-alive",
+        },
         wrapper_template=huge_wrapper,
         model="gemini-3-flash",
     )
-    sent = json.loads(captured["data"].decode("utf-8"))
-    assert len(captured["data"]) < 2048  # never 300 KB!
+    # 1. Must bypass local MITM proxy env vars via ProxyHandler({})
+    handlers = captured["handlers"]
+    assert any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in handlers)
+    # 2. Must use exclude-list headers matching working helpers (drop hop-by-hop, keep metadata)
+    hdrs = captured["headers"]
+    assert hdrs.get("x-client-metadata") == "kept-value"
+    assert "content-length" not in hdrs
+    assert "accept-encoding" not in hdrs
+    assert "connection" not in hdrs
+    assert hdrs.get("content-type") == "application/json"
+    # 3. Payload must remain < 2 KB with only lightweight envelope keys
+    raw_data = captured["data"]
+    assert isinstance(raw_data, bytes)
+    sent = json.loads(raw_data.decode("utf-8"))
+    assert len(raw_data) < 2048  # never 300 KB!
     assert sent["project"] == "proj-1"
+    assert sent["requestType"] == "agent"
     assert sent["model"] == "gemini-3-flash"
     assert "contents" not in sent
     assert "tools" not in sent
     assert "systemInstruction" not in sent
     assert res["prompt_tokens"] == 55
     assert res["output_tokens"] == 5
+    # 4. Usage record must be written with is_helper=True and turn_kind="slot_fill"
+    usage_lines = (tmp_path / "mitm" / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(usage_lines) == 1
+    rec = json.loads(usage_lines[0])
+    assert rec["is_helper"] is True
+    assert rec["turn_kind"] == "slot_fill"
+    assert rec["status_code"] == 200
+    assert rec["prompt_tokens"] == 55
+    assert rec["req_bytes"] == len(raw_data)
+
+
+def test_call_slot_fill_helper_records_401_status_and_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+
+    class _FailOpener:
+        def open(self, req, timeout=10.0):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", None, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: _FailOpener())
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    with pytest.raises(urllib.error.HTTPError):
+        pipe._call_slot_fill_helper(
+            "extract slots",
+            upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+            headers={"authorization": "Bearer dummy"},
+            wrapper_template={"project": "proj-1"},
+            model="gemini-3-flash",
+        )
+    usage_lines = (tmp_path / "mitm" / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(usage_lines) == 1
+    rec = json.loads(usage_lines[0])
+    assert rec["is_helper"] is True
+    assert rec["turn_kind"] == "slot_fill"
+    assert rec["status_code"] == 401
+
 
 

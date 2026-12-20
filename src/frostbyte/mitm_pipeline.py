@@ -918,13 +918,58 @@ class MitmPipeline:
         req_hdrs = {
             k: v
             for k, v in headers.items()
-            if k.lower() in {"authorization", "content-type", "user-agent", "x-goog-api-key"}
+            if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
         }
         req_hdrs["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=req_hdrs, method="POST")
+        # Bypass local MITM proxy env vars just like _call_llm_compact / _call_model_reply_condense /
+        # _call_tool_desc_condense so helper calls never loop back through this proxy.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        parsed_url = urllib.parse.urlparse(url)
         t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            resp_bytes = resp.read()
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                resp_bytes = resp.read()
+                status_code = int(getattr(resp, "status", 200) or 200)
+        except urllib.error.HTTPError as he:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            self._record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": int(getattr(he, "code", 0) or 0),
+                "elapsed_ms": elapsed_ms,
+                "messages": 1,
+                "turn_kind": "slot_fill",
+                "budget_shaped": False,
+                "shaping_reason": "",
+                "thinking_budget_req": None,
+                "thinking_level_req": (gen_cfg.get("thinkingConfig") or {}).get("thinkingLevel") if isinstance(gen_cfg.get("thinkingConfig"), dict) else None,
+                "max_output_tokens_req": gen_cfg["maxOutputTokens"],
+                "mitm_rewritten": False,
+                "compacted": False,
+                "compact_boundary": 0,
+                "stripped_count": 0,
+                "stripped_chars": 0,
+                "thought_signature_chars": 0,
+                "thought_signature_count": 0,
+                "context_config_hash": "",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "candidates_tokens": 0,
+                "thoughts_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "finish_reason": "",
+                "has_function_call": False,
+                "has_thought_parts": False,
+                "response_bytes": 0,
+                "req_bytes": len(data),
+            })
+            raise
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         raw_resp = json.loads(resp_bytes.decode("utf-8"))
         resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
@@ -936,10 +981,49 @@ class MitmPipeline:
             if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
         ).strip()
         um = resp_obj.get("usageMetadata") if isinstance(resp_obj.get("usageMetadata"), dict) else {}
+        p_tok = int(um.get("promptTokenCount") or 0)
+        o_tok = int(um.get("candidatesTokenCount") or 0)
+        th_tok = int(um.get("thoughtsTokenCount") or 0)
+        self._record_usage({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": parsed_url.netloc,
+            "path": parsed_url.path,
+            "model": str(resp_obj.get("modelVersion") or model),
+            "is_helper": True,
+            "is_checkpoint": False,
+            "status_code": status_code,
+            "elapsed_ms": elapsed_ms,
+            "messages": 1,
+            "turn_kind": "slot_fill",
+            "budget_shaped": False,
+            "shaping_reason": "",
+            "thinking_budget_req": None,
+            "thinking_level_req": (gen_cfg.get("thinkingConfig") or {}).get("thinkingLevel") if isinstance(gen_cfg.get("thinkingConfig"), dict) else None,
+            "max_output_tokens_req": gen_cfg["maxOutputTokens"],
+            "mitm_rewritten": False,
+            "compacted": False,
+            "compact_boundary": 0,
+            "stripped_count": 0,
+            "stripped_chars": 0,
+            "thought_signature_chars": 0,
+            "thought_signature_count": 0,
+            "context_config_hash": "",
+            "prompt_tokens": p_tok,
+            "cached_tokens": int(um.get("cachedContentTokenCount") or 0),
+            "candidates_tokens": o_tok,
+            "thoughts_tokens": th_tok,
+            "output_tokens": o_tok + th_tok,
+            "total_tokens": int(um.get("totalTokenCount") or (p_tok + o_tok + th_tok)),
+            "finish_reason": str((cands[0].get("finishReason") or "") if cands else ""),
+            "has_function_call": False,
+            "has_thought_parts": False,
+            "response_bytes": len(resp_bytes),
+            "req_bytes": len(data),
+        })
         return {
             "text": text,
-            "prompt_tokens": int(um.get("promptTokenCount") or 0),
-            "output_tokens": int(um.get("candidatesTokenCount") or 0),
+            "prompt_tokens": p_tok,
+            "output_tokens": o_tok,
             "latency_ms": elapsed_ms,
         }
 
@@ -2559,6 +2643,7 @@ class MitmPipeline:
                             _sf_model = self.compact_llm_model or "gemini-3-flash"
                             _sf_outer_env = body if isinstance(body, dict) else (wrapper if isinstance(wrapper, dict) else None)
                             _sf_last_err_code: list[int] = []
+                            _sf_last_err_info: list[str] = []
 
                             def _sf_invoke(_p: str) -> dict[str, Any]:
                                 try:
@@ -2570,7 +2655,12 @@ class MitmPipeline:
                                         model=_sf_model,
                                     )
                                 except urllib.error.HTTPError as _he:
-                                    _sf_last_err_code.append(int(getattr(_he, "code", 0) or 0))
+                                    _code = int(getattr(_he, "code", 0) or 0)
+                                    _sf_last_err_code.append(_code)
+                                    _sf_last_err_info.append(f"HTTP:{_code}")
+                                    raise
+                                except Exception as _exc:
+                                    _sf_last_err_info.append(type(_exc).__name__)
                                     raise
 
                             _pre_prune_mem, _sf_metrics = _run_slot_fill(
@@ -2584,6 +2674,7 @@ class MitmPipeline:
                                 _cooldown = 900.0 if any(c in (401, 403) for c in _sf_last_err_code) else 300.0
                                 _sf_backoff_map[_sf_scope] = _sf_now + _cooldown
                             if _sf_metrics["calls"] or _sf_metrics["cache_hits"] or _sf_metrics["errors"]:
+                                _err_tag = f" err_info={','.join(_sf_last_err_info[:2])}" if _sf_last_err_info else ""
                                 self._debug_req(
                                     method,
                                     host,
@@ -2592,7 +2683,7 @@ class MitmPipeline:
                                     f"hits={_sf_metrics['cache_hits']} err={_sf_metrics['errors']} "
                                     f"acc={_sf_metrics['accepted']} rej={_sf_metrics['rejected']} "
                                     f"pt={_sf_metrics['prompt_tokens']} ot={_sf_metrics['output_tokens']} "
-                                    f"ms={_sf_metrics['latency_ms']}",
+                                    f"ms={_sf_metrics['latency_ms']}{_err_tag}",
                                 )
                     _pinned_mem_block = str(prune_epoch.get("memory_block") or "") if (is_reapply and prune_epoch is not None) else ""
                     _mem_info = self._apply_epoch_memory_supplement(
