@@ -4023,12 +4023,16 @@ def advance_active_expansion_if_built(session_key: str, *, base_dir: Path | str 
         # Advance: queue the next approved item if budget allows, else finish with a report.
         if _expansion_stop_reason(merged):
             merged["expansion_state"] = "done"
+            merged["expansion_run_active"] = False
+            merged["expansion_completed"] = True
             merged["expansion_report"] = _expansion_build_report(merged, _expansion_stop_reason(merged))
         elif any(str(q.get("status") or "") == "approved" for q in (merged.get("expansion_queue") or [])):
             merged["expansion_state"] = "queued"
             merged["expansion_due"] = True
         else:
             merged["expansion_state"] = "done"
+            merged["expansion_run_active"] = False
+            merged["expansion_completed"] = True
             merged["expansion_report"] = _expansion_build_report(merged, "queue_empty")
         merged["updated_at"] = time.time()
         merged["updated_at_iso"] = _utc_now_iso()
@@ -4045,6 +4049,8 @@ def finalize_expansion(session_key: str, reason: str, *, base_dir: Path | str | 
         merged["expansion_state"] = "done"
         merged["expansion_due"] = False
         merged["expansion_active"] = None
+        merged["expansion_run_active"] = False
+        merged["expansion_completed"] = True
         merged["expansion_report"] = _expansion_build_report(merged, reason)
         merged["updated_at"] = time.time()
         merged["updated_at_iso"] = _utc_now_iso()

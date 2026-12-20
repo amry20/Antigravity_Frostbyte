@@ -222,6 +222,67 @@ class PostCommitExpansionTests(unittest.TestCase):
             b2 = cb.load_blackboard(sid)
             self.assertEqual(b2.get("main_commit_sha"), "abc1234")
 
+    def test_completed_expansion_sets_flags_and_blocks_rearm_and_sha_overwrite(self) -> None:
+        import os
+        from unittest.mock import patch
+        from frostbyte import runner
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"FROSTBYTE_COLLAB_DIR": td}, clear=False
+        ):
+            os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+            os.environ.pop("FROSTBYTE_EXPANSION_ENABLED", None)
+            sid = "fresh-done-e2e"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "main task",
+                    "modified_files": ["src/frostbyte/runner.py"],
+                    "accept_report": {"accepted": True},
+                    "expansion_state": "idle",
+                },
+            )
+            # 1. Main commit arms expansion from idle
+            runner._record_main_commit_if_succeeded(
+                sid,
+                'git commit -m "feat: main"',
+                0,
+                "[master 111aaaa] feat: main\n 1 file changed, 1 insertion(+)\n",
+            )
+            b1 = cb.load_blackboard(sid)
+            self.assertEqual(b1.get("expansion_state"), "armed")
+            self.assertEqual(b1.get("main_commit_sha"), "111aaaa")
+
+            # 2. One idea becomes active and runs
+            cb.update_blackboard(
+                sid,
+                {
+                    "expansion_state": "active",
+                    "expansion_due": False,
+                    "expansion_run_active": True,
+                    "expansion_active": {"title": "Idea A", "why": "w", "files": ["src/frostbyte/idea_a.py"]},
+                    "expansion_queue": [],
+                    "modified_files": ["src/frostbyte/runner.py", "src/frostbyte/idea_a.py"],
+                },
+            )
+            # 3. Expansion finishes cleanly -> marks expansion_completed=True, clears expansion_run_active
+            b2 = cb.advance_active_expansion_if_built(sid)
+            self.assertEqual(b2.get("expansion_state"), "done")
+            self.assertFalse(b2.get("expansion_run_active"))
+            self.assertTrue(b2.get("expansion_completed"))
+
+            # 4. Subsequent commit and maybe_arm_expansion cannot overwrite SHA or re-arm
+            runner._record_main_commit_if_succeeded(
+                sid,
+                'git commit -m "feat: idea A"',
+                0,
+                "[master 222bbbb] feat: idea A\n 1 file changed, 1 insertion(+)\n",
+            )
+            b3 = cb.maybe_arm_expansion(sid)
+            self.assertEqual(b3.get("main_commit_sha"), "111aaaa")
+            self.assertFalse(b3.get("expansion_due"))
+            self.assertEqual(b3.get("expansion_state"), "done")
+
 
 class ProposalFilterTests(unittest.TestCase):
     def _board(self, cdir: Path, sid: str) -> None:
