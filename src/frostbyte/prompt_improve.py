@@ -379,30 +379,95 @@ def _extract_goal_keywords(goal: str) -> set[str]:
     return kws
 
 
-def _is_complete_line(text: str) -> bool:
-    """Reject mid-sentence wrapped fragments so broken text never leaks into output."""
+def _incomplete_reason(text: str) -> str:
+    """Return compact metadata reason if a line looks like an incomplete fragment, else ''."""
     s = " ".join(str(text or "").split()).strip()
     if len(s) < 16:
-        return False
-    # Wrapped fragments from multi-line prompts start with lowercase words (e.g. "perbaikan, nyatakan...")
+        return "too_short"
     if s[0].islower():
-        return False
+        return "starts_lowercase"
     if s.endswith((":", "/", ",", "-", ";", "...")):
-        return False
-    # Reject hook/system-injected lines and truncated wrapped fragments without terminal punctuation
+        return "trailing_punct"
     if s.startswith("[FrostByte Tool Policy]"):
-        return False
+        return "hook_policy"
     if not s.endswith((".", "!", "?", ")", "`", "]")):
-        return False
+        return "no_terminal_punct"
     if re.match(r"^[a-z][a-z0-9_-]{2,}\.\s+[A-Z]", s):
-        return False
+        return "mid_sentence_wrap"
     if re.match(r"^(?:dan|atau|dengan|untuk|pada|yang|serta|karena|bila|jika|sebelum|sesudah|melalui)\b", s, re.IGNORECASE):
-        return False
+        return "starts_conjunction"
     if re.search(r"/\s*$", s):
-        return False
+        return "trailing_slash"
     if s.count("`") % 2 != 0:
-        return False
-    return True
+        return "unbalanced_backticks"
+    return ""
+
+
+def _is_complete_line(text: str) -> bool:
+    """Reject mid-sentence wrapped fragments so broken text never leaks into output."""
+    return not _incomplete_reason(text)
+
+
+def _format_ungrounded_reason(rep: Any) -> str:
+    if isinstance(rep, dict):
+        keys = [str(k) for k, v in sorted(rep.items()) if v]
+        return "ungrounded:" + (",".join(keys[:3]) if keys else "mismatch")
+    if isinstance(rep, list) and rep:
+        return "ungrounded:" + ",".join(str(x) for x in rep[:3])
+    return "ungrounded"
+
+
+def summarize_rejection_meta(rejected_items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Return non-sensitive ``[{field, reason}]`` metadata for rejected validator items."""
+    out: list[dict[str, str]] = []
+    for item in (rejected_items or []):
+        if not isinstance(item, dict):
+            continue
+        field_name = str(item.get("field") or "unknown").strip()[:32]
+        reason = str(item.get("reason") or "").strip()
+        if not reason:
+            raw_u = item.get("ungrounded")
+            reason = _format_ungrounded_reason(raw_u) if raw_u is not None else "rejected"
+        out.append({"field": field_name, "reason": reason[:80]})
+    return out
+
+
+def append_prompt_improve_log(log_path: Path, record: dict[str, Any], *, max_bytes: int = 2_000_000) -> None:
+    """Append a bounded JSONL entry for the Composer history/log viewer (never logs secrets)."""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size >= max_bytes:
+            backup = log_path.with_suffix(".jsonl.1")
+            if backup.exists():
+                backup.unlink(missing_ok=True)
+            log_path.replace(backup)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def load_prompt_improve_log(log_path: Path, *, limit: int = 30) -> list[dict[str, Any]]:
+    """Read most-recent-first entries from ``prompt_improve_log.jsonl``."""
+    if not log_path.exists():
+        return []
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+        if len(out) >= max(1, min(limit, 100)):
+            break
+    return out
 
 
 def _score_text_relevance(text: str, keywords: set[str]) -> int:
@@ -1002,7 +1067,12 @@ def validate_and_merge_slots(
             stats["accepted"] += 1
         else:
             stats["rejected"] += 1
-            stats["rejected_items"].append({"field": "tujuan", "item": cand_goal[:160], "ungrounded": rep})
+            stats["rejected_items"].append({
+                "field": "tujuan",
+                "item": cand_goal[:160],
+                "reason": _format_ungrounded_reason(rep),
+                "ungrounded": rep,
+            })
 
     for field_name in ("konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo"):
         items = parsed.get(field_name)
@@ -1017,14 +1087,25 @@ def validate_and_merge_slots(
             if not it:
                 continue
             if field_name != "keraguan_typo":
-                if not _is_complete_line(it):
+                inc_reason = _incomplete_reason(it)
+                if inc_reason:
                     stats["rejected"] += 1
-                    stats["rejected_items"].append({"field": field_name, "item": it[:160], "ungrounded": ["incomplete_fragment"]})
+                    stats["rejected_items"].append({
+                        "field": field_name,
+                        "item": it[:160],
+                        "reason": f"incomplete:{inc_reason}",
+                        "ungrounded": ["incomplete_fragment"],
+                    })
                     continue
                 ok, rep = verify_summary_grounding(it, source_text)
                 if not ok:
                     stats["rejected"] += 1
-                    stats["rejected_items"].append({"field": field_name, "item": it[:160], "ungrounded": rep})
+                    stats["rejected_items"].append({
+                        "field": field_name,
+                        "item": it[:160],
+                        "reason": _format_ungrounded_reason(rep),
+                        "ungrounded": rep,
+                    })
                     continue
             else:
                 if not it.startswith("[RAGU]"):

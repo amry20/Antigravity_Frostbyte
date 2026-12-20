@@ -264,14 +264,64 @@ def test_dashboard_prompt_improve_endpoint_and_composer_tab(tmp_path: Path) -> N
         assert data["status"] == "improved"
         assert data["missing_negations"] == []
 
-        # Composer tab must exist in dashboard HTML
+        # Composer tab & history/log viewer must exist in dashboard HTML
         html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
         assert 'data-tab="composer"' in html
         assert 'id="sec-composer"' in html
         assert "runPromptImprove" in html
+        assert 'id="composer-log-list"' in html
+        assert 'id="composer-log-detail"' in html
+        assert "loadPromptImproveLog" in html
+        assert "selectPromptImproveLog" in html
+
+        # GET /api/prompt-improve/log must return the entry just created
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/prompt-improve/log?limit=10", timeout=10) as resp:
+            log_data = json.loads(resp.read().decode("utf-8"))
+        assert log_data["ok"] is True
+        assert len(log_data["items"]) >= 1
+        assert log_data["items"][0]["mode"] == "composer"
+        assert "improved" in log_data["items"][0]
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_rejection_meta_logs_reason_without_sensitive_item_text() -> None:
+    from frostbyte.prompt_improve import summarize_rejection_meta
+
+    def _helper_with_incomplete_and_ungrounded(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Perbaiki masalah boros token",
+                "konteks": [],
+                "batasan": [],
+                "tugas": [
+                    "Cek penggunaan token di usage.jsonl tanpa titik",
+                    "Buka file rahasia_internal_xyz.py dengan 999999 token.",
+                ],
+                "bukti_lulus": [],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 100,
+            "output_tokens": 40,
+            "latency_ms": 110,
+        }
+
+    res = improve_prompt(
+        "Perbaiki masalah boros token",
+        cwd=REPO_ROOT,
+        slot_filler=_helper_with_incomplete_and_ungrounded,
+        use_helper=True,
+    )
+    meta = summarize_rejection_meta(res.rejected_items)
+    assert len(meta) == 2
+    reasons = [m["reason"] for m in meta]
+    assert any(r.startswith("incomplete:no_terminal_punct") for r in reasons)
+    assert any(r.startswith("ungrounded:") for r in reasons)
+    # Metadata summary must never contain raw rejected item content
+    meta_dump = json.dumps(meta)
+    assert "rahasia_internal_xyz.py" not in meta_dump
+    assert "999999" not in meta_dump
 
 
 def test_mitm_prompt_improve_uses_flash_lite_and_backoff_on_401(

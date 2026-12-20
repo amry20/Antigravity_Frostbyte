@@ -1033,13 +1033,44 @@ class MitmPipeline:
 
         m = res.metrics or {}
         err_tag = f" err_info={','.join(err_info[:2])}" if err_info else ""
+        from frostbyte.prompt_improve import append_prompt_improve_log, summarize_rejection_meta
+
+        rej_meta = summarize_rejection_meta(res.rejected_items)
+        rej_meta_tag = (
+            " rej_meta=" + ",".join(f"{r['field']}:{r['reason']}" for r in rej_meta[:6])
+            if rej_meta
+            else ""
+        )
         self._debug_req(
             method,
             host,
             path,
             f"PROMPT-IMPROVE mode={mode} status={res.status} model={pi_model} "
             f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
-            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{err_tag}",
+            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{rej_meta_tag}{err_tag}",
+        )
+        append_prompt_improve_log(
+            self._mitm_dir / "prompt_improve_log.jsonl",
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "mode": mode,
+                "status": res.status,
+                "action": res.action,
+                "evidence_mode": res.evidence_mode,
+                "model": pi_model,
+                "helper_used": bool(res.helper_used),
+                "prompt_tokens": int(m.get("prompt_tokens") or 0),
+                "output_tokens": int(m.get("output_tokens") or 0),
+                "latency_ms": int(m.get("latency_ms") or 0),
+                "accepted": int(m.get("accepted") or 0),
+                "rejected": int(m.get("rejected") or 0),
+                "rejected_meta": rej_meta,
+                "err_info": list(err_info[:2]),
+                "original": res.original,
+                "improved": res.improved,
+                "typo_warnings": list(res.typo_warnings or []),
+                "stale_warnings": list(res.stale_warnings or []),
+            },
         )
         # Fail-open on helper error: leave original prompt untouched and enforce backoff
         if res.status == "fallback":

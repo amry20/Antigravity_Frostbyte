@@ -2047,6 +2047,21 @@
         <textarea id="composer-output" rows="16" class="mono" style="width:100%;resize:vertical;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Hasil improvement akan muncul di sini dan bisa diedit sebelum disalin."></textarea>
       </div>
     </article>
+    <article class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Riwayat &amp; Log Prompt Improvement</h2>
+          <span id="composer-log-meta" class="panel-meta">Memuat...</span>
+        </div>
+        <button id="btn-composer-log-refresh" type="button" class="btn" onclick="loadPromptImproveLog()">Refresh</button>
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(280px,1fr) minmax(320px,1.4fr);gap:12px;padding:12px;">
+        <div id="composer-log-list" style="max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:6px;">
+          <div class="panel-meta">Belum ada riwayat prompt improvement.</div>
+        </div>
+        <div id="composer-log-detail" class="mono" style="max-height:360px;overflow:auto;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);white-space:pre-wrap;font-size:12px;">Pilih salah satu item di kiri untuk melihat detail hasil improvement &amp; alasan penolakan validator.</div>
+      </div>
+    </article>
   </section>
 
   <!-- Config Tab Section -->
@@ -2643,6 +2658,7 @@ function setTab(tab, el) {
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
     if (secComposer) secComposer.classList.remove('is-hidden');
+    loadPromptImproveLog();
   } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -2704,13 +2720,73 @@ async function runPromptImprove() {
     const notes = [];
     if (data.typo_warnings && data.typo_warnings.length) notes.push(...data.typo_warnings);
     if (data.rejected_items && data.rejected_items.length) {
-      notes.push(`Ditolak gate (${data.rejected_items.length}): ` + data.rejected_items.map(r => r.item).join(' | '));
+      notes.push(`Ditolak gate (${data.rejected_items.length}): ` + data.rejected_items.map(r => `${r.field}:${r.reason || 'rejected'}`).join(', '));
     }
     if (warn) warn.textContent = notes.join('\n');
+    loadPromptImproveLog();
   } catch (err) {
     out.value = inp.value;
     if (st) st.textContent = 'Fallback (error jaringan)';
   }
+}
+
+let _composerLogItems = [];
+
+async function loadPromptImproveLog() {
+  const listEl = document.getElementById('composer-log-list');
+  const metaEl = document.getElementById('composer-log-meta');
+  if (!listEl) return;
+  try {
+    const resp = await fetch('/api/prompt-improve/log?limit=30');
+    const data = await resp.json();
+    if (!data.ok) {
+      if (metaEl) metaEl.textContent = 'Gagal memuat log';
+      return;
+    }
+    _composerLogItems = Array.isArray(data.items) ? data.items : [];
+    if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
+    if (!_composerLogItems.length) {
+      listEl.innerHTML = '<div class="panel-meta">Belum ada riwayat prompt improvement.</div>';
+      return;
+    }
+    listEl.innerHTML = _composerLogItems.map((it, idx) => {
+      const ts = String(it.ts || '').replace('T', ' ').replace('Z', '');
+      const orig = String(it.original || '').replace(/</g, '&lt;').replace(/>/g, '&gt;').slice(0, 72);
+      const rejMeta = Array.isArray(it.rejected_meta) ? it.rejected_meta.map(r => `${r.field}:${r.reason}`).join(', ') : '';
+      return `<button type="button" class="btn" style="text-align:left;display:flex;flex-direction:column;gap:2px;padding:8px;" onclick="selectPromptImproveLog(${idx})">` +
+        `<span style="font-size:11px;opacity:.8;">${ts} · ${it.mode || '-'} · ${it.status || '-'} · ${it.model || '-'}</span>` +
+        `<span class="mono" style="font-size:12px;">${orig || '(kosong)'}</span>` +
+        `<span style="font-size:11px;opacity:.85;">pt=${it.prompt_tokens || 0} ot=${it.output_tokens || 0} ms=${it.latency_ms || 0} · acc=${it.accepted || 0} rej=${it.rejected || 0}${rejMeta ? ' · ' + rejMeta : ''}</span>` +
+        `</button>`;
+    }).join('');
+  } catch (e) {
+    if (metaEl) metaEl.textContent = 'Error memuat log';
+  }
+}
+
+function selectPromptImproveLog(idx) {
+  const detEl = document.getElementById('composer-log-detail');
+  if (!detEl) return;
+  const it = _composerLogItems[idx];
+  if (!it) return;
+  const lines = [
+    `TS: ${it.ts || '-'} | mode=${it.mode || '-'} | status=${it.status || '-'} | model=${it.model || '-'}`,
+    `TOKENS: pt=${it.prompt_tokens || 0} ot=${it.output_tokens || 0} | ms=${it.latency_ms || 0} | acc=${it.accepted || 0} rej=${it.rejected || 0}`,
+  ];
+  if (Array.isArray(it.rejected_meta) && it.rejected_meta.length) {
+    lines.push('REJECTED META (tanpa konten sensitif): ' + it.rejected_meta.map(r => `${r.field}:${r.reason}`).join(', '));
+  }
+  if (Array.isArray(it.err_info) && it.err_info.length) {
+    lines.push('ERR INFO: ' + it.err_info.join(', '));
+  }
+  if (Array.isArray(it.typo_warnings) && it.typo_warnings.length) {
+    lines.push('TYPO WARNINGS: ' + it.typo_warnings.join(' | '));
+  }
+  if (Array.isArray(it.stale_warnings) && it.stale_warnings.length) {
+    lines.push('STALE WARNINGS: ' + it.stale_warnings.join(' | '));
+  }
+  lines.push('', '=== PROMPT ASLI ===', String(it.original || ''), '', '=== HASIL IMPROVEMENT ===', String(it.improved || ''));
+  detEl.textContent = lines.join('\n');
 }
 
 async function copyImprovedPrompt() {

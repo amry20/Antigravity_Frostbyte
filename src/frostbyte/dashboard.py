@@ -1730,6 +1730,22 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 rep = build_cache_resilience_report(m_dir / "usage.jsonl", max_days=days)
                 self._send_json(HTTPStatus.OK, rep)
                 return
+            if path == "/api/prompt-improve/log":
+                from urllib.parse import parse_qs
+                from .prompt_improve import load_prompt_improve_log
+
+                limit = 30
+                if "?" in self.path:
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    raw_lim = (qs.get("limit") or [""])[0].strip()
+                    if raw_lim:
+                        try:
+                            limit = int(raw_lim)
+                        except ValueError:
+                            limit = 30
+                items = load_prompt_improve_log(Path(m_dir) / "prompt_improve_log.jsonl", limit=limit)
+                self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+                return
             if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
                 from .context_store import ContextStore
@@ -1805,7 +1821,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 self._send_json(HTTPStatus.OK, {"ok": True, **updated})
                 return
             if path == "/api/prompt-improve":
-                from .prompt_improve import improve_prompt
+                from .prompt_improve import append_prompt_improve_log, improve_prompt, summarize_rejection_meta
 
                 body = self._read_json_body(max_bytes=32768)
                 if body is None:
@@ -1821,7 +1837,33 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     sid=sid_val,
                     use_helper=use_helper,
                 )
-                self._send_json(HTTPStatus.OK, {"ok": True, **res.to_dict()})
+                rej_meta = summarize_rejection_meta(res.rejected_items)
+                if res.action != "flagged_secret" and res.status in {"improved", "fallback"}:
+                    m = res.metrics or {}
+                    append_prompt_improve_log(
+                        Path(m_dir) / "prompt_improve_log.jsonl",
+                        {
+                            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "mode": "composer",
+                            "status": res.status,
+                            "action": res.action,
+                            "evidence_mode": res.evidence_mode,
+                            "model": "deterministic" if not res.helper_used else "helper",
+                            "helper_used": bool(res.helper_used),
+                            "prompt_tokens": int(m.get("prompt_tokens") or 0),
+                            "output_tokens": int(m.get("output_tokens") or 0),
+                            "latency_ms": int(m.get("latency_ms") or 0),
+                            "accepted": int(m.get("accepted") or 0),
+                            "rejected": int(m.get("rejected") or 0),
+                            "rejected_meta": rej_meta,
+                            "err_info": [str(m["helper_error"])] if m.get("helper_error") else [],
+                            "original": res.original,
+                            "improved": res.improved,
+                            "typo_warnings": list(res.typo_warnings or []),
+                            "stale_warnings": list(res.stale_warnings or []),
+                        },
+                    )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res.to_dict(), "rejected_meta": rej_meta})
                 return
             if path == "/api/quota/refresh":
                 provider = ""
