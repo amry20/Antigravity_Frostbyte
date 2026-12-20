@@ -433,3 +433,215 @@ def test_dashboard_epoch_memory_endpoints(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
 
+
+def test_path_regex_extracts_jsonl_not_js() -> None:
+    text = "Cek data di mitm/usage.jsonl dan config.json serta script app.js:12."
+    mem = extract_structured_memory(text)
+    assert "mitm/usage.jsonl" in mem["files"]
+    assert "mitm/usage.js" not in mem["files"]
+    assert "mitm/usage.json" not in mem["files"]
+    assert "config.json" in mem["files"]
+    assert "app.js:12" in mem["files"]
+
+
+def test_free_text_sentences_captured_from_user_and_model_and_survive_compaction(tmp_path: Path) -> None:
+    contents = [
+        {"role": "user", "parts": [{"text": "Nanti refresh TTL berkala dari usage.jsonl."}]},
+        {"role": "user", "parts": [{"text": "Folder itu biarkan saja, tidak usah dihapus dulu."}]},
+        {"role": "model", "parts": [{"text": "Kita pakai arsitektur C saja mulai sekarang."}]},
+        {"role": "model", "parts": [{"text": "Besok masih harus commit dan restart FrostByte."}]},
+        {"role": "model", "parts": [{"text": "Narasi pengisi panjang " * 100}]},
+        {"role": "user", "parts": [{"text": "Lanjut."}]},
+        {"role": "model", "parts": [{"text": "Siap."}]},
+        {"role": "user", "parts": [{"text": "Ok."}]},
+        {"role": "model", "parts": [{"text": "Selesai."}]},
+        {"role": "user", "parts": [{"text": "Status?"}]},
+        {"role": "model", "parts": [{"text": "Aman."}]},
+    ]
+    mem = extract_memory_from_contents(contents[:4])
+    assert any("refresh TTL berkala dari usage.jsonl" in i["text"] for i in mem["ideas"])
+    assert "usage.jsonl" in mem["files"]
+    assert "usage.js" not in mem["files"]
+    assert any("tidak usah dihapus dulu" in c for c in mem["constraints"])
+    assert any("Kita pakai arsitektur C saja" in d for d in mem["decisions"])
+    assert any("Besok masih harus commit dan restart FrostByte" in t for t in mem["open_tasks"])
+
+    # Survive epoch compaction
+    pair, _ = build_compaction_pair(contents[:5], budget=2600)
+    compacted = pair[0]["parts"][0]["text"]
+    assert "refresh TTL berkala dari usage.jsonl" in compacted
+    assert "tidak usah dihapus dulu" in compacted
+    assert "Kita pakai arsitektur C saja" in compacted
+    assert "Besok masih harus commit dan restart FrostByte" in compacted
+
+    # Persist across restart in ContextStore
+    db = tmp_path / "context.db"
+    ContextStore(db).save_epoch_memory("free-sess", mem)
+    reloaded = ContextStore(db).load_epoch_memory("free-sess")
+    assert reloaded is not None
+    rm = reloaded["memory"]
+    assert any("refresh TTL berkala dari usage.jsonl" in i["text"] for i in rm["ideas"])
+    assert any("tidak usah dihapus dulu" in c for c in rm["constraints"])
+    assert any("Kita pakai arsitektur C saja" in d for d in rm["decisions"])
+    assert any("Besok masih harus commit dan restart FrostByte" in t for t in rm["open_tasks"])
+
+
+def test_run_slot_fill_skips_structured_report_and_caches_with_telemetry(tmp_path: Path) -> None:
+    from frostbyte.epoch_memory import is_structured_report, run_slot_fill_with_cache
+
+    report = _real_incident_report()
+    assert is_structured_report(report) is True
+
+    calls = 0
+
+    def _mock_helper(prompt: str) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {
+            "text": json.dumps({
+                "ideas": [
+                    "pantau anomali latensi proxy setiap malam",
+                    "optimasi palsu commit deadbeef9999 hemat 88888 tokens",
+                ],
+                "decisions": [],
+                "open_tasks": [],
+                "constraints": [],
+                "risks": [],
+                "unverified": [],
+            }),
+            "prompt_tokens": 142,
+            "output_tokens": 48,
+            "latency_ms": 310,
+        }
+
+    store = ContextStore(tmp_path / "context.db")
+
+    # 1. Structured report -> ZERO helper calls
+    rep_contents = [{"role": "model", "parts": [{"text": report}]}]
+    _, m_rep = run_slot_fill_with_cache(rep_contents, extract_memory_from_contents(rep_contents), store=store, slot_filler=_mock_helper)
+    assert calls == 0
+    assert m_rep["calls"] == 0
+
+    # 2. Free prose -> 1 helper call, grounding gate rejects hallucinated item, telemetry persisted
+    free_contents = [
+        {"role": "user", "parts": [{"text": "Oh iya, pantau anomali latensi proxy setiap malam ya, kalau perlu."}]},
+    ]
+    det = extract_memory_from_contents(free_contents)
+    mem1, m1 = run_slot_fill_with_cache(free_contents, det, store=store, slot_filler=_mock_helper)
+    assert calls == 1
+    assert m1["calls"] == 1
+    assert m1["accepted"] == 1
+    assert m1["rejected"] == 1
+    assert m1["prompt_tokens"] == 142
+    assert m1["output_tokens"] == 48
+    assert m1["latency_ms"] == 310
+    assert any("pantau anomali latensi proxy setiap malam" in i["text"] for i in mem1["ideas"])
+    assert not any("deadbeef9999" in i["text"] for i in mem1["ideas"])
+
+    # 3. Same text on fresh ContextStore (simulated restart) -> cache HIT, 0 extra calls
+    store2 = ContextStore(tmp_path / "context.db")
+    mem2, m2 = run_slot_fill_with_cache(free_contents, det, store=store2, slot_filler=_mock_helper)
+    assert calls == 1  # unchanged!
+    assert m2["cache_hits"] == 1
+    assert m2["calls"] == 0
+    assert any("pantau anomali latensi proxy setiap malam" in i["text"] for i in mem2["ideas"])
+    stats = store2.get_slot_fill_stats()
+    assert stats["entries"] == 1
+    assert stats["prompt_tokens"] == 142
+    assert stats["output_tokens"] == 48
+    assert stats["latency_ms"] == 310
+
+
+def test_run_slot_fill_fail_open_on_timeout(tmp_path: Path) -> None:
+    from frostbyte.epoch_memory import run_slot_fill_with_cache
+
+    def _timeout_helper(prompt: str) -> str:
+        raise TimeoutError("helper timed out")
+
+    store = ContextStore(tmp_path / "context.db")
+    free_contents = [
+        {"role": "user", "parts": [{"text": "Nanti refresh TTL berkala dari usage.jsonl."}]},
+        {"role": "model", "parts": [{"text": "Kita pakai arsitektur C saja mulai sekarang."}]},
+    ]
+    det = extract_memory_from_contents(free_contents)
+    mem, metrics = run_slot_fill_with_cache(free_contents, det, store=store, slot_filler=_timeout_helper)
+    assert metrics["errors"] == 1
+    assert any("refresh TTL berkala dari usage.jsonl" in i["text"] for i in mem["ideas"])
+    assert any("Kita pakai arsitektur C saja" in d for d in mem["decisions"])
+
+
+def test_mitm_pipeline_wires_slot_fill_and_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_EPOCH_SLOT_FILL", "1")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    big_log = "INFO line ok bytes=4096\n" * 600
+    contents = [
+        {"role": "user", "parts": [{"text": "Oh iya, pantau anomali latensi proxy setiap malam ya."}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "scan"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "run_command", "response": {"output": big_log}}}]},
+        {"role": "model", "parts": [{"text": "Kita pakai arsitektur C saja mulai sekarang.\n" + ("Detail kerja panjang.\n" * 120)}]},
+        {"role": "user", "parts": [{"text": "Lanjut."}]},
+        {"role": "model", "parts": [{"text": "Siap."}]},
+        {"role": "user", "parts": [{"text": "Cek."}]},
+        {"role": "model", "parts": [{"text": "Oke."}]},
+        {"role": "user", "parts": [{"text": "Status?"}]},
+        {"role": "model", "parts": [{"text": "Aman."}]},
+    ]
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer tok-test"}
+
+    pipe_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(pipe_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    pipe_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 40000, "cachedContentTokenCount": 32000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    pipe_b = MitmPipeline(mitm_dir=mitm_dir)
+    helper_calls = 0
+
+    def _fake_helper(prompt: str, **kwargs: object) -> dict[str, object]:
+        nonlocal helper_calls
+        helper_calls += 1
+        return {
+            "text": json.dumps({
+                "ideas": ["pantau anomali latensi proxy setiap malam"],
+                "decisions": [],
+                "open_tasks": [],
+                "constraints": [],
+                "risks": [],
+                "unverified": [],
+            }),
+            "prompt_tokens": 110,
+            "output_tokens": 30,
+            "latency_ms": 220,
+        }
+
+    monkeypatch.setattr(pipe_b, "_call_slot_fill_helper", _fake_helper)
+    sf_url = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+    r1 = asyncio.run(pipe_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body, pretty_url=sf_url))
+    assert helper_calls == 1
+    assert r1.rewritten_text is not None
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"]
+    prefix_1 = json.dumps(c1[:4], ensure_ascii=False, sort_keys=True)
+    assert "pantau anomali latensi proxy setiap malam" in prefix_1
+    assert "Kita pakai arsitektur C saja" in prefix_1
+
+    # Reapply on turn 2 MUST NOT call helper again and keeps byte-identical prefix
+    r2 = asyncio.run(pipe_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body, pretty_url=sf_url))
+    assert helper_calls == 1
+    assert r2.rewritten_text is not None
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"]
+    assert json.dumps(c2[:4], ensure_ascii=False, sort_keys=True) == prefix_1
+
+

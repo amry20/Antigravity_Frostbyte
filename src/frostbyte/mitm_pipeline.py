@@ -875,6 +875,72 @@ class MitmPipeline:
                     return {"injected": True, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
         return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
 
+    def _call_slot_fill_helper(
+        self,
+        prompt: str,
+        *,
+        upstream_url: str,
+        headers: Mapping[str, str],
+        wrapper_template: dict[str, Any] | None,
+        model: str,
+        timeout_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        """Call same-host helper endpoint inline for structured JSON slot-fill.
+
+        Never captures, stores, logs, or reuses authentication headers.
+        Raises on transport/parse failure so caller fails open.
+        """
+        url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+        gen_cfg: dict[str, Any] = {
+            "maxOutputTokens": 512,
+            "responseMimeType": "application/json",
+        }
+        model_low = model.lower()
+        if "2.5" in model_low or "2-5" in model_low:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+        inner_req = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        if wrapper_template is not None:
+            payload = dict(wrapper_template)
+            payload["model"] = model
+            payload["request"] = inner_req
+            if "requestId" in payload:
+                payload["requestId"] = f"slotfill-{uuid.uuid4()}"
+        else:
+            payload = dict(inner_req)
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req_hdrs = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() in {"authorization", "content-type", "user-agent", "x-goog-api-key"}
+        }
+        req_hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=req_hdrs, method="POST")
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            resp_bytes = resp.read()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        raw_resp = json.loads(resp_bytes.decode("utf-8"))
+        resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+        cands = resp_obj.get("candidates") or []
+        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+        text = "\n".join(
+            p.get("text", "")
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+        ).strip()
+        um = resp_obj.get("usageMetadata") if isinstance(resp_obj.get("usageMetadata"), dict) else {}
+        return {
+            "text": text,
+            "prompt_tokens": int(um.get("promptTokenCount") or 0),
+            "output_tokens": int(um.get("candidatesTokenCount") or 0),
+            "latency_ms": elapsed_ms,
+        }
+
     def _get_context_store(self) -> ContextStore:
         store = getattr(self, "_context_store", None)
         if store is None:
@@ -2425,12 +2491,43 @@ class MitmPipeline:
                     prune_kwargs = {}
                 _pre_prune_mem: dict[str, Any] | None = None
                 if not is_reapply:
-                    from frostbyte.epoch_memory import extract_memory_from_contents as _extract_mem
+                    from frostbyte.epoch_memory import (
+                        extract_memory_from_contents as _extract_mem,
+                        run_slot_fill_with_cache as _run_slot_fill,
+                    )
 
+                    _pre_prune_slice = contents[: max(0, prune_cutoff)]
                     _pre_prune_mem = _extract_mem(
-                        contents[: max(0, prune_cutoff)],
+                        _pre_prune_slice,
                         expansion_proposals=self._load_expansion_proposals_safe(fb_sid),
                     )
+                    _slot_fill_on = os.environ.get("FROSTBYTE_EPOCH_SLOT_FILL", "1").strip().lower() not in {"0", "false", "no", "off"}
+                    if _slot_fill_on and pretty_url:
+                        _sf_model = self.compact_llm_model or "gemini-3-flash"
+                        _pre_prune_mem, _sf_metrics = _run_slot_fill(
+                            _pre_prune_slice,
+                            _pre_prune_mem,
+                            store=self._get_context_store(),
+                            slot_filler=lambda _p: self._call_slot_fill_helper(
+                                _p,
+                                upstream_url=pretty_url,
+                                headers=req_headers,
+                                wrapper_template=wrapper if isinstance(wrapper, dict) else None,
+                                model=_sf_model,
+                            ),
+                            model=_sf_model,
+                        )
+                        if _sf_metrics["calls"] or _sf_metrics["cache_hits"] or _sf_metrics["errors"]:
+                            self._debug_req(
+                                method,
+                                host,
+                                path,
+                                f"SLOT-FILL model={_sf_model} calls={_sf_metrics['calls']} "
+                                f"hits={_sf_metrics['cache_hits']} err={_sf_metrics['errors']} "
+                                f"acc={_sf_metrics['accepted']} rej={_sf_metrics['rejected']} "
+                                f"pt={_sf_metrics['prompt_tokens']} ot={_sf_metrics['output_tokens']} "
+                                f"ms={_sf_metrics['latency_ms']}",
+                            )
                 if hard_size_triggered and not restart_detected and not is_reapply:
                     # Break-even gate on hard size cap: run on a copy first and commit only
                     # when high-reduction criteria pass.

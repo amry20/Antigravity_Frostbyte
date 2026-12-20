@@ -308,8 +308,85 @@ class ContextStore:
                     digest TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS slot_fill_cache (
+                    text_hash TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    slots_json TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
                 """
             )
+
+    def get_slot_fill_cache(self, text_hash: str) -> dict[str, Any] | None:
+        th = str(text_hash or "").strip()
+        if not th:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT text_hash, model, slots_json, prompt_tokens, output_tokens, latency_ms, created_at "
+                "FROM slot_fill_cache WHERE text_hash = ?",
+                (th,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "text_hash": str(row["text_hash"]),
+            "model": str(row["model"]),
+            "slots_json": str(row["slots_json"]),
+            "prompt_tokens": int(row["prompt_tokens"]),
+            "output_tokens": int(row["output_tokens"]),
+            "latency_ms": int(row["latency_ms"]),
+            "created_at": float(row["created_at"]),
+        }
+
+    def put_slot_fill_cache(
+        self,
+        text_hash: str,
+        slots_json: str,
+        *,
+        model: str = "",
+        prompt_tokens: int = 0,
+        output_tokens: int = 0,
+        latency_ms: int = 0,
+        now: float | None = None,
+    ) -> None:
+        th = str(text_hash or "").strip()
+        if not th:
+            return
+        ts = float(now if now is not None else time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO slot_fill_cache(text_hash, model, slots_json, prompt_tokens, output_tokens, latency_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(text_hash) DO UPDATE SET
+                    model = excluded.model,
+                    slots_json = excluded.slots_json,
+                    prompt_tokens = excluded.prompt_tokens,
+                    output_tokens = excluded.output_tokens,
+                    latency_ms = excluded.latency_ms,
+                    created_at = excluded.created_at
+                """,
+                (th, str(model or ""), str(slots_json or ""), int(prompt_tokens), int(output_tokens), int(latency_ms), ts),
+            )
+
+    def get_slot_fill_stats(self) -> dict[str, int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(prompt_tokens), 0) AS pt, "
+                "COALESCE(SUM(output_tokens), 0) AS ot, COALESCE(SUM(latency_ms), 0) AS lm "
+                "FROM slot_fill_cache"
+            ).fetchone()
+        return {
+            "entries": int(row["n"]) if row else 0,
+            "prompt_tokens": int(row["pt"]) if row else 0,
+            "output_tokens": int(row["ot"]) if row else 0,
+            "latency_ms": int(row["lm"]) if row else 0,
+        }
 
     def load_epoch_memory(self, session_key: str) -> dict[str, Any] | None:
         """Load persisted structured epoch memory for ``session_key``."""
@@ -1363,7 +1440,7 @@ _IMPORTANT_LINE_RE = re.compile(
     r"belum\s+selesai|todo|dilarang|wajib|jangan|must\s+not|never|constraint|larangan|rollback|commit|accept)\b"
     r"|\b[0-9a-f]{7,40}\b"
     r"|\b\d[\d,._]*\s*(?:passed|failed|tokens?|tok|detik|sec|ms|s|files?|lines?|bytes?|chars?|KB|MB|K|%)\b"
-    r"|[A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json|jsonl|md|bat|toml|ya?ml)(?::\d+(?:-\d+)?)?"
+    r"|[A-Za-z0-9_./\\-]+\.(?:jsonl|json|jsx|js|tsx|ts|ya?ml|html|css|toml|md|bat|py)(?![A-Za-z0-9_])(?::\d+(?:-\d+)?)?"
     r")"
 )
 

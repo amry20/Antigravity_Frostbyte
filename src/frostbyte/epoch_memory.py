@@ -50,8 +50,9 @@ _PROPOSED_TAG_RE = re.compile(r"\[PROPOSED[^\]]*\]", re.IGNORECASE)
 
 # Extractors
 _HASH_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+# Longest extensions first + trailing boundary so usage.jsonl never matches usage.js or usage.json.
 _FILE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_@])([A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json|jsonl|md|bat|toml|ya?ml|sql|sh|go|rs)(?::\d+(?:-\d+)?)?)"
+    r"(?<![A-Za-z0-9_@])([A-Za-z0-9_./\\-]+\.(?:jsonl|json|jsx|js|tsx|ts|yaml|yml|html|css|toml|sql|bat|md|py|sh|go|rs)(?![A-Za-z0-9_])(?::\d+(?:-\d+)?)?)"
 )
 _NUMBER_TOKEN_RE = re.compile(
     r"\b(\d[\d,._]*(?:\s*(?:passed|failed|warnings?|errors?|tokens?|tok|detik|sec|ms|s|m|h|files?|lines?|bytes?|chars?|KB|MB|GB|K|M|x|%))?)\b",
@@ -65,10 +66,27 @@ _METRIC_NUMBER_RE = re.compile(
     r"(?:\b\d{1,3}(?:[.,_]\d{3})+\b|\b\d+\.\d+\b|\b\d{3,}\b)"
 )
 _CONSTRAINT_INLINE_RE = re.compile(
-    r"(?i)\b(?:dilarang(?:\s+keras)?|wajib|jangan|must\s+not|never|forbidden)\b"
+    r"(?i)(?:"
+    r"\b(?:dilarang(?:\s+keras)?|wajib|jangan|must\s+not|never|forbidden)\b"
+    r"|\b(?:tidak\s+usah|gak\s+usah|nggak\s+usah|biarkan\s+saja|tahan\s+dulu|jangan\s+dulu|nanti\s+saja)\b"
+    r")"
 )
 _DECISION_INLINE_RE = re.compile(
-    r"(?i)\b(?:decision|keputusan|root\s+cause|diputuskan|memutuskan)\b"
+    r"(?i)(?:"
+    r"\b(?:decision|keputusan|root\s+cause|diputuskan|memutuskan)\b"
+    r"|\bkita\s+pakai\s+.+?\s+saja\b"
+    r"|\bmulai\s+sekarang\b"
+    r")"
+)
+_IDEA_INLINE_RE = re.compile(
+    r"(?i)(?:^|[.!?]\s+|[,;]\s+)\bnanti\s+(?!saja\b)(?:kita\s+|bisa\s+|coba\s+)?[a-z]"
+)
+_OPEN_TASK_INLINE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:besok\s+)?masih\s+(?:harus|perlu|belum)\b"
+    r"|\bharus\s+(?:commit|restart|cek|uji|fix|tambah|hapus|update|perbaiki|push|deploy)\b"
+    r"|\bbelum\s+selesai\b"
+    r")"
 )
 
 
@@ -247,10 +265,15 @@ def extract_structured_memory(
             if item and not _TABLE_SEP_RE.match(item):
                 _add_to_section(mem, cur_section, item, source=source, ts=ts)
         else:
-            if _CONSTRAINT_INLINE_RE.search(ln):
-                _append_unique(mem["constraints"], _BULLET_PREFIX_RE.sub("", ln), cap=DEFAULT_MAX_CONSTRAINTS)
-            elif _DECISION_INLINE_RE.search(ln):
-                _append_unique(mem["decisions"], _BULLET_PREFIX_RE.sub("", ln), cap=DEFAULT_MAX_DECISIONS)
+            stripped_ln = _BULLET_PREFIX_RE.sub("", ln).strip()
+            if _CONSTRAINT_INLINE_RE.search(stripped_ln):
+                _append_unique(mem["constraints"], stripped_ln, cap=DEFAULT_MAX_CONSTRAINTS)
+            if _DECISION_INLINE_RE.search(stripped_ln):
+                _append_unique(mem["decisions"], stripped_ln, cap=DEFAULT_MAX_DECISIONS)
+            if _OPEN_TASK_INLINE_RE.search(stripped_ln):
+                _append_unique(mem["open_tasks"], stripped_ln, cap=DEFAULT_MAX_OPEN_TASKS)
+            if _IDEA_INLINE_RE.search(stripped_ln):
+                _add_idea(mem, stripped_ln, source=f"{source}_inline", ts=ts)
 
         _extract_inline_facts(mem, ln)
 
@@ -336,11 +359,9 @@ def extract_memory_from_contents(
                     sub = extract_structured_memory(txt, source="model_reply", now=ts)
                     merged = merge_epoch_memory(merged, sub)
                 elif role == "user":
-                    # Only pull explicit constraints and hashes/paths from user prompts
-                    if _CONSTRAINT_INLINE_RE.search(txt):
-                        sub = extract_structured_memory(txt, source="user_constraint", now=ts)
-                        for c in sub["constraints"]:
-                            _append_unique(merged["constraints"], c, cap=DEFAULT_MAX_CONSTRAINTS)
+                    # Extract user ideas, decisions, constraints (incl. soft negations), and open tasks
+                    sub = extract_structured_memory(txt, source="user_msg", now=ts)
+                    merged = merge_epoch_memory(merged, sub)
     if expansion_proposals:
         prop_mem = empty_epoch_memory()
         for prop in expansion_proposals:
@@ -719,4 +740,209 @@ def merge_verified_slot_fill(
         max_resolved_ideas=max_resolved_ideas,
     )
     return merged, stats
+
+
+def is_structured_report(text: str) -> bool:
+    """Return True if ``text`` already contains recognized report headings.
+
+    Used to skip optional LLM slot-fill on formatted reports so deterministic
+    extraction runs with zero extra helper calls or tokens.
+    """
+    if not text or len(text) < 20:
+        return False
+    hits = 0
+    for raw_ln in str(text).splitlines():
+        hm = _SECTION_HEADING_RE.match(raw_ln.strip())
+        if hm and _classify_section(hm.group(1)) in {
+            "ideas",
+            "decisions",
+            "risks",
+            "unverified",
+            "open_tasks",
+            "constraints",
+            "verify",
+        }:
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
+def collect_unextracted_free_text(
+    contents: list[Any],
+    *,
+    min_chars: int = 24,
+    max_total_chars: int = 4000,
+) -> list[tuple[str, str]]:
+    """Collect ``(text_hash, text)`` blocks of free user/model prose needing slot-fill.
+
+    Skips structured reports, thoughts, already-injected epoch memory blocks,
+    and trivial short acknowledgments.
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    used = 0
+    if not isinstance(contents, list):
+        return out
+    for msg in contents:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in {"user", "model"}:
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict) or part.get("thought") is True:
+                continue
+            txt = part.get("text")
+            if not isinstance(txt, str):
+                continue
+            clean = txt.strip()
+            if len(clean) < max(8, int(min_chars)):
+                continue
+            if EPOCH_MEMORY_MARKER in clean or is_structured_report(clean):
+                continue
+            if len(clean) > max_total_chars:
+                clean = clean[:max_total_chars]
+            th = hashlib.sha256(f"{role}:{clean}".encode("utf-8")).hexdigest()[:24]
+            if th in seen:
+                continue
+            if used + len(clean) > max_total_chars and out:
+                break
+            seen.add(th)
+            out.append((th, f"[{role}] {clean}"))
+            used += len(clean)
+    return out
+
+
+def run_slot_fill_with_cache(
+    contents: list[Any],
+    deterministic_memory: dict[str, Any],
+    *,
+    store: Any | None = None,
+    slot_filler: Any | None = None,
+    model: str = "gemini-3-flash",
+    max_calls_per_epoch: int = 2,
+    max_total_chars: int = 4000,
+    max_open_ideas: int = DEFAULT_MAX_OPEN_IDEAS,
+    max_resolved_ideas: int = DEFAULT_MAX_RESOLVED_IDEAS,
+    now: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fill missed structured slots from free prose with persistent caching & fail-open safety.
+
+    - Skips structured reports (0 helper calls, 0 tokens).
+    - Checks ``store.get_slot_fill_cache(text_hash)`` before calling ``slot_filler``.
+    - ``slot_filler(prompt)`` may return either a JSON string or a dict with
+      ``{"text": str, "prompt_tokens": int, "output_tokens": int, "latency_ms": int}``.
+    - Every candidate item MUST pass ``verify_summary_grounding`` before being merged.
+    - Helper timeout/error fails open: returns deterministic memory untouched.
+    """
+    candidates = collect_unextracted_free_text(contents, max_total_chars=max_total_chars)
+    metrics: dict[str, Any] = {
+        "candidates": len(candidates),
+        "cache_hits": 0,
+        "calls": 0,
+        "errors": 0,
+        "accepted": 0,
+        "rejected": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "latency_ms": 0,
+    }
+    if not candidates:
+        return deterministic_memory, metrics
+
+    merged = merge_epoch_memory(
+        deterministic_memory,
+        None,
+        max_open_ideas=max_open_ideas,
+        max_resolved_ideas=max_resolved_ideas,
+    )
+    uncached: list[tuple[str, str]] = []
+    for th, block in candidates:
+        cached = store.get_slot_fill_cache(th) if (store is not None and hasattr(store, "get_slot_fill_cache")) else None
+        if isinstance(cached, dict) and isinstance(cached.get("slots_json"), str):
+            metrics["cache_hits"] += 1
+            merged, st = merge_verified_slot_fill(
+                block,
+                merged,
+                cached["slots_json"],
+                max_open_ideas=max_open_ideas,
+                max_resolved_ideas=max_resolved_ideas,
+                now=now,
+            )
+            metrics["accepted"] += int(st["accepted"])
+            metrics["rejected"] += int(st["rejected"])
+        else:
+            uncached.append((th, block))
+
+    if not uncached or slot_filler is None or max_calls_per_epoch <= 0:
+        return merged, metrics
+
+    # Batch uncached free text into bounded chunks up to max_calls_per_epoch
+    chunk_text = "\n".join(b for _, b in uncached)[:max_total_chars]
+    chunk_hash = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:24]
+    cached_batch = store.get_slot_fill_cache(chunk_hash) if (store is not None and hasattr(store, "get_slot_fill_cache")) else None
+    if isinstance(cached_batch, dict) and isinstance(cached_batch.get("slots_json"), str):
+        metrics["cache_hits"] += 1
+        merged, st = merge_verified_slot_fill(
+            chunk_text,
+            merged,
+            cached_batch["slots_json"],
+            max_open_ideas=max_open_ideas,
+            max_resolved_ideas=max_resolved_ideas,
+            now=now,
+        )
+        metrics["accepted"] += int(st["accepted"])
+        metrics["rejected"] += int(st["rejected"])
+        return merged, metrics
+
+    prompt = build_slot_fill_prompt(chunk_text, merged, max_source_chars=max_total_chars)
+    t0 = time.monotonic()
+    try:
+        raw_res = slot_filler(prompt)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        metrics["calls"] += 1
+        if isinstance(raw_res, dict):
+            raw_json = str(raw_res.get("text") or "")
+            p_tok = int(raw_res.get("prompt_tokens") or 0)
+            o_tok = int(raw_res.get("output_tokens") or 0)
+            lat_ms = int(raw_res.get("latency_ms") or elapsed_ms)
+        else:
+            raw_json = str(raw_res or "")
+            p_tok = 0
+            o_tok = 0
+            lat_ms = elapsed_ms
+        metrics["prompt_tokens"] += p_tok
+        metrics["output_tokens"] += o_tok
+        metrics["latency_ms"] += lat_ms
+        merged, st = merge_verified_slot_fill(
+            chunk_text,
+            merged,
+            raw_json,
+            max_open_ideas=max_open_ideas,
+            max_resolved_ideas=max_resolved_ideas,
+            now=now,
+        )
+        metrics["accepted"] += int(st["accepted"])
+        metrics["rejected"] += int(st["rejected"])
+        if st.get("parse_ok") and store is not None and hasattr(store, "put_slot_fill_cache"):
+            # Cache only after successful parse; ungrounded items are stripped before caching?
+            # Actually re-gating on read guarantees safety, and caching raw_json keeps exact audit.
+            store.put_slot_fill_cache(
+                chunk_hash,
+                raw_json,
+                model=model,
+                prompt_tokens=p_tok,
+                output_tokens=o_tok,
+                latency_ms=lat_ms,
+                now=now,
+            )
+    except Exception:
+        # Fail-open: helper error/timeout never blocks the turn or drops existing memory.
+        metrics["errors"] += 1
+        metrics["latency_ms"] += int((time.monotonic() - t0) * 1000)
+    return merged, metrics
 
