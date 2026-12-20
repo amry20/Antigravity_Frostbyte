@@ -2241,6 +2241,23 @@
           </div>
         </div>
 
+        <div class="cfg-row">
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-compact-llm-model">Compaction LLM Model</label>
+            <select id="cfg-compact-llm-model" class="cfg-select mono">
+              <option value="gemini-3-flash">gemini-3-flash (balanced default)</option>
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (cheapest / fastest)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-label" for="cfg-model-condense-llm-model">Reply Condense LLM Model</label>
+            <select id="cfg-model-condense-llm-model" class="cfg-select mono">
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (default)</option>
+              <option value="gemini-3-flash">gemini-3-flash (higher quality)</option>
+            </select>
+          </div>
+        </div>
+
         <hr class="cfg-divider" />
 
         <div class="cfg-row">
@@ -2935,6 +2952,8 @@ async function saveAllConfig() {
       native_checkpoint_token_threshold: parseInt(document.getElementById('cfg-native-thresh').value, 10) || 0,
       native_checkpoint_strip_snapshots: document.getElementById('cfg-native-strip-snapshots').value === 'true',
       ambient_skill_desc_max_chars: parseInt(document.getElementById('cfg-ambient-skill-max-chars').value, 10) || 0,
+      compact_llm_model: document.getElementById('cfg-compact-llm-model').value,
+      model_condense_llm_model: document.getElementById('cfg-model-condense-llm-model').value,
       routine_thinking_level: document.getElementById('cfg-think-level').value,
       routine_thinking_budget: parseInt(document.getElementById('cfg-think-budget').value, 10) || 0,
       thinking_budget_cap: parseInt(document.getElementById('cfg-think-cap').value, 10) || 0,
@@ -3384,6 +3403,19 @@ function renderOutputUsage(d) {
   setInputIfIdle('cfg-native-thresh', sc.native_checkpoint_token_threshold ?? 0);
   setInputIfIdle('cfg-native-strip-snapshots', String(sc.native_checkpoint_strip_snapshots !== false));
   setInputIfIdle('cfg-ambient-skill-max-chars', sc.ambient_skill_desc_max_chars ?? 160);
+  for (const [elId, val] of [
+    ['cfg-compact-llm-model', sc.compact_llm_model || 'gemini-3-flash'],
+    ['cfg-model-condense-llm-model', sc.model_condense_llm_model || 'gemini-2.5-flash-lite'],
+  ]) {
+    const sel = document.getElementById(elId);
+    if (sel && val && !Array.from(sel.options).some(o => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val + ' (custom)';
+      sel.appendChild(opt);
+    }
+    setInputIfIdle(elId, val);
+  }
   setInputIfIdle('cfg-think-level', sc.routine_thinking_level || 'LOW');
   setInputIfIdle('cfg-think-budget', sc.routine_thinking_budget ?? 1024);
   setInputIfIdle('cfg-think-cap', sc.thinking_budget_cap ?? 8192);
