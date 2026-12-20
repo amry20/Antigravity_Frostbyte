@@ -144,6 +144,19 @@ from frostbyte.state_store import (
 
 
 
+# Empirical cache-survival TTL table (seconds) derived from 12,002 clean
+# same-session same-model pairs in usage.jsonl (2026-12-21):
+#   - gemini-4-helium (n=885): 0-180s survived 870/870 (100.0%), 180-600s 0/11 (0.0%).
+#   - gemini-4-hydrogen (n=11,081): 180-300s 81%, 300-600s 62%, 600-1800s 87%, >1800s 13%.
+#   - unknown models: conservative 1800s default so we never prune a live server cache.
+# Can be refreshed via <mitm_dir>/model_cache_ttl.json without code changes.
+DEFAULT_MODEL_CACHE_TTL_SEC: dict[str, float] = {
+    "helium": 180.0,
+    "hydrogen": 1800.0,
+}
+DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC = 1800.0
+
+
 def _header_get(headers: Mapping[str, str], name: str, default: str = "") -> str:
     """Case-insensitive header lookup for plain dicts and mitmproxy Headers."""
     direct = headers.get(name)
@@ -286,14 +299,17 @@ class MitmPipeline:
         # re-applied to every later request in the session — AND persisted to disk
         # so a process restart does not lose the epoch and trigger a second msg[4]
         # cache drop.
-        self._prune_epochs_path = d / "prune_epochs.json"
-        self._prune_epochs: dict[tuple[str, ...], dict[str, Any]] = self._load_prune_epochs()
         # Pin message indices that externalize_large_function_responses sent raw
         # due to preserve_latest=True so they are never retroactively externalized
-        # inside a warm prefix when later messages arrive.
+        # inside a warm prefix when later messages arrive (persisted in prune_epochs.json).
         self._externalize_preserved_raw_indices: dict[tuple[str, ...], set[int]] = {}
+        self._prune_epochs_path = d / "prune_epochs.json"
+        self._prune_epochs: dict[tuple[str, ...], dict[str, Any]] = self._load_prune_epochs()
+        # Optional per-model empirical TTL override table (model_cache_ttl.json).
+        self._model_ttl_path = d / "model_cache_ttl.json"
+        self._model_ttl_overrides: dict[str, float] = self._load_model_cache_ttls()
         # Sessions where upstream confirmed cache eviction on a wire-identical request;
-        # triggers a one-shot reactive compaction on the next turn without guessing TTL.
+        # triggers a break-even-gated reactive compaction on the next turn.
         self._server_evicted_sessions: set[tuple[str, ...]] = set()
         self._session_activity_path = d / "session_activity.json"
         self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
@@ -475,7 +491,7 @@ class MitmPipeline:
             mode = v.get("mode")
             cutoff = v.get("cutoff")
             updated_at = v.get("updated_at")
-            if mode not in ("restart", "expiry") or not isinstance(cutoff, int) or cutoff < 0:
+            if mode not in ("restart", "expiry", "externalize_pin") or not isinstance(cutoff, int) or cutoff < 0:
                 continue
             ts = float(updated_at) if isinstance(updated_at, (int, float)) else 0.0
             if ts > 0 and (now - ts) > ttl_sec:
@@ -485,6 +501,7 @@ class MitmPipeline:
                 preserved_idx = None
             stub_idxs = [int(x) for x in (v.get("stub_indices") or []) if isinstance(x, int) and x >= 0]
             model_idxs = [int(x) for x in (v.get("model_summary_indices") or []) if isinstance(x, int) and x >= 0]
+            ext_raw_idxs = [int(x) for x in (v.get("externalize_raw_indices") or []) if isinstance(x, int) and x >= 0]
             raw_sk = v.get("session_key")
             if isinstance(raw_sk, list) and all(isinstance(x, str) for x in raw_sk):
                 sk = tuple(raw_sk)
@@ -500,6 +517,7 @@ class MitmPipeline:
                         "preserved_idx": preserved_idx,
                         "stub_indices": sorted(set(stub_idxs)),
                         "model_summary_indices": sorted(set(model_idxs)),
+                        "externalize_raw_indices": sorted(set(ext_raw_idxs)),
                         "updated_at": ts or now,
                     },
                 )
@@ -507,7 +525,38 @@ class MitmPipeline:
         items.sort(key=lambda t: t[0])
         for _, sk, rec in items[-64:]:
             out[sk] = rec
+            if rec.get("externalize_raw_indices"):
+                self._externalize_preserved_raw_indices[sk] = set(rec["externalize_raw_indices"])
         return out
+
+    def _load_model_cache_ttls(self) -> dict[str, float]:
+        try:
+            raw = json.loads(self._model_ttl_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, (int, float)) and float(v) >= 0.0:
+                out[k.strip().lower()] = float(v)
+        return out
+
+    def _resolve_model_cache_ttl_sec(self, model: str | None) -> tuple[float, str]:
+        """Return (ttl_sec, source) for a model using empirical per-model TTLs."""
+        m = str(model or "").strip().lower()
+        # 1. Exact or substring override from model_cache_ttl.json (refreshed from usage.jsonl).
+        if m and m in self._model_ttl_overrides:
+            return self._model_ttl_overrides[m], f"file:{m}"
+        for k, val in self._model_ttl_overrides.items():
+            if k and k in m:
+                return val, f"file:{k}"
+        # 2. Documented empirical defaults from 12,002 clean usage.jsonl pairs.
+        for fam, val in DEFAULT_MODEL_CACHE_TTL_SEC.items():
+            if fam in m:
+                return val, f"empirical:{fam}"
+        # 3. Unknown model: conservative high TTL so we never prune a live server cache.
+        return DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC, "empirical:unknown_conservative"
 
     def _save_prune_epochs(self, *, ttl_sec: float = 86400.0) -> None:
         try:
@@ -521,13 +570,13 @@ class MitmPipeline:
             live.sort(key=lambda pair: float(pair[1].get("updated_at") or 0.0))
             trimmed = dict(live[-64:])
             self._prune_epochs = trimmed
-            payload = {
-                hashlib.sha256(json.dumps(list(sk), ensure_ascii=False).encode("utf-8")).hexdigest()[:24]: {
-                    **v,
-                    "session_key": list(sk),
-                }
-                for sk, v in trimmed.items()
-            }
+            payload: dict[str, Any] = {}
+            for sk, v in trimmed.items():
+                ext_idxs = sorted(self._externalize_preserved_raw_indices.get(sk) or set(v.get("externalize_raw_indices") or []))
+                rec = {**v, "externalize_raw_indices": ext_idxs, "session_key": list(sk)}
+                v["externalize_raw_indices"] = ext_idxs
+                key_h = hashlib.sha256(json.dumps(list(sk), ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
+                payload[key_h] = rec
             self._prune_epochs_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._prune_epochs_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -617,8 +666,15 @@ class MitmPipeline:
             os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY", "1").strip().lower()
             not in {"0", "false", "no", "off"}
         )
-        self.compaction_on_expiry_idle_sec = max(
-            0.0, float(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "270"))
+        self._compaction_on_expiry_idle_override: float | None = (
+            max(0.0, float(os.environ["FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC"]))
+            if "FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC" in os.environ
+            else None
+        )
+        self.compaction_on_expiry_idle_sec = (
+            self._compaction_on_expiry_idle_override
+            if self._compaction_on_expiry_idle_override is not None
+            else DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC
         )
         self.compaction_on_expiry_keep_tail_msgs = max(
             0, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "6"))
@@ -640,9 +696,34 @@ class MitmPipeline:
             400, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_MODEL_CHARS", "1200"))
         )
         # Warm-cache guard: a local proxy restart does not evict Google's server KV cache.
-        # Default 270s matches empirical usage.jsonl (0-180s ~86-99% hit, 270s+ ~0% hit).
-        self.restart_deep_prune_min_idle_sec = max(
-            0.0, float(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "270"))
+        # When env override is unset, uses per-model empirical TTL (helium=180s, hydrogen=1800s,
+        # unknown=1800s conservative) from 12,002 clean usage.jsonl pairs.
+        self._restart_deep_prune_min_idle_override: float | None = (
+            max(0.0, float(os.environ["FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC"]))
+            if "FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC" in os.environ
+            else None
+        )
+        self.restart_deep_prune_min_idle_sec = (
+            self._restart_deep_prune_min_idle_override
+            if self._restart_deep_prune_min_idle_override is not None
+            else DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC
+        )
+        # Break-even gate for reactive upstream_eviction & hard size cap compaction.
+        # Conservative w=0 (cached assumed free) until w is tightly measured; reactive
+        # compaction pays full uncached cost for the pruned prompt, so default rejects small cuts.
+        self.reactive_compact_min_prompt_tokens = max(
+            0, int(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_PROMPT_TOKENS", "100000"))
+        )
+        self.reactive_compact_min_saved_tokens = max(
+            0, int(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "25000"))
+        )
+        self.reactive_compact_min_ratio = max(
+            0.0, min(1.0, float(os.environ.get("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.25")))
+        )
+        # Hard prompt-size cap (tokens) triggering high-reduction compaction independent
+        # of idle time (still gated by min_saved_tokens & min_ratio).
+        self.hard_size_compact_tokens = max(
+            0, int(os.environ.get("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "160000"))
         )
         self.frostshield_enabled = bool(cfg.get("frostshield_enabled", True))
         self.frostshield_checkpoint_preslim = bool(cfg.get("frostshield_checkpoint_preslim", True))
@@ -2173,12 +2254,24 @@ class MitmPipeline:
                 and prune_epoch.get("mode") == "restart"
                 and len(contents) >= int(prune_epoch.get("cutoff", 0))
             )
+            model_ttl_sec, model_ttl_src = self._resolve_model_cache_ttl_sec(model_name)
+            eff_expiry_idle_sec = (
+                self._compaction_on_expiry_idle_override
+                if self._compaction_on_expiry_idle_override is not None
+                else model_ttl_sec
+            )
+            eff_restart_min_idle_sec = (
+                self._restart_deep_prune_min_idle_override
+                if self._restart_deep_prune_min_idle_override is not None
+                else model_ttl_sec
+            )
+            est_prompt_tokens = int(len(raw_text) // 4) if raw_text else 0
             if (
                 restart_detected
                 and not has_persisted_restart_epoch
-                and self.restart_deep_prune_min_idle_sec > 0
+                and eff_restart_min_idle_sec > 0
                 and idle_seconds is not None
-                and idle_seconds < self.restart_deep_prune_min_idle_sec
+                and idle_seconds < eff_restart_min_idle_sec
             ):
                 restart_detected = False
                 self._debug_req(
@@ -2186,7 +2279,7 @@ class MitmPipeline:
                     host,
                     path,
                     f"RESTART-DEEP-PRUNE-SKIP reason=warm_cache idle={idle_seconds:.1f}s "
-                    f"min_idle={self.restart_deep_prune_min_idle_sec:.0f}s",
+                    f"min_idle={eff_restart_min_idle_sec:.0f}s ttl_src={model_ttl_src}",
                 )
             server_evicted_triggered = (
                 self.compaction_on_expiry_enabled
@@ -2196,19 +2289,27 @@ class MitmPipeline:
                 and session_key is not None
                 and session_key in self._server_evicted_sessions
             )
-            expiry_triggered = (
+            idle_expiry_triggered = (
                 self.compaction_on_expiry_enabled
                 and codex_meta is None
                 and not is_helper
                 and not is_checkpoint
-                and (
-                    (idle_seconds is not None and idle_seconds >= self.compaction_on_expiry_idle_sec)
-                    or server_evicted_triggered
-                )
+                and idle_seconds is not None
+                and idle_seconds >= eff_expiry_idle_sec
             )
-            expiry_trigger_reason = "server_evicted" if server_evicted_triggered else "idle_expiry"
+            hard_size_triggered = (
+                self.hard_size_compact_tokens > 0
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and not has_persisted_restart_epoch
+                and est_prompt_tokens >= self.hard_size_compact_tokens
+            )
+            expiry_triggered = idle_expiry_triggered or server_evicted_triggered
+            expiry_trigger_reason = "server_evicted" if (server_evicted_triggered and not idle_expiry_triggered) else "idle_expiry"
             if (
                 (restart_detected and not has_persisted_restart_epoch)
+                or hard_size_triggered
                 or (
                     has_persisted_restart_epoch
                     and codex_meta is None
@@ -2223,24 +2324,57 @@ class MitmPipeline:
                 else:
                     prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
                     prune_kwargs = {}
-                restart_prune_res = prune_restart_context(
-                    contents,
-                    self._get_context_store(),
-                    keep_tail_msgs=max(0, len(contents) - prune_cutoff),
-                    min_tool_chars=self.restart_deep_prune_min_tool_chars,
-                    min_model_chars=self.restart_deep_prune_min_model_chars,
-                    **prune_kwargs,
-                )
+                if hard_size_triggered and not restart_detected and not is_reapply:
+                    # Break-even gate on hard size cap: run on a copy first and commit only
+                    # when high-reduction criteria pass.
+                    _trial_contents = copy.deepcopy(contents)
+                    _trial_res = prune_restart_context(
+                        _trial_contents,
+                        self._get_context_store(),
+                        keep_tail_msgs=max(0, len(contents) - prune_cutoff),
+                        min_tool_chars=self.restart_deep_prune_min_tool_chars,
+                        min_model_chars=self.restart_deep_prune_min_model_chars,
+                        **prune_kwargs,
+                    )
+                    _hs_saved_tok = int(_trial_res["saved_chars"]) // 4
+                    _hs_ratio = _hs_saved_tok / max(1, est_prompt_tokens)
+                    if (
+                        int(_trial_res["stubs_count"]) > 0
+                        and _hs_saved_tok >= self.reactive_compact_min_saved_tokens
+                        and _hs_ratio >= self.reactive_compact_min_ratio
+                    ):
+                        contents[:] = _trial_contents
+                        restart_prune_res = _trial_res
+                    else:
+                        self._debug_req(
+                            method,
+                            host,
+                            path,
+                            f"HARD-SIZE-COMPACT-SKIP reason=breakeven_rejected est_pt={est_prompt_tokens} "
+                            f"est_saved={_hs_saved_tok} ratio={_hs_ratio:.3f} "
+                            f"min_saved={self.reactive_compact_min_saved_tokens} min_ratio={self.reactive_compact_min_ratio:.2f}",
+                        )
+                else:
+                    restart_prune_res = prune_restart_context(
+                        contents,
+                        self._get_context_store(),
+                        keep_tail_msgs=max(0, len(contents) - prune_cutoff),
+                        min_tool_chars=self.restart_deep_prune_min_tool_chars,
+                        min_model_chars=self.restart_deep_prune_min_model_chars,
+                        **prune_kwargs,
+                    )
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
                     if not is_reapply and session_key is not None:
+                        _ext_existing = sorted(self._externalize_preserved_raw_indices.get(session_key) or [])
                         self._prune_epochs[session_key] = {
                             "mode": "restart",
                             "cutoff": prune_cutoff,
                             "preserved_idx": restart_prune_res.get("preserved_last_test_idx"),
                             "stub_indices": list(restart_prune_res.get("stub_indices") or []),
                             "model_summary_indices": list(restart_prune_res.get("model_summary_indices") or []),
+                            "externalize_raw_indices": _ext_existing,
                             "updated_at": time.time(),
                         }
                         self._save_prune_epochs()
@@ -2250,11 +2384,13 @@ class MitmPipeline:
                         self.stats["restart_model_summaries"] += int(restart_prune_res["model_summaries_count"])
                     _stub_list = list(restart_prune_res.get("stub_indices") or [])
                     _stub_disp = _stub_list[:16]
+                    _rp_reason = "hard_size_cap" if (hard_size_triggered and not restart_detected and not is_reapply) else ("reapply" if is_reapply else "restart_cold")
                     self._debug_req(
                         method,
                         host,
                         path,
-                        f"RESTART-DEEP-PRUNE chars={restart_prune_res['raw_chars']}->{restart_prune_res['out_chars']} "
+                        f"RESTART-DEEP-PRUNE reason={_rp_reason} ttl_src={model_ttl_src} "
+                        f"chars={restart_prune_res['raw_chars']}->{restart_prune_res['out_chars']} "
                         f"saved={restart_prune_res['saved_chars']} est_tok_saved={int(restart_prune_res['saved_chars']) // 4} "
                         f"tool_stubs={restart_prune_res['tool_stubs_count']} "
                         f"model_summaries={restart_prune_res['model_summaries_count']} "
@@ -2276,25 +2412,61 @@ class MitmPipeline:
                     assert prune_epoch is not None
                     prune_cutoff = int(prune_epoch["cutoff"])
                     expiry_kwargs = {"pinned_preserved_test_idx": prune_epoch.get("preserved_idx")}
-                expiry_res = prune_expired_tool_outputs(
-                    contents,
-                    self._get_context_store(),
-                    keep_tail_msgs=max(0, len(contents) - prune_cutoff),
-                    min_chars=self.compaction_on_expiry_min_chars,
-                    **expiry_kwargs,
-                )
+                if server_evicted_triggered and not idle_expiry_triggered:
+                    # Break-even gate for reactive upstream_eviction compaction:
+                    # reactive compaction pays full uncached cost for the pruned prompt
+                    # (w=0 conservative), so reject unless prompt size & savings are large.
+                    _trial_ec = copy.deepcopy(contents)
+                    _trial_er = prune_expired_tool_outputs(
+                        _trial_ec,
+                        self._get_context_store(),
+                        keep_tail_msgs=max(0, len(contents) - prune_cutoff),
+                        min_chars=self.compaction_on_expiry_min_chars,
+                        **expiry_kwargs,
+                    )
+                    _ec_saved_tok = int(_trial_er["saved_chars"]) // 4
+                    _ec_ratio = _ec_saved_tok / max(1, est_prompt_tokens)
+                    if (
+                        int(_trial_er["stubs_count"]) > 0
+                        and est_prompt_tokens >= self.reactive_compact_min_prompt_tokens
+                        and _ec_saved_tok >= self.reactive_compact_min_saved_tokens
+                        and _ec_ratio >= self.reactive_compact_min_ratio
+                    ):
+                        contents[:] = _trial_ec
+                        expiry_res = _trial_er
+                    else:
+                        self._debug_req(
+                            method,
+                            host,
+                            path,
+                            f"EXPIRY-COMPACT-SKIP reason=reactive_breakeven_rejected est_pt={est_prompt_tokens} "
+                            f"est_saved={_ec_saved_tok} ratio={_ec_ratio:.3f} "
+                            f"min_pt={self.reactive_compact_min_prompt_tokens} "
+                            f"min_saved={self.reactive_compact_min_saved_tokens} "
+                            f"min_ratio={self.reactive_compact_min_ratio:.2f}",
+                        )
+                else:
+                    expiry_res = prune_expired_tool_outputs(
+                        contents,
+                        self._get_context_store(),
+                        keep_tail_msgs=max(0, len(contents) - prune_cutoff),
+                        min_chars=self.compaction_on_expiry_min_chars,
+                        **expiry_kwargs,
+                    )
                 if server_evicted_triggered and session_key is not None:
                     self._server_evicted_sessions.discard(session_key)
                 if int(expiry_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
                     if expiry_triggered and session_key is not None:
+                        _ext_existing = sorted(self._externalize_preserved_raw_indices.get(session_key) or [])
                         self._prune_epochs[session_key] = {
                             "mode": "expiry",
                             "cutoff": prune_cutoff,
                             "preserved_idx": expiry_res.get("preserved_last_test_idx"),
                             "stub_indices": list(expiry_res.get("stub_indices") or []),
                             "model_summary_indices": [],
+                            "externalize_raw_indices": _ext_existing,
                             "updated_at": time.time(),
                         }
                         self._save_prune_epochs()
@@ -2308,7 +2480,8 @@ class MitmPipeline:
                         host,
                         path,
                         f"EXPIRY-COMPACT reason={expiry_trigger_reason if expiry_triggered else 'reapply'} "
-                        f"idle={idle_seconds if idle_seconds is not None else -1:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
+                        f"ttl_src={model_ttl_src} idle={idle_seconds if idle_seconds is not None else -1:.1f}s "
+                        f"thr={eff_expiry_idle_sec:.0f}s "
                         f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
                         f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']} "
                         f"cutoff={prune_cutoff} preserved_idx={expiry_res.get('preserved_last_test_idx')} "
@@ -2325,9 +2498,24 @@ class MitmPipeline:
                     skip_msg_indices=_ext_pinned,
                 )
                 if session_key is not None and ext_res.get("raw_preserved_indices"):
-                    self._externalize_preserved_raw_indices.setdefault(session_key, set()).update(
-                        int(i) for i in ext_res["raw_preserved_indices"]
-                    )
+                    _ext_set = self._externalize_preserved_raw_indices.setdefault(session_key, set())
+                    _prev_len = len(_ext_set)
+                    _ext_set.update(int(i) for i in ext_res["raw_preserved_indices"])
+                    if len(_ext_set) > _prev_len:
+                        if session_key not in self._prune_epochs:
+                            self._prune_epochs[session_key] = {
+                                "mode": "externalize_pin",
+                                "cutoff": 0,
+                                "preserved_idx": None,
+                                "stub_indices": [],
+                                "model_summary_indices": [],
+                                "externalize_raw_indices": sorted(_ext_set),
+                                "updated_at": time.time(),
+                            }
+                        else:
+                            self._prune_epochs[session_key]["externalize_raw_indices"] = sorted(_ext_set)
+                            self._prune_epochs[session_key]["updated_at"] = time.time()
+                        self._save_prune_epochs()
                 if ext_res["externalized"] > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True

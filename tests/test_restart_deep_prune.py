@@ -600,6 +600,9 @@ def test_reactive_compaction_on_server_upstream_eviction(
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "9999")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_PROMPT_TOKENS", "1000")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "1000")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.10")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
 
@@ -638,6 +641,204 @@ def test_reactive_compaction_on_server_upstream_eviction(
     assert sk not in pipe._server_evicted_sessions
     assert (mitm_dir / "prune_epochs.json").exists()
     assert r3.rewritten_text is not None
+
+
+def test_hydrogen_mid_idle_not_compacted_prefix_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hydrogen empirical TTL is ~1800s; at idle=600s neither expiry-compact nor
+    restart deep-prune may fire, keeping the prefix identical.
+    """
+    import time
+
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.delenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", raising=False)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    act_path = mitm_dir / "session_activity.json"
+    act = json.loads(act_path.read_text(encoding="utf-8"))
+    for k in list(act.keys()):
+        act[k] = time.time() - 600.0
+    act_path.write_text(json.dumps(act), encoding="utf-8")
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 0
+    assert addon_b.stats["expiry_compactions"] == 0
+    out = json.loads(r1.rewritten_text)["request"]["contents"] if r1.rewritten_text else contents
+    assert "[pruned " not in out[2]["parts"][0]["functionResponse"]["response"]["output"]
+
+
+def test_helium_idle_190s_compacts_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Helium empirical TTL is ~180s; at idle=190s expiry/restart prune runs immediately."""
+    import time
+
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.delenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", raising=False)
+    monkeypatch.delenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", raising=False)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    act_path = mitm_dir / "session_activity.json"
+    act = json.loads(act_path.read_text(encoding="utf-8"))
+    for k in list(act.keys()):
+        act[k] = time.time() - 190.0
+    act_path.write_text(json.dumps(act), encoding="utf-8")
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert (addon_b.stats["restart_deep_prunes"] + addon_b.stats["expiry_compactions"]) == 1
+    assert r1.rewritten_text is not None
+
+
+def test_reactive_eviction_small_reduction_rejected_and_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default break-even gate must REJECT reactive compaction when prompt size / savings
+    are small, leaving contents untouched and logging reactive_breakeven_rejected.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "9999")
+    monkeypatch.delenv("FROSTBYTE_REACTIVE_COMPACT_MIN_PROMPT_TOKENS", raising=False)
+    monkeypatch.delenv("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", raising=False)
+    monkeypatch.delenv("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", raising=False)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r1.metadata,
+    )
+    r2 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+        metadata=r2.metadata,
+    )
+    r3 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert pipe.stats["expiry_compactions"] == 0
+    out = json.loads(r3.rewritten_text)["request"]["contents"] if r3.rewritten_text else contents
+    assert "[pruned " not in out[2]["parts"][0]["functionResponse"]["response"]["output"]
+    dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8", errors="replace")
+    assert "EXPIRY-COMPACT-SKIP reason=reactive_breakeven_rejected" in dbg
+
+
+def test_hard_size_cap_compacts_large_prompt_with_breakeven_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When prompt exceeds hard_size_compact_tokens and reduction passes the break-even
+    gate, high-reduction compaction runs even at idle=0 and persists the epoch.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "2000")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "1000")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.20")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-hydrogen", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert pipe.stats["restart_deep_prunes"] == 1
+    assert (mitm_dir / "prune_epochs.json").exists()
+    assert r1.rewritten_text is not None
+    dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8", errors="replace")
+    assert "reason=hard_size_cap" in dbg
+
+
+def test_externalize_preserve_raw_indices_persists_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raw-preserved large functionResponse indices from preserve_latest=True must be
+    persisted in prune_epochs.json and remain protected after a process restart.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE", "1")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "4096")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "1")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    huge_out = "LOG LINE\n" * 900
+    contents1 = [
+        {"role": "user", "parts": [{"text": "Start session for persistent externalize pin."}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "big1", "name": "run_command", "args": {"CommandLine": "cat big.log"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "big1", "name": "run_command", "response": {"output": huge_out}}}]},
+    ]
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    pipe_a = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(pipe_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents1}})))
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"] if r1.rewritten_text else contents1
+    assert "archived in ContextStore" not in c1[2]["parts"][0]["functionResponse"]["response"]["output"]
+    assert (mitm_dir / "prune_epochs.json").exists()
+
+    # Simulate process restart with new MitmPipeline loading prune_epochs.json.
+    pipe_b = MitmPipeline(mitm_dir=mitm_dir)
+    contents2 = contents1 + [
+        {"role": "model", "parts": [{"text": "Menganalisis output log setelah restart."}]},
+        {"role": "user", "parts": [{"text": "Lanjutkan."}]},
+    ]
+    r2 = asyncio.run(pipe_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})))
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"] if r2.rewritten_text else contents2
+    assert "archived in ContextStore" not in c2[2]["parts"][0]["functionResponse"]["response"]["output"]
+    assert c2[2] == c1[2]
+
 
 
 
