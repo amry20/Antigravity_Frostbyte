@@ -128,6 +128,103 @@ class StaleStateDeadlockTests(unittest.TestCase):
         }
         self.assertEqual(hook._reset_stale_session_guard(state)["discovery_streak"], 2)
 
+    def test_verifier_mode_no_gate_violation_warning_on_dirty_repo(self) -> None:
+        self._board(
+            debate_status="waiting_main",
+            plan_debate_log=[{"actor": "reviewer", "text": "note"}],
+            workspace_cwd=self._tmp.name,
+        )
+        out = hook.handle_post_invocation(
+            {"conversationId": "s1", "response": "done", "toolCalls": []},
+            config=hook.Config(data_dir=Path(self._tmp.name) / "data"),
+        )
+        joined = json.dumps(out)
+        self.assertNotIn("FrostByte Gate Violation", joined)
+        self.assertNotIn("plan_consensus=approved", joined)
+
+    def test_verifier_mode_no_waiting_main_execution_brief(self) -> None:
+        from frostbyte import smart_router
+
+        self._board(
+            debate_status="waiting_main",
+            plan_debate_log=[{"actor": "reviewer", "text": "note"}],
+        )
+        fake_dec = {
+            "route": "tools",
+            "policy": "smart",
+            "router_source": "heuristic",
+            "router_model": "none",
+            "router_ms": 1,
+            "reason": "test",
+            "requires_post_review": True,
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FROSTBYTE_COLLAB_DIR": self._tmp.name,
+                "FROSTBYTE_MITM_DIR": str(Path(self._tmp.name) / "mitm"),
+            },
+            clear=False,
+        ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+            smart_router, "compute_git_diff_hash", return_value=""
+        ), patch.object(
+            smart_router, "trigger_collab_job_async", return_value=False
+        ):
+            os.environ.pop("FROSTBYTE_ARCHITECTURE", None)
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+            out = hook.handle_pre_invocation(
+                {
+                    "conversationId": "s1",
+                    "prompt": "fix a bug in hook.py",
+                    "invocationNum": 0,
+                    "workspacePath": self._tmp.name,
+                },
+                config=hook.Config(data_dir=Path(self._tmp.name) / "data"),
+            )
+        joined = json.dumps(out)
+        self.assertNotIn("FrostByte Execution Brief", joined)
+        self.assertNotIn("cast your plan-vote", joined)
+        self.assertNotIn("do not edit until the gate approves", joined)
+        self.assertIn("Verifier (default architecture C)", joined)
+
+    def test_collaboration_mode_keeps_collab_gate_wording(self) -> None:
+        from frostbyte import smart_router
+
+        fake_dec = {
+            "route": "tools",
+            "policy": "smart",
+            "router_source": "heuristic",
+            "router_model": "none",
+            "router_ms": 1,
+            "reason": "test",
+            "requires_post_review": True,
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FROSTBYTE_COLLAB_DIR": self._tmp.name,
+                "FROSTBYTE_MITM_DIR": str(Path(self._tmp.name) / "mitm"),
+                "FROSTBYTE_ARCHITECTURE": "collaboration",
+            },
+            clear=False,
+        ), patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_dec), patch.object(
+            smart_router, "compute_git_diff_hash", return_value=""
+        ), patch.object(
+            smart_router, "trigger_collab_job_async", return_value=False
+        ):
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+            out = hook.handle_pre_invocation(
+                {
+                    "conversationId": "s1",
+                    "prompt": "fix a bug in hook.py",
+                    "invocationNum": 0,
+                    "workspacePath": self._tmp.name,
+                },
+                config=hook.Config(data_dir=Path(self._tmp.name) / "data"),
+            )
+        joined = json.dumps(out)
+        self.assertIn("Collab Gate: Senior Reviewer debate", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

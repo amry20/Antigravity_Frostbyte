@@ -3318,6 +3318,7 @@ def handle_pre_invocation(
                 pass
         if (
             route == "tools"
+            and collab_blackboard.architecture_mode() == "collaboration"
             and isinstance(_debate_board, dict)
             and str(_debate_board.get("debate_status") or "").strip().lower() == "waiting_main"
         ):
@@ -3522,11 +3523,18 @@ def handle_pre_invocation(
                     prespin_gate_hint = _plan_gate_instruction(rid, cdir=cdir)
                     if prespin_gate_hint:
                         parts_msg.append(prespin_gate_hint)
-                parts_msg.append(
-                    "Collab Gate: Senior Reviewer debate (native gemini-3-flash) is active for this task. "
-                    "Its packet arrives as a board advisory; verify claims locally, cast your plan-vote, "
-                    "and do not edit until the gate approves."
-                )
+                if collab_blackboard.architecture_mode() == "collaboration":
+                    parts_msg.append(
+                        "Collab Gate: Senior Reviewer debate (native gemini-3-flash) is active for this task. "
+                        "Its packet arrives as a board advisory; verify claims locally, cast your plan-vote, "
+                        "and do not edit until the gate approves."
+                    )
+                else:
+                    parts_msg.append(
+                        "Verifier (default architecture C): native gemini-3-flash verifier checks your plan "
+                        "against workspace evidence (advisory, non-blocking). No plan-vote is required; "
+                        "verify claims locally and proceed."
+                    )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             helper_note_tools = str(decision.get("helper_note") or "").strip()
             if helper_note_tools:
@@ -3981,9 +3989,12 @@ def handle_post_invocation(
             if conv_id and conv_id != "default":
                 from . import collab_blackboard
 
-                cdir_v = collab_blackboard.resolve_collab_dir()
-                bpath_v, _ = collab_blackboard._board_paths(conv_id, cdir_v)
-                if bpath_v.is_file():
+                if collab_blackboard.architecture_mode() != "collaboration":
+                    bpath_v = None
+                else:
+                    cdir_v = collab_blackboard.resolve_collab_dir()
+                    bpath_v, _ = collab_blackboard._board_paths(conv_id, cdir_v)
+                if bpath_v is not None and bpath_v.is_file():
                     board_v = collab_blackboard.load_blackboard(conv_id, base_dir=cdir_v)
                     live_v = (
                         str(board_v.get("debate_status") or "").strip().lower()
