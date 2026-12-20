@@ -69,6 +69,7 @@ def test_controlled_restart_deep_prune_reduces_uncached_and_preserves_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     store = ContextStore(tmp_path / "context.db")
     contents = _build_large_session_contents()
     before_chars = _total_chars(contents)
@@ -114,6 +115,7 @@ def test_mitm_pipeline_triggers_restart_deep_prune_once_after_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -183,6 +185,7 @@ def test_restart_prune_persists_on_next_request_no_prefix_flip(
     re-applied with the same cutoff on later requests in the session.
     """
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -227,6 +230,7 @@ def test_prune_epoch_pins_preserved_test_result_when_new_test_arrives(
     must NOT un-protect the earlier test/accept message inside the frozen prefix.
     """
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -286,6 +290,7 @@ def test_prune_epoch_does_not_leak_to_new_session(
 ) -> None:
     """A new session with a distinct initial user prompt must not inherit an old session's prune epoch."""
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -330,6 +335,7 @@ def test_prune_epoch_persists_across_process_restart_no_second_drop(
     of triggering a fresh restart prune and paying a second msg[4] cache drop.
     """
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -429,6 +435,7 @@ def test_cache_drop_label_distinguishes_restart_prune_from_thoughts_dropped(
     even when thoughts_dropped is True elsewhere in the request.
     """
     monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
     monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
     mitm_dir = tmp_path / "mitm"
     mitm_dir.mkdir()
@@ -508,5 +515,129 @@ def test_externalize_pins_raw_latest_response_across_turns(
     c2 = json.loads(r2.rewritten_text)["request"]["contents"] if r2.rewritten_text else contents2
     assert "archived in ContextStore" not in c2[2]["parts"][0]["functionResponse"]["response"]["output"]
     assert c2[2] == c1[2]
+
+
+def test_restart_deep_prune_skips_warm_session_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default warm-cache guard (270s) must NOT prune a warm session after a quick restart."""
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.delenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", raising=False)
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 0
+    assert not (mitm_dir / "prune_epochs.json").exists()
+    out = json.loads(r1.rewritten_text)["request"]["contents"] if r1.rewritten_text else contents
+    assert "[pruned " not in out[2]["parts"][0]["functionResponse"]["response"]["output"]
+
+
+def test_restart_deep_prune_runs_when_cold_idle_exceeds_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When idle >= 270s (cold cache), restart_deep_prune runs and persists prune_epochs.json."""
+    import time
+
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.delenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", raising=False)
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    # Backdate session_activity.json by 300s to simulate a cold restart.
+    act_path = mitm_dir / "session_activity.json"
+    act = json.loads(act_path.read_text(encoding="utf-8"))
+    for k in list(act.keys()):
+        act[k] = time.time() - 300.0
+    act_path.write_text(json.dumps(act), encoding="utf-8")
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    assert (mitm_dir / "prune_epochs.json").exists()
+    assert r1.rewritten_text is not None
+
+
+def test_reactive_compaction_on_server_upstream_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When server confirms upstream_eviction on a wire-identical request, the next
+    turn triggers reactive compaction and persists the epoch (without guessing TTL).
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "9999")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r1.metadata,
+    )
+    assert pipe.stats["expiry_compactions"] == 0
+
+    # Identical request returns cached=0 -> upstream_eviction marks session evicted.
+    r2 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
+        metadata=r2.metadata,
+    )
+    sk = r2.metadata["frostbyte_req"]["session_key"]
+    assert sk in pipe._server_evicted_sessions
+
+    # Next turn reacts to confirmed server eviction -> compacts once & persists epoch.
+    r3 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert pipe.stats["expiry_compactions"] == 1
+    assert sk not in pipe._server_evicted_sessions
+    assert (mitm_dir / "prune_epochs.json").exists()
+    assert r3.rewritten_text is not None
+
 
 

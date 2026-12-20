@@ -292,6 +292,9 @@ class MitmPipeline:
         # due to preserve_latest=True so they are never retroactively externalized
         # inside a warm prefix when later messages arrive.
         self._externalize_preserved_raw_indices: dict[tuple[str, ...], set[int]] = {}
+        # Sessions where upstream confirmed cache eviction on a wire-identical request;
+        # triggers a one-shot reactive compaction on the next turn without guessing TTL.
+        self._server_evicted_sessions: set[tuple[str, ...]] = set()
         self._session_activity_path = d / "session_activity.json"
         self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
         self._codex_resp_map_path = d / "codex_resp_sessions.json"
@@ -635,6 +638,11 @@ class MitmPipeline:
         )
         self.restart_deep_prune_min_model_chars = max(
             400, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_MODEL_CHARS", "1200"))
+        )
+        # Warm-cache guard: a local proxy restart does not evict Google's server KV cache.
+        # Default 270s matches empirical usage.jsonl (0-180s ~86-99% hit, 270s+ ~0% hit).
+        self.restart_deep_prune_min_idle_sec = max(
+            0.0, float(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "270"))
         )
         self.frostshield_enabled = bool(cfg.get("frostshield_enabled", True))
         self.frostshield_checkpoint_preslim = bool(cfg.get("frostshield_checkpoint_preslim", True))
@@ -2160,19 +2168,45 @@ class MitmPipeline:
                 "preserved_last_test_idx": None,
             }
             prune_epoch = self._prune_epochs.get(session_key) if session_key is not None else None
-            expiry_triggered = (
-                self.compaction_on_expiry_enabled
-                and codex_meta is None
-                and not is_helper
-                and not is_checkpoint
-                and idle_seconds is not None
-                and idle_seconds >= self.compaction_on_expiry_idle_sec
-            )
             has_persisted_restart_epoch = (
                 prune_epoch is not None
                 and prune_epoch.get("mode") == "restart"
                 and len(contents) >= int(prune_epoch.get("cutoff", 0))
             )
+            if (
+                restart_detected
+                and not has_persisted_restart_epoch
+                and self.restart_deep_prune_min_idle_sec > 0
+                and idle_seconds is not None
+                and idle_seconds < self.restart_deep_prune_min_idle_sec
+            ):
+                restart_detected = False
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"RESTART-DEEP-PRUNE-SKIP reason=warm_cache idle={idle_seconds:.1f}s "
+                    f"min_idle={self.restart_deep_prune_min_idle_sec:.0f}s",
+                )
+            server_evicted_triggered = (
+                self.compaction_on_expiry_enabled
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and session_key is not None
+                and session_key in self._server_evicted_sessions
+            )
+            expiry_triggered = (
+                self.compaction_on_expiry_enabled
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and (
+                    (idle_seconds is not None and idle_seconds >= self.compaction_on_expiry_idle_sec)
+                    or server_evicted_triggered
+                )
+            )
+            expiry_trigger_reason = "server_evicted" if server_evicted_triggered else "idle_expiry"
             if (
                 (restart_detected and not has_persisted_restart_epoch)
                 or (
@@ -2249,6 +2283,8 @@ class MitmPipeline:
                     min_chars=self.compaction_on_expiry_min_chars,
                     **expiry_kwargs,
                 )
+                if server_evicted_triggered and session_key is not None:
+                    self._server_evicted_sessions.discard(session_key)
                 if int(expiry_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
@@ -2271,7 +2307,8 @@ class MitmPipeline:
                         method,
                         host,
                         path,
-                        f"EXPIRY-COMPACT idle={idle_seconds if idle_seconds is not None else -1:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
+                        f"EXPIRY-COMPACT reason={expiry_trigger_reason if expiry_triggered else 'reapply'} "
+                        f"idle={idle_seconds if idle_seconds is not None else -1:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
                         f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
                         f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']} "
                         f"cutoff={prune_cutoff} preserved_idx={expiry_res.get('preserved_last_test_idx')} "
@@ -3248,6 +3285,12 @@ class MitmPipeline:
                 prev_recent_pts.append(curr_pt_val)
             next_recent_pts = prev_recent_pts[-16:]
             is_upstream_drop_r = cache_drop_reason in ("upstream_eviction", "upstream_replica_drift")
+            _evict_sk = req_meta.get("session_key")
+            if isinstance(_evict_sk, tuple):
+                if cache_drop_reason == "upstream_eviction":
+                    self._server_evicted_sessions.add(_evict_sk)
+                elif curr_pt_val > 0 and curr_ct >= int(0.7 * max(1, min(curr_pt_val, int((prev_snap or {}).get("prompt_tokens") or curr_pt_val)))):
+                    self._server_evicted_sessions.discard(_evict_sk)
             if is_upstream_drop_r:
                 next_peak_ct = prev_ct_eff
                 next_peak_at = (
