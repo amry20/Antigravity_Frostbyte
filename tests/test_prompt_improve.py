@@ -1,0 +1,286 @@
+"""Tests for Tahap 1 Prompt Improvement (`frostbyte.prompt_improve`)."""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from frostbyte.config import Config
+from frostbyte.context_store import ContextStore
+from frostbyte.dashboard import make_handler
+from frostbyte.epoch_memory import extract_structured_memory
+from frostbyte.prompt_improve import (
+    REPORT_FORMAT,
+    call_prompt_slot_fill_helper,
+    classify_prompt,
+    format_side_by_side,
+    improve_prompt,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# 10 representative historical short user prompts from this repo's work
+HISTORICAL_10_PROMPTS = [
+    "Perbaiki bug backoff 401 di src/frostbyte/mitm_pipeline.py, jangan ubah model default.",
+    "Audit dashboard cache resilience, jangan sentuh gemini-web2api/.",
+    "Tambah opsi gemini-3.5-flash-lite di dropdown UI src/frostbyte/static/dashboard.html tanpa mengubah default.",
+    "Cek log debug.jsonl untuk payload > 2048 byte, jangan baca kredensial.",
+    "Rapikan test regresi tests/test_epoch_memory.py, pastikan 48 test tetap lulus.",
+    "Investigasi penyebab 401 di /v1internal:generateContent tanpa probe beruntun.",
+    "Update MEMORY.md setelah perbaikan selesai, jangan simpan token atau rahasia.",
+    "Bangun CLI frostbyte prompt untuk merapikan prompt pendek, fail-open bila helper gagal.",
+    "Perbaiki typo ringan di src/frostbyte/epoch_memory.py, jangan hapus gate verifikasi.",
+    "Verifikasi cache hit sesudah restart, dilarang restart proxy otomatis tanpa izin.",
+]
+
+
+def test_classify_prompt_modes() -> None:
+    assert classify_prompt("ya").action == "skip_short_continuation"
+    assert classify_prompt("commit").action == "skip_short_continuation"
+    assert classify_prompt("lanjut").action == "skip_short_continuation"
+    assert classify_prompt("mending tambah pilihan 3.5 flash lite aja gak sih?").action == "skip_pure_question"
+    assert classify_prompt("apa bedanya compact dan prune?").action == "skip_pure_question"
+    assert classify_prompt("tolong cek token sk-1234567890abcdef1234567890abcdef").action == "flagged_secret"
+    assert classify_prompt("jalankan git reset --hard sekarang").action == "flagged_destructive"
+    assert classify_prompt("rm -rf /tmp/foo dan bersihkan repo").action == "flagged_destructive"
+    assert classify_prompt("Perbaiki backoff 401 di mitm_pipeline.py, jangan ubah default.").action == "improve"
+
+
+def test_evidence_modes(tmp_path: Path) -> None:
+    # 1. no_repo
+    non_repo = tmp_path / "plain_dir"
+    non_repo.mkdir()
+    r_none = improve_prompt("Buat modul parser CSV baru dengan test.", cwd=non_repo, use_helper=False)
+    assert r_none.evidence_mode == "no_repo"
+    assert "Fakta project: kosong" in r_none.improved
+    assert "Petakan keadaan" in r_none.improved
+
+    # 2. repo_no_memory
+    repo_no_mem = tmp_path / "repo_no_mem"
+    repo_no_mem.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo_no_mem), check=True, capture_output=True)
+    r_no_mem = improve_prompt("Tambahkan validasi input di app.py tanpa ubah API.", cwd=repo_no_mem, use_helper=False)
+    assert r_no_mem.evidence_mode == "repo_no_memory"
+    assert "MEMORY.md: tidak ditemukan" in r_no_mem.improved
+
+    # 3. repo_with_memory + epoch memory
+    store = ContextStore(tmp_path / "context.db")
+    store.save_epoch_memory("s1", extract_structured_memory("## DECISIONS\n- Use ProxyHandler({}) for helpers\n"))
+    r_full = improve_prompt(
+        "Perbaiki bug timeout di src/frostbyte/mitm_pipeline.py tanpa menyentuh gemini-web2api/.",
+        cwd=REPO_ROOT,
+        context_db_path=tmp_path / "context.db",
+        sid="s1",
+        use_helper=False,
+    )
+    assert r_full.evidence_mode == "repo_with_memory"
+    assert "ProxyHandler" in r_full.improved
+    assert REPORT_FORMAT in r_full.improved
+
+
+def test_grounding_gate_rejects_fabricated_facts() -> None:
+    def _hallucinating_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Perbaiki backoff 401 di mitm_pipeline.py",
+                "konteks": [
+                    "Commit deadbeef1234 menyebutkan perbaikan di src/frostbyte/palsu_banget.py dengan 999999 token.",
+                    "Perubahan terkait mitm_pipeline.py.",
+                ],
+                "batasan": ["Jangan mengubah default tanpa bukti."],
+                "tugas": ["Cek src/frostbyte/mitm_pipeline.py."],
+                "bukti_lulus": ["Suite lulus."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 180,
+            "output_tokens": 60,
+            "latency_ms": 210,
+        }
+
+    res = improve_prompt(
+        "Perbaiki backoff 401 di src/frostbyte/mitm_pipeline.py, jangan ubah default.",
+        cwd=REPO_ROOT,
+        slot_filler=_hallucinating_helper,
+        use_helper=True,
+    )
+    assert res.status == "improved"
+    assert res.helper_used is True
+    assert res.metrics["rejected"] >= 1
+    assert "deadbeef1234" not in res.improved
+    assert "palsu_banget.py" not in res.improved
+    assert "999999" not in res.improved
+    assert res.missing_negations == []
+    assert res.missing_numbers == []
+    assert res.missing_paths == []
+
+
+def test_typo_handling_light_vs_ambiguous() -> None:
+    res = improve_prompt(
+        "prbaiki bug yg ada di src/frostbyte/tidak_ada_file_xyz.py jgn ubah angka 42.",
+        cwd=REPO_ROOT,
+        use_helper=False,
+    )
+    assert "perbaiki" in res.slots["tujuan"].lower()
+    assert res.typo_warnings
+    assert any("tidak_ada_file_xyz.py" in w for w in res.typo_warnings)
+    assert any("jgn" in w.lower() for w in res.typo_warnings)
+    assert res.missing_numbers == []
+
+
+def test_fail_open_when_helper_fails() -> None:
+    raw = "Perbaiki bug cache di src/frostbyte/mitm_pipeline.py tanpa ubah prefix."
+
+    def _boom(_p: str) -> str:
+        raise RuntimeError("helper offline")
+
+    res = improve_prompt(raw, cwd=REPO_ROOT, slot_filler=_boom, use_helper=True)
+    assert res.status == "fallback"
+    assert res.helper_used is False
+    assert res.improved == raw
+    assert "RuntimeError" in res.metrics["helper_error"]
+
+
+def test_helper_transport_bypasses_proxy_and_records_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    recorded: list[dict] = []
+
+    class _FakeResp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def open(self, req, timeout=10.0):
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["data"] = req.data
+            return _FakeResp(json.dumps({
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                    "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 20},
+                }
+            }).encode("utf-8"))
+
+    def _fake_build_opener(*handlers):
+        captured["handlers"] = handlers
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fake_build_opener)
+    out = call_prompt_slot_fill_helper(
+        "format prompt",
+        upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        headers={
+            "authorization": "Bearer dummy",
+            "x-client-meta": "kept",
+            "content-length": "999999",
+            "connection": "keep-alive",
+        },
+        wrapper_template={"project": "p1", "contents": [{"text": "X" * 100_000}]},
+        model="gemini-3.5-flash-lite",
+        record_usage=recorded.append,
+    )
+    assert any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in captured["handlers"])
+    hdrs = captured["headers"]
+    assert hdrs["x-client-meta"] == "kept"
+    assert "content-length" not in hdrs
+    assert "connection" not in hdrs
+    assert len(captured["data"]) < 2048
+    assert out["prompt_tokens"] == 90
+    assert out["output_tokens"] == 20
+    assert recorded and recorded[0]["is_helper"] is True and recorded[0]["turn_kind"] == "prompt_improve"
+
+    # Verify HTTPError 401 is also recorded without headers/body
+    class _FailOpener:
+        def open(self, req, timeout=10.0):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", None, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: _FailOpener())
+    with pytest.raises(urllib.error.HTTPError):
+        call_prompt_slot_fill_helper(
+            "format prompt",
+            upstream_url="https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+            headers={"authorization": "Bearer dummy"},
+            wrapper_template={"project": "p1"},
+            model="gemini-3.5-flash-lite",
+            record_usage=recorded.append,
+        )
+    assert recorded[-1]["status_code"] == 401
+
+
+def test_cli_prompt_command_json_and_side_by_side() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "frostbyte.cli", "prompt", "Perbaiki bug 401 di mitm_pipeline.py, jangan ubah model default.", "--no-helper", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ok"] is True
+    assert data["status"] == "improved"
+    assert data["missing_negations"] == []
+    assert data["missing_numbers"] == []
+    assert REPORT_FORMAT in data["improved"]
+
+    # Side-by-side formatting smoke
+    res = improve_prompt("Perbaiki bug 401 tanpa ubah default.", cwd=REPO_ROOT, use_helper=False)
+    rendered = format_side_by_side(res, width=100)
+    assert "PROMPT ASLI" in rendered
+    assert "HASIL IMPROVEMENT" in rendered
+
+
+def test_dashboard_prompt_improve_endpoint_and_composer_tab(tmp_path: Path) -> None:
+    cfg = Config(data_dir=tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_port=0))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/prompt-improve",
+            data=json.dumps({
+                "prompt": "Perbaiki typo di src/frostbyte/cli.py tanpa ubah flag lama.",
+                "cwd": str(REPO_ROOT),
+                "use_helper": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert data["status"] == "improved"
+        assert data["missing_negations"] == []
+
+        # Composer tab must exist in dashboard HTML
+        html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
+        assert 'data-tab="composer"' in html
+        assert 'id="sec-composer"' in html
+        assert "runPromptImprove" in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
+    assert len(HISTORICAL_10_PROMPTS) == 10
+    for p in HISTORICAL_10_PROMPTS:
+        res = improve_prompt(p, cwd=REPO_ROOT, use_helper=False)
+        assert res.status == "improved", f"unexpected status for: {p}"
+        assert f"> {p}" in res.improved, f"verbatim original missing for: {p}"
+        assert res.missing_negations == [], f"lost negations {res.missing_negations} for: {p}"
+        assert res.missing_numbers == [], f"lost numbers {res.missing_numbers} for: {p}"
+        assert res.missing_paths == [], f"lost paths {res.missing_paths} for: {p}"
+        assert REPORT_FORMAT in res.improved

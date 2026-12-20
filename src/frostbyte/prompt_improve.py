@@ -1,0 +1,936 @@
+"""Prompt Improvement (Tahap 1): deterministic evidence + grounded slot-fill.
+
+Converts short free-form user prompts into structured working prompts while:
+- Keeping the verbatim user prompt (which always wins on conflict).
+- Never fabricating hashes, file paths, numbers, or project facts.
+- Reusing ``epoch_memory.verify_summary_grounding`` as the single grounding gate.
+- Reusing ``safe_mode.detect_safe_mode`` to flag secrets without enriching them.
+- Bypassing local MITM proxy env vars (``ProxyHandler({})``) and using exclude-list
+  headers matching the working CloudCode helpers in ``mitm_pipeline.py``.
+- Failing open cleanly: any helper error or timeout falls back to deterministic
+  assembly (or verbatim original when requested/skipped).
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .context_store import ContextStore
+from .epoch_memory import verify_summary_grounding
+from .safe_mode import detect_safe_mode
+
+REPORT_FORMAT = "ROOT CAUSE / EVIDENCE / DECISION / RISKS / VERIFY / IDEAS / UNVERIFIED"
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
+_FILE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:[A-Za-z0-9_.-]+[/\\])+[A-Za-z0-9_.-]+(?::\d+)?|"
+    r"[A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|jsx|json|jsonl|md|toml|yaml|yml|html|css|bat|sh|sql|db)(?::\d+)?)"
+)
+_NUMBER_RE = re.compile(r"\b\d+(?:[.,_]\d+)?%?\b")
+
+_NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(rf"\b{w}\b", re.IGNORECASE)
+    for w in (
+        "jangan",
+        "tidak",
+        "bukan",
+        "tanpa",
+        "dilarang",
+        "hindari",
+        "kecuali",
+        "belum",
+        "never",
+        "don't",
+        "do not",
+        "must not",
+        "without",
+        "avoid",
+        "no",
+    )
+)
+
+_DESTRUCTIVE_RE = re.compile(
+    r"(?i)("
+    r"\brm\s+-rf\b|"
+    r"\bgit\s+reset\s+--hard\b|"
+    r"\bgit\s+clean\s+-fd\b|"
+    r"\bforce[- ]?push\b|\b--force\b|"
+    r"\bdrop\s+table\b|\btruncate\s+table\b|\bdelete\s+database\b|"
+    r"\bhapus\s+semua\b|\bhapus\s+database\b|\bhapus\s+data\b|"
+    r"\bformat\s+disk\b|\bwipe\b|"
+    r"\boverwrite\s+uncommitted\b|\btimpa\s+kerja\s+belum\s+ter-?commit\b"
+    r")"
+)
+
+_SHORT_CONTINUATION_RE = re.compile(
+    r"^\s*(?:ya|iya|ok|oke|okay|lanjut|lanjutkan|gas|sip|commit|push|done|next|coba|cek|tes|test|yes|no|stop|batal|skip|y|n)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+_ACTION_VERB_RE = re.compile(
+    r"\b(fix|perbaiki|buat|bangun|tambah|tambahkan|hapus|audit|cek|verifikasi|uji|refactor|"
+    r"ubah|ganti|update|implement|bikin|tulis|rapikan|investigasi|temukan|buktikan|commit|"
+    r"pasang|install|debug|analisa|analisis|optimasi|migrasi|sinkron)\b",
+    re.IGNORECASE,
+)
+
+_PURE_QUESTION_START_RE = re.compile(
+    r"^\s*(?:apa|apakah|kenapa|mengapa|bagaimana|gimana|kapan|siapa|mana|dimana|di mana|"
+    r"mending|lebih baik|bolehkah|bisakah|what|why|how|when|where|which|should|is it|can i)\b",
+    re.IGNORECASE,
+)
+
+_TYPO_NEAR_NEGATION_RE = re.compile(
+    r"\b(jgn|jngan|jangn|tdk|tida|tidk|jngn|dlarang|dilrang|tnpa|tampa|bkna|hindri)\b",
+    re.IGNORECASE,
+)
+
+_LIGHT_TYPO_MAP: dict[str, str] = {
+    "prbaiki": "perbaiki",
+    "perbaki": "perbaiki",
+    "bikin": "buat",
+    "tmbah": "tambah",
+    "tmbahkan": "tambahkan",
+    "cekkan": "cek",
+    "benerin": "perbaiki",
+    "buatin": "buat",
+    "ilang": "hilang",
+    "minta": "minta",
+    "kasi": "beri",
+    "yg": "yang",
+    "utk": "untuk",
+    "dgn": "dengan",
+    "krn": "karena",
+    "blm": "belum",
+    "sdh": "sudah",
+    "bisa": "bisa",
+    "gk": "tidak",
+    "ga": "tidak",
+    "gak": "tidak",
+    "g": "tidak",
+}
+
+_EXCLUDED_HEADERS = frozenset({"content-length", "host", "accept-encoding", "connection"})
+_SLOT_FIELDS = ("tujuan", "konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo")
+
+
+@dataclass
+class PromptClassification:
+    action: str  # "improve" | "skip_short_continuation" | "skip_pure_question" | "flagged_secret" | "flagged_destructive"
+    reason: str
+    flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PromptEvidence:
+    mode: str  # "repo_with_memory" | "repo_no_memory" | "no_repo"
+    cwd: str
+    memory_md: str = ""
+    git_status: str = ""
+    git_log: str = ""
+    repo_map: str = ""
+    epoch_memory_text: str = ""
+    known_files: list[str] = field(default_factory=list)
+
+    def combined_source_text(self) -> str:
+        parts = [
+            self.memory_md,
+            self.git_status,
+            self.git_log,
+            self.repo_map,
+            self.epoch_memory_text,
+            "\n".join(self.known_files),
+        ]
+        return "\n\n".join(p for p in parts if p)
+
+
+@dataclass
+class PromptImproveResult:
+    original: str
+    improved: str
+    status: str  # "improved" | "skipped" | "flagged" | "fallback"
+    action: str
+    reason: str
+    evidence_mode: str
+    helper_used: bool
+    slots: dict[str, Any]
+    typo_warnings: list[str]
+    rejected_items: list[dict[str, Any]]
+    missing_negations: list[str]
+    missing_numbers: list[str]
+    missing_paths: list[str]
+    metrics: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def classify_prompt(prompt: str) -> PromptClassification:
+    """Classify whether a user prompt should be improved, skipped, or flagged."""
+    clean = str(prompt or "").strip()
+    if not clean:
+        return PromptClassification("skip_short_continuation", "empty_prompt")
+
+    flags: list[str] = []
+    safe = detect_safe_mode(clean)
+    if safe.has_secrets:
+        flags.append("contains_secret_or_credential")
+        return PromptClassification(
+            "flagged_secret",
+            f"safe_mode:{','.join(safe.reasons) or 'secret_detected'}",
+            flags=flags,
+        )
+
+    dest_m = _DESTRUCTIVE_RE.search(clean)
+    if dest_m:
+        flags.append("destructive_operation")
+        return PromptClassification(
+            "flagged_destructive",
+            f"destructive:{dest_m.group(0).strip()}",
+            flags=flags,
+        )
+
+    if _SHORT_CONTINUATION_RE.match(clean):
+        return PromptClassification("skip_short_continuation", "short_continuation")
+
+    has_action = bool(_ACTION_VERB_RE.search(clean))
+    if clean.endswith("?") and not re.search(r"\b(tolong|silakan|langsung|gas|kerjakan)\b", clean, re.IGNORECASE):
+        if _PURE_QUESTION_START_RE.search(clean) or not has_action:
+            return PromptClassification("skip_pure_question", "pure_question")
+
+    if _PURE_QUESTION_START_RE.search(clean) and not has_action and len(clean.split()) <= 16:
+        return PromptClassification("skip_pure_question", "pure_question")
+
+    if len(clean) < 12 and not has_action:
+        return PromptClassification("skip_short_continuation", "too_short")
+
+    return PromptClassification("improve", "actionable_prompt", flags=flags)
+
+
+def _extract_negations(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for rx in _NEGATION_PATTERNS:
+        for m in rx.finditer(text):
+            tok = m.group(0).lower()
+            if tok not in seen:
+                seen.add(tok)
+                found.append(tok)
+    return found
+
+
+def _extract_numbers(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    masked = _FILE_PATH_RE.sub(lambda m: " " * len(m.group(0)), text)
+    for m in _NUMBER_RE.finditer(masked):
+        tok = m.group(0)
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    return found
+
+
+def _extract_paths(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _FILE_PATH_RE.finditer(text):
+        tok = m.group(1)
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    return found
+
+
+def _run_git(cwd: Path, args: list[str], timeout: float = 3.0) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, list[str]]:
+    if not cwd.exists() or not cwd.is_dir():
+        return "", []
+    skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "gemini-web2api"}
+    entries: list[str] = []
+    known_files: list[str] = []
+    try:
+        top = sorted(cwd.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        for item in top:
+            if item.name in skip_dirs:
+                continue
+            rel = item.name + ("/" if item.is_dir() else "")
+            entries.append(rel)
+            known_files.append(item.name)
+            if item.is_dir() and len(known_files) < 120:
+                try:
+                    for sub in sorted(item.iterdir(), key=lambda p: p.name.lower())[:25]:
+                        if sub.name in skip_dirs:
+                            continue
+                        sub_rel = f"{item.name}/{sub.name}"
+                        known_files.append(sub_rel)
+                        if sub.is_dir():
+                            try:
+                                for leaf in sorted(sub.iterdir(), key=lambda p: p.name.lower())[:20]:
+                                    if leaf.name in skip_dirs:
+                                        continue
+                                    known_files.append(f"{item.name}/{sub.name}/{leaf.name}")
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            if len(entries) >= max_entries:
+                break
+    except OSError:
+        return "", []
+    return "Top-level: " + ", ".join(entries), known_files
+
+
+def _extract_memory_excerpt(path: Path, *, max_chars: int = 1600) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    keep_lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("#", "- ")):
+            keep_lines.append(line[:220])
+        if sum(len(x) + 1 for x in keep_lines) >= max_chars:
+            break
+    return "\n".join(keep_lines)[:max_chars]
+
+
+def _load_epoch_memory_text(context_db_path: Path | None, sid: str = "") -> str:
+    if context_db_path is None or not context_db_path.exists():
+        return ""
+    try:
+        store = ContextStore(context_db_path)
+        rec = store.load_epoch_memory(sid) if sid else None
+        if rec is None:
+            sessions = store.list_epoch_memories(limit=1)
+            if sessions:
+                rec = store.load_epoch_memory(str(sessions[0].get("session_key") or ""))
+        if not isinstance(rec, dict):
+            return ""
+        mem = rec.get("memory")
+        if not isinstance(mem, dict):
+            return ""
+        lines: list[str] = []
+        for sec in ("constraints", "decisions", "risks", "unverified", "open_tasks", "verify"):
+            items = mem.get(sec)
+            if isinstance(items, list):
+                for it in items[:4]:
+                    txt = str(it.get("text") if isinstance(it, dict) else it).strip()
+                    if txt:
+                        lines.append(f"- [{sec}] {txt[:200]}")
+        ideas = mem.get("ideas")
+        if isinstance(ideas, list):
+            for it in ideas[:3]:
+                if isinstance(it, dict) and str(it.get("status") or "open") == "open":
+                    lines.append(f"- [idea:open] {str(it.get('text') or '').strip()[:200]}")
+        return "\n".join(lines)[:1200]
+    except Exception:
+        return ""
+
+
+def collect_prompt_evidence(
+    cwd: str | Path | None = None,
+    *,
+    context_db_path: Path | None = None,
+    sid: str = "",
+) -> PromptEvidence:
+    """Assemble bounded, deterministic evidence without reading any credential files."""
+    target = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    if not target.exists() or not target.is_dir():
+        return PromptEvidence(mode="no_repo", cwd=str(target))
+
+    is_git = bool(_run_git(target, ["rev-parse", "--is-inside-work-tree"]))
+    repo_map, known_files = _build_compact_repo_map(target)
+    if not is_git:
+        return PromptEvidence(
+            mode="no_repo",
+            cwd=str(target),
+            repo_map=repo_map,
+            known_files=known_files,
+        )
+
+    mem_path = target / "MEMORY.md"
+    mem_excerpt = _extract_memory_excerpt(mem_path) if mem_path.exists() else ""
+    git_status = _run_git(target, ["status", "-sb"])
+    git_log = _run_git(target, ["log", "-n", "5", "--oneline"])
+    epoch_txt = _load_epoch_memory_text(context_db_path, sid=sid)
+
+    mode = "repo_with_memory" if mem_excerpt else "repo_no_memory"
+    return PromptEvidence(
+        mode=mode,
+        cwd=str(target),
+        memory_md=mem_excerpt,
+        git_status=git_status[:500],
+        git_log=git_log[:600],
+        repo_map=repo_map[:800],
+        epoch_memory_text=epoch_txt,
+        known_files=known_files,
+    )
+
+
+def detect_ambiguous_typos(original: str, evidence: PromptEvidence) -> list[str]:
+    """Flag ambiguous typos in file paths, numbers, or near negations without guessing."""
+    warnings: list[str] = []
+    for m in _TYPO_NEAR_NEGATION_RE.finditer(original):
+        tok = m.group(0)
+        warnings.append(f"[RAGU] Kemungkinan typo pada kata larangan/negasi: `{tok}` — pastikan maksud aslinya.")
+
+    known_norm = {f.replace("\\", "/").lower() for f in evidence.known_files}
+    known_bases = {f.rsplit("/", 1)[-1] for f in known_norm}
+    for raw_p in _extract_paths(original):
+        clean_p = raw_p.split(":", 1)[0].replace("\\", "/").lower()
+        base = clean_p.rsplit("/", 1)[-1]
+        if evidence.mode != "no_repo" and clean_p not in known_norm and base not in known_bases:
+            target = Path(evidence.cwd) / raw_p.split(":", 1)[0]
+            if not target.exists():
+                warnings.append(f"[RAGU] Path `{raw_p}` tidak ditemukan di repo — cek apakah ada typo nama file.")
+
+    return warnings
+
+
+def _normalize_light_typos(text: str) -> str:
+    """Normalize harmless colloquial abbreviations only for the derived `tujuan` slot."""
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        low = tok.lower()
+        return _LIGHT_TYPO_MAP.get(low, tok)
+
+    return re.sub(r"\b[A-Za-z]+\b", _repl, text)
+
+
+def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) -> str:
+    """Build compact prompt for the flash-lite helper to fill structured slots as JSON."""
+    ev_blocks = []
+    if evidence.memory_md:
+        ev_blocks.append(f"MEMORY.md:\n{evidence.memory_md[:1000]}")
+    if evidence.epoch_memory_text:
+        ev_blocks.append(f"EPOCH_MEMORY:\n{evidence.epoch_memory_text[:800]}")
+    if evidence.git_status:
+        ev_blocks.append(f"GIT_STATUS:\n{evidence.git_status[:300]}")
+    if evidence.git_log:
+        ev_blocks.append(f"GIT_LOG:\n{evidence.git_log[:400]}")
+    if evidence.repo_map:
+        ev_blocks.append(f"REPO_MAP:\n{evidence.repo_map[:500]}")
+    ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
+
+    return (
+        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur. "
+        "Jawab HANYA JSON valid dengan kunci: "
+        '{"tujuan": str, "konteks": [str], "batasan": [str], "tugas": [str], '
+        '"bukti_lulus": [str], "keraguan_typo": [str]}.\n'
+        "Aturan ketat:\n"
+        "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
+        "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
+        "- Typo ringan boleh diperjelas di `tujuan`; typo ambigu pada file/angka/larangan wajib ditulis di `keraguan_typo`.\n"
+        f"PROMPT:\n{original}\n\n"
+        f"EVIDENCE:\n{ev_text}"
+    )
+
+
+def call_prompt_slot_fill_helper(
+    prompt: str,
+    *,
+    upstream_url: str,
+    headers: Mapping[str, str],
+    wrapper_template: dict[str, Any] | None = None,
+    model: str = "gemini-3.5-flash-lite",
+    timeout_sec: float = 10.0,
+    record_usage: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Call same-host CloudCode helper with identical transport to working helpers.
+
+    - Bypasses local MITM proxy env vars via ``ProxyHandler({})``.
+    - Forwards headers via exclude-list (never logs/stores/returns credential values).
+    - Keeps outer envelope minimal (<2 KB overhead).
+    """
+    url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+    model_low = model.lower()
+    gen_cfg: dict[str, Any] = {
+        "maxOutputTokens": 512,
+        "responseMimeType": "application/json",
+    }
+    if "2.5" in model_low or "2-5" in model_low:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif "3." in model_low or "3-" in model_low or "gemini-3" in model_low:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+    inner_req = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
+    }
+    if wrapper_template is not None:
+        env_allow = {"project", "userAgent", "requestType", "sessionId"}
+        payload: dict[str, Any] = {k: v for k, v in wrapper_template.items() if k in env_allow}
+        payload["model"] = model
+        payload["request"] = inner_req
+        payload["requestId"] = f"promptimp-{uuid.uuid4()}"
+    else:
+        payload = dict(inner_req)
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_hdrs = {
+        k: v for k, v in headers.items() if k.lower() not in _EXCLUDED_HEADERS
+    }
+    req_hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_hdrs, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    parsed_url = urllib.parse.urlparse(url)
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            resp_bytes = resp.read()
+            status_code = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as he:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if record_usage is not None:
+            record_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "model": model,
+                "is_helper": True,
+                "is_checkpoint": False,
+                "status_code": int(getattr(he, "code", 0) or 0),
+                "elapsed_ms": elapsed_ms,
+                "turn_kind": "prompt_improve",
+                "prompt_tokens": 0,
+                "output_tokens": 0,
+                "req_bytes": len(data),
+                "response_bytes": 0,
+            })
+        raise
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    raw_resp = json.loads(resp_bytes.decode("utf-8"))
+    resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+    cands = resp_obj.get("candidates") or []
+    parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+    text = "\n".join(
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+    ).strip()
+    um = resp_obj.get("usageMetadata") if isinstance(resp_obj.get("usageMetadata"), dict) else {}
+    p_tok = int(um.get("promptTokenCount") or 0)
+    o_tok = int(um.get("candidatesTokenCount") or 0)
+    if record_usage is not None:
+        record_usage({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": parsed_url.netloc,
+            "path": parsed_url.path,
+            "model": str(resp_obj.get("modelVersion") or model),
+            "is_helper": True,
+            "is_checkpoint": False,
+            "status_code": status_code,
+            "elapsed_ms": elapsed_ms,
+            "turn_kind": "prompt_improve",
+            "prompt_tokens": p_tok,
+            "output_tokens": o_tok,
+            "req_bytes": len(data),
+            "response_bytes": len(resp_bytes),
+        })
+    return {
+        "text": text,
+        "prompt_tokens": p_tok,
+        "output_tokens": o_tok,
+        "latency_ms": elapsed_ms,
+    }
+
+
+def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, Any]:
+    clean_goal = _normalize_light_typos(" ".join(original.split()).strip())
+    konteks: list[str] = []
+    if evidence.mode == "no_repo":
+        konteks.append("Fakta project: kosong (tidak ada repo terdeteksi).")
+    elif evidence.mode == "repo_no_memory":
+        konteks.append("MEMORY.md: tidak ditemukan; fakta hanya berasal dari repo map/git.")
+        if evidence.git_status:
+            konteks.append(f"Git: {evidence.git_status.splitlines()[0][:180]}")
+        if evidence.git_log:
+            konteks.append(f"Commit terakhir: {evidence.git_log.splitlines()[0][:180]}")
+        if evidence.repo_map:
+            konteks.append(evidence.repo_map[:220])
+    else:
+        if evidence.git_status:
+            konteks.append(f"Git: {evidence.git_status.splitlines()[0][:180]}")
+        if evidence.git_log:
+            konteks.append(f"Commit terakhir: {evidence.git_log.splitlines()[0][:180]}")
+        if evidence.repo_map:
+            konteks.append(evidence.repo_map[:220])
+        if evidence.epoch_memory_text:
+            for ln in evidence.epoch_memory_text.splitlines()[:3]:
+                konteks.append(ln.lstrip("- ").strip()[:200])
+
+    batasan = [
+        "Prompt asli pengguna menang bila terjadi konflik.",
+        "Jangan mengarang path, hash commit, angka, atau status yang tidak terbukti.",
+    ]
+    if evidence.mode != "no_repo":
+        batasan.append("Snapshot git status/mtime sebelum mengedit; jangan timpa kerja belum ter-commit.")
+    # Preserve explicit prohibitions/negations from the original prompt as explicit constraints
+    for neg in _extract_negations(original):
+        batasan.append(f"Pertahankan batasan `{neg}` sesuai prompt asli.")
+
+    tugas: list[str] = []
+    if evidence.mode == "no_repo":
+        tugas.append("Petakan keadaan dan struktur direktori/file yang relevan terlebih dahulu.")
+    else:
+        tugas.append("Inspeksi file dan log terkait sebelum menyimpulkan akar masalah atau mengedit.")
+    tugas.append(f"Kerjakan tujuan utama: {clean_goal}")
+    tugas.append("Verifikasi hasil dengan pengujian/pemeriksaan yang menentukan lalu laporkan apa adanya.")
+
+    bukti_lulus = [
+        "Semua larangan, angka, dan path dari prompt asli tetap utuh.",
+        "Fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
+    ]
+    return {
+        "tujuan": clean_goal,
+        "konteks": konteks,
+        "batasan": batasan,
+        "tugas": tugas,
+        "bukti_lulus": bukti_lulus,
+        "keraguan_typo": detect_ambiguous_typos(original, evidence),
+    }
+
+
+def validate_and_merge_slots(
+    original: str,
+    evidence: PromptEvidence,
+    base_slots: dict[str, Any],
+    raw_helper_json: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Gate every helper-supplied slot item via ``verify_summary_grounding``."""
+    source_text = f"{original}\n\n{evidence.combined_source_text()}"
+    cleaned = _CODE_FENCE_RE.sub("", str(raw_helper_json or "")).strip()
+    stats: dict[str, Any] = {
+        "parse_ok": False,
+        "accepted": 0,
+        "rejected": 0,
+        "rejected_items": [],
+    }
+    if not cleaned:
+        return base_slots, stats
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        return base_slots, stats
+    if not isinstance(parsed, dict):
+        return base_slots, stats
+
+    stats["parse_ok"] = True
+    merged = {k: (list(v) if isinstance(v, list) else v) for k, v in base_slots.items()}
+
+    raw_goal = parsed.get("tujuan")
+    if isinstance(raw_goal, str) and raw_goal.strip():
+        cand_goal = " ".join(raw_goal.split()).strip()[:400]
+        ok, rep = verify_summary_grounding(cand_goal, source_text)
+        if ok:
+            merged["tujuan"] = cand_goal
+            stats["accepted"] += 1
+        else:
+            stats["rejected"] += 1
+            stats["rejected_items"].append({"field": "tujuan", "item": cand_goal[:160], "ungrounded": rep})
+
+    for field_name in ("konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo"):
+        items = parsed.get(field_name)
+        if not isinstance(items, list):
+            continue
+        dest = merged.setdefault(field_name, [])
+        existing = {str(x).lower() for x in dest}
+        for raw_it in items:
+            if not isinstance(raw_it, str):
+                continue
+            it = " ".join(raw_it.split()).strip()[:260]
+            if not it:
+                continue
+            if field_name != "keraguan_typo":
+                ok, rep = verify_summary_grounding(it, source_text)
+                if not ok:
+                    stats["rejected"] += 1
+                    stats["rejected_items"].append({"field": field_name, "item": it[:160], "ungrounded": rep})
+                    continue
+            else:
+                if not it.startswith("[RAGU]"):
+                    it = f"[RAGU] {it}"
+            if it.lower() not in existing:
+                dest.append(it)
+                existing.add(it.lower())
+                stats["accepted"] += 1
+
+    return merged, stats
+
+
+def render_improved_prompt(
+    original: str,
+    slots: dict[str, Any],
+    evidence: PromptEvidence,
+) -> str:
+    """Deterministically assemble the structured working prompt."""
+    lines: list[str] = [
+        "PROMPT ASLI (verbatim — menang bila terjadi konflik):",
+        f"> {original.strip()}",
+        "",
+        "TUGAS JELAS:",
+        str(slots.get("tujuan") or original.strip()),
+        "",
+        f"FAKTA TERBUKTI (mode={evidence.mode}):",
+    ]
+    konteks = [str(x).strip() for x in (slots.get("konteks") or []) if str(x).strip()]
+    if konteks:
+        lines.extend(f"- {x}" for x in konteks)
+    else:
+        lines.append("- (kosong)")
+
+    lines.extend(["", "BATASAN PROJECT:"])
+    for x in (slots.get("batasan") or []):
+        if str(x).strip():
+            lines.append(f"- {str(x).strip()}")
+
+    lines.extend(["", "TUGAS BERNOMOR:"])
+    for idx, x in enumerate((slots.get("tugas") or []), start=1):
+        if str(x).strip():
+            lines.append(f"{idx}. {str(x).strip()}")
+
+    lines.extend(["", "BUKTI LULUS:"])
+    for x in (slots.get("bukti_lulus") or []):
+        if str(x).strip():
+            lines.append(f"- {str(x).strip()}")
+
+    typos = [str(x).strip() for x in (slots.get("keraguan_typo") or []) if str(x).strip()]
+    if typos:
+        lines.extend(["", "KERAGUAN / TYPO AMBIGU:"])
+        lines.extend(f"- {x}" for x in typos)
+
+    lines.extend([
+        "",
+        f"FORMAT LAPORAN (wajib persis): {REPORT_FORMAT}",
+    ])
+    return "\n".join(lines)
+
+
+def check_preservation(original: str, improved: str) -> tuple[list[str], list[str], list[str]]:
+    """Verify every original negation, number, and path is still present."""
+    imp_low = improved.lower()
+    missing_neg = [n for n in _extract_negations(original) if n not in imp_low]
+    missing_num = [n for n in _extract_numbers(original) if n not in improved]
+    missing_path = [p for p in _extract_paths(original) if p not in improved]
+    return missing_neg, missing_num, missing_path
+
+
+def improve_prompt(
+    original: str,
+    *,
+    cwd: str | Path | None = None,
+    context_db_path: Path | None = None,
+    sid: str = "",
+    slot_filler: Callable[[str], dict[str, Any] | str] | None = None,
+    use_helper: bool = True,
+) -> PromptImproveResult:
+    """Improve a short user prompt with fail-open safety and strict grounding."""
+    raw = str(original or "").strip()
+    cls = classify_prompt(raw)
+    evidence = collect_prompt_evidence(cwd, context_db_path=context_db_path, sid=sid)
+
+    metrics: dict[str, Any] = {
+        "helper_called": False,
+        "helper_error": "",
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "latency_ms": 0,
+        "accepted": 0,
+        "rejected": 0,
+        "parse_ok": False,
+    }
+
+    if cls.action in {"skip_short_continuation", "skip_pure_question"}:
+        return PromptImproveResult(
+            original=raw,
+            improved=raw,
+            status="skipped",
+            action=cls.action,
+            reason=cls.reason,
+            evidence_mode=evidence.mode,
+            helper_used=False,
+            slots={},
+            typo_warnings=[],
+            rejected_items=[],
+            missing_negations=[],
+            missing_numbers=[],
+            missing_paths=[],
+            metrics=metrics,
+        )
+
+    if cls.action in {"flagged_secret", "flagged_destructive"}:
+        return PromptImproveResult(
+            original=raw,
+            improved=raw,
+            status="flagged",
+            action=cls.action,
+            reason=cls.reason,
+            evidence_mode=evidence.mode,
+            helper_used=False,
+            slots={},
+            typo_warnings=[],
+            rejected_items=[],
+            missing_negations=[],
+            missing_numbers=[],
+            missing_paths=[],
+            metrics=metrics,
+        )
+
+    slots = _deterministic_slots(raw, evidence)
+    helper_used = False
+    status = "improved"
+    rejected_items: list[dict[str, Any]] = []
+
+    if use_helper and slot_filler is not None:
+        helper_prompt = build_prompt_improve_slot_prompt(raw, evidence)
+        metrics["helper_called"] = True
+        t0 = time.monotonic()
+        try:
+            resp = slot_filler(helper_prompt)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if isinstance(resp, dict):
+                raw_json = str(resp.get("text") or "")
+                metrics["prompt_tokens"] = int(resp.get("prompt_tokens") or 0)
+                metrics["output_tokens"] = int(resp.get("output_tokens") or 0)
+                metrics["latency_ms"] = int(resp.get("latency_ms") or elapsed_ms)
+            else:
+                raw_json = str(resp or "")
+                metrics["latency_ms"] = elapsed_ms
+            slots, st = validate_and_merge_slots(raw, evidence, slots, raw_json)
+            metrics["parse_ok"] = bool(st.get("parse_ok"))
+            metrics["accepted"] = int(st.get("accepted") or 0)
+            metrics["rejected"] = int(st.get("rejected") or 0)
+            rejected_items = list(st.get("rejected_items") or [])
+            helper_used = bool(st.get("parse_ok"))
+            if not helper_used:
+                status = "fallback"
+                metrics["helper_error"] = "invalid_json"
+        except Exception as exc:
+            metrics["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            metrics["helper_error"] = type(exc).__name__
+            status = "fallback"
+            # Fail-open: return verbatim original when helper fails outright
+            return PromptImproveResult(
+                original=raw,
+                improved=raw,
+                status="fallback",
+                action=cls.action,
+                reason=f"helper_error:{type(exc).__name__}",
+                evidence_mode=evidence.mode,
+                helper_used=False,
+                slots=slots,
+                typo_warnings=list(slots.get("keraguan_typo") or []),
+                rejected_items=[],
+                missing_negations=[],
+                missing_numbers=[],
+                missing_paths=[],
+                metrics=metrics,
+            )
+
+    improved = render_improved_prompt(raw, slots, evidence)
+    m_neg, m_num, m_path = check_preservation(raw, improved)
+
+    return PromptImproveResult(
+        original=raw,
+        improved=improved,
+        status=status,
+        action=cls.action,
+        reason=cls.reason,
+        evidence_mode=evidence.mode,
+        helper_used=helper_used,
+        slots=slots,
+        typo_warnings=list(slots.get("keraguan_typo") or []),
+        rejected_items=rejected_items,
+        missing_negations=m_neg,
+        missing_numbers=m_num,
+        missing_paths=m_path,
+        metrics=metrics,
+    )
+
+
+def format_side_by_side(result: PromptImproveResult, *, width: int = 100) -> str:
+    """Format original vs improved prompt side-by-side (or stacked for narrow widths)."""
+    lines: list[str] = [
+        f"Status: {result.status} | action={result.action} | evidence={result.evidence_mode} | helper={result.helper_used}",
+    ]
+    if result.metrics.get("helper_error"):
+        lines.append(f"Helper error (fail-open): {result.metrics['helper_error']}")
+    lines.append("")
+    col = max(32, (width - 5) // 2)
+    left_lines = result.original.splitlines() or [""]
+    right_lines = result.improved.splitlines() or [""]
+    if width < 80:
+        lines.append("=== PROMPT ASLI ===")
+        lines.extend(left_lines)
+        lines.append("")
+        lines.append("=== HASIL IMPROVEMENT ===")
+        lines.extend(right_lines)
+    else:
+        hdr_l = "PROMPT ASLI".ljust(col)
+        hdr_r = "HASIL IMPROVEMENT"
+        lines.append(f"{hdr_l} | {hdr_r}")
+        lines.append(f"{'-' * col}-+-{'-' * col}")
+
+        def _wrap(rows: list[str]) -> list[str]:
+            out: list[str] = []
+            for r in rows:
+                if not r:
+                    out.append("")
+                    continue
+                while len(r) > col:
+                    out.append(r[:col])
+                    r = r[col:]
+                out.append(r)
+            return out
+
+        wl = _wrap(left_lines)
+        wr = _wrap(right_lines)
+        for i in range(max(len(wl), len(wr))):
+            a = wl[i] if i < len(wl) else ""
+            b = wr[i] if i < len(wr) else ""
+            lines.append(f"{a.ljust(col)} | {b}")
+
+    if result.typo_warnings:
+        lines.append("")
+        lines.append("Keraguan Typo:")
+        for w in result.typo_warnings:
+            lines.append(f"  - {w}")
+    if result.rejected_items:
+        lines.append("")
+        lines.append(f"Ditolak Gate Verifikasi ({len(result.rejected_items)} item):")
+        for r in result.rejected_items:
+            lines.append(f"  - [{r.get('field')}] {r.get('item')}")
+    return "\n".join(lines)

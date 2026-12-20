@@ -1511,6 +1511,7 @@
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="prompt" onclick="setTab('prompt', this)">Prompt Inspector</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="composer" onclick="setTab('composer', this)">Composer</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="office3d" onclick="setTab('office3d', this)">3D Office</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="config" onclick="setTab('config', this)">Config</button>
     </nav>
@@ -2014,6 +2015,40 @@
     </article>
   </section>
 
+  <!-- Prompt Composer Tab Section (Tahap 1: no IDE injection) -->
+  <section id="sec-composer" class="grid-12 is-hidden" aria-label="Prompt Composer">
+    <article class="panel span-5">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Prompt Composer</h2>
+          <span class="panel-meta">Tahap 1 · preview / edit / salin</span>
+        </div>
+        <button id="btn-composer-run" type="button" class="btn active" onclick="runPromptImprove()">Perbaiki Prompt</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;padding:12px;">
+        <label class="cfg-label" for="composer-input">Prompt pendek</label>
+        <textarea id="composer-input" rows="8" class="mono" style="width:100%;resize:vertical;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Contoh: Perbaiki bug backoff 401 di mitm_pipeline.py, jangan ubah model default."></textarea>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="composer-cwd" type="text" class="mono" placeholder="Repo dir (opsional)" style="flex:1;min-width:160px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);" />
+          <span id="composer-status" class="panel-meta">Siap</span>
+        </div>
+        <div id="composer-warnings" class="panel-meta" style="white-space:pre-wrap;color:#d97706;"></div>
+      </div>
+    </article>
+    <article class="panel span-7">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Hasil Terstruktur (Editable)</h2>
+          <span id="composer-metrics" class="panel-meta">helper=false · rejected=0</span>
+        </div>
+        <button id="btn-composer-copy" type="button" class="btn" onclick="copyImprovedPrompt()">Salin</button>
+      </div>
+      <div style="padding:12px;">
+        <textarea id="composer-output" rows="16" class="mono" style="width:100%;resize:vertical;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Hasil improvement akan muncul di sini dan bisa diedit sebelum disalin."></textarea>
+      </div>
+    </article>
+  </section>
+
   <!-- Config Tab Section -->
   <section id="sec-config" class="grid-12 is-hidden" aria-label="Runtime configuration">
     <article class="panel span-6">
@@ -2246,6 +2281,7 @@
             <label class="cfg-label" for="cfg-compact-llm-model">Compaction LLM Model</label>
             <select id="cfg-compact-llm-model" class="cfg-select mono">
               <option value="gemini-3-flash">gemini-3-flash (balanced default)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (fast / proven 200)</option>
               <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (cheapest / fastest)</option>
             </select>
           </div>
@@ -2253,6 +2289,7 @@
             <label class="cfg-label" for="cfg-model-condense-llm-model">Reply Condense LLM Model</label>
             <select id="cfg-model-condense-llm-model" class="cfg-select mono">
               <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (default)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (fast / proven 200)</option>
               <option value="gemini-3-flash">gemini-3-flash (higher quality)</option>
             </select>
           </div>
@@ -2553,6 +2590,7 @@ function setTab(tab, el) {
   const secConfig = document.getElementById('sec-config');
   const secOffice3d = document.getElementById('sec-office3d');
   const secPrompt = document.getElementById('sec-prompt');
+  const secComposer = document.getElementById('sec-composer');
   const pCliRec = document.getElementById('panel-cli-recent');
   const pCliTop = document.getElementById('panel-cli-top');
   const pMitmRec = document.getElementById('panel-mitm-recent');
@@ -2565,6 +2603,7 @@ function setTab(tab, el) {
   if (secConfig) secConfig.classList.add('is-hidden');
   if (secOffice3d) secOffice3d.classList.add('is-hidden');
   if (secPrompt) secPrompt.classList.add('is-hidden');
+  if (secComposer) secComposer.classList.add('is-hidden');
 
   if (tab === 'overview') {
     ws.classList.remove('focused');
@@ -2597,6 +2636,13 @@ function setTab(tab, el) {
     if (secQuota) secQuota.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
+  } else if (tab === 'composer') {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
+    if (secComposer) secComposer.classList.remove('is-hidden');
   } else if (tab === 'office3d') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -2628,6 +2674,56 @@ function setTab(tab, el) {
 function openConfigTab() {
   const btn = document.querySelector('.nav-tab[data-tab="config"]');
   if (btn) setTab('config', btn);
+}
+
+async function runPromptImprove() {
+  const inp = document.getElementById('composer-input');
+  const out = document.getElementById('composer-output');
+  const cwdEl = document.getElementById('composer-cwd');
+  const st = document.getElementById('composer-status');
+  const warn = document.getElementById('composer-warnings');
+  const met = document.getElementById('composer-metrics');
+  if (!inp || !out) return;
+  if (st) st.textContent = 'Memproses...';
+  if (warn) warn.textContent = '';
+  try {
+    const resp = await fetch('/api/prompt-improve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt: inp.value, cwd: cwdEl ? cwdEl.value.trim() : '', use_helper: false})
+    });
+    const data = await resp.json();
+    if (!data.ok) {
+      if (st) st.textContent = 'Gagal: ' + (data.error || 'unknown');
+      return;
+    }
+    out.value = data.improved || inp.value;
+    if (st) st.textContent = `${data.status} · ${data.action} · ${data.evidence_mode}`;
+    const m = data.metrics || {};
+    if (met) met.textContent = `helper=${data.helper_used} · pt=${m.prompt_tokens || 0} ot=${m.output_tokens || 0} · ms=${m.latency_ms || 0} · rejected=${m.rejected || 0}`;
+    const notes = [];
+    if (data.typo_warnings && data.typo_warnings.length) notes.push(...data.typo_warnings);
+    if (data.rejected_items && data.rejected_items.length) {
+      notes.push(`Ditolak gate (${data.rejected_items.length}): ` + data.rejected_items.map(r => r.item).join(' | '));
+    }
+    if (warn) warn.textContent = notes.join('\n');
+  } catch (err) {
+    out.value = inp.value;
+    if (st) st.textContent = 'Fallback (error jaringan)';
+  }
+}
+
+async function copyImprovedPrompt() {
+  const out = document.getElementById('composer-output');
+  const btn = document.getElementById('btn-composer-copy');
+  if (!out) return;
+  try {
+    await navigator.clipboard.writeText(out.value);
+    if (btn) { btn.textContent = 'Disalin!'; setTimeout(() => { btn.textContent = 'Salin'; }, 1200); }
+  } catch (e) {
+    out.select();
+    document.execCommand('copy');
+  }
 }
 
 async function refreshQuotaNow() {

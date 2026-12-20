@@ -268,6 +268,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mem_set.add_argument("--reason", default="", help="Optional status reason")
     p_mem_set.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
+    p_prompt = sub.add_parser("prompt", help="Improve a short free-form prompt using grounded evidence (Tahap 1)")
+    p_prompt.add_argument("text", help="Short prompt text to improve")
+    p_prompt.add_argument("--cwd", default=None, help="Repository directory override")
+    p_prompt.add_argument("--sid", default="", help="Optional epoch memory session key")
+    p_prompt.add_argument("--no-helper", action="store_true", help="Deterministic assembly only (no helper call)")
+    p_prompt.add_argument("--width", type=int, default=100, help="Side-by-side display width (default: 100)")
+    p_prompt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON result")
+
     p_cfetch = sub.add_parser("ctx-fetch", help="Fetch URL, convert HTML to Markdown, and index into FTS5")
     p_cfetch.add_argument("url", help="Public HTTP(S) URL to fetch")
     p_cfetch.add_argument("--label", default="", help="Custom source label")
@@ -1757,6 +1765,22 @@ def main(argv: list[str] | None = None) -> int:
                 strategy="ctx_batch",
             )
         sys.stdout.write(out["rendered"] + "\n")
+        return 0
+
+    if args.subcommand == "prompt":
+        from .prompt_improve import format_side_by_side, improve_prompt
+
+        res = improve_prompt(
+            args.text,
+            cwd=args.cwd,
+            context_db_path=cfg.context_db_path,
+            sid=args.sid,
+            use_helper=not args.no_helper,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps({"ok": True, **res.to_dict()}, indent=2, ensure_ascii=False) + "\n")
+            return 0
+        sys.stdout.write(format_side_by_side(res, width=args.width) + "\n")
         return 0
 
     if args.subcommand == "memory":

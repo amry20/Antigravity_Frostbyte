@@ -1804,6 +1804,25 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, **updated})
                 return
+            if path == "/api/prompt-improve":
+                from .prompt_improve import improve_prompt
+
+                body = self._read_json_body(max_bytes=32768)
+                if body is None:
+                    return
+                raw_prompt = str(body.get("prompt") or "")
+                cwd_val = str(body.get("cwd") or "").strip() or None
+                sid_val = str(body.get("sid") or "").strip()
+                use_helper = bool(body.get("use_helper", True))
+                res = improve_prompt(
+                    raw_prompt,
+                    cwd=cwd_val,
+                    context_db_path=config.context_db_path,
+                    sid=sid_val,
+                    use_helper=use_helper,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res.to_dict()})
+                return
             if path == "/api/quota/refresh":
                 provider = ""
                 if "?" in self.path:
