@@ -83,7 +83,12 @@ def test_verifier_challenger_prompt_toggle(monkeypatch):
     p_ver = debate_engine._build_full_debate_prompt(board, "challenger")
     assert "Challenger VERIFIER (Quality Mode)" in p_ver
     assert "Do not attack sound decisions generally" in p_ver
+    # Architecture C default: legacy adversary env alone cannot revive it.
     monkeypatch.setenv("FROSTBYTE_VERIFIER_CHALLENGER", "0")
+    p_still_ver = debate_engine._build_full_debate_prompt(board, "challenger")
+    assert "Challenger VERIFIER (Quality Mode)" in p_still_ver
+    # Adversary only returns with explicit collaboration opt-in.
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
     p_adv = debate_engine._build_full_debate_prompt(board, "challenger")
     assert "Challenger ARCHITECT + ADVERSARY (Quality Mode)" in p_adv
 

@@ -216,6 +216,30 @@ def quality_mode() -> bool:
     return str(raw or "").strip().lower() not in ("0", "false", "off", "no")
 
 
+def architecture_mode() -> str:
+    """Default architecture (operator decision 2026-12-20): "verifier".
+
+    Benchmarks v14-v16: arm C (single plan + evidence-backed verifier)
+    beat the blind/challenger/synthesis collaboration arm B three runs
+    in a row (v16: C 23.60 vs B 17.45 vs A 20.65). Collaboration is
+    retired as the default and only returns on explicit opt-in:
+    FROSTBYTE_ARCHITECTURE=collaboration (or FROSTBYTE_COLLABORATION=1).
+    Anything else, including unset, means the verifier architecture.
+    """
+    raw = str(os.environ.get("FROSTBYTE_ARCHITECTURE") or "").strip().lower()
+    if raw in ("collaboration", "collab", "debate", "legacy"):
+        return "collaboration"
+    if str(os.environ.get("FROSTBYTE_COLLABORATION") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        return "collaboration"
+    return "verifier"
+
+
+def collaboration_enabled() -> bool:
+    return architecture_mode() == "collaboration"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -2489,6 +2513,7 @@ def record_debate_turn(
         b["debate_turn_index"] = int(b.get("debate_turn_index") or 0) + 1
         if (
             quality_mode()
+            and collaboration_enabled()
             and actor == "challenger"
             and norm.get("stance") == "verify"
             and not b.get("blind_analysis")

@@ -13,7 +13,10 @@ from frostbyte import debate_engine as de
 
 @pytest.fixture()
 def qm(monkeypatch):
+    # Round-6 blind/adversary contract now lives behind the explicit
+    # collaboration opt-in; architecture C (verifier) is the default.
     monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "1")
+    monkeypatch.setenv("FROSTBYTE_ARCHITECTURE", "collaboration")
     return monkeypatch
 
 

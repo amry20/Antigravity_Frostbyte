@@ -67,6 +67,59 @@ def debate_enabled() -> bool:
     return (os.environ.get("FROSTBYTE_DEBATE_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"})
 
 
+def architecture_mode() -> str:
+    return collab_blackboard.architecture_mode()
+
+
+def collaboration_enabled() -> bool:
+    return collab_blackboard.collaboration_enabled()
+
+
+# Shared output contract, ported verbatim from the benchmark arm C that
+# won v14-v16 (scripts/bench_quality_live.py CONTRACT). Plan and verifier
+# use the SAME contract; v13's B-only rubric instructions were unfair
+# and must never return.
+DECISION_CONTRACT = (
+    "Reply with exactly these sections, <=350 words total (standalone; no meta-language "
+    "about hypotheses, independent reads, rejected files, or Evidence headers):\n"
+    "ROOT CAUSE: ...\n"
+    "EVIDENCE: `path:line` (never `Symbol@L`) + symbol/behavior discriminating hypotheses\n"
+    "DECISION: concrete minimal change (exact function, constant, lock, or snippet)\n"
+    "RISKS: concurrency, backward-compatibility, or edge-case failures\n"
+    "VERIFY: one targeted `pytest <test_file> -k <pattern>` command (never bare pytest) + expected\n"
+)
+
+
+def build_plan_prompt(goal: str, evidence: str) -> str:
+    """Architecture C step 1: one plan, purely from full evidence.
+
+    No blind read is injected (blind anchoring was proven harmful in
+    v8/v9); evidence is the compact repo map plus keyword slices.
+    """
+    return (
+        "You are a senior engineer working alone. Produce the best decision you can.\n"
+        + DECISION_CONTRACT
+        + f"\nGoal: {goal}\n\nEvidence:\n{evidence}\n"
+    )
+
+
+def build_verifier_prompt(goal: str, evidence: str, plan: str) -> str:
+    """Architecture C step 2: evidence-backed verifier (arm C, v14-v16).
+
+    Sees the plan (<=3000 chars) and the original evidence slices
+    (<=4000 chars), checks claims against them, and outputs the
+    corrected final decision only. It does not attack sound decisions
+    generally and does not add scope.
+    """
+    return (
+        "You are a verifier. Check this plan against the evidence: wrong file:line, "
+        "unstated assumptions, missing risks, unrunnable verification. Then output the "
+        "CORRECTED final decision only (not a critique).\n"
+        + DECISION_CONTRACT
+        + f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nEvidence:\n{evidence[:4000]}\n"
+    )
+
+
 def init_debate_budget(board: dict[str, Any], config: DebateConfig, *, now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     budget = dict(board.get("debate_budget") or {})
@@ -209,6 +262,23 @@ def select_next_actor(
             collab_blackboard._normalize_debate_actor(a) for a in available_actors
         }
     choice = _select_next_actor_raw(board, available_actors=available_actors)
+    if choice == "challenger" and not collaboration_enabled():
+        # Architecture C: the plan comes first, purely from evidence.
+        # The flash actor only ever verifies an existing plan; it never
+        # blind-reads, proposes, or attacks before a plan exists.
+        _log = board.get("plan_debate_log") or []
+        _has_plan = any(
+            isinstance(x, dict)
+            and str(x.get("stance") or "") in ("propose", "revise", "accept", "counter", "reject")
+            for x in _log
+        ) or bool(
+            str(board.get("plan_hash") or "").strip()
+            or str(board.get("approved_plan_hash") or "").strip()
+            or board.get("executor_plan")
+            or board.get("last_audit_plan")
+        )
+        if not _has_plan:
+            return "main"
     if (
         choice == "challenger"
         and collab_blackboard.plan_author(board) == "main"
@@ -263,6 +333,7 @@ def _select_next_actor_raw(
     # so the first proposal is not the anchor for everyone else. Runs once.
     if (
         collab_blackboard.quality_mode()
+        and collaboration_enabled()
         and collab_blackboard.plan_author(board) != "main"
         and not board.get("blind_analysis")
         and not any(
@@ -811,6 +882,7 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
     if (
         actor == "challenger"
         and collab_blackboard.quality_mode()
+        and collaboration_enabled()
         and not board.get("blind_analysis")
         and collab_blackboard.plan_author(board) != "main"
     ):
@@ -841,15 +913,20 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
         has_proposal = any(
             isinstance(x, dict) and str(x.get("stance") or "") in ("propose", "revise") for x in log
         )
-        if executor_owns_plan:
-            # Flow inversion: the executor authored the plan. Default Quality Mode
-            # uses an evidence-based VERIFIER posture (rollback via
-            # FROSTBYTE_VERIFIER_CHALLENGER=0 to legacy aggressive adversary).
+        if executor_owns_plan or (has_proposal and not collaboration_enabled()):
+            # Architecture C (default): the flash actor is an evidence-based
+            # VERIFIER of the existing plan, whoever authored it. The legacy
+            # aggressive adversary only returns in collaboration mode with
+            # FROSTBYTE_VERIFIER_CHALLENGER=0.
             _verifier_env = os.environ.get("FROSTBYTE_VERIFIER_CHALLENGER")
             _use_verifier = (
-                collab_blackboard.quality_mode()
-                if (_verifier_env is None or not _verifier_env.strip())
-                else _verifier_env.strip().lower() not in ("0", "false", "off", "no")
+                True
+                if not collaboration_enabled()
+                else (
+                    collab_blackboard.quality_mode()
+                    if (_verifier_env is None or not _verifier_env.strip())
+                    else _verifier_env.strip().lower() not in ("0", "false", "off", "no")
+                )
             )
             if _use_verifier:
                 challenger_role_line = (

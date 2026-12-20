@@ -379,6 +379,17 @@ def run_arms(task, evidence, state, budget_chars):
     c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low")
     arms["C"] = {"text": c, "ok": ok_a and ok2}
 
+    # D = production architecture C default (debate_engine builders):
+    # plan purely from evidence, then evidence-backed verifier with the
+    # shared CONTRACT. Judged against A and legacy C for equivalence.
+    d_plan, okd1 = step("D-plan", debate_engine.build_plan_prompt(goal, ev), "pro", "medium")
+    d_plan, d_plan_gate = debate_engine.repair_citations(d_plan, ev, REPO)
+    d, okd2 = step("D", debate_engine.build_verifier_prompt(goal, ev, d_plan), "fast", "low")
+    d, d_gate = debate_engine.repair_citations(d, ev, REPO)
+    arms["D"] = {"text": d, "ok": okd1 and okd2,
+                 "intermediates": {"plan": d_plan,
+                                   "citation_gate": {"plan": d_plan_gate, "final": d_gate}}}
+
     # Round 16: de-anchored B-plan -> evidence-based B-synth verifier.
     # Noisy adversarial B-challenge is off by default (FROSTBYTE_BENCH_CHALLENGE=1
     # to opt in); B-blind follows challenge unless FROSTBYTE_BENCH_BLIND overrides,
@@ -421,7 +432,7 @@ def run_arms(task, evidence, state, budget_chars):
 
 def judge_task(task, arms, state):
     """Two fast judges, rotated order. Returns judgments + validity."""
-    labels = [k for k in ("A", "B", "C") if arms.get(k, {}).get("ok")]
+    labels = [k for k in ("A", "B", "C", "D") if arms.get(k, {}).get("ok")]
     if len(labels) < 2:
         return {"valid": False, "reason": "arm_failure", "judgments": [], "winner": "invalid"}
     seed = int(hashlib.sha1(task["id"].encode()).hexdigest(), 16)
