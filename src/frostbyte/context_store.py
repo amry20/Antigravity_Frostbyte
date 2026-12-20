@@ -925,6 +925,9 @@ _PROTECTED_TEST_ACCEPT_RE = re.compile(
 )
 
 
+_UNSET: Any = object()
+
+
 def prune_expired_tool_outputs(
     contents: list[Any],
     store: ContextStore,
@@ -932,6 +935,7 @@ def prune_expired_tool_outputs(
     keep_tail_msgs: int = 6,
     min_chars: int = 500,
     preserve_last_test_result: bool = True,
+    pinned_preserved_test_idx: Any = _UNSET,
 ) -> dict[str, Any]:
     """Deep-prune old ``functionResponse`` payloads after cache-TTL expiry.
 
@@ -974,8 +978,15 @@ def prune_expired_tool_outputs(
                 call_inner_by_id[fc_id] = inner_tool
 
     # Identify the latest message index containing a test/accept functionResponse so it stays intact.
+    # When re-applying a persisted prune epoch, callers pass ``pinned_preserved_test_idx``
+    # (including explicit ``None``) so a new test/accept result arriving later in the tail
+    # cannot un-protect an earlier message inside the frozen prefix and bust the cache.
     preserved_last_test_idx: int | None = None
-    if preserve_last_test_result:
+    if pinned_preserved_test_idx is not _UNSET:
+        preserved_last_test_idx = (
+            int(pinned_preserved_test_idx) if pinned_preserved_test_idx is not None else None
+        )
+    elif preserve_last_test_result:
         for msg_idx in range(len(contents) - 1, -1, -1):
             msg = contents[msg_idx]
             if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
@@ -1198,6 +1209,7 @@ def prune_restart_context(
     min_tool_chars: int = 400,
     min_model_chars: int = 1200,
     preserve_last_test_result: bool = True,
+    pinned_preserved_test_idx: Any = _UNSET,
 ) -> dict[str, Any]:
     """Deep-prune context on the first request after an IDE/supervisor restart.
 
@@ -1214,6 +1226,7 @@ def prune_restart_context(
         keep_tail_msgs=keep_tail_msgs,
         min_chars=min_tool_chars,
         preserve_last_test_result=preserve_last_test_result,
+        pinned_preserved_test_idx=pinned_preserved_test_idx,
     )
     tool_stubs = int(tool_res["stubs_count"])
     raw_chars_total = int(tool_res["raw_chars"])

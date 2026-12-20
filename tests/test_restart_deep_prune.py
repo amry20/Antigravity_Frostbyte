@@ -216,3 +216,108 @@ def test_restart_prune_persists_on_next_request_no_prefix_flip(
     c1 = json.loads(r1.rewritten_text)["request"]["contents"]
     c2 = json.loads(r2.rewritten_text)["request"]["contents"]
     assert c2[: len(c1)] == c1
+
+
+def test_prune_epoch_pins_preserved_test_result_when_new_test_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for msg[315]_thoughts_dropped (debug.jsonl 04:21:24):
+
+    A new test/accept functionResponse arriving in the tail on a later request
+    must NOT un-protect the earlier test/accept message inside the frozen prefix.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    # Replace the last tool response before the 6-message tail (index 5) with a test result.
+    test_output_a = "pytest -q\n" + ("test_ok ... passed\n" * 60) + "1035 passed in 62.42s\n"
+    contents[5] = {
+        "role": "user",
+        "parts": [{"functionResponse": {"id": "c2", "name": "run_command", "response": {"output": test_output_a}}}],
+    }
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert r1.rewritten_text is not None
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"]
+    assert "1035 passed in 62.42s" in c1[5]["parts"][0]["functionResponse"]["response"]["output"]
+
+    # Call 2: normal turn appended -> prefix identical.
+    contents2 = contents + [
+        {"role": "model", "parts": [{"text": "Melanjutkan verifikasi."}]},
+        {"role": "user", "parts": [{"text": "Jalankan tes ulang."}]},
+    ]
+    r2 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})))
+    assert r2.rewritten_text is not None
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"]
+    assert c2[: len(c1)] == c1
+
+    # Call 3: NEW test/accept result arrives in the tail. Earlier index 5 must remain pinned!
+    test_output_b = "pytest -q\n" + ("test_new ... passed\n" * 60) + "1037 passed in 63.01s\n"
+    contents3 = contents2 + [
+        {"role": "model", "parts": [{"functionCall": {"id": "c3", "name": "run_command", "args": {"CommandLine": "pytest -q"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "c3", "name": "run_command", "response": {"output": test_output_b}}}]},
+    ]
+    r3 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents3}})))
+    assert r3.rewritten_text is not None
+    c3 = json.loads(r3.rewritten_text)["request"]["contents"]
+    assert "1035 passed in 62.42s" in c3[5]["parts"][0]["functionResponse"]["response"]["output"]
+    assert c3[: len(c1)] == c1
+
+
+def test_prune_epoch_does_not_leak_to_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new session with a distinct initial user prompt must not inherit an old session's prune epoch."""
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents_a = _build_large_session_contents()
+    body_a = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents_a}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body_a))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body_a))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    assert r1.rewritten_text is not None
+
+    # Brand new session (different user task & contents)
+    contents_new = _build_large_session_contents()
+    contents_new[0] = {"role": "user", "parts": [{"text": "Sesi baru sama sekali berbeda: audit DSP filter."}]}
+    body_new = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents_new}})
+    r_new = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body_new))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    # New session must NOT be pruned by old session's epoch.
+    out_new = json.loads(r_new.rewritten_text)["request"]["contents"] if r_new.rewritten_text else contents_new
+    assert "[pruned " not in out_new[2]["parts"][0]["functionResponse"]["response"]["output"]
+    assert "[restart-summary " not in out_new[3]["parts"][0]["text"]
+
