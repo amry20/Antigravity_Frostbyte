@@ -284,12 +284,12 @@ def cached_call(state, key, prompt, **kw):
     return text, chars, ok
 
 
-def blind_plan_disagreement(blind, plan):
+def blind_plan_disagreement(blind, plan, evidence=""):
     """Round 12: shared sharp trigger from debate_engine (root-cause
     substance, ignored blind hypotheses, missing line citations, scope
     expansion). Returns {"triggered", "reasons", "signals"}; the round-11
     file-overlap trigger never fired because the plan sees the blind read."""
-    return debate_engine.blind_plan_disagreement(blind, plan)
+    return debate_engine.blind_plan_disagreement(blind, plan, evidence=evidence)
 
 
 # ---------------------------------------------------------------- arms
@@ -335,7 +335,7 @@ def run_arms(task, evidence, state, budget_chars):
     # adversarial call; synthesis still runs. Trigger decision + reasons +
     # signals are recorded in intermediates so the saving is auditable.
     plan, plan_gate = debate_engine.repair_citations(plan, ev, REPO)
-    trigger = blind_plan_disagreement(blind, plan)
+    trigger = blind_plan_disagreement(blind, plan, ev)
     disagreement = bool(trigger["triggered"])
     if disagreement:
         chal, ok3 = step_escalated("B-challenge", challenge_prompt(goal, plan, ev))

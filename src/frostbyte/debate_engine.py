@@ -653,7 +653,7 @@ def _plan_section(plan: str, name: str) -> str:
     return m.group(1) if m else ""
 
 
-def blind_plan_disagreement(blind: str, plan: str) -> dict[str, Any]:
+def blind_plan_disagreement(blind: str, plan: str, evidence: str = "") -> dict[str, Any]:
     """Decide whether the adversary/challenge step must run.
 
     Returns {"triggered": bool, "reasons": [...], "signals": {...}} so the
@@ -691,7 +691,8 @@ def blind_plan_disagreement(blind: str, plan: str) -> dict[str, Any]:
                    for f in re.findall(r"[\w/.-]+\.py", blind)}
     plan_files = {f.rsplit("/", 1)[-1]
                   for f in re.findall(r"[\w/.-]+\.py", plan)}
-    new_files = sorted(plan_files - blind_files)
+    evidence_files = {c.rsplit(":", 1)[0].rsplit("/", 1)[-1] for c in evidence_citations(evidence)} if evidence else set()
+    new_files = sorted(plan_files - blind_files - evidence_files)
     if line_citations == 0:
         reasons.append("plan_no_line_citations")
     if len(rc_tokens) >= 5 and rc_overlap < 0.55:
@@ -1416,14 +1417,17 @@ _PREFETCH_STOPWORDS = frozenset(
 )
 
 
+_SHORT_DOMAIN_KEYWORDS = frozenset({"hook", "cli", "diff", "gate", "lean", "cost", "cap", "mitm", "mcp", "git"})
+
+
 def _goal_keywords(goal: str) -> list[str]:
     """Topic keywords from the user goal (for zero-hop pre-fetch)."""
-    toks = re.findall(r"[a-z_]{5,}", str(goal or "").lower())
+    toks = re.findall(r"[a-z_]{3,}", str(goal or "").lower())
     out: list[str] = []
     for t in toks:
-        if t not in _PREFETCH_STOPWORDS and t not in out:
+        if (len(t) >= 5 or t in _SHORT_DOMAIN_KEYWORDS) and t not in _PREFETCH_STOPWORDS and t not in out:
             out.append(t)
-    return out[:6]
+    return out[:8]
 
 
 # Auth-adjacent modules: their raw bodies are heavy in credential/session
@@ -1477,32 +1481,62 @@ def _outline_single_file(workspace: Path, target: str) -> str:
     return f"{base} ({n_lines}L) [outline only - sensitive module]: " + ", ".join(syms[:40]) + (" ..." if len(syms) > 40 else "") + hint
 
 
-def build_repo_map(workspace: Path, *, max_files: int = 50, max_chars: int = 2800, goal_keywords: list[str] | None = None) -> str:
+def compact_repo_map_enabled() -> bool:
+    """Toggle compact repo map (default ON; opt-out via FROSTBYTE_COMPACT_REPO_MAP=0)."""
+    raw = os.environ.get("FROSTBYTE_COMPACT_REPO_MAP")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("", "0", "false", "off", "no")
+
+
+def repo_map_max_chars(*, compact: bool | None = None) -> int:
+    """Default repo map char budget: ~1400 in compact mode, 2800 in legacy mode."""
+    is_compact = compact_repo_map_enabled() if compact is None else bool(compact)
+    default_cap = 1400 if is_compact else 2800
+    raw = os.environ.get("FROSTBYTE_REPO_MAP_MAX_CHARS")
+    if raw is None or not raw.strip():
+        return default_cap
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default_cap
+    return max(200, min(8000, val))
+
+
+def build_repo_map(
+    workspace: Path,
+    *,
+    max_files: int = 50,
+    max_chars: int | None = None,
+    goal_keywords: list[str] | None = None,
+) -> str:
     """Deterministic module -> top-level symbols outline, built once per debate.
 
     Gives provider actors (no filesystem access) the repo structure for
     free: first-pass proposals hit real files instead of burning need_context
-    hops on guesses. AST parse, no LLM, capped output. Goal-matching files are
-    ranked FIRST (reverse-alphabet fallback would truncate them out of the cap).
+    hops on guesses. AST parse, no LLM, capped output. Goal-matching src/
+    files are ranked FIRST so evidence-pack budget goes to real code slices.
     """
     import ast
 
     if not workspace.is_dir():
         return ""
+    compact = compact_repo_map_enabled()
+    eff_max_chars = repo_map_max_chars(compact=compact) if max_chars is None else int(max_chars)
     kws = [str(k).lower() for k in (goal_keywords or []) if str(k).strip()]
-    entries: list[tuple[int, str, str]] = []
+    entries: list[tuple[int, int, str, str, bool]] = []
     try:
         files = sorted(workspace.glob("src/**/*.py")) + sorted(workspace.glob("tests/**/*.py"))
     except OSError:
         return ""
-    for p in files:
+    for fpath in files:
         try:
-            rel = p.relative_to(workspace).as_posix()
+            rel = fpath.relative_to(workspace).as_posix()
         except ValueError:
             continue
         try:
-            text = p.read_bytes()[:260_000].decode("utf-8", errors="replace")
-            tree = ast.parse(text)
+            raw_text = fpath.read_bytes()[:260_000].decode("utf-8", errors="replace")
+            tree = ast.parse(raw_text)
         except (OSError, SyntaxError, ValueError):
             continue
         pub_syms: list[str] = []
@@ -1515,34 +1549,70 @@ def build_repo_map(workspace: Path, *, max_files: int = 50, max_chars: int = 280
                     if isinstance(tgt, ast.Name) and tgt.id.isupper():
                         (priv_syms if tgt.id.startswith("_") else pub_syms).append(f"{tgt.id}@L{node.lineno}")
         syms = pub_syms if pub_syms else priv_syms
-        n_lines = text.count("\n") + 1
+        n_lines = raw_text.count("\n") + 1
         rel_l = rel.lower()
-        boost = sum(2 if kw in p.name.lower() else (1 if kw in rel_l else 0) for kw in kws)
-        sym_cap = 6 if (not rel.startswith("tests/") or boost > 0) else 2
-        shown = syms[:sym_cap]
-        sym_str = ", ".join(shown) + (" ..." if len(syms) > sym_cap else "")
-        entry = f"{rel} ({n_lines}L)" + (f": {sym_str}" if sym_str else "")
-        entries.append((boost, rel, entry))
-    # Goal-relevant modules first; ties and the remainder keep alphabetical order.
-    entries.sort(key=lambda x: (-x[0], x[1]))
-    matched_count = sum(1 for boost, _rel, _entry in entries if boost > 0)
-    cap_unrelated = matched_count >= 3
+        is_test = rel.startswith("tests/")
+        fname_l = fpath.name.lower()
+        syms_l = " ".join(pub_syms + priv_syms).lower()
+        raw_l = raw_text.lower() if kws else ""
+        boost = 0
+        for kw in kws:
+            if kw in fname_l:
+                boost += 3
+            elif kw in rel_l:
+                boost += 2
+            elif kw in syms_l:
+                boost += 2
+            elif ("_" in kw or len(kw) >= 8) and kw in raw_l:
+                boost += 1
+        if compact:
+            if is_test:
+                # Keep test paths anchored without burning budget on verbose test names.
+                short_syms = [s for s in syms if len(s) <= 36]
+                shown = short_syms[:1]
+                sym_str = ", ".join(shown) + (" ..." if len(syms) > len(shown) and shown else "")
+            else:
+                sym_cap = 4 if boost > 0 else (3 if not kws else 2)
+                shown = syms[:sym_cap]
+                sym_str = ", ".join(shown) + (" ..." if len(syms) > sym_cap else "")
+            entry = f"{rel}: {sym_str}" if sym_str else rel
+            # Priority tiers: 0=src boost>0, 1=tests boost>0, 2=src boost==0, 3=tests boost==0
+            tier = (0 if not is_test else 1) if boost > 0 else (2 if not is_test else 3)
+        else:
+            sym_cap = 6 if (not is_test or boost > 0) else 2
+            shown = syms[:sym_cap]
+            sym_str = ", ".join(shown) + (" ..." if len(syms) > sym_cap else "")
+            entry = f"{rel} ({n_lines}L)" + (f": {sym_str}" if sym_str else "")
+            tier = 0
+        entries.append((tier, boost, rel, entry, is_test))
+    # Goal-relevant modules first; in compact mode src/ boost>0 always precedes tests/.
+    entries.sort(key=lambda x: (x[0], -x[1], x[2]))
+    matched_count = sum(1 for _t, boost, _rel, _entry, _it in entries if boost > 0)
+    cap_unrelated = matched_count >= (2 if compact else 3)
+    max_unrelated_count = 4 if compact else 8
+    max_unrelated_chars = 350 if compact else 700
+    max_test_files = 2 if compact else max_files
     unrelated_count = 0
     unrelated_chars = 0
+    test_count = 0
     lines: list[str] = []
     total = 0
-    for i, (boost, _rel, entry) in enumerate(entries):
+    for _tier, boost, _rel, entry, is_test in entries:
+        if is_test and test_count >= max_test_files:
+            continue
         if len(lines) >= max_files:
             lines.append(f"... ({len(entries) - len(lines)} more modules)")
             break
-        if cap_unrelated and boost == 0 and (unrelated_count >= 8 or unrelated_chars + len(entry) > 700):
+        if cap_unrelated and boost == 0 and (unrelated_count >= max_unrelated_count or unrelated_chars + len(entry) > max_unrelated_chars):
             lines.append(f"... ({len(entries) - len(lines)} more modules; use NEEDS_CONTEXT: GLOB:... if needed)")
             break
-        if total + len(entry) > max_chars:
+        if total + len(entry) > eff_max_chars:
             lines.append("... (map truncated)")
             break
         lines.append(entry)
         total += len(entry) + 1
+        if is_test:
+            test_count += 1
         if boost == 0:
             unrelated_count += 1
             unrelated_chars += len(entry) + 1
