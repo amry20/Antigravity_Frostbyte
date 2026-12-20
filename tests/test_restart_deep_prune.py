@@ -321,3 +321,192 @@ def test_prune_epoch_does_not_leak_to_new_session(
     assert "[pruned " not in out_new[2]["parts"][0]["functionResponse"]["response"]["output"]
     assert "[restart-summary " not in out_new[3]["parts"][0]["text"]
 
+
+def test_prune_epoch_persists_across_process_restart_no_second_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a prune epoch is written to prune_epochs.json, a subsequent process
+    restart must reapply the exact same epoch (cutoff + preserved_idx) instead
+    of triggering a fresh restart prune and paying a second msg[4] cache drop.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    test_output = "pytest -q\n" + ("test_ok ... passed\n" * 60) + "1036 passed in 61.0s\n"
+    contents[5] = {
+        "role": "user",
+        "parts": [{"functionResponse": {"id": "c2", "name": "run_command", "response": {"output": test_output}}}],
+    }
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    # First restart creates and persists prune_epochs.json.
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    assert (mitm_dir / "prune_epochs.json").exists()
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"]
+    addon_b.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 50000, "cachedContentTokenCount": 48000}}}).encode("utf-8"),
+        metadata=r1.metadata,
+    )
+
+    # Second restart loads prune_epochs.json and sends grown history + new test output.
+    contents2 = contents + [
+        {"role": "model", "parts": [{"text": "Melanjutkan setelah restart kedua."}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "c9", "name": "run_command", "response": {"output": test_output}}}]},
+    ]
+    addon_c = MitmPipeline(mitm_dir=mitm_dir)
+    r2 = asyncio.run(addon_c.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})))
+    assert addon_c.stats["restart_deep_prunes"] == 0
+    assert r2.rewritten_text is not None
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"]
+    assert c2[: len(c1)] == c1
+
+
+def test_prune_epochs_corrupt_or_expired_ignored_safely(tmp_path: Path) -> None:
+    """Corrupt JSON or expired epochs must be ignored without crashing."""
+    import time
+
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    epochs_path = mitm_dir / "prune_epochs.json"
+
+    epochs_path.write_text("{not valid json", encoding="utf-8")
+    p1 = MitmPipeline(mitm_dir=mitm_dir)
+    assert p1._prune_epochs == {}
+
+    epochs_path.write_text(
+        json.dumps(
+            {
+                "old:sess": {
+                    "mode": "restart",
+                    "cutoff": 10,
+                    "preserved_idx": 5,
+                    "stub_indices": [2],
+                    "updated_at": time.time() - 90000.0,
+                },
+                "bad:entry": {"mode": "unknown", "cutoff": -1, "updated_at": time.time()},
+                "fresh:sess": {
+                    "mode": "expiry",
+                    "cutoff": 12,
+                    "preserved_idx": 8,
+                    "stub_indices": [3, 4],
+                    "updated_at": time.time(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    p2 = MitmPipeline(mitm_dir=mitm_dir)
+    assert ("fresh", "sess") in p2._prune_epochs
+    assert ("old", "sess") not in p2._prune_epochs
+    assert ("bad", "entry") not in p2._prune_epochs
+
+
+def test_cache_drop_label_distinguishes_restart_prune_from_thoughts_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CACHE-DROP-DIFF must label a restart-pruned message as msg[idx]_restart_deep_prune
+    even when thoughts_dropped is True elsewhere in the request.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    # Add an old thought part on a different message so thoughts_dropped is active.
+    contents[1] = {
+        "role": "model",
+        "parts": [
+            {"thought": True, "text": "thinking " * 80},
+            {"text": "Menjalankan perintah."},
+        ],
+    }
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert r1.metadata["frostbyte_req"].get("restart_prune_stub_indices")
+    addon_b.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 40000, "cachedContentTokenCount": 7000}}}).encode("utf-8"),
+        metadata=r1.metadata,
+    )
+    usage_lines = (mitm_dir / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+    last_entry = json.loads(usage_lines[-1])
+    reason = str(last_entry.get("cache_drop_reason") or "")
+    assert "restart_deep_prune" in reason
+    assert "thoughts_dropped" not in reason
+
+
+def test_externalize_pins_raw_latest_response_across_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large functionResponse sent raw on turn N (preserve_latest=True) must stay
+    raw on turn N+1 when later messages are appended.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE", "1")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "4096")
+    monkeypatch.setenv("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "1")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    huge_out = "LOG LINE\n" * 900  # > 4096 bytes
+    contents1 = [
+        {"role": "user", "parts": [{"text": "Start session for externalize pin test."}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "big1", "name": "run_command", "args": {"CommandLine": "cat big.log"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "big1", "name": "run_command", "response": {"output": huge_out}}}]},
+    ]
+    hdrs = {"authorization": "Bearer <redacted>"}
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents1}})))
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"] if r1.rewritten_text else contents1
+    assert "archived in ContextStore" not in c1[2]["parts"][0]["functionResponse"]["response"]["output"]
+
+    contents2 = contents1 + [
+        {"role": "model", "parts": [{"text": "Menganalisis output log."}]},
+        {"role": "user", "parts": [{"text": "Lanjutkan."}]},
+    ]
+    r2 = asyncio.run(pipe.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})))
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"] if r2.rewritten_text else contents2
+    assert "archived in ContextStore" not in c2[2]["parts"][0]["functionResponse"]["response"]["output"]
+    assert c2[2] == c1[2]
+
+

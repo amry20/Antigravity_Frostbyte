@@ -282,11 +282,16 @@ class MitmPipeline:
         self._last_session_response_ts: dict[tuple[str, ...], float] = {}
         self._restart_compact_checked: set[tuple[str, ...]] = set()
         # Prune epochs: once expiry/restart deep-prune rewrites early messages,
-        # the same prune (same mode, same cutoff) must be re-applied to every
-        # later request in the session. The client resends full raw history,
-        # so a one-shot prune flips the prefix back on the next call and
-        # busts the whole cache (msg[4]_thoughts_dropped drops).
-        self._prune_epochs: dict[tuple[str, ...], tuple[str, int, int | None]] = {}
+        # the same prune (mode, cutoff, pinned preserved_last_test_idx) must be
+        # re-applied to every later request in the session — AND persisted to disk
+        # so a process restart does not lose the epoch and trigger a second msg[4]
+        # cache drop.
+        self._prune_epochs_path = d / "prune_epochs.json"
+        self._prune_epochs: dict[tuple[str, ...], dict[str, Any]] = self._load_prune_epochs()
+        # Pin message indices that externalize_large_function_responses sent raw
+        # due to preserve_latest=True so they are never retroactively externalized
+        # inside a warm prefix when later messages arrive.
+        self._externalize_preserved_raw_indices: dict[tuple[str, ...], set[int]] = {}
         self._session_activity_path = d / "session_activity.json"
         self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
         self._codex_resp_map_path = d / "codex_resp_sessions.json"
@@ -448,6 +453,82 @@ class MitmPipeline:
             tmp = self._strip_pins_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(self._session_strip_snapshots, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._strip_pins_path)
+        except Exception:
+            pass
+
+    def _load_prune_epochs(self, *, ttl_sec: float = 86400.0) -> dict[tuple[str, ...], dict[str, Any]]:
+        try:
+            raw = json.loads(self._prune_epochs_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        now = time.time()
+        out: dict[tuple[str, ...], dict[str, Any]] = {}
+        items: list[tuple[float, tuple[str, ...], dict[str, Any]]] = []
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            mode = v.get("mode")
+            cutoff = v.get("cutoff")
+            updated_at = v.get("updated_at")
+            if mode not in ("restart", "expiry") or not isinstance(cutoff, int) or cutoff < 0:
+                continue
+            ts = float(updated_at) if isinstance(updated_at, (int, float)) else 0.0
+            if ts > 0 and (now - ts) > ttl_sec:
+                continue
+            preserved_idx = v.get("preserved_idx")
+            if preserved_idx is not None and (not isinstance(preserved_idx, int) or preserved_idx < 0):
+                preserved_idx = None
+            stub_idxs = [int(x) for x in (v.get("stub_indices") or []) if isinstance(x, int) and x >= 0]
+            model_idxs = [int(x) for x in (v.get("model_summary_indices") or []) if isinstance(x, int) and x >= 0]
+            raw_sk = v.get("session_key")
+            if isinstance(raw_sk, list) and all(isinstance(x, str) for x in raw_sk):
+                sk = tuple(raw_sk)
+            else:
+                sk = tuple(k.split(":"))
+            items.append(
+                (
+                    ts,
+                    sk,
+                    {
+                        "mode": mode,
+                        "cutoff": cutoff,
+                        "preserved_idx": preserved_idx,
+                        "stub_indices": sorted(set(stub_idxs)),
+                        "model_summary_indices": sorted(set(model_idxs)),
+                        "updated_at": ts or now,
+                    },
+                )
+            )
+        items.sort(key=lambda t: t[0])
+        for _, sk, rec in items[-64:]:
+            out[sk] = rec
+        return out
+
+    def _save_prune_epochs(self, *, ttl_sec: float = 86400.0) -> None:
+        try:
+            now = time.time()
+            live = [
+                (sk, v)
+                for sk, v in self._prune_epochs.items()
+                if isinstance(v, dict)
+                and (now - float(v.get("updated_at") or now)) <= ttl_sec
+            ]
+            live.sort(key=lambda pair: float(pair[1].get("updated_at") or 0.0))
+            trimmed = dict(live[-64:])
+            self._prune_epochs = trimmed
+            payload = {
+                hashlib.sha256(json.dumps(list(sk), ensure_ascii=False).encode("utf-8")).hexdigest()[:24]: {
+                    **v,
+                    "session_key": list(sk),
+                }
+                for sk, v in trimmed.items()
+            }
+            self._prune_epochs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._prune_epochs_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._prune_epochs_path)
         except Exception:
             pass
 
@@ -1838,6 +1919,19 @@ class MitmPipeline:
             "out_chars": 0,
             "saved_chars": 0,
             "source_ids": [],
+            "stub_indices": [],
+            "preserved_last_test_idx": None,
+        }
+        restart_prune_res: dict[str, Any] = {
+            "stubs_count": 0,
+            "tool_stubs_count": 0,
+            "model_summaries_count": 0,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "saved_chars": 0,
+            "source_ids": [],
+            "stub_indices": [],
+            "model_summary_indices": [],
             "preserved_last_test_idx": None,
         }
         truth_key = session_id or (":".join(session_key) if session_key else "default")
@@ -2050,6 +2144,7 @@ class MitmPipeline:
                 "out_chars": 0,
                 "saved_chars": 0,
                 "source_ids": [],
+                "stub_indices": [],
                 "preserved_last_test_idx": None,
             }
             restart_prune_res: dict[str, Any] = {
@@ -2060,6 +2155,8 @@ class MitmPipeline:
                 "out_chars": 0,
                 "saved_chars": 0,
                 "source_ids": [],
+                "stub_indices": [],
+                "model_summary_indices": [],
                 "preserved_last_test_idx": None,
             }
             prune_epoch = self._prune_epochs.get(session_key) if session_key is not None else None
@@ -2071,20 +2168,27 @@ class MitmPipeline:
                 and idle_seconds is not None
                 and idle_seconds >= self.compaction_on_expiry_idle_sec
             )
-            if restart_detected or (
+            has_persisted_restart_epoch = (
                 prune_epoch is not None
-                and prune_epoch[0] == "restart"
-                and len(contents) >= prune_epoch[1]
-                and codex_meta is None
-                and not is_helper
-                and not is_checkpoint
+                and prune_epoch.get("mode") == "restart"
+                and len(contents) >= int(prune_epoch.get("cutoff", 0))
+            )
+            if (
+                (restart_detected and not has_persisted_restart_epoch)
+                or (
+                    has_persisted_restart_epoch
+                    and codex_meta is None
+                    and not is_helper
+                    and not is_checkpoint
+                )
             ):
-                if restart_detected:
-                    prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
-                    prune_kwargs: dict[str, Any] = {}
+                is_reapply = has_persisted_restart_epoch
+                if is_reapply and prune_epoch is not None:
+                    prune_cutoff = int(prune_epoch["cutoff"])
+                    prune_kwargs: dict[str, Any] = {"pinned_preserved_test_idx": prune_epoch.get("preserved_idx")}
                 else:
-                    prune_cutoff = prune_epoch[1]
-                    prune_kwargs = {"pinned_preserved_test_idx": prune_epoch[2]}
+                    prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
+                    prune_kwargs = {}
                 restart_prune_res = prune_restart_context(
                     contents,
                     self._get_context_store(),
@@ -2096,16 +2200,22 @@ class MitmPipeline:
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
-                    if restart_detected and session_key is not None:
-                        self._prune_epochs[session_key] = (
-                            "restart",
-                            prune_cutoff,
-                            restart_prune_res.get("preserved_last_test_idx"),
-                        )
+                    if not is_reapply and session_key is not None:
+                        self._prune_epochs[session_key] = {
+                            "mode": "restart",
+                            "cutoff": prune_cutoff,
+                            "preserved_idx": restart_prune_res.get("preserved_last_test_idx"),
+                            "stub_indices": list(restart_prune_res.get("stub_indices") or []),
+                            "model_summary_indices": list(restart_prune_res.get("model_summary_indices") or []),
+                            "updated_at": time.time(),
+                        }
+                        self._save_prune_epochs()
                         self.stats["restart_deep_prunes"] += 1
                         self.stats["restart_chars_saved"] += int(restart_prune_res["saved_chars"])
                         self.stats["restart_tool_stubs"] += int(restart_prune_res["tool_stubs_count"])
                         self.stats["restart_model_summaries"] += int(restart_prune_res["model_summaries_count"])
+                    _stub_list = list(restart_prune_res.get("stub_indices") or [])
+                    _stub_disp = _stub_list[:16]
                     self._debug_req(
                         method,
                         host,
@@ -2114,12 +2224,13 @@ class MitmPipeline:
                         f"saved={restart_prune_res['saved_chars']} est_tok_saved={int(restart_prune_res['saved_chars']) // 4} "
                         f"tool_stubs={restart_prune_res['tool_stubs_count']} "
                         f"model_summaries={restart_prune_res['model_summaries_count']} "
-                        f"cutoff={prune_cutoff} reapply={not restart_detected}",
+                        f"cutoff={prune_cutoff} preserved_idx={restart_prune_res.get('preserved_last_test_idx')} "
+                        f"stub_idx={_stub_disp} reapply={is_reapply}",
                     )
             elif expiry_triggered or (
                 prune_epoch is not None
-                and prune_epoch[0] == "expiry"
-                and len(contents) >= prune_epoch[1]
+                and prune_epoch.get("mode") == "expiry"
+                and len(contents) >= int(prune_epoch.get("cutoff", 0))
                 and codex_meta is None
                 and not is_helper
                 and not is_checkpoint
@@ -2128,8 +2239,9 @@ class MitmPipeline:
                     prune_cutoff = max(0, len(contents) - self.compaction_on_expiry_keep_tail_msgs)
                     expiry_kwargs: dict[str, Any] = {}
                 else:
-                    prune_cutoff = prune_epoch[1]
-                    expiry_kwargs = {"pinned_preserved_test_idx": prune_epoch[2]}
+                    assert prune_epoch is not None
+                    prune_cutoff = int(prune_epoch["cutoff"])
+                    expiry_kwargs = {"pinned_preserved_test_idx": prune_epoch.get("preserved_idx")}
                 expiry_res = prune_expired_tool_outputs(
                     contents,
                     self._get_context_store(),
@@ -2141,14 +2253,20 @@ class MitmPipeline:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
                     if expiry_triggered and session_key is not None:
-                        self._prune_epochs[session_key] = (
-                            "expiry",
-                            prune_cutoff,
-                            expiry_res.get("preserved_last_test_idx"),
-                        )
+                        self._prune_epochs[session_key] = {
+                            "mode": "expiry",
+                            "cutoff": prune_cutoff,
+                            "preserved_idx": expiry_res.get("preserved_last_test_idx"),
+                            "stub_indices": list(expiry_res.get("stub_indices") or []),
+                            "model_summary_indices": [],
+                            "updated_at": time.time(),
+                        }
+                        self._save_prune_epochs()
                         self.stats["expiry_compactions"] += 1
                         self.stats["expiry_chars_saved"] += int(expiry_res["saved_chars"])
                         self.stats["expiry_stubs_created"] += int(expiry_res["stubs_count"])
+                    _estub_list = list(expiry_res.get("stub_indices") or [])
+                    _estub_disp = _estub_list[:16]
                     self._debug_req(
                         method,
                         host,
@@ -2156,16 +2274,23 @@ class MitmPipeline:
                         f"EXPIRY-COMPACT idle={idle_seconds if idle_seconds is not None else -1:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
                         f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
                         f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']} "
-                        f"cutoff={prune_cutoff} reapply={not expiry_triggered}",
+                        f"cutoff={prune_cutoff} preserved_idx={expiry_res.get('preserved_last_test_idx')} "
+                        f"stub_idx={_estub_disp} reapply={not expiry_triggered}",
                     )
-            ext_res: dict[str, int] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
+            ext_res: dict[str, Any] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
             if self.externalize_large_responses:
+                _ext_pinned = self._externalize_preserved_raw_indices.get(session_key) if session_key is not None else None
                 ext_res = externalize_large_function_responses(
                     contents,
                     self._get_context_store(),
                     min_bytes=self.externalize_min_bytes,
                     preserve_latest=self.externalize_preserve_latest and codex_meta is None,
+                    skip_msg_indices=_ext_pinned,
                 )
+                if session_key is not None and ext_res.get("raw_preserved_indices"):
+                    self._externalize_preserved_raw_indices.setdefault(session_key, set()).update(
+                        int(i) for i in ext_res["raw_preserved_indices"]
+                    )
                 if ext_res["externalized"] > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
@@ -2571,6 +2696,7 @@ class MitmPipeline:
 
         msg_hashes: list[str] = []
         wire_msg_hashes: list[str] = []
+        msg_thought_hashes: list[str] = []
         if not is_helper and not is_checkpoint and session_key and isinstance(wrapper.get("contents"), list):
             for _m in wrapper["contents"]:
                 try:
@@ -2581,6 +2707,19 @@ class MitmPipeline:
                     _m_wire = _m_raw
                 msg_hashes.append(hashlib.sha256(_m_raw.encode("utf-8", errors="replace")).hexdigest()[:16])
                 wire_msg_hashes.append(hashlib.sha256(_m_wire.encode("utf-8", errors="replace")).hexdigest()[:16])
+                _t_parts = (
+                    [_p for _p in (_m.get("parts") or []) if isinstance(_p, dict) and _p.get("thought") is True]
+                    if isinstance(_m, dict)
+                    else []
+                )
+                if _t_parts:
+                    try:
+                        _t_blob = json.dumps(_t_parts, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                    except Exception:
+                        _t_blob = str(_t_parts)
+                    msg_thought_hashes.append(hashlib.sha256(_t_blob.encode("utf-8", errors="replace")).hexdigest()[:12])
+                else:
+                    msg_thought_hashes.append("")
 
         _env_skip_body = {"request", "requestId", "contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
         _env_skip_wrap = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
@@ -2679,8 +2818,12 @@ class MitmPipeline:
             "expiry_chars_after": int(expiry_res["out_chars"]),
             "expiry_saved_chars": int(expiry_res["saved_chars"]),
             "expiry_stubs_count": int(expiry_res["stubs_count"]),
+            "expiry_stub_indices": list(expiry_res.get("stub_indices") or []),
+            "restart_prune_stub_indices": list(restart_prune_res.get("stub_indices") or []),
+            "restart_prune_model_summary_indices": list(restart_prune_res.get("model_summary_indices") or []),
             "msg_hashes": msg_hashes,
             "wire_msg_hashes": wire_msg_hashes,
+            "msg_thought_hashes": msg_thought_hashes,
             "req_meta_hash": req_meta_hash,
             "req_meta_parts": req_meta_parts,
             "auth_hash": auth_hash,
@@ -3035,11 +3178,31 @@ class MitmPipeline:
                             if len(curr_hashes) > len(prev_hashes)
                             else max(0, len(prev_hashes) - 1)
                         )
+                        _restart_idxs = set(req_meta.get("restart_prune_stub_indices") or []) | set(
+                            req_meta.get("restart_prune_model_summary_indices") or []
+                        )
+                        _expiry_idxs = set(req_meta.get("expiry_prune_stub_indices") or [])
+                        _prev_th = list(prev_snap.get("msg_thought_hashes") or [])
+                        _curr_th = list(req_meta.get("msg_thought_hashes") or [])
+
+                        def _classify_mismatch(idx: int, *, wire_only: bool = False) -> str:
+                            if idx in _restart_idxs:
+                                return f"msg[{idx}]_restart_deep_prune"
+                            if idx in _expiry_idxs:
+                                return f"msg[{idx}]_expiry_compact"
+                            if idx < len(_prev_th) and idx < len(_curr_th):
+                                if _prev_th[idx] and not _curr_th[idx]:
+                                    return f"msg[{idx}]_thoughts_dropped"
+                            elif req_meta.get("thoughts_dropped"):
+                                return f"msg[{idx}]_thoughts_dropped"
+                            if wire_only:
+                                if req_meta.get("tail_rewritten"):
+                                    return f"msg[{idx}]_tail_rewritten"
+                                return f"msg[{idx}]_keyorder_changed"
+                            return f"msg[{idx}]_changed"
+
                         if mismatch_idx is not None and mismatch_idx < prefix_limit:
-                            if req_meta.get("thoughts_dropped"):
-                                cache_drop_reason = f"msg[{mismatch_idx}]_thoughts_dropped"
-                            else:
-                                cache_drop_reason = f"msg[{mismatch_idx}]_changed"
+                            cache_drop_reason = _classify_mismatch(mismatch_idx, wire_only=False)
                         else:
                             wire_mismatch_idx = (
                                 next(
@@ -3054,12 +3217,7 @@ class MitmPipeline:
                                 else None
                             )
                             if wire_mismatch_idx is not None:
-                                if req_meta.get("thoughts_dropped"):
-                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_thoughts_dropped"
-                                elif req_meta.get("tail_rewritten"):
-                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_tail_rewritten"
-                                else:
-                                    cache_drop_reason = f"msg[{wire_mismatch_idx}]_keyorder_changed"
+                                cache_drop_reason = _classify_mismatch(wire_mismatch_idx, wire_only=True)
                             else:
                                 if curr_ct > 0 and any(
                                     ep >= 10_000 and abs(ep - curr_ct) <= 16
@@ -3117,6 +3275,7 @@ class MitmPipeline:
                 "hdr_hash": req_meta.get("hdr_hash"),
                 "msg_hashes": curr_hashes,
                 "wire_msg_hashes": list(req_meta.get("wire_msg_hashes") or []),
+                "msg_thought_hashes": list(req_meta.get("msg_thought_hashes") or []),
                 "cached_tokens": curr_ct,
                 "peak_cached_tokens": next_peak_ct,
                 "peak_updated_at": next_peak_at,

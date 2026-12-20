@@ -743,7 +743,8 @@ def externalize_large_function_responses(
     head_chars: int = 1500,
     tail_chars: int = 600,
     preserve_latest: bool = False,
-) -> dict[str, int]:
+    skip_msg_indices: set[int] | None = None,
+) -> dict[str, Any]:
     """Archive oversized ``functionResponse`` payloads into ``ContextStore`` in-place.
 
     Replaces payloads >= ``min_bytes`` (including nested ``dict``/``list`` leaves and
@@ -752,7 +753,7 @@ def externalize_large_function_responses(
     ``fb_search`` / ``frostbyte ctx-search`` instead of replaying megabytes.
     """
     if not isinstance(contents, list) or min_bytes < 4096:
-        return {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
+        return {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
 
     def _archive_text(
         raw_text: str,
@@ -807,8 +808,34 @@ def externalize_large_function_responses(
             inner_tool = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
             if fc_id and inner_tool:
                 call_inner_by_id[fc_id] = inner_tool
-    target_msgs = contents[:-1] if preserve_latest else contents
-    for msg in target_msgs:
+    raw_preserved_indices: list[int] = []
+    skip_set = skip_msg_indices or set()
+    limit_idx = (len(contents) - 1) if preserve_latest and contents else len(contents)
+    if preserve_latest and contents:
+        last_idx = len(contents) - 1
+        last_msg = contents[last_idx]
+        if isinstance(last_msg, dict) and isinstance(last_msg.get("parts"), list):
+            for _lp in last_msg["parts"]:
+                if not isinstance(_lp, dict):
+                    continue
+                _lfr = _lp.get("functionResponse")
+                if not isinstance(_lfr, dict):
+                    continue
+                try:
+                    _lblob = json.dumps(_lfr.get("response"), ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    _lblob = str(_lfr.get("response"))
+                if (
+                    len(_lblob.encode("utf-8", errors="replace")) >= min_bytes
+                    and len(_lblob) > head_chars + tail_chars + 256
+                    and _ARCHIVED_MARKER not in _lblob
+                ):
+                    raw_preserved_indices.append(last_idx)
+                    break
+    for msg_idx in range(limit_idx):
+        if msg_idx in skip_set:
+            continue
+        msg = contents[msg_idx]
         if not isinstance(msg, dict):
             continue
         parts = msg.get("parts")
@@ -916,6 +943,7 @@ def externalize_large_function_responses(
         "saved_chars": saved_chars,
         "raw_chars": ext_raw_chars,
         "out_chars": ext_out_chars,
+        "raw_preserved_indices": raw_preserved_indices,
     }
 
 
@@ -952,6 +980,7 @@ def prune_expired_tool_outputs(
         "out_chars": 0,
         "saved_chars": 0,
         "source_ids": [],
+        "stub_indices": [],
         "preserved_last_test_idx": None,
     }
     if not isinstance(contents, list) or len(contents) <= max(0, int(keep_tail_msgs)):
@@ -1033,6 +1062,7 @@ def prune_expired_tool_outputs(
     out_chars_total = 0
     saved_chars_total = 0
     source_ids: list[int] = []
+    stub_indices: set[int] = set()
 
     for msg_idx in range(cutoff):
         if preserved_last_test_idx is not None and msg_idx == preserved_last_test_idx:
@@ -1076,6 +1106,7 @@ def prune_expired_tool_outputs(
                                 out_chars_total += o_len
                                 saved_chars_total += max(0, r_len - o_len)
                                 source_ids.append(sid)
+                                stub_indices.add(msg_idx)
                                 part_pruned = True
                         elif isinstance(val, (dict, list)):
                             _walk_prune(val, child_suffix)
@@ -1097,6 +1128,7 @@ def prune_expired_tool_outputs(
                                 out_chars_total += o_len
                                 saved_chars_total += max(0, r_len - o_len)
                                 source_ids.append(sid)
+                                stub_indices.add(msg_idx)
                                 part_pruned = True
                         elif isinstance(item, (dict, list)):
                             _walk_prune(item, child_suffix)
@@ -1116,6 +1148,7 @@ def prune_expired_tool_outputs(
                     out_chars_total += o_len
                     saved_chars_total += max(0, r_len - o_len)
                     source_ids.append(sid)
+                    stub_indices.add(msg_idx)
             elif isinstance(resp, (dict, list)):
                 _walk_prune(resp, "")
                 if not part_pruned and not _contains_archived_marker(resp):
@@ -1139,6 +1172,7 @@ def prune_expired_tool_outputs(
                                 out_chars_total += new_len
                                 saved_chars_total += max(0, len(compact) - new_len)
                                 source_ids.append(sid)
+                                stub_indices.add(msg_idx)
 
     return {
         "stubs_count": stubs_count,
@@ -1146,6 +1180,7 @@ def prune_expired_tool_outputs(
         "out_chars": out_chars_total,
         "saved_chars": saved_chars_total,
         "source_ids": source_ids,
+        "stub_indices": sorted(stub_indices),
         "preserved_last_test_idx": preserved_last_test_idx,
     }
 
@@ -1236,6 +1271,7 @@ def prune_restart_context(
     preserved_last_test_idx = tool_res["preserved_last_test_idx"]
 
     model_summaries = 0
+    model_summary_indices: set[int] = set()
     if isinstance(contents, list) and len(contents) > max(0, int(keep_tail_msgs)):
         cutoff = len(contents) - max(0, int(keep_tail_msgs))
         eff_min_model = max(400, int(min_model_chars))
@@ -1268,6 +1304,7 @@ def prune_restart_context(
                 out_chars_total += len(summary)
                 saved_chars_total += max(0, len(txt) - len(summary))
                 source_ids.append(int(res.source_id))
+                model_summary_indices.add(msg_idx)
 
     return {
         "stubs_count": tool_stubs + model_summaries,
@@ -1277,6 +1314,8 @@ def prune_restart_context(
         "out_chars": out_chars_total,
         "saved_chars": saved_chars_total,
         "source_ids": source_ids,
+        "stub_indices": sorted(set(tool_res.get("stub_indices") or [])),
+        "model_summary_indices": sorted(model_summary_indices),
         "preserved_last_test_idx": preserved_last_test_idx,
     }
 
