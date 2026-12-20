@@ -360,6 +360,39 @@ def test_accept_warns_when_decision_diff_missing_memory_md(tmp_path: Path) -> No
     assert check_memory_md_warning(repo) == ""
 
 
+def test_check_memory_freshness_detects_numeric_threshold_drift(tmp_path: Path) -> None:
+    repo = tmp_path / "drift_repo"
+    (repo / "src" / "frostbyte").mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "src" / "frostbyte" / "mitm_pipeline.py").write_text(
+        'HARD = int(os.environ.get("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "160000"))\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "frostbyte" / "tail_condenser.py").write_text(
+        "DEFAULT_COMPACT_MIN_CHARS = 420_000\n",
+        encoding="utf-8",
+    )
+    (repo / "MEMORY.md").write_text(
+        "# Memory\n"
+        "## Cache\n"
+        "- Batas lama cache `FROSTBYTE_HARD_SIZE_COMPACT_TOKENS=200000` dipakai di pipeline.\n"
+        "- Auto-compact cache memakai `DEFAULT_COMPACT_MIN_CHARS=360_000` untuk batas teks.\n"
+        "- Batas benar cache `FROSTBYTE_HARD_SIZE_COMPACT_TOKENS=160000` sesuai kode terbaru.\n",
+        encoding="utf-8",
+    )
+    res = improve_prompt("perbaki masalah cache", cwd=repo, use_helper=False)
+    facts_text = "\n".join(res.slots["konteks"])
+    assert "200000" not in facts_text
+    assert "360_000" not in facts_text
+    assert "160000" in facts_text
+    warn_text = "\n".join(res.stale_warnings)
+    assert "FROSTBYTE_HARD_SIZE_COMPACT_TOKENS=200000" in warn_text
+    assert "160000" in warn_text
+    assert "DEFAULT_COMPACT_MIN_CHARS=360000" in warn_text
+    assert "420000" in warn_text
+    assert "CATATAN KESEGARAN MEMORY.md:" in res.improved
+
+
 def test_mitm_prompt_improve_prefix_opt_in_and_cache_stability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -546,13 +546,43 @@ def collect_prompt_evidence(
 _SUPERSEDED_MARKER_RE = re.compile(r"\b(tergantikan|superseded|obsolete|deprecated|basi)\b", re.IGNORECASE)
 _UNIFORM_270_RE = re.compile(r"(?i)(?:idle_sec\s*=\s*270|\bambang\s+(?:default\s+)?(?:tetap\s+)?270\s*s?\b|\b270\s*detik\b)")
 _PER_MODEL_TTL_RE = re.compile(r"(?i)(?:per[- ]model.*ttl|ttl.*per[- ]model|helium\s*=?\s*180|hydrogen\s*=?\s*1800|36c949e)")
+_MEMORY_NUM_KV_RE = re.compile(r"\b((?:FROSTBYTE|DEFAULT)_[A-Z0-9_]+)\s*=\s*(\d+(?:_\d+)*(?:\.\d+)?)")
+
+
+def _scan_code_numeric_defaults(repo_dir: Path, keys: set[str]) -> dict[str, tuple[str, str]]:
+    """Scan ``src/frostbyte/*.py`` for default numeric values of ``keys``."""
+    src_dir = repo_dir / "src" / "frostbyte"
+    if not keys or not src_dir.is_dir():
+        return {}
+    found: dict[str, tuple[str, str]] = {}
+    env_pats = {
+        k: re.compile(rf'os\.environ\.get\(\s*["\']{re.escape(k)}["\']\s*,\s*["\']?(\d+(?:_\d+)*(?:\.\d+)?)["\']?\s*\)')
+        for k in keys
+    }
+    const_pats = {
+        k: re.compile(rf"(?m)^\s*{re.escape(k)}\s*(?::\s*[A-Za-z0-9_]+)?\s*=\s*(\d+(?:_\d+)*(?:\.\d+)?)")
+        for k in keys
+    }
+    for fp in sorted(src_dir.glob("*.py")):
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for k in keys:
+            if k in found:
+                continue
+            m = env_pats[k].search(txt) or const_pats[k].search(txt)
+            if m:
+                norm_val = m.group(1).replace("_", "")
+                found[k] = (norm_val, fp.name)
+    return found
 
 
 def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str]]:
-    """Detect superseded or stale MEMORY.md facts relative to newer decisions/commits.
+    """Detect superseded, stale, or threshold-drifted MEMORY.md facts vs code/commits.
 
     Returns ``(stale_fact_lines_lower, stale_warnings)`` so stale entries are never
-    injected into ``FAKTA TERBUKTI`` and staleness is always stated explicitly.
+    injected into ``FAKTA TERBUKTI`` and drift is always stated explicitly.
     """
     stale_lines: set[str] = set()
     warnings: list[str] = []
@@ -562,6 +592,24 @@ def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str
         "\n".join(f for f in evidence.memory_facts if not _UNIFORM_270_RE.search(f)),
     ])
     has_per_model_ttl = bool(_PER_MODEL_TTL_RE.search(newer_ctx))
+
+    # Collect non-boolean numeric threshold mentions in MEMORY.md for code drift checks
+    fact_num_pairs: list[tuple[str, str, str]] = []
+    candidate_keys: set[str] = set()
+    for fact in evidence.memory_facts:
+        if _SUPERSEDED_MARKER_RE.search(fact):
+            continue
+        for k, raw_v in _MEMORY_NUM_KV_RE.findall(fact):
+            norm_v = raw_v.replace("_", "")
+            # Skip boolean toggle values (0/1) so rollback=0 notes never false-alarm
+            if norm_v in {"0", "1"}:
+                continue
+            fact_num_pairs.append((fact, k, norm_v))
+            candidate_keys.add(k)
+
+    code_defaults: dict[str, tuple[str, str]] = {}
+    if candidate_keys and evidence.mode != "no_repo":
+        code_defaults = _scan_code_numeric_defaults(Path(evidence.cwd), candidate_keys)
 
     for fact in evidence.memory_facts:
         low = fact.lower()
@@ -575,6 +623,19 @@ def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str
                 "Fakta basi ambang TTL seragam 270s di MEMORY.md tidak disisipkan; "
                 "digantikan keputusan TTL per model (helium=180s, hydrogen=1800s, commit 36c949e)."
             )
+
+    for fact, k, mem_val in fact_num_pairs:
+        code_info = code_defaults.get(k)
+        if not code_info:
+            continue
+        code_val, fname = code_info
+        if code_val in {"0", "1"} or code_val == mem_val:
+            continue
+        stale_lines.add(fact.lower())
+        warnings.append(
+            f"Ambang `{k}={mem_val}` di MEMORY.md berbeda dari default kode `{fname}` (`{code_val}`); "
+            "fakta basi tidak disisipkan — perbarui MEMORY.md."
+        )
 
     dedup_warn: list[str] = []
     seen_w: set[str] = set()
