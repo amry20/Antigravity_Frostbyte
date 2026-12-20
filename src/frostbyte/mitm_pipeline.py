@@ -965,8 +965,23 @@ class MitmPipeline:
                 return True
             return False
 
-        pi_model = os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or self.compact_llm_model or "gemini-3.5-flash-lite"
+        pi_backoff_map: dict[str, float] = getattr(self, "_prompt_improve_backoff_until", None)
+        if pi_backoff_map is None:
+            pi_backoff_map = {}
+            self._prompt_improve_backoff_until = pi_backoff_map
+        _pi_now = time.monotonic()
+        pi_model = os.environ.get("FROSTBYTE_PROMPT_IMPROVE_MODEL", "").strip() or "gemini-3.5-flash-lite"
+        if _pi_now < float(pi_backoff_map.get(scope, 0.0)):
+            self._debug_req(
+                method,
+                host,
+                path,
+                f"PROMPT-IMPROVE mode={mode} status=backoff model={pi_model} helper=False",
+            )
+            return False
+
         outer_env = body if isinstance(body, dict) else (wrapper if isinstance(wrapper, dict) else None)
+        err_codes: list[int] = []
         err_info: list[str] = []
 
         def _invoke_pi(_p: str) -> dict[str, Any]:
@@ -980,7 +995,9 @@ class MitmPipeline:
                     record_usage=self._record_usage,
                 )
             except urllib.error.HTTPError as _he:
-                err_info.append(f"HTTP:{int(getattr(_he, 'code', 0) or 0)}")
+                _code = int(getattr(_he, "code", 0) or 0)
+                err_codes.append(_code)
+                err_info.append(f"HTTP:{_code}")
                 raise
             except Exception as _exc:
                 err_info.append(type(_exc).__name__)
@@ -1012,8 +1029,10 @@ class MitmPipeline:
             f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
             f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{err_tag}",
         )
-        # Fail-open on helper error: leave original prompt untouched
+        # Fail-open on helper error: leave original prompt untouched and enforce backoff
         if res.status == "fallback":
+            _cooldown = 900.0 if any(c in (401, 403) for c in err_codes) else 300.0
+            pi_backoff_map[scope] = _pi_now + _cooldown
             cache[cache_key] = ""
             return False
 

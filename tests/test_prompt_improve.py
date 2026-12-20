@@ -274,6 +274,65 @@ def test_dashboard_prompt_improve_endpoint_and_composer_tab(tmp_path: Path) -> N
         server.server_close()
 
 
+def test_mitm_prompt_improve_uses_flash_lite_and_backoff_on_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import frostbyte.prompt_improve as pi
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "prefix")
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE_MODEL", raising=False)
+    seen_models: list[str] = []
+
+    def _fail_401(*args, **kwargs):
+        seen_models.append(str(kwargs.get("model") or ""))
+        raise urllib.error.HTTPError(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+            401,
+            "Unauthorized",
+            None,
+            io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fail_401)
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    # Even when compact_llm_model is gemini-3-flash, prompt_improve must default to gemini-3.5-flash-lite
+    pipe.compact_llm_model = "gemini-3-flash"
+
+    c1 = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache pertama"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c1,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_backoff",),
+        fb_sid="fb_bo",
+    ) is False
+    assert seen_models == ["gemini-3.5-flash-lite"]
+    assert len(c1[0]["parts"]) == 1  # fail-open: untouched
+
+    # A second DIFFERENT ++ prompt inside the same scope must be held back by 900s cooldown
+    c2 = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache kedua"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c2,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_backoff",),
+        fb_sid="fb_bo",
+    ) is False
+    assert len(seen_models) == 1  # no repeated upstream probe during backoff
+    assert len(c2[0]["parts"]) == 1
+
+
 def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
     assert len(HISTORICAL_10_PROMPTS) == 10
     for p in HISTORICAL_10_PROMPTS:
