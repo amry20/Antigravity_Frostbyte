@@ -172,3 +172,47 @@ def test_restart_deep_prune_rollback_env_disables_it(
     asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
     assert addon_b.stats["restart_deep_prunes"] == 0
     assert addon_b.stats["restart_chars_saved"] == 0
+
+
+def test_restart_prune_persists_on_next_request_no_prefix_flip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: one-shot prune flipped prefix back next call (msg[4] drop).
+
+    The client resends full raw history every request, so the prune must be
+    re-applied with the same cutoff on later requests in the session.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    addon_a = MitmPipeline(mitm_dir=mitm_dir)
+    contents = _build_large_session_contents()
+    body = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    hdrs = {"authorization": "Bearer <redacted>"}
+    r0 = asyncio.run(addon_a.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    addon_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 80000, "cachedContentTokenCount": 75000}}}).encode("utf-8"),
+        metadata=r0.metadata,
+    )
+    addon_b = MitmPipeline(mitm_dir=mitm_dir)
+    r1 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body))
+    assert addon_b.stats["restart_deep_prunes"] == 1
+    assert r1.rewritten_text is not None and len(r1.rewritten_text) < len(body) * 0.15
+    # Next request: client resends full raw history plus two new messages.
+    contents2 = contents + [
+        {"role": "model", "parts": [{"text": "Selesai."}]},
+        {"role": "user", "parts": [{"text": "Lanjut."}]},
+    ]
+    body2 = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})
+    r2 = asyncio.run(addon_b.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdrs, raw_text=body2))
+    assert r2.rewritten_text is not None
+    # Prune must persist: still small, early messages identical to r1.
+    assert len(r2.rewritten_text) < len(body2) * 0.15
+    c1 = json.loads(r1.rewritten_text)["request"]["contents"]
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"]
+    assert c2[: len(c1)] == c1

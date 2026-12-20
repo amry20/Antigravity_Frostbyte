@@ -281,6 +281,12 @@ class MitmPipeline:
         self._seen_paths_write_count = 0
         self._last_session_response_ts: dict[tuple[str, ...], float] = {}
         self._restart_compact_checked: set[tuple[str, ...]] = set()
+        # Prune epochs: once expiry/restart deep-prune rewrites early messages,
+        # the same prune (same mode, same cutoff) must be re-applied to every
+        # later request in the session. The client resends full raw history,
+        # so a one-shot prune flips the prefix back on the next call and
+        # busts the whole cache (msg[4]_thoughts_dropped drops).
+        self._prune_epochs: dict[tuple[str, ...], tuple[str, int]] = {}
         self._session_activity_path = d / "session_activity.json"
         self._last_session_response_wall: dict[tuple[str, ...], float] = self._load_session_activity()
         self._codex_resp_map_path = d / "codex_resp_sessions.json"
@@ -2056,21 +2062,36 @@ class MitmPipeline:
                 "source_ids": [],
                 "preserved_last_test_idx": None,
             }
-            if restart_detected:
+            prune_epoch = self._prune_epochs.get(session_key) if session_key is not None else None
+            expiry_triggered = (
+                self.compaction_on_expiry_enabled
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and idle_seconds is not None
+                and idle_seconds >= self.compaction_on_expiry_idle_sec
+            )
+            if restart_detected or (prune_epoch is not None and prune_epoch[0] == "restart" and codex_meta is None and not is_helper and not is_checkpoint):
+                if restart_detected:
+                    prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
+                else:
+                    prune_cutoff = prune_epoch[1]
                 restart_prune_res = prune_restart_context(
                     contents,
                     self._get_context_store(),
-                    keep_tail_msgs=self.restart_deep_prune_keep_tail_msgs,
+                    keep_tail_msgs=max(0, len(contents) - prune_cutoff),
                     min_tool_chars=self.restart_deep_prune_min_tool_chars,
                     min_model_chars=self.restart_deep_prune_min_model_chars,
                 )
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
-                    self.stats["restart_deep_prunes"] += 1
-                    self.stats["restart_chars_saved"] += int(restart_prune_res["saved_chars"])
-                    self.stats["restart_tool_stubs"] += int(restart_prune_res["tool_stubs_count"])
-                    self.stats["restart_model_summaries"] += int(restart_prune_res["model_summaries_count"])
+                    if restart_detected and session_key is not None:
+                        self._prune_epochs[session_key] = ("restart", prune_cutoff)
+                        self.stats["restart_deep_prunes"] += 1
+                        self.stats["restart_chars_saved"] += int(restart_prune_res["saved_chars"])
+                        self.stats["restart_tool_stubs"] += int(restart_prune_res["tool_stubs_count"])
+                        self.stats["restart_model_summaries"] += int(restart_prune_res["model_summaries_count"])
                     self._debug_req(
                         method,
                         host,
@@ -2078,35 +2099,36 @@ class MitmPipeline:
                         f"RESTART-DEEP-PRUNE chars={restart_prune_res['raw_chars']}->{restart_prune_res['out_chars']} "
                         f"saved={restart_prune_res['saved_chars']} est_tok_saved={int(restart_prune_res['saved_chars']) // 4} "
                         f"tool_stubs={restart_prune_res['tool_stubs_count']} "
-                        f"model_summaries={restart_prune_res['model_summaries_count']}",
+                        f"model_summaries={restart_prune_res['model_summaries_count']} "
+                        f"cutoff={prune_cutoff} reapply={not restart_detected}",
                     )
-            elif (
-                self.compaction_on_expiry_enabled
-                and codex_meta is None
-                and not is_helper
-                and not is_checkpoint
-                and idle_seconds is not None
-                and idle_seconds >= self.compaction_on_expiry_idle_sec
-            ):
+            elif expiry_triggered or (prune_epoch is not None and prune_epoch[0] == "expiry" and codex_meta is None and not is_helper and not is_checkpoint):
+                if expiry_triggered:
+                    prune_cutoff = max(0, len(contents) - self.compaction_on_expiry_keep_tail_msgs)
+                else:
+                    prune_cutoff = prune_epoch[1]
                 expiry_res = prune_expired_tool_outputs(
                     contents,
                     self._get_context_store(),
-                    keep_tail_msgs=self.compaction_on_expiry_keep_tail_msgs,
+                    keep_tail_msgs=max(0, len(contents) - prune_cutoff),
                     min_chars=self.compaction_on_expiry_min_chars,
                 )
                 if int(expiry_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
-                    self.stats["expiry_compactions"] += 1
-                    self.stats["expiry_chars_saved"] += int(expiry_res["saved_chars"])
-                    self.stats["expiry_stubs_created"] += int(expiry_res["stubs_count"])
+                    if expiry_triggered and session_key is not None:
+                        self._prune_epochs[session_key] = ("expiry", prune_cutoff)
+                        self.stats["expiry_compactions"] += 1
+                        self.stats["expiry_chars_saved"] += int(expiry_res["saved_chars"])
+                        self.stats["expiry_stubs_created"] += int(expiry_res["stubs_count"])
                     self._debug_req(
                         method,
                         host,
                         path,
-                        f"EXPIRY-COMPACT idle={idle_seconds:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
+                        f"EXPIRY-COMPACT idle={idle_seconds if idle_seconds is not None else -1:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
                         f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
-                        f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']}",
+                        f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']} "
+                        f"cutoff={prune_cutoff} reapply={not expiry_triggered}",
                     )
             ext_res: dict[str, int] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
             if self.externalize_large_responses:
