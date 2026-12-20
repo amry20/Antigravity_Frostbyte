@@ -622,3 +622,101 @@ def render_epoch_memory_block(
             used += len(block) + 1
 
     return "\n".join([header, *rendered_sections, footer])
+
+
+_SLOT_FILL_FIELDS = ("ideas", "decisions", "open_tasks", "constraints", "risks", "unverified")
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+
+def build_slot_fill_prompt(
+    source_text: str,
+    deterministic_memory: dict[str, Any] | None = None,
+    *,
+    max_source_chars: int = 8000,
+) -> str:
+    """Build a strict JSON slot-fill prompt for an optional flash-lite helper.
+
+    The helper ONLY extracts missed structured slots from unheaded free prose;
+    it is forbidden from writing free-form summaries or inventing facts.
+    """
+    clipped_src = str(source_text or "")[: max(200, int(max_source_chars))]
+    existing = deterministic_memory if isinstance(deterministic_memory, dict) else empty_epoch_memory()
+    existing_preview = {
+        "ideas": [i.get("text", "") for i in (existing.get("ideas") or []) if isinstance(i, dict)],
+        "decisions": list(existing.get("decisions") or []),
+        "open_tasks": list(existing.get("open_tasks") or []),
+        "constraints": list(existing.get("constraints") or []),
+        "risks": list(existing.get("risks") or []),
+        "unverified": list(existing.get("unverified") or []),
+    }
+    return (
+        "Extract ONLY missing structured facts from unheaded free prose in SOURCE below. "
+        "Do NOT write a free-form summary. Do NOT repeat items already listed in EXISTING. "
+        "Copy every number, commit hash, and file path VERBATIM from SOURCE; never invent or round anything. "
+        'Respond with valid JSON ONLY using exactly these keys: '
+        '{"ideas": [], "decisions": [], "open_tasks": [], "constraints": [], "risks": [], "unverified": []}.\n\n'
+        f"EXISTING:\n{json.dumps(existing_preview, ensure_ascii=False)}\n\n"
+        f"SOURCE:\n{clipped_src}"
+    )
+
+
+def merge_verified_slot_fill(
+    source_text: str,
+    deterministic_memory: dict[str, Any] | None,
+    raw_helper_json: str,
+    *,
+    max_open_ideas: int = DEFAULT_MAX_OPEN_IDEAS,
+    max_resolved_ideas: int = DEFAULT_MAX_RESOLVED_IDEAS,
+    now: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Parse helper JSON slot-fill output, gate every item via ``verify_summary_grounding``,
+    and merge only grounded items into ``deterministic_memory``.
+    """
+    base = deterministic_memory if isinstance(deterministic_memory, dict) else empty_epoch_memory()
+    cleaned = _CODE_FENCE_RE.sub("", str(raw_helper_json or "")).strip()
+    stats: dict[str, Any] = {
+        "parse_ok": False,
+        "accepted": 0,
+        "rejected": 0,
+        "rejected_items": [],
+    }
+    if not cleaned:
+        return merge_epoch_memory(base, None, max_open_ideas=max_open_ideas, max_resolved_ideas=max_resolved_ideas), stats
+
+    try:
+        payload = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        return merge_epoch_memory(base, None, max_open_ideas=max_open_ideas, max_resolved_ideas=max_resolved_ideas), stats
+    if not isinstance(payload, dict):
+        return merge_epoch_memory(base, None, max_open_ideas=max_open_ideas, max_resolved_ideas=max_resolved_ideas), stats
+
+    stats["parse_ok"] = True
+    ts = float(now if now is not None else time.time())
+    incoming = empty_epoch_memory()
+
+    for field in _SLOT_FILL_FIELDS:
+        raw_items = payload.get(field)
+        if not isinstance(raw_items, list):
+            continue
+        for raw_item in raw_items:
+            if not isinstance(raw_item, str):
+                continue
+            item = _normalize_ws(raw_item)
+            if not item:
+                continue
+            ok, rep = verify_summary_grounding(item, source_text)
+            if not ok:
+                stats["rejected"] += 1
+                stats["rejected_items"].append({"field": field, "item": item[:160], "ungrounded": rep})
+                continue
+            _add_to_section(incoming, field, item, source="slot_fill_helper", ts=ts)
+            stats["accepted"] += 1
+
+    merged = merge_epoch_memory(
+        base,
+        incoming,
+        max_open_ideas=max_open_ideas,
+        max_resolved_ideas=max_resolved_ideas,
+    )
+    return merged, stats
+

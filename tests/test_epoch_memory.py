@@ -281,3 +281,155 @@ def test_mitm_pipeline_supplement_stable_across_turns_and_restart(
     c3 = json.loads(r3.rewritten_text)["request"]["contents"]
     prefix_3 = json.dumps(c3[:4], ensure_ascii=False, sort_keys=True)
     assert prefix_3 == prefix_1
+
+
+def test_slot_fill_prompt_and_verified_merge_gate() -> None:
+    from frostbyte.epoch_memory import build_slot_fill_prompt, merge_verified_slot_fill
+
+    free_prose = (
+        "Catatan santai tanpa heading: sebaiknya nanti kita tambahkan alert TTL helium 180s "
+        "dan verifikasi ulang commit 36c949e pada src/frostbyte/mitm_pipeline.py."
+    )
+    det_mem = extract_structured_memory(free_prose)
+    prompt = build_slot_fill_prompt(free_prose, det_mem)
+    assert "valid JSON ONLY" in prompt
+    assert "EXISTING:" in prompt
+    assert "SOURCE:" in prompt
+
+    helper_json = """```json
+    {
+      "ideas": [
+        "tambahkan alert TTL helium 180s berdasarkan src/frostbyte/mitm_pipeline.py",
+        "optimasi ajaib commit deadbeef999 yang hemat 99999 tokens"
+      ],
+      "decisions": ["verifikasi ulang commit 36c949e"],
+      "open_tasks": [],
+      "constraints": [],
+      "risks": [],
+      "unverified": []
+    }
+    ```"""
+    merged, stats = merge_verified_slot_fill(free_prose, det_mem, helper_json)
+    assert stats["parse_ok"] is True
+    assert stats["accepted"] == 2
+    assert stats["rejected"] == 1
+    assert any("deadbeef999" in str(r["ungrounded"]) for r in stats["rejected_items"])
+    idea_texts = [i["text"] for i in merged["ideas"]]
+    assert any("tambahkan alert TTL helium 180s" in t for t in idea_texts)
+    assert not any("deadbeef999" in t for t in idea_texts)
+    assert any("36c949e" in d for d in merged["decisions"])
+
+    # Broken JSON never corrupts deterministic memory
+    unchanged, bad_stats = merge_verified_slot_fill(free_prose, det_mem, "not valid json")
+    assert bad_stats["parse_ok"] is False
+    assert bad_stats["accepted"] == 0
+    assert unchanged["hashes"] == det_mem["hashes"]
+
+
+def test_context_store_list_and_update_idea_status(tmp_path: Path) -> None:
+    db_path = tmp_path / "context.db"
+    store = ContextStore(db_path)
+    mem = extract_structured_memory(_real_incident_report())
+    saved = store.save_epoch_memory("sess-alpha", mem)
+    assert saved["revision"] == 1
+
+    rows = store.list_epoch_memories(limit=10)
+    assert len(rows) == 1
+    assert rows[0]["session_key"] == "sess-alpha"
+    assert rows[0]["counts"]["ideas_open"] == 2
+    assert rows[0]["counts"]["ideas_done"] == 0
+
+    updated = store.update_epoch_idea_status(
+        "sess-alpha",
+        "refresh TTL berkala",
+        "done",
+        reason="shipped",
+    )
+    assert updated is not None
+    assert updated["revision"] == 2
+
+    assert store.update_epoch_idea_status("missing-sess", "x", "done") is None
+    assert store.update_epoch_idea_status("sess-alpha", "tidak ada ide ini", "done") is None
+
+    reloaded = ContextStore(db_path).list_epoch_memories(limit=10)
+    assert reloaded[0]["counts"]["ideas_open"] == 1
+    assert reloaded[0]["counts"]["ideas_done"] == 1
+
+
+def test_cli_memory_list_show_and_set_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from frostbyte.cli import main as cli_main
+
+    monkeypatch.setenv("FROSTBYTE_DATA_DIR", str(tmp_path))
+    store = ContextStore(tmp_path / "context.db")
+    store.save_epoch_memory("cli-sess", extract_structured_memory(_real_incident_report()))
+
+    assert cli_main(["memory", "list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["ok"] is True
+    assert listed["sessions"][0]["session_key"] == "cli-sess"
+
+    assert cli_main(["memory", "show", "--sid", "cli-sess"]) == 0
+    shown = capsys.readouterr().out
+    assert "refresh TTL berkala dari usage.jsonl" in shown
+    assert "persempit deepcopy evaluasi pagar" in shown
+
+    assert cli_main([
+        "memory", "set-idea", "--sid", "cli-sess",
+        "--idea", "persempit deepcopy", "--status", "discarded", "--reason", "not needed", "--json",
+    ]) == 0
+    upd = json.loads(capsys.readouterr().out)
+    assert upd["ok"] is True
+    assert any(i["status"] == "discarded" and "persempit deepcopy" in i["text"] for i in upd["memory"]["ideas"])
+
+
+def test_dashboard_epoch_memory_endpoints(tmp_path: Path) -> None:
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from frostbyte.config import Config
+    from frostbyte.dashboard import make_handler
+
+    cfg = Config(data_dir=tmp_path)
+    store = ContextStore(cfg.context_db_path)
+    store.save_epoch_memory("dash-sess", extract_structured_memory(_real_incident_report()))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_port=0))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/epoch-memory") as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert any(s["session_key"] == "dash-sess" for s in data["sessions"])
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/epoch-memory?sid=dash-sess") as resp:
+            one = json.loads(resp.read().decode("utf-8"))
+        assert one["ok"] is True
+        assert one["session_key"] == "dash-sess"
+
+        # Round-trip status update: open -> done -> open
+        for target_status in ("done", "open"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/epoch-memory/idea-status",
+                data=json.dumps({
+                    "session_key": "dash-sess",
+                    "idea_ref": "refresh TTL berkala",
+                    "status": target_status,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                upd = json.loads(resp.read().decode("utf-8"))
+            assert upd["ok"] is True
+            assert any(
+                "refresh TTL berkala" in i["text"] and i["status"] == target_status
+                for i in upd["memory"]["ideas"]
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+

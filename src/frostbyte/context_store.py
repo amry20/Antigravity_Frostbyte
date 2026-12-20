@@ -411,6 +411,68 @@ class ContextStore:
         )
         return self.save_epoch_memory(session_key, merged, now=now)
 
+    def list_epoch_memories(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List persisted structured epoch memory records ordered by most recently updated."""
+        eff_limit = max(1, min(500, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_key, memory_json, revision, digest, updated_at
+                FROM epoch_memory
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (eff_limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                mem = json.loads(str(row["memory_json"]))
+            except Exception:
+                mem = {}
+            if not isinstance(mem, dict):
+                mem = {}
+            ideas = [i for i in (mem.get("ideas") or []) if isinstance(i, dict)]
+            out.append({
+                "session_key": str(row["session_key"]),
+                "revision": int(row["revision"]),
+                "digest": str(row["digest"]),
+                "updated_at": float(row["updated_at"]),
+                "counts": {
+                    "ideas_open": sum(1 for i in ideas if i.get("status", "open") == "open"),
+                    "ideas_done": sum(1 for i in ideas if i.get("status") == "done"),
+                    "ideas_discarded": sum(1 for i in ideas if i.get("status") == "discarded"),
+                    "decisions": len(mem.get("decisions") or []),
+                    "constraints": len(mem.get("constraints") or []),
+                    "hashes": len(mem.get("hashes") or []),
+                    "numbers": len(mem.get("numbers") or []),
+                    "files": len(mem.get("files") or []),
+                    "open_tasks": len(mem.get("open_tasks") or []),
+                },
+                "memory": mem,
+            })
+        return out
+
+    def update_epoch_idea_status(
+        self,
+        session_key: str,
+        idea_ref: str,
+        status: str,
+        *,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Update the lifecycle status ('open'|'done'|'discarded') of a persisted idea."""
+        from .epoch_memory import set_idea_status
+
+        rec = self.load_epoch_memory(session_key)
+        if rec is None:
+            return None
+        mem = rec["memory"]
+        if not set_idea_status(mem, idea_ref, status, reason=reason):
+            return None
+        return self.save_epoch_memory(session_key, mem, now=now)
+
     def _incr_meta(self, conn: sqlite3.Connection, key: str, delta: int) -> None:
         conn.execute(
             """

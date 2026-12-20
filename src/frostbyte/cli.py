@@ -253,6 +253,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cstats = sub.add_parser("ctx-stats", help="Show SQLite FTS5 ContextStore statistics")
     p_cstats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON stats")
 
+    p_mem = sub.add_parser("memory", help="Inspect and update structured epoch memory (ideas, decisions, hashes)")
+    mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
+    p_mem_list = mem_sub.add_parser("list", help="List persisted epoch memory sessions")
+    p_mem_list.add_argument("--limit", type=int, default=20, help="Max sessions (default: 20)")
+    p_mem_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+    p_mem_show = mem_sub.add_parser("show", help="Show structured epoch memory for a session")
+    p_mem_show.add_argument("--sid", required=True, help="Session key in epoch_memory table")
+    p_mem_show.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+    p_mem_set = mem_sub.add_parser("set-idea", help="Update idea lifecycle status (open|done|discarded)")
+    p_mem_set.add_argument("--sid", required=True, help="Session key in epoch_memory table")
+    p_mem_set.add_argument("--idea", required=True, help="Idea ID or unique text substring")
+    p_mem_set.add_argument("--status", required=True, choices=("open", "done", "discarded"), help="New idea status")
+    p_mem_set.add_argument("--reason", default="", help="Optional status reason")
+    p_mem_set.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
     p_cfetch = sub.add_parser("ctx-fetch", help="Fetch URL, convert HTML to Markdown, and index into FTS5")
     p_cfetch.add_argument("url", help="Public HTTP(S) URL to fetch")
     p_cfetch.add_argument("--label", default="", help="Custom source label")
@@ -1743,6 +1758,58 @@ def main(argv: list[str] | None = None) -> int:
             )
         sys.stdout.write(out["rendered"] + "\n")
         return 0
+
+    if args.subcommand == "memory":
+        from .context_store import ContextStore
+
+        store = ContextStore(cfg.context_db_path)
+        if args.memory_action == "list":
+            rows = store.list_epoch_memories(limit=args.limit)
+            if args.as_json:
+                sys.stdout.write(json.dumps({"ok": True, "sessions": rows}, indent=2, ensure_ascii=False) + "\n")
+                return 0
+            if not rows:
+                sys.stdout.write("No persisted epoch memory records.\n")
+                return 0
+            for r in rows:
+                c = r["counts"]
+                sys.stdout.write(
+                    f"{r['session_key']}  rev={r['revision']} digest={r['digest']} "
+                    f"ideas(open={c['ideas_open']},done={c['ideas_done']},discarded={c['ideas_discarded']}) "
+                    f"decisions={c['decisions']} hashes={c['hashes']}\n"
+                )
+            return 0
+        if args.memory_action == "show":
+            rec = store.load_epoch_memory(args.sid)
+            if rec is None:
+                sys.stderr.write(f"frostbyte memory show: session not found: {args.sid}\n")
+                return 1
+            if args.as_json:
+                sys.stdout.write(json.dumps({"ok": True, **rec}, indent=2, ensure_ascii=False) + "\n")
+                return 0
+            from .epoch_memory import render_epoch_memory_block
+
+            sys.stdout.write(
+                render_epoch_memory_block(rec["memory"], revision=rec["revision"], digest=rec["digest"]) + "\n"
+            )
+            return 0
+        if args.memory_action == "set-idea":
+            updated = store.update_epoch_idea_status(
+                args.sid,
+                args.idea,
+                args.status,
+                reason=args.reason,
+            )
+            if updated is None:
+                sys.stderr.write(f"frostbyte memory set-idea: session or idea not found ({args.sid} / {args.idea})\n")
+                return 1
+            if args.as_json:
+                sys.stdout.write(json.dumps({"ok": True, **updated}, indent=2, ensure_ascii=False) + "\n")
+                return 0
+            sys.stdout.write(
+                f"Updated idea '{args.idea}' -> {args.status} (session={args.sid} rev={updated['revision']} digest={updated['digest']})\n"
+            )
+            return 0
 
     if args.subcommand == "ctx-fetch":
         from .context_store import ContextStore, fetch_and_index

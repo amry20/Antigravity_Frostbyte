@@ -1730,6 +1730,32 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 rep = build_cache_resilience_report(m_dir / "usage.jsonl", max_days=days)
                 self._send_json(HTTPStatus.OK, rep)
                 return
+            if path == "/api/epoch-memory":
+                from urllib.parse import parse_qs
+                from .context_store import ContextStore
+
+                store = ContextStore(config.context_db_path)
+                sid = ""
+                limit = 50
+                if "?" in self.path:
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    sid = (qs.get("sid") or [""])[0].strip()
+                    raw_lim = (qs.get("limit") or [""])[0].strip()
+                    if raw_lim:
+                        try:
+                            limit = int(raw_lim)
+                        except ValueError:
+                            limit = 50
+                if sid:
+                    rec = store.load_epoch_memory(sid)
+                    if rec is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, **rec})
+                    return
+                sessions = store.list_epoch_memories(limit=limit)
+                self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions})
+                return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
         def _read_json_body(self, *, max_bytes: int = 65536) -> dict[str, Any] | None:
@@ -1754,6 +1780,29 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path == "/api/epoch-memory/idea-status":
+                from .context_store import ContextStore
+
+                body = self._read_json_body(max_bytes=16384)
+                if body is None:
+                    return
+                sid = str(body.get("session_key") or "").strip()
+                idea_ref = str(body.get("idea_ref") or "").strip()
+                status = str(body.get("status") or "").strip().lower()
+                reason = str(body.get("reason") or "").strip()[:200]
+                if not sid or not idea_ref or status not in {"open", "done", "discarded"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "session_key, idea_ref, and status (open|done|discarded) are required"},
+                    )
+                    return
+                store = ContextStore(config.context_db_path)
+                updated = store.update_epoch_idea_status(sid, idea_ref, status, reason=reason)
+                if updated is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_or_idea_not_found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **updated})
+                return
             if path == "/api/quota/refresh":
                 provider = ""
                 if "?" in self.path:
