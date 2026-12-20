@@ -2398,7 +2398,7 @@ class TestSmartCollab(unittest.TestCase):
             with patch.dict("os.environ", {"FROSTBYTE_COLLAB_DIR": str(collab_dir)}):
                 self.assertFalse(pipe._has_active_pending_collab_job(collab_sid=sid))
 
-    def test_lgtm_terminal_gate_blocks_peer_check_and_tools(self) -> None:
+    def test_lgtm_consensus_records_but_does_not_block_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mitm_dir = root / "mitm"
@@ -2453,8 +2453,9 @@ class TestSmartCollab(unittest.TestCase):
                     },
                     config=cfg,
                 )
-            self.assertEqual(res["decision"], "deny")
-            self.assertIn("lgtm approved", res["reason"].lower())
+            # Consensus approved is recorded state, not a lock: closing
+            # tools (score computation, suite, accept, commit) must run.
+            self.assertNotEqual(res.get("decision"), "deny")
 
 
 

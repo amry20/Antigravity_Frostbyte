@@ -1141,7 +1141,7 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
                 badge = collab_blackboard.format_consensus_badge(board)
                 return {
                     "decision": "deny",
-                    "reason": f"Blocked git commit: 3-engineer consensus is not approved yet ({badge}).",
+                    "reason": f"Blocked git commit: explicit reviewer/helper objection stands ({badge}). Resolve the objection or run frostbyte accept after fixing it.",
                 }
         # Definition of done: a session with actual work is not "done" until the
         # external verifier ran the tests (`frostbyte accept`). Confidence and
@@ -1444,29 +1444,11 @@ def _check_consecutive_tool_and_diff_circuit(
         or (readonly_goal and not is_write_tool)
     )
 
-    if not is_write_tool and not is_no_diff_exempt and not replayed_step and board_for_guard is not None:
-        try:
-            from . import collab_blackboard
-
-            goal_txt = str(board_for_guard.get("goal_summary") or "")
-            allow_verify_audit = bool(
-                re.search(r"(?i)\b(?:audit|bukti|verify|verifikasi|test|pytest|doctor|restart|inspect|cek)\b", goal_txt)
-            ) and (is_verify_cmd or bool(re.match(r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py)\s+-c\b", cmd_str, re.IGNORECASE)))
-            if (
-                not allow_verify_audit
-                and str(board_for_guard.get("last_route") or "") == "tools"
-                and bool(board_for_guard.get("task_active"))
-                and collab_blackboard.is_diff_approved(board_for_guard, diff_hash)
-            ):
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        "[FrostByte Terminal Gate | LGTM Approved] Stage-2 Review already approved this diff "
-                        "(consensus=approved). Stop calling tools and present your final answer to the user."
-                    ),
-                }
-        except Exception:
-            pass
+    # Terminal Gate removed (2026-12-20): consensus=approved/LGTM is a
+    # recorded state, never a lock. It previously denied every further
+    # non-write tool in the turn, deadlocking closing work (score
+    # computation, suite re-run, accept, commit, install-plugin) after
+    # approval. Only deterministic safety gates may deny tools.
 
     # While the pre-execution gate is CLOSED a zero-diff is the DESIGNED state
     # (writes are denied until consensus) - the no-diff breaker must not fire
