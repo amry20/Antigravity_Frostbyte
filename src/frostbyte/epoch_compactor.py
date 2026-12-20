@@ -526,6 +526,8 @@ def consolidate_prior_epoch_state(
 
     goals: list[str] = []
     decisions: list[str] = []
+    ideas: list[str] = []
+    constraints: list[str] = []
     open_tasks: list[str] = []
     commands: list[str] = []
     file_entries: dict[str, dict[str, Any]] = {}
@@ -545,9 +547,13 @@ def consolidate_prior_epoch_state(
         if ln.startswith("## "):
             if "goal" in low or "request" in low:
                 cur_bucket = "goals"
+            elif "idea" in low or "usulan" in low or "proposal" in low:
+                cur_bucket = "ideas"
+            elif "constraint" in low or "larangan" in low:
+                cur_bucket = "constraints"
             elif "file" in low or "symbol" in low:
                 cur_bucket = "files"
-            elif "decision" in low or "root cause" in low or "finding" in low or "conclusion" in low:
+            elif "decision" in low or "root cause" in low or "finding" in low or "conclusion" in low or "structured epoch memory" in low:
                 cur_bucket = "decisions"
             elif "open" in low or "next" in low or "pending" in low:
                 cur_bucket = "open"
@@ -592,10 +598,19 @@ def consolidate_prior_epoch_state(
         if cur_bucket == "goals":
             if ln not in goals:
                 goals.append(ln)
+        elif cur_bucket == "ideas":
+            if ln not in ideas:
+                ideas.append(ln)
+        elif cur_bucket == "constraints":
+            if ln not in constraints:
+                constraints.append(ln)
         elif cur_bucket == "decisions":
             if "[PROPOSED" in ln:
                 if ln not in open_tasks:
                     open_tasks.append(ln)
+            elif "[open:" in ln:
+                if ln not in ideas:
+                    ideas.append(ln)
             elif ln not in decisions:
                 decisions.append(ln)
         elif cur_bucket == "open":
@@ -614,6 +629,14 @@ def consolidate_prior_epoch_state(
     out_lines: list[str] = [
         f"Consolidated across {max(1, chain_depth - 1)} prior epochs (intermediate trial-and-error logs pruned):"
     ]
+    if ideas:
+        out_lines.append("### Prior Ideas (protected)")
+        for idea_ln in ideas:
+            out_lines.append(idea_ln if idea_ln.startswith("- ") else f"- {idea_ln}")
+    if constraints:
+        out_lines.append("### Prior Constraints (protected)")
+        for c_ln in constraints:
+            out_lines.append(c_ln if c_ln.startswith("- ") else f"- {c_ln}")
     if goals:
         kept_goals = [goals[0], *goals[-2:]] if len(goals) > 3 else goals
         seen_g: set[str] = set()
@@ -1449,7 +1472,26 @@ def build_compaction_pair(
     tool_items = [f"- `{tool}` -> {out}" for tool, out in reversed(signals["tool_outcomes"][-15:])]
     conc_items = [f"- {c}" for c in reversed(signals["assistant_conclusions"][-6:])]
 
-    rem = max(0, budget - len(header))
+    from .epoch_memory import (
+        extract_memory_from_contents,
+        extract_structured_memory,
+        has_meaningful_memory,
+        merge_epoch_memory,
+        render_epoch_memory_block,
+    )
+
+    # Extract structured epoch memory (ideas, decisions, constraints, hashes, numbers, files)
+    # and protect it from budget truncation. Narrative/tool logs yield space first.
+    epoch_mem = extract_memory_from_contents(segment)
+    if prior_clean:
+        epoch_mem = merge_epoch_memory(extract_structured_memory(prior_clean, source="prior_epoch"), epoch_mem)
+    mem_block = (
+        render_epoch_memory_block(epoch_mem, revision=eff_depth, max_chars=max(1200, int(budget * 0.55)))
+        if has_meaningful_memory(epoch_mem)
+        else ""
+    )
+
+    rem = max(0, budget - len(header) - (len(mem_block) + 4 if mem_block else 0))
     sections_spec: list[tuple[str, list[str], int]] = []
     if prior_clean:
         if eff_depth > 3:
@@ -1476,18 +1518,24 @@ def build_compaction_pair(
         ("## Recent Assistant Conclusions", conc_items, rem),
     ])
     parts_out = [header]
-    remaining_total = rem
+    if mem_block:
+        parts_out.append(f"## Structured Epoch Memory (Protected)\n{mem_block}")
+    protected_len = len("\n\n".join(parts_out))
+    remaining_total = max(0, budget - protected_len)
+    narrative_parts: list[str] = []
     for title, items, share in sections_spec:
         if remaining_total <= 32:
             break
         sec = _pack_section(title, items, min(share, remaining_total - 2))
         if sec:
-            parts_out.append(sec)
+            narrative_parts.append(sec)
             remaining_total -= len(sec) + 2
 
-    summary_text = "\n\n".join(parts_out)
-    if len(summary_text) > budget:
-        summary_text = summary_text[: max(0, budget - 1)] + "…"
+    # Never slice off the protected structured memory block. If total exceeds budget,
+    # drop trailing narrative sections first while preserving header + structured memory intact.
+    while narrative_parts and len("\n\n".join([*parts_out, *narrative_parts])) > budget:
+        narrative_parts.pop()
+    summary_text = "\n\n".join([*parts_out, *narrative_parts])
 
     pair = (
         [{"role": "user", "parts": [{"text": summary_text}]}]
@@ -1682,7 +1730,24 @@ def build_llm_compaction_pair(
     segment: list[Any] | None = None,
     prior_summary: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair."""
+    """Wrap an LLM-generated summary into the standard Auto-Compact V2 (user, model) pair.
+
+    Enforces a deterministic grounding gate: every commit hash, metric number, and file
+    path in the LLM summary must exist in ``segment`` / ``prior_summary``. If grounding
+    fails, the LLM summary is rejected and replaced with the deterministic structured
+    compaction output. Protected structured memory (ideas, decisions, constraints) is
+    always preserved regardless of ``budget``.
+    """
+    from .epoch_memory import (
+        EPOCH_MEMORY_MARKER,
+        extract_memory_from_contents,
+        extract_structured_memory,
+        has_meaningful_memory,
+        merge_epoch_memory,
+        render_epoch_memory_block,
+        verify_summary_grounding,
+    )
+
     budget = max(512, int(budget))
     breakdown = measure_contents_breakdown(raw_segment)
     header = (
@@ -1695,14 +1760,63 @@ def build_llm_compaction_pair(
         segment=segment,
         prior_summary=prior_summary,
     )
-    max_body = max(128, budget - len(header))
+
+    # Gate verifikasi: reject LLM summary if it fabricates hashes, numbers, or paths.
+    gate_rejected = 0
+    ungrounded_report: dict[str, list[str]] = {}
+    if segment is not None:
+        source_chunks: list[str] = []
+        if prior_summary:
+            source_chunks.append(prior_summary)
+        for msg in segment:
+            if not isinstance(msg, dict):
+                continue
+            for part in msg.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str):
+                    source_chunks.append(part["text"])
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    source_chunks.append(_dumps(fc))
+                fr = part.get("functionResponse")
+                if isinstance(fr, dict):
+                    source_chunks.append(_dumps(fr))
+        source_text = "\n".join(source_chunks)
+        grounded_ok, ungrounded_report = verify_summary_grounding(body, source_text)
+        if not grounded_ok:
+            gate_rejected = 1
+            det_pair, det_stats = build_compaction_pair(
+                segment,
+                budget=budget,
+                single_user_message=single_user_message,
+                prior_summary=prior_summary,
+                raw_segment=raw_segment,
+                chain_depth=chain_depth,
+            )
+            det_stats["downgraded_implemented_tags"] = downgraded_tags
+            det_stats["verification_gate_rejected"] = 1
+            det_stats["ungrounded_count"] = sum(len(v) for v in ungrounded_report.values())
+            return det_pair, det_stats
+
+    # Always preserve structured epoch memory (ideas, decisions, constraints) verbatim
+    epoch_mem = extract_memory_from_contents(segment or [])
+    if prior_summary:
+        epoch_mem = merge_epoch_memory(extract_structured_memory(prior_summary, source="prior_epoch"), epoch_mem)
+    mem_block = (
+        render_epoch_memory_block(epoch_mem, revision=max(1, int(chain_depth)), max_chars=max(1200, int(budget * 0.50)))
+        if has_meaningful_memory(epoch_mem) and EPOCH_MEMORY_MARKER not in body
+        else ""
+    )
+    max_body = max(128, budget - len(header) - (len(mem_block) + 2 if mem_block else 0))
     if len(body) > max_body:
         body = body[: max(0, max_body - 1)] + "…"
+    full_text = header + (f"{mem_block}\n\n{body}" if mem_block else body)
     pair = (
-        [{"role": "user", "parts": [{"text": header + body}]}]
+        [{"role": "user", "parts": [{"text": full_text}]}]
         if single_user_message
         else [
-            {"role": "user", "parts": [{"text": header + body}]},
+            {"role": "user", "parts": [{"text": full_text}]},
             {"role": "model", "parts": [{"text": _COMPACT_ACK_TEXT}]},
         ]
     )
@@ -1713,6 +1827,8 @@ def build_llm_compaction_pair(
         "thought_signature_chars": breakdown["thought_signature_chars"],
         "thought_signature_count": breakdown["thought_signature_count"],
         "downgraded_implemented_tags": downgraded_tags,
+        "verification_gate_rejected": gate_rejected,
+        "ungrounded_count": sum(len(v) for v in ungrounded_report.values()),
     }
 
 

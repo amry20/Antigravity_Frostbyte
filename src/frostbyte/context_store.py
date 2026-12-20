@@ -300,8 +300,116 @@ class ContextStore:
                     key TEXT PRIMARY KEY,
                     value INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS epoch_memory (
+                    session_key TEXT PRIMARY KEY,
+                    memory_json TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    digest TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
+
+    def load_epoch_memory(self, session_key: str) -> dict[str, Any] | None:
+        """Load persisted structured epoch memory for ``session_key``."""
+        sk = str(session_key or "").strip()
+        if not sk:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT memory_json, revision, digest, updated_at FROM epoch_memory WHERE session_key = ?",
+                (sk,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            mem = json.loads(str(row["memory_json"]))
+        except Exception:
+            return None
+        if not isinstance(mem, dict):
+            return None
+        return {
+            "session_key": sk,
+            "memory": mem,
+            "revision": int(row["revision"]),
+            "digest": str(row["digest"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_epoch_memory(
+        self,
+        session_key: str,
+        memory: dict[str, Any],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist structured epoch memory for ``session_key``, bumping revision only on digest change."""
+        from .epoch_memory import compute_memory_digest
+
+        sk = str(session_key or "").strip()
+        if not sk:
+            raise ValueError("session_key must be non-empty")
+        ts = float(now if now is not None else time.time())
+        digest = compute_memory_digest(memory)
+        mem_json = json.dumps(memory, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT revision, digest, updated_at FROM epoch_memory WHERE session_key = ?",
+                (sk,),
+            ).fetchone()
+            if cur is not None and str(cur["digest"]) == digest:
+                return {
+                    "session_key": sk,
+                    "memory": memory,
+                    "revision": int(cur["revision"]),
+                    "digest": digest,
+                    "updated_at": float(cur["updated_at"]),
+                    "changed": False,
+                }
+            rev = (int(cur["revision"]) + 1) if cur is not None else 1
+            conn.execute(
+                """
+                INSERT INTO epoch_memory(session_key, memory_json, revision, digest, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    memory_json = excluded.memory_json,
+                    revision = excluded.revision,
+                    digest = excluded.digest,
+                    updated_at = excluded.updated_at
+                """,
+                (sk, mem_json, rev, digest, ts),
+            )
+        return {
+            "session_key": sk,
+            "memory": memory,
+            "revision": rev,
+            "digest": digest,
+            "updated_at": ts,
+            "changed": True,
+        }
+
+    def update_epoch_memory(
+        self,
+        session_key: str,
+        incoming: dict[str, Any],
+        *,
+        max_open_ideas: int = 20,
+        max_resolved_ideas: int = 10,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Merge ``incoming`` structured memory into the persisted session record."""
+        from .epoch_memory import merge_epoch_memory
+
+        existing_rec = self.load_epoch_memory(session_key)
+        existing_mem = existing_rec["memory"] if existing_rec is not None else None
+        merged = merge_epoch_memory(
+            existing_mem,
+            incoming,
+            max_open_ideas=max_open_ideas,
+            max_resolved_ideas=max_resolved_ideas,
+        )
+        return self.save_epoch_memory(session_key, merged, now=now)
 
     def _incr_meta(self, conn: sqlite3.Connection, key: str, delta: int) -> None:
         conn.execute(
@@ -1188,10 +1296,11 @@ def prune_expired_tool_outputs(
 _RESTART_SUMMARY_MARKER = "[summarized from turn #"
 _IMPORTANT_LINE_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:root\s+cause|decision|keputusan|result|verify|verified|pass|passed|fail|failed|risks?|unverified|"
-    r"dilarang|wajib|jangan|must\s+not|never|constraint|rollback|commit|accept)\b"
+    r"\b(?:root\s+cause|decision|keputusan|evidence|bukti|result|verify|verified|pass|passed|fail|failed|"
+    r"risks?|risiko|unverified|ideas?|ide|usulan|proposals?|open\s+tasks?|next\s+steps?|pending|"
+    r"belum\s+selesai|todo|dilarang|wajib|jangan|must\s+not|never|constraint|larangan|rollback|commit|accept)\b"
     r"|\b[0-9a-f]{7,40}\b"
-    r"|\b\d[\d,._]*\s*(?:passed|failed|tokens?|tok|detik|sec|ms|s|files?|lines?|bytes?|chars?|KB|MB|K)\b"
+    r"|\b\d[\d,._]*\s*(?:passed|failed|tokens?|tok|detik|sec|ms|s|files?|lines?|bytes?|chars?|KB|MB|K|%)\b"
     r"|[A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json|jsonl|md|bat|toml|ya?ml)(?::\d+(?:-\d+)?)?"
     r")"
 )
@@ -1204,35 +1313,78 @@ def _summarize_long_model_reply(
     source_id: int,
     max_summary_chars: int = 1600,
 ) -> str:
-    """Compact a long assistant reply into a structured summary preserving key facts."""
-    lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
-    picked: list[str] = []
+    """Compact a long assistant reply into a structured summary preserving key facts.
+
+    Ideas (including all bullets under IDEAS/USULAN/PROPOSALS headings), decisions,
+    constraints, hashes, metrics, and file:line references are protected and NEVER
+    dropped by the narrative line budget.
+    """
+    from .epoch_memory import extract_structured_memory
+
+    mem = extract_structured_memory(raw_text, source="model_reply")
+    protected_lines: list[str] = []
     seen: set[str] = set()
-    budget = max(320, int(max_summary_chars) - 260)
-    used = 0
-    for ln in lines:
-        if not _IMPORTANT_LINE_RE.search(ln):
-            continue
-        clipped = ln[:260] + ("..." if len(ln) > 260 else "")
+
+    def _push(target: list[str], line: str, *, clip: int = 260) -> bool:
+        clipped = line[:clip] + ("..." if len(line) > clip else "")
         key = clipped.lower()
-        if key in seen:
-            continue
-        if used + len(clipped) + 1 > budget:
-            break
+        if not clipped or key in seen:
+            return False
         seen.add(key)
-        picked.append(clipped)
-        used += len(clipped) + 1
-    if not picked and lines:
-        for ln in lines[:3]:
-            clipped = ln[:220] + ("..." if len(ln) > 220 else "")
-            picked.append(clipped)
-    body = "\n".join(f"- {ln}" for ln in picked)
+        target.append(clipped)
+        return True
+
+    # 1. Protected sections: NEVER truncated by narrative cap
+    open_ideas = [
+        i.get("text", "")
+        for i in (mem.get("ideas") or [])
+        if isinstance(i, dict) and i.get("status", "open") == "open" and i.get("text")
+    ]
+    if open_ideas:
+        _push(protected_lines, "IDEAS:")
+        for idea_txt in open_ideas:
+            _push(protected_lines, f"  * {idea_txt}", clip=300)
+    for d in mem.get("decisions") or []:
+        _push(protected_lines, f"DECISION: {d}", clip=280)
+    for c in mem.get("constraints") or []:
+        _push(protected_lines, f"CONSTRAINT: {c}", clip=280)
+
+    # 2. High-value structured facts (fill remaining budget first)
+    fact_lines: list[str] = []
+    for line in str(raw_text or "").splitlines():
+        ln = line.strip()
+        if ln and _IMPORTANT_LINE_RE.search(ln):
+            _push(fact_lines, ln, clip=260)
+
+    # 3. Remaining budget applies ONLY to non-protected fact/narrative lines
     header = f"{_RESTART_SUMMARY_MARKER}{turn_idx} ({len(raw_text):,} chars -> structured summary)]:"
     footer = (
         f"[archived full reply in ContextStore source #{source_id}; re-read via "
         f"fb_read_slices(requests=[{{'source_id': {source_id}, 'start_line': 1, 'end_line': 200}}]) "
         f"or fb_search(source_id={source_id}, queries=[...]) if needed]"
     )
+    protected_body = "\n".join(f"- {ln}" for ln in protected_lines)
+    narrative_budget = max(
+        0,
+        int(max_summary_chars) - len(header) - len(footer) - len(protected_body) - 16,
+    )
+    picked_facts: list[str] = []
+    used = 0
+    for ln in fact_lines:
+        add = len(ln) + 3
+        if used + add > narrative_budget:
+            break
+        picked_facts.append(ln)
+        used += add
+
+    # Fallback if neither protected nor matching lines found
+    if not protected_lines and not picked_facts:
+        lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
+        for ln in lines[:3]:
+            picked_facts.append(ln[:220] + ("..." if len(ln) > 220 else ""))
+
+    all_out = [*protected_lines, *picked_facts]
+    body = "\n".join(f"- {ln}" if not ln.startswith("  *") else ln for ln in all_out)
     return f"{header}\n{body}\n{footer}" if body else f"{header}\n{footer}"
 
 

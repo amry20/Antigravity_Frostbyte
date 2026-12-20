@@ -518,6 +518,9 @@ class MitmPipeline:
                         "stub_indices": sorted(set(stub_idxs)),
                         "model_summary_indices": sorted(set(model_idxs)),
                         "externalize_raw_indices": sorted(set(ext_raw_idxs)),
+                        "memory_digest": str(v.get("memory_digest") or ""),
+                        "memory_rev": int(v.get("memory_rev") or 0),
+                        "memory_block": str(v.get("memory_block") or ""),
                         "updated_at": ts or now,
                     },
                 )
@@ -775,6 +778,102 @@ class MitmPipeline:
             self.codex_chain_manager.summary_model = self.codex_chain_reset_summary_model
             self.codex_chain_manager.llm_enabled = self.codex_chain_reset_llm_enabled
             self.codex_chain_manager.summary_budget = self.codex_chain_reset_summary_budget
+
+    def _load_expansion_proposals_safe(self, fb_sid: str) -> list[dict[str, Any]]:
+        if not fb_sid:
+            return []
+        try:
+            from frostbyte import collab_blackboard
+
+            board = collab_blackboard.read_board(fb_sid)
+            if not isinstance(board, dict):
+                return []
+            out: list[dict[str, Any]] = []
+            for key in ("expansion_queue", "expansion_history"):
+                items = board.get(key)
+                if isinstance(items, list):
+                    out.extend(x for x in items if isinstance(x, dict))
+            act = board.get("expansion_active")
+            if isinstance(act, dict):
+                out.append(act)
+            return out
+        except Exception:
+            return []
+
+    def _apply_epoch_memory_supplement(
+        self,
+        contents: list[Any],
+        *,
+        session_key: tuple[str, ...] | None,
+        cutoff: int,
+        fb_sid: str = "",
+        extracted: dict[str, Any] | None = None,
+        pinned_block: str = "",
+    ) -> dict[str, Any]:
+        """Extract/persist structured epoch memory and append a byte-stable supplement.
+
+        Never mutates earlier warm messages when ``pinned_block`` is already set on the
+        active prune epoch; new facts are still persisted to ``ContextStore`` so they
+        survive process restarts and enter the next epoch cleanly.
+        """
+        from frostbyte.epoch_memory import (
+            EPOCH_MEMORY_MARKER,
+            extract_memory_from_contents,
+            has_meaningful_memory,
+            render_epoch_memory_block,
+        )
+
+        sk_str = (
+            hashlib.sha256(json.dumps(list(session_key), ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
+            if session_key is not None
+            else (fb_sid or "default")
+        )
+        store = self._get_context_store()
+        if extracted is None:
+            proposals = self._load_expansion_proposals_safe(fb_sid)
+            extracted = extract_memory_from_contents(contents[: max(0, cutoff)], expansion_proposals=proposals)
+        rec: dict[str, Any] | None = None
+        if has_meaningful_memory(extracted):
+            rec = store.update_epoch_memory(sk_str, extracted)
+        else:
+            rec = store.load_epoch_memory(sk_str)
+
+        if pinned_block:
+            block = pinned_block
+            mem_rev = 0
+            mem_digest = ""
+        elif rec is not None and has_meaningful_memory(rec.get("memory")):
+            mem_rev = int(rec.get("revision") or 1)
+            mem_digest = str(rec.get("digest") or "")
+            block = render_epoch_memory_block(rec["memory"], revision=mem_rev, digest=mem_digest)
+        else:
+            return {"injected": False, "memory_block": "", "memory_rev": 0, "memory_digest": ""}
+
+        if not block:
+            return {"injected": False, "memory_block": "", "memory_rev": mem_rev, "memory_digest": mem_digest}
+
+        # Avoid duplicate injection
+        for msg in contents[: max(0, cutoff)]:
+            if not isinstance(msg, dict):
+                continue
+            for part in msg.get("parts") or []:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and EPOCH_MEMORY_MARKER in part["text"]:
+                    return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
+
+        # Inject append-only into the last non-thought model text part inside the pruned
+        # prefix (zero index shift; preserves functionCall/functionResponse pairing).
+        for msg_idx in range(min(cutoff, len(contents)) - 1, -1, -1):
+            msg = contents[msg_idx]
+            if not isinstance(msg, dict) or str(msg.get("role") or "").strip().lower() != "model":
+                continue
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                continue
+            for part in reversed(parts):
+                if isinstance(part, dict) and part.get("thought") is not True and isinstance(part.get("text"), str):
+                    part["text"] = f"{part['text'].rstrip()}\n\n{block}"
+                    return {"injected": True, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
+        return {"injected": False, "memory_block": block, "memory_rev": mem_rev, "memory_digest": mem_digest}
 
     def _get_context_store(self) -> ContextStore:
         store = getattr(self, "_context_store", None)
@@ -2324,6 +2423,14 @@ class MitmPipeline:
                 else:
                     prune_cutoff = max(0, len(contents) - self.restart_deep_prune_keep_tail_msgs)
                     prune_kwargs = {}
+                _pre_prune_mem: dict[str, Any] | None = None
+                if not is_reapply:
+                    from frostbyte.epoch_memory import extract_memory_from_contents as _extract_mem
+
+                    _pre_prune_mem = _extract_mem(
+                        contents[: max(0, prune_cutoff)],
+                        expansion_proposals=self._load_expansion_proposals_safe(fb_sid),
+                    )
                 if hard_size_triggered and not restart_detected and not is_reapply:
                     # Break-even gate on hard size cap: run on a copy first and commit only
                     # when high-reduction criteria pass.
@@ -2366,6 +2473,15 @@ class MitmPipeline:
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
+                    _pinned_mem_block = str(prune_epoch.get("memory_block") or "") if (is_reapply and prune_epoch is not None) else ""
+                    _mem_info = self._apply_epoch_memory_supplement(
+                        contents,
+                        session_key=session_key,
+                        cutoff=prune_cutoff,
+                        fb_sid=fb_sid,
+                        extracted=_pre_prune_mem,
+                        pinned_block=_pinned_mem_block,
+                    )
                     if not is_reapply and session_key is not None:
                         _ext_existing = sorted(self._externalize_preserved_raw_indices.get(session_key) or [])
                         self._prune_epochs[session_key] = {
@@ -2375,6 +2491,9 @@ class MitmPipeline:
                             "stub_indices": list(restart_prune_res.get("stub_indices") or []),
                             "model_summary_indices": list(restart_prune_res.get("model_summary_indices") or []),
                             "externalize_raw_indices": _ext_existing,
+                            "memory_digest": _mem_info.get("memory_digest", ""),
+                            "memory_rev": int(_mem_info.get("memory_rev") or 0),
+                            "memory_block": _mem_info.get("memory_block", ""),
                             "updated_at": time.time(),
                         }
                         self._save_prune_epochs()
