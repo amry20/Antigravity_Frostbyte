@@ -16,7 +16,10 @@ from frostbyte.debate_providers import DebateTurnResult
 
 class ArmTriggerTests(unittest.TestCase):
     def test_approved_consensus_arms_expansion(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        from unittest.mock import patch
+        import os
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"FROSTBYTE_EXPANSION_MODE": "legacy"}):
             cdir = Path(td)
             sid = "arm1"
             cb.update_blackboard(sid, {"goal_summary": "g", "plan_consensus": "approved"}, base_dir=cdir)
@@ -25,7 +28,10 @@ class ArmTriggerTests(unittest.TestCase):
             self.assertEqual(b.get("expansion_state"), "armed")
 
     def test_proposed_state_rearms_after_next_lgtm(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        from unittest.mock import patch
+        import os
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"FROSTBYTE_EXPANSION_MODE": "legacy"}):
             cdir = Path(td)
             sid = "arm2"
             cb.update_blackboard(
@@ -43,6 +49,125 @@ class ArmTriggerTests(unittest.TestCase):
             cb.update_blackboard(sid, {"goal_summary": "g", "expansion_state": "done", "expansion_report": "r"}, base_dir=cdir)
             b = cb.set_consensus_state(sid, consensus="approved", base_dir=cdir)
             self.assertFalse(b.get("expansion_due"))
+
+
+class PostCommitExpansionTests(unittest.TestCase):
+    def test_default_mode_does_not_arm_mid_task(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+            os.environ.pop("FROSTBYTE_EXPANSION_ENABLED", None)
+            cdir = Path(td)
+            sid = "pc1"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "main task",
+                    "plan_consensus": "approved",
+                    "modified_files": ["src/frostbyte/hook.py"],
+                    "last_test_summary": {"exit_code": 0, "verified": True},
+                },
+                base_dir=cdir,
+            )
+            # Even after consensus=approved or accept without commit -> still NOT armed
+            b1 = cb.set_consensus_state(sid, consensus="approved", reviewer_signoff="approved", base_dir=cdir)
+            self.assertFalse(b1.get("expansion_due"))
+            b2 = cb.maybe_arm_expansion(sid, base_dir=cdir)
+            self.assertFalse(b2.get("expansion_due"))
+            cb.update_blackboard(sid, {"accept_report": {"accepted": True}}, base_dir=cdir)
+            b3 = cb.maybe_arm_expansion(sid, base_dir=cdir)
+            self.assertFalse(b3.get("expansion_due"))
+
+    def test_arms_only_after_accept_pass_and_main_commit_in_both_architectures(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        for arch in ("verifier", "collaboration"):
+            with tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"FROSTBYTE_ARCHITECTURE": arch}, clear=False
+            ):
+                os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+                cdir = Path(td)
+                sid = f"pc-arch-{arch}"
+                cb.update_blackboard(
+                    sid,
+                    {
+                        "goal_summary": "main task",
+                        "modified_files": ["src/frostbyte/hook.py"],
+                        "accept_report": {"accepted": True},
+                    },
+                    base_dir=cdir,
+                )
+                cb.record_main_commit(sid, "abc1234", base_dir=cdir)
+                b = cb.maybe_arm_expansion(sid, base_dir=cdir)
+                self.assertTrue(b.get("expansion_due"), arch)
+                self.assertEqual(b.get("expansion_state"), "armed", arch)
+
+    def test_caps_at_three_ideas_and_records_metadata(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+            cdir = Path(td)
+            sid = "pc-cap"
+            cb.update_blackboard(sid, {"expansion_state": "reviewing"}, base_dir=cdir)
+            payload = {
+                "proposals": [
+                    {"title": f"Idea {i}", "why": "w", "files": [f"src/f{i}.py"],
+                     "impact": "high", "confidence": "high", "test_cost": "low", "evidence": f"src/f{i}.py:10"}
+                    for i in range(5)
+                ],
+                "nothing_above_value": False,
+            }
+            b = cb.record_expansion_proposals(sid, payload, base_dir=cdir)
+            self.assertEqual(len(b["expansion_queue"]), 3)
+            self.assertEqual(b["expansion_queue"][0]["impact"], "high")
+            self.assertEqual(b["expansion_queue"][0]["evidence"], "src/f0.py:10")
+
+    def test_failed_expansion_preserves_main_commit_and_blocks_rearm(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+            cdir = Path(td)
+            sid = "pc-fail"
+            cb.update_blackboard(
+                sid,
+                {"modified_files": ["src/a.py"], "accept_report": {"accepted": True}},
+                base_dir=cdir,
+            )
+            cb.record_main_commit(sid, "mainsha1", base_dir=cdir)
+            cb.update_blackboard(sid, {"expansion_run_active": True}, base_dir=cdir)
+            # Commit during expansion must NOT overwrite main_commit_sha
+            cb.record_main_commit(sid, "expsha99", base_dir=cdir)
+            self.assertEqual(cb.load_blackboard(sid, base_dir=cdir).get("main_commit_sha"), "mainsha1")
+            # Failure rolls back only expansion state
+            cb.record_expansion_failure(sid, "Idea 1", "pytest_failed", base_dir=cdir)
+            b = cb.load_blackboard(sid, base_dir=cdir)
+            self.assertEqual(b.get("main_commit_sha"), "mainsha1")
+            self.assertTrue(b.get("accept_report", {}).get("accepted"))
+            self.assertTrue(b.get("expansion_completed"))
+            self.assertEqual(b["expansion_history"][-1]["status"], "rolled_back")
+            # Cannot trigger a new expansion in the same session
+            b2 = cb.maybe_arm_expansion(sid, base_dir=cdir)
+            self.assertFalse(b2.get("expansion_due"))
+
+    def test_env_rollback_off_and_legacy(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"FROSTBYTE_EXPANSION_MODE": "off"}):
+            self.assertEqual(cb.expansion_mode(), "off")
+            self.assertFalse(cb.expansion_enabled())
+        with patch.dict(os.environ, {"FROSTBYTE_EXPANSION_MODE": "legacy"}):
+            self.assertEqual(cb.expansion_mode(), "legacy")
+            self.assertTrue(cb.expansion_enabled())
+        with patch.dict(os.environ, {"FROSTBYTE_EXPANSION_ENABLED": "0"}):
+            self.assertEqual(cb.expansion_mode(), "off")
 
 
 class ProposalFilterTests(unittest.TestCase):

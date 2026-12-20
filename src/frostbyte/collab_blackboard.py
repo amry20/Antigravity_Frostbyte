@@ -3776,13 +3776,23 @@ def set_consensus_state(
         merged["consensus"] = val
         if val == "approved":
             merged["approved_diff_hash"] = str(approved_diff_hash or "")[:64]
-        # Stage-2 delivery signal => arm the expansion review once (Ronde B). The
-        # reviewer saying LGTM is the reliable "task done" moment; the strict
-        # tri-consensus "approved" can stall (helper/executor sign-off lag), which
-        # is why expansion must NOT wait only on val=="approved". Re-approvals of
-        # later diffs do not re-arm while a cycle is running or finished.
+        # Stage-2 delivery signal => arm the expansion review once (Ronde B).
+        # Under default post_commit mode (owner decision 2026-12-20), never arm
+        # mid-task: wait until main task has accept PASS AND is committed, and
+        # never re-arm from inside an expansion run. Legacy opt-in restores the
+        # old immediate arming behavior.
         reviewer_ok = str(reviewer_signoff or "").strip().lower() == "approved"
-        if (val == "approved" or reviewer_ok) and str(cur.get("expansion_state") or "idle") in ("", "idle", "proposed") and not cur.get("expansion_report"):
+        _exp_mode = expansion_mode()
+        _can_arm = (
+            _exp_mode == "legacy"
+            or (
+                _exp_mode == "post_commit"
+                and main_task_completed_for_expansion(merged)
+                and not bool(merged.get("expansion_run_active"))
+                and not bool(merged.get("expansion_completed"))
+            )
+        )
+        if _can_arm and (val == "approved" or reviewer_ok) and str(cur.get("expansion_state") or "idle") in ("", "idle", "proposed") and not cur.get("expansion_report"):
             merged["expansion_due"] = True
             merged["expansion_state"] = "armed"
         elif val in ("pending", "rejected", "disputed", "none", "error"):
@@ -3822,10 +3832,98 @@ def set_consensus_state(
 
 
 EXPANSION_ENABLED_DEFAULT = "1"
+EXPANSION_MODE_DEFAULT = "post_commit"
+EXPANSION_POST_COMMIT_MAX_IDEAS = 3
+
+
+def expansion_mode() -> str:
+    """Return 'post_commit' (default), 'legacy' (rollback), or 'off'.
+
+    Owner decision 2026-12-20: adjacent ideas are executed autonomously without
+    asking, but ONLY AFTER the main task has accept PASS and is committed.
+    Rollback via FROSTBYTE_EXPANSION_MODE=legacy (or off) or
+    FROSTBYTE_EXPANSION_ENABLED=0.
+    """
+    if (os.environ.get("FROSTBYTE_EXPANSION_ENABLED") or EXPANSION_ENABLED_DEFAULT).strip() == "0":
+        return "off"
+    raw = str(os.environ.get("FROSTBYTE_EXPANSION_MODE") or EXPANSION_MODE_DEFAULT).strip().lower()
+    if raw in ("0", "off", "disabled", "none", "false"):
+        return "off"
+    if raw in ("legacy", "mid_task", "immediate"):
+        return "legacy"
+    return "post_commit"
 
 
 def expansion_enabled() -> bool:
-    return (os.environ.get("FROSTBYTE_EXPANSION_ENABLED") or EXPANSION_ENABLED_DEFAULT).strip() != "0"
+    return expansion_mode() != "off"
+
+
+def main_task_completed_for_expansion(board: dict[str, Any]) -> bool:
+    """True only when the main task has accept PASS AND is recorded committed."""
+    if not isinstance(board, dict):
+        return False
+    acc = board.get("accept_report")
+    accepted = bool(isinstance(acc, dict) and acc.get("accepted") is True)
+    committed = bool(board.get("main_task_committed")) or bool(str(board.get("main_commit_sha") or "").strip())
+    return accepted and committed
+
+
+def record_main_commit(
+    session_key: str,
+    commit_sha: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Mark the main task committed (ignored if already inside an expansion run)."""
+    sk = validate_session_key(session_key)
+    sha = str(commit_sha or "").strip()[:64]
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        if merged.get("expansion_run_active") or merged.get("expansion_completed"):
+            return merged
+        merged["main_task_committed"] = True
+        if sha:
+            merged["main_commit_sha"] = sha
+        merged["main_committed_at"] = time.time()
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
+
+
+def record_expansion_failure(
+    session_key: str,
+    title: str,
+    reason: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Mark a failed/rolled-back expansion item without touching main task state."""
+    sk = validate_session_key(session_key)
+    bpath, lpath = _board_paths(sk, base_dir)
+    with file_flock(lpath):
+        cur = _read_json_unlocked(bpath)
+        merged = {**_empty_board(sk), **cur, "session_key": sk}
+        hist = [h for h in (merged.get("expansion_history") or []) if isinstance(h, dict)]
+        hist.append({
+            "title": str(title or "")[:120],
+            "status": "rolled_back",
+            "reason": str(reason or "failed")[:240],
+            "completed_at": time.time(),
+        })
+        merged["expansion_history"] = hist[-24:]
+        merged["expansion_active"] = None
+        merged["expansion_run_active"] = False
+        merged["expansion_completed"] = True
+        merged["expansion_state"] = "done"
+        merged["expansion_due"] = False
+        merged["expansion_report"] = _expansion_build_report(merged, f"rolled_back:{str(reason or 'failed')[:40]}")
+        merged["updated_at"] = time.time()
+        merged["updated_at_iso"] = _utc_now_iso()
+        _write_json_unlocked(bpath, merged)
+        return merged
 
 
 def expansion_limits() -> dict[str, int]:
@@ -3948,13 +4046,16 @@ def finalize_expansion(session_key: str, reason: str, *, base_dir: Path | str | 
 
 
 def maybe_arm_expansion(session_key: str, *, base_dir: Path | str | None = None) -> dict[str, Any]:
-    """Arm the expansion review on a reliable DELIVERY signal, not only the fragile
-    tri-consensus 'approved'. Fires when the task is genuinely done: plan approved /
-    debate converged + code was written + a green/verified test was recorded. This is
-    the '1 prompt -> keep developing ideas' trigger the reviewer loop was missing.
+    """Arm the expansion review once the task is complete.
+
+    Under default post_commit mode (owner decision 2026-12-20): never arms
+    mid-task; requires accept PASS AND main_task_committed/main_commit_sha, and
+    never triggers a second expansion from inside an expansion run. Under
+    FROSTBYTE_EXPANSION_MODE=legacy, preserves the original delivery heuristic.
     Idempotent: never re-arms while a cycle is running or a report exists."""
     sk = validate_session_key(session_key)
-    if not expansion_enabled():
+    mode = expansion_mode()
+    if mode == "off":
         return load_blackboard(sk, base_dir=base_dir)
     bpath, lpath = _board_paths(sk, base_dir)
     with file_flock(lpath):
@@ -3963,20 +4064,26 @@ def maybe_arm_expansion(session_key: str, *, base_dir: Path | str | None = None)
             return b
         if b.get("expansion_due") or b.get("expansion_report"):
             return b
+        if bool(b.get("expansion_run_active")) or bool(b.get("expansion_completed")):
+            return b
+        if mode == "post_commit":
+            if main_task_completed_for_expansion(b) and bool(b.get("modified_files")):
+                b["expansion_due"] = True
+                b["expansion_state"] = "armed"
+                b["updated_at"] = time.time()
+                b["updated_at_iso"] = _utc_now_iso()
+                _write_json_unlocked(bpath, b)
+            return b
         delivered = (
             str(b.get("plan_consensus") or "") == "approved"
             or str(b.get("debate_status") or "") == "converged"
         )
         has_code = bool(b.get("modified_files"))
         t = b.get("last_test_summary") if isinstance(b.get("last_test_summary"), dict) else {}
-        # A green/verified test is ideal, but the harness often records "invoked
-        # (exit status unverified)" - so also accept "tests were run" or "a post-fix
-        # review already fired" as the delivery signal. Requiring strict verification
-        # left expansion never arming in practice.
         green = (
             bool(t.get("verified"))
             or t.get("exit_code") == 0
-            or bool(t)  # a test run was recorded at all
+            or bool(t)
             or bool(b.get("executor_verified"))
             or int(b.get("review_round") or 0) >= 1
         )
@@ -4032,23 +4139,38 @@ def record_expansion_proposals(
             known.add(str(_act.get("title") or "").strip().lower())
         added = 0
         queue = [q for q in (merged.get("expansion_queue") or []) if isinstance(q, dict)]
+        _post_commit = expansion_mode() == "post_commit"
+        _max_ideas = EXPANSION_POST_COMMIT_MAX_IDEAS if _post_commit else 8
         for p in (raw_props if isinstance(raw_props, list) else []):
             if not isinstance(p, dict):
                 continue
+            if _post_commit and len(queue) >= _max_ideas:
+                break
             title = str(p.get("title") or "").strip()[:120]
             if not title or title.lower() in known:
                 continue
             files = [str(f).strip().replace("\\", "/")[:140] for f in (p.get("files") or []) if str(f).strip()][:4]
+            evidence = str(p.get("evidence") or "").strip()[:200]
             small = len(files) <= 2 and all(f.startswith(("src/", "tests/")) for f in files)
-            queue.append({
+            has_ev = bool(evidence) or bool(files)
+            approved = small and (has_ev if _post_commit else True)
+            entry = {
                 "title": title,
                 "why": str(p.get("why") or "").strip()[:240],
                 "files": files,
-                "status": "approved" if small else "deferred",
-            })
+                "status": "approved" if approved else "deferred",
+            }
+            if _post_commit:
+                entry["impact"] = str(p.get("impact") or "").strip()[:60]
+                entry["confidence"] = str(p.get("confidence") or "").strip()[:60]
+                entry["test_cost"] = str(p.get("test_cost") or "").strip()[:60]
+                entry["evidence"] = evidence or ", ".join(files[:2])
+                if not approved:
+                    entry["defer_reason"] = "missing_evidence" if not has_ev else "too_large"
+            queue.append(entry)
             known.add(title.lower())
             added += 1
-        merged["expansion_queue"] = queue[:8]
+        merged["expansion_queue"] = queue[:_max_ideas]
         nothing = bool(isinstance(payload, dict) and payload.get("nothing_above_value"))
         merged["expansion_no_value_streak"] = (
             int(merged.get("expansion_no_value_streak") or 0) + 1 if (nothing or added == 0) else 0

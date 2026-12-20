@@ -3893,9 +3893,19 @@ def handle_post_invocation(
                     # the build nudge below executes it too - instead of stalling at state='queued'.
                     _cbbc.drain_next_expansion_to_active(conv_id, base_dir=_cdirc)
                     _b3 = _cbbc.load_blackboard(conv_id, base_dir=_cdirc)
+                    _exp_mode = _cbbc.expansion_mode()
+                    _ready_to_build = (
+                        _exp_mode == "legacy"
+                        or (
+                            _exp_mode == "post_commit"
+                            and _cbbc.main_task_completed_for_expansion(_b3)
+                            and not bool(_b3.get("expansion_completed"))
+                        )
+                    )
                     _act = _b3.get("expansion_active")
                     if (
-                        isinstance(_act, dict)
+                        _ready_to_build
+                        and isinstance(_act, dict)
                         and str(_act.get("title") or "").strip()
                         and not _cbbc._expansion_stop_reason(_b3)
                     ):
@@ -3904,23 +3914,35 @@ def handle_post_invocation(
                             state[_tkey] = int(state.get(_tkey, 0) or 0) + 1
                             _save_post_invocation_state(state_path, state)
                             _files = ", ".join(str(f) for f in (_act.get("files") or [])[:3]) or "choose minimal"
+                            if _exp_mode == "legacy":
+                                _exp_txt = (
+                                    "[FrostByte Expansion - build now] Implement the queued adjacent "
+                                    f"improvement \"{str(_act.get('title'))[:80]}\" "
+                                    f"({str(_act.get('why') or '')[:160]}) across: {_files}. "
+                                    "Follow existing contract conventions, add/adjust regression "
+                                    "tests, run python -m pytest -q, then install-plugin --no-mcp "
+                                    "and doctor. Do not ask the user; proceed autonomously."
+                                )
+                            else:
+                                _cbbc.update_blackboard(
+                                    conv_id, {"expansion_run_active": True}, base_dir=_cdirc
+                                )
+                                _exp_txt = (
+                                    "[FrostByte Expansion - post-commit] Main task is accepted and committed. "
+                                    f"Now autonomously execute ONE adjacent improvement \"{str(_act.get('title'))[:80]}\" "
+                                    f"({str(_act.get('why') or '')[:160]}) across: {_files}. "
+                                    "Keep attribution strictly separate: own regression tests, full suite green "
+                                    "(python -m pytest -q), separate frostbyte accept PASS, separate commit "
+                                    "(1 idea = 1 commit), then install-plugin --no-mcp. On failure, rollback ONLY "
+                                    "this expansion without touching the main task commit. Do NOT trigger new "
+                                    "expansion in this session."
+                                )
                             return {
                                 "terminationBehavior": "force_continue",
                                 "injectSteps": [
                                     {
                                         "userMessage": {
-                                            "items": [
-                                                {
-                                                    "text": (
-                                                        "[FrostByte Expansion - build now] Implement the queued adjacent "
-                                                        f"improvement \"{str(_act.get('title'))[:80]}\" "
-                                                        f"({str(_act.get('why') or '')[:160]}) across: {_files}. "
-                                                        "Follow existing contract conventions, add/adjust regression "
-                                                        "tests, run python -m pytest -q, then install-plugin --no-mcp "
-                                                        "and doctor. Do not ask the user; proceed autonomously."
-                                                    )
-                                                }
-                                            ]
+                                            "items": [{"text": _exp_txt}]
                                         }
                                     }
                                 ],

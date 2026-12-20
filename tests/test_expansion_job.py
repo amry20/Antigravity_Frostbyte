@@ -107,3 +107,37 @@ def test_expansion_reviewer_error_kind_is_preserved(
     assert res == {"ok": False, "error": "expansion:http_503"}
     board = collab_blackboard.load_blackboard("sess-err", base_dir=collab_dir)
     assert board.get("expansion_last_error") == "http_503"
+
+
+def test_expansion_job_records_only_before_main_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collab_dir = _arm_board(tmp_path, "sess-rec")
+    monkeypatch.setenv("FROSTBYTE_EXPANSION_ENABLED", "1")
+    monkeypatch.delenv("FROSTBYTE_EXPANSION_MODE", raising=False)
+    payload = {
+        "proposals": [
+            {
+                "title": "Add test coverage",
+                "why": "Keep expansion deterministic.",
+                "files": ["tests/test_expansion_job.py"],
+                "impact": "high",
+                "confidence": "high",
+                "test_cost": "low",
+                "evidence": "tests/test_expansion_job.py:1",
+            }
+        ],
+        "nothing_above_value": False,
+    }
+    monkeypatch.setattr(
+        smart_router,
+        "_call_native_reviewer",
+        lambda prompt, **kw: (json.dumps(payload), "gemini-3-flash", ""),
+    )
+    res = smart_router._run_expansion_job("sess-rec", collab_dir)
+    assert res["ok"] is True
+    assert res["active"] is False
+    board = collab_blackboard.load_blackboard("sess-rec", base_dir=collab_dir)
+    notes = " ".join(str(n.get("text") or "") for n in (board.get("advisory_notes") or []))
+    assert "[FrostByte Expansion - recorded]" in notes
+    assert "Implement this adjacent improvement now" not in notes

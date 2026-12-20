@@ -2739,7 +2739,7 @@ def _run_expansion_job(
         "no refactors for taste. "
         "Each proposal: title (<=8 words), why (<=2 sentences), files (exact repo paths, <=2). "
         'Set nothing_above_value true ONLY if, after that checklist, genuinely nothing adds value. '
-        'Reply ONLY JSON: {"proposals":[{"title":"...","why":"...","files":["src/..."]}],"nothing_above_value":false}'
+        'Reply ONLY JSON: {"proposals":[{"title":"...","why":"...","files":["src/..."],"impact":"high|medium|low","confidence":"high|medium|low","test_cost":"low|medium|high","evidence":"path:line"}],"nothing_above_value":false}'
     )
     text = ""
     parsed: dict[str, Any] = {}
@@ -2816,6 +2816,8 @@ def _run_expansion_job(
     # Surface the ideas as a visible discussion (the user wants to SEE the engines
     # propose & weigh adjacent ideas, not just silently queue them).
     _props = [p for p in (parsed.get("proposals") or []) if isinstance(p, dict) and str(p.get("title") or "").strip()]
+    _exp_mode = collab_blackboard.expansion_mode()
+    _main_done = collab_blackboard.main_task_completed_for_expansion(board_after)
     if _props:
         try:
             _bnow = collab_blackboard.load_blackboard(session_key, base_dir=collab_dir)
@@ -2828,26 +2830,46 @@ def _run_expansion_job(
             f"(files: {', '.join(str(x) for x in (p.get('files') or [])[:2]) or 'TBD'})"
             for p in _props[:3]
         )
-        collab_blackboard.add_advisory_note(
-            session_key, source="reviewer", purpose="expansion", model="gemini-3-flash",
-            text=(
+        if _exp_mode == "legacy":
+            _disc_txt = (
                 "[FrostByte Expansion - discuss] Beyond the delivered task, the Reviewer sees these adjacent ideas "
                 f"worth considering: {_lines}. For each, decide: BUILD now (small, queued), DEFER (flag for the user), "
                 "or reject with a one-line reason. Then implement the worthwhile small ones autonomously."
-            )[:760],
+            )
+        else:
+            _disc_txt = (
+                "[FrostByte Expansion - recorded] Adjacent ideas recorded for post-commit execution "
+                f"(do NOT interrupt the main task): {_lines}."
+            )
+        collab_blackboard.add_advisory_note(
+            session_key, source="reviewer", purpose="expansion", model="gemini-3-flash",
+            text=_disc_txt[:760],
             base_dir=collab_dir,
         )
     item = None
-    if str(board_after.get("expansion_state") or "") == "queued":
+    _can_pop = _exp_mode == "legacy" or (_exp_mode == "post_commit" and _main_done and not bool(board_after.get("expansion_completed")))
+    if _can_pop and str(board_after.get("expansion_state") or "") == "queued":
         item = collab_blackboard.pop_next_expansion(session_key, base_dir=collab_dir)
     if isinstance(item, dict) and str(item.get("title") or "").strip():
-        advisory = (
-            "[FrostByte Expansion] Implement this adjacent improvement now (autonomous, small): "
-            f"{item['title']} - {item.get('why') or ''} "
-            f"(files: {', '.join(item.get('files') or []) or 'choose minimal'}). "
-            "Follow existing contract conventions, add/adjust regression tests, do not touch unrelated files. "
-            "After it is reviewed-LGTM the loop may run one more round."
-        )
+        if _exp_mode == "legacy":
+            advisory = (
+                "[FrostByte Expansion] Implement this adjacent improvement now (autonomous, small): "
+                f"{item['title']} - {item.get('why') or ''} "
+                f"(files: {', '.join(item.get('files') or []) or 'choose minimal'}). "
+                "Follow existing contract conventions, add/adjust regression tests, do not touch unrelated files. "
+                "After it is reviewed-LGTM the loop may run one more round."
+            )
+        else:
+            collab_blackboard.update_blackboard(
+                session_key, {"expansion_run_active": True}, base_dir=collab_dir
+            )
+            advisory = (
+                "[FrostByte Expansion - post-commit] Main task is accepted and committed. "
+                f"Execute ONE adjacent improvement autonomously: {item['title']} - {item.get('why') or ''} "
+                f"(files: {', '.join(item.get('files') or []) or 'choose minimal'}). "
+                "Separate tests, full suite green, separate accept PASS, separate commit (1 idea = 1 commit). "
+                "On failure, rollback ONLY this expansion. Do NOT trigger new expansion in this session."
+            )
         collab_blackboard.add_advisory_note(
             session_key, source="reviewer", purpose="expansion", model="gemini-3-flash", text=advisory[:700], base_dir=collab_dir
         )
