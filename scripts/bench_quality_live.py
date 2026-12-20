@@ -178,8 +178,15 @@ def plan_prompt(goal, evidence, blind):
     return ("You are the architect. FIRST form your own root cause from the Evidence "
             "alone. The independent read below is UNVERIFIED hypotheses: adopt a claim "
             "only if the Evidence confirms it; reject any file not present in the "
-            "Evidence. Cite only file:line anchors shown in Evidence headers.\n"
-            + CONTRACT + f"\nGoal: {goal}\n\nUnverified hypotheses:\n{blind[:1200]}\n\nEvidence:\n{evidence}\n")
+            "Evidence. Write a standalone decision: NEVER mention hypotheses, "
+            "independent read, rejected files, or Evidence headers in your reply. "
+            "Format citations as `path:line` (never `Symbol@L`) and name the symbol or "
+            "behavior beside each anchor. In DECISION, give the concrete minimal change "
+            "(exact function, constant, lock, or snippet from Evidence). In RISKS, note "
+            "concurrency, backward-compatibility, or edge-case failures. In VERIFY, "
+            "give one targeted `pytest <test_file> -k <pattern>` command (never bare "
+            "`python -m pytest`).\n"
+            + CONTRACT + f"\nGoal: {goal}\n\nUnverified hypotheses:\n{blind[:800]}\n\nEvidence:\n{evidence}\n")
 
 
 def challenge_prompt(goal, plan, evidence=""):
@@ -205,14 +212,15 @@ def synthesis_prompt(goal, evidence, plan, challenge, anchors=""):
     # Round 13 iter2: synthesis is a MINIMAL-EDIT editor, not a re-author.
     # v4 showed free synthesis destroying good plans (new root cause/files
     # picked from the anchors list). Keep plan claims/structure; only apply
-    # challenge fixes that cite evidence. Citation validity is enforced by
-    # the deterministic gate after, not by an anchors list in the prompt.
+    # challenge fixes that cite evidence and polish concrete decision/risk/verify
+    # without inventing files or line numbers.
     return ("You are the synthesizer acting as a minimal-edit editor. The Plan below "
             "is the ONE final decision draft: preserve its root cause, decision, evidence "
-            "and structure. Change ONLY what the adversarial review refuted with "
-            "concrete evidence; never introduce a new root cause, file, or decision "
-            "not in the Plan. Citation rule: keep file:line citations exactly as in "
-            "the Plan; NEVER invent a line number. Respect the goal's explicit "
+            "and structure. Apply ONLY what the review below flags: fix refuted claims, "
+            "remove meta-language (hypotheses/rejected/Evidence headers) or `Symbol@L` "
+            "tags, and tighten DECISION/RISKS/VERIFY specificity without introducing a "
+            "new root cause or file. Citation rule: keep file:line citations exactly as "
+            "in the Plan; NEVER invent a line number. Respect the goal's explicit "
             "constraints even when the review argues against them.\n" + CONTRACT +
             f"\nGoal: {goal}\n\nPlan:\n{plan[:2200]}\n\nAdversarial review:\n{challenge[:900]}\n")
 
@@ -340,9 +348,13 @@ def run_arms(task, evidence, state, budget_chars):
     if disagreement:
         chal, ok3 = step_escalated("B-challenge", challenge_prompt(goal, plan, ev))
     else:
-        chal, ok3 = ("No material disagreement: independent blind read and plan converge "
-                     "in root-cause substance with line-cited evidence. Keep plan "
-                     "evidence verbatim.", True)
+        chal, ok3 = ("No material disagreement: blind read and plan converge. Editorial "
+                     "check only (keep all valid path:line anchors and core decision): "
+                     "strip any meta-language (hypotheses/rejected/Evidence headers) or "
+                     "`@L` tags; ensure each anchor names its symbol/behavior; make "
+                     "DECISION concrete (exact function/constant/guard), RISKS cover "
+                     "concurrency/compat/edge cases, and VERIFY use a targeted "
+                     "`pytest <file> -k <name>` command.", True)
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
     anchors = ", ".join(debate_engine.evidence_citations(ev))
