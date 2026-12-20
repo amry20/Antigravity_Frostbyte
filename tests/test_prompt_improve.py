@@ -358,6 +358,63 @@ def test_extract_prefix_trigger_handles_user_request_envelope() -> None:
     assert body2 == "perbaiki maslah boros token"
 
 
+def test_mitm_prompt_improve_skips_trailing_system_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import frostbyte.prompt_improve as pi
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "prefix")
+    calls = {"n": 0}
+
+    def _fake_helper(*args, **kwargs):
+        calls["n"] += 1
+        return {
+            "text": json.dumps({
+                "tujuan": "Perbaiki masalah boros token",
+                "konteks": ["Auto-Compact V2 aktif di mitm_pipeline.py."],
+                "batasan": ["Jangan mengubah default tanpa bukti."],
+                "tugas": ["Inspeksi pemakaian token di usage.jsonl."],
+                "bukti_lulus": ["Suite lulus."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 120,
+            "output_tokens": 50,
+            "latency_ms": 140,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+
+    contents = [
+        {
+            "role": "user",
+            "parts": [{"text": "<USER_REQUEST>\n++ perbaiki maslah boros token\n</USER_REQUEST>\n<ADDITIONAL_METADATA></ADDITIONAL_METADATA>"}],
+        },
+        {
+            "role": "user",
+            "parts": [{"text": "The following is a <SYSTEM_MESSAGE> injected by PreInvocation hook."}],
+        },
+    ]
+    changed = pipe._apply_prompt_improve_supplement(
+        contents,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_sysmsg",),
+        fb_sid="fb_sysmsg",
+    )
+    assert changed is True
+    assert calls["n"] == 1
+    assert len(contents[0]["parts"]) == 2
+    assert pi.PROMPT_IMPROVE_MARKER in contents[0]["parts"][1]["text"]
+    assert len(contents[1]["parts"]) == 1  # trailing <SYSTEM_MESSAGE> untouched
+
+
 def test_historical_10_prompts_preserve_intent_and_prohibitions() -> None:
     assert len(HISTORICAL_10_PROMPTS) == 10
     for p in HISTORICAL_10_PROMPTS:

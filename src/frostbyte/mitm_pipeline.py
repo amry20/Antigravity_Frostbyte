@@ -910,9 +910,12 @@ class MitmPipeline:
         if mode == "off" or not isinstance(contents, list) or not contents:
             return False
 
-        # Find most recent real user prompt message (skip functionResponse-only turns)
+        # Find most recent real user prompt message (skip functionResponse-only turns
+        # and trailing hook-injected <SYSTEM_MESSAGE> user messages that follow <USER_REQUEST>).
         target_msg: dict[str, Any] | None = None
         target_text = ""
+        fallback_msg: dict[str, Any] | None = None
+        fallback_text = ""
         for msg in reversed(contents):
             if not isinstance(msg, dict):
                 continue
@@ -929,10 +932,19 @@ class MitmPipeline:
                 if isinstance(p, dict) and isinstance(p.get("text"), str) and PROMPT_IMPROVE_MARKER not in p["text"]
             ]
             joined = "\n".join(txt_parts).strip()
-            if joined:
+            if not joined:
+                continue
+            if fallback_msg is None and "<SYSTEM_MESSAGE>" not in joined.upper():
+                fallback_msg = msg
+                fallback_text = joined
+            if "<USER_REQUEST>" in joined.upper():
                 target_msg = msg
                 target_text = joined
                 break
+
+        if target_msg is None:
+            target_msg = fallback_msg
+            target_text = fallback_text
 
         if target_msg is None or not target_text:
             return False
