@@ -52,6 +52,191 @@ CONTRACT = (
 
 RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
 
+# Deterministic ground-truth checklist (3 objective assertions per task):
+#   file   : mentions at least one real target source filename
+#   symbol : mentions at least one real repo symbol (function/field/var, not echoed from goal)
+#   verify : includes a targeted `pytest <existing_test_file>` command (never bare pytest)
+TASK_CHECKLIST = {
+    "t01": {
+        "files": ("cost_report.py", "debate_providers.py"),
+        "symbols": ("build_cost_report", "_summarize_cost_session", "format_cost_report", "api_chat", "bridge_chat"),
+    },
+    "t02": {
+        "files": ("debate_engine.py",),
+        "symbols": ("_maybe_prefetch_goal_context", "step_debate", "_board_state_line", "_select_next_actor_raw", "_build_full_debate_prompt", "build_verifier_prompt"),
+    },
+    "t03": {
+        "files": ("mitm_pipeline.py", "smart_router.py"),
+        "symbols": ("_maybe_trigger_collab_watchdog", "try_claim_post_fix_review", "build_mid_task_check_prompt", "build_post_fix_review_prompt", "is_post_fix_review_running"),
+    },
+    "t04": {
+        "files": ("hook.py",),
+        "symbols": ("_plan_gate_instruction", "state_hash", "full_msg", "propose_sec"),
+    },
+    "t05": {
+        "files": ("hook.py",),
+        "symbols": ("_check_git_commit_consensus_lock", "accepted_ok", "compute_tri_consensus", "explicitly_blocked", "has_plan"),
+    },
+    "t06": {
+        "files": ("collab_blackboard.py", "debate_engine.py", "hook.py"),
+        "symbols": ("load_blackboard", "update_blackboard", "compute_debate_quality_gate", "record_debate_turn", "format_consensus_badge", "quality_mode", "blank_blackboard"),
+    },
+    "t07": {
+        "files": ("collab_blackboard.py",),
+        "symbols": ("quality_mode", "compute_debate_quality_gate", "compute_debate_convergence", "compute_tri_consensus", "helper_signoff"),
+    },
+    "t08": {
+        "files": ("mitm_pipeline.py",),
+        "symbols": ("_maybe_trigger_collab_watchdog", "diff_changed", "build_mid_task_check_prompt", "is_post_fix_review_running", "tools_turns"),
+    },
+    "t09": {
+        "files": ("debate_engine.py", "collab_blackboard.py", "cost_report.py"),
+        "symbols": ("_maybe_prefetch_goal_context", "step_debate", "slices_used", "chars_used", "ctx_budget", "context_budget"),
+    },
+    "t10": {
+        "files": ("cli.py",),
+        "symbols": ("subcommand", "p_bench", "build_repo_map", "bench_quality_live", "add_parser"),
+    },
+}
+
+_PYTEST_TARGET_RE = re.compile(
+    r"\bpytest\s+(?:-[a-zA-Z0-9]+\s+)*(tests[\\/][A-Za-z0-9_./\\-]+\.py(?:::[A-Za-z0-9_]+)?)",
+)
+
+
+def _valid_pytest_target(text, repo=REPO):
+    """Return first referenced test file path that actually exists on disk, or ''."""
+    if not text:
+        return ""
+    for m in _PYTEST_TARGET_RE.finditer(text):
+        raw = m.group(1).split("::", 1)[0].replace("\\", "/")
+        if (Path(repo) / raw).is_file():
+            return raw
+    return ""
+
+
+def score_checklist(task_id, text, repo=REPO):
+    """Deterministic 0..3 objective checklist score for one arm output."""
+    spec = TASK_CHECKLIST.get(task_id)
+    if not spec:
+        return {"score": 0, "max": 0, "checks": {}, "details": {"reason": "unknown_task"}}
+    body = text or ""
+    body_low = body.lower()
+    matched_files = [f for f in spec["files"] if f.lower() in body_low]
+    matched_syms = [s for s in spec["symbols"] if re.search(rf"\b{re.escape(s)}\b", body)]
+    verify_target = _valid_pytest_target(body, repo=repo)
+    checks = {
+        "file": bool(matched_files),
+        "symbol": bool(matched_syms),
+        "verify": bool(verify_target),
+    }
+    return {
+        "score": sum(1 for v in checks.values() if v),
+        "max": 3,
+        "checks": checks,
+        "details": {
+            "files": matched_files,
+            "symbols": matched_syms,
+            "verify_target": verify_target,
+        },
+    }
+
+
+def _pearson(xs, ys):
+    """Pure-stdlib Pearson correlation; returns None if variance is zero or n < 3."""
+    n = len(xs)
+    if n < 3 or n != len(ys):
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = sum((x - mx) ** 2 for x in xs) ** 0.5
+    dy = sum((y - my) ** 2 for y in ys) ** 0.5
+    if dx == 0 or dy == 0:
+        return None
+    return round(num / (dx * dy), 4)
+
+
+def _rankdata(vals):
+    """Average ranks (1-based) for ties."""
+    order = sorted(range(len(vals)), key=lambda i: vals[i])
+    ranks = [0.0] * len(vals)
+    i = 0
+    while i < len(vals):
+        j = i
+        while j + 1 < len(vals) and vals[order[j + 1]] == vals[order[i]]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def _spearman(xs, ys):
+    if len(xs) < 3 or len(xs) != len(ys):
+        return None
+    return _pearson(_rankdata(xs), _rankdata(ys))
+
+
+def summarize_checklist(records, repo=REPO):
+    """Aggregate checklist scores per arm and correlate with mean LLM judge scores."""
+    if not records:
+        return {
+            "n_pairs": 0,
+            "arm_mean_checklist": {},
+            "arm_check_rates": {},
+            "overall_pearson_r": None,
+            "overall_spearman_rho": None,
+            "per_arm_pearson_r": {},
+        }
+    by_arm = {}
+    check_hits = {}
+    pair_check, pair_judge = [], []
+    per_arm_pairs = {}
+    for rec in records:
+        tid = rec.get("id", "")
+        j_totals = {}
+        j_counts = {}
+        for j in (rec.get("judging") or {}).get("judgments") or []:
+            if not j.get("valid"):
+                continue
+            for arm_k, sc in (j.get("scores") or {}).items():
+                j_totals[arm_k] = j_totals.get(arm_k, 0.0) + sum(int(v) for v in sc.values())
+                j_counts[arm_k] = j_counts.get(arm_k, 0) + 1
+        for arm_k, arm_v in (rec.get("arms") or {}).items():
+            res = score_checklist(tid, (arm_v or {}).get("text", ""), repo=repo)
+            if res["max"] == 0:
+                continue
+            by_arm.setdefault(arm_k, []).append(res["score"])
+            ch = check_hits.setdefault(arm_k, {"file": 0, "symbol": 0, "verify": 0, "n": 0})
+            ch["n"] += 1
+            for ck, ok in res["checks"].items():
+                if ok:
+                    ch[ck] += 1
+            if j_counts.get(arm_k):
+                jm = j_totals[arm_k] / j_counts[arm_k]
+                pair_check.append(float(res["score"]))
+                pair_judge.append(jm)
+                per_arm_pairs.setdefault(arm_k, ([], []))
+                per_arm_pairs[arm_k][0].append(float(res["score"]))
+                per_arm_pairs[arm_k][1].append(jm)
+    arm_means = {k: round(sum(v) / len(v), 3) for k, v in sorted(by_arm.items()) if v}
+    arm_checks = {
+        k: {ck: round(d[ck] / d["n"], 3) for ck in ("file", "symbol", "verify")}
+        for k, d in sorted(check_hits.items()) if d["n"]
+    }
+    return {
+        "n_pairs": len(pair_check),
+        "arm_mean_checklist": arm_means,
+        "arm_check_rates": arm_checks,
+        "overall_pearson_r": _pearson(pair_check, pair_judge),
+        "overall_spearman_rho": _spearman(pair_check, pair_judge),
+        "per_arm_pearson_r": {
+            k: _pearson(xs, ys) for k, (xs, ys) in sorted(per_arm_pairs.items())
+        },
+    }
+
 
 # Arms/judges always run on the native Antigravity flash backend (round 10);
 # only B synthesis+challenge may escalate via --synth-backend bridge|api.
@@ -152,6 +337,218 @@ def build_evidence(goal, *, max_chars=16000, repo=REPO):
                 parts.append(chunk)
                 used += len(chunk)
     return "\n".join(parts)[:max_chars]
+
+
+_DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+")
+
+
+def _enclosing_symbol(lines, idx):
+    """Fast backward scan for nearest enclosing def/class name."""
+    for j in range(min(idx, len(lines) - 1), -1, -1):
+        m = _DEF_RE.match(lines[j])
+        if m:
+            return m.group(1)
+    return ""
+
+
+def build_candidate_chunks(goal, *, repo=REPO, max_files=14, max_chunks_per_file=3, max_candidates=30):
+    """Collect discriminative candidate slices across src/**/*.py for reranking."""
+    keywords = [k for k in debate_engine._goal_keywords(goal) if len(k) > 3]
+    repo_map = debate_engine.build_repo_map(repo, goal_keywords=keywords)
+    if not keywords:
+        return repo_map, []
+    kw_pats = [(k, re.compile(re.escape(k), re.I)) for k in keywords]
+    any_pat = re.compile("|".join(re.escape(k) for k in keywords), re.I)
+    file_entries = []
+    for path in sorted((repo / "src").rglob("*.py")):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        hit_idxs = [i for i, ln in enumerate(lines) if any_pat.search(ln)]
+        if not hit_idxs:
+            continue
+        rel = path.relative_to(repo).as_posix()
+        rel_low = rel.lower()
+        name_kw = sum(1 for k, _ in kw_pats if k.lower() in rel_low)
+        # Distinct keywords in file + filename match dominate over raw file length.
+        file_distinct = sum(1 for _, p in kw_pats if any(p.search(lines[i]) for i in hit_idxs))
+        file_score = file_distinct * 3.0 + name_kw * 2.5 + min(len(hit_idxs), 30) * 0.1
+        windows = []
+        for i in hit_idxs:
+            lo, hi = max(0, i - 3), min(len(lines), i + 4)
+            win_text = "\n".join(lines[lo:hi])
+            w_distinct = sum(1 for _, p in kw_pats if p.search(win_text))
+            has_def = any(_DEF_RE.match(lines[j]) for j in range(lo, hi))
+            ln_txt = lines[i].strip()
+            is_import = bool(_IMPORT_RE.match(lines[i]))
+            is_comment = ln_txt.startswith("#")
+            w_score = (
+                w_distinct * 3.0
+                + (1.5 if has_def else 0.0)
+                + (0.8 if name_kw else 0.0)
+                - (1.2 if is_import else 0.0)
+                - (0.5 if is_comment else 0.0)
+            )
+            windows.append((w_score, lo, hi, i))
+        windows.sort(key=lambda t: (-t[0], t[1]))
+        picked = []
+        for w_score, lo, hi, i in windows:
+            if any(abs(lo - plo) < 5 for _, plo, _, _ in picked):
+                continue
+            picked.append((w_score, lo, hi, i))
+            if len(picked) >= max_chunks_per_file:
+                break
+        if picked:
+            file_entries.append((file_score, rel, lines, picked))
+    file_entries.sort(key=lambda t: (-t[0], t[1]))
+    # Interleave across top files so large files cannot starve smaller targets.
+    candidates = []
+    top_files = file_entries[:max_files]
+    for rank in range(max_chunks_per_file):
+        for file_score, rel, lines, picked in top_files:
+            if rank >= len(picked):
+                continue
+            w_score, lo, hi, i = picked[rank]
+            sym = _enclosing_symbol(lines, i)
+            chunk = f"\n--- {rel}:{lo + 1} ---\n" + "\n".join(lines[lo:hi])
+            snippet = lines[i].strip().replace("\t", " ")[:110]
+            sym_tag = f" ({sym})" if sym else ""
+            preview = f"{rel}:{lo + 1}{sym_tag} | {snippet}"
+            candidates.append({
+                "id": len(candidates),
+                "rel": rel,
+                "line": lo + 1,
+                "symbol": sym,
+                "chunk": chunk,
+                "preview": preview,
+                "score": round(file_score + w_score, 2),
+            })
+            if len(candidates) >= max_candidates:
+                return repo_map, candidates
+    return repo_map, candidates
+
+
+def rerank_prompt(goal, candidates):
+    """Compact retrieval-only prompt for helper flash-lite slice reranking."""
+    items = "\n".join(f"[{c['id']}] {c['preview']}" for c in candidates)
+    return (
+        "You are a RETRIEVAL-ONLY code slice reranker (not a reviewer or voter). "
+        "Rank the candidate slices below by how directly they help diagnose root cause, "
+        "decide the exact code change, and write a targeted test for the Goal. "
+        "Prefer function/method implementations over constants, imports, comments, or config. "
+        "Return up to 12 candidate IDs in descending relevance. "
+        'Reply ONLY JSON: {"ranked": [id1, id2, ...]}\n'
+        f"\nGoal: {goal}\n\nCandidates:\n{items}\n"
+    )
+
+
+def parse_ranked_ids(raw, valid_ids):
+    """Extract deduplicated valid integer candidate IDs from dict or JSON text."""
+    obj = raw
+    if isinstance(raw, str):
+        if "{" not in raw:
+            return []
+        try:
+            obj = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        except Exception:  # noqa: BLE001
+            return []
+    if not isinstance(obj, dict):
+        return []
+    items = obj.get("ranked")
+    if not isinstance(items, list):
+        return []
+    out, seen = [], set()
+    for item in items:
+        try:
+            cid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if cid in valid_ids and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def pack_evidence_from_candidates(repo_map, candidates, ranked_ids, max_chars=5000):
+    """Pack repo_map + ranked candidate slices (then remaining fallback) within max_chars."""
+    parts = [f"Repo map:\n{repo_map}"]
+    used = len(parts[0])
+    by_id = {c["id"]: c for c in candidates}
+    order = [cid for cid in ranked_ids if cid in by_id]
+    seen = set(order)
+    order.extend(c["id"] for c in candidates if c["id"] not in seen)
+    for cid in order:
+        chunk = by_id[cid]["chunk"]
+        if used + len(chunk) > max_chars:
+            if len(parts) == 1:
+                return (parts[0] + "\n" + chunk)[:max_chars]
+            continue
+        parts.append(chunk)
+        used += len(chunk)
+    return "\n".join(parts)[:max_chars]
+
+
+def rerank_evidence_with_helper(goal, *, max_chars=5000, repo=REPO, state=None, task_id="", caller=None):
+    """Use helper flash-lite (retrieval-only) to rerank candidate slices before plan."""
+    repo_map, candidates = build_candidate_chunks(goal, repo=repo)
+    helper_model = smart_router.DEFAULT_HELPER_CONTEXT_MODEL
+    if not candidates:
+        return f"Repo map:\n{repo_map}"[:max_chars], {
+            "step": "helper-rerank",
+            "model": helper_model,
+            "effort": "low",
+            "prompt_chars": 0,
+            "ok": True,
+            "n_candidates": 0,
+            "ranked_ids": [],
+        }
+    prompt = rerank_prompt(goal, candidates)
+    cache_key = f"{task_id}:helper-rerank" if task_id else ""
+    hit = state.get(cache_key) if (state and cache_key) else None
+    if hit and hit.get("ok"):
+        ranked_ids = hit.get("ranked_ids") or []
+        p_chars = int(hit.get("chars") or len(prompt))
+        ok = True
+    else:
+        raw = None
+        ok = False
+        if caller is not None:
+            raw, p_chars, ok = caller(prompt)
+        else:
+            err = {}
+            try:
+                res = smart_router.call_helper_llm_json(
+                    prompt,
+                    mitm_dir=state_store.resolve_mitm_dir(),
+                    timeout_sec=30,
+                    helper_model=helper_model,
+                    max_tokens=256,
+                    thinking_level="low",
+                    raw_text=False,
+                    error_out=err,
+                )
+                raw = res
+                ok = bool(isinstance(res, dict) and res)
+            except Exception:  # noqa: BLE001
+                ok = False
+            p_chars = len(prompt)
+        valid_ids = {c["id"] for c in candidates}
+        ranked_ids = parse_ranked_ids(raw, valid_ids) if ok else []
+        ok = bool(ok and ranked_ids)
+        if state and cache_key:
+            state.put(cache_key, {"ok": ok, "chars": p_chars, "ranked_ids": ranked_ids})
+    ev = pack_evidence_from_candidates(repo_map, candidates, ranked_ids, max_chars=max_chars)
+    return ev, {
+        "step": "helper-rerank",
+        "model": helper_model,
+        "effort": "low",
+        "prompt_chars": p_chars,
+        "ok": ok,
+        "n_candidates": len(candidates),
+        "ranked_ids": ranked_ids,
+    }
 
 
 # ---------------------------------------------------------------- prompts
@@ -471,7 +868,8 @@ def summarize(records):
     return {"tasks": len(records), "valid": len(valid),
             "valid_rate": round(len(valid) / len(records), 3) if records else 0,
             "wins": wins,
-            "total_prompt_chars": sum(c["prompt_chars"] for r in records for c in r["calls"])}
+            "total_prompt_chars": sum(c["prompt_chars"] for r in records for c in r["calls"]),
+            "checklist": summarize_checklist(records)}
 
 
 def main():
@@ -486,6 +884,8 @@ def main():
                     help="re-judge stored arm outputs from --out records")
     ap.add_argument("--synth-backend", choices=("native", "bridge", "api"), default="native",
                     help="bridge = B synthesis+challenge via Gemini web bridge (round 14)")
+    ap.add_argument("--rerank-helper", action="store_true",
+                    help="rerank candidate slices with helper flash-lite (retrieval-only; cost counted)")
     args = ap.parse_args()
     global SYNTH_BACKEND
     SYNTH_BACKEND = args.synth_backend
@@ -518,8 +918,15 @@ def main():
                 continue
             arms, calls = rec["arms"], rec.get("calls", [])
         else:
-            evidence = build_evidence(task["goal"], max_chars=args.budget_chars)
+            helper_call = None
+            if args.rerank_helper:
+                evidence, helper_call = rerank_evidence_with_helper(
+                    task["goal"], max_chars=args.budget_chars, state=state, task_id=task["id"])
+            else:
+                evidence = build_evidence(task["goal"], max_chars=args.budget_chars)
             arms, calls = run_arms(task, evidence, state, args.budget_chars)
+            if helper_call is not None:
+                calls.insert(0, helper_call)
         judging = judge_task(task, arms, state)
         rec = {"id": task["id"], "goal": task["goal"], "arms": arms, "calls": calls,
                "judging": judging, "secs": round(time.time() - t0, 1)}

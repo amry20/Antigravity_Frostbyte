@@ -281,3 +281,108 @@ def test_debate_prompt_boilerplate_compact_per_role():
     assert "NEEDS_CONTEXT:" in p_ch
     assert "NEEDS_CONTEXT:" not in p_hl
     assert '"proposed_changes":' not in p_hl
+
+
+def test_checklist_scoring_and_correlation(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_cost_report.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    good = (
+        "Edit src/frostbyte/cost_report.py in build_cost_report(). "
+        "VERIFY: pytest tests/test_cost_report.py -k test_ok"
+    )
+    res = bench.score_checklist("t01", good, repo=tmp_path)
+    assert res["score"] == 3 and res["max"] == 3
+    assert res["checks"] == {"file": True, "symbol": True, "verify": True}
+
+    bad_verify = "Edit src/frostbyte/cost_report.py. VERIFY: pytest tests/test_does_not_exist.py -k x"
+    res2 = bench.score_checklist("t01", bad_verify, repo=tmp_path)
+    assert res2["score"] == 1
+    assert res2["checks"] == {"file": True, "symbol": False, "verify": False}
+
+    # Unknown task returns max=0 safely.
+    assert bench.score_checklist("t99", good, repo=tmp_path)["max"] == 0
+
+    # Empty records and zero-variance inputs must not raise ZeroDivisionError.
+    empty = bench.summarize_checklist([], repo=tmp_path)
+    assert empty["n_pairs"] == 0 and empty["overall_pearson_r"] is None
+    assert bench._pearson([1, 1, 1], [2, 3, 4]) is None
+    assert bench._spearman([1, 2], [2, 3]) is None
+
+    # Monotonic synthetic correlation -> r = 1.0, rho = 1.0.
+    recs = [
+        {
+            "id": "t01",
+            "arms": {
+                "A": {"text": "nothing"},
+                "B": {"text": "cost_report.py"},
+                "C": {"text": good},
+            },
+            "judging": {
+                "judgments": [{
+                    "valid": True,
+                    "scores": {
+                        "A": {k: 2 for k in bench.RUBRIC},
+                        "B": {k: 3 for k in bench.RUBRIC},
+                        "C": {k: 5 for k in bench.RUBRIC},
+                    },
+                }]
+            },
+        }
+    ]
+    agg = bench.summarize_checklist(recs, repo=tmp_path)
+    assert agg["n_pairs"] == 3
+    assert agg["arm_mean_checklist"] == {"A": 0.0, "B": 1.0, "C": 3.0}
+    assert agg["overall_spearman_rho"] == 1.0
+    assert agg["overall_pearson_r"] is not None and agg["overall_pearson_r"] > 0.95
+
+
+def test_helper_reranker_retrieval_only_and_cost_counted(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config_big.py").write_text(
+        "\n".join(f"TIMEOUT_COST_{i} = {i}" for i in range(40)),
+        encoding="utf-8",
+    )
+    (src / "cost_report.py").write_text(
+        "def build_cost_report(prompt_bytes_sent):\n    return prompt_bytes_sent\n",
+        encoding="utf-8",
+    )
+    repo_map, cands = bench.build_candidate_chunks(
+        "Expose prompt_bytes_sent in cost report", repo=tmp_path
+    )
+    assert repo_map is not None
+    assert len(cands) >= 2
+    target_id = next(c["id"] for c in cands if c["rel"].endswith("cost_report.py"))
+    assert bench.parse_ranked_ids({"ranked": [target_id, 999, target_id, "bad"]}, {c["id"] for c in cands}) == [target_id]
+
+    seen_prompts = []
+    def fake_caller(prompt):
+        seen_prompts.append(prompt)
+        return {"ranked": [target_id]}, len(prompt), True
+
+    st = bench.State(tmp_path / "s.json")
+    ev, meta = bench.rerank_evidence_with_helper(
+        "Expose prompt_bytes_sent in cost report",
+        max_chars=500,
+        repo=tmp_path,
+        state=st,
+        task_id="t01",
+        caller=fake_caller,
+    )
+    assert "RETRIEVAL-ONLY" in seen_prompts[0]
+    assert "cost_report.py" in ev and "build_cost_report" in ev
+    assert meta["step"] == "helper-rerank"
+    assert meta["ok"] is True
+    assert meta["prompt_chars"] == len(seen_prompts[0])
+    assert meta["ranked_ids"] == [target_id]
+    # Second call hits checkpoint cache without re-invoking caller.
+    ev2, meta2 = bench.rerank_evidence_with_helper(
+        "Expose prompt_bytes_sent in cost report",
+        max_chars=500,
+        repo=tmp_path,
+        state=st,
+        task_id="t01",
+        caller=fake_caller,
+    )
+    assert len(seen_prompts) == 1
+    assert ev2 == ev and meta2["prompt_chars"] == meta["prompt_chars"]
