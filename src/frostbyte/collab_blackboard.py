@@ -3569,9 +3569,9 @@ def compute_tri_consensus(board: dict[str, Any]) -> str:
         return "rejected"
     if rev == "objected" or hlp == "objected":
         return "disputed"
-    if exe and rev == "approved" and hlp == "approved":
+    if exe and rev == "approved" and (quality_mode() or hlp == "approved"):
         return "approved"
-    if rev == "approved" or hlp == "approved" or exe or str(board.get("consensus") or "") == "pending":
+    if rev == "approved" or (not quality_mode() and hlp == "approved") or exe or str(board.get("consensus") or "") == "pending":
         return "pending"
     return str(board.get("consensus") or "none")
 

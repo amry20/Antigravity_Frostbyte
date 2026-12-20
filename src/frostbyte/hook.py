@@ -739,9 +739,17 @@ liveness - a silent/degraded reviewer cannot freeze the writer.
             hv = str(board.get("helper_plan_vote") or "pending").strip().lower()
             rv = str(board.get("reviewer_plan_vote") or "pending").strip().lower()
             ev = str(board.get("executor_plan_vote") or "pending").strip().lower()
+            pt_chk = board.get("pending_collab_job") or board.get("pending_web_task")
+            pt_created = float(pt_chk.get("created_at") or 0.0) if isinstance(pt_chk, dict) and pt_chk else 0.0
+            pt_running = isinstance(pt_chk, dict) and bool(pt_chk) and str(pt_chk.get("status") or "running") == "running"
+            pt_expired = bool(
+                pt_running
+                and pt_created > 0.0
+                and (time.time() - pt_created) >= float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS)
+            )
+            pt_live = bool(pt_running and not pt_expired)
             if plan_cons != "rejected" and hv == "pending" and rv == "pending":
-                pt_chk = board.get("pending_collab_job") or board.get("pending_web_task")
-                if not isinstance(pt_chk, dict) or not pt_chk:
+                if not pt_running:
                     if (
                         not debate_live
                         and not str(board.get("plan_hash") or "").strip()
@@ -749,20 +757,23 @@ liveness - a silent/degraded reviewer cannot freeze the writer.
                         and not (board.get("plan_open_objections") or [])
                     ):
                         return None
-                if isinstance(pt_chk, dict) and pt_chk:
-                    pt_created = float(pt_chk.get("created_at") or 0.0)
-                    pt_expired = pt_created > 0.0 and (time.time() - pt_created) >= float(
-                        collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS
-                    )
-                    if pt_expired:
-                        # Task died mid-debate: keep the lock closed (the gate-hold
-                        # redispatch machinery re-dispatches); releasing here let
-                        # Main write files while the reviewer never finished (u15b).
-                        if not debate_live:
-                            return None
+                elif pt_expired and not debate_live:
+                    return None
+            # Deadlock escape hatch: a debate with no live worker, no fresh open
+            # objections, and an idle age past DEFAULT_PENDING_TASK_TTL_SECONDS
+            # (or an expired background job) must not freeze file edits forever.
+            if (
+                plan_cons != "rejected"
+                and not pt_live
+                and not collab_blackboard.active_open_objections(board)
+            ):
+                _board_ts = float(board.get("updated_at") or board.get("created_at") or 0.0)
+                _idle_age = (time.time() - _board_ts) if _board_ts > 0.0 else 0.0
+                if pt_expired or _idle_age >= float(collab_blackboard.DEFAULT_PENDING_TASK_TTL_SECONDS):
+                    return None
             pending_roles = [
                 r
-                for r in ("helper", "reviewer", "executor")
+                for r in (("reviewer", "executor") if collab_blackboard.quality_mode() else ("helper", "reviewer", "executor"))
                 if str(board.get(f"{r}_plan_vote") or "pending").strip().lower() != "agree"
             ]
             if pending_roles:
@@ -1082,9 +1093,29 @@ def _maybe_redispatch_gate_hold(
         return False
 
 
+_GIT_COMMIT_CMD_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*git(?:\s+(?:-C|-c|--git-dir|--work-tree)\s+(?:\"[^\"]+\"|'[^']+'|\S+))*\s+commit\b",
+    re.IGNORECASE,
+)
+
+
+def _is_real_git_commit_command(cmd: str) -> bool:
+    """Return True only when a shell segment actually invokes `git ... commit`.
+
+    Prevents false-positive blocks when `git commit` appears inside quoted
+    arguments of other commands (e.g. `plan-vote --reasoning`, `pytest`, `echo`).
+    """
+    if not cmd or "git" not in cmd.lower() or "commit" not in cmd.lower():
+        return False
+    for seg in re.split(r"(?:&&|\|\||[;\n|])", cmd):
+        if _GIT_COMMIT_CMD_RE.match(seg):
+            return True
+    return False
+
+
 def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | None:
-    """Block `git commit` when requires_post_review is active and 3-engineer consensus != approved."""
-    if not sid or sid == "default" or not cmd or not re.search(r"\bgit\s+commit\b", cmd, re.IGNORECASE):
+    """Block `git commit` when requires_post_review is active and not yet verified/approved."""
+    if not sid or sid == "default" or not _is_real_git_commit_command(cmd):
         return None
     try:
         from . import collab_blackboard
@@ -1094,13 +1125,19 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
         if not bpath.is_file():
             return None
         board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+        if bool(board.get("escalation_flag")):
+            return None
+        accepted_ok = bool(str(board.get("accepted_at") or "").strip())
+        rev_signoff = str(board.get("reviewer_signoff") or "pending").strip().lower()
+        hlp_signoff = str(board.get("helper_signoff") or "pending").strip().lower()
+        explicitly_blocked = rev_signoff in ("rejected", "objected") or hlp_signoff == "objected"
         if (bool(board.get("requires_post_review")) or bool(board.get("modified_files"))) and collab_blackboard.compute_tri_consensus(board) != "approved":
             explicit_commit_with_exec_rev_ok = (
                 bool(board.get("executor_verified"))
-                and str(board.get("reviewer_signoff") or "").strip().lower() == "approved"
+                and rev_signoff == "approved"
                 and bool(re.search(r"\bcommit\b", str(board.get("goal_summary") or ""), re.IGNORECASE))
             )
-            if not explicit_commit_with_exec_rev_ok:
+            if not explicit_commit_with_exec_rev_ok and not (accepted_ok and not explicitly_blocked):
                 badge = collab_blackboard.format_consensus_badge(board)
                 return {
                     "decision": "deny",
@@ -1112,7 +1149,7 @@ def _check_git_commit_consensus_lock(sid: str, cmd: str) -> dict[str, Any] | Non
         has_work = bool(board.get("plan_hash")) or bool(board.get("modified_files")) or bool(
             board.get("requires_post_review")
         )
-        if has_work and not str(board.get("accepted_at") or "").strip() and not bool(board.get("escalation_flag")):
+        if has_work and not accepted_ok:
             return {
                 "decision": "deny",
                 "reason": (
@@ -4074,9 +4111,18 @@ def handle_post_invocation(
                                         }
                                     ],
                                 }
-                        elif cons_now in ("pending", "error") and not rev_still_running and (
-                            str(board.get("helper_signoff") or "pending") != "approved"
-                            or not bool(board.get("executor_verified"))
+                        elif (
+                            cons_now in ("pending", "error")
+                            and not rev_still_running
+                            # Quality Mode: helper is retrieval-only, never a finish
+                            # signatory. The deterministic accept gate at commit is
+                            # the finish authority; do not force_continue waiting
+                            # on a helper vote that QM forbids.
+                            and not collab_blackboard.quality_mode()
+                            and (
+                                str(board.get("helper_signoff") or "pending") != "approved"
+                                or not bool(board.get("executor_verified"))
+                            )
                         ):
                             from . import smart_router
                             from .state_store import resolve_mitm_dir
