@@ -32,6 +32,8 @@ Diperbarui: 2026-12-20. Status: aktif & teruji (`python -m pytest -q`, terakhir 
 - Push dari sesi SSH gagal di Windows credential manager (`wincredman` butuh interaksi); Bokir push manual dengan `git push origin master`. Status push terakhir belum terkonfirmasi dari sesi SSH — cek `git status -sb` sebelum mengklaim sudah ter-push.
 - Saat pembuangan web relay, `hook.py`, `smart_router.py`, `cache_report.py`, dan `condenser.py` sempat terdeteksi berubah di PC (kemungkinan engineer lain aktif) dan tertimpa sinkronisasi hasil kerja. Engineer terkait perlu mengecek ulang perubahan belum ter-commit di file-file itu.
 - Path project mengandung spasi (`D:\National Seismic Instrument\AI\Super RTK`): quote path di setiap handoff; tool pihak ketiga/launcher/ekstensi browser dipasang di path tanpa spasi.
+- Disiplin kerja: pisahkan task panjang dari sesi besar agar tidak memicu TTL cache drop ratusan ribu token setelah jeda idle manusia.
+- **Compaction-on-Expiry** (`context_store.py:prune_expired_tool_outputs`, `mitm_pipeline.py`): aktif default (`FROSTBYTE_COMPACTION_ON_EXPIRY=1`, ambang `FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC=270`); cache hangat (<ambang) tidak memangkas history, idle >=ambang memangkas hanya `functionResponse` lama ke stub `ContextStore` yang bisa dibaca ulang. Analisis `usage.jsonl` (19.242 baris) membuktikan **TTL sliding** (hit 99,0% pada n=3.949 gap<240s, umur hingga 81m), namun `gemini-4-helium` drop 100% pada gap >=187s.
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

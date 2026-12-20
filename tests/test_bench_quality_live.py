@@ -27,7 +27,7 @@ def test_synthesis_is_only_judged_qm_output():
     p = bench.synthesis_prompt("g", "ev", "PLAN", "CHALLENGE")
     assert "ONE final decision" in p and "PLAN" in p and "CHALLENGE" in p
     p_no_ev = bench.synthesis_prompt("g", "", "PLAN", "CHALLENGE")
-    assert "Evidence:" not in p_no_ev
+    assert "\n\nEvidence:\n" not in p_no_ev
 
 
 def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
@@ -45,17 +45,15 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
     by_step = {c["step"]: c["prompt_chars"] for c in calls}
     assert by_step["B-blind"] < 500
     assert by_step["B-plan"] > len(ev)
-    assert by_step["B"] < 1000
+    assert by_step["B"] < 2300  # round 15: includes <=1200-char targeted Evidence slice
     blind_p = next(v for k, v in seen.items() if k.startswith("INDEPENDENT first read"))
     plan_p = next(v for k, v in seen.items() if k.startswith("You are the architect"))
     synth_p = next(v for k, v in seen.items() if k.startswith("You are the synthesizer"))
     assert "x = 1" not in blind_p
     assert "x = 1" in plan_p
-    assert "x = 1" not in synth_p
-    old_b = (len(bench.blind_prompt("g", ev)) + len(bench.plan_prompt("g", ev, "ok"))
-             + len(bench.challenge_prompt("g", "ok")) + len(bench.synthesis_prompt("g", ev, "ok", "ok")))
-    new_b = sum(c["prompt_chars"] for c in calls if c["step"].startswith("B"))
-    assert new_b <= old_b * 0.95  # round13: gate/anchors trade a little cost
+    assert "Notes:" not in plan_p  # round 15: de-anchored from blind read
+    assert "Evidence:" in synth_p
+    assert len(bench.relevant_evidence(ev, "bench.py", max_chars=1200)) <= 1200
 
 
 def test_judge_invalid_is_not_tie(tmp_path, monkeypatch):
@@ -127,9 +125,21 @@ def test_round11_slim_prompts_and_citation_rule():
     assert len(bench.blind_prompt("g", ev)) < 1600
     assert "never invent file:line" in bench.blind_prompt("g", ev)
     assert len(bench.challenge_prompt("g", "p" * 5000)) < 2300
-    synth = bench.synthesis_prompt("g", "", "plan", "chal")
+    synth = bench.synthesis_prompt("g", "ev-slice", "plan", "chal")
     assert "NEVER invent a line number" in synth
-    assert "minimal-edit editor" in synth
+    assert "Verify Plan and Review against Evidence" in synth
+    assert "Evidence:\nev-slice" in synth
+
+
+def test_relevant_evidence_prioritizes_cited_files():
+    ev = (
+        "Repo map:\na.py\nb.py\n"
+        "\n--- src/a.py:10 ---\nalpha = 1\n"
+        "\n--- src/b.py:20 ---\nbeta = 2\n"
+    )
+    picked = bench.relevant_evidence(ev, "fix src/b.py:20", max_chars=40)
+    assert "src/b.py:20" in picked and "beta = 2" in picked
+    assert len(picked) <= 40
 
 
 def test_round12_disagreement_trigger():

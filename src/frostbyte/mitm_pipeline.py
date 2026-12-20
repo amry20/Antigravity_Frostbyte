@@ -20,7 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from frostbyte.context_store import ContextStore, externalize_large_function_responses
+from frostbyte.context_store import (
+    ContextStore,
+    externalize_large_function_responses,
+    prune_expired_tool_outputs,
+)
 from frostbyte.hook import record_compaction_epoch
 from frostbyte.mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
@@ -383,6 +387,9 @@ class MitmPipeline:
             "frostshield_gt_injections": 0,
             "frostshield_vault_archived": 0,
             "frostshield_vault_saved_chars": 0,
+            "expiry_compactions": 0,
+            "expiry_chars_saved": 0,
+            "expiry_stubs_created": 0,
         }
         self.codex_chain_manager = CodexChainManager(
             d,
@@ -511,6 +518,19 @@ class MitmPipeline:
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
         self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
         self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", False))
+        self.compaction_on_expiry_enabled = (
+            os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self.compaction_on_expiry_idle_sec = max(
+            0.0, float(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "270"))
+        )
+        self.compaction_on_expiry_keep_tail_msgs = max(
+            0, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "6"))
+        )
+        self.compaction_on_expiry_min_chars = max(
+            120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "500"))
+        )
         self.frostshield_enabled = bool(cfg.get("frostshield_enabled", True))
         self.frostshield_checkpoint_preslim = bool(cfg.get("frostshield_checkpoint_preslim", True))
         self.frostshield_checkpoint_keep_tail_msgs = max(
@@ -1788,6 +1808,14 @@ class MitmPipeline:
         helper_condensed = False
         ext_modified = False
         idle_seconds: float | None = None
+        expiry_res: dict[str, Any] = {
+            "stubs_count": 0,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "saved_chars": 0,
+            "source_ids": [],
+            "preserved_last_test_idx": None,
+        }
         truth_key = session_id or (":".join(session_key) if session_key else "default")
         if is_checkpoint:
             rewritten_applied = False
@@ -1981,6 +2009,42 @@ class MitmPipeline:
                 self._restart_compact_checked.add(session_key)
             if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
                 self.session_truth.observe_request(truth_key, contents)
+            expiry_res: dict[str, Any] = {
+                "stubs_count": 0,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "saved_chars": 0,
+                "source_ids": [],
+                "preserved_last_test_idx": None,
+            }
+            if (
+                self.compaction_on_expiry_enabled
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and idle_seconds is not None
+                and idle_seconds >= self.compaction_on_expiry_idle_sec
+            ):
+                expiry_res = prune_expired_tool_outputs(
+                    contents,
+                    self._get_context_store(),
+                    keep_tail_msgs=self.compaction_on_expiry_keep_tail_msgs,
+                    min_chars=self.compaction_on_expiry_min_chars,
+                )
+                if int(expiry_res["stubs_count"]) > 0:
+                    ext_modified = True
+                    outcome.metadata["frostbyte_mitm"] = True
+                    self.stats["expiry_compactions"] += 1
+                    self.stats["expiry_chars_saved"] += int(expiry_res["saved_chars"])
+                    self.stats["expiry_stubs_created"] += int(expiry_res["stubs_count"])
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"EXPIRY-COMPACT idle={idle_seconds:.1f}s thr={self.compaction_on_expiry_idle_sec:.0f}s "
+                        f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
+                        f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']}",
+                    )
             ext_res: dict[str, int] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0}
             if self.externalize_large_responses:
                 ext_res = externalize_large_function_responses(
@@ -2496,6 +2560,12 @@ class MitmPipeline:
             "thought_signature_count": breakdown["thought_signature_count"],
             "context_config_hash": context_config_hash,
             "idle_seconds": idle_seconds,
+            "expiry_compacted": bool(int(expiry_res["stubs_count"]) > 0),
+            "expiry_idle_sec": round(idle_seconds, 2) if idle_seconds is not None else None,
+            "expiry_chars_before": int(expiry_res["raw_chars"]),
+            "expiry_chars_after": int(expiry_res["out_chars"]),
+            "expiry_saved_chars": int(expiry_res["saved_chars"]),
+            "expiry_stubs_count": int(expiry_res["stubs_count"]),
             "msg_hashes": msg_hashes,
             "wire_msg_hashes": wire_msg_hashes,
             "req_meta_hash": req_meta_hash,

@@ -919,6 +919,226 @@ def externalize_large_function_responses(
     }
 
 
+_EXPIRY_PRUNED_MARKER = "[pruned "
+_PROTECTED_TEST_ACCEPT_RE = re.compile(
+    r"(?i)(?:frostbyte\s+accept|\bpytest\b|\b\d+\s+passed\b|\b\d+\s+failed\b|\baccept\s*:\s*(?:pass|fail)\b|\b(?:PASS|FAIL)\b)"
+)
+
+
+def prune_expired_tool_outputs(
+    contents: list[Any],
+    store: ContextStore,
+    *,
+    keep_tail_msgs: int = 6,
+    min_chars: int = 500,
+    preserve_last_test_result: bool = True,
+) -> dict[str, Any]:
+    """Deep-prune old ``functionResponse`` payloads after cache-TTL expiry.
+
+    Only mutates ``functionResponse`` payloads outside the recent ``keep_tail_msgs``
+    window (never user text messages, model decisions, root-cause notes, or
+    ``file:line`` evidence in assistant/user text parts). Preserves the most recent
+    test/accept ``functionResponse`` even if it sits outside the tail window.
+    Every pruned payload is archived in ``ContextStore`` before replacement so the
+    resulting 1-2 line stub can always be re-read.
+    """
+    empty_res: dict[str, Any] = {
+        "stubs_count": 0,
+        "raw_chars": 0,
+        "out_chars": 0,
+        "saved_chars": 0,
+        "source_ids": [],
+        "preserved_last_test_idx": None,
+    }
+    if not isinstance(contents, list) or len(contents) <= max(0, int(keep_tail_msgs)):
+        return empty_res
+
+    cutoff = len(contents) - max(0, int(keep_tail_msgs))
+    eff_min_chars = max(120, int(min_chars))
+
+    # Build call_id -> inner tool name mapping for MCP wrappers.
+    call_inner_by_id: dict[str, str] = {}
+    for msg in contents:
+        if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+            continue
+        for p in msg["parts"]:
+            if not isinstance(p, dict):
+                continue
+            fc = p.get("functionCall")
+            if not isinstance(fc, dict):
+                continue
+            fc_id = str(fc.get("id") or "").strip()
+            fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+            inner_tool = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
+            if fc_id and inner_tool:
+                call_inner_by_id[fc_id] = inner_tool
+
+    # Identify the latest message index containing a test/accept functionResponse so it stays intact.
+    preserved_last_test_idx: int | None = None
+    if preserve_last_test_result:
+        for msg_idx in range(len(contents) - 1, -1, -1):
+            msg = contents[msg_idx]
+            if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
+                continue
+            found = False
+            for part in msg["parts"]:
+                if not isinstance(part, dict):
+                    continue
+                fr = part.get("functionResponse")
+                if not isinstance(fr, dict):
+                    continue
+                try:
+                    fr_blob = json.dumps(fr.get("response"), ensure_ascii=False)
+                except Exception:
+                    fr_blob = str(fr.get("response"))
+                if _PROTECTED_TEST_ACCEPT_RE.search(fr_blob):
+                    found = True
+                    break
+            if found:
+                preserved_last_test_idx = msg_idx
+                break
+
+    def _archive_and_stub(raw_text: str, *, turn_idx: int, tool_name: str, label: str) -> tuple[str, int, int, int] | None:
+        if not isinstance(raw_text, str):
+            return None
+        if len(raw_text) < eff_min_chars:
+            return None
+        if _EXPIRY_PRUNED_MARKER in raw_text or _ARCHIVED_MARKER in raw_text:
+            return None
+        ctype = "markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text"
+        res = store.index_text(label, raw_text, source_type=ctype)
+        stub = (
+            f"[pruned {len(raw_text):,} chars from turn #{turn_idx} ({tool_name}); "
+            f"archived in ContextStore source #{res.source_id}; re-read via "
+            f"fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
+            f"or fb_search(source_id={res.source_id}, queries=[...]) if needed]"
+        )
+        if len(stub) >= len(raw_text):
+            return None
+        return stub, len(raw_text), len(stub), int(res.source_id)
+
+    stubs_count = 0
+    raw_chars_total = 0
+    out_chars_total = 0
+    saved_chars_total = 0
+    source_ids: list[int] = []
+
+    for msg_idx in range(cutoff):
+        if preserved_last_test_idx is not None and msg_idx == preserved_last_test_idx:
+            continue
+        msg = contents[msg_idx]
+        if not isinstance(msg, dict):
+            continue
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            continue
+        turn_num = msg_idx + 1
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            fr = part.get("functionResponse")
+            if not isinstance(fr, dict):
+                continue
+            tool_name = str(fr.get("name") or "tool").strip()
+            short_name = tool_name.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+            fr_id = str(fr.get("id") or "").strip()
+            inner_name = call_inner_by_id.get(fr_id, "")
+            if short_name in _SKIP_EXTERNALIZE_TOOLS or inner_name in _SKIP_EXTERNALIZE_TOOLS:
+                continue
+            resp = fr.get("response")
+            part_pruned = False
+
+            def _walk_prune(node: Any, path_suffix: str) -> None:
+                nonlocal stubs_count, raw_chars_total, out_chars_total, saved_chars_total, part_pruned
+                if isinstance(node, dict):
+                    for k in list(node.keys()):
+                        val = node.get(k)
+                        child_suffix = f"{path_suffix}.{k}" if path_suffix else str(k)
+                        if isinstance(val, str):
+                            lbl = f"expiry:turn{turn_num}:{tool_name}" if not path_suffix else f"expiry:turn{turn_num}:{tool_name}:{child_suffix}"
+                            pruned = _archive_and_stub(val, turn_idx=turn_num, tool_name=tool_name, label=lbl)
+                            if pruned is not None:
+                                stub, r_len, o_len, sid = pruned
+                                node[k] = stub
+                                stubs_count += 1
+                                raw_chars_total += r_len
+                                out_chars_total += o_len
+                                saved_chars_total += max(0, r_len - o_len)
+                                source_ids.append(sid)
+                                part_pruned = True
+                        elif isinstance(val, (dict, list)):
+                            _walk_prune(val, child_suffix)
+                elif isinstance(node, list):
+                    for idx, item in enumerate(node):
+                        child_suffix = f"{path_suffix}[{idx}]"
+                        if isinstance(item, str):
+                            pruned = _archive_and_stub(
+                                item,
+                                turn_idx=turn_num,
+                                tool_name=tool_name,
+                                label=f"expiry:turn{turn_num}:{tool_name}:{child_suffix}",
+                            )
+                            if pruned is not None:
+                                stub, r_len, o_len, sid = pruned
+                                node[idx] = stub
+                                stubs_count += 1
+                                raw_chars_total += r_len
+                                out_chars_total += o_len
+                                saved_chars_total += max(0, r_len - o_len)
+                                source_ids.append(sid)
+                                part_pruned = True
+                        elif isinstance(item, (dict, list)):
+                            _walk_prune(item, child_suffix)
+
+            if isinstance(resp, str):
+                pruned = _archive_and_stub(
+                    resp,
+                    turn_idx=turn_num,
+                    tool_name=tool_name,
+                    label=f"expiry:turn{turn_num}:{tool_name}",
+                )
+                if pruned is not None:
+                    stub, r_len, o_len, sid = pruned
+                    fr["response"] = stub
+                    stubs_count += 1
+                    raw_chars_total += r_len
+                    out_chars_total += o_len
+                    saved_chars_total += max(0, r_len - o_len)
+                    source_ids.append(sid)
+            elif isinstance(resp, (dict, list)):
+                _walk_prune(resp, "")
+                if not part_pruned and not _contains_archived_marker(resp):
+                    compact = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
+                    if len(compact) >= eff_min_chars and _EXPIRY_PRUNED_MARKER not in compact:
+                        pretty = json.dumps(resp, indent=2, ensure_ascii=False)
+                        pruned = _archive_and_stub(
+                            pretty,
+                            turn_idx=turn_num,
+                            tool_name=tool_name,
+                            label=f"expiry:turn{turn_num}:{tool_name}",
+                        )
+                        if pruned is not None:
+                            stub, _, _, sid = pruned
+                            new_resp: Any = {"output": stub} if isinstance(resp, dict) else stub
+                            new_len = len(json.dumps(new_resp, ensure_ascii=False, separators=(",", ":")))
+                            if new_len < len(compact):
+                                fr["response"] = new_resp
+                                stubs_count += 1
+                                raw_chars_total += len(compact)
+                                out_chars_total += new_len
+                                saved_chars_total += max(0, len(compact) - new_len)
+                                source_ids.append(sid)
+
+    return {
+        "stubs_count": stubs_count,
+        "raw_chars": raw_chars_total,
+        "out_chars": out_chars_total,
+        "saved_chars": saved_chars_total,
+        "source_ids": source_ids,
+        "preserved_last_test_idx": preserved_last_test_idx,
+    }
+
+
 class _HTMLToMarkdownParser:
     """Minimal stdlib HTML -> Markdown converter for fetch_and_index."""
 

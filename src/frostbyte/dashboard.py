@@ -630,7 +630,7 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         drop_reason = str(ev.get("cache_drop_reason") or "").strip()
         ttl_expired = (
             raw_cache_drop
-            and (not drop_reason)
+            and drop_reason in ("", "upstream_eviction")
             and idle_sec is not None
             and idle_sec >= CACHE_TTL_IDLE_SECONDS
         )

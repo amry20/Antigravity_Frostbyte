@@ -40,9 +40,13 @@ TASKS = [
 ]
 
 CONTRACT = (
-    "Reply with exactly these sections, <=350 words total:\n"
-    "ROOT CAUSE: ...\nEVIDENCE: file:line references that discriminate hypotheses\n"
-    "DECISION: the minimal change\nRISKS: ...\nVERIFY: one runnable command and expected result\n"
+    "Reply with exactly these sections, <=350 words total (standalone; no meta-language "
+    "about hypotheses, independent reads, rejected files, or Evidence headers):\n"
+    "ROOT CAUSE: ...\n"
+    "EVIDENCE: `path:line` (never `Symbol@L`) + symbol/behavior discriminating hypotheses\n"
+    "DECISION: concrete minimal change (exact function, constant, lock, or snippet)\n"
+    "RISKS: concurrency, backward-compatibility, or edge-case failures\n"
+    "VERIFY: one targeted `pytest <test_file> -k <pattern>` command (never bare pytest) + expected\n"
 )
 
 RUBRIC = ("root_cause", "evidence", "decision", "risk", "verify")
@@ -171,22 +175,18 @@ def blind_prompt(goal, evidence):
             f"\nGoal: {goal}\n\nEvidence:\n{evidence[:1200]}\n")
 
 
-def plan_prompt(goal, evidence, blind):
-    # Round 13 anti-anchoring: blind is unverified hypotheses, not facts.
-    # Plan must form its own root cause from evidence first, then reconcile;
-    # files not present in evidence/repo map must be rejected, not inherited.
-    return ("You are the architect. FIRST form your own root cause from the Evidence "
-            "alone. The independent read below is UNVERIFIED hypotheses: adopt a claim "
-            "only if the Evidence confirms it; reject any file not present in the "
-            "Evidence. Write a standalone decision: NEVER mention hypotheses, "
-            "independent read, rejected files, or Evidence headers in your reply. "
-            "Format citations as `path:line` (never `Symbol@L`) and name the symbol or "
-            "behavior beside each anchor. In DECISION, give the concrete minimal change "
-            "(exact function, constant, lock, or snippet from Evidence). In RISKS, note "
-            "concurrency, backward-compatibility, or edge-case failures. In VERIFY, "
-            "give one targeted `pytest <test_file> -k <pattern>` command (never bare "
-            "`python -m pytest`).\n"
-            + CONTRACT + f"\nGoal: {goal}\n\nUnverified hypotheses:\n{blind[:800]}\n\nEvidence:\n{evidence}\n")
+def plan_prompt(goal, evidence, blind=""):
+    # Round 15: de-anchored B-plan. When blind is omitted (default in run_arms),
+    # B-plan reasons purely from Evidence with zero anchoring bias, and blind is
+    # reserved for post-plan disagreement checking. Keep optional blind block for
+    # backwards-compatible callers/tests.
+    if blind:
+        return ("You are the architect. Form root cause from Evidence first. Notes below are "
+                "UNVERIFIED hypotheses: adopt only if confirmed by Evidence; reject any file "
+                "absent from Evidence.\n"
+                + CONTRACT + f"\nGoal: {goal}\n\nNotes:\n{blind[:600]}\n\nEvidence:\n{evidence}\n")
+    return ("You are the architect. Form root cause strictly from Evidence.\n"
+            + CONTRACT + f"\nGoal: {goal}\n\nEvidence:\n{evidence}\n")
 
 
 def challenge_prompt(goal, plan, evidence=""):
@@ -208,21 +208,50 @@ def _repo_map_only(evidence):
     return evidence.split("\n--- ", 1)[0]
 
 
+def relevant_evidence(evidence, *texts, max_chars=1200):
+    """Select compact evidence chunks matching file paths cited in texts."""
+    if not evidence or max_chars <= 0:
+        return ""
+    if "\n--- " not in evidence and not evidence.lstrip().startswith("--- "):
+        return evidence[:max_chars]
+    parts = re.split(r"(?=^--- |\n--- )", evidence)
+    chunks = [p.lstrip("\n") for p in parts if p.lstrip().startswith("--- ")]
+    if not chunks:
+        return evidence[:max_chars]
+    blob = "\n".join(t for t in texts if t)
+    cited = {m.group(0).replace("\\", "/").lower()
+             for m in re.finditer(r"[\w./\\-]+\.py\b", blob)}
+    cited_names = {c.rsplit("/", 1)[-1] for c in cited}
+    matched, fallback = [], []
+    for ch in chunks:
+        header = ch.splitlines()[0].replace("\\", "/").lower()
+        if any(c in header for c in cited) or any(n in header for n in cited_names):
+            matched.append(ch)
+        else:
+            fallback.append(ch)
+    out, used = [], 0
+    for ch in matched + fallback:
+        sep = "\n\n" if out else ""
+        if used + len(sep) + len(ch) > max_chars:
+            if not out:
+                return ch[:max_chars]
+            break
+        out.append(ch)
+        used += len(sep) + len(ch)
+    return "\n\n".join(out)[:max_chars]
+
+
 def synthesis_prompt(goal, evidence, plan, challenge, anchors=""):
-    # Round 13 iter2: synthesis is a MINIMAL-EDIT editor, not a re-author.
-    # v4 showed free synthesis destroying good plans (new root cause/files
-    # picked from the anchors list). Keep plan claims/structure; only apply
-    # challenge fixes that cite evidence and polish concrete decision/risk/verify
-    # without inventing files or line numbers.
-    return ("You are the synthesizer acting as a minimal-edit editor. The Plan below "
-            "is the ONE final decision draft: preserve its root cause, decision, evidence "
-            "and structure. Apply ONLY what the review below flags: fix refuted claims, "
-            "remove meta-language (hypotheses/rejected/Evidence headers) or `Symbol@L` "
-            "tags, and tighten DECISION/RISKS/VERIFY specificity without introducing a "
-            "new root cause or file. Citation rule: keep file:line citations exactly as "
-            "in the Plan; NEVER invent a line number. Respect the goal's explicit "
-            "constraints even when the review argues against them.\n" + CONTRACT +
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:2200]}\n\nAdversarial review:\n{challenge[:900]}\n")
+    # Round 15: grounded verifier-editor. Same CONTRACT as A/C (apples-to-apples),
+    # with targeted Evidence slice so B-synth can verify and fix wrong root cause,
+    # files, or citations instead of blindly echoing a flawed plan.
+    ev_block = f"\n\nEvidence:\n{evidence}" if evidence else ""
+    return ("You are the synthesizer. Verify Plan and Review against Evidence: keep what "
+            "holds, fix any wrong root cause, file, or citation disproved by Evidence or "
+            "Review, and output ONE final decision only. "
+            "Citation rule: keep valid `path:line`; NEVER invent a line number.\n"
+            + CONTRACT +
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:1500]}\n\nReview:\n{challenge[:600]}{ev_block}\n")
 
 
 def judge_prompt(goal, outputs, ground_truth=""):
@@ -333,11 +362,11 @@ def run_arms(task, evidence, state, budget_chars):
     c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low")
     arms["C"] = {"text": c, "ok": ok_a and ok2}
 
-    # Send raw evidence slices once (to B-plan) so B-blind matches
-    # debate_engine._build_blind_prompt (goal + repo map only) and synthesis
-    # does not resend evidence[:4000] already cited by plan + challenge.
+    # Round 15: de-anchor B-plan from B-blind (blind sees repo map only and is
+    # reserved for post-plan disagreement checking). Give B-synth a compact
+    # targeted slice of evidence matching cited/challenged files.
     blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium")
-    plan, ok2 = step("B-plan", plan_prompt(goal, ev, blind), "pro", "medium")
+    plan, ok2 = step("B-plan", plan_prompt(goal, ev), "pro", "medium")
     # Round 11/12: full challenge only on real disagreement. If blind and
     # plan converge in substance, a short recorded note replaces the
     # adversarial call; synthesis still runs. Trigger decision + reasons +
@@ -348,17 +377,13 @@ def run_arms(task, evidence, state, budget_chars):
     if disagreement:
         chal, ok3 = step_escalated("B-challenge", challenge_prompt(goal, plan, ev))
     else:
-        chal, ok3 = ("No material disagreement: blind read and plan converge. Editorial "
-                     "check only (keep all valid path:line anchors and core decision): "
-                     "strip any meta-language (hypotheses/rejected/Evidence headers) or "
-                     "`@L` tags; ensure each anchor names its symbol/behavior; make "
-                     "DECISION concrete (exact function/constant/guard), RISKS cover "
-                     "concurrency/compat/edge cases, and VERIFY use a targeted "
-                     "`pytest <file> -k <name>` command.", True)
+        chal, ok3 = ("Converged: no material disagreement. Polish only per CONTRACT "
+                     "(keep valid path:line; tighten DECISION/RISKS/VERIFY; strip any meta-language/@L).", True)
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
     anchors = ", ".join(debate_engine.evidence_citations(ev))
-    synth, ok4 = step_escalated("B", synthesis_prompt(goal, "", plan, chal, anchors))
+    synth_ev = relevant_evidence(ev, plan, chal, blind, max_chars=1200)
+    synth, ok4 = step_escalated("B", synthesis_prompt(goal, synth_ev, plan, chal, anchors))
     synth, synth_gate = debate_engine.repair_citations(synth, ev, REPO)
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
                  "intermediates": {"blind": blind, "plan": plan, "challenge": chal,
