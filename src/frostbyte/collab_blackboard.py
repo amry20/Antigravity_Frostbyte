@@ -3957,6 +3957,7 @@ def _expansion_stop_reason(board: dict[str, Any]) -> str:
 def _expansion_build_report(board: dict[str, Any], reason: str) -> str:
     hist = [h for h in (board.get("expansion_history") or []) if isinstance(h, dict)]
     done = [h for h in hist if str(h.get("status") or "") == "done"]
+    rolled_back = [h for h in hist if str(h.get("status") or "") == "rolled_back"]
     deferred = [
         p for p in (board.get("expansion_queue") or [])
         if isinstance(p, dict) and str(p.get("status") or "") == "deferred"
@@ -3972,6 +3973,12 @@ def _expansion_build_report(board: dict[str, Any], reason: str) -> str:
     parts = [f"Expansion loop finished ({reason})."]
     if done:
         parts.append("Delivered: " + "; ".join(str(d.get("title") or "")[:80] for d in done))
+    if rolled_back:
+        parts.append(
+            "Rolled back: " + "; ".join(
+                f"{r.get('title')} ({r.get('reason') or 'failed'})"[:100] for r in rolled_back[:4]
+            )
+        )
     if pending:
         parts.append(
             "Queued but NOT yet executed (the agent must continue, or ask it to build these): "
@@ -3985,7 +3992,7 @@ def _expansion_build_report(board: dict[str, Any], reason: str) -> str:
             "Deferred (too large for auto-run - ask the agents to execute any of these): "
             + "; ".join(f"{d.get('title')} [{', '.join(str(f) for f in (d.get('files') or [])[:3])}]" for d in deferred[:4])
         )
-    if not done and not deferred and not pending:
+    if not done and not rolled_back and not deferred and not pending:
         parts.append("The engineers found no additional value beyond the delivered plan.")
     return " ".join(parts)[:900]
 

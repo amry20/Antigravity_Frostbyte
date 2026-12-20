@@ -155,6 +155,7 @@ class PostCommitExpansionTests(unittest.TestCase):
             # Cannot trigger a new expansion in the same session
             b2 = cb.maybe_arm_expansion(sid, base_dir=cdir)
             self.assertFalse(b2.get("expansion_due"))
+            self.assertIn("Rolled back: Idea 1 (pytest_failed)", str(b.get("expansion_report") or ""))
 
     def test_env_rollback_off_and_legacy(self) -> None:
         import os
