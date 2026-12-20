@@ -2776,6 +2776,9 @@ class MitmPipeline:
             self._debug_req(method, host, path, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
 
         cache_drop_reason = ""
+        wire_identical_drop: bool | None = None
+        auth_changed_drop = False
+        headers_changed_drop = False
         if (
             status_code == 200
             and not req_meta.get("is_helper")
@@ -2867,6 +2870,14 @@ class MitmPipeline:
                 and (curr_ct == 0 or (prev_ct_eff >= 10_000 and curr_ct < int(prev_ct_eff * 0.7)))
                 and (idle_sec is None or float(idle_sec) < cache_ttl_sec)
             ):
+                auth_changed_drop = bool(
+                    prev_snap.get("auth_hash") is not None
+                    and req_meta.get("auth_hash") != prev_snap.get("auth_hash")
+                )
+                headers_changed_drop = bool(
+                    prev_snap.get("hdr_hash") is not None
+                    and req_meta.get("hdr_hash") != prev_snap.get("hdr_hash")
+                )
                 if req_meta.get("sys_hash") != prev_snap.get("sys_hash"):
                     cache_drop_reason = "system_changed"
                 elif req_meta.get("tools_hash") != prev_snap.get("tools_hash"):
@@ -2891,16 +2902,6 @@ class MitmPipeline:
                     and req_meta.get("wire_rewritten") != prev_snap.get("wire_rewritten")
                 ):
                     cache_drop_reason = "wire_format_changed"
-                elif (
-                    prev_snap.get("auth_hash") is not None
-                    and req_meta.get("auth_hash") != prev_snap.get("auth_hash")
-                ):
-                    cache_drop_reason = "auth_changed"
-                elif (
-                    prev_snap.get("hdr_hash") is not None
-                    and req_meta.get("hdr_hash") != prev_snap.get("hdr_hash")
-                ):
-                    cache_drop_reason = "headers_changed"
                 else:
                     prev_hashes = list(prev_snap.get("msg_hashes") or [])
                     prev_wire_hashes = list(prev_snap.get("wire_msg_hashes") or [])
@@ -2954,6 +2955,7 @@ class MitmPipeline:
                                     cache_drop_reason = "upstream_replica_drift"
                                 else:
                                     cache_drop_reason = "upstream_eviction"
+                wire_identical_drop = cache_drop_reason in ("upstream_eviction", "upstream_replica_drift")
                 self._debug_req(
                     method,
                     host,
@@ -2961,7 +2963,9 @@ class MitmPipeline:
                     f"CACHE-DROP-DIFF sess={req_meta.get('session_id') or '-'} "
                     f"reason={cache_drop_reason} prev_ct={prev_ct_eff} curr_ct={curr_ct} "
                     f"pt={usage.get('prompt_tokens')} idle={idle_sec} "
-                    f"wire_identical={cache_drop_reason in ('upstream_eviction', 'upstream_replica_drift')}"
+                    f"wire_identical={wire_identical_drop}"
+                    f" auth_changed={auth_changed_drop}"
+                    + (f" headers_changed={headers_changed_drop}" if headers_changed_drop else "")
                     + (f" server_conn={curr_server_conn_id}" if curr_server_conn_id else "")
                     + (f" peer={curr_server_peer}" if curr_server_peer else "")
                     + (f" alpn={curr_server_alpn}" if curr_server_alpn else "")
@@ -3047,6 +3051,11 @@ class MitmPipeline:
             "thought_signature_count": int(req_meta.get("thought_signature_count", 0)),
             "context_config_hash": req_meta["context_config_hash"],
             "cache_drop_reason": cache_drop_reason or None,
+            **({
+                "wire_identical": bool(wire_identical_drop),
+                "auth_changed": bool(auth_changed_drop),
+                **({"headers_changed": True} if headers_changed_drop else {}),
+            } if cache_drop_reason else {}),
             **{k: req_meta.get(k) for k in (
                 "sys_hash", "tools_hash", "gen_hash", "prefix_advanced", "tail_rewritten", "compact_new_epoch"
             )},

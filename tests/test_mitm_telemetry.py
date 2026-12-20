@@ -2182,7 +2182,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             )
             self.assertEqual(res4.usage_entry["cache_drop_reason"], "request_meta_changed")
 
-            # Warm baseline again, then rotate auth -> auth_changed
+            # Warm baseline again, then rotate auth with identical messages -> upstream_eviction + auth_changed companion
             addon.process_response(
                 host="daily-cloudcode-pa.googleapis.com",
                 path="/v1internal:streamGenerateContent?alt=sse",
@@ -2210,7 +2210,9 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 raw_content=json.dumps({"response": {"usageMetadata": {"promptTokenCount": 33000, "cachedContentTokenCount": 0}}}).encode("utf-8"),
                 metadata=req5.metadata,
             )
-            self.assertEqual(res5.usage_entry["cache_drop_reason"], "auth_changed")
+            self.assertEqual(res5.usage_entry["cache_drop_reason"], "upstream_eviction")
+            self.assertTrue(res5.usage_entry["wire_identical"])
+            self.assertTrue(res5.usage_entry["auth_changed"])
 
             # Warm baseline, then genuine wire-identical drop -> upstream_eviction + wire_identical=True
             addon.process_response(
@@ -2240,9 +2242,84 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 metadata=req6.metadata,
             )
             self.assertEqual(res6.usage_entry["cache_drop_reason"], "upstream_eviction")
+            self.assertTrue(res6.usage_entry["wire_identical"])
+            self.assertFalse(res6.usage_entry["auth_changed"])
             dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
             self.assertIn("reason=upstream_eviction", dbg)
-            self.assertIn("wire_identical=True", dbg)
+            self.assertIn("wire_identical=True auth_changed=True", dbg)
+            self.assertIn("wire_identical=True auth_changed=False", dbg)
+
+    def test_cache_drop_auth_is_companion_factor_all_three_combos(self) -> None:
+        import asyncio
+        from pathlib import Path
+        import tempfile
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        def _req_body(contents: list[dict[str, object]]) -> str:
+            return json.dumps({
+                "model": "gemini-4-hydrogen",
+                "project": "p1",
+                "request": {"contents": contents},
+            })
+
+        def _resp_bytes(pt: int, ct: int) -> bytes:
+            return json.dumps({"response": {"usageMetadata": {"promptTokenCount": pt, "cachedContentTokenCount": ct}}}).encode("utf-8")
+
+        base_msgs = [
+            {"role": "user", "parts": [{"text": "prefix msg 0"}]},
+            {"role": "model", "parts": [{"text": "reply 0"}]},
+            {"role": "user", "parts": [{"text": "follow up 1"}]},
+            {"role": "model", "parts": [{"text": "reply 1"}]},
+        ]
+        hdr_a = {"authorization": "Bearer tok-A", "x-goog-user-project": "proj-1"}
+        hdr_b = {"authorization": "Bearer tok-B", "x-goog-user-project": "proj-1"}
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            mitm_dir = Path(tmp_str)
+            addon = MitmPipeline(mitm_dir=mitm_dir)
+
+            # Establish warm baseline under hdr_a
+            msgs = list(base_msgs) + [{"role": "user", "parts": [{"text": "turn 2"}]}]
+            r0 = asyncio.run(addon.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdr_a, raw_text=_req_body(msgs)))
+            addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(40000, 35000), metadata=r0.metadata)
+
+            # 1) wire identical + auth changed -> upstream_eviction, wire_identical=True, auth_changed=True
+            msgs1 = list(msgs) + [{"role": "model", "parts": [{"text": "r2"}]}, {"role": "user", "parts": [{"text": "turn 3"}]}]
+            r1 = asyncio.run(addon.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdr_b, raw_text=_req_body(msgs1)))
+            res1 = addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(41000, 0), metadata=r1.metadata)
+            self.assertEqual(res1.usage_entry["cache_drop_reason"], "upstream_eviction")
+            self.assertTrue(res1.usage_entry["wire_identical"])
+            self.assertTrue(res1.usage_entry["auth_changed"])
+
+            # Re-warm baseline under hdr_b
+            addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(41000, 36000), metadata=r1.metadata)
+
+            # 2) wire changed + auth changed -> msg[2]_changed, wire_identical=False, auth_changed=True
+            # Keep msg[0] identical so FrostByte maps to the same session key.
+            msgs2 = list(msgs1[:2]) + [{"role": "user", "parts": [{"text": "FOLLOW UP MUTATED"}]}] + list(msgs1[3:]) + [{"role": "model", "parts": [{"text": "r3"}]}, {"role": "user", "parts": [{"text": "turn 4"}]}]
+            r2 = asyncio.run(addon.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdr_a, raw_text=_req_body(msgs2)))
+            res2 = addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(42000, 0), metadata=r2.metadata)
+            self.assertEqual(res2.usage_entry["cache_drop_reason"], "msg[2]_changed")
+            self.assertFalse(res2.usage_entry["wire_identical"])
+            self.assertTrue(res2.usage_entry["auth_changed"])
+
+            # Re-warm baseline under hdr_a
+            addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(42000, 37000), metadata=r2.metadata)
+
+            # 3) wire identical + auth same -> upstream_eviction, wire_identical=True, auth_changed=False
+            msgs3 = list(msgs2) + [{"role": "model", "parts": [{"text": "r4"}]}, {"role": "user", "parts": [{"text": "turn 5"}]}]
+            r3 = asyncio.run(addon.process_request(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", headers=hdr_a, raw_text=_req_body(msgs3)))
+            res3 = addon.process_response(host="daily-cloudcode-pa.googleapis.com", path="/v1internal:streamGenerateContent?alt=sse", status_code=200, headers={"content-type": "application/json"}, raw_content=_resp_bytes(43000, 0), metadata=r3.metadata)
+            self.assertEqual(res3.usage_entry["cache_drop_reason"], "upstream_eviction")
+            self.assertTrue(res3.usage_entry["wire_identical"])
+            self.assertFalse(res3.usage_entry["auth_changed"])
+
+            dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8")
+            self.assertIn("reason=upstream_eviction", dbg)
+            self.assertIn("reason=msg[2]_changed", dbg)
+            self.assertIn("wire_identical=True auth_changed=True", dbg)
+            self.assertIn("wire_identical=False auth_changed=True", dbg)
+            self.assertIn("wire_identical=True auth_changed=False", dbg)
 
     def test_cache_drop_ignores_volatile_envelope_metadata(self) -> None:
         import asyncio
