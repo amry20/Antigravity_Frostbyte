@@ -2434,6 +2434,28 @@
         </table>
       </div>
     </article>
+
+    <article id="panel-cache-resilience" class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Daya Tahan Cache &amp; Audit Titik Impas</h2>
+          <span id="cache-resilience-meta" class="panel-meta">metadata usage.jsonl saja</span>
+        </div>
+      </div>
+      <p id="cache-resilience-note" class="panel-meta" style="margin:0 0 8px 0;">Memuat metadata usage.jsonl (tanpa nilai kredensial)…</p>
+      <div class="table-wrap" style="margin-bottom:12px;">
+        <table>
+          <thead><tr><th>Tanggal (UTC)</th><th>Total Drops</th><th>Total Uncached</th><th>auth_changed (pendamping)</th><th>Rincian per Label</th></tr></thead>
+          <tbody id="tbl-cache-drops-day"></tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Model</th><th>Bucket Jeda (s)</th><th>n</th><th>Drop</th><th>P(drop)</th><th>Avg Prompt</th><th>Avg Unc Drop</th><th>Avg Unc Hit</th><th>Hemat/call (r=0.40)</th></tr></thead>
+          <tbody id="tbl-cache-survival"></tbody>
+        </table>
+      </div>
+    </article>
   </section>
 </main>
 
@@ -2618,6 +2640,48 @@ async function refreshQuotaNow() {
   }
 }
 
+let _lastCacheResilienceFetch = 0;
+async function refreshCacheResilience(force) {
+  const now = Date.now();
+  if (!force && now - _lastCacheResilienceFetch < 15000) return;
+  _lastCacheResilienceFetch = now;
+  const metaEl = document.getElementById('cache-resilience-meta');
+  const noteEl = document.getElementById('cache-resilience-note');
+  const dayBody = document.getElementById('tbl-cache-drops-day');
+  const survBody = document.getElementById('tbl-cache-survival');
+  if (!dayBody || !survBody) return;
+  try {
+    const res = await fetch('/api/cache-resilience?days=14', { cache: 'no-store' });
+    if (!res.ok) return;
+    const rep = await res.json();
+    if (metaEl) metaEl.textContent = (rep.total_events || 0).toLocaleString() + ' events (≥50K)';
+    if (noteEl && rep.note) noteEl.textContent = rep.note;
+    const days = Array.isArray(rep.drops_by_day) ? rep.drops_by_day : [];
+    dayBody.innerHTML = days.length ? days.map(d => {
+      const labels = d.by_label ? Object.entries(d.by_label).map(([k, v]) =>
+        esc(k) + ': ' + v.count + ' (' + (v.uncached_tokens || 0).toLocaleString() + ')'
+      ).join(' · ') : '-';
+      return '<tr><td>' + esc(d.day) + '</td><td>' + (d.total_drops || 0) + '</td><td>'
+        + (d.total_uncached || 0).toLocaleString() + '</td><td>' + (d.auth_changed_companion || 0)
+        + '</td><td>' + labels + '</td></tr>';
+    }).join('') : '<tr><td colspan="5">Belum ada drop tercatat.</td></tr>';
+    const surv = rep.survival_by_model_bucket || {};
+    const rows = [];
+    Object.keys(surv).sort().forEach(model => {
+      (surv[model] || []).forEach(r => {
+        const be = Number(r.breakeven_r40_per_call || 0);
+        const cls = be > 0 ? 'color:#4ade80' : (be < 0 ? 'color:#f87171' : '');
+        rows.push('<tr><td>' + esc(model) + '</td><td>' + esc(r.bucket) + '</td><td>' + r.n
+          + '</td><td>' + r.drops + '</td><td>' + r.drop_rate_pct + '%</td><td>'
+          + (r.avg_prompt || 0).toLocaleString() + '</td><td>' + (r.avg_uncached_drop || 0).toLocaleString()
+          + '</td><td>' + (r.avg_uncached_hit || 0).toLocaleString() + '</td><td style="' + cls + '">'
+          + (be > 0 ? '+' : '') + be.toLocaleString() + '</td></tr>');
+      });
+    });
+    survBody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="9">Belum ada data bucket.</td></tr>';
+  } catch (_) {}
+}
+
 async function refreshNow() {
   const ico = document.getElementById('ico-refresh');
   const statusEl = document.getElementById('last-updated');
@@ -2635,6 +2699,7 @@ async function refreshNow() {
       showBanner('Dashboard render error: ' + (renderErr && renderErr.message ? renderErr.message : String(renderErr)), true);
       return;
     }
+    refreshCacheResilience(false);
     statusEl.className = 'status-text';
     statusEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
   } catch (e) {

@@ -1013,6 +1013,200 @@ def collect_metrics(
     }
 
 
+_CACHE_RESILIENCE_BUCKETS: tuple[tuple[str, float, float], ...] = (
+    ("<90", 0.0, 90.0),
+    ("90-120", 90.0, 120.0),
+    ("120-150", 120.0, 150.0),
+    ("150-180", 150.0, 180.0),
+    ("180-210", 180.0, 210.0),
+    ("210-240", 210.0, 240.0),
+    ("240-270", 240.0, 270.0),
+    ("270-300", 270.0, 300.0),
+    (">300", 300.0, 1e9),
+)
+_CACHE_RESILIENCE_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+
+def _bucket_for_idle_sec(gap_sec: float) -> str:
+    for name, lo, hi in _CACHE_RESILIENCE_BUCKETS:
+        if lo <= gap_sec < hi:
+            return name
+    return ">300"
+
+
+def _parse_usage_ts(raw_ts: Any) -> float | None:
+    if isinstance(raw_ts, (int, float)):
+        return float(raw_ts)
+    if isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def build_cache_resilience_report(
+    usage_path: Path,
+    *,
+    max_days: int = 14,
+    compaction_ratio: float = 0.40,
+) -> dict[str, Any]:
+    """Compute cache drop cost by label/day and survival per model/idle bucket.
+
+    Reads metadata fields from ``usage.jsonl`` only (never auth/header/token
+    values). Per-model groupings may be confounded with calendar period or
+    upstream server policy and do not imply model causation.
+    """
+    eff_days = max(1, min(90, int(max_days)))
+    eff_r = max(0.05, min(0.95, float(compaction_ratio)))
+    note = (
+        "Metadata usage.jsonl saja (tanpa nilai kredensial). "
+        "Perbedaan antar model dapat berimpit dengan periode waktu atau kebijakan server upstream."
+    )
+    empty = {
+        "ok": True,
+        "days": eff_days,
+        "compaction_ratio": eff_r,
+        "total_events": 0,
+        "drops_by_day": [],
+        "survival_by_model_bucket": {},
+        "note": note,
+    }
+    if not usage_path.is_file():
+        return empty
+    try:
+        st = usage_path.stat()
+        cache_key = str(usage_path)
+        sig = (st.st_mtime_ns, st.st_size, eff_days)
+        cached = _CACHE_RESILIENCE_CACHE.get(cache_key)
+        if cached and cached[0] == sig and abs(float(cached[1].get("compaction_ratio", -1.0)) - eff_r) < 1e-9:
+            return cached[1]
+    except OSError:
+        return empty
+
+    from collections import defaultdict
+
+    by_session: dict[str, list[tuple[float, int, int, str, str, bool]]] = defaultdict(list)
+    try:
+        with usage_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("status_code") != 200 or ev.get("is_helper") or ev.get("is_checkpoint"):
+                    continue
+                sid = str(ev.get("session_id") or "").strip()
+                ts = _parse_usage_ts(ev.get("ts"))
+                if not sid or ts is None:
+                    continue
+                pt = int(ev.get("prompt_tokens") or 0)
+                ct = int(ev.get("cached_tokens") or 0)
+                model = str(ev.get("model") or "unknown").strip() or "unknown"
+                reason = str(ev.get("cache_drop_reason") or "").strip()
+                auth_chg = bool(ev.get("auth_changed"))
+                by_session[sid].append((ts, pt, ct, model, reason, auth_chg))
+    except OSError:
+        return empty
+
+    day_map: dict[str, dict[str, Any]] = {}
+    model_bucket: dict[str, dict[str, dict[str, float]]] = defaultdict(
+        lambda: defaultdict(lambda: {"n": 0.0, "drops": 0.0, "pt_sum": 0.0, "unc_drop_sum": 0.0, "unc_hit_sum": 0.0})
+    )
+    total_events = 0
+
+    for items in by_session.values():
+        items.sort(key=lambda x: x[0])
+        for idx in range(1, len(items)):
+            pts, ppt, pct, pmodel, _, _ = items[idx - 1]
+            ts, pt, ct, model, reason, auth_chg = items[idx]
+            gap = ts - pts
+            if gap < 0.0 or gap > 21600.0 or ppt < 50_000 or pct < 10_000 or model != pmodel:
+                continue
+            total_events += 1
+            is_drop = (ct == 0) or (ct < int(pct * 0.7))
+            unc = max(0, pt - ct)
+            bname = _bucket_for_idle_sec(gap)
+            rec = model_bucket[model][bname]
+            rec["n"] += 1.0
+            rec["pt_sum"] += float(pt)
+            if is_drop:
+                rec["drops"] += 1.0
+                rec["unc_drop_sum"] += float(unc)
+                day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                d_entry = day_map.setdefault(
+                    day,
+                    {"day": day, "total_drops": 0, "total_uncached": 0, "auth_changed_companion": 0, "by_label": {}},
+                )
+                label = reason or ("ttl_idle_ge_180s" if gap >= 180.0 else "unlabeled")
+                lbl_rec = d_entry["by_label"].setdefault(label, {"count": 0, "uncached_tokens": 0})
+                lbl_rec["count"] += 1
+                lbl_rec["uncached_tokens"] += unc
+                d_entry["total_drops"] += 1
+                d_entry["total_uncached"] += unc
+                if auth_chg and label != "auth_changed":
+                    d_entry["auth_changed_companion"] += 1
+            else:
+                rec["unc_hit_sum"] += float(unc)
+
+    drops_by_day = [day_map[d] for d in sorted(day_map.keys(), reverse=True)[:eff_days]]
+    survival: dict[str, list[dict[str, Any]]] = {}
+    for model in sorted(model_bucket.keys()):
+        rows: list[dict[str, Any]] = []
+        for bname, _, _ in _CACHE_RESILIENCE_BUCKETS:
+            rec = model_bucket[model].get(bname)
+            if not rec or rec["n"] <= 0:
+                continue
+            n = int(rec["n"])
+            drops = int(rec["drops"])
+            hits = n - drops
+            pd = drops / n
+            ps = 1.0 - pd
+            avg_pt = rec["pt_sum"] / n
+            avg_unc_drop = (rec["unc_drop_sum"] / drops) if drops > 0 else avg_pt
+            avg_unc_hit = (rec["unc_hit_sum"] / hits) if hits > 0 else 0.0
+            breakeven = pd * (avg_unc_drop * eff_r) - ps * max(0.0, avg_pt * (1.0 - eff_r) - avg_unc_hit)
+            rows.append(
+                {
+                    "bucket": bname,
+                    "n": n,
+                    "drops": drops,
+                    "drop_rate_pct": round(pd * 100.0, 1),
+                    "hit_rate_pct": round(ps * 100.0, 1),
+                    "avg_prompt": int(round(avg_pt)),
+                    "avg_uncached_drop": int(round(avg_unc_drop)) if drops > 0 else 0,
+                    "avg_uncached_hit": int(round(avg_unc_hit)) if hits > 0 else 0,
+                    "breakeven_r40_per_call": int(round(breakeven)),
+                }
+            )
+        if rows:
+            survival[model] = rows
+
+    result = {
+        "ok": True,
+        "days": eff_days,
+        "compaction_ratio": eff_r,
+        "total_events": total_events,
+        "drops_by_day": drops_by_day,
+        "survival_by_model_bucket": survival,
+        "note": note,
+    }
+    _CACHE_RESILIENCE_CACHE[cache_key] = (sig, result)
+    return result
+
+
 def render_dashboard_html() -> str:
     """Return the dashboard HTML page from ``static/dashboard.html``."""
     return _DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
@@ -1520,6 +1714,21 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 cdir = _collab_base_dir(config)
                 rep = budget_report.build_budget_report(base_dir=cdir, limit=20)
                 self._send_json(HTTPStatus.OK, {"ok": True, **rep})
+                return
+            if path == "/api/cache-resilience":
+                days = 14
+                if "?" in self.path:
+                    from urllib.parse import parse_qs
+
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    raw_days = (qs.get("days") or [""])[0].strip()
+                    if raw_days:
+                        try:
+                            days = int(raw_days)
+                        except ValueError:
+                            days = 14
+                rep = build_cache_resilience_report(m_dir / "usage.jsonl", max_days=days)
+                self._send_json(HTTPStatus.OK, rep)
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 

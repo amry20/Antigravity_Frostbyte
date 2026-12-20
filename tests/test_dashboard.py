@@ -1471,6 +1471,69 @@ class TestDashboard(unittest.TestCase):
             self.assertIn("upstream_replica_drift", html)
             self.assertIn("replica_drift_drops", html)
 
+    def test_cache_resilience_report_and_http_endpoint(self) -> None:
+        from frostbyte.dashboard import build_cache_resilience_report, render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp)
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                # Session 1 (gemini-4-helium): warm -> 135s drop with companion auth_changed -> warm -> 210s TTL drop
+                {"ts": "2026-12-20T10:00:00Z", "status_code": 200, "model": "gemini-4-helium", "session_id": "s1", "prompt_tokens": 80_000, "cached_tokens": 75_000, "authorization": "Bearer SECRET_SHOULD_NOT_LEAK"},
+                {"ts": "2026-12-20T10:02:15Z", "status_code": 200, "model": "gemini-4-helium", "session_id": "s1", "prompt_tokens": 82_000, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction", "auth_changed": True, "wire_identical": True},
+                {"ts": "2026-12-20T10:02:30Z", "status_code": 200, "model": "gemini-4-helium", "session_id": "s1", "prompt_tokens": 83_000, "cached_tokens": 80_000},
+                {"ts": "2026-12-20T10:06:00Z", "status_code": 200, "model": "gemini-4-helium", "session_id": "s1", "prompt_tokens": 85_000, "cached_tokens": 0},
+                # Session 2 (gemini-4-hydrogen): warm -> 190s hit (survival)
+                {"ts": "2026-12-18T08:00:00Z", "status_code": 200, "model": "gemini-4-hydrogen", "session_id": "s2", "prompt_tokens": 100_000, "cached_tokens": 95_000},
+                {"ts": "2026-12-18T08:03:10Z", "status_code": 200, "model": "gemini-4-hydrogen", "session_id": "s2", "prompt_tokens": 102_000, "cached_tokens": 99_000},
+            ]
+            usage_path = mitm_dir / "usage.jsonl"
+            usage_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            rep = build_cache_resilience_report(usage_path, max_days=7)
+            raw_json = json.dumps(rep)
+            self.assertNotIn("SECRET_SHOULD_NOT_LEAK", raw_json)
+            self.assertEqual(rep["total_events"], 3)
+            self.assertEqual(len(rep["drops_by_day"]), 1)
+            day = rep["drops_by_day"][0]
+            self.assertEqual(day["day"], "2026-12-20")
+            self.assertEqual(day["total_drops"], 2)
+            self.assertEqual(day["total_uncached"], 167_000)
+            self.assertEqual(day["auth_changed_companion"], 1)
+            self.assertEqual(day["by_label"]["upstream_eviction"]["count"], 1)
+            self.assertEqual(day["by_label"]["ttl_idle_ge_180s"]["count"], 1)
+
+            surv = rep["survival_by_model_bucket"]
+            self.assertIn("gemini-4-helium", surv)
+            self.assertIn("gemini-4-hydrogen", surv)
+            h_210 = next(r for r in surv["gemini-4-helium"] if r["bucket"] == "210-240")
+            self.assertEqual(h_210["drop_rate_pct"], 100.0)
+            self.assertGreater(h_210["breakeven_r40_per_call"], 0)
+            hy_180 = next(r for r in surv["gemini-4-hydrogen"] if r["bucket"] == "180-210")
+            self.assertEqual(hy_180["hit_rate_pct"], 100.0)
+            self.assertLess(hy_180["breakeven_r40_per_call"], 0)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, mitm_dir=mitm_dir, mitm_port=59999))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/cache-resilience?days=7", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    api_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(api_data["ok"])
+                self.assertEqual(api_data["total_events"], 3)
+                self.assertNotIn("SECRET_SHOULD_NOT_LEAK", json.dumps(api_data))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            html = render_dashboard_html()
+            self.assertIn("panel-cache-resilience", html)
+            self.assertIn("/api/cache-resilience", html)
+
 
 if __name__ == "__main__":
     unittest.main()
