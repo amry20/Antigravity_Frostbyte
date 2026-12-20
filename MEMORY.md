@@ -1,6 +1,6 @@
 # AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-20. Status: aktif & teruji (`python -m pytest -q`, terakhir **998 passed**).
+Diperbarui: 2026-12-20. Status: aktif & teruji (`python -m pytest -q`, terakhir **1019 passed**).
 
 ## Tujuan & Prinsip Inti
 - Penerus `rtk` sebagai hook `PreToolUse` / `PreInvocation` / `PostInvocation` + MITM proxy + MCP server (`frostbyte mcp`) untuk menjaga context tetap tipis tanpa memangkas rules.
@@ -23,10 +23,12 @@ Diperbarui: 2026-12-20. Status: aktif & teruji (`python -m pytest -q`, terakhir 
 - **Bridge Gemini web** (`D:\gemini-web-bridge-cli`, di luar project) dan **API eksternal OpenAI-compatible** hanya opt-in eksplisit (`FROSTBYTE_SYNTH_BACKEND=bridge|api`), terbukti tidak layak default: bridge 14/17 panggilan gagal `bridge_http_409` composer_dirty; API sintesis teruji B 15.70 vs A 20.75. Jangan panggil API bariska tanpa instruksi Bokir (peringatan rate-limit 1 dari 5 sudah diterima). Jangan pakai bridge saat Bokir memakai Gemini web bersamaan (kontaminasi sesi terbukti).
 
 ## Angka Terakhir (2026-12-20)
-- Suite: **998 passed**.
+- Suite: **1019 passed** (`115.10s`, commit `a2e8124`, plugin lokal ter-sync via `install-plugin --no-mcp`).
 - Benchmark native: kolaborasi B kalah tiga run berturut-turut dari arm C (plan + verifier berevidence): v14 C **22.05** vs B **17.75**, v15 C **21.65** vs B **17.60**, v16 C **23.60** vs B **17.45** vs A **20.65** (C-A +2.95). v13 B menang hanya karena instruksi rubrik B-only yang tidak adil. Konfirmasi adopsi v17 (arm D = builder produksi): D **22.79** vs A **19.84** vs C **19.74** vs B **16.74**, wins D4/C2/B1/disagreement3, valid 10/10, sitasi D bersih.
-- Biaya jujur: total prompt plan+verifier ~**2.08x** prompt A tunggal di benchmark (C lama 2.07x); angka ~1.08x adalah biaya **inkremental verifier saja** terhadap prompt plan. Di produksi plan adalah turn executor yang sudah berjalan, jadi tambahan nyata adalah panggilan verifier flash itu. Jangan klaim total 1.09x.
-- Deadlock gate aktor pensiun diperbaiki (`5c8d9e1`, `fb416b5`): keadaan konsensus apa pun tidak memblokir tool; commit lolos bila accept terisi tanpa keberatan eksplisit; lock basi kedaluwarsa; Helper Finish Gate mati di Quality Mode. Sisa belum terbukti live: accept sesi tanpa plan (`plan_approved` kosong).
+- Benchmark v22 (`reports/bench_native_v22.jsonl`, `n=10`): `D/A` **1.975x** (`110,954 / 56,192` chars; `D-plan` 56,192 + `D` 54,762), `valid_rate 1.0`, `disagreement 5 / C 4 / D 1`, checklist mean A `1.6` / B `1.9` / C `1.7` / D `1.9` (D rates: file `0.8`, symbol `0.5`, verify `0.6`), sitasi `verify_citations` lokal `invalid 0` (A `16/0`, B `114/0`, C `23/0`, D `76/0`). Flag `--heur-evidence` di `scripts/bench_quality_live.py:889` masih opt-in.
+- Cache hit live (`mitm/usage.jsonl`): sesi uji `43/44` (`97.7%`, `92.2%` tok), 400 call terakhir `374/400` (`93.5%`, `89.1%` tok).
+- Biaya jujur: total prompt plan+verifier ~**1.975x** (v22) s/d ~**2.08x** (v17) prompt A tunggal di benchmark. Di produksi plan adalah turn executor yang sudah berjalan, jadi tambahan nyata adalah panggilan verifier flash itu. Jangan klaim total 1.09x.
+- Deadlock & gate architecture-aware (`5c8d9e1`, `fb416b5`, `2ad574a`, `46d6e18`, `979a0dc`, `a2e8124`): konsensus tidak memblokir tool; sign-off basi lapsed sesudah accept PASS; circuit breaker hanya loop identik; `waiting_main` brief, wording `Collab Gate`, dan peringatan `[FrostByte Gate Violation]` PostInvocation kini hanya aktif pada opt-in `FROSTBYTE_ARCHITECTURE=collaboration` (`a2e8124`); `frostbyte accept` sesi tanpa plan terverifikasi PASS (`plan_approved: no_plan_or_verifier_architecture`). Sisa kecil: trigger `expansion` (`hook.py:3288,4084`) masih aktif pada mode `verifier`.
 - Laporan: `reports/round10_no_relay_flash.md`, `reports/bench_native_final_report.md`, `reports/bench_native_v2_report.md`, `reports/bench_native_v3_report.md`, `reports/bench_native_perfect_report.md`, `reports/bench_bridge_v9_report.md`, `reports/bench_api_v10_report.md`, `reports/round11_remove_web_relay.md`.
 
 ## Catatan Operasional & Risiko
