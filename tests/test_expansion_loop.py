@@ -170,6 +170,58 @@ class PostCommitExpansionTests(unittest.TestCase):
         with patch.dict(os.environ, {"FROSTBYTE_EXPANSION_ENABLED": "0"}):
             self.assertEqual(cb.expansion_mode(), "off")
 
+    def test_runner_auto_records_main_commit_and_arms_from_idle(self) -> None:
+        import os
+        from unittest.mock import patch
+        from frostbyte import runner
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"FROSTBYTE_COLLAB_DIR": td}, clear=False
+        ):
+            os.environ.pop("FROSTBYTE_EXPANSION_MODE", None)
+            os.environ.pop("FROSTBYTE_EXPANSION_ENABLED", None)
+            sid = "fresh-idle-e2e"
+            cb.update_blackboard(
+                sid,
+                {
+                    "goal_summary": "small main task",
+                    "modified_files": ["src/frostbyte/runner.py"],
+                    "accept_report": {"accepted": True},
+                    "expansion_state": "idle",
+                },
+            )
+            # Quoted / failing / dry-run must NOT record commit or arm
+            runner._record_main_commit_if_succeeded(sid, 'echo "git commit -m x"', 0, "[master deadbee] msg\n")
+            runner._record_main_commit_if_succeeded(sid, 'git commit -m x', 1, "[master deadbee] msg\n")
+            runner._record_main_commit_if_succeeded(sid, 'git commit --dry-run -m x', 0, "[master deadbee] msg\n")
+            b0 = cb.load_blackboard(sid)
+            self.assertFalse(b0.get("main_task_committed"))
+            self.assertFalse(b0.get("expansion_due"))
+
+            # Real successful git commit -> auto-records SHA and arms from idle
+            runner._record_main_commit_if_succeeded(
+                sid,
+                'git commit -m "feat: main task"',
+                0,
+                "[master abc1234] feat: main task\n 1 file changed, 2 insertions(+)\n",
+            )
+            b1 = cb.load_blackboard(sid)
+            self.assertTrue(b1.get("main_task_committed"))
+            self.assertEqual(b1.get("main_commit_sha"), "abc1234")
+            self.assertTrue(b1.get("expansion_due"))
+            self.assertEqual(b1.get("expansion_state"), "armed")
+
+            # Subsequent commit during expansion run must NOT overwrite main_commit_sha
+            cb.update_blackboard(sid, {"expansion_run_active": True})
+            runner._record_main_commit_if_succeeded(
+                sid,
+                'git commit -m "feat: expansion"',
+                0,
+                "[master def5678] feat: expansion\n 1 file changed, 1 insertion(+)\n",
+            )
+            b2 = cb.load_blackboard(sid)
+            self.assertEqual(b2.get("main_commit_sha"), "abc1234")
+
 
 class ProposalFilterTests(unittest.TestCase):
     def _board(self, cdir: Path, sid: str) -> None:

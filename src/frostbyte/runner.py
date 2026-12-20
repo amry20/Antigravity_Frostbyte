@@ -92,6 +92,40 @@ def _extract_error_excerpt(exit_code: int, raw_output: str) -> str:
     return "\n".join(picked)[-550:]
 
 
+_GIT_COMMIT_SEG_RE = re.compile(
+    r"^\s*git(?:\s+(?:--?\S+|\S+))*\s+commit\b",
+    re.IGNORECASE,
+)
+_COMMIT_SHA_RE = re.compile(r"\[[^\]]+\s+([0-9a-f]{7,40})\]\s", re.IGNORECASE)
+
+
+def _record_main_commit_if_succeeded(
+    session_id: str | None,
+    cmd: str,
+    exit_code: int,
+    raw_output: str,
+) -> None:
+    sid = str(session_id or "").strip()
+    if not sid or sid == "default" or int(exit_code) != 0:
+        return
+    txt = str(cmd or "")
+    if "git" not in txt.lower() or "commit" not in txt.lower():
+        return
+    if not any(_GIT_COMMIT_SEG_RE.match(seg) for seg in re.split(r"(?:&&|\|\||[;\n|])", txt)):
+        return
+    if re.search(r"(?:^|\s)--dry-run(?:\s|$)", txt):
+        return
+    m = _COMMIT_SHA_RE.search(str(raw_output or ""))
+    sha = m.group(1) if m else ""
+    try:
+        from . import collab_blackboard
+
+        collab_blackboard.record_main_commit(sid, sha)
+        collab_blackboard.maybe_arm_expansion(sid)
+    except Exception:
+        pass
+
+
 def _record_verified_test_evidence(session_id: str | None, cmd: str, exit_code: int, raw_output: str) -> None:
     sid = str(session_id or "").strip()
     if not sid or not _TEST_RUNNER_CMD_RE.search(cmd or ""):
@@ -180,6 +214,7 @@ def run_wrapped_command(
             cmd, cwd=effective_cwd, shell_mode=shell_mode
         )
         _record_verified_test_evidence(session_id, cmd, exit_code, raw_output)
+        _record_main_commit_if_succeeded(session_id, cmd, exit_code, raw_output)
         raw_bytes = len(raw_output.encode("utf-8"))
         SavingsLedger(config.ledger_path).record(
             cmd=cmd,
@@ -215,6 +250,7 @@ def run_wrapped_command(
         cmd, cwd=effective_cwd, shell_mode=shell_mode
     )
     _record_verified_test_evidence(session_id, cmd, exit_code, raw_output)
+    _record_main_commit_if_succeeded(session_id, cmd, exit_code, raw_output)
     effective_max_bytes = (
         max(config.max_bytes, 6144) if _LISTING_CMD_RE.match(cmd) else config.max_bytes
     )
