@@ -541,13 +541,20 @@ def merge_quota_state(
     models_dt = _parse_rfc3339(str(state.get("models_updated_at") or ""))
     models_is_newer = models_dt is not None and (groups_dt is None or models_dt > groups_dt)
 
+    # retrieveUserQuotaSummary groups are authoritative for the 5h/1w
+    # meters. fetchAvailableModels quotaInfo is per-model and partial
+    # (e.g. only Claude models carry a 5h bucket while Gemini models
+    # carry only the weekly one), so preferring models merely because
+    # they were captured later made the 5h meter flip between the
+    # Gemini group value and the Claude 100% value. Models are only a
+    # fallback when no group bucket exists for the window.
     g_5h = [b for b in group_buckets if b.get("window") == "5h"]
     m_5h = [b for b in model_buckets if b.get("window") == "5h"]
-    b_5h = m_5h if (models_is_newer and m_5h) else (g_5h or m_5h)
+    b_5h = g_5h or m_5h
 
     g_1w = [b for b in group_buckets if b.get("window") == "1w"]
     m_1w = [b for b in model_buckets if b.get("window") == "1w"]
-    b_1w = m_1w if (models_is_newer and m_1w) else (g_1w or m_1w)
+    b_1w = g_1w or m_1w
 
     state["five_hour"] = _summarize_window_meter(b_5h, default_label="5-Hour Tier")
     state["one_week"] = _summarize_window_meter(b_1w, default_label="1-Week Tier")
