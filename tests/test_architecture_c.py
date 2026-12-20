@@ -68,9 +68,23 @@ def test_plan_and_verifier_builders_match_arm_c_caps():
     assert debate_engine.DECISION_CONTRACT in plan_prompt
     verify = debate_engine.build_verifier_prompt(goal, ev, plan)
     assert "P" * 3000 in verify and "P" * 3001 not in verify
-    assert "E" * 4000 in verify and "E" * 4001 not in verify
+    assert "E" * 3600 in verify and "E" * 3601 not in verify
     assert debate_engine.DECISION_CONTRACT in verify
     assert "CORRECTED final decision only" in verify
+
+
+def test_verifier_keeps_repo_map_dedupes_and_orders_matched_first():
+    ev = (
+        "Repo map:\nsrc/frostbyte/a.py\nsrc/frostbyte/b.py\n"
+        "\n--- src/frostbyte/a.py:10 ---\nalpha = 1\n"
+        "\n--- src/frostbyte/a.py:10 ---\nalpha = 1\n"
+        "\n--- src/frostbyte/b.py:20 ---\nbeta = 2\n"
+    )
+    verify = debate_engine.build_verifier_prompt("g", ev, "Fix src/frostbyte/b.py:20")
+    assert "Repo map:" in verify
+    assert debate_engine.DECISION_CONTRACT in verify
+    assert verify.count("--- src/frostbyte/a.py:10 ---") == 1
+    assert verify.index("--- src/frostbyte/b.py:20 ---") < verify.index("--- src/frostbyte/a.py:10 ---")
 
 
 def test_helper_still_not_signatory():

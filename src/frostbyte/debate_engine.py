@@ -103,20 +103,74 @@ def build_plan_prompt(goal: str, evidence: str) -> str:
     )
 
 
-def build_verifier_prompt(goal: str, evidence: str, plan: str) -> str:
-    """Architecture C step 2: evidence-backed verifier (arm C, v14-v16).
+_VERIFIER_EV_CAP = 3600
+_VERIFIER_CHUNK_SPLIT_RE = re.compile(r"(?=^--- |\n--- )")
+_VERIFIER_PY_PATH_RE = re.compile(r"[\w./\\-]+\.py\b")
 
-    Sees the plan (<=3000 chars) and the original evidence slices
-    (<=4000 chars), checks claims against them, and outputs the
-    corrected final decision only. It does not attack sound decisions
-    generally and does not add scope.
+
+def _compact_verifier_evidence(evidence: str, plan: str, *, max_chars: int = _VERIFIER_EV_CAP) -> str:
+    """Keep Repo map intact, byte-per-byte dedupe chunks, order matched-first."""
+    if not evidence or max_chars <= 0:
+        return ""
+    if "\n--- " not in evidence and not evidence.lstrip().startswith("--- "):
+        return evidence[:max_chars]
+    if evidence.lstrip().startswith("--- "):
+        repo_map = ""
+        chunk_region = evidence
+    else:
+        repo_map, rest = evidence.split("\n--- ", 1)
+        repo_map = repo_map.rstrip()
+        chunk_region = "--- " + rest
+    raw_chunks = [p.lstrip("\n") for p in _VERIFIER_CHUNK_SPLIT_RE.split(chunk_region) if p.lstrip().startswith("--- ")]
+    if not raw_chunks:
+        return evidence[:max_chars]
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for ch in raw_chunks:
+        if ch not in seen:
+            seen.add(ch)
+            cleaned = "\n".join(ln.rstrip() for ln in ch.splitlines())
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+            uniq.append(cleaned)
+    cited = {m.group(0).replace("\\", "/").lower() for m in _VERIFIER_PY_PATH_RE.finditer(plan or "")}
+    cited_names = {c.rsplit("/", 1)[-1] for c in cited}
+    matched, fallback = [], []
+    for ch in uniq:
+        header = ch.splitlines()[0].replace("\\", "/").lower()
+        if cited and (any(c in header for c in cited) or any(n in header for n in cited_names)):
+            matched.append(ch)
+        else:
+            fallback.append(ch)
+    parts: list[str] = []
+    used = 0
+    if repo_map:
+        parts.append(repo_map)
+        used = len(repo_map)
+    for ch in matched + fallback:
+        sep = "\n\n" if parts else ""
+        if used + len(sep) + len(ch) > max_chars:
+            if not parts:
+                return ch[:max_chars]
+            continue
+        parts.append(ch)
+        used += len(sep) + len(ch)
+    return "\n\n".join(parts)[:max_chars]
+
+
+def build_verifier_prompt(goal: str, evidence: str, plan: str) -> str:
+    """Architecture C step 2: evidence-backed verifier (DECISION_CONTRACT intact).
+
+    Keeps DECISION_CONTRACT verbatim (`path:line (never Symbol@L)`), trims
+    only preamble (-97 chars), deduplicates/orders evidence matched-first
+    with Repo map intact (<=3600 chars), and outputs the corrected final
+    decision only.
     """
+    ev = _compact_verifier_evidence(evidence, plan, max_chars=_VERIFIER_EV_CAP)
     return (
-        "You are a verifier. Check this plan against the evidence: wrong file:line, "
-        "unstated assumptions, missing risks, unrunnable verification. Then output the "
-        "CORRECTED final decision only (not a critique).\n"
+        "Verifier: check file:line, assumptions, risks, verify cmd vs Evidence. "
+        "Output CORRECTED final decision only.\n"
         + DECISION_CONTRACT
-        + f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nEvidence:\n{evidence[:4000]}\n"
+        + f"\nGoal: {goal}\n\nPlan:\n{plan[:3000]}\n\nEvidence:\n{ev}\n"
     )
 
 
