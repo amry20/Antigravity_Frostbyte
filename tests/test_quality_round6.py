@@ -1,4 +1,4 @@
-﻿"""Round 6 contract: blind pre-analysis, external verifier, role split, bench harness."""
+"""Round 6 contract: blind pre-analysis, external verifier, role split, bench harness."""
 
 import json
 import os
@@ -70,7 +70,10 @@ def test_qm_challenger_prompt_is_architect_adversary(qm):
         "debate_actor_stance": {"main": "propose"},
     }
     prompt = de._build_full_debate_prompt(board, "challenger")
-    assert "ARCHITECT + ADVERSARY" in prompt
+    assert "VERIFIER (Quality Mode)" in prompt
+    qm.setenv("FROSTBYTE_VERIFIER_CHALLENGER", "0")
+    legacy_prompt = de._build_full_debate_prompt(board, "challenger")
+    assert "ARCHITECT + ADVERSARY" in legacy_prompt
 
 
 def test_external_verifier_records_real_result(monkeypatch):

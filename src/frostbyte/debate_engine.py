@@ -842,21 +842,37 @@ def _build_full_debate_prompt(board: dict[str, Any], actor: str) -> str:
             isinstance(x, dict) and str(x.get("stance") or "") in ("propose", "revise") for x in log
         )
         if executor_owns_plan:
-            # Flow inversion: the executor authored the plan. The challenger is a
-            # BOUNDED CHALLENGER - it may object, ask for slices, or accept; it never
-            # rewrites the plan of record (its proposals are advisory suggestions).
-            _qm_prefix = (
-                "Challenger ARCHITECT + ADVERSARY (Quality Mode): find flaws a single model misses, never agree politely. "
-                if collab_blackboard.quality_mode()
-                else ""
+            # Flow inversion: the executor authored the plan. Default Quality Mode
+            # uses an evidence-based VERIFIER posture (rollback via
+            # FROSTBYTE_VERIFIER_CHALLENGER=0 to legacy aggressive adversary).
+            _verifier_env = os.environ.get("FROSTBYTE_VERIFIER_CHALLENGER")
+            _use_verifier = (
+                collab_blackboard.quality_mode()
+                if (_verifier_env is None or not _verifier_env.strip())
+                else _verifier_env.strip().lower() not in ("0", "false", "off", "no")
             )
-            challenger_role_line = (
-                _qm_prefix
-                + "Main IDE owns the plan & repo access. Raise concrete failures/assumptions/missing tests via "
-                "objections[] (with seen file:line evidence_ref + requested_change + falsifiable check; no replacement "
-                "proposed_changes), or emit stance='accept'. Unproven runtime claims stay open until executed or "
-                "accepted_risk. Groundless counter/reject is noise."
-            )
+            if _use_verifier:
+                challenger_role_line = (
+                    "Challenger VERIFIER (Quality Mode): verify claims against seen file:line evidence — "
+                    "flag wrong file:line, unstated assumptions, missing risks, or unrunnable verification via "
+                    "objections[] (with seen file:line evidence_ref + requested_change + falsifiable check; no "
+                    "replacement proposed_changes). Do not attack sound decisions generally or expand scope; emit "
+                    "stance='accept' when evidence supports the plan. Unproven runtime claims stay open until "
+                    "executed or accepted_risk."
+                )
+            else:
+                _qm_prefix = (
+                    "Challenger ARCHITECT + ADVERSARY (Quality Mode): find flaws a single model misses, never agree politely. "
+                    if collab_blackboard.quality_mode()
+                    else ""
+                )
+                challenger_role_line = (
+                    _qm_prefix
+                    + "Main IDE owns the plan & repo access. Raise concrete failures/assumptions/missing tests via "
+                    "objections[] (with seen file:line evidence_ref + requested_change + falsifiable check; no replacement "
+                    "proposed_changes), or emit stance='accept'. Unproven runtime claims stay open until executed or "
+                    "accepted_risk. Groundless counter/reject is noise."
+                )
         elif not has_proposal:
             # Role must not flip while the actor is still gathering context:
             # until a proposal EXISTS on the board this turn is PROPOSER work

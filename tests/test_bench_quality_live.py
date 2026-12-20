@@ -38,6 +38,7 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
         return "ok", len(prompt), True
 
     monkeypatch.setattr(bench, "call", fake_call)
+    monkeypatch.setenv("FROSTBYTE_BENCH_CHALLENGE", "1")
     assert bench._repo_map_only("--- bench.py:1 ---\nx = 1\n") == ""
     ev = "Repo map:\nbench.py\n" + "\n--- bench.py:1 ---\n" + ("x = 1\n" * 1500)
     st = bench.State(tmp_path / "state.json")
@@ -45,7 +46,7 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
     by_step = {c["step"]: c["prompt_chars"] for c in calls}
     assert by_step["B-blind"] < 500
     assert by_step["B-plan"] > len(ev)
-    assert by_step["B"] < 2300  # round 15: includes <=1200-char targeted Evidence slice
+    assert by_step["B"] < 3500  # round 16: full plan[:2500] + <=2400-char targeted Evidence slice
     blind_p = next(v for k, v in seen.items() if k.startswith("INDEPENDENT first read"))
     plan_p = next(v for k, v in seen.items() if k.startswith("You are the architect"))
     synth_p = next(v for k, v in seen.items() if k.startswith("You are the synthesizer"))
@@ -53,7 +54,38 @@ def test_arm_b_sends_raw_evidence_once(tmp_path, monkeypatch):
     assert "x = 1" in plan_p
     assert "Notes:" not in plan_p  # round 15: de-anchored from blind read
     assert "Evidence:" in synth_p
-    assert len(bench.relevant_evidence(ev, "bench.py", max_chars=1200)) <= 1200
+    assert len(bench.relevant_evidence(ev, "bench.py", max_chars=2400)) <= 2400
+
+
+def test_round16_default_skips_noisy_challenge_and_blind(tmp_path, monkeypatch):
+    monkeypatch.delenv("FROSTBYTE_BENCH_CHALLENGE", raising=False)
+    monkeypatch.delenv("FROSTBYTE_BENCH_BLIND", raising=False)
+    monkeypatch.setattr(bench, "call", lambda prompt, **kw: ("ok", len(prompt), True))
+    ev = "Repo map:\nbench.py\n\n--- bench.py:1 ---\nx = 1\n"
+    _, calls = bench.run_arms({"id": "t01", "goal": "g"}, ev, bench.State(tmp_path / "s.json"), 16000)
+    steps = [c["step"] for c in calls]
+    assert "B-blind-skipped" in steps
+    assert "B-challenge-skipped" in steps
+    assert "B-blind" not in steps
+    assert "B-challenge" not in steps
+
+
+def test_verifier_challenger_prompt_toggle(monkeypatch):
+    from frostbyte import debate_engine
+    monkeypatch.setenv("FROSTBYTE_QUALITY_MODE", "1")
+    monkeypatch.delenv("FROSTBYTE_VERIFIER_CHALLENGER", raising=False)
+    board = {
+        "goal_summary": "test goal",
+        "plan_author": "main",
+        "blind_analysis": {"summary": "done"},
+        "plan_debate_log": [{"round": 0, "role": "executor", "stance": "propose", "note": "plan"}],
+    }
+    p_ver = debate_engine._build_full_debate_prompt(board, "challenger")
+    assert "Challenger VERIFIER (Quality Mode)" in p_ver
+    assert "Do not attack sound decisions generally" in p_ver
+    monkeypatch.setenv("FROSTBYTE_VERIFIER_CHALLENGER", "0")
+    p_adv = debate_engine._build_full_debate_prompt(board, "challenger")
+    assert "Challenger ARCHITECT + ADVERSARY (Quality Mode)" in p_adv
 
 
 def test_judge_invalid_is_not_tie(tmp_path, monkeypatch):

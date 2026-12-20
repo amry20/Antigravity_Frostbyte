@@ -16,6 +16,7 @@ checkpoints in <out>.state.json make resume skip finished calls.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -241,17 +242,33 @@ def relevant_evidence(evidence, *texts, max_chars=1200):
     return "\n\n".join(out)[:max_chars]
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _synth_ev_chars() -> int:
+    raw = os.environ.get("FROSTBYTE_BENCH_SYNTH_EV_CHARS")
+    if raw is None or not raw.strip():
+        return 2400
+    try:
+        return max(400, min(6000, int(raw.strip())))
+    except ValueError:
+        return 2400
+
+
 def synthesis_prompt(goal, evidence, plan, challenge, anchors=""):
-    # Round 15: grounded verifier-editor. Same CONTRACT as A/C (apples-to-apples),
-    # with targeted Evidence slice so B-synth can verify and fix wrong root cause,
-    # files, or citations instead of blindly echoing a flawed plan.
+    # Round 16: grounded verifier-editor with full plan (<=2500 chars covers
+    # the 350-word CONTRACT) and compact cited code slices (no repo_map bloat).
     ev_block = f"\n\nEvidence:\n{evidence}" if evidence else ""
     return ("You are the synthesizer. Verify Plan and Review against Evidence: keep what "
             "holds, fix any wrong root cause, file, or citation disproved by Evidence or "
             "Review, and output ONE final decision only. "
             "Citation rule: keep valid `path:line`; NEVER invent a line number.\n"
             + CONTRACT +
-            f"\nGoal: {goal}\n\nPlan:\n{plan[:1500]}\n\nReview:\n{challenge[:600]}{ev_block}\n")
+            f"\nGoal: {goal}\n\nPlan:\n{plan[:2500]}\n\nReview:\n{challenge[:600]}{ev_block}\n")
 
 
 def judge_prompt(goal, outputs, ground_truth=""):
@@ -362,27 +379,36 @@ def run_arms(task, evidence, state, budget_chars):
     c, ok2 = step("C", verify_prompt(goal, ev, a), "fast", "low")
     arms["C"] = {"text": c, "ok": ok_a and ok2}
 
-    # Round 15: de-anchor B-plan from B-blind (blind sees repo map only and is
-    # reserved for post-plan disagreement checking). Give B-synth a compact
-    # targeted slice of evidence matching cited/challenged files.
-    blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium")
+    # Round 16: de-anchored B-plan -> evidence-based B-synth verifier.
+    # Noisy adversarial B-challenge is off by default (FROSTBYTE_BENCH_CHALLENGE=1
+    # to opt in); B-blind follows challenge unless FROSTBYTE_BENCH_BLIND overrides,
+    # keeping total B prompt cost <= 2.0x A while B-synth verifies full plan + slices.
+    use_challenge = _env_flag("FROSTBYTE_BENCH_CHALLENGE", False)
+    use_blind = _env_flag("FROSTBYTE_BENCH_BLIND", use_challenge)
+    if use_blind:
+        blind, ok1 = step("B-blind", blind_prompt(goal, _repo_map_only(ev)), "pro", "medium")
+    else:
+        blind, ok1 = "", True
+        calls.append({"step": "B-blind-skipped", "model": "-", "effort": "-",
+                      "prompt_chars": 0, "ok": True})
     plan, ok2 = step("B-plan", plan_prompt(goal, ev), "pro", "medium")
-    # Round 11/12: full challenge only on real disagreement. If blind and
-    # plan converge in substance, a short recorded note replaces the
-    # adversarial call; synthesis still runs. Trigger decision + reasons +
-    # signals are recorded in intermediates so the saving is auditable.
     plan, plan_gate = debate_engine.repair_citations(plan, ev, REPO)
-    trigger = blind_plan_disagreement(blind, plan, ev)
-    disagreement = bool(trigger["triggered"])
+    if use_challenge and blind:
+        trigger = blind_plan_disagreement(blind, plan, ev)
+        disagreement = bool(trigger["triggered"])
+    else:
+        trigger = {"triggered": False, "reasons": ["challenge_disabled"], "signals": {}}
+        disagreement = False
     if disagreement:
         chal, ok3 = step_escalated("B-challenge", challenge_prompt(goal, plan, ev))
     else:
-        chal, ok3 = ("Converged: no material disagreement. Polish only per CONTRACT "
-                     "(keep valid path:line; tighten DECISION/RISKS/VERIFY; strip any meta-language/@L).", True)
+        chal, ok3 = ("Check this plan against the Evidence: wrong file:line, unstated "
+                     "assumptions, missing risks, unrunnable verification. Do not attack "
+                     "sound decisions generally or add scope.", True)
         calls.append({"step": "B-challenge-skipped", "model": "-", "effort": "-",
                       "prompt_chars": 0, "ok": True})
     anchors = ", ".join(debate_engine.evidence_citations(ev))
-    synth_ev = relevant_evidence(ev, plan, chal, blind, max_chars=1200)
+    synth_ev = relevant_evidence(ev, plan, chal, blind, max_chars=_synth_ev_chars())
     synth, ok4 = step_escalated("B", synthesis_prompt(goal, synth_ev, plan, chal, anchors))
     synth, synth_gate = debate_engine.repair_citations(synth, ev, REPO)
     arms["B"] = {"text": synth, "ok": all([ok1, ok2, ok3, ok4]),
