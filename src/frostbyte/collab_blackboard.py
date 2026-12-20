@@ -920,6 +920,34 @@ def compute_plan_consensus(board: dict[str, Any]) -> str:
     return "none"
 
 
+def has_plan(board: dict[str, Any]) -> bool:
+    """Return True when a session has an authored, voted, or debated plan.
+
+    Strictly validates non-default values and types while ignoring
+    hook-initialized defaults like plan_negotiation_round=1 or
+    debate_status=waiting_main so ad-hoc sessions without a plan can be
+    distinguished cleanly from sessions with an actual plan.
+    """
+    if not isinstance(board, dict):
+        return False
+    if str(board.get("plan_hash") or "").strip():
+        return True
+    if str(board.get("plan_author") or "").strip():
+        return True
+    ep = board.get("executor_plan")
+    if isinstance(ep, dict) and any(v not in (None, "", [], {}) for v in ep.values()):
+        return True
+    log = board.get("plan_debate_log")
+    if isinstance(log, list) and len(log) > 0:
+        return True
+    if str(board.get("plan_consensus") or "none").strip().lower() not in ("", "none"):
+        return True
+    for vote_key in ("executor_plan_vote", "reviewer_plan_vote"):
+        if str(board.get(vote_key) or "pending").strip().lower() not in ("", "pending"):
+            return True
+    return False
+
+
 def is_plan_approved(board: dict[str, Any], plan_hash: str = "") -> bool:
     """Return True when all 3 parties agreed on the plan (and optional plan_hash matches)."""
     if compute_plan_consensus(board) != "approved":

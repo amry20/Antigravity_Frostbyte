@@ -1207,16 +1207,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "accept":
-        from . import collab_blackboard
+        from . import collab_blackboard, debate_engine
 
         board = collab_blackboard.load_blackboard(args.sid)
+        ws = str(board.get("workspace_cwd") or "").strip() or str(Path.cwd())
         checks: list[dict[str, object]] = []
 
         def _check(name: str, ok: bool, detail: str = "") -> None:
             checks.append({"name": name, "ok": bool(ok), "detail": detail[:300]})
 
-        approved = collab_blackboard.compute_plan_consensus(board) == "approved"
-        _check("plan_approved", approved, str(board.get("plan_consensus") or ""))
+        if collab_blackboard.has_plan(board):
+            approved = collab_blackboard.compute_plan_consensus(board) == "approved"
+            _check("plan_approved", approved, str(board.get("plan_consensus") or ""))
+        else:
+            _check("plan_approved", True, "no_plan (ad-hoc)")
         fresh = collab_blackboard.active_open_objections(board)
         _check("no_fresh_objections", not fresh, ",".join(str(o.get("id")) for o in fresh))
         manifest: dict = {}
@@ -1228,6 +1232,27 @@ def main(argv: list[str] | None = None) -> int:
         if manifest:
             missing = [k for k in ("tests", "changes", "unfinished") if k not in manifest]
             _check("manifest_keys", not missing, ",".join(missing))
+        cite_parts: list[str] = []
+        ep = board.get("executor_plan")
+        if isinstance(ep, dict):
+            if ep.get("note"):
+                cite_parts.append(str(ep.get("note")))
+            for r in (ep.get("reasoning") or []):
+                cite_parts.append(str(r))
+        for k in ("reviewer_summary", "helper_summary", "signoff_note"):
+            if board.get(k):
+                cite_parts.append(str(board.get(k)))
+        if isinstance(manifest.get("changes"), list):
+            for item in manifest["changes"]:
+                cite_parts.append(json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item)
+        evidence_text = str(board.get("debate_repo_map") or "")
+        repo_path = Path(ws) if Path(ws).is_dir() else None
+        cite_report = debate_engine.verify_citations("\n".join(cite_parts), evidence=evidence_text, repo=repo_path)
+        _check(
+            "citations_clean",
+            bool(cite_report["ok"]),
+            f"valid={len(cite_report['valid'])}" if cite_report["ok"] else ",".join(cite_report["invalid"][:5]),
+        )
         tests_cmd = str(args.tests_cmd or ((manifest.get("tests") or {}).get("cmd") if isinstance(manifest.get("tests"), dict) else "") or "")
         _check("tests_cmd_present", bool(tests_cmd.strip()), tests_cmd[:120])
         tests_ok = False
@@ -1235,7 +1260,6 @@ def main(argv: list[str] | None = None) -> int:
             from .runner import destructive_command_reason
             refusal = destructive_command_reason(tests_cmd)
             _check("tests_cmd_safe", not refusal, refusal)
-            ws = str(board.get("workspace_cwd") or "").strip() or str(Path.cwd())
             if refusal:
                 exit_code, output = 126, refusal
             else:

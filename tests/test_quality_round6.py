@@ -147,3 +147,97 @@ def test_accept_fails_when_tests_fail(monkeypatch, tmp_path):
     assert rc == 1
     b = cb.load_blackboard(sid, base_dir=cdir)
     assert not b.get("accepted_at")
+
+
+def test_accept_no_plan_passes_with_green_tests_and_clean_citations(monkeypatch, tmp_path):
+    cdir = tmp_path / "collab_no_plan"
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    sid = "accept-no-plan"
+    # Simulate PreInvocation hook defaults without any authored/voted plan.
+    cb.update_blackboard(
+        sid,
+        {
+            "goal_summary": "ad-hoc fix",
+            "workspace_cwd": str(tmp_path),
+            "plan_negotiation_round": 1,
+            "debate_status": "waiting_main",
+            "debate_waiting_for": "main",
+            "plan_consensus": "none",
+            "plan_hash": "",
+            "executor_plan": {},
+            "plan_debate_log": [],
+            "executor_plan_vote": "pending",
+            "reviewer_plan_vote": "pending",
+        },
+        base_dir=cdir,
+    )
+    rc = cli.main(["accept", "--sid", sid, "--tests-cmd", "echo ok"])
+    assert rc == 0
+    b = cb.load_blackboard(sid, base_dir=cdir)
+    assert b["accepted_at"]
+    by_name = {c["name"]: c for c in b["accept_report"]["checks"]}
+    assert by_name["plan_approved"]["ok"] is True
+    assert "no_plan" in by_name["plan_approved"]["detail"]
+    assert by_name["citations_clean"]["ok"] is True
+    assert by_name["tests_pass"]["ok"] is True
+
+
+def test_accept_with_unapproved_plan_still_fails(monkeypatch, tmp_path):
+    cdir = tmp_path / "collab_unapproved"
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    sid = "accept-unapproved-plan"
+    cb.update_blackboard(
+        sid,
+        {
+            "goal_summary": "planned task",
+            "workspace_cwd": str(tmp_path),
+            "plan_hash": "abc123",
+            "plan_author": "main",
+            "executor_plan": {"note": "change mod.py"},
+            "plan_consensus": "negotiating",
+            "executor_plan_vote": "agree",
+            "reviewer_plan_vote": "pending",
+        },
+        base_dir=cdir,
+    )
+    rc = cli.main(["accept", "--sid", sid, "--tests-cmd", "echo ok"])
+    assert rc == 1
+    b = cb.load_blackboard(sid, base_dir=cdir)
+    assert not b.get("accepted_at")
+    by_name = {c["name"]: c for c in b["accept_report"]["checks"]}
+    assert by_name["plan_approved"]["ok"] is False
+
+
+def test_accept_fails_on_invalid_citation(monkeypatch, tmp_path):
+    cdir = tmp_path / "collab_bad_cite"
+    monkeypatch.setenv("FROSTBYTE_COLLAB_DIR", str(cdir))
+    sid = "accept-bad-cite"
+    cb.update_blackboard(
+        sid,
+        {
+            "goal_summary": "ad-hoc fix",
+            "workspace_cwd": str(tmp_path),
+            "plan_consensus": "none",
+            "reviewer_summary": "check non_existent_file_xyz.py:999",
+        },
+        base_dir=cdir,
+    )
+    rc = cli.main(["accept", "--sid", sid, "--tests-cmd", "echo ok"])
+    assert rc == 1
+    b = cb.load_blackboard(sid, base_dir=cdir)
+    by_name = {c["name"]: c for c in b["accept_report"]["checks"]}
+    assert by_name["citations_clean"]["ok"] is False
+    assert "non_existent_file_xyz.py:999" in by_name["citations_clean"]["detail"]
+
+
+def test_has_plan_partial_state_resilience():
+    assert cb.has_plan({}) is False
+    assert cb.has_plan({"plan_hash": "   ", "executor_plan": {"note": "", "reasoning": []}, "plan_debate_log": []}) is False
+    assert cb.has_plan({"plan_negotiation_round": 1, "debate_status": "waiting_main", "plan_consensus": "none"}) is False
+    assert cb.has_plan({"plan_hash": "abc123"}) is True
+    assert cb.has_plan({"executor_plan": {"note": "x"}}) is True
+    assert cb.has_plan({"plan_consensus": "negotiating"}) is True
+    assert cb.has_plan({"executor_plan_vote": "agree"}) is True
+    assert cb.has_plan({"reviewer_plan_vote": "object"}) is True
+    assert cb.has_plan({"plan_debate_log": [{"round": 1}]}) is True
+
