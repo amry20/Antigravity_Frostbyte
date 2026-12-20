@@ -886,6 +886,8 @@ def main():
                     help="bridge = B synthesis+challenge via Gemini web bridge (round 14)")
     ap.add_argument("--rerank-helper", action="store_true",
                     help="rerank candidate slices with helper flash-lite (retrieval-only; cost counted)")
+    ap.add_argument("--heur-evidence", action="store_true",
+                    help="use deterministic build_candidate_chunks heuristic (0 LLM chars; matches helper recall)")
     args = ap.parse_args()
     global SYNTH_BACKEND
     SYNTH_BACKEND = args.synth_backend
@@ -922,6 +924,9 @@ def main():
             if args.rerank_helper:
                 evidence, helper_call = rerank_evidence_with_helper(
                     task["goal"], max_chars=args.budget_chars, state=state, task_id=task["id"])
+            elif args.heur_evidence:
+                rmap, cands = build_candidate_chunks(task["goal"])
+                evidence = pack_evidence_from_candidates(rmap, cands, [], max_chars=args.budget_chars)
             else:
                 evidence = build_evidence(task["goal"], max_chars=args.budget_chars)
             arms, calls = run_arms(task, evidence, state, args.budget_chars)

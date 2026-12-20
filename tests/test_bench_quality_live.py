@@ -386,3 +386,24 @@ def test_helper_reranker_retrieval_only_and_cost_counted(tmp_path):
     )
     assert len(seen_prompts) == 1
     assert ev2 == ev and meta2["prompt_chars"] == meta["prompt_chars"]
+
+
+def test_heur_evidence_zero_llm_calls(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config_big.py").write_text(
+        "\n".join(f"TIMEOUT_COST_{i} = {i}" for i in range(40)),
+        encoding="utf-8",
+    )
+    (src / "cost_report.py").write_text(
+        "def build_cost_report(prompt_bytes_sent):\n    return prompt_bytes_sent\n",
+        encoding="utf-8",
+    )
+    rmap, cands = bench.build_candidate_chunks(
+        "Expose prompt_bytes_sent in cost report", repo=tmp_path
+    )
+    ev = bench.pack_evidence_from_candidates(rmap, cands, [], max_chars=500)
+    assert "Repo map:" in ev
+    assert "cost_report.py" in ev
+    assert "build_cost_report" in ev
+    assert len(ev) <= 500
