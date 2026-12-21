@@ -661,11 +661,22 @@ class ContextStore:
                 reused=False,
             )
 
-    def index_file(self, path: Path, *, label: str | None = None, source_type: str = "auto") -> IndexResult:
+    def index_file(
+        self,
+        path: Path,
+        *,
+        label: str | None = None,
+        source_type: str = "auto",
+        max_bytes: int = 20_000_000,
+    ) -> IndexResult:
         """Read a file from disk and index it into FTS5."""
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"File not found: {p}")
+        cap = max(1024, int(max_bytes))
+        size = p.stat().st_size
+        if size > cap:
+            raise ValueError(f"File exceeds {cap:,} byte index limit: {p} ({size:,} B)")
         raw = p.read_bytes()
         if b"\x00" in raw[:1024]:
             raise ValueError(f"Cannot index binary file: {p}")
@@ -1760,9 +1771,10 @@ def html_to_markdown(html: str) -> str:
     return _HTMLToMarkdownParser().feed(html)
 
 
-def _validate_public_http_url(url: str) -> str:
+def _validate_public_http_url(url: str, *, dns_timeout_s: float = 5.0) -> str:
     import ipaddress
     import socket
+    import threading
     from urllib.parse import urlparse
 
     parsed = urlparse(url.strip())
@@ -1771,10 +1783,24 @@ def _validate_public_http_url(url: str) -> str:
     if parsed.username or parsed.password:
         raise ValueError(f"Credentials in URL are not allowed: {url!r}")
     host = parsed.hostname
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError as exc:
-        raise ValueError(f"Failed to resolve host for URL {url!r}: {exc}") from exc
+    dns_result: list[Any] = []
+    dns_err: list[BaseException] = []
+
+    def _resolve() -> None:
+        try:
+            dns_result.extend(socket.getaddrinfo(host, None))
+        except BaseException as exc:
+            dns_err.append(exc)
+
+    eff_dns_timeout = max(0.2, float(dns_timeout_s))
+    t = threading.Thread(target=_resolve, daemon=True)
+    t.start()
+    t.join(timeout=eff_dns_timeout)
+    if t.is_alive():
+        raise ValueError(f"DNS lookup timed out for URL {url!r} after {eff_dns_timeout:.1f}s")
+    if dns_err:
+        raise ValueError(f"Failed to resolve host for URL {url!r}: {dns_err[0]}") from dns_err[0]
+    infos = dns_result
     if not infos:
         raise ValueError(f"No DNS records resolved for URL {url!r}")
     for info in infos:

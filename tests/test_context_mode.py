@@ -712,5 +712,33 @@ class McpAndCliTests(unittest.TestCase):
         self.assertEqual(lines[0]["error"]["code"], -32600)
         self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
 
+    def test_index_file_enforces_max_bytes_and_dns_validation_times_out(self) -> None:
+        import threading
+        import time
+        from frostbyte.context_store import _validate_public_http_url
+
+        big = Path(self.cfg.data_dir) / "too_big.log"
+        big.write_bytes(b"a" * 4096)
+        store = ContextStore(self.cfg.context_db_path)
+        with self.assertRaises(ValueError) as ctx:
+            store.index_file(big, max_bytes=2048)
+        self.assertIn("exceeds", str(ctx.exception))
+
+        gate = threading.Event()
+
+        def _slow_dns(*_args: object, **_kwargs: object):
+            gate.wait(2.0)
+            return []
+
+        t0 = time.monotonic()
+        try:
+            with patch("socket.getaddrinfo", side_effect=_slow_dns):
+                with self.assertRaises(ValueError) as dns_ctx:
+                    _validate_public_http_url("https://example.com/doc", dns_timeout_s=0.3)
+        finally:
+            gate.set()
+        self.assertLess(time.monotonic() - t0, 1.2)
+        self.assertIn("DNS lookup timed out", str(dns_ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()

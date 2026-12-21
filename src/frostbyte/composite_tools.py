@@ -461,6 +461,9 @@ def _search_with_rg(
         "never",
         "--max-count",
         "5",
+        "--max-columns",
+        "500",
+        "--max-columns-preview",
     ]
     if not is_regex:
         cmd.append("--fixed-strings")
@@ -552,8 +555,9 @@ def _search_python_fallback(
                     if (lineno & 255) == 0 and time.monotonic() >= deadline:
                         timed_out = True
                         break
-                    if rx.search(line):
-                        hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                    scan_line = line[:4096] if len(line) > 4096 else line
+                    if rx.search(scan_line):
+                        hits.append(f"{rel}:{lineno}: {scan_line.strip()[:160]}")
                         if len(hits) >= limit:
                             return hits
             if timed_out:

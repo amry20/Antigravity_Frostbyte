@@ -510,6 +510,30 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("search timed out", out)
         mock_fb.assert_not_called()
 
+    def test_rg_passes_max_columns_and_python_fallback_bounds_long_lines(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        (self.root / "minified.js").write_text(("x" * 10000) + "hidden_tail\n", encoding="utf-8")
+        captured_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: object):
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with (
+            patch("shutil.which", return_value="rg"),
+            patch("subprocess.run", side_effect=_fake_run),
+        ):
+            batch_search([{"pattern": "hidden_tail"}], root=self.root)
+        self.assertTrue(captured_cmds)
+        self.assertIn("--max-columns", captured_cmds[0])
+
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            out = batch_search([{"pattern": "hidden_tail"}], root=self.root)
+        # Line scanning is capped at 4096 chars per line to guard against single-line ReDoS.
+        self.assertIn("(0 hits)", out)
+
 
 if __name__ == "__main__":
     unittest.main()
