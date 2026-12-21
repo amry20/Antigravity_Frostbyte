@@ -53,6 +53,12 @@ _STOPWORDS = frozenset({
     "default", "model", "test", "tests", "hapus", "rapikan", "dry", "run", "pastikan",
     "tetap", "file", "kode", "code", "tambah", "tambahkan", "ganti", "pakai", "jalankan",
     "lihat", "simpan", "semua",
+    "besar", "kecil", "panjang", "pendek", "tinggi", "rendah", "umum", "selalu", "ikut",
+    "karena", "secara", "satu", "pertama", "pertamanya", "terlalu", "seluruh", "raksasa",
+    "fakta", "project", "proyek", "tugas", "fitur", "sisanya", "masih", "hanya", "saja",
+    "juga", "lagi", "baru", "lama", "lain", "lebih", "sangat", "cukup", "bukan", "skor",
+    "relevansi", "relevansinya", "bullet", "memuat", "bagian", "hal", "cara", "soal",
+    "tentang",
 })
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -827,6 +833,51 @@ def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=\.)\s+(?=[A-Z`*])")
+_ABBREV_WORDS = frozenset({
+    "mis", "dll", "dst", "dsb", "dkk", "vs", "no", "hal", "hlm", "tgl",
+    "etc", "e.g", "i.e", "dr", "prof", "mr", "ms", "mrs", "jr", "sr",
+})
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split text into complete sentences without breaking inside parentheses, backticks, or abbreviations."""
+    out: list[str] = []
+    start = 0
+    paren_depth = 0
+    in_backtick = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            in_backtick = not in_backtick
+        elif not in_backtick:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == "." and paren_depth == 0:
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                if j > i + 1 and j < n and (text[j].isupper() or text[j] in "`*"):
+                    # Check preceding token for known abbreviations (e.g. "mis.", "dll.", "e.g.")
+                    k = i - 1
+                    while k >= start and (text[k].isalpha() or text[k] == "."):
+                        k -= 1
+                    prev_word = text[k + 1 : i].lower().strip(".")
+                    if prev_word not in _ABBREV_WORDS:
+                        seg = text[start : i + 1].strip()
+                        if seg:
+                            out.append(seg)
+                        start = j
+                        i = j
+                        continue
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
 
 
 def _score_fact_relevance(text: str, primary_kws: set[str], expanded_kws: set[str]) -> tuple[int, int]:
@@ -860,7 +911,7 @@ def _compact_fact_line(
     text = " ".join(line.split()).strip()
     if len(text) <= max_chars:
         return text
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    sentences = _split_sentences(text)
     if len(sentences) <= 1:
         return text
     first = sentences[0]

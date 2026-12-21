@@ -936,5 +936,53 @@ def test_positive_cache_prompt_still_gets_cache_facts_and_tasks() -> None:
     assert "helium=180s" in tasks_joined
 
 
+def test_dry_run_complaint_has_zero_generic_noise_and_no_broken_abbrev_splits() -> None:
+    """Exact live dry-run prompt must not leak Quality Mode via generic words like 'besar',
+    and _compact_fact_line must never split mid-parenthesis or on Indonesian abbreviations ('mis.').
+    """
+    prompt = (
+        "[DRY RUN} Sisanya masih noise: dashboard daya tahan cache, web relay, arsitektur C, "
+        "supervisor, semua tidak relevan untuk merapikan UI composer. Itu fakta besar project "
+        "yang selalu ikut karena skor relevansinya tinggi secara umum, bukan untuk tugas ini. "
+        "Dan fakta pertamanya terlalu panjang, satu bullet raksasa yang memuat seluruh riwayat fitur."
+    )
+    res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+    facts_joined = "\n".join(res.slots["konteks"])
+    tasks_joined = "\n".join(res.slots["tugas"])
+    assert "Prompt Improvement" in facts_joined
+    for noise in (
+        "Dashboard Daya Tahan Cache",
+        "Web relay",
+        "Arsitektur default C",
+        "Supervisor",
+        "Quality Mode",
+        "Tujuan Bokir",
+        "Biaya jujur",
+    ):
+        assert noise not in facts_joined, f"Unexpected noise fact leaked: {noise}"
+    assert "helium=180s" not in tasks_joined
+    for fact in res.slots["konteks"]:
+        assert not fact.endswith("(mis."), f"Broken abbreviation split in fact: {fact}"
+        assert fact.count("(") == fact.count(")"), f"Unbalanced parentheses in fact: {fact}"
+
+
+def test_split_sentences_preserves_abbreviations_and_parentheses() -> None:
+    from frostbyte.prompt_improve import _split_sentences
+
+    s1 = "Fakta utama (mis. `dashboard`, dll. dan e.g. `cache`, i.e. TTL) tetap utuh. Kalimat kedua menyusul."
+    parts = _split_sentences(s1)
+    assert len(parts) == 2
+    assert parts[0] == "Fakta utama (mis. `dashboard`, dll. dan e.g. `cache`, i.e. TTL) tetap utuh."
+    assert parts[1] == "Kalimat kedua menyusul."
+
+    s2 = "Gunakan e.g. `prompt_improve.py` atau i.e. Composer. Lalu verifikasi."
+    parts2 = _split_sentences(s2)
+    assert len(parts2) == 2
+    assert parts2[0] == "Gunakan e.g. `prompt_improve.py` atau i.e. Composer."
+    assert parts2[1] == "Lalu verifikasi."
+
+
+
+
 
 
