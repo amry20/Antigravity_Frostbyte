@@ -1663,6 +1663,77 @@ def test_auto_improve_skips_compaction_context_summary(tmp_path: Path, monkeypat
     assert len(contents[0]["parts"]) == 1
 
 
+def test_auto_improve_skips_context_summary_quoting_user_request_and_drops_prose_typo_noise(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """<CONTEXT_SUMMARY> mentioning <USER_REQUEST> must still be skipped; prose typo notes must be filtered."""
+    from frostbyte.mitm_pipeline import MitmPipeline
+    from frostbyte.prompt_improve import (
+        collect_prompt_evidence,
+        improve_prompt,
+        should_trigger_auto_improve,
+        validate_and_merge_slots,
+    )
+
+    compaction_with_quoted_tag = (
+        "<CONTEXT_SUMMARY>\n"
+        "The following is a summary of the conversation history.\n"
+        "Earlier turn contained <USER_REQUEST>cek kebocoran token</USER_REQUEST> and fixed mitm_pipeline.py.\n"
+        "</CONTEXT_SUMMARY>"
+    )
+    should_run, cls = should_trigger_auto_improve(compaction_with_quoted_tag)
+    assert should_run is False
+    assert cls.reason == "synthetic_context_message"
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    contents = [{"role": "user", "parts": [{"text": compaction_with_quoted_tag}]}]
+    changed = pipe._apply_prompt_improve_supplement(
+        contents,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="",
+        headers={},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s-compact-quoted",),
+        fb_sid="fb-compact-quoted",
+    )
+    assert changed is False
+    assert len(contents[0]["parts"]) == 1
+
+    # Prose everyday spelling typo note from helper must be rejected as trivial_typo_noise
+    ev = collect_prompt_evidence(REPO_ROOT)
+    base = improve_prompt(
+        "cek potensi kebcoran token saat coding/audit di shaping_config.json karean kualitas output turun",
+        cwd=REPO_ROOT,
+        use_helper=False,
+    ).slots
+    raw_json = json.dumps(
+        {
+            "tujuan": base["tujuan"],
+            "konteks": [],
+            "batasan": [],
+            "tugas": [],
+            "bukti_lulus": [],
+            "keraguan_typo": [
+                "[RAGU] Kata kebcoran pada prompt merujuk pada kebocoran.",
+                "[RAGU] Kata karean pada prompt merujuk pada karena.",
+            ],
+        }
+    )
+    merged, stats = validate_and_merge_slots(
+        "cek potensi kebcoran token saat coding/audit di shaping_config.json karean kualitas output turun",
+        ev,
+        base,
+        raw_json,
+    )
+    assert "kebcoran" not in " ".join(merged["keraguan_typo"]).lower()
+    assert "karean" not in " ".join(merged["keraguan_typo"]).lower()
+    assert any(it["reason"] == "trivial_typo_noise" for it in stats["rejected_items"])
+
+
 
 
 

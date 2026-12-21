@@ -340,6 +340,38 @@ sqz_read_file
         self.assertFalse(res2["minified"])
         self.assertEqual(res2["chars_removed"], 0)
 
+    def test_minify_tool_declarations_scales_param_desc_limit_with_tool_desc_max_chars(self) -> None:
+        long_param_desc = (
+            "The exact string to be replaced, including whitespace. "
+            "If it appears multiple times in the file, every occurrence is replaced unless narrowed "
+            "with surrounding context lines so edits stay surgical and unambiguous."
+        )
+        wrapper = {
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "edit_file",
+                            "description": "Edits an existing file using Target and Replacement strings.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "Target": {
+                                        "type": "string",
+                                        "description": long_param_desc,
+                                    }
+                                },
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+        minify_tool_declarations(wrapper, max_desc_chars=640)
+        got = wrapper["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["Target"]["description"]
+        self.assertGreater(len(got), 150)
+        self.assertIn("unambiguous", got)
+
     def test_pinned_system_store_restores_non_structural_drift_and_refreshes_on_skill_or_tool_change(self) -> None:
         from frostbyte.prompt_inspector import PINNED_SYSTEM_FILENAME, PinnedSystemStore
 

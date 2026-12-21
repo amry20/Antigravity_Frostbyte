@@ -288,11 +288,14 @@ def classify_prompt(prompt: str) -> PromptClassification:
         return PromptClassification("skip_short_continuation", "empty_prompt")
 
     upper_clean = clean.upper()
-    if "<USER_REQUEST>" not in upper_clean and (
-        "<CONTEXT_SUMMARY>" in upper_clean
-        or upper_clean.startswith("<SYSTEM_MESSAGE>")
-        or upper_clean.startswith("[FROSTBYTE_EPOCH_MEMORY")
-        or upper_clean.startswith("[FROSTBYTE_PROMPT_IMPROVE]")
+    if upper_clean.startswith("<CONTEXT_SUMMARY>") or (
+        "<USER_REQUEST>" not in upper_clean
+        and (
+            "<CONTEXT_SUMMARY>" in upper_clean
+            or upper_clean.startswith("<SYSTEM_MESSAGE>")
+            or upper_clean.startswith("[FROSTBYTE_EPOCH_MEMORY")
+            or upper_clean.startswith("[FROSTBYTE_PROMPT_IMPROVE]")
+        )
     ):
         return PromptClassification("skip_short_continuation", "synthetic_context_message")
 
@@ -1781,15 +1784,32 @@ def validate_and_merge_slots(
                     continue
             else:
                 raw_typo_body = re.sub(r"^\[RAGU\]\s*", "", it, flags=re.IGNORECASE).strip()
-                # Reject noisy bare single-word everyday typos (e.g. "[RAGU] kebcoran")
+                # Reject noisy everyday spelling typos (bare single-word like "[RAGU] kebcoran"
+                # or prose like "[RAGU] Kata kebcoran pada prompt merujuk pada kebocoran.")
                 # that have no path/number/negation ambiguity.
-                if (
-                    " " not in raw_typo_body
-                    and "/" not in raw_typo_body
-                    and "\\" not in raw_typo_body
-                    and "." not in raw_typo_body
-                    and not any(ch.isdigit() for ch in raw_typo_body)
-                ):
+                has_path_or_num = bool(
+                    "/" in raw_typo_body
+                    or "\\" in raw_typo_body
+                    or re.search(r"[a-zA-Z0-9_]\.[a-zA-Z0-9_]", raw_typo_body)
+                    or any(ch.isdigit() for ch in raw_typo_body)
+                )
+                is_bare_word_typo = " " not in raw_typo_body and not has_path_or_num
+                is_prose_spelling_typo = (
+                    not has_path_or_num
+                    and bool(
+                        re.search(
+                            r"\b(merujuk pada|maksudnya|typo dari|salah ketik|ejaan|seharusnya)\b",
+                            raw_typo_body,
+                            re.IGNORECASE,
+                        )
+                    )
+                    and not re.search(
+                        r"\b(path|file|berkas|angka|larangan|negasi|jangan|dilarang|tanpa|kecuali)\b",
+                        raw_typo_body,
+                        re.IGNORECASE,
+                    )
+                )
+                if is_bare_word_typo or is_prose_spelling_typo:
                     stats["rejected"] += 1
                     stats["rejected_items"].append({
                         "field": field_name,

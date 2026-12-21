@@ -1236,6 +1236,8 @@ class MitmPipeline:
             if not joined:
                 continue
             upper_joined = joined.upper()
+            if upper_joined.lstrip().startswith("<CONTEXT_SUMMARY>"):
+                continue
             _is_synthetic_msg = (
                 "<SYSTEM_MESSAGE>" in upper_joined
                 or "<CONTEXT_SUMMARY>" in upper_joined

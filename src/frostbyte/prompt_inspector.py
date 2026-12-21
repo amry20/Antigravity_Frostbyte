@@ -856,7 +856,7 @@ def _minify_json_schema(
         return node
 
     out: dict[str, Any] = {}
-    param_desc_limit = max(40, min(max_desc_chars, 96))
+    param_desc_limit = max(40, min(max_desc_chars, max(96, max_desc_chars // 2)))
     for k, v in node.items():
         if k in _DROP_SCHEMA_KEYS:
             continue
