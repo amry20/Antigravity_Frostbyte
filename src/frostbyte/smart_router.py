@@ -1465,6 +1465,16 @@ _ALL_THREE_TEAM_RE = re.compile(
     r"|diskusi(?:kan)?\s+(?:bertiga|tim|bareng)|saling\s+tektok(?:an)?|tektok(?:an)?|roundtable)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_HELPER_ADDR_RE = re.compile(
+    r"\b(?:helper|router|penengah|dispatcher|flash[\s-]*lite)\b",
+    re.IGNORECASE,
+)
+_DEICTIC_FOLLOWUP_RE = re.compile(
+    r"\b(?:begitu|gitu|tadi|barusan|sebelumnya|itu\s+tadi|yang\s+tadi|di\s+atas"
+    r"|like\s+that|just\s+now|earlier|above)\b"
+    r"|\b(?:kenapa|mengapa|kok|why)\s+(?:si\s+)?(?:helper|router|penengah)\b",
+    re.IGNORECASE,
+)
 
 
 def classify_prompt_hybrid(
@@ -1626,7 +1636,7 @@ def classify_prompt_hybrid(
             "- `plan_prespin`: true when `route='tools'` for non-trivial bug fixes, coding, or live/server verification AND `has_pending_fix_plan=false`.\n"
             "- `requires_post_review`: true when `route='tools'` involves code/config edits, bug fixes, or test/live verification (false only for trivial git/status/restart commands).\n"
             "- `addressed_to_all_three`: true if user addresses ALL three roles / the whole 3-engineer team ('kalian semua', 'kalian bertiga', '3 engineer', '3-party', 'tektokan', 'diskusi tim', 'all three of you', or asking how the 3 engineers discuss/collaborate together). When true and `mutates_or_executes=false`, pick `route='hybrid_pack'` — NEVER `helper_direct`.\n"
-            "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) ONLY when the user asks a trivial 1-on-1 question directly to YOU (Helper/router alone) with NO repo file/doc references and NO 3-engineer discussion/critique needed. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
+            "- `helper_direct`: pick `route='helper_direct'` (with `mutates_or_executes=false`) ONLY when the user asks a trivial standalone 1-on-1 question explicitly about YOU (Helper/router/penengah) with NO repo file/doc references and NO 3-engineer discussion/critique needed. In an ongoing conversation, default 'kamu'/'you' addresses the Main IDE Model (NOT Helper). NEVER pick `helper_direct` for short contextual/deictic follow-ups ('begitu', 'gitu', 'tadi', 'barusan', 'kamu sendiri bingung gak?') or when questioning/critiquing Helper's own behavior ('kenapa helper begitu?') — those need full chat history. Write your complete direct reply (2-5 concise sentences in the user's language) in `helper_note`.\n"
             "- Active Mediator & Helper Voice (`helper_note`): When `addressed_to_all_three=true`, fill `helper_note` with Helper's genuine scouting sparks based ONLY on workspace metadata & session state (do NOT narrate fake file reads like 'I am opening...' or 'sedang membaca...'). Give 1 crisp `[root]` angle on Prompt A + 1-2 lateral `[branch-1: ...]` / `[branch-2: ...]` questions or adjacent hunches for Senior Reviewer and Main IDE to ground and riff on (NO normative speech/pidato). Also fill `helper_note` (1-2 factual sentences: status + evidence + next step) when user challenges the team or when `previous_turn_route` is bouncing/stalled.\n"
             "- Keep `reason` concise (<= 12 words) and `target_hints` <= 4 items.\n"
             f"{ctx_block}\n"
@@ -1657,16 +1667,39 @@ def classify_prompt_hybrid(
                 h_meta = bool(helper_res.get("meta_orchestrator_audit"))
                 h_all_three = bool(helper_res.get("addressed_to_all_three")) or bool(_ALL_THREE_TEAM_RE.search(text))
                 h_helper_note = str(helper_res.get("helper_note") or "").strip()[: (1200 if (h_route == "helper_direct" or h_all_three) else 420)]
-                if h_route == "helper_direct" and (
-                    not h_helper_note
-                    or h_all_three
-                    or h_meta
-                    or bool(h_hints)
-                    or bool(_TOOL_PATH_RE.search(text))
-                ):
-                    h_route = "hybrid_pack"
-                    if not h_hints and h_route == "hybrid_pack":
-                        h_hints = _extract_file_hints(text)
+                has_active_chat = bool(
+                    (prev_goal or "").strip()
+                    or (prev_route or "").strip()
+                    or (
+                        isinstance(board, dict)
+                        and (
+                            board.get("primary_goal")
+                            or board.get("turns")
+                            or board.get("recent_turns")
+                        )
+                    )
+                )
+                if h_route == "helper_direct":
+                    if (
+                        not h_helper_note
+                        or h_all_three
+                        or h_meta
+                        or bool(h_hints)
+                        or bool(_TOOL_PATH_RE.search(text))
+                    ):
+                        h_route = "hybrid_pack"
+                        if not h_hints and h_route == "hybrid_pack":
+                            h_hints = _extract_file_hints(text)
+                    elif (
+                        bool(_DEICTIC_FOLLOWUP_RE.search(text))
+                        or (has_active_chat and not _EXPLICIT_HELPER_ADDR_RE.search(text))
+                    ):
+                        return _finish(
+                            "skip",
+                            "followup_needs_full_chat_context",
+                            router_source="helper_llm",
+                            router_model=eff_helper,
+                        )
                 mutates = helper_res.get("mutates_or_executes")
                 if h_meta and h_route != "helper_direct":
                     h_runtime = True

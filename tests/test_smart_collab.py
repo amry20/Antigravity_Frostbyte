@@ -3161,6 +3161,30 @@ class TestSmartCollab(unittest.TestCase):
             self.assertIn("[Helper · gemini-3.5-flash-lite]", inj_hd)
             self.assertIn("routing tim secara dinamis", inj_hd)
 
+            # Follow-up in an active chat addressed to default 'kamu' (Main IDE) or deictic/critiquing Helper
+            # must NOT be hijacked by helper_direct (routes to skip so Main IDE answers with full context).
+            with patch.object(smart_router, "call_helper_llm_json", return_value=dec_hd_raw):
+                dec_followup = smart_router.classify_prompt_hybrid(
+                    "oke, kamu sendiri bingung gak?",
+                    policy="smart",
+                    prev_goal="cek kenapa ada compact di 120k token",
+                    prev_route="hybrid_pack",
+                    workspace_cwd=repo,
+                    board={"primary_goal": "cek kenapa ada compact di 120k token"},
+                )
+                dec_deictic = smart_router.classify_prompt_hybrid(
+                    "kenapa helper begitu?",
+                    policy="smart",
+                    prev_goal="cek kenapa ada compact di 120k token",
+                    prev_route="helper_direct",
+                    workspace_cwd=repo,
+                    board={"primary_goal": "cek kenapa ada compact di 120k token"},
+                )
+            self.assertEqual(dec_followup["route"], "skip")
+            self.assertEqual(dec_followup["reason"], "followup_needs_full_chat_context")
+            self.assertEqual(dec_deictic["route"], "skip")
+            self.assertEqual(dec_deictic["reason"], "followup_needs_full_chat_context")
+
     def test_tri_engineer_consensus_requires_all_three_signoffs(self) -> None:
         self.assertEqual(
             collab_blackboard.compute_tri_consensus(

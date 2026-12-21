@@ -3294,8 +3294,9 @@ def handle_pre_invocation(
                             "systemMessage": {
                                 "systemMessage": (
                                     f"[FrostByte Helper Direct | mode=helper_direct | model={router_mdl or 'gemini-3.5-flash-lite'} | src={router_src} | fb_sid={rid}] "
-                                    "Helper (`gemini-3.5-flash-lite`) answered this prompt directly based on semantic intent. "
-                                    "Do NOT invoke local tools; present Helper's reply below clearly to the user starting with `[Helper · gemini-3.5-flash-lite]`:\n\n"
+                                    "Helper (`gemini-3.5-flash-lite`) answered this standalone prompt directly. "
+                                    "If it fits the conversation, present Helper's reply below starting with `[Helper · gemini-3.5-flash-lite]` without invoking local tools; "
+                                    "if it misses ongoing chat context (Helper does not see full chat history), ignore it and answer directly from full context:\n\n"
                                     f"<<<HELPER_DIRECT_ANSWER>>>\n{direct_ans}\n<<<END_HELPER_DIRECT_ANSWER>>>"
                                 )
                             }
