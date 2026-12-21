@@ -4947,6 +4947,52 @@ class TestSmartTailCondensation(unittest.TestCase):
         self.assertTrue(changed)
         self.assertLess(len(str(condensed_args["Edits"][0]["Replacement"])), len(long_repl))
 
+    def test_snake_case_thought_signature_and_user_system_text_preserved(self) -> None:
+        from frostbyte.tail_condenser import (
+            _condense_call_args,
+            _default_condense,
+            _is_immutable_part,
+            _summarize_part,
+        )
+
+        # 1. snake_case thought_signature on part or functionCall must be immutable
+        signed_part = {
+            "thought_signature": "sig-abc",
+            "functionCall": {"name": "write_file", "args": {"Content": "x" * 2000}},
+        }
+        signed_fc_part = {
+            "functionCall": {"name": "write_file", "thought_signature": "sig-def", "args": {"Content": "x" * 2000}},
+        }
+        self.assertTrue(_is_immutable_part(signed_part))
+        self.assertTrue(_is_immutable_part(signed_fc_part))
+        self.assertEqual(
+            _summarize_part(signed_part, response_budget=200, text_threshold=200, condense_fn=_default_condense, call_arg_budget=100, call_arg_tier="all"),
+            signed_part,
+        )
+        self.assertEqual(
+            _summarize_part(signed_fc_part, response_budget=200, text_threshold=200, condense_fn=_default_condense, call_arg_budget=100, call_arg_tier="all"),
+            signed_fc_part,
+        )
+        raw_obj = {"thought_signature": "sig-ghi", "Content": "x" * 2000}
+        out_obj, changed = _condense_call_args(raw_obj, budget=100, condense_fn=_default_condense, tier="all")
+        self.assertFalse(changed)
+        self.assertEqual(out_obj, raw_obj)
+
+        # 2. <USER_REQUEST> and <SYSTEM_MESSAGE> text parts must never be condensed by _summarize_part
+        user_req = "<USER_REQUEST>\n" + ("keep this requirement verbatim\n" * 60) + "</USER_REQUEST>"
+        sys_msg = "<SYSTEM_MESSAGE>\n" + ("important system status notice\n" * 60) + "</SYSTEM_MESSAGE>"
+        plain_txt = "ordinary verbose output line\n" * 60
+        self.assertEqual(
+            _summarize_part({"text": user_req}, response_budget=200, text_threshold=200, condense_fn=_default_condense),
+            {"text": user_req},
+        )
+        self.assertEqual(
+            _summarize_part({"text": sys_msg}, response_budget=200, text_threshold=200, condense_fn=_default_condense),
+            {"text": sys_msg},
+        )
+        condensed_plain = _summarize_part({"text": plain_txt}, response_budget=200, text_threshold=200, condense_fn=_default_condense)
+        self.assertLess(len(condensed_plain["text"]), len(plain_txt))
+
 
 if __name__ == "__main__":
     unittest.main()

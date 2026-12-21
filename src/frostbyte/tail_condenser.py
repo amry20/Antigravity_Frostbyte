@@ -257,7 +257,7 @@ def _is_immutable_part(part: Any, *, drop_old_thoughts: bool = False) -> bool:
     """Return True if _summarize_part passes this part through verbatim."""
     if not isinstance(part, dict):
         return False
-    if part.get("thoughtSignature"):
+    if part.get("thoughtSignature") or part.get("thought_signature"):
         if not drop_old_thoughts or "functionCall" in part or "functionResponse" in part:
             return True
     if part.get("inlineData") is not None or part.get("fileData") is not None:
@@ -265,7 +265,7 @@ def _is_immutable_part(part: Any, *, drop_old_thoughts: bool = False) -> bool:
     if part.get("thought") and not drop_old_thoughts:
         return True
     fc = part.get("functionCall")
-    if isinstance(fc, dict) and "thoughtSignature" in fc:
+    if isinstance(fc, dict) and ("thoughtSignature" in fc or "thought_signature" in fc):
         return True
     return False
 
@@ -566,7 +566,13 @@ def _condense_call_args(
 ) -> tuple[Any, bool]:
     """Deterministically condense oversized string args in unsigned functionCall dicts per rollout tier."""
     norm_tier = (tier or "off").strip().lower()
-    if norm_tier == "off" or depth > 2 or not isinstance(obj, dict) or "thoughtSignature" in obj:
+    if (
+        norm_tier == "off"
+        or depth > 2
+        or not isinstance(obj, dict)
+        or "thoughtSignature" in obj
+        or "thought_signature" in obj
+    ):
         return obj, False
     cur_path = path_hint
     if not cur_path:
@@ -696,7 +702,7 @@ def _summarize_part(
     call_arg_budget: int = DEFAULT_CALL_ARG_BUDGET,
     call_arg_tier: str = DEFAULT_CALL_ARG_TIER,
 ) -> dict[str, Any]:
-    if part.get("thought") or part.get("thoughtSignature"):
+    if part.get("thought") or _has_thought_signature(part):
         return part
     if part.get("inlineData") is not None or part.get("fileData") is not None:
         return part
@@ -705,7 +711,7 @@ def _summarize_part(
         if call_arg_budget <= 0 or (call_arg_tier or "off").strip().lower() == "off":
             return part
         fc = part["functionCall"]
-        if not isinstance(fc, dict) or "thoughtSignature" in fc:
+        if not isinstance(fc, dict) or "thoughtSignature" in fc or "thought_signature" in fc:
             return part
         args = fc.get("args")
         if not isinstance(args, dict):
@@ -748,7 +754,12 @@ def _summarize_part(
         return {"functionResponse": fr}
 
     text = part.get("text")
-    if isinstance(text, str) and len(text) > text_threshold:
+    if (
+        isinstance(text, str)
+        and len(text) > text_threshold
+        and "<SYSTEM_MESSAGE>" not in text
+        and "<USER_REQUEST>" not in text
+    ):
         condensed = condense_fn(text, text_threshold)
         if condensed and len(condensed) < int(len(text) * 0.85):
             return {"text": condensed}
@@ -1302,7 +1313,7 @@ def summarize_segment(
             if (
                 text_block_targets
                 and not cur_part.get("thought")
-                and not cur_part.get("thoughtSignature")
+                and not _has_thought_signature(cur_part)
                 and isinstance(cur_part.get("text"), str)
             ):
                 deduped_text = _apply_text_block_dedups(cur_part["text"], m_idx, p_idx, text_block_targets)

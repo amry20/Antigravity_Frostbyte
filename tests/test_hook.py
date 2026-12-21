@@ -336,12 +336,29 @@ class TestHookContract(unittest.TestCase):
                 guard_read_max_lines=200,
                 guard_read_max_bytes=4096,
             )
-            # Few lines (100 <= 200) but > 4096 bytes (~7 KB) -> unbounded read denied
+            # Few lines (100 <= 200) and 4096 < size <= 8192 bytes (~7 KB):
+            # with auto_slice_read=True (default), auto-slices transparently to avoid a wasted retry turn;
+            # with auto_slice_read=False, unbounded read is denied.
             wide_md = Path(tmp) / "wide.md"
             wide_md.write_text("\n".join(f"line {i}: " + ("a" * 65) for i in range(100)), encoding="utf-8")
-            res_wide = process_hook_payload(
+            res_wide_auto = process_hook_payload(
                 {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wide_md)}}},
                 config=cfg,
+            )
+            self.assertEqual(res_wide_auto["decision"], "allow")
+            self.assertEqual(res_wide_auto["overwrite"]["StartLine"], 1)
+            self.assertLessEqual(res_wide_auto["overwrite"]["EndLine"], 200)
+
+            cfg_no_auto = Config(
+                data_dir=Path(tmp) / "no_auto",
+                guard_reads=True,
+                guard_read_max_lines=200,
+                guard_read_max_bytes=4096,
+                guard_auto_slice_read=False,
+            )
+            res_wide = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(wide_md)}}},
+                config=cfg_no_auto,
             )
             self.assertEqual(res_wide["decision"], "deny")
             self.assertIn("4096 bytes", res_wide["reason"])
@@ -915,7 +932,9 @@ class TestHookContract(unittest.TestCase):
                 )
                 self.assertEqual(res["decision"], "deny")
                 self.assertIn("https://r.jina.ai/https://docs.python.org/3/library/asyncio.html", res["reason"])
-                self.assertIn("ctx_index", res["reason"])
+                self.assertIn("fb_fetch", res["reason"])
+                self.assertIn("fb_index", res["reason"])
+                self.assertIn("fb_search", res["reason"])
 
     def test_guard_urls_allows_when_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

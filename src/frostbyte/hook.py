@@ -2435,7 +2435,7 @@ def process_hook_payload(
                     if exceeds_lines or exceeds_bytes:
                         if (
                             _effective_auto_slice_read(cfg)
-                            and exceeds_lines
+                            and (exceeds_lines or exceeds_bytes)
                             and not is_mcp
                             and tool_name in {"read_file", "view_file"}
                             and suffix not in _DATA_LOG_SUFFIXES
@@ -2545,8 +2545,8 @@ def process_hook_payload(
             "decision": "deny",
             "reason": (
                 f"Direct {tool_name} blocked by frostbyte guard for `{url}`. "
-                f"Fetch clean markdown via `https://r.jina.ai/{url}` (or condense via `run_command`) "
-                "and query via `ctx_index` + `ctx_search` instead of dumping raw HTML."
+                f"Use `fb_fetch(url=\"{url}\", query=...)` (or fetch clean markdown via `https://r.jina.ai/{url}` "
+                "and query via `fb_index` + `fb_search`) instead of dumping raw HTML."
             ),
         }
 

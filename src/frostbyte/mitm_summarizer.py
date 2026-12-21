@@ -402,7 +402,7 @@ class PrefixRewriter:
             if (
                 text_block_targets
                 and not cur_part.get("thought")
-                and not cur_part.get("thoughtSignature")
+                and not _has_thought_signature(cur_part)
                 and isinstance(cur_part.get("text"), str)
             ):
                 deduped_text = _apply_text_block_dedups(cur_part["text"], 0, p_idx, text_block_targets)
