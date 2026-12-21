@@ -270,6 +270,47 @@ class TestFrostShield(unittest.TestCase):
             self.assertEqual(res_on["decision"], "allow")
             self.assertEqual(res_on["overwrite"], {"StartLine": 1, "EndLine": 200})
 
+    def test_hook_auto_slice_fits_long_line_markdown_to_byte_cap(self) -> None:
+        from frostbyte.config import Config
+        from frostbyte.hook import process_hook_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 60 lines * ~700 bytes = ~42 KB (> 32 KB cap) but < 200 lines
+            long_md = Path(tmp) / "MEMORY.md"
+            long_md.write_text("\n".join(f"- Line {i:02d}: " + ("x" * 680) for i in range(60)), encoding="utf-8")
+            cfg = Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_read_max_bytes=16384)
+
+            # 1. Unbounded read_file -> auto-slices EndLine to fit <= 32768 bytes (no deny!)
+            res_unbounded = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(long_md)}}},
+                config=cfg,
+            )
+            self.assertEqual(res_unbounded["decision"], "allow")
+            self.assertEqual(res_unbounded["overwrite"]["StartLine"], 1)
+            self.assertGreater(res_unbounded["overwrite"]["EndLine"], 30)
+            self.assertLess(res_unbounded["overwrite"]["EndLine"], 60)
+
+            # 2. Bounded read_file 1..60 (> 32 KB) -> shrinks EndLine to fit <= 32768 bytes
+            res_bounded = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(long_md), "StartLine": 1, "EndLine": 60}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(res_bounded["decision"], "allow")
+            self.assertEqual(res_bounded["overwrite"]["StartLine"], 1)
+            self.assertLess(res_bounded["overwrite"]["EndLine"], 60)
+
+            # 3. Single giant minified line (> 32 KB on line 1) -> still denies safely
+            minified = Path(tmp) / "bundle.min.js"
+            minified.write_text("a" * 40000, encoding="utf-8")
+            res_min = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(minified)}}},
+                config=cfg,
+            )
+            self.assertEqual(res_min["decision"], "deny")
+
     def test_100_turn_replay_cache_integrity_checkpoint_compression_and_latency(self) -> None:
         import asyncio
         import hashlib

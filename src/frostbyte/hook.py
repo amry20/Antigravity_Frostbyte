@@ -1795,6 +1795,36 @@ def _slice_byte_size_up_to(
         return None
 
 
+def _fit_slice_end_to_bytes(
+    path: Path,
+    start_line: int,
+    max_end_line: int,
+    limit_bytes: int,
+) -> int | None:
+    """Return the largest 1-based end_line in [start_line, max_end_line] fitting within limit_bytes.
+
+    Returns ``None`` if the file cannot be read or even ``start_line`` alone exceeds ``limit_bytes``.
+    """
+    try:
+        if not path.is_file() or start_line < 1 or max_end_line < start_line or limit_bytes <= 0:
+            return None
+        total = 0
+        last_ok: int | None = None
+        with path.open("rb") as fh:
+            for lineno, raw_line in enumerate(fh, start=1):
+                if lineno < start_line:
+                    continue
+                if lineno > max_end_line:
+                    break
+                if total + len(raw_line) > limit_bytes:
+                    break
+                total += len(raw_line)
+                last_ok = lineno
+        return last_ok
+    except OSError:
+        return None
+
+
 _SHELL_DUMP_VERBS = {"cat", "type", "get-content", "gc", "bat"}
 _SHELL_BOUNDED_FLAGS = {"-head", "-tail", "-first", "-last", "-totalcount", "-readcount"}
 _SHELL_VALUE_FLAGS = {"-encoding", "-delimiter", "-wait"}
@@ -2482,14 +2512,14 @@ def process_hook_payload(
                             slice_start_target = start_line if has_valid_start else 1
                             slice_end_target = slice_start_target + cfg.guard_read_max_lines - 1
                             slice_cap = cfg.guard_read_max_bytes * 2
-                            slice_bytes = _slice_byte_size_up_to(
+                            fitted_end = _fit_slice_end_to_bytes(
                                 file_path, slice_start_target, slice_end_target, slice_cap
                             )
-                            if slice_bytes is not None and slice_bytes <= slice_cap:
+                            if fitted_end is not None:
                                 overwrite_args: dict[str, Any] = (
-                                    {"offset": slice_start_target, "limit": cfg.guard_read_max_lines}
+                                    {"offset": slice_start_target, "limit": fitted_end - slice_start_target + 1}
                                     if tool_name == "sqz_read_file"
-                                    else {"StartLine": slice_start_target, "EndLine": slice_end_target}
+                                    else {"StartLine": slice_start_target, "EndLine": fitted_end}
                                 )
                                 eff_args = {**args, **overwrite_args}
                                 dedup_decision = _check_and_record_session_read(
@@ -2522,6 +2552,33 @@ def process_hook_payload(
                     if byte_size is not None and byte_size > bounded_byte_cap:
                         slice_bytes = _slice_byte_size_up_to(file_path, slice_start, slice_end, bounded_byte_cap)
                         if slice_bytes is not None and slice_bytes > bounded_byte_cap:
+                            if (
+                                _effective_auto_slice_read(cfg)
+                                and not is_mcp
+                                and tool_name in {"read_file", "view_file"}
+                                and suffix not in _DATA_LOG_SUFFIXES
+                            ):
+                                fitted_end = _fit_slice_end_to_bytes(
+                                    file_path, slice_start, slice_end, bounded_byte_cap
+                                )
+                                if fitted_end is not None:
+                                    overwrite_args = {"StartLine": slice_start, "EndLine": fitted_end}
+                                    eff_args = {**args, **overwrite_args}
+                                    dedup_decision = _check_and_record_session_read(
+                                        cfg,
+                                        sid=sid,
+                                        tool_name=tool_name,
+                                        abs_path=abs_path,
+                                        args=eff_args,
+                                        step_idx=step_idx,
+                                    )
+                                    if dedup_decision is not None:
+                                        return dedup_decision
+                                    _reset_discovery_streak(cfg, sid)
+                                    return {
+                                        "decision": "allow",
+                                        "overwrite": overwrite_args,
+                                    }
                             return {
                                 "decision": "deny",
                                 "reason": f"Requested line range exceeds {bounded_byte_cap} bytes. {hint}",

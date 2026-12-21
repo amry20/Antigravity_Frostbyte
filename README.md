@@ -9,7 +9,7 @@ A zero-dependency CLI condenser, `PreToolUse` hook, and cache-stable MITM prefix
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Zero Runtime Deps](https://img.shields.io/badge/dependencies-zero-22C55E?style=flat-square)](#architecture)
 [![Prompt Cache Safe](https://img.shields.io/badge/prompt%20cache-byte--stable-38BDF8?style=flat-square)](#layer-2--mitm-prefix-summarizer)
-[![Tests](https://img.shields.io/badge/tests-42%20passed-22C55E?style=flat-square)](#development--benchmarks)
+[![Tests](https://img.shields.io/badge/tests-1177%20collected-22C55E?style=flat-square)](#development--benchmarks)
 
 [Architecture](Architecture.md) · [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [CLI Reference](#cli-reference) · [Configuration](#configuration)
 
@@ -72,11 +72,15 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
 - **Actual cache telemetry**: Displays prompt, cached, and uncached input tokens from `usageMetadata`; logs a short hash of request configuration without logging its content.
 
-### Native Quality Mode Debate
+### Native Quality Mode & Verifier (Architecture C)
 
-On top of the condenser layers, FrostByte runs a native 3-engineer debate for plan quality: the Main IDE (executor) authors the plan of record, a **challenger** actor stress-tests it, and the helper acts as retrieval-only broker/verifier. All debate turns run on the native Antigravity flash backend (`debate_providers`, model env-configurable via `FROSTBYTE_DEBATE_FLASH_MODEL`); there is no browser-based transport. Synthesis and challenger turns may optionally escalate to a stronger model via the bridge or OpenAI-compatible API backends (`--synth-backend bridge|api` in the live benchmark), falling back to native flash on failure.
+On top of the condenser and MITM layers, FrostByte runs **Architecture C** by default: the Main IDE (executor) authors an evidence-first plan, a native `gemini-3-flash` **verifier** checks claims against real file slices (`debate_engine.py`), and `gemini-3.5-flash-lite` acts as a lightweight **Helper** (router, evidence packer, and fact-checker). All turns run natively without any web relay or browser transport. Multi-party collaboration/blind pre-analysis is opt-in only (`FROSTBYTE_ARCHITECTURE=collaboration`).
 
-Quality Mode is on by default (`FROSTBYTE_QUALITY_MODE=0` opts out to lean mode): blind pre-analysis, a bounded evidence pack, an external verifier, and `frostbyte accept` as the mandatory definition-of-done gate (approved plan + real passing tests) before a commit counts as accepted. Debate state lives on the collab blackboard (`collab/*.json`, routing decisions in `collab/auto_route.jsonl`) and is auditable read-only via `frostbyte collab-report`, `budget-report`, `token-audit`, `cost-report`, and `hook-stats`.
+Quality Mode is on by default (`FROSTBYTE_QUALITY_MODE=0` opts out): bounded evidence packing, deterministic `file:line` citation checks, and `frostbyte accept` as the definition-of-done gate (approved plan + real passing tests). State lives on the collab blackboard (`collab/*.json`, `collab/auto_route.jsonl`) and is auditable read-only via `frostbyte collab-report`, `budget-report`, `token-audit`, `cost-report`, and `hook-stats`.
+
+### ContextStore & MCP Server (`frostbyte mcp`)
+- **SQLite FTS5 archive (`context.db`)**: Large command outputs and externalized tool responses are indexed for targeted BM25 search (`fb_search`, `fb_read_slices`) while `detect_safe_mode()` blocks caching when credentials/secrets are detected.
+- **Composite MCP tools**: `fb_batch_search`, `fb_read_slices`, `fb_apply_edits`, `fb_execute`, `fb_batch`, and `fb_fetch` reduce multi-turn round-trips while keeping inline responses capped (`<= 8.8 KB`).
 
 ### Operations & Live Telemetry
 - **Single-window Windows supervisor (`frostbyte serve`)**: Runs the MITM proxy (hidden via `CREATE_NO_WINDOW`) and the live web monitor in one process bound to a Windows **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Closing the console window cleanly terminates all child processes with zero orphans.
@@ -184,14 +188,14 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 ## Development & Benchmarks
 
 ```powershell
-# Run the full test suite (42 unit & e2e tests)
+# Run the full test suite (1,177 tests across 94 test files)
 python -m pytest -v
 
 # Replay an Antigravity transcript to compare baseline vs V1 summarizer performance
 python tools/bench_mitm.py "<path-to-transcript.jsonl>" --mode compare
 ```
 
-### Project Structure
+### Project Structure (Core Modules — 70 modules in `src/frostbyte/`, 94 test files in `tests/`)
 
 ```text
 ├── src/frostbyte/

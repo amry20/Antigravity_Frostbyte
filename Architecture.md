@@ -1,9 +1,10 @@
 # Architecture — AntigravityFrostByte (`frostbyte`)
 
-**AntigravityFrostByte** (internal CLI/package: `frostbyte`) is a two-layer token-reduction and telemetry system for **Antigravity IDE** and **Gemini CLI**:
+**AntigravityFrostByte** (internal CLI/package: `frostbyte`) is a multi-layer token-reduction, prompt-cache protection, and telemetry system for **Antigravity IDE** and **Gemini CLI** (no web relay):
 
-1. **Layer 1 — CLI Hook Condenser (`PreToolUse`)**: condenses verbose shell/command output *before* it enters the conversation context, backed by an idempotent TTL cache.
-2. **Layer 2 — MITM Prefix Summarizer (`streamGenerateContent`)**: intercepts outgoing LLM payloads, deterministically condenses older history segments using `select_key_lines()` (V1), and freezes rewritten prefixes (`FrozenPrefixStore`) so server-side **prompt caching** stays hot across turns.
+1. **Layer 1 — CLI Hook Condenser & ContextStore (`PreToolUse` / `PreInvocation`)**: condenses verbose shell/command output *before* it enters the conversation context, archives oversized outputs into SQLite FTS5 (`context.db`) with `safe_mode` secret guards, and serves composite MCP tools (`frostbyte mcp`).
+2. **Layer 2 — MITM Pipeline & Prefix Stabilizer (`streamGenerateContent`)**: intercepts outgoing LLM payloads (`mitm_pipeline.py`), stabilizes `systemInstruction`/`tools` via `PinnedSystemStore` & `ToolDescCache`, preserves server-side **prompt caching**, runs model-TTL expiry/restart pruning, and provides optional `[FROSTBYTE_PROMPT_IMPROVE]`.
+3. **Layer 3 — Native Verifier (Architecture C)**: evidence-first plan verified by native `gemini-3-flash` (`debate_engine.py`) with `gemini-3.5-flash-lite` as lightweight router/evidence-packer (`smart_router.py`), gated by `frostbyte accept`.
 
 ---
 
@@ -18,10 +19,10 @@ flowchart LR
     COND --> LEDGER["SavingsLedger (ledger.jsonl)"]
     CACHE --> LEDGER
 
-    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + Rtk2MitmAddon (frostbyte_mitm_addon.py)"]
-    MITM --> REW["PrefixRewriter (mitm_summarizer.py)"]
-    REW <--> STORE["FrozenPrefixStore (frozen_prefixes.json)"]
-    REW -->|select_key_lines V1| LLM["Upstream Gemini / CloudCode API"]
+    IDE -->|HTTPS_PROXY :8082| MITM["mitmdump + FrostByteMitmAddon (frostbyte_mitm_addon.py)"]
+    MITM --> PIPE["MitmPipeline (mitm_pipeline.py)"]
+    PIPE <--> STORE["PinnedSystemStore + FrozenPrefixStore"]
+    PIPE -->|cache-stable payload| LLM["Upstream Gemini / CloudCode API"]
     MITM --> LEDGER
 
     SUP["Single-Window Supervisor (supervisor.py / frostbyte serve)"] -->|Job Object KILL_ON_JOB_CLOSE| MITM
@@ -45,7 +46,7 @@ flowchart LR
 
 ## Layer 2: MITM Prefix Summarizer (V1)
 
-`tools/mitm/frostbyte_mitm_addon.py` (`Rtk2MitmAddon`) runs inside `mitmdump` on port `8082` and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
+`tools/mitm/frostbyte_mitm_addon.py` (`FrostByteMitmAddon`) runs inside `mitmdump` on port `8082`, delegating request/response handling to `MitmPipeline` (`src/frostbyte/mitm_pipeline.py`), and intercepts `:generateContent` / `:streamGenerateContent` requests to `generativelanguage.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, and `cloudcode-pa.googleapis.com`.
 
 ### Protocol Safety Rules (`src/frostbyte/mitm_summarizer.py`)
 - **`functionCall` parts**: passed through **verbatim** (preserves tool call IDs and `thoughtSignature`).
