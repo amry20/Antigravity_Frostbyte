@@ -1725,12 +1725,78 @@ def resolve_runner_prefix(runner_override: str | None = None) -> str:
 _LIGHTWEIGHT_PASSTHROUGH_CMD_RE = re.compile(
     r"^\s*(?:"
     r"(?:pwd|Get-Location|gl|hostname|whoami|Get-Date)\s*$"
+    r"|(?:cd|Set-Location|sl)(?:\s+(?:/d|-Path|-LiteralPath))?(?:\s+(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+))?\s*$"
     r"|Test-Path\s+(?:-(?:Path|LiteralPath|PathType)\s+\S+\s*)*(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+)\s*$"
-    r"|git(?:\.exe)?\s+(?:rev-parse\s+(?:--short\s+)?(?:HEAD|--abbrev-ref\s+HEAD|--show-toplevel)|branch\s+--show-current|remote\s+-v)\s*$"
+    r"|git(?:\.exe)?\s+(?:"
+    r"rev-parse\s+(?:--short\s+)?(?:HEAD|--abbrev-ref\s+HEAD|--show-toplevel)"
+    r"|branch(?:\s+(?:--show-current|-a|--all|-v|-vv|--list))?"
+    r"|remote\s+-v"
+    r"|status(?:\s+(?:-s|--short|-b|--branch|-sb|-bs|--porcelain(?:=v[12])?|-u(?:no|normal)?|--untracked-files=(?:no|normal)))*"
+    r")\s*$"
     r"|(?:python(?:\d+(?:\.\d+)?)?|py|node|npm|dotnet|git|rustc|cargo|go|cmake)(?:\.exe)?\s+(?:--version|-V)\s*$"
     r")",
     re.IGNORECASE,
 )
+
+_BOUNDED_GIT_LOG_RE = re.compile(
+    r"^\s*git(?:\.exe)?\s+log\b",
+    re.IGNORECASE,
+)
+_BOUNDED_GIT_LOG_LIMIT_RE = re.compile(
+    r"(?:^|\s)(?:-n\s*([1-9]|[12]\d|30)|--max-count(?:=|\s+)([1-9]|[12]\d|30)|-([1-9]|[12]\d|30))(?:\s|$)"
+)
+_HEAVY_GIT_LOG_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-p|--patch|--stat|--numstat|--shortstat|--raw|-S\b|-G\b|--all\b|--follow\b)",
+    re.IGNORECASE,
+)
+
+_SHALLOW_LS_CMD_RE = re.compile(
+    r"^\s*(?:Get-ChildItem|gci|ls|dir)\b",
+    re.IGNORECASE,
+)
+_RECURSIVE_LS_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-Recurse\b|-Depth\b|-[a-zA-Z]*[rR][a-zA-Z]*\b|/s\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_unsafe_chain_meta(cmd: str) -> bool:
+    """Return True if cmd contains pipes, redirections, subshells, backticks, or `||`."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "`":
+            return True
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in {"|", ">", "<"}:
+                return True
+            if ch == "&" and not (i + 1 < n and cmd[i + 1] == "&") and not (i > 0 and cmd[i - 1] == "&"):
+                return True
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return True
+        i += 1
+    return False
+
+
+def _is_lightweight_passthrough_statement(stmt: str) -> bool:
+    """Return True if a single shell statement is inherently small and safe to pass through."""
+    s = stmt.strip()
+    if not s or _has_unquoted_shell_meta(s):
+        return False
+    if _LIGHTWEIGHT_PASSTHROUGH_CMD_RE.match(s):
+        return True
+    if _BOUNDED_GIT_LOG_RE.match(s):
+        return bool(_BOUNDED_GIT_LOG_LIMIT_RE.search(s)) and not bool(_HEAVY_GIT_LOG_FLAG_RE.search(s))
+    if _SHALLOW_LS_CMD_RE.match(s):
+        return not bool(_RECURSIVE_LS_FLAG_RE.search(s))
+    return False
 
 
 def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
@@ -1742,8 +1808,12 @@ def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
         return True
     if _SKIP_CMD_RE.match(stripped) or _INTERACTIVE_FLAG_RE.search(stripped):
         return True
-    if not _has_unquoted_shell_meta(stripped) and _LIGHTWEIGHT_PASSTHROUGH_CMD_RE.match(stripped):
+    if not _has_unquoted_shell_meta(stripped) and _is_lightweight_passthrough_statement(stripped):
         return True
+    if not _has_unsafe_chain_meta(stripped):
+        stmts = _split_shell_statements(stripped)
+        if 1 <= len(stmts) <= 6 and all(_is_lightweight_passthrough_statement(s) for s in stmts):
+            return True
     return False
 
 
@@ -2690,9 +2760,9 @@ def _build_session_tool_reminder(cfg: Config) -> str:
     )
     return (
         f"[FrostByte Tool Policy] Discover: {discover}. "
-        "Read: frostbyte read <path> (--outline|--symbol|--start --end) or bounded read_file. "
-        "Write: edit_file or frostbyte edit (avoid full-file write_file overwrite). "
-        "Pull-only advisories: frostbyte advisory --sid <sid> (mid-task helper notes; never pushed)."
+        "Single small file: native read_file/edit_file directly. "
+        "Multi-file/large output: fb_batch_search, fb_read_slices, fb_apply_edits, frostbyte read --outline/--start/--end, or frostbyte edit (avoid full-file write_file overwrite). "
+        "Advisories: frostbyte advisory --sid <sid>."
     )
 
 

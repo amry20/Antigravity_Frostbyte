@@ -497,30 +497,72 @@ def _detect_workspace_stack(
     sln_files = [f for f in top_files if f.lower().endswith((".sln", ".slnx"))]
     csproj_files = [f for f in top_files if f.lower().endswith(".csproj")]
     if sln_files or csproj_files:
-        tfm = ""
         probe_candidates: list[Path] = [root_path / "Directory.Build.props"]
-        probe_candidates.extend(root_path / f for f in csproj_files[:2])
-        if not csproj_files and time.perf_counter() < deadline:
-            for dname, _ in top_dirs[:6]:
-                for sub_cs in (root_path / dname).glob("*.csproj"):
-                    probe_candidates.append(sub_cs)
+        seen_probe: set[Path] = {root_path / "Directory.Build.props"}
+        for f in csproj_files[:8]:
+            p = root_path / f
+            if p not in seen_probe:
+                seen_probe.add(p)
+                probe_candidates.append(p)
+        skip_dotnet_dirs = {".git", "node_modules", "bin", "obj", ".vs", "packages", "wwwroot"}
+        if time.perf_counter() < deadline:
+            for dname, _ in top_dirs[:12]:
+                if dname.lower() in skip_dotnet_dirs or time.perf_counter() >= deadline:
+                    continue
+                dpath = root_path / dname
+                try:
+                    for sub_cs in dpath.glob("*.csproj"):
+                        if sub_cs not in seen_probe:
+                            seen_probe.add(sub_cs)
+                            probe_candidates.append(sub_cs)
+                        if len(probe_candidates) >= 16:
+                            break
+                    if len(probe_candidates) < 16:
+                        for child in dpath.iterdir():
+                            if (
+                                not child.is_dir()
+                                or child.name.lower() in skip_dotnet_dirs
+                                or time.perf_counter() >= deadline
+                            ):
+                                continue
+                            for nested_cs in child.glob("*.csproj"):
+                                if nested_cs not in seen_probe:
+                                    seen_probe.add(nested_cs)
+                                    probe_candidates.append(nested_cs)
+                                if len(probe_candidates) >= 16:
+                                    break
+                            if len(probe_candidates) >= 16:
+                                break
+                except OSError:
+                    pass
+                if len(probe_candidates) >= 16:
                     break
-                if len(probe_candidates) >= 3:
-                    break
+        tfm_versions: set[int] = set()
         for p in probe_candidates:
             if time.perf_counter() >= deadline:
                 break
             try:
                 if p.is_file():
                     chunk = p.read_text(encoding="utf-8", errors="ignore")[:8192]
-                    m = re.search(r"<TargetFrameworks?>\s*net(\d+)(?:\.\d+)?", chunk, re.IGNORECASE)
-                    if m:
-                        tfm = f" {m.group(1)}"
-                        break
+                    for tag_body in re.findall(
+                        r"<TargetFrameworks?>([^<]+)</TargetFrameworks?>",
+                        chunk,
+                        re.IGNORECASE,
+                    ):
+                        for ver_str in re.findall(r"\bnet(\d+)(?:\.\d+)?\b", tag_body, re.IGNORECASE):
+                            try:
+                                tfm_versions.add(int(ver_str))
+                            except ValueError:
+                                pass
             except OSError:
                 pass
         entry = sln_files[0] if sln_files else csproj_files[0]
-        tags.append(f".NET{tfm} ({entry})")
+        if tfm_versions:
+            ordered = sorted(tfm_versions, reverse=True)[:3]
+            tfm_label = " / ".join(f".NET {v}" for v in ordered)
+            tags.append(f"{tfm_label} ({entry})")
+        else:
+            tags.append(f".NET ({entry})")
 
     # 2. Embedded / Earthworm / Ringserver / C & C++
     has_earthworm = (

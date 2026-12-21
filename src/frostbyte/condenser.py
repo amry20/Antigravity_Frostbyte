@@ -47,6 +47,54 @@ _ERROR_KEY_RE = re.compile(
     r"(?i)^(?:err(?:or)?s?|exception|traceback|stack|fail(?:ed|ure|ures)?|warn(?:ing)?s?|status|exit_?code|code)$"
 )
 
+_DEPENDENCY_NOISE_PATH_RE = re.compile(
+    r"(?:^|[\s'\"(\[/\\])(?:"
+    r"node_modules"
+    r"|wwwroot[/\\]assets[/\\]libs"
+    r"|wwwroot[/\\]lib"
+    r"|bower_components"
+    r"|__pycache__"
+    r"|\.git[/\\]objects"
+    r"|obj[/\\](?:Debug|Release)"
+    r")[/\\]",
+    re.IGNORECASE,
+)
+
+_NOISE_SIGNAL_KEEP_RE = re.compile(
+    r"(?i)\b(?:error|exception|traceback|fatal|failed|failure|panic|segfault)\b"
+)
+
+
+def _filter_dependency_noise_lines(lines: list[str]) -> tuple[list[str], int]:
+    """Filter bulk third-party/generated path noise lines before head/tail truncation."""
+    noise_indices: list[int] = []
+    buckets: list[str] = []
+    seen_buckets: set[str] = set()
+    for idx, ln in enumerate(lines):
+        m = _DEPENDENCY_NOISE_PATH_RE.search(ln)
+        if m and not _NOISE_SIGNAL_KEEP_RE.search(ln):
+            noise_indices.append(idx)
+            raw_bucket = m.group(0).strip(" '\"([/\\").replace("\\", "/").lower()
+            if raw_bucket not in seen_buckets:
+                seen_buckets.add(raw_bucket)
+                buckets.append(raw_bucket)
+    if len(noise_indices) < 5:
+        return lines, 0
+    noise_set = set(noise_indices)
+    first_noise_idx = noise_indices[0]
+    bucket_label = ", ".join(buckets[:4])
+    marker = f"... [filtered {len(noise_indices)} dependency/asset noise lines: {bucket_label}] ..."
+    filtered: list[str] = []
+    inserted = False
+    for idx, ln in enumerate(lines):
+        if idx in noise_set:
+            if not inserted and idx == first_noise_idx:
+                filtered.append(marker)
+                inserted = True
+            continue
+        filtered.append(ln)
+    return filtered, len(noise_indices)
+
 
 @dataclass(frozen=True)
 class CondenseResult:
@@ -696,7 +744,13 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             candidate_lines, strategy = json_summary
             omitted = max(0, raw_lines - len(candidate_lines))
         else:
-            strategy = "head_tail"
+            filtered_lines, noise_dropped = _filter_dependency_noise_lines(candidate_lines)
+            if noise_dropped > 0:
+                candidate_lines = filtered_lines
+                omitted = max(omitted, noise_dropped)
+                strategy = "noise_filter"
+            else:
+                strategy = "head_tail"
 
     candidate_body = "\n".join(candidate_lines)
 

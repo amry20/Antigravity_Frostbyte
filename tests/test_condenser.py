@@ -197,6 +197,29 @@ class TestCondenser(unittest.TestCase):
         self.assertIn("LF will be replaced by CRLF", res.text)
         self.assertIn("clean line 2", res.text)
 
+    def test_condense_filters_dependency_noise_before_truncating_real_files(self) -> None:
+        lines = ["Project Summary Header: 3 real source files"]
+        lines.extend(f"web/node_modules/pkg-{i}/index.js" for i in range(60))
+        lines.extend(f"web/wwwroot/assets/libs/chart-{i}.min.js" for i in range(40))
+        lines.append("web/node_modules/broken/init.js:12: Error: failed to load native module")
+        lines.extend(
+            [
+                "src/MainApi/Program.cs",
+                "src/Worker/DigitizerService.cs",
+                "src/Shared/PacketParser.cs",
+            ]
+        )
+        raw = "\n".join(lines)
+        res = condense(raw, max_bytes=1024)
+        self.assertTrue(res.condensed)
+        self.assertIn("Project Summary Header: 3 real source files", res.text)
+        self.assertIn("src/MainApi/Program.cs", res.text)
+        self.assertIn("src/Shared/PacketParser.cs", res.text)
+        self.assertIn("filtered 100 dependency/asset noise lines", res.text)
+        # Error line inside node_modules is preserved
+        self.assertIn("Error: failed to load native module", res.text)
+        self.assertNotIn("pkg-25/index.js", res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

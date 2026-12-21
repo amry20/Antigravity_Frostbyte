@@ -211,3 +211,27 @@ def test_session_snapshot_detects_workspace_stack_markers(tmp_path: Path) -> Non
     snap = session_snapshot(str(tmp_path))
     assert "Stack: .NET 10 (SeismicApp.sln) | Earthworm C | Ringserver | Node/TS (package.json + esbuild)" in snap
 
+
+def test_session_snapshot_detects_multiple_dotnet_target_frameworks(tmp_path: Path) -> None:
+    (tmp_path / "NSI-AD24_NEO1_SYS.sln").write_text("", encoding="utf-8")
+    # Alphabetically first utility project targets net8.0; main projects target net10.0
+    (tmp_path / "A_Utility").mkdir()
+    (tmp_path / "A_Utility" / "Utility.csproj").write_text(
+        "<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "MainApi").mkdir(parents=True)
+    (tmp_path / "src" / "MainApi" / "MainApi.csproj").write_text(
+        "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "Worker").mkdir(parents=True)
+    (tmp_path / "src" / "Worker" / "Worker.csproj").write_text(
+        "<Project><PropertyGroup><TargetFrameworks>net10.0;net8.0</TargetFrameworks></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+
+    snap = session_snapshot(str(tmp_path))
+    assert "Stack: .NET 10 / .NET 8 (NSI-AD24_NEO1_SYS.sln)" in snap
+
+

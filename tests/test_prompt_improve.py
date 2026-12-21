@@ -2214,6 +2214,39 @@ def test_helper_llm_can_veto_confirmation_or_discussion_prompt(tmp_path: Path) -
     assert res_forced.action == "improve"
 
 
+def test_file_creation_intent_does_not_emit_missing_path_ragu_and_skips_simple_doc_creation(tmp_path: Path) -> None:
+    from frostbyte.prompt_improve import (
+        PromptEvidence,
+        detect_ambiguous_typos,
+        should_trigger_auto_improve,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    ev = PromptEvidence(mode="repo_no_memory", cwd=str(tmp_path), known_files=["src/app.py"])
+
+    # 1. File creation intent must NOT trigger "[RAGU] Path ... tidak ditemukan di repo"
+    for create_prompt in (
+        "pelajari dan buatkan memory.md untuk project ini bang",
+        "create docs/setup_guide.md for this repo",
+        "tambahkan file .cbmignore untuk repo ini",
+        "bikin config_local.yaml baru di root",
+    ):
+        warnings = detect_ambiguous_typos(create_prompt, ev)
+        assert not any("tidak ditemukan" in w for w in warnings), f"False alarm for {create_prompt!r}: {warnings}"
+
+    # 2. Non-creation reference to missing path still flags [RAGU]
+    edit_warnings = detect_ambiguous_typos("perbaiki bug di src/typo_fil.py", ev)
+    assert any("src/typo_fil.py" in w and "tidak ditemukan" in w for w in edit_warnings)
+
+    # 3. Short unambiguous standard doc creation prompt skips auto prompt_improve
+    ok, cls = should_trigger_auto_improve("pelajari dan buatkan memory.md untuk project ini bang")
+    assert ok is False
+    assert cls.action == "skip_already_clear"
+    assert cls.reason == "simple_clear_doc_creation"
+
+
+
 
 
 

@@ -271,7 +271,7 @@ class TestHookContract(unittest.TestCase):
         bom_payload = "\ufeff" + json.dumps(
             {
                 "hookEventName": "PreToolUse",
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git diff"}},
             }
         )
         out = json.loads(handle_hook_stdin(bom_payload))
@@ -1087,6 +1087,11 @@ class TestHookContract(unittest.TestCase):
             "Test-Path src/frostbyte/hook.py",
             "git rev-parse --short HEAD",
             "git branch --show-current",
+            "git status",
+            "git status -sb",
+            "git log -n 15 --oneline",
+            "Get-ChildItem",
+            "git status; git log -n 15; Get-ChildItem",
             "python --version",
         ]:
             payload = {
@@ -1096,13 +1101,20 @@ class TestHookContract(unittest.TestCase):
             res = process_hook_payload(payload, runner_prefix="frostbyte")
             self.assertEqual(res, {"decision": "allow"}, f"Expected direct passthrough for: {light_cmd}")
 
-        chained_payload = {
-            "conversationId": "conv-chain",
-            "hookEventName": "PreToolUse",
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Location; npm test"}},
-        }
-        res_chained = process_hook_payload(chained_payload, runner_prefix="frostbyte")
-        self.assertIn("overwrite", res_chained)
+        for heavy_cmd in [
+            "Get-Location; npm test",
+            "Get-ChildItem -Recurse",
+            "git log -n 15 -p",
+            "git log --oneline",
+            "git status | Select-Object -First 5",
+        ]:
+            heavy_payload = {
+                "conversationId": "conv-chain",
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": heavy_cmd}},
+            }
+            res_heavy = process_hook_payload(heavy_payload, runner_prefix="frostbyte")
+            self.assertIn("overwrite", res_heavy, f"Expected wrap for heavy cmd: {heavy_cmd}")
 
 
 if __name__ == "__main__":

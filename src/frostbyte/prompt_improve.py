@@ -329,6 +329,71 @@ _EXPLORATION_EXCLUDE_VERB_RE = re.compile(
 )
 
 
+_CREATE_FILE_INTENT_RE = re.compile(
+    r"\b(?:buat|buatkan|buatin|bikin|bikinkan|bikinin|tulis|tuliskan|"
+    r"tambah|tambahkan|create|generate|add|write|scaffold|init|initialize|inisialisasi|make)\b",
+    re.IGNORECASE,
+)
+
+_NEW_FILE_MARKER_RE = re.compile(r"\b(?:baru|new)\b", re.IGNORECASE)
+
+_SIMPLE_STANDARD_DOC_NAMES = frozenset(
+    {
+        "memory.md",
+        "readme.md",
+        "agents.md",
+        "architecture.md",
+        "changelog.md",
+        ".cbmignore",
+        ".gitignore",
+    }
+)
+
+_SIMPLE_DOC_EXCLUDE_VERB_RE = re.compile(
+    r"\b(?:fix|perbaiki|benerin|ubah|ganti|hapus|audit|refactor|implement|"
+    r"debug|optimasi|migrasi|investigasi|trace)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_path_creation_target(original: str, raw_p: str) -> bool:
+    """Return True when `original` asks to create/generate/write `raw_p` as a new file."""
+    low_orig = original.lower()
+    needle = raw_p.lower()
+    start = 0
+    while True:
+        idx = low_orig.find(needle, start)
+        if idx < 0:
+            break
+        prefix = original[max(0, idx - 64) : idx]
+        for sep in ("\n", ";", ". "):
+            if sep in prefix:
+                prefix = prefix.rsplit(sep, 1)[-1]
+        suffix = original[idx + len(raw_p) : idx + len(raw_p) + 24]
+        if _CREATE_FILE_INTENT_RE.search(prefix) or _NEW_FILE_MARKER_RE.search(suffix):
+            return True
+        start = idx + len(raw_p)
+    return False
+
+
+def _is_simple_clear_doc_creation_prompt(text: str) -> bool:
+    """Return True for short, unambiguous single-goal standard doc creation prompts."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean or "\n" in str(text or "").strip() or len(clean.split()) > 16:
+        return False
+    if not _CREATE_FILE_INTENT_RE.search(clean):
+        return False
+    if _SIMPLE_DOC_EXCLUDE_VERB_RE.search(clean):
+        return False
+    if _extract_negations(clean):
+        return False
+    paths = _extract_paths(clean)
+    if not paths or len(paths) > 2:
+        return False
+    bases = {p.split(":", 1)[0].replace("\\", "/").rsplit("/", 1)[-1].lower() for p in paths}
+    return bases.issubset(_SIMPLE_STANDARD_DOC_NAMES)
+
+
 def _is_exploration_only_prompt(text: str) -> bool:
     """Return True for short read-only orientation/onboarding prompts (e.g. 'Pelajari project ini')."""
     clean = " ".join(str(text or "").split()).strip()
@@ -554,6 +619,8 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
         return False, PromptClassification("skip_already_clear", "already_clear_prompt")
     if _is_exploration_only_prompt(clean):
         return False, PromptClassification("skip_exploration_only", "exploration_only_prompt")
+    if _is_simple_clear_doc_creation_prompt(clean):
+        return False, PromptClassification("skip_already_clear", "simple_clear_doc_creation")
     return True, cls
 
 
@@ -1732,6 +1799,8 @@ def detect_ambiguous_typos(original: str, evidence: PromptEvidence) -> list[str]
         if base in _RUNTIME_KNOWN_FILENAMES:
             continue
         if evidence.mode != "no_repo" and clean_p not in known_norm and base not in known_bases:
+            if _is_path_creation_target(original, raw_p):
+                continue
             target = Path(evidence.cwd) / raw_p.split(":", 1)[0]
             if not target.exists():
                 warnings.append(f"[RAGU] Path `{raw_p}` tidak ditemukan di repo — cek apakah ada typo nama file.")
@@ -1832,7 +1901,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         '{"should_improve": bool, "skip_reason": str, "tujuan": str, "konteks": [str], "batasan": [str], '
         '"tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str]}.\n'
         "Aturan ketat:\n"
-        "- Jika PROMPT hanya pertanyaan konfirmasi (mis. memastikan sisa PR/status), diskusi/minta pendapat, atau obrolan tanpa permintaan eksekusi nyata, WAJIB set `should_improve: false`, isi `skip_reason` ringkas (mis. `confirmation_question` / `opinion_or_discussion`), dan kosongkan slot lain.\n"
+        "- Jika PROMPT hanya pertanyaan konfirmasi (mis. memastikan sisa PR/status), diskusi/minta pendapat, obrolan tanpa permintaan eksekusi nyata, atau perintah singkat satu tujuan yang sudah sangat jelas tanpa ambiguitas/batasan rumit (mis. membuat file dokumentasi standar seperti MEMORY.md), WAJIB set `should_improve: false`, isi `skip_reason` ringkas (mis. `confirmation_question` / `opinion_or_discussion` / `already_clear_short_prompt`), dan kosongkan slot lain.\n"
         "- Jika PROMPT memang meminta eksekusi, perbaikan, audit, investigasi, atau perubahan nyata, set `should_improve: true`, `skip_reason: \"\"`, dan isi slot secara luwes, konkret, serta siap dieksekusi engineer.\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
@@ -1841,7 +1910,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         f"{tugas_rule}"
         "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
         f"{bukti_rule}"
-        "- `keraguan_typo`: HANYA typo ambigu pada path file, angka, atau kata larangan; JANGAN melaporkan typo ejaan bahasa sehari-hari yang maksudnya sudah jelas (mis. kebcoran/karean).\n"
+        "- `keraguan_typo`: HANYA typo ambigu pada path file, angka, atau kata larangan; JANGAN melaporkan path yang memang diminta dibuat baru (buat/buatkan/create/generate/add/write) sebagai 'tidak ditemukan', dan JANGAN melaporkan typo ejaan bahasa sehari-hari yang maksudnya sudah jelas (mis. kebcoran/karean).\n"
         "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"
         f"PROMPT:\n{original}\n\n"
         f"EVIDENCE:\n{ev_text}"
