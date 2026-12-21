@@ -521,6 +521,7 @@ class MitmPipeline:
                         "memory_digest": str(v.get("memory_digest") or ""),
                         "memory_rev": int(v.get("memory_rev") or 0),
                         "memory_block": str(v.get("memory_block") or ""),
+                        "saved_chars": max(0, int(v.get("saved_chars") or 0)),
                         "updated_at": ts or now,
                     },
                 )
@@ -2756,6 +2757,11 @@ class MitmPipeline:
                 and prune_epoch.get("mode") == "restart"
                 and len(contents) >= int(prune_epoch.get("cutoff", 0))
             )
+            has_persisted_expiry_epoch = (
+                prune_epoch is not None
+                and prune_epoch.get("mode") == "expiry"
+                and len(contents) >= int(prune_epoch.get("cutoff", 0))
+            )
             model_ttl_sec, model_ttl_src = self._resolve_model_cache_ttl_sec(model_name)
             eff_expiry_idle_sec = (
                 self._compaction_on_expiry_idle_override
@@ -2767,7 +2773,12 @@ class MitmPipeline:
                 if self._restart_deep_prune_min_idle_override is not None
                 else model_ttl_sec
             )
-            est_prompt_tokens = int(len(raw_text) // 4) if raw_text else 0
+            _est_already_saved_chars = int(strip_res["chars_removed"]) + (
+                int(prune_epoch.get("saved_chars") or 0)
+                if (has_persisted_expiry_epoch and prune_epoch is not None)
+                else 0
+            )
+            est_prompt_tokens = max(0, len(raw_text) - _est_already_saved_chars) // 4 if raw_text else 0
             if (
                 restart_detected
                 and not has_persisted_restart_epoch
@@ -2809,6 +2820,7 @@ class MitmPipeline:
             )
             expiry_triggered = idle_expiry_triggered or server_evicted_triggered
             expiry_trigger_reason = "server_evicted" if (server_evicted_triggered and not idle_expiry_triggered) else "idle_expiry"
+            restart_block_committed = False
             if (
                 (restart_detected and not has_persisted_restart_epoch)
                 or hard_size_triggered
@@ -2838,7 +2850,8 @@ class MitmPipeline:
                     )
                 if hard_size_triggered and not restart_detected and not is_reapply:
                     # Break-even gate on hard size cap: run on a copy first and commit only
-                    # when high-reduction criteria pass.
+                    # when high-reduction criteria pass. If rejected, leave restart_block_committed=False
+                    # so any persisted expiry prune epoch is still reapplied below.
                     _trial_contents = copy.deepcopy(contents)
                     _trial_res = prune_restart_context(
                         _trial_contents,
@@ -2848,7 +2861,12 @@ class MitmPipeline:
                         min_model_chars=self.restart_deep_prune_min_model_chars,
                         **prune_kwargs,
                     )
-                    _hs_saved_tok = int(_trial_res["saved_chars"]) // 4
+                    _prior_expiry_saved = (
+                        int(prune_epoch.get("saved_chars") or 0)
+                        if (has_persisted_expiry_epoch and prune_epoch is not None)
+                        else 0
+                    )
+                    _hs_saved_tok = max(0, int(_trial_res["saved_chars"]) - _prior_expiry_saved) // 4
                     _hs_ratio = _hs_saved_tok / max(1, est_prompt_tokens)
                     if (
                         int(_trial_res["stubs_count"]) > 0
@@ -2857,6 +2875,7 @@ class MitmPipeline:
                     ):
                         contents[:] = _trial_contents
                         restart_prune_res = _trial_res
+                        restart_block_committed = True
                     else:
                         self._debug_req(
                             method,
@@ -2875,6 +2894,7 @@ class MitmPipeline:
                         min_model_chars=self.restart_deep_prune_min_model_chars,
                         **prune_kwargs,
                     )
+                    restart_block_committed = True
                 if int(restart_prune_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
@@ -2979,14 +2999,16 @@ class MitmPipeline:
                         f"cutoff={prune_cutoff} preserved_idx={restart_prune_res.get('preserved_last_test_idx')} "
                         f"stub_idx={_stub_disp} reapply={is_reapply}",
                     )
-            elif expiry_triggered or (
-                prune_epoch is not None
-                and prune_epoch.get("mode") == "expiry"
-                and len(contents) >= int(prune_epoch.get("cutoff", 0))
-                and codex_meta is None
-                and not is_helper
-                and not is_checkpoint
+            if not restart_block_committed and (
+                expiry_triggered
+                or (
+                    has_persisted_expiry_epoch
+                    and codex_meta is None
+                    and not is_helper
+                    and not is_checkpoint
+                )
             ):
+                expiry_committed_new = False
                 if expiry_triggered:
                     prune_cutoff = max(0, len(contents) - self.compaction_on_expiry_keep_tail_msgs)
                     expiry_kwargs: dict[str, Any] = {}
@@ -3006,7 +3028,12 @@ class MitmPipeline:
                         min_chars=self.compaction_on_expiry_min_chars,
                         **expiry_kwargs,
                     )
-                    _ec_saved_tok = int(_trial_er["saved_chars"]) // 4
+                    _prior_exp_saved = (
+                        int(prune_epoch.get("saved_chars") or 0)
+                        if (has_persisted_expiry_epoch and prune_epoch is not None)
+                        else 0
+                    )
+                    _ec_saved_tok = max(0, int(_trial_er["saved_chars"]) - _prior_exp_saved) // 4
                     _ec_ratio = _ec_saved_tok / max(1, est_prompt_tokens)
                     if (
                         int(_trial_er["stubs_count"]) > 0
@@ -3016,6 +3043,7 @@ class MitmPipeline:
                     ):
                         contents[:] = _trial_ec
                         expiry_res = _trial_er
+                        expiry_committed_new = True
                     else:
                         self._debug_req(
                             method,
@@ -3027,6 +3055,15 @@ class MitmPipeline:
                             f"min_saved={self.reactive_compact_min_saved_tokens} "
                             f"min_ratio={self.reactive_compact_min_ratio:.2f}",
                         )
+                        if has_persisted_expiry_epoch and prune_epoch is not None:
+                            prune_cutoff = int(prune_epoch["cutoff"])
+                            expiry_res = prune_expired_tool_outputs(
+                                contents,
+                                self._get_context_store(),
+                                keep_tail_msgs=max(0, len(contents) - prune_cutoff),
+                                min_chars=self.compaction_on_expiry_min_chars,
+                                pinned_preserved_test_idx=prune_epoch.get("preserved_idx"),
+                            )
                 else:
                     expiry_res = prune_expired_tool_outputs(
                         contents,
@@ -3035,12 +3072,13 @@ class MitmPipeline:
                         min_chars=self.compaction_on_expiry_min_chars,
                         **expiry_kwargs,
                     )
+                    expiry_committed_new = bool(expiry_triggered)
                 if server_evicted_triggered and session_key is not None:
                     self._server_evicted_sessions.discard(session_key)
                 if int(expiry_res["stubs_count"]) > 0:
                     ext_modified = True
                     outcome.metadata["frostbyte_mitm"] = True
-                    if expiry_triggered and session_key is not None:
+                    if expiry_committed_new and session_key is not None:
                         _ext_existing = sorted(self._externalize_preserved_raw_indices.get(session_key) or [])
                         self._prune_epochs[session_key] = {
                             "mode": "expiry",
@@ -3049,25 +3087,33 @@ class MitmPipeline:
                             "stub_indices": list(expiry_res.get("stub_indices") or []),
                             "model_summary_indices": [],
                             "externalize_raw_indices": _ext_existing,
+                            "saved_chars": int(expiry_res["saved_chars"]),
                             "updated_at": time.time(),
                         }
                         self._save_prune_epochs()
                         self.stats["expiry_compactions"] += 1
                         self.stats["expiry_chars_saved"] += int(expiry_res["saved_chars"])
                         self.stats["expiry_stubs_created"] += int(expiry_res["stubs_count"])
+                    elif (
+                        not expiry_committed_new
+                        and prune_epoch is not None
+                        and not prune_epoch.get("saved_chars")
+                        and int(expiry_res["saved_chars"]) > 0
+                    ):
+                        prune_epoch["saved_chars"] = int(expiry_res["saved_chars"])
                     _estub_list = list(expiry_res.get("stub_indices") or [])
                     _estub_disp = _estub_list[:16]
                     self._debug_req(
                         method,
                         host,
                         path,
-                        f"EXPIRY-COMPACT reason={expiry_trigger_reason if expiry_triggered else 'reapply'} "
+                        f"EXPIRY-COMPACT reason={expiry_trigger_reason if expiry_committed_new else 'reapply'} "
                         f"ttl_src={model_ttl_src} idle={idle_seconds if idle_seconds is not None else -1:.1f}s "
                         f"thr={eff_expiry_idle_sec:.0f}s "
                         f"chars={expiry_res['raw_chars']}->{expiry_res['out_chars']} "
                         f"saved={expiry_res['saved_chars']} stubs={expiry_res['stubs_count']} "
                         f"cutoff={prune_cutoff} preserved_idx={expiry_res.get('preserved_last_test_idx')} "
-                        f"stub_idx={_estub_disp} reapply={not expiry_triggered}",
+                        f"stub_idx={_estub_disp} reapply={not expiry_committed_new}",
                     )
             ext_res: dict[str, Any] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
             if self.externalize_large_responses:
@@ -3883,9 +3929,19 @@ class MitmPipeline:
                 or req_meta.get("compacted")
                 or req_meta.get("compact_new_epoch")
             )
-            if prev_snap is None and lane_rewritten and tracks:
-                now_wall = time.time()
+            now_wall_lane = time.time()
+            prev_snap_updated_at = prev_snap.get("updated_at") if isinstance(prev_snap, dict) else None
+            prev_snap_is_stale = bool(
+                isinstance(prev_snap_updated_at, (int, float))
+                and prev_snap_updated_at > 0
+                and (now_wall_lane - float(prev_snap_updated_at)) >= cache_ttl_sec
+            )
+            if (prev_snap is None or prev_snap_is_stale) and tracks:
+                best_warm_root: str | None = None
+                best_warm_ts = -1.0
                 for old_root in reversed(list(tracks.keys())):
+                    if old_root == lane_root:
+                        continue
                     cand_snap = tracks.get(old_root)
                     if not isinstance(cand_snap, dict):
                         continue
@@ -3900,15 +3956,30 @@ class MitmPipeline:
                         continue
                     snap_updated_at = cand_snap.get("updated_at")
                     if isinstance(snap_updated_at, (int, float)) and snap_updated_at > 0:
-                        if (now_wall - float(snap_updated_at)) >= cache_ttl_sec:
+                        if (now_wall_lane - float(snap_updated_at)) >= cache_ttl_sec:
                             continue
-                    elif idle_sec is not None:
+                        cand_ts = float(snap_updated_at)
+                    elif lane_rewritten and idle_sec is not None:
                         if float(idle_sec) >= cache_ttl_sec:
                             continue
+                        cand_ts = 0.0
                     else:
                         continue
-                    prev_snap = tracks.pop(old_root)
-                    break
+                    if cand_ts > best_warm_ts:
+                        best_warm_ts = cand_ts
+                        best_warm_root = old_root
+                if best_warm_root is not None:
+                    if lane_rewritten:
+                        prev_snap = tracks.pop(best_warm_root)
+                    elif prev_snap_is_stale:
+                        # Lane flipped back to a TTL-expired root while another lane was warm:
+                        # compare against the recently warm lane so msg[0]_changed is diagnosed
+                        # instead of falsely blaming upstream_eviction on a stale track.
+                        prev_snap = tracks.get(best_warm_root)
+                        prev_snap_is_stale = False
+                elif prev_snap_is_stale:
+                    # Matched lane is TTL-expired and no other lane is warm.
+                    prev_snap = None
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
             prev_peak_ct = int(prev_snap.get("peak_cached_tokens") or 0) if prev_snap is not None else 0
             prev_peak_at = prev_snap.get("peak_updated_at") if prev_snap is not None else None

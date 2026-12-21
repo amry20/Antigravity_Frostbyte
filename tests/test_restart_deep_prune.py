@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -838,6 +839,267 @@ def test_externalize_preserve_raw_indices_persists_across_restart(
     c2 = json.loads(r2.rewritten_text)["request"]["contents"] if r2.rewritten_text else contents2
     assert "archived in ContextStore" not in c2[2]["parts"][0]["functionResponse"]["response"]["output"]
     assert c2[2] == c1[2]
+
+
+def _make_usage_bytes(prompt_tokens: int, cached_tokens: int) -> bytes:
+    return json.dumps({
+        "response": {
+            "usageMetadata": {
+                "promptTokenCount": prompt_tokens,
+                "cachedContentTokenCount": cached_tokens,
+            }
+        }
+    }).encode("utf-8")
+
+
+def test_hard_size_cap_rejection_preserves_persisted_expiry_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for 01:00:39Z cache drop: when a session already has a persisted
+    mode='expiry' prune epoch and raw_text crosses hard_size_compact_tokens, a rejected
+    hard-size break-even check must NOT skip reapplying the expiry epoch.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "60")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "2")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "50000")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_SAVED_TOKENS", "999999")
+    monkeypatch.setenv("FROSTBYTE_REACTIVE_COMPACT_MIN_RATIO", "0.95")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    hdrs = {"authorization": "Bearer <redacted>"}
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+
+    # Turn 1: establish session and warm cache.
+    r1 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}}),
+    ))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=10000, cached_tokens=9000),
+        metadata=r1.metadata,
+    )
+
+    # Simulate idle >= 60s so EXPIRY-COMPACT creates a persisted mode='expiry' epoch.
+    for k in list(pipe._last_session_response_ts.keys()):
+        pipe._last_session_response_ts[k] = time.monotonic() - 120.0
+    contents2 = contents + [
+        {"role": "model", "parts": [{"text": "Proceeding."}]},
+        {"role": "user", "parts": [{"text": "Next step."}]},
+    ]
+    r2 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}}),
+    ))
+    c2 = json.loads(r2.rewritten_text)["request"]["contents"]
+    assert "[pruned " in c2[2]["parts"][0]["functionResponse"]["response"]["output"]
+    assert pipe.stats["expiry_compactions"] == 1
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=6000, cached_tokens=0),
+        metadata=r2.metadata,
+    )
+
+    # Turn 3 (warm, idle ~0s): lower hard_size_compact_tokens so hard_size_triggered=True
+    # while break-even gate rejects. Expiry epoch MUST still be reapplied identically!
+    pipe.hard_size_compact_tokens = 100
+    contents3 = contents2 + [
+        {"role": "model", "parts": [{"text": "Done checking."}]},
+        {"role": "user", "parts": [{"text": "Continue."}]},
+    ]
+    r3 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents3}}),
+    ))
+    c3 = json.loads(r3.rewritten_text)["request"]["contents"]
+    assert c3[2] == c2[2], "Persisted expiry stub must remain applied after hard-size break-even rejection"
+    dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8", errors="replace")
+    assert "HARD-SIZE-COMPACT-SKIP reason=breakeven_rejected" in dbg
+    assert "EXPIRY-COMPACT reason=reapply" in dbg
+
+
+def test_hard_size_cap_subtracts_persisted_expiry_saved_chars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """est_prompt_tokens must subtract persisted expiry saved_chars so hard_size_compact_tokens
+    does not fire spuriously when post-expiry prompt size is well below the cap.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "1")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "60")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "2")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "200000")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    contents = _build_large_session_contents()
+    hdrs = {"authorization": "Bearer <redacted>"}
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+
+    raw1 = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents}})
+    r1 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=raw1,
+    ))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=10000, cached_tokens=9000),
+        metadata=r1.metadata,
+    )
+
+    for k in list(pipe._last_session_response_ts.keys()):
+        pipe._last_session_response_ts[k] = time.monotonic() - 120.0
+    contents2 = contents + [
+        {"role": "model", "parts": [{"text": "Ok."}]},
+        {"role": "user", "parts": [{"text": "Next."}]},
+    ]
+    raw2 = json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents2}})
+    r2 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=raw2,
+    ))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=4000, cached_tokens=0),
+        metadata=r2.metadata,
+    )
+
+    # Set hard_size_compact_tokens between post-expiry tokens and raw tokens.
+    epoch = next(iter(pipe._prune_epochs.values()))
+    saved_chars = int(epoch.get("saved_chars") or 0)
+    assert saved_chars > 4000
+    raw_tok = len(raw2) // 4
+    post_tok = (len(raw2) - saved_chars) // 4
+    assert raw_tok > post_tok + 500
+    pipe.hard_size_compact_tokens = post_tok + 250
+
+    contents3 = contents2 + [
+        {"role": "model", "parts": [{"text": "Step 3."}]},
+        {"role": "user", "parts": [{"text": "Go."}]},
+    ]
+    r3 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"contents": contents3}}),
+    ))
+    assert r3.rewritten_text is not None
+    dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8", errors="replace")
+    assert "HARD-SIZE-COMPACT-SKIP" not in dbg
+    assert "EXPIRY-COMPACT reason=reapply" in dbg
+
+
+def test_cache_drop_diff_does_not_blame_upstream_on_stale_lane_flip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a request's lane_root flips back to a TTL-expired track while another lane
+    was recently warm, CACHE-DROP-DIFF must diagnose msg[0]_changed against the warm lane
+    instead of falsely reporting upstream_eviction against the stale track.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "0")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    hdrs = {"authorization": "Bearer <redacted>"}
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    sys_inst = {"parts": [{"text": "Conversation ID: 596cd5f3-a11a-481f-8abc-e4665cebe0d1"}]}
+
+    # Turn 1: Lane A (will become stale).
+    c_a = [
+        {"role": "user", "parts": [{"text": "Lane A root prompt."}]},
+        {"role": "model", "parts": [{"text": "Ack A."}]},
+        {"role": "user", "parts": [{"text": "Continue A."}]},
+    ]
+    r1 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": c_a}}),
+    ))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=73569, cached_tokens=71045),
+        metadata=r1.metadata,
+    )
+    # Age Lane A past TTL (76 minutes ago).
+    for tracks in pipe._session_cache_tracks.values():
+        for snap in tracks.values():
+            snap["updated_at"] = time.time() - 4560.0
+
+    # Turn 2: Lane B is warm (updated 1s ago, cached_tokens=126054).
+    c_b = [
+        {"role": "user", "parts": [{"text": "Lane B mutated root prompt."}]},
+        {"role": "model", "parts": [{"text": "Ack B."}]},
+        {"role": "user", "parts": [{"text": "Continue B."}]},
+    ]
+    r2 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": c_b}}),
+    ))
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=128923, cached_tokens=126054),
+        metadata=r2.metadata,
+    )
+
+    # Turn 3: Flips back to Lane A root with cached_tokens=0 (1s after Lane B).
+    c_a2 = c_a + [
+        {"role": "model", "parts": [{"text": "Step 2."}]},
+        {"role": "user", "parts": [{"text": "Step 3."}]},
+    ]
+    r3 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-helium", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": c_a2}}),
+    ))
+    res3 = pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=127499, cached_tokens=0),
+        metadata=r3.metadata,
+    )
+    assert res3.usage_entry["cache_drop_reason"] == "msg[0]_changed"
+    assert res3.usage_entry.get("wire_identical") is False
+
 
 
 
