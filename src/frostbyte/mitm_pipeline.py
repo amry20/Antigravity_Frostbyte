@@ -828,6 +828,19 @@ class MitmPipeline:
         self.idle_compact_min_chars = int(cfg.get("idle_compact_min_chars", 140_000))
         self.restart_compact = bool(cfg.get("restart_compact", True))
         self.restart_compact_min_idle_sec = float(cfg.get("restart_compact_min_idle_sec", 240))
+        self.prompt_improve_mode = str(cfg.get("prompt_improve_mode") or "prefix").strip().lower()
+        if self.prompt_improve_mode not in {"off", "prefix", "auto"}:
+            self.prompt_improve_mode = "prefix"
+        self._prompt_improve_mode_override: str | None = None
+        if self._shaping_cfg_path.exists():
+            try:
+                _raw_sc = json.loads(self._shaping_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(_raw_sc, dict):
+                    _raw_pi = str(_raw_sc.get("prompt_improve_mode") or "").strip().lower()
+                    if _raw_pi in {"off", "prefix", "auto"}:
+                        self._prompt_improve_mode_override = _raw_pi
+            except (OSError, ValueError):
+                pass
         self.verify_compact = bool(cfg.get("verify_compact", True))
         self.verify_compact_min_chars = int(cfg.get("verify_compact_min_chars", 100_000))
         self.verify_compact_min_messages = int(cfg.get("verify_compact_min_messages", 12))
@@ -1145,6 +1158,7 @@ class MitmPipeline:
             extract_prefix_trigger,
             improve_prompt,
             prompt_improve_mode,
+            should_trigger_auto_improve,
         )
 
         if not isinstance(contents, list) or not contents:
@@ -1189,7 +1203,8 @@ class MitmPipeline:
                 msg["parts"].append({"text": cache[ck]})
                 reapplied_any = True
 
-        mode = prompt_improve_mode()
+        self._refresh_shaping_config()
+        mode = getattr(self, "_prompt_improve_mode_override", None) or prompt_improve_mode()
         if mode == "off":
             return reapplied_any
 
@@ -1225,6 +1240,10 @@ class MitmPipeline:
             return reapplied_any
         if not clean_prompt:
             return reapplied_any
+        if mode == "auto" and not has_prefix:
+            should_trigger, _auto_cls = should_trigger_auto_improve(clean_prompt)
+            if not should_trigger:
+                return reapplied_any
 
         step_hash = hashlib.sha256(target_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         cache_key = f"{scope}::{step_hash}"

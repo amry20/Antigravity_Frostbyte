@@ -2253,6 +2253,25 @@
 
   <!-- Prompt Composer Tab Section (Tahap 1: no IDE injection) -->
   <section id="sec-composer" class="grid-12 is-hidden" aria-label="Prompt Composer">
+    <article class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Konfigurasi Prompt Improvement</h2>
+          <span id="pi-config-meta" class="panel-meta">Mode: prefix (live tanpa restart)</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="pi-mode-select" class="cfg-input" style="width:auto;min-width:155px;" aria-label="Mode Prompt Improvement" onchange="setPromptImproveMode(this.value)">
+            <option value="prefix">Mode: Prefix (++)</option>
+            <option value="auto">Mode: Auto (Gerbang)</option>
+            <option value="off">Mode: Off (Mati)</option>
+          </select>
+          <button id="btn-pi-toggle" type="button" class="btn active" aria-pressed="true" onclick="togglePromptImproveEnabled()" title="Aktifkan atau matikan Prompt Improvement (live, tanpa restart)">
+            <span id="pi-toggle-dot" class="dot on" aria-hidden="true"></span>
+            <span id="pi-toggle-badge">Prompt Improvement: ON</span>
+          </button>
+        </div>
+      </div>
+    </article>
     <article class="panel span-5">
       <div class="panel-head">
         <div class="panel-title-wrap">
@@ -2970,6 +2989,62 @@ async function runPromptImprove() {
 
 let _composerLogItems = [];
 let _composerLogSelectedIdx = -1;
+let _promptImproveMode = 'prefix';
+let _lastActivePiMode = 'prefix';
+let _piConfigBusy = false;
+
+function renderPromptImproveConfig(mode) {
+  const norm = (mode === 'off' || mode === 'auto' || mode === 'prefix') ? mode : 'prefix';
+  _promptImproveMode = norm;
+  if (norm !== 'off') _lastActivePiMode = norm;
+  const enabled = norm !== 'off';
+  const btn = document.getElementById('btn-pi-toggle');
+  const dot = document.getElementById('pi-toggle-dot');
+  const badge = document.getElementById('pi-toggle-badge');
+  const sel = document.getElementById('pi-mode-select');
+  const meta = document.getElementById('pi-config-meta');
+  if (btn) {
+    btn.classList.toggle('active', enabled);
+    btn.setAttribute('aria-pressed', String(enabled));
+  }
+  if (dot) dot.className = enabled ? 'dot on' : 'dot off';
+  if (badge) badge.textContent = enabled ? `Prompt Improvement: ON (${norm})` : 'Prompt Improvement: OFF';
+  if (sel && sel.value !== norm) sel.value = norm;
+  if (meta) {
+    const desc = norm === 'auto'
+      ? 'Auto (gerbang otomatis aktif, live tanpa restart)'
+      : (norm === 'prefix'
+        ? 'Prefix (aktif saat awalan ++, live tanpa restart)'
+        : 'Mati (tidak menyuntikkan improvement ke IDE)');
+    meta.textContent = `Mode: ${desc}`;
+  }
+}
+
+async function setPromptImproveMode(nextMode) {
+  if (_piConfigBusy) return;
+  const norm = (nextMode === 'off' || nextMode === 'auto' || nextMode === 'prefix') ? nextMode : 'prefix';
+  _piConfigBusy = true;
+  const btn = document.getElementById('btn-pi-toggle');
+  const sel = document.getElementById('pi-mode-select');
+  if (btn) btn.disabled = true;
+  if (sel) sel.disabled = true;
+  try {
+    await saveShapingPatch(
+      { prompt_improve_mode: norm },
+      `Prompt Improvement mode: ${norm}`
+    );
+    renderPromptImproveConfig(norm);
+  } finally {
+    _piConfigBusy = false;
+    if (btn) btn.disabled = false;
+    if (sel) sel.disabled = false;
+  }
+}
+
+async function togglePromptImproveEnabled() {
+  const nextMode = _promptImproveMode === 'off' ? (_lastActivePiMode || 'prefix') : 'off';
+  await setPromptImproveMode(nextMode);
+}
 
 function _escPi(val) {
   return String(val == null ? '' : val)
@@ -3039,6 +3114,9 @@ async function loadPromptImproveLog() {
     if (!data.ok) {
       if (metaEl) metaEl.textContent = 'Gagal memuat log';
       return;
+    }
+    if (data.prompt_improve_mode) {
+      renderPromptImproveConfig(data.prompt_improve_mode);
     }
     _composerLogItems = Array.isArray(data.items) ? data.items : [];
     if (metaEl) metaEl.textContent = `${_composerLogItems.length} entri`;
@@ -3873,6 +3951,9 @@ function renderOutputUsage(d) {
   }
   if (badgeFs) {
     badgeFs.textContent = frostShieldEnabled ? 'FrostShield: ON' : 'FrostShield: OFF';
+  }
+  if (typeof renderPromptImproveConfig === 'function' && sc.prompt_improve_mode) {
+    renderPromptImproveConfig(sc.prompt_improve_mode);
   }
   const fsStatsEl = document.getElementById('cfg-frostshield-stats');
   const cxResets = Number(mitm.codex_chain_resets || 0);

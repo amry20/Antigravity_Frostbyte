@@ -1751,7 +1751,15 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         except ValueError:
                             limit = 30
                 items = load_prompt_improve_log(Path(m_dir) / "prompt_improve_log.jsonl", limit=limit)
-                self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+                shaping_cfg = load_shaping_config(m_dir)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "items": items,
+                        "prompt_improve_mode": str(shaping_cfg.get("prompt_improve_mode") or "prefix"),
+                    },
+                )
                 return
             if path == "/api/epoch-memory":
                 from urllib.parse import parse_qs
@@ -2017,6 +2025,14 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
                         {"ok": False, "error": "compact_mode must be 'deterministic' or 'llm_fallback'"},
+                    )
+                    return
+            if "prompt_improve_mode" in body:
+                pim = body["prompt_improve_mode"]
+                if not isinstance(pim, str) or pim.strip().lower() not in {"off", "prefix", "auto"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "prompt_improve_mode must be 'off', 'prefix', or 'auto'"},
                     )
                     return
             if "model_condense_mode" in body:

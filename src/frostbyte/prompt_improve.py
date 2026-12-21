@@ -70,6 +70,9 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "composer": ("composer", "dashboard", "html", "prompt_improve", "prompt", "riwayat", "history", "ui"),
     "ui": ("ui", "dashboard", "html", "css", "panel", "tab", "composer", "dropdown"),
     "prompt": ("prompt", "prompt_improve", "composer", "slot-fill", "awalan"),
+    "improvement": ("improvement", "prompt_improve", "prompt", "composer", "slot-fill", "awalan"),
+    "berisik": ("berisik", "noise", "prompt_improve", "prompt", "relevansi", "filter"),
+    "noise": ("noise", "berisik", "prompt_improve", "prompt", "relevansi", "filter"),
     "compact": ("compact", "compaction", "breakeven", "impas", "prune", "hard-size", "expiry"),
     "helper": ("helper", "slot-fill", "proxyhandler", "generatecontent", "flash-lite", "flash"),
     "token": ("token", "pemborosan", "uncached", "usage", "debug", "drop", "thoughts_dropped", "hook", "mitm", "prefix", "compact", "prune"),
@@ -140,7 +143,34 @@ _DESTRUCTIVE_RE = re.compile(
 )
 
 _SHORT_CONTINUATION_RE = re.compile(
-    r"^\s*(?:ya|iya|ok|oke|okay|lanjut|lanjutkan|gas|sip|commit|push|done|next|coba|cek|tes|test|yes|no|stop|batal|skip|y|n)\s*[.!?]*\s*$",
+    r"^\s*(?:ya|iya|ok|oke|okay|lanjut|lanjutkan|teruskan|gas|sip|siap|baik|mantap|bagus|"
+    r"paham|mengerti|noted|roger|lgtm|makasih|thanks|commit|push|done|next|coba|cek|tes|test|"
+    r"yes|no|stop|batal|skip|y|n)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+_CONTINUATION_PHRASE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:ya|iya|ok|oke|okay|sip|siap|boleh|tolong|gas)\s+)?"
+    r"(?:lanjut|lanjutkan|teruskan)(?:\s+(?:yang\s+tadi|yg\s+tadi|tadi|saja|aja|ya|dong|bos|gan|"
+    r"ke\s+(?:tahap|bagian|langkah)\s+(?:berikutnya|selanjutnya)|"
+    r"(?:tahap|bagian|langkah)\s+(?:berikutnya|selanjutnya)|berikutnya|selanjutnya))?"
+    r"|(?:ok|oke|okay|ya|iya|sip|siap)\s+(?:sip|siap|baik|mantap|bagus|gas|boleh|betul|paham|mengerti|makasih|terima\s+kasih|thanks)"
+    r"|(?:terima\s+kasih|makasih(?:\s+banyak)?|thank\s+you|thanks(?:\s+a\s+lot)?)"
+    r"|(?:please\s+)?(?:continue|go\s+ahead|keep\s+going|proceed|carry\s+on)"
+    r"|(?:sounds\s+good|looks\s+good(?:\s+to\s+me)?|all\s+good)"
+    r")\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+_STATUS_QUESTION_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:sudah|udah|sdh|belum|blm)\s+(?:selesai|beres|kelar|jadi|jalan|aman)(?:\s+(?:belum|blm|kah|ya))?"
+    r"|(?:masih|lagi)\s+(?:jalan|proses|running|progress)"
+    r"|(?:status(?:nya)?\s+(?:gimana|bagaimana|apa)|(?:gimana|bagaimana)\s+(?:status(?:nya)?|hasil(?:nya)?|progres(?:nya)?))"
+    r"|(?:ada\s+update(?:\s+baru)?)"
+    r"|(?:done\s+yet|is\s+it\s+done|are\s+you\s+done|any\s+update)"
+    r")\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
 
@@ -276,10 +306,14 @@ def classify_prompt(prompt: str) -> PromptClassification:
             flags=flags,
         )
 
-    if _SHORT_CONTINUATION_RE.match(clean):
+    if _SHORT_CONTINUATION_RE.match(clean) or _CONTINUATION_PHRASE_RE.match(clean):
         return PromptClassification("skip_short_continuation", "short_continuation")
 
-    has_action = bool(_ACTION_VERB_RE.search(clean))
+    norm_for_action = _normalize_light_typos(clean)
+    has_action = bool(_ACTION_VERB_RE.search(clean) or _ACTION_VERB_RE.search(norm_for_action))
+    if _STATUS_QUESTION_RE.match(clean) and not has_action:
+        return PromptClassification("skip_pure_question", "pure_question")
+
     if clean.endswith("?") and not re.search(r"\b(tolong|silakan|langsung|gas|kerjakan)\b", clean, re.IGNORECASE):
         if _PURE_QUESTION_START_RE.search(clean) or not has_action:
             return PromptClassification("skip_pure_question", "pure_question")
@@ -291,6 +325,12 @@ def classify_prompt(prompt: str) -> PromptClassification:
         return PromptClassification("skip_short_continuation", "too_short")
 
     return PromptClassification("improve", "actionable_prompt", flags=flags)
+
+
+def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification]:
+    """Return ``(should_trigger, classification)`` for ``FROSTBYTE_PROMPT_IMPROVE=auto`` gate."""
+    cls = classify_prompt(prompt)
+    return cls.action == "improve", cls
 
 
 def _extract_negations(text: str) -> list[str]:
@@ -439,53 +479,88 @@ _TRAILING_NEGATED_LIST_RE = re.compile(
     r"[^.!?\n;]*?\b(?:tidak|bukan|kurang)\s+(?:relevan|terkait|perlu|dibutuhkan)(?:\s+(?:untuk|bagi|dengan|pada))?\b",
     re.IGNORECASE,
 )
+_LEADING_NEGATED_CLAUSE_RE = re.compile(
+    r"^\s*(?:jangan|tanpa|dilarang|hindari|kecuali|bukan\s+(?:tentang|soal|untuk|memeriksa|mengubah))\b[^,.!?\n;]*",
+    re.IGNORECASE,
+)
 _NEGATED_CLAUSE_RE = re.compile(
-    r"(?:,|;|:|\s+-\s+|\s+|^)(?:jangan|tanpa|dilarang|hindari|kecuali|bukan\s+(?:tentang|soal|untuk|memeriksa|mengubah))\b[^.!?\n;]*",
+    r"(?:,|;|:|\s+-\s+|\s+)(?:jangan|tanpa|dilarang|hindari|kecuali|bukan\s+(?:tentang|soal|untuk|memeriksa|mengubah))\b[^.!?\n;]*",
     re.IGNORECASE,
 )
 
 
 def _strip_negated_clauses(goal: str) -> str:
     """Drop leading mode tags, forward/trailing negated noise lists, rejected-topic clauses, and negated constraints."""
-    cleaned = _LEADING_MODE_TAG_RE.sub("", goal).strip()
+    base = _LEADING_MODE_TAG_RE.sub("", goal).strip()
+    cleaned = base
+    stripped_any = False
     for pat in (
         _FORWARD_NEGATED_LIST_RE,
         _REJECTED_TOPIC_CLAUSE_RE,
         _NOISE_EXAMPLE_CLAUSE_RE,
         _TRAILING_NEGATED_LIST_RE,
+        _LEADING_NEGATED_CLAUSE_RE,
         _NEGATED_CLAUSE_RE,
     ):
-        cand = pat.sub(" ", cleaned).strip()
-        if cand:
+        cand = pat.sub(" ", cleaned)
+        cand = re.sub(r"^[\s,;:.\-]+|[\s,;:.\-]+$", "", cand).strip()
+        if cand != cleaned:
+            stripped_any = True
             cleaned = cand
-    return cleaned if cleaned else goal
+    if cleaned:
+        return cleaned
+    return "" if stripped_any else base
+
+
+def _extract_negated_keywords(goal: str) -> set[str]:
+    """Collect normalized keywords that appear inside explicitly negated clauses."""
+    base = _LEADING_MODE_TAG_RE.sub("", goal).strip()
+    neg_kws: set[str] = set()
+    for pat in (
+        _FORWARD_NEGATED_LIST_RE,
+        _REJECTED_TOPIC_CLAUSE_RE,
+        _NOISE_EXAMPLE_CLAUSE_RE,
+        _TRAILING_NEGATED_LIST_RE,
+        _LEADING_NEGATED_CLAUSE_RE,
+        _NEGATED_CLAUSE_RE,
+    ):
+        for m in pat.finditer(base):
+            seg = _normalize_light_typos(m.group(0)).lower()
+            for tok in _WORD_RE.findall(seg):
+                clean = tok.strip(".,:;()[]`\"'")
+                if len(clean) >= 2 and clean not in _STOPWORDS:
+                    neg_kws.add(clean)
+    return neg_kws
 
 
 def _extract_primary_keywords(goal: str) -> set[str]:
     """Extract only explicit positive keywords from the user prompt (no synonym expansion)."""
-    norm = _normalize_light_typos(_strip_negated_clauses(goal)).lower()
+    pos = _strip_negated_clauses(goal)
+    norm = _normalize_light_typos(pos).lower()
     primary: set[str] = set()
     for tok in _WORD_RE.findall(norm):
         clean = tok.strip(".,:;()[]`\"'")
         if len(clean) >= 2 and clean not in _STOPWORDS:
             primary.add(clean)
-    if not primary:
+    neg_only = _extract_negated_keywords(goal) - primary
+    if not primary and not neg_only:
         norm_full = _normalize_light_typos(_LEADING_MODE_TAG_RE.sub("", goal)).lower()
         for tok in _WORD_RE.findall(norm_full):
             clean = tok.strip(".,:;()[]`\"'")
             if len(clean) >= 2 and clean not in _STOPWORDS:
                 primary.add(clean)
-    return primary
+    return primary - neg_only
 
 
 def _extract_goal_keywords(goal: str) -> set[str]:
     primary = _extract_primary_keywords(goal)
+    neg_only = _extract_negated_keywords(goal) - primary
     kws = set(primary)
     for clean in primary:
         for syn_key, syns in _DOMAIN_SYNONYMS.items():
             if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
                 kws.update(syns)
-    return kws
+    return kws - neg_only
 
 
 def _slot_item_fragment_reason(text: str, field_name: str) -> str:
@@ -1121,6 +1196,7 @@ def _build_specific_tasks(
         ]
 
     kws = _extract_goal_keywords(clean_goal)
+    primary_kws = _extract_primary_keywords(clean_goal)
     matched_paths: list[str] = []
     seen_bases: set[str] = set()
     _code_exts = (".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".toml", ".bat", ".sh", ".sql")
@@ -1136,6 +1212,17 @@ def _build_specific_tasks(
             matched_paths.append(p)
         if len(matched_paths) >= 4:
             break
+
+    if {"composer", "ui", "dashboard"} & primary_kws:
+        known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
+        for ui_path in ("src/frostbyte/static/dashboard.html", "src/frostbyte/dashboard.py"):
+            actual = known_lookup.get(ui_path)
+            if not actual:
+                continue
+            base_name = actual.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base_name not in seen_bases:
+                seen_bases.add(base_name)
+                matched_paths.insert(0, actual)
 
     audit_domain = _detect_open_audit_domain(clean_goal)
     if audit_domain == "token_confusion":

@@ -613,6 +613,15 @@ def default_shaping_config() -> dict[str, Any]:
         "codex_chain_reset_summary_budget": max(
             2_000, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_SUMMARY_BUDGET", "8000"))
         ),
+        "prompt_improve_mode": (
+            "off"
+            if os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "prefix").strip().lower() in {"off", "0", "false", "no"}
+            else (
+                "auto"
+                if os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "prefix").strip().lower() == "auto"
+                else "prefix"
+            )
+        ),
     }
 
 
@@ -643,6 +652,9 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
     compact_llm_model = raw.get("compact_llm_model")
     if isinstance(compact_llm_model, str) and compact_llm_model.strip():
         cfg["compact_llm_model"] = compact_llm_model.strip()
+    pi_mode = raw.get("prompt_improve_mode")
+    if isinstance(pi_mode, str) and pi_mode.strip().lower() in {"off", "prefix", "auto"}:
+        cfg["prompt_improve_mode"] = pi_mode.strip().lower()
     level = raw.get("routine_thinking_level")
     if isinstance(level, str) and level.strip():
         cfg["routine_thinking_level"] = level.strip().upper()

@@ -1185,6 +1185,195 @@ def test_open_audit_non_token_domains_mcp_sandbox_and_safe_mode() -> None:
     assert _detect_open_audit_domain(neg_prompt) == "token_confusion"
 
 
+def test_auto_gate_triggers_tasks_and_skips_continuations_and_status_questions() -> None:
+    from frostbyte.prompt_improve import should_trigger_auto_improve
+
+    # 4 core task prompts + short typo action prompt must trigger without ++
+    for task_prompt in (
+        "perbaki masalah cache",
+        "rapikan ui composer, jangan ubah model default atau hapus test",
+        "Cek apakah masih ada celah pemborosan token dan juga potensi AI jadi kebingungan karena adanya frostbyte",
+        "Audit keandalan MCP dan sandbox frostbyte, cek apakah masih ada celah timeout atau hang",
+        "perbaki bug",
+    ):
+        ok, cls = should_trigger_auto_improve(task_prompt)
+        assert ok is True, f"Expected trigger for {task_prompt!r}, got {cls}"
+        assert cls.action == "improve"
+
+    # Multi-word continuations, acknowledgments, and status questions must NOT trigger
+    for skip_prompt in (
+        "lanjutkan yang tadi",
+        "lanjut yang tadi",
+        "lanjutkan saja",
+        "oke lanjut",
+        "teruskan bagian selanjutnya",
+        "oke",
+        "terima kasih",
+        "go ahead",
+        "sudah selesai ?",
+        "sudah selesai belum",
+        "udah beres",
+        "statusnya gimana",
+    ):
+        ok, cls = should_trigger_auto_improve(skip_prompt)
+        assert ok is False, f"Expected skip for {skip_prompt!r}, got {cls}"
+        assert cls.action in {"skip_short_continuation", "skip_pure_question"}
+
+
+def test_leading_negation_with_comma_does_not_turn_into_cache_task() -> None:
+    from frostbyte.prompt_improve import _extract_goal_keywords, _strip_negated_clauses
+
+    prompt = "jangan jadikan cache sebagai tugas, fakta improvement terlalu berisik"
+    assert "cache" not in _strip_negated_clauses(prompt).lower()
+    kws = _extract_goal_keywords(prompt)
+    assert "cache" not in kws
+    assert "improvement" in kws
+
+    res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+    facts_joined = "\n".join(res.slots["konteks"])
+    tasks_joined = "\n".join(res.slots["tugas"]).lower()
+    assert "Prompt Improvement" in facts_joined
+    assert "Label Cache Drop" not in facts_joined
+    assert "Fix Cache Drop" not in facts_joined
+    assert "helium=180s" not in tasks_joined
+    assert "usage.jsonl" not in tasks_joined
+    assert res.missing_negations == []
+
+    # Pure negation without positive remainder must also never leak negated topic
+    pure_neg = "jangan jadikan cache sebagai tugas"
+    assert "cache" not in _extract_goal_keywords(pure_neg)
+
+
+def test_ui_composer_task_includes_dashboard_html() -> None:
+    res = improve_prompt(
+        "rapikan ui composer, jangan ubah model default atau hapus test",
+        cwd=REPO_ROOT,
+        use_helper=False,
+    )
+    tasks_joined = "\n".join(res.slots["tugas"]).lower()
+    assert "dashboard.html" in tasks_joined
+    assert "prompt_improve.py" in tasks_joined
+    assert res.missing_negations == []
+
+
+def test_mitm_auto_mode_skips_continuations_without_calling_helper_or_polluting_cache(tmp_path: Path, monkeypatch) -> None:
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    called: list[str] = []
+
+    def _boom(*_a, **_kw):
+        called.append("called")
+        raise AssertionError("Helper should never be invoked for skipped auto-gate prompts")
+
+    monkeypatch.setattr("frostbyte.prompt_improve.call_prompt_slot_fill_helper", _boom)
+
+    for text in ("lanjutkan yang tadi", "oke", "sudah selesai ?"):
+        contents = [{"role": "user", "parts": [{"text": text}]}]
+        changed = pipe._apply_prompt_improve_supplement(
+            contents,
+            method="POST",
+            host="example.invalid",
+            path="/v1:generateContent",
+            pretty_url="https://example.invalid/v1:generateContent",
+            headers={},
+            body={},
+            wrapper=None,
+            session_key=("s1",),
+            fb_sid="sid1",
+        )
+        assert changed is False
+        assert len(contents[0]["parts"]) == 1
+    assert called == []
+    assert not (tmp_path / "prompt_improve_cache.json").exists()
+
+
+def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_path: Path, monkeypatch) -> None:
+    from frostbyte.generation_shaper import load_shaping_config, save_shaping_config
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
+    assert load_shaping_config(tmp_path)["prompt_improve_mode"] == "prefix"
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    # 1. Toggle OFF via shaping_config.json -> even ++ prompt is skipped live without restart
+    saved_off = save_shaping_config(tmp_path, {"prompt_improve_mode": "off"})
+    assert saved_off["prompt_improve_mode"] == "off"
+    c_off = [{"role": "user", "parts": [{"text": "++ perbaki masalah cache"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c_off,
+        method="POST",
+        host="example.invalid",
+        path="/v1:generateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper=None,
+        session_key=("s_toggle",),
+        fb_sid="sid_toggle",
+    ) is False
+    assert len(c_off[0]["parts"]) == 1
+
+    # 2. Toggle to AUTO -> task prompt triggers without ++, continuation still skipped
+    saved_auto = save_shaping_config(tmp_path, {"prompt_improve_mode": "auto"})
+    assert saved_auto["prompt_improve_mode"] == "auto"
+    c_skip = [{"role": "user", "parts": [{"text": "lanjutkan yang tadi"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c_skip,
+        method="POST",
+        host="example.invalid",
+        path="/v1:generateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper=None,
+        session_key=("s_toggle",),
+        fb_sid="sid_toggle",
+    ) is False
+    c_auto = [{"role": "user", "parts": [{"text": "perbaki masalah cache"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c_auto,
+        method="POST",
+        host="example.invalid",
+        path="/v1:generateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper=None,
+        session_key=("s_toggle",),
+        fb_sid="sid_toggle",
+    ) is True
+    assert len(c_auto[0]["parts"]) == 2
+
+    # 3. Revert to PREFIX -> plain prompt skipped, ++ prompt triggers
+    saved_pfx = save_shaping_config(tmp_path, {"prompt_improve_mode": "prefix"})
+    assert saved_pfx["prompt_improve_mode"] == "prefix"
+    c_plain = [{"role": "user", "parts": [{"text": "rapikan ui composer"}]}]
+    assert pipe._apply_prompt_improve_supplement(
+        c_plain,
+        method="POST",
+        host="example.invalid",
+        path="/v1:generateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper=None,
+        session_key=("s_toggle",),
+        fb_sid="sid_toggle",
+    ) is False
+
+    # 4. Composer HTML includes the toggle UI & JS handlers
+    html = (REPO_ROOT / "src" / "frostbyte" / "static" / "dashboard.html").read_text(encoding="utf-8")
+    assert 'id="btn-pi-toggle"' in html
+    assert 'id="pi-mode-select"' in html
+    assert "function togglePromptImproveEnabled()" in html
+    assert "function setPromptImproveMode(" in html
+
+
+
+
 
 
 
