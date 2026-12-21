@@ -613,5 +613,104 @@ class McpAndCliTests(unittest.TestCase):
         self.assertIn("hybrid_pack", routes)
         self.assertIn("auto", routes)
 
+    def test_sandbox_kills_orphan_grandchild_without_timeout_hang(self) -> None:
+        import time
+
+        code = (
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'])\n"
+            "print('parent_done')\n"
+        )
+        t0 = time.monotonic()
+        res = execute_code("python", code, timeout_ms=1500)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.5)
+        self.assertFalse(res.timed_out)
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("parent_done", res.output)
+
+    def test_context_store_search_stops_outer_loop_and_survives_write_lock(self) -> None:
+        import sqlite3
+        import time
+        from contextlib import contextmanager
+
+        store = ContextStore(self.cfg.context_db_path)
+        idx = store.index_text("lock-doc", "alpha beta gamma delta")
+
+        # 1. Outer loop stops as soon as limit is reached.
+        orig_connect = store._connect
+        match_queries = 0
+
+        class _CountingConn:
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                self._conn = conn
+
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                nonlocal match_queries
+                if "MATCH ?" in sql:
+                    match_queries += 1
+                return self._conn.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._conn, name)
+
+        @contextmanager
+        def _wrapped_connect(**kwargs: object):
+            with orig_connect(**kwargs) as conn:
+                yield _CountingConn(conn)
+
+        store._connect = _wrapped_connect  # type: ignore[method-assign]
+        hits = store.search(["alpha"] * 20, limit=1)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(match_queries, 1)
+        store._connect = orig_connect  # type: ignore[method-assign]
+
+        # 2. Both search() and read_lines() succeed promptly under active write lock.
+        lock_conn = sqlite3.connect(str(self.cfg.context_db_path), isolation_level=None)
+        lock_conn.execute("BEGIN IMMEDIATE")
+        lock_conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('_test_lock', 1)")
+        try:
+            t0 = time.monotonic()
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {"name": "fb_search", "arguments": {"queries": ["alpha"]}},
+                },
+                self.cfg,
+            )
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertIsNotNone(resp)
+            self.assertFalse(resp["result"].get("isError"))
+            self.assertIn("alpha beta gamma delta", resp["result"]["content"][0]["text"])
+
+            sliced = store.read_lines(idx.source_id, start_line=1, end_line=5)
+            self.assertIsNotNone(sliced)
+            self.assertIn("1: alpha beta gamma delta", sliced["lines"])
+        finally:
+            lock_conn.execute("ROLLBACK")
+            lock_conn.close()
+
+    def test_serve_stdio_rejects_oversized_line_and_recovers(self) -> None:
+        import io
+        from frostbyte.mcp_server import serve_stdio
+
+        oversized = '{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + ("a" * 70_000) + '"}\n'
+        ping_req = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        fake_in = io.StringIO(oversized + ping_req)
+        fake_out = io.StringIO()
+        with (
+            patch.dict("os.environ", {"FROSTBYTE_MCP_MAX_LINE_BYTES": "65536"}),
+            patch("sys.stdin", fake_in),
+            patch("sys.stdout", fake_out),
+        ):
+            rc = serve_stdio(self.cfg)
+        self.assertEqual(rc, 0)
+        lines = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["error"]["code"], -32600)
+        self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
 if __name__ == "__main__":
     unittest.main()

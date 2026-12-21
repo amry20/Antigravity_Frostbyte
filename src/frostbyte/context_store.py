@@ -235,11 +235,12 @@ class ContextStore:
         self._init_schema()
 
     @contextmanager
-    def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+    def _connect(self, *, busy_timeout_ms: int = 10000):
+        ms = max(50, int(busy_timeout_ms))
+        conn = sqlite3.connect(str(self.db_path), timeout=max(0.2, ms / 1000.0))
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(f"PRAGMA busy_timeout={ms}")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
             conn.commit()
@@ -679,6 +680,36 @@ class ContextStore:
                 source_type = "json"
         return self.index_text(label or str(p), text, source_type=source_type)
 
+    def _record_read_telemetry(
+        self,
+        *,
+        touched_source_ids: list[int] | None = None,
+        searches_delta: int = 0,
+        bytes_returned_delta: int = 0,
+        bytes_avoided_delta: int = 0,
+    ) -> None:
+        """Best-effort telemetry/last_accessed write so read queries never fail on write locks."""
+        if not touched_source_ids and not searches_delta and not bytes_returned_delta and not bytes_avoided_delta:
+            return
+        now = time.time()
+        try:
+            with self._connect(busy_timeout_ms=250) as conn:
+                if touched_source_ids:
+                    placeholders = ",".join("?" for _ in touched_source_ids)
+                    conn.execute(
+                        f"UPDATE sources SET last_accessed = ? WHERE id IN ({placeholders})",
+                        [now, *touched_source_ids],
+                    )
+                if searches_delta:
+                    self._incr_meta(conn, "total_searches", searches_delta)
+                if bytes_returned_delta:
+                    self._incr_meta(conn, "total_bytes_returned", bytes_returned_delta)
+                if bytes_avoided_delta > 0:
+                    self._incr_meta(conn, "total_bytes_avoided", bytes_avoided_delta)
+        except sqlite3.OperationalError:
+            # Never fail or stall a read-only search/slice call due to concurrent writer lock.
+            pass
+
     def search(
         self,
         queries: list[str] | str,
@@ -689,15 +720,17 @@ class ContextStore:
         max_bytes: int = 6000,
     ) -> list[SearchHit]:
         """Search indexed chunks with BM25 ranking within a strict byte budget."""
-        q_list = [queries] if isinstance(queries, str) else list(queries)
+        q_list = ([queries] if isinstance(queries, str) else list(queries))[:20]
+        eff_limit = max(1, int(limit))
         hits: list[SearchHit] = []
         seen_chunk_ids: set[int] = set()
         used_bytes = 0
         touched_sources: dict[int, int] = {}
-        now = time.time()
 
         with self._connect() as conn:
             for q in q_list:
+                if len(hits) >= eff_limit or (max_bytes - used_bytes <= 120 and hits):
+                    break
                 match_expr = _build_fts_match(q)
                 if not match_expr:
                     continue
@@ -718,7 +751,7 @@ class ContextStore:
                     sql.append("AND s.label LIKE ?")
                     params.append(f"{label_prefix}%")
                 sql.append("ORDER BY rank ASC LIMIT ?")
-                params.append(max(1, int(limit)))
+                params.append(eff_limit)
 
                 rows = conn.execute("\n".join(sql), params).fetchall()
                 for r in rows:
@@ -750,21 +783,16 @@ class ContextStore:
                             raw_bytes=int(r["raw_bytes"]),
                         )
                     )
-                    if len(hits) >= limit:
+                    if len(hits) >= eff_limit:
                         break
 
-            if touched_sources:
-                placeholders = ",".join("?" for _ in touched_sources)
-                conn.execute(
-                    f"UPDATE sources SET last_accessed = ? WHERE id IN ({placeholders})",
-                    [now, *touched_sources.keys()],
-                )
-            self._incr_meta(conn, "total_searches", 1)
-            self._incr_meta(conn, "total_bytes_returned", used_bytes)
-            avoided = max(0, sum(touched_sources.values()) - used_bytes)
-            if avoided > 0:
-                self._incr_meta(conn, "total_bytes_avoided", avoided)
-
+        avoided = max(0, sum(touched_sources.values()) - used_bytes)
+        self._record_read_telemetry(
+            touched_source_ids=list(touched_sources.keys()),
+            searches_delta=1,
+            bytes_returned_delta=used_bytes,
+            bytes_avoided_delta=avoided,
+        )
         return hits
 
     def list_sources(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -802,7 +830,7 @@ class ContextStore:
                 "SELECT body FROM chunks WHERE source_id = ? ORDER BY id ASC",
                 (sid,),
             ).fetchall()
-            conn.execute("UPDATE sources SET last_accessed = ? WHERE id = ?", (time.time(), sid))
+        self._record_read_telemetry(touched_source_ids=[sid])
 
         joined = "\n".join(str(r["body"]) for r in chunk_rows)
         all_lines = joined.splitlines()
@@ -1811,14 +1839,28 @@ def fetch_url_to_markdown(
         resp_ctx = opener.open(req, timeout=timeout)
     else:
         resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+    deadline = time.monotonic() + max(1.0, float(timeout))
     with resp_ctx as resp:
         ctype = str(resp.headers.get("Content-Type") or "text/plain")
         charset = "utf-8"
         if "charset=" in ctype.lower():
             charset = ctype.lower().split("charset=", 1)[1].split(";", 1)[0].strip().strip("\"' ") or "utf-8"
-        raw = resp.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise ValueError(f"Response exceeds {max_bytes:,} byte limit")
+        if hasattr(resp, "read1"):
+            buf = bytearray()
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Timed out reading response body after {timeout}s")
+                chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"Response exceeds {max_bytes:,} byte limit")
+            raw = bytes(buf)
+        else:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(f"Response exceeds {max_bytes:,} byte limit")
     raw_bytes = len(raw)
     try:
         decoded = raw.decode(charset, errors="replace")

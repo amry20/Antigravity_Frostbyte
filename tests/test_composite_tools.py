@@ -471,6 +471,44 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("no valid search queries", batch_search([{}], root=self.root))
         self.assertIn("no valid slices", read_slices([{}], root=self.root))
 
+    def test_apply_edits_verify_timeout_kills_grandchild_without_hang(self) -> None:
+        import sys
+        import time
+
+        target = self.root / "verify_hang.txt"
+        target.write_text("before\n", encoding="utf-8")
+        inner = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); "
+            "time.sleep(8)"
+        )
+        cmd = f'"{sys.executable}" -c "{inner}"'
+        t0 = time.monotonic()
+        res = apply_edits(
+            [{"path": "verify_hang.txt", "target": "before", "replacement": "after"}],
+            root=self.root,
+            verify=cmd,
+            verify_timeout=1,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.5)
+        self.assertEqual(res["applied"], 1)
+        self.assertEqual(res["verify"]["exit_code"], -1)
+        self.assertIn("timed out", res["verify"]["output"].lower())
+
+    def test_batch_search_rg_timeout_does_not_fallback_to_python(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        (self.root / "sample.txt").write_text("needle\n", encoding="utf-8")
+        with (
+            patch("shutil.which", return_value="rg"),
+            patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["rg"], timeout=10)),
+            patch("frostbyte.composite_tools._search_python_fallback") as mock_fb,
+        ):
+            out = batch_search([{"pattern": "needle"}], root=self.root)
+        self.assertIn("search timed out", out)
+        mock_fb.assert_not_called()
 
 
 if __name__ == "__main__":

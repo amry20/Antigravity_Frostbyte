@@ -186,7 +186,20 @@ def _opt_int(args: dict[str, Any], key: str, default: int, *, minimum: int, maxi
     return max(minimum, min(maximum, num))
 
 
-def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
+def _max_stdio_line_bytes() -> int:
+    try:
+        raw = int(os.environ.get("FROSTBYTE_MCP_MAX_LINE_BYTES") or (4 * 1024 * 1024))
+    except (TypeError, ValueError):
+        raw = 4 * 1024 * 1024
+    return max(65_536, min(64 * 1024 * 1024, raw))
+
+
+def handle_mcp_request(
+    req: dict[str, Any],
+    cfg: Config,
+    *,
+    store: ContextStore | None = None,
+) -> dict[str, Any] | None:
     """Handle a single JSON-RPC 2.0 MCP request; returns None for notifications."""
     if not isinstance(req, dict):
         return {
@@ -248,14 +261,20 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
             }
         args = raw_args or {}
-        store = ContextStore(cfg.context_db_path)
+
+        def _get_store() -> ContextStore:
+            nonlocal store
+            if store is None:
+                store = ContextStore(cfg.context_db_path)
+            return store
+
         try:
             if name == "fb_execute":
                 res = execute_code(
                     str(args.get("language") or "python"),
                     str(args.get("code") or ""),
                     timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
-                    store=store,
+                    store=_get_store(),
                     intent=str(args.get("intent") or ""),
                 )
                 header = f"exit {res.exit_code} · {res.returned_bytes} B (raw {res.raw_bytes} B, {res.elapsed_ms}ms)"
@@ -269,20 +288,21 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                     raise ValueError("queries must be a list")
                 out = execute_batch(
                     [str(c) for c in (raw_cmds or [])],
-                    [str(q) for q in (raw_qs or [])],
+                    [str(q) for q in (raw_qs or [])][:20],
                     timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
-                    store=store,
+                    store=_get_store(),
                 )
                 result = _tool_text(out["rendered"])
             elif name == "fb_index":
+                st = _get_store()
                 if args.get("path"):
-                    idx = store.index_file(
+                    idx = st.index_file(
                         Path(str(args["path"])),
                         label=str(args.get("label") or args["path"]),
                         source_type=str(args.get("source_type") or "auto"),
                     )
                 elif args.get("content") is not None:
-                    idx = store.index_text(
+                    idx = st.index_text(
                         str(args.get("label") or "untitled"),
                         str(args.get("content") or ""),
                         source_type=str(args.get("source_type") or "auto"),
@@ -301,8 +321,8 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
-                hits = store.search(
-                    [str(q) for q in (raw_qs or [])],
+                hits = _get_store().search(
+                    [str(q) for q in (raw_qs or [])][:20],
                     source_id=sid_val,
                     limit=_opt_int(args, "limit", 6, minimum=1, maximum=50),
                     max_bytes=_opt_int(args, "max_bytes", 6000, minimum=256, maximum=8800),
@@ -316,11 +336,11 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                     ]
                     result = _tool_text("\n\n".join(blocks))
             elif name == "fb_stats":
-                result = _tool_text(json.dumps(store.stats(), indent=2))
+                result = _tool_text(json.dumps(_get_store().stats(), indent=2))
             elif name == "fb_fetch":
                 res = fetch_and_index(
                     str(args.get("url") or ""),
-                    store,
+                    _get_store(),
                     label=str(args.get("label") or ""),
                     query=str(args.get("query") or ""),
                     max_search_bytes=_opt_int(args, "max_bytes", 4000, minimum=256, maximum=8800),
@@ -343,10 +363,14 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
                 raw_reqs = args.get("requests")
                 if raw_reqs is not None and not isinstance(raw_reqs, list):
                     raise ValueError("requests must be a list")
+                needs_store = any(
+                    isinstance(r, dict) and r.get("source_id") is not None
+                    for r in (raw_reqs or [])
+                )
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
-                    context_store=store,
+                    context_store=_get_store() if needs_store else None,
                 )
                 result = _tool_text(text)
             elif name == "fb_apply_edits":
@@ -402,20 +426,65 @@ def handle_mcp_request(req: dict[str, Any], cfg: Config) -> dict[str, Any] | Non
 
 
 def serve_stdio(cfg: Config) -> int:
-    """Run blocking stdio JSON-RPC loop."""
-    for raw_line in sys.stdin:
+    """Run blocking stdio JSON-RPC loop with bounded line reads and error isolation."""
+    max_line_bytes = _max_stdio_line_bytes()
+    shared_store: ContextStore | None = None
+
+    def _emit(payload: dict[str, Any]) -> None:
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+
+    while True:
+        raw_line = sys.stdin.readline(max_line_bytes + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > max_line_bytes and not raw_line.endswith("\n"):
+            # Drain remainder of oversized line so framing stays synchronized.
+            while True:
+                chunk = sys.stdin.readline(65_536)
+                if not chunk or chunk.endswith("\n"):
+                    break
+            _emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": f"Invalid Request: line exceeds {max_line_bytes} char limit",
+                    },
+                }
+            )
+            continue
+
         line = raw_line.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        resp = handle_mcp_request(req, cfg)
+
+        try:
+            if shared_store is None and isinstance(req, dict) and req.get("method") == "tools/call":
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                tool_name = str(params.get("name") or "")
+                if tool_name in {"fb_execute", "fb_batch", "fb_index", "fb_search", "fb_stats", "fb_fetch", "fb_read_slices"}:
+                    try:
+                        shared_store = ContextStore(cfg.context_db_path)
+                    except Exception:
+                        # Let handle_mcp_request surface tool error cleanly inside try/except
+                        shared_store = None
+            resp = handle_mcp_request(req, cfg, store=shared_store)
+        except Exception as exc:
+            req_id = req.get("id") if isinstance(req, dict) else None
+            if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
+                req_id = None
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Internal error: {exc}"},
+            }
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            _emit(resp)
     return 0

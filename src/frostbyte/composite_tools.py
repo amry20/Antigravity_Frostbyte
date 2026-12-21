@@ -15,11 +15,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from .symbol_reader import extract_symbol, format_outline, get_or_build_index, resolve_symbol
 from .collab_blackboard import file_flock
+from .sandbox import run_bounded_subprocess
 
 
 _SKIP_DIRS = {
@@ -415,24 +417,21 @@ def apply_edits(
         cwd = str(root.resolve()) if root is not None else str(Path.cwd())
         eff_timeout = max(1, int(verify_timeout or 30))
         try:
-            proc = subprocess.run(
+            v_code, v_out, v_err, v_timed_out, _ = run_bounded_subprocess(
                 verify,
                 shell=True,
+                timeout_s=float(eff_timeout),
                 cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=eff_timeout,
+                max_capture_bytes=65_536,
             )
-            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            verify_res = {
-                "exit_code": int(proc.returncode),
-                "output": cap_utf8_bytes(combined, max_bytes=3500),
-            }
-        except subprocess.TimeoutExpired:
-            verify_res = {"exit_code": -1, "output": f"Verify command timed out after {eff_timeout}s"}
+            if v_timed_out:
+                verify_res = {"exit_code": -1, "output": f"Verify command timed out after {eff_timeout}s"}
+            else:
+                combined = ((v_out or "") + "\n" + (v_err or "")).strip()
+                verify_res = {
+                    "exit_code": int(v_code),
+                    "output": cap_utf8_bytes(combined, max_bytes=3500),
+                }
         except OSError as exc:
             verify_res = {"exit_code": -1, "output": f"Verify command failed to launch: {exc}"}
 
@@ -451,6 +450,7 @@ def _search_with_rg(
     *,
     is_regex: bool,
     limit: int,
+    timeout_s: float = 10.0,
 ) -> list[str] | None:
     cmd = [
         rg_bin,
@@ -465,6 +465,7 @@ def _search_with_rg(
     if not is_regex:
         cmd.append("--fixed-strings")
     cmd.extend(["--", pattern, str(search_root)])
+    eff_timeout = max(0.5, float(timeout_s))
     try:
         proc = subprocess.run(
             cmd,
@@ -473,9 +474,11 @@ def _search_with_rg(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=eff_timeout,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return [f"[search timed out after {eff_timeout:.1f}s]"]
+    except OSError:
         return None
     if proc.returncode == 2 and not (proc.stdout or "").strip() and proc.stderr:
         err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
@@ -508,23 +511,32 @@ def _search_python_fallback(
     is_regex: bool,
     limit: int,
     max_file_bytes: int = 512_000,
+    timeout_s: float = 5.0,
 ) -> list[str]:
     try:
         rx = re.compile(pattern if is_regex else re.escape(pattern))
     except re.error as exc:
         return [f"[invalid regex: {exc}]"]
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
     hits: list[str] = []
     skipped_large = 0
+    timed_out = False
     if search_root.is_file():
         files = [(search_root, search_root.name)]
     else:
         files = []
         for dirpath, dirnames, filenames in os.walk(search_root):
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
             dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
             for fname in filenames:
                 fpath = Path(dirpath) / fname
                 files.append((fpath, str(fpath.relative_to(search_root))))
     for fpath, rel in files:
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
         if fpath.suffix.lower() in _BINARY_EXTS:
             continue
         try:
@@ -537,16 +549,23 @@ def _search_python_fallback(
                 continue
             with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
                 for lineno, line in enumerate(fh, start=1):
+                    if (lineno & 255) == 0 and time.monotonic() >= deadline:
+                        timed_out = True
+                        break
                     if rx.search(line):
                         hits.append(f"{rel}:{lineno}: {line.strip()[:160]}")
                         if len(hits) >= limit:
                             return hits
+            if timed_out:
+                break
         except OSError:
             continue
     if skipped_large:
         hits.append(
             f"[frostbyte: skipped {skipped_large} file(s) > {max_file_bytes // 1024}KB in python fallback]"
         )
+    if timed_out:
+        hits.append(f"[frostbyte: python search fallback timed out after {timeout_s:.1f}s]")
     return hits
 
 
@@ -556,6 +575,7 @@ def batch_search(
     root: Path | None = None,
     max_results_per_query: int = 12,
     max_bytes: int | None = None,
+    total_timeout_s: float = 25.0,
 ) -> str:
     """Run up to 20 code searches in one local call (uses ``rg`` if available)."""
     if not queries:
@@ -565,9 +585,16 @@ def batch_search(
     max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
+    deadline = time.monotonic() + max(1.0, float(total_timeout_s))
     sections: list[str] = []
 
     for item in queries[:20]:
+        rem = deadline - time.monotonic()
+        if rem <= 0.1:
+            sections.append(
+                f"[frostbyte: remaining search queries omitted after {total_timeout_s:.1f}s batch timeout]"
+            )
+            break
         if isinstance(item, str):
             pattern = item
             sub_path = None
@@ -586,9 +613,27 @@ def batch_search(
             sections.append(f"## `{pattern}`\n[path not found: {sub_path}]")
             continue
 
-        hits = _search_with_rg(rg_bin, pattern, target_root, is_regex=is_regex, limit=max_results_per_query) if rg_bin else None
+        hits = (
+            _search_with_rg(
+                rg_bin,
+                pattern,
+                target_root,
+                is_regex=is_regex,
+                limit=max_results_per_query,
+                timeout_s=min(10.0, rem),
+            )
+            if rg_bin
+            else None
+        )
         if hits is None:
-            hits = _search_python_fallback(pattern, target_root, is_regex=is_regex, limit=max_results_per_query)
+            rem_fb = max(0.2, deadline - time.monotonic())
+            hits = _search_python_fallback(
+                pattern,
+                target_root,
+                is_regex=is_regex,
+                limit=max_results_per_query,
+                timeout_s=min(5.0, rem_fb),
+            )
 
         if hits:
             sections.append(f"## `{pattern}` ({len(hits)} hits)\n" + "\n".join(hits))
