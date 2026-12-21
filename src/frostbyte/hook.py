@@ -3012,7 +3012,11 @@ def handle_pre_invocation(
             _is_collab_arch = collab_blackboard.architecture_mode() == "collaboration"
             note = None
             for _ in range(8):
-                cand_note = collab_blackboard.pop_next_advisory_note(rid, base_dir=cdir)
+                cand_note = collab_blackboard.pop_next_advisory_note(
+                    rid,
+                    expected_goal=(goal_norm or None),
+                    base_dir=cdir,
+                )
                 if not cand_note:
                     break
                 if not _is_collab_arch:
@@ -3021,7 +3025,11 @@ def handle_pre_invocation(
                         continue
                     if (
                         _ntxt.startswith("[FrostByte Debate Packet")
-                        and "Status: waiting_main" in _ntxt
+                        and (
+                            "Status: waiting_main" in _ntxt
+                            or "Status: no_progress" in _ntxt
+                            or "waiting_for=main" in _ntxt
+                        )
                         and "Open objections" not in _ntxt
                         and "FIX_NEEDED" not in _ntxt
                     ):
@@ -3686,6 +3694,26 @@ def handle_pre_invocation(
             else f"{clean_q}{proto_note}{tri_role_note}"
         )
 
+        is_all_three = bool(decision.get("addressed_to_all_three"))
+        if (
+            not is_all_three
+            and collab_blackboard.architecture_mode() != "collaboration"
+            and re.search(r"\[\s*dry[\s_-]*run\s*\]|\bdry[\s_-]*run\b", prompt, re.IGNORECASE)
+        ):
+            _log_route(
+                "tools",
+                f"{reason}:dry_run_skip_hybrid",
+                reviewer_model,
+                False,
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                helper_error=helper_err,
+                outcome="dry_run_verifier_skip",
+                router_ms=router_ms,
+            )
+            return {}
+
         dispatched = False
         if allow_bg and policy in ("smart", "aggressive"):
             job = {
@@ -3710,7 +3738,6 @@ def handle_pre_invocation(
                    outcome=("dispatched" if dispatched else "routed"),
                    router_ms=router_ms)
 
-        is_all_three = bool(decision.get("addressed_to_all_three"))
         helper_note = str(decision.get("helper_note") or "").strip()
         helper_block = (
             f"[1. Helper - gemini-3.5-flash-lite]\n{helper_note}"

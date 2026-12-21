@@ -1002,21 +1002,21 @@ class PrefixRewriter:
         pruned_skills = False
 
         if first_unfrozen < n:
-            cur, eager_rw, eager_raw, eager_out = self._apply_tail_eager_responses(cur, start=first_unfrozen)
+            # Never retroactively rewrite deep historical messages (e.g. msg[4])
+            # if _tail_frozen missed an old entry due to LRU eviction or restart: doing so
+            # saves ~hundreds of tokens while destroying 100k+ cached prefix tokens.
+            safe_tail_start = max(first_unfrozen, n - 4) if (n - first_unfrozen) > 16 else first_unfrozen
+            cur, eager_rw, eager_raw, eager_out = self._apply_tail_eager_responses(cur, start=safe_tail_start)
             cur, pre_rw, pre_raw, pre_out = self._apply_tail_presend_and_dedup(
-                cur, start=eff_start, freeze_until=first_unfrozen
+                cur, start=eff_start, freeze_until=safe_tail_start
             )
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
             if eff_drop:
-                # Never retroactively strip thoughts from deep historical messages (e.g. msg[4])
-                # if _tail_frozen missed an old entry due to LRU eviction or restart: doing so
-                # saves ~hundreds of tokens while destroying 100k+ cached prefix tokens.
-                th_start = max(first_unfrozen, n - 4) if (n - first_unfrozen) > 16 else first_unfrozen
-                cur, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(cur, start=th_start)
-            if prune_idle_skills and first_unfrozen < len(cur):
-                pruned_tail, pruned_skills = prune_idle_skill_messages(cur[first_unfrozen:])
+                cur, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(cur, start=safe_tail_start)
+            if prune_idle_skills and safe_tail_start < len(cur):
+                pruned_tail, pruned_skills = prune_idle_skill_messages(cur[safe_tail_start:])
                 if pruned_skills:
-                    cur = list(cur[:first_unfrozen]) + list(pruned_tail)
+                    cur = list(cur[:safe_tail_start]) + list(pruned_tail)
             tail_rewritten = eager_rw or pre_rw or th_rewritten or pruned_skills
             tail_raw = eager_raw + pre_raw + th_raw
             tail_out_chars = eager_out + pre_out + th_out

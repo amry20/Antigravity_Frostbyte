@@ -4646,6 +4646,39 @@ class TestSmartTailCondensation(unittest.TestCase):
             self.assertFalse(r_blocked["fresh"])
             self.assertTrue(r_blocked.get("skipped"))
 
+    def test_tail_transforms_deep_miss_protects_historical_eager_and_presend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rw = PrefixRewriter(
+                FrozenPrefixStore(Path(tmp) / "prefix.json"),
+                tail_eager_min_chars=2_000,
+                presend_condense_min_chars=2_000,
+                drop_old_thoughts=True,
+            )
+            big_out = "\n".join(f"line {k}: verbose build log output payload data" for k in range(250))
+            hist: list[dict] = [{"role": "user", "parts": [{"text": "Start audit"}]}]
+            # msg[1..2]: deep historical large tool output + thought
+            hist.append({"role": "model", "parts": [{"thought": True, "text": "T" * 1000}, {"functionCall": {"id": "c0", "name": "run_command", "args": {"CommandLine": "cmd0"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "c0", "name": "run_command", "response": {"output": big_out}}}]})
+            for i in range(1, 10):
+                hist.append({"role": "model", "parts": [{"text": f"step {i}"}]})
+                hist.append({"role": "user", "parts": [{"text": f"next {i}"}]})
+            # Recent tail (within last 4 messages): large tool output + latest user msg
+            hist.append({"role": "model", "parts": [{"thought": True, "text": "R" * 1000}, {"functionCall": {"id": "c_new", "name": "run_command", "args": {"CommandLine": "cmd_new"}}}]})
+            hist.append({"role": "user", "parts": [{"functionResponse": {"id": "c_new", "name": "run_command", "response": {"output": big_out}}}]})
+            hist.append({"role": "user", "parts": [{"text": "Continue"}]})
+
+            # Simulate empty _tail_frozen (restart / LRU eviction) with n - first_unfrozen > 16
+            out, rewritten, _raw, _out_c, _th_rw, _pruned = rw._apply_tail_transforms(
+                hist, start=0, session_key="deep-miss", tail_anchor="root"
+            )
+            self.assertTrue(rewritten)
+            # Deep historical messages (msg[1] thought & msg[2] big run_command output) MUST remain intact
+            self.assertEqual(out[1], hist[1])
+            self.assertEqual(out[2], hist[2])
+            # Recent tail messages (within n-4) SHOULD still be transformed
+            self.assertNotEqual(out[-3], hist[-3])
+            self.assertNotEqual(out[-2], hist[-2])
+
 
 if __name__ == "__main__":
     unittest.main()

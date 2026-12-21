@@ -5347,6 +5347,101 @@ class TestSmartCollab(unittest.TestCase):
             stale = collab_blackboard.load_blackboard("sess-race-stale", base_dir=cdir)
             self.assertEqual(stale["pending_web_task"], {})
 
+    def test_advisory_note_goal_scoping_expires_stale_turn_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            sid = "sess-goal-scope"
+            collab_blackboard.update_blackboard(
+                sid, {"goal_summary": "Audit token waste"}, base_dir=cdir
+            )
+            collab_blackboard.add_advisory_note(
+                sid,
+                source="reviewer",
+                purpose="post_fix_review",
+                text="FIX_NEEDED: old turn note",
+                base_dir=cdir,
+            )
+            # New turn with different goal must NOT pop the old turn's note
+            popped_other = collab_blackboard.pop_next_advisory_note(
+                sid, expected_goal="Fix UI layout", base_dir=cdir
+            )
+            self.assertIsNone(popped_other)
+            board = collab_blackboard.load_blackboard(sid, base_dir=cdir)
+            self.assertTrue(board["advisory_notes"][0]["consumed"])
+            self.assertEqual(board["advisory_notes"][0].get("consumed_reason"), "goal_changed")
+
+            # Note added under the new goal pops cleanly when expected_goal matches
+            collab_blackboard.update_blackboard(
+                sid, {"goal_summary": "Fix UI layout"}, base_dir=cdir
+            )
+            collab_blackboard.add_advisory_note(
+                sid,
+                source="reviewer",
+                purpose="post_fix_review",
+                text="FIX_NEEDED: current turn note",
+                base_dir=cdir,
+            )
+            popped_curr = collab_blackboard.pop_next_advisory_note(
+                sid, expected_goal="Fix UI layout", base_dir=cdir
+            )
+            self.assertIsNotNone(popped_curr)
+            self.assertIn("current turn note", popped_curr["text"])
+
+    def test_verifier_mode_filters_no_progress_debate_packet_and_skips_dry_run_hybrid(self) -> None:
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "collab"
+            cdir.mkdir(parents=True)
+            sid = "sess-verifier-hygiene"
+            collab_blackboard.update_blackboard(
+                sid, {"goal_summary": "perbaiki"}, base_dir=cdir
+            )
+            collab_blackboard.add_advisory_note(
+                sid,
+                source="reviewer",
+                purpose="plan",
+                text=(
+                    "[FrostByte Debate Packet]\n"
+                    "Goal: perbaiki\n"
+                    "Status: no_progress | waiting_for=main\n"
+                    "Budget: calls=0 chars=0\n"
+                    "Convergence: main_not_accepted"
+                ),
+                base_dir=cdir,
+            )
+            with patch.dict(os.environ, {"FROSTBYTE_ARCHITECTURE": "verifier"}, clear=False):
+                with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir):
+                    res_inv1 = hook.handle_pre_invocation(
+                        {
+                            "conversationId": sid,
+                            "invocationNumber": 1,
+                            "prompt": "perbaiki",
+                        }
+                    )
+                    self.assertEqual(res_inv1, {})
+
+                    fake_decision = {
+                        "route": "hybrid_pack",
+                        "reason": "Dry run audit",
+                        "reviewer_model": "gemini-3-flash",
+                        "router_source": "helper_llm",
+                        "router_model": "gemini-3.5-flash-lite",
+                        "router_ms": 1,
+                    }
+                    with patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_decision), \
+                         patch.object(smart_router, "trigger_collab_job_async") as mock_dispatch, \
+                         patch.object(hook, "_try_dashboard_collab_dispatch", return_value={}):
+                        res_dry = hook.handle_pre_invocation(
+                            {
+                                "conversationId": sid,
+                                "invocationNumber": 0,
+                                "prompt": "[DRY RUN] Cek apakah masih ada celah pemborosan token",
+                            }
+                        )
+                        self.assertEqual(res_dry, {})
+                        mock_dispatch.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

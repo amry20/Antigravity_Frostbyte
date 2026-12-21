@@ -3603,6 +3603,7 @@ def add_advisory_note(
     ttl_sec: float = DEFAULT_ADVISORY_TTL_SECONDS,
     task_id: str = "",
     pull_only: bool = False,
+    goal_summary: str = "",
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     cleaned = str(text or "").strip()
@@ -3630,6 +3631,9 @@ def add_advisory_note(
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
         merged = {**_empty_board(sk), **cur, "session_key": sk}
+        note_goal = " ".join(str(goal_summary or cur.get("goal_summary") or "").split())[:280]
+        if note_goal:
+            note["goal_summary"] = note_goal
         notes = _prune_notes(merged.get("advisory_notes"), now=now)
         # Supersede earlier unconsumed note with identical purpose to avoid noise
         notes = [n for n in notes if not (not n.get("consumed") and n.get("purpose") == note["purpose"])]
@@ -4404,18 +4408,23 @@ def pop_next_advisory_note(
     session_key: str,
     *,
     now: float | None = None,
+    expected_goal: str | None = None,
     base_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Return and mark consumed the oldest unexpired unconsumed advisory note (<25ms path).
 
     Notes flagged ``pull_only`` are skipped (left unconsumed): they are stored for
     on-demand reads via ``pull_advisory_notes`` only, never pushed into context.
+    When ``expected_goal`` is provided, notes stamped with a different ``goal_summary``
+    are marked consumed (stale across turns) and skipped so prior-turn advisories never
+    leak into a new user turn.
     """
     sk = validate_session_key(session_key)
     bpath, lpath = _board_paths(sk, base_dir)
     if not bpath.is_file():
         return None
     ts_now = time.time() if now is None else float(now)
+    exp_goal_norm = " ".join(str(expected_goal or "").split())[:280]
     with file_flock(lpath):
         cur = _read_json_unlocked(bpath)
         if not cur:
@@ -4424,15 +4433,24 @@ def pop_next_advisory_note(
         orig_len = len(raw_notes) if isinstance(raw_notes, list) else 0
         notes = _prune_notes(raw_notes, now=ts_now)
         chosen: dict[str, Any] | None = None
+        mutated = len(notes) != orig_len
         for note in notes:
             if note.get("consumed") or note.get("pull_only"):
+                continue
+            note_goal = " ".join(str(note.get("goal_summary") or "").split())[:280]
+            if exp_goal_norm and note_goal and note_goal != exp_goal_norm:
+                note["consumed"] = True
+                note["consumed_at"] = ts_now
+                note["consumed_reason"] = "goal_changed"
+                mutated = True
                 continue
             note["consumed"] = True
             note["consumed_at"] = ts_now
             chosen = dict(note)
+            mutated = True
             break
         if chosen is None:
-            if len(notes) != orig_len:
+            if mutated:
                 cur["advisory_notes"] = notes
                 cur["updated_at"] = ts_now
                 cur["updated_at_iso"] = _utc_now_iso()
