@@ -232,10 +232,20 @@ _CONVERSATIONAL_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CONFIRMATION_QUESTION_END_RE = re.compile(
+    r"(?:\b(?:ya|iya|kan|bukan|betul|bener|benar|sih|kah|gak|nggak|ga|aja|saja|gitu|begitu)\s*)\?\s*$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_EXEC_REQUEST_RE = re.compile(
+    r"\b(tolong|silakan|langsung|gas|kerjakan|eksekusi)\b",
+    re.IGNORECASE,
+)
+
 _NON_REPO_CHAT_OPINION_CONFIRM_RE = re.compile(
     r"^\s*(?:"
     r"(?:halo|hai|hi|hello|hey|pagi|siang|sore|malam|selamat\s+(?:pagi|siang|sore|malam)|permisi|bang|gan|bro|kak)(?:\s+[a-zA-Z0-9_,'\"!?.-]+){0,6}"
-    r"|(?:menurutmu|menurut\s+(?:kamu|anda|lu|loe)|pendapat(?:mu)?|opini(?:mu)?|minta\s+(?:opini|pendapat|pandangan|masukan\s+singkat))\b.*"
+    r"|(?:menurutmu|menurut\s+(?:kamu|anda|lu|loe)|pendapat(?:mu)?|opini(?:mu)?|tanggapan(?:mu)?|minta\s+(?:opini|pendapat|tanggapan|pandangan|masukan\s+singkat))\b.*"
     r"|(?:(?:kasih|beri|berikan|tolong\s+(?:kasih|beri))\s+(?:nilai|skor|rating|angka)\b.*|(?:berapa|brp)\s+(?:nilai|skor|rating|harga|angka)\b.*)"
     r"|(?:(?:mau\s+)?konfirmasi(?:\s+dulu|\s+aja|\s+saja)?\b.*|(?:cuma|hanya)\s+(?:mau\s+)?(?:tanya|nanya|konfirmasi|mastikan|memastikan)\b.*)"
     r"|(?:setuju\s+(?:gak|nggak|tidak|ga|kah)\b.*|benar\s+(?:gak|nggak|tidak|ga|kah)\b.*|betul\s+(?:gak|nggak|tidak|ga|kah)\b.*)"
@@ -482,9 +492,32 @@ def classify_prompt(prompt: str) -> PromptClassification:
     if _STATUS_QUESTION_RE.match(clean) and not has_action:
         return PromptClassification("skip_pure_question", "pure_question")
 
-    if clean.endswith("?") and not re.search(r"\b(tolong|silakan|langsung|gas|kerjakan)\b", clean, re.IGNORECASE):
-        if _PURE_QUESTION_START_RE.search(clean) or _CONVERSATIONAL_QUESTION_RE.search(clean) or not has_action:
+    if clean.endswith("?") and not _EXPLICIT_EXEC_REQUEST_RE.search(clean):
+        if (
+            _PURE_QUESTION_START_RE.search(clean)
+            or _CONVERSATIONAL_QUESTION_RE.search(clean)
+            or _CONFIRMATION_QUESTION_END_RE.search(clean)
+            or not has_action
+        ):
             return PromptClassification("skip_pure_question", "pure_question")
+
+    # Multi-line prompt where the user leads with a short confirmation/opinion question and pastes context below
+    first_line = clean.splitlines()[0].strip() if "\n" in clean else ""
+    if first_line and len(first_line.split()) <= 16 and not _EXPLICIT_EXEC_REQUEST_RE.search(first_line):
+        first_line_probe = _IDIOMATIC_BIKIN_STATE_RE.sub(" ", first_line)
+        first_line_has_action = bool(
+            _ACTION_VERB_RE.search(first_line_probe)
+            or _ACTION_VERB_RE.search(_normalize_light_typos(first_line_probe))
+        )
+        if first_line.endswith("?") and (
+            not first_line_has_action
+            or _CONFIRMATION_QUESTION_END_RE.search(first_line)
+            or _PURE_QUESTION_START_RE.search(first_line)
+            or _CONVERSATIONAL_QUESTION_RE.search(first_line)
+        ):
+            return PromptClassification("skip_pure_question", "pure_question")
+        if _NON_REPO_CHAT_OPINION_CONFIRM_RE.match(first_line) and not first_line_has_action:
+            return PromptClassification("skip_pure_question", "non_technical_or_opinion")
 
     if _PURE_QUESTION_START_RE.search(clean) and not has_action and len(clean.split()) <= 16:
         return PromptClassification("skip_pure_question", "pure_question")
@@ -1793,11 +1826,14 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     )
 
     return (
-        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur yang luwes, konkret, spesifik, dan siap dieksekusi engineer. "
+        "Evaluasi dulu apakah PROMPT benar-benar perintah kerja teknis/repo yang perlu diubah menjadi slot tugas, "
+        "atau hanya pertanyaan konfirmasi, minta pendapat/tanggapan, reaksi atas kutipan, atau obrolan singkat. "
         "Jawab HANYA JSON valid dengan kunci: "
-        '{"tujuan": str, "konteks": [str], "batasan": [str], "tugas": [str], '
-        '"bukti_lulus": [str], "keraguan_typo": [str]}.\n'
+        '{"should_improve": bool, "skip_reason": str, "tujuan": str, "konteks": [str], "batasan": [str], '
+        '"tugas": [str], "bukti_lulus": [str], "keraguan_typo": [str]}.\n'
         "Aturan ketat:\n"
+        "- Jika PROMPT hanya pertanyaan konfirmasi (mis. memastikan sisa PR/status), diskusi/minta pendapat, atau obrolan tanpa permintaan eksekusi nyata, WAJIB set `should_improve: false`, isi `skip_reason` ringkas (mis. `confirmation_question` / `opinion_or_discussion`), dan kosongkan slot lain.\n"
+        "- Jika PROMPT memang meminta eksekusi, perbaikan, audit, investigasi, atau perubahan nyata, set `should_improve: true`, `skip_reason: \"\"`, dan isi slot secara luwes, konkret, serta siap dieksekusi engineer.\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
         f"{konteks_rule}"
@@ -2087,6 +2123,12 @@ def validate_and_merge_slots(
         return base_slots, stats
 
     stats["parse_ok"] = True
+    if parsed.get("should_improve") is False:
+        stats["should_improve"] = False
+        raw_skip_reason = " ".join(str(parsed.get("skip_reason") or "").split()).strip()[:80]
+        stats["skip_reason"] = raw_skip_reason or "non_actionable"
+        return base_slots, stats
+    stats["should_improve"] = True
     merged = {k: (list(v) if isinstance(v, list) else v) for k, v in base_slots.items()}
 
     raw_goal = parsed.get("tujuan")
@@ -2365,6 +2407,7 @@ def improve_prompt(
     use_helper: bool = True,
     compact: bool = False,
     allow_cwd_fallback: bool = True,
+    allow_helper_veto: bool = True,
 ) -> PromptImproveResult:
     """Improve a short user prompt with fail-open safety and strict grounding."""
     raw = str(original or "").strip()
@@ -2449,6 +2492,24 @@ def improve_prompt(
             metrics["rejected"] = int(st.get("rejected") or 0)
             rejected_items = list(st.get("rejected_items") or [])
             helper_used = bool(st.get("parse_ok"))
+            if helper_used and allow_helper_veto and st.get("should_improve") is False:
+                veto_reason = str(st.get("skip_reason") or "non_actionable")
+                return PromptImproveResult(
+                    original=raw,
+                    improved=raw,
+                    status="skipped",
+                    action="skip_helper_veto",
+                    reason=f"helper_veto:{veto_reason}",
+                    evidence_mode=evidence.mode,
+                    helper_used=True,
+                    slots={},
+                    typo_warnings=[],
+                    rejected_items=[],
+                    missing_negations=[],
+                    missing_numbers=[],
+                    missing_paths=[],
+                    metrics=metrics,
+                )
             if not helper_used:
                 status = "fallback"
                 metrics["helper_error"] = "invalid_json"

@@ -2136,6 +2136,9 @@ def test_small_model_selective_and_concise_prompt_improver(tmp_path: Path) -> No
         "kasih nilai 1 sampai 10 buat kalimat slogan ini",
         "mau konfirmasi aja, besok jadwal libur nasional kan",
         "halo bang selamat malam, sehat selalu ya",
+        "berarti tinggal hapus duplikasi di AGENTS.md aja ya?",
+        "tinggal 1 ini aja berarti ya ?\nPR paling nyata dari feedback dia cuma satu: cek apakah teks rules/policy bisa diringkas lagi (hapus duplikasi dengan global rules).",
+        "tanggapanmu bang tentang model kecil rewel ini:\nOutput tool tetap bersih dan 0 halu.",
     ]:
         ok, cls = should_trigger_auto_improve(non_tech)
         assert ok is False, f"Expected skip for: {non_tech} (got {cls})"
@@ -2161,6 +2164,55 @@ def test_small_model_selective_and_concise_prompt_improver(tmp_path: Path) -> No
     assert 1 <= len(compact_lines) <= 4
     assert "PROMPT ASLI" not in res_compact.improved
     assert "Melakukan inspeksi repositori" not in res_compact.improved
+
+
+def test_helper_llm_can_veto_confirmation_or_discussion_prompt(tmp_path: Path) -> None:
+    """flash-lite helper returning should_improve=false skips injection in auto mode, while allow_helper_veto=False (++ override) still improves."""
+    prompt = "Perbaiki atau biarkan saja aturan AGENTS.md ini, menurutmu lebih aman yang mana"
+
+    def _veto_helper(_p: str) -> dict[str, Any]:
+        assert '"should_improve": bool' in _p
+        return {
+            "text": json.dumps({
+                "should_improve": False,
+                "skip_reason": "confirmation_question",
+                "tujuan": "",
+                "konteks": [],
+                "batasan": [],
+                "tugas": [],
+                "bukti_lulus": [],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 120,
+            "output_tokens": 24,
+            "latency_ms": 180,
+        }
+
+    res_auto = improve_prompt(
+        prompt,
+        cwd=tmp_path,
+        slot_filler=_veto_helper,
+        use_helper=True,
+        compact=True,
+        allow_helper_veto=True,
+    )
+    assert res_auto.status == "skipped"
+    assert res_auto.action == "skip_helper_veto"
+    assert res_auto.reason == "helper_veto:confirmation_question"
+    assert res_auto.helper_used is True
+    assert res_auto.improved == prompt
+
+    res_forced = improve_prompt(
+        prompt,
+        cwd=tmp_path,
+        slot_filler=_veto_helper,
+        use_helper=True,
+        compact=False,
+        allow_helper_veto=False,
+    )
+    assert res_forced.status == "improved"
+    assert res_forced.action == "improve"
+
 
 
 

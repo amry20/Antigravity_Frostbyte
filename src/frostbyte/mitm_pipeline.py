@@ -1336,12 +1336,23 @@ class MitmPipeline:
                 use_helper=bool(pretty_url),
                 compact=(mode == "auto" and not has_prefix),
                 allow_cwd_fallback=allow_cwd_fallback,
+                allow_helper_veto=(not has_prefix),
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)
             res = None
 
         if res is None or res.status in {"skipped", "flagged"}:
+            if res is not None and res.action == "skip_helper_veto":
+                _vm = res.metrics or {}
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"PROMPT-IMPROVE mode={mode} status=skipped action={res.action} reason={res.reason} "
+                    f"model={pi_model} helper=True pt={_vm.get('prompt_tokens', 0)} "
+                    f"ot={_vm.get('output_tokens', 0)} ms={_vm.get('latency_ms', 0)}",
+                )
             cache[cache_key] = ""
             self._save_prompt_improve_cache(cache)
             return reapplied_any
