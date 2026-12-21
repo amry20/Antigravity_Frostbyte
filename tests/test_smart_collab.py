@@ -3185,6 +3185,36 @@ class TestSmartCollab(unittest.TestCase):
             self.assertEqual(dec_deictic["route"], "skip")
             self.assertEqual(dec_deictic["reason"], "followup_needs_full_chat_context")
 
+            # In default Architecture C (verifier mode), Helper gate prompt uses Token-Saver role
+            # (no 3-Engineer Mini Team / Active Mediator) and strips unsolicited helper_note on hybrid_pack.
+            seen_verifier_gate: list[str] = []
+
+            def _fake_verifier_pack(prompt_text, **kwargs):
+                seen_verifier_gate.append(prompt_text)
+                return {
+                    "route": "hybrid_pack",
+                    "mutates_or_executes": False,
+                    "reason": "read_only_audit",
+                    "helper_note": "[root] unsolicited mediator chatter",
+                }
+
+            with (
+                patch.dict("os.environ", {"FROSTBYTE_ARCHITECTURE": "verifier"}),
+                patch.object(smart_router, "call_helper_llm_json", side_effect=_fake_verifier_pack),
+            ):
+                dec_vp = smart_router.classify_prompt_hybrid(
+                    "cek apakah ada bug di router",
+                    policy="smart",
+                    workspace_cwd=repo,
+                    board={},
+                )
+            self.assertTrue(seen_verifier_gate)
+            self.assertIn("Token-Saver", seen_verifier_gate[0])
+            self.assertNotIn("3-Engineer Mini Team", seen_verifier_gate[0])
+            self.assertNotIn("Active Mediator", seen_verifier_gate[0])
+            self.assertEqual(dec_vp["route"], "hybrid_pack")
+            self.assertEqual(dec_vp["helper_note"], "")
+
     def test_tri_engineer_consensus_requires_all_three_signoffs(self) -> None:
         self.assertEqual(
             collab_blackboard.compute_tri_consensus(
