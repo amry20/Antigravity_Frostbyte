@@ -1,0 +1,7 @@
+# Exclude vendored/external sub-repos, backups, scratch, and generated outputs from codebase-memory-mcp
+gemini-web2api/
+gemini-web2api-main/
+.backup/
+.commandcode/
+.qoder-input-images/
+reports/
