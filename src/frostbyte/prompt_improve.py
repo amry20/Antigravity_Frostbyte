@@ -905,9 +905,15 @@ def collect_prompt_evidence(
     *,
     context_db_path: Path | None = None,
     sid: str = "",
+    allow_cwd_fallback: bool = True,
 ) -> PromptEvidence:
     """Assemble complete, deterministic evidence without reading any credential files."""
-    target = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    if not cwd:
+        if not allow_cwd_fallback:
+            return PromptEvidence(mode="no_repo", cwd="")
+        target = Path.cwd().resolve()
+    else:
+        target = Path(cwd).resolve()
     if not target.exists() or not target.is_dir():
         return PromptEvidence(mode="no_repo", cwd=str(target))
 
@@ -1370,7 +1376,11 @@ def _build_specific_tasks(
                 seen_bases.add(base_name)
                 matched_paths.insert(0, actual)
 
-    audit_domain = _detect_open_audit_domain(clean_goal)
+    is_frostbyte_repo = any(
+        fp.replace("\\", "/").lower().startswith("src/frostbyte/")
+        for fp in evidence.known_files
+    ) or "frostbyte" in (evidence.memory_md or "").lower()
+    audit_domain = _detect_open_audit_domain(clean_goal) if is_frostbyte_repo else ""
     if audit_domain == "token_confusion":
         known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
         hook_file = known_lookup.get("src/frostbyte/hook.py", "")
@@ -1435,7 +1445,7 @@ def _build_specific_tasks(
             "Kumpulkan bukti konkret (baris kode, kasus uji positif/negatif, dan hasil pytest) untuk setiap celah keamanan sebelum mengusulkan perbaikan.",
         ]
 
-    if "cache" in kws:
+    if is_frostbyte_repo and "cache" in kws:
         target_files = ", ".join(matched_paths[:3]) or "mitm_pipeline.py, context_store.py"
         return [
             "Inspeksi log `usage.jsonl` dan `debug.jsonl` untuk label cache drop, ambang TTL per model (`helium=180s`, `hydrogen=1800s`), dan status pendamping `auth_changed`/`headers_changed`.",
@@ -1444,7 +1454,7 @@ def _build_specific_tasks(
             f"Terapkan perbaikan minimal untuk: {clean_goal}, lalu verifikasi ulang hit rate dan suite test terkait.",
         ]
 
-    if "401" in kws or "backoff" in kws:
+    if is_frostbyte_repo and ("401" in kws or "backoff" in kws):
         return [
             "Bandingkan bentuk request (path, wrapper envelope, header exclude-list, `ProxyHandler({})`) terhadap helper yang terbukti `200` tanpa membaca nilai kredensial.",
             "Cek catatan status HTTP di `usage.jsonl` dan `err_info` di `debug.jsonl` serta pastikan backoff `900s`/`300s` menahan pengulangan.",
@@ -1743,7 +1753,11 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
         "Semua larangan, angka, dan path dari prompt asli tetap utuh.",
         "Fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
     ]
-    audit_domain = _detect_open_audit_domain(clean_goal)
+    is_frostbyte_repo = any(
+        fp.replace("\\", "/").lower().startswith("src/frostbyte/")
+        for fp in evidence.known_files
+    ) or "frostbyte" in (evidence.memory_md or "").lower()
+    audit_domain = _detect_open_audit_domain(clean_goal) if is_frostbyte_repo else ""
     if audit_domain == "token_confusion":
         bukti_lulus.extend([
             "Setiap temuan pemborosan token menyertakan angka sebelum vs sesudah dari `usage.jsonl`/`debug.jsonl` (cache hit rate %, total token uncached per label drop, dan rasio terhadap denominator panggilan normal).",
@@ -2144,11 +2158,17 @@ def improve_prompt(
     slot_filler: Callable[[str], dict[str, Any] | str] | None = None,
     use_helper: bool = True,
     compact: bool = False,
+    allow_cwd_fallback: bool = True,
 ) -> PromptImproveResult:
     """Improve a short user prompt with fail-open safety and strict grounding."""
     raw = str(original or "").strip()
     cls = classify_prompt(raw)
-    evidence = collect_prompt_evidence(cwd, context_db_path=context_db_path, sid=sid)
+    evidence = collect_prompt_evidence(
+        cwd,
+        context_db_path=context_db_path,
+        sid=sid,
+        allow_cwd_fallback=allow_cwd_fallback,
+    )
 
     metrics: dict[str, Any] = {
         "helper_called": False,

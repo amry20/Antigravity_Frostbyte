@@ -146,6 +146,36 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(res_ranged, {"decision": "allow"})
 
+            # Auto-slice with oversized StartLine/EndLine preserves caller StartLine (181..458 -> 181..380)
+            big_file_500 = Path(tmp) / "DigitizerCSW.cs"
+            big_file_500.write_text("\n".join(f"// line {i}" for i in range(1, 501)), encoding="utf-8")
+            oversized_payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": str(big_file_500), "StartLine": 181, "EndLine": 458},
+                },
+            }
+            res_clamped = process_hook_payload(
+                oversized_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_clamped["decision"], "allow")
+            self.assertEqual(res_clamped["overwrite"], {"StartLine": 181, "EndLine": 380})
+
+            # Auto-slice with StartLine only (no EndLine) also preserves StartLine (181..380)
+            start_only_payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": str(big_file_500), "StartLine": 181},
+                },
+            }
+            res_start_only = process_hook_payload(
+                start_only_payload, config=Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200)
+            )
+            self.assertEqual(res_start_only["decision"], "allow")
+            self.assertEqual(res_start_only["overwrite"], {"StartLine": 181, "EndLine": 380})
+
             # Guard enabled on read_file with Path arg: deny with frostbyte read hint
             read_payload = {
                 "hookEventName": "PreToolUse",

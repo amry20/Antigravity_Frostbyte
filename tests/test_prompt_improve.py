@@ -1873,6 +1873,174 @@ def test_trivial_typo_noise_rejects_dianggap_sebagai_typo() -> None:
     assert any(r["reason"] == "trivial_typo_noise" for r in stats["rejected_items"])
 
 
+def _init_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+
+
+def test_prompt_improve_uses_request_workspace_cwd_not_proxy_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MITM prompt-improve must bind to the request's active workspace, never proxy os.getcwd()."""
+    from frostbyte.mitm_pipeline import MitmPipeline
+    import frostbyte.prompt_improve as pi
+
+    # Proxy cwd is a FrostByte-like repo with MEMORY.md
+    proxy_repo = tmp_path / "Super RTK"
+    proxy_repo.mkdir()
+    _init_git_repo(proxy_repo)
+    (proxy_repo / "pyproject.toml").write_text("[project]\nname = 'frostbyte'\n", encoding="utf-8")
+    (proxy_repo / "MEMORY.md").write_text(
+        "# AntigravityFrostByte (`frostbyte`) - Project Memory\n"
+        "- Status: `python -m pytest -q`, 1158 passed.\n",
+        encoding="utf-8",
+    )
+
+    # Actual IDE workspace is a completely different .NET / C repo without MEMORY.md
+    other_repo = tmp_path / "NSI-AD24_NEO1_SYS"
+    other_repo.mkdir()
+    _init_git_repo(other_repo)
+    (other_repo / "DigitizerCSW.cs").write_text("public class DigitizerCSW {}\n", encoding="utf-8")
+
+    monkeypatch.chdir(proxy_repo)
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+
+    seen_cwds: list[str | None] = []
+    real_improve = pi.improve_prompt
+
+    def _spy_improve(*args, **kwargs):
+        seen_cwds.append(kwargs.get("cwd"))
+        return real_improve(*args, **kwargs)
+
+    monkeypatch.setattr(pi, "improve_prompt", _spy_improve)
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    wrapper = {
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": (
+                        "<user_information>\n"
+                        "The USER's OS version is windows.\n"
+                        "Active Workspaces:\n"
+                        f"- {other_repo}\n"
+                        f"Command Working Directory: {other_repo}\n"
+                        "</user_information>"
+                    )
+                }
+            ]
+        }
+    }
+    contents = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "<USER_REQUEST>\n"
+                        "coba pelajari project ini dan periksa DigitizerCSW.cs bang\n"
+                        "</USER_REQUEST>"
+                    )
+                }
+            ],
+        }
+    ]
+    changed = pipe._apply_prompt_improve_supplement(
+        contents,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper=wrapper,
+        session_key=("s_other_ws",),
+        fb_sid="fb_other_ws",
+    )
+    assert changed is True
+    assert seen_cwds == [str(other_repo)]
+    injected = contents[0]["parts"][1]["text"]
+    assert "AntigravityFrostByte" not in injected
+    assert "pyproject.toml" not in injected
+    assert "1158 passed" not in injected
+    assert "DigitizerCSW.cs" in injected
+
+
+def test_prompt_improve_blocks_cwd_fallback_on_workspace_snapshot_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When systemInstruction lacks workspace metadata but [Workspace Snapshot] mismatches proxy cwd, never leak proxy MEMORY.md."""
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    proxy_repo = tmp_path / "Super RTK"
+    proxy_repo.mkdir()
+    _init_git_repo(proxy_repo)
+    (proxy_repo / "MEMORY.md").write_text(
+        "# AntigravityFrostByte (`frostbyte`) - Project Memory\n"
+        "- Status: `python -m pytest -q`, 1158 passed.\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(proxy_repo)
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    contents = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        "<SYSTEM_MESSAGE>\n"
+                        "[Workspace Snapshot: NSI-AD24_NEO1_SYS]\n"
+                        "</SYSTEM_MESSAGE>\n"
+                        "<USER_REQUEST>\n"
+                        "coba pelajari project ini dan audit struktur kodenya bang\n"
+                        "</USER_REQUEST>"
+                    )
+                }
+            ],
+        }
+    ]
+    changed = pipe._apply_prompt_improve_supplement(
+        contents,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="",
+        headers={},
+        body={},
+        wrapper={},
+        session_key=("s_mismatch_snap",),
+        fb_sid="fb_mismatch_snap",
+    )
+    assert changed is True
+    injected = contents[0]["parts"][1]["text"]
+    assert "AntigravityFrostByte" not in injected
+    assert "1158 passed" not in injected
+    assert "tidak ada repo terdeteksi" in injected.lower()
+
+
+def test_prompt_improve_non_frostbyte_repo_skips_frostbyte_audit_templates(
+    tmp_path: Path,
+) -> None:
+    """Non-FrostByte repos must never receive FrostByte-specific audit task templates (usage.jsonl/shaping_config.json)."""
+    other_repo = tmp_path / "NSI-AD24_NEO1_SYS"
+    other_repo.mkdir()
+    _init_git_repo(other_repo)
+    (other_repo / "DigitizerCSW.cs").write_text("public class DigitizerCSW {}\n", encoding="utf-8")
+
+    res = improve_prompt(
+        "audit kualitas output dan pemborosan token di project ini",
+        cwd=other_repo,
+        use_helper=False,
+        compact=True,
+    )
+    assert "usage.jsonl" not in res.improved
+    assert "shaping_config.json" not in res.improved
+    assert "mitm_pipeline.py" not in res.improved
+
+
+
 
 
 

@@ -2461,14 +2461,22 @@ def process_hook_payload(
                             and tool_name in {"read_file", "view_file"}
                             and suffix not in _DATA_LOG_SUFFIXES
                         ):
-                            slice_end_target = cfg.guard_read_max_lines
+                            has_valid_start = (
+                                isinstance(start_line, int)
+                                and not isinstance(start_line, bool)
+                                and start_line >= 1
+                            )
+                            slice_start_target = start_line if has_valid_start else 1
+                            slice_end_target = slice_start_target + cfg.guard_read_max_lines - 1
                             slice_cap = cfg.guard_read_max_bytes * 2
-                            slice_bytes = _slice_byte_size_up_to(file_path, 1, slice_end_target, slice_cap)
+                            slice_bytes = _slice_byte_size_up_to(
+                                file_path, slice_start_target, slice_end_target, slice_cap
+                            )
                             if slice_bytes is not None and slice_bytes <= slice_cap:
                                 overwrite_args: dict[str, Any] = (
-                                    {"offset": 1, "limit": slice_end_target}
+                                    {"offset": slice_start_target, "limit": cfg.guard_read_max_lines}
                                     if tool_name == "sqz_read_file"
-                                    else {"StartLine": 1, "EndLine": slice_end_target}
+                                    else {"StartLine": slice_start_target, "EndLine": slice_end_target}
                                 )
                                 eff_args = {**args, **overwrite_args}
                                 dedup_decision = _check_and_record_session_read(

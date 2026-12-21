@@ -108,7 +108,9 @@ from frostbyte.prompt_inspector import (
     PromptCatalogStore,
     ToolDescCache,
     compute_context_diff,
+    extract_request_workspace_cwd,
     extract_session_pin_key,
+    extract_workspace_snapshot_name,
     inspect_prompt_components,
     relocate_dynamic_system_blocks,
     strip_prompt_components,
@@ -1153,6 +1155,7 @@ class MitmPipeline:
         wrapper: Any,
         session_key: tuple[str, ...] | None,
         fb_sid: str,
+        workspace_cwd: str | None = None,
     ) -> bool:
         """Append-only, byte-stable, restart-safe Tahap 2 opt-in prompt improvement (``++ ``).
 
@@ -1316,14 +1319,23 @@ class MitmPipeline:
                 err_info.append(type(_exc).__name__)
                 raise
 
+        resolved_cwd = workspace_cwd or extract_request_workspace_cwd(wrapper, contents)
+        allow_cwd_fallback = True
+        if not resolved_cwd:
+            snap_name = extract_workspace_snapshot_name(contents)
+            if snap_name and snap_name.strip().lower() != Path(os.getcwd()).name.strip().lower():
+                allow_cwd_fallback = False
+        effective_cwd: str | None = resolved_cwd if resolved_cwd else (os.getcwd() if allow_cwd_fallback else None)
+
         try:
             res = improve_prompt(
                 clean_prompt,
-                cwd=os.getcwd(),
+                cwd=effective_cwd,
                 sid=fb_sid,
                 slot_filler=_invoke_pi if pretty_url else None,
                 use_helper=bool(pretty_url),
                 compact=(mode == "auto" and not has_prefix),
+                allow_cwd_fallback=allow_cwd_fallback,
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)
@@ -1344,13 +1356,14 @@ class MitmPipeline:
             if rej_meta
             else ""
         )
+        cwd_tag = f" cwd={Path(effective_cwd).name}" if effective_cwd else " cwd=none"
         self._debug_req(
             method,
             host,
             path,
             f"PROMPT-IMPROVE mode={mode} status={res.status} model={pi_model} "
             f"helper={res.helper_used} pt={m.get('prompt_tokens', 0)} ot={m.get('output_tokens', 0)} "
-            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{rej_meta_tag}{err_tag}",
+            f"ms={m.get('latency_ms', 0)} acc={m.get('accepted', 0)} rej={m.get('rejected', 0)}{cwd_tag}{rej_meta_tag}{err_tag}",
         )
         append_prompt_improve_log(
             self._mitm_dir / "prompt_improve_log.jsonl",
@@ -1360,6 +1373,7 @@ class MitmPipeline:
                 "status": res.status,
                 "action": res.action,
                 "evidence_mode": res.evidence_mode,
+                "cwd": str(effective_cwd or ""),
                 "model": pi_model,
                 "helper_used": bool(res.helper_used),
                 "prompt_tokens": int(m.get("prompt_tokens") or 0),
@@ -2515,6 +2529,7 @@ class MitmPipeline:
         )
         raw_parts: dict[str, str] = {"sys_hash": "", "tools_hash": ""}
         raw_catalog: dict[str, Any] | None = None
+        raw_request_cwd: str | None = None
         reloc_res: dict[str, Any] = {"relocated": False, "removed_chars": 0, "tags": []}
         codex_chain_res: dict[str, Any] = {}
         codex_chain_reset = False
@@ -2531,6 +2546,7 @@ class MitmPipeline:
         if not is_helper and not is_checkpoint:
             raw_parts = hash_context_parts(wrapper)
             raw_catalog = inspect_prompt_components(wrapper, contents)
+            raw_request_cwd = extract_request_workspace_cwd(wrapper, contents)
             td_pin_key = extract_session_pin_key(wrapper, contents) or "default"
             live_strip = {
                 "disabled_prompt_components": list(self.disabled_prompt_components),
@@ -3848,6 +3864,7 @@ class MitmPipeline:
                 wrapper=wrapper,
                 session_key=session_key,
                 fb_sid=fb_sid,
+                workspace_cwd=raw_request_cwd,
             )
             if prompt_improved:
                 ext_modified = True

@@ -1283,10 +1283,13 @@ class PromptCatalogStore:
 
 _CONV_ID_RE = re.compile(r"(?im)^[ \t]*Conversation ID:\s*([A-Za-z0-9._-]{8,128})\s*$")
 _WORKSPACES_HDR_RE = re.compile(r"(?im)^[ \t]*Active Workspaces:\s*$")
+_CMD_CWD_RE = re.compile(r"(?im)^[ \t]*Command Working Directory:[ \t]*([^\r\n]+)$")
+_WS_SNAPSHOT_RE = re.compile(r"\[Workspace Snapshot:\s*([^\]\r\n]+)\]")
 
 
-def _extract_workspaces_signature(system_texts: list[str]) -> list[str]:
+def _extract_workspaces_ordered(system_texts: list[str]) -> list[str]:
     lines_out: list[str] = []
+    seen: set[str] = set()
     for txt in system_texts:
         lines = txt.splitlines()
         for idx, ln in enumerate(lines):
@@ -1296,9 +1299,67 @@ def _extract_workspaces_signature(system_texts: list[str]) -> list[str]:
                     nxt = lines[j].strip()
                     if not nxt.startswith("- "):
                         break
-                    lines_out.append(nxt[2:].strip())
+                    val = nxt[2:].strip().strip('"').strip("'")
+                    if val and val not in seen:
+                        seen.add(val)
+                        lines_out.append(val)
                     j += 1
-    return sorted(set(lines_out))
+    return lines_out
+
+
+def _extract_workspaces_signature(system_texts: list[str]) -> list[str]:
+    return sorted(_extract_workspaces_ordered(system_texts))
+
+
+def extract_request_workspace_cwd(
+    wrapper: Any,
+    contents: list[Any] | None = None,
+) -> str | None:
+    """Extract the active workspace path declared in the request's system/user metadata.
+
+    Checks ``Command Working Directory:`` first, then the first entry under
+    ``Active Workspaces:`` (preserving declared order). Scans ``systemInstruction``
+    parts first and leading user/system messages in ``contents`` as fallback (in case
+    ``<user_information>`` was relocated). Returns ``None`` if no workspace metadata
+    is present in the request.
+    """
+    texts: list[str] = []
+    if isinstance(wrapper, dict):
+        texts.extend(p.get("text", "") for p in _extract_system_parts(wrapper))
+    if isinstance(contents, list):
+        for _idx, msg in _iter_leading_context_contents(contents):
+            for p in msg.get("parts") or []:
+                if isinstance(p, dict) and isinstance(p.get("text"), str):
+                    texts.append(p["text"])
+    if not texts:
+        return None
+    for txt in texts:
+        m = _CMD_CWD_RE.search(txt)
+        if m:
+            val = m.group(1).strip().strip('"').strip("'")
+            if val:
+                return val
+    ordered = _extract_workspaces_ordered(texts)
+    if ordered:
+        return ordered[0]
+    return None
+
+
+def extract_workspace_snapshot_name(contents: list[Any] | None) -> str | None:
+    """Extract workspace folder name from FrostByte's ``[Workspace Snapshot: <name>]`` header."""
+    if not isinstance(contents, list):
+        return None
+    for msg in contents[:6]:
+        if not isinstance(msg, dict):
+            continue
+        for p in msg.get("parts") or []:
+            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                m = _WS_SNAPSHOT_RE.search(p["text"])
+                if m:
+                    name = m.group(1).strip()
+                    if name:
+                        return name
+    return None
 
 
 def extract_session_pin_key(wrapper: dict[str, Any], contents: list[Any] | None = None) -> str:
