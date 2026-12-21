@@ -58,7 +58,7 @@ _STOPWORDS = frozenset({
     "fakta", "project", "proyek", "tugas", "fitur", "sisanya", "masih", "hanya", "saja",
     "juga", "lagi", "baru", "lama", "lain", "lebih", "sangat", "cukup", "bukan", "skor",
     "relevansi", "relevansinya", "bullet", "memuat", "bagian", "hal", "cara", "soal",
-    "tentang", "frostbyte", "celah", "potensi", "adanya", "apakah", "jadi", "kebingungan",
+    "tentang", "frostbyte", "celah", "potensi", "adanya", "apakah", "jadi",
 })
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -72,7 +72,21 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "prompt": ("prompt", "prompt_improve", "composer", "slot-fill", "awalan"),
     "compact": ("compact", "compaction", "breakeven", "impas", "prune", "hard-size", "expiry"),
     "helper": ("helper", "slot-fill", "proxyhandler", "generatecontent", "flash-lite", "flash"),
+    "token": ("token", "pemborosan", "uncached", "usage", "debug", "drop", "thoughts_dropped", "hook", "mitm", "prefix", "compact", "prune"),
+    "pemborosan": ("pemborosan", "token", "uncached", "drop", "usage", "debug", "overhead", "hook", "mitm"),
+    "kebingungan": ("kebingungan", "bingung", "hook", "advisory", "konflik", "instruksi", "konteks", "basi", "epoch"),
+    "bingung": ("bingung", "kebingungan", "hook", "advisory", "konflik", "instruksi", "konteks", "basi"),
+    "hook": ("hook", "preinvocation", "pretooluse", "postinvocation", "advisory", "injeksi", "instruksi"),
 }
+
+_AUDIT_INTENT_RE = re.compile(
+    r"\b(audit|cek\s+apakah|masih\s+ada|celah|investigasi|analisis|analisa|evaluasi|periksa\s+apakah)\b",
+    re.IGNORECASE,
+)
+_AUDIT_TOKEN_OR_CONFUSION_RE = re.compile(
+    r"\b(pemborosan|boros|token|uncached|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook|overhead)\b",
+    re.IGNORECASE,
+)
 
 _NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(rf"\b{w}\b", re.IGNORECASE)
@@ -319,12 +333,15 @@ def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, l
     if not cwd.exists() or not cwd.is_dir():
         return "", []
     skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "gemini-web2api"}
+    def _skip_dir(name: str) -> bool:
+        return name in skip_dirs or name.lower().startswith("gemini-web2api")
+
     entries: list[str] = []
     known_files: list[str] = []
     try:
         top = sorted(cwd.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         for item in top:
-            if item.name in skip_dirs:
+            if _skip_dir(item.name):
                 continue
             rel = item.name + ("/" if item.is_dir() else "")
             entries.append(rel)
@@ -332,20 +349,20 @@ def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, l
             if item.is_dir() and len(known_files) < 500:
                 try:
                     for sub in sorted(item.iterdir(), key=lambda p: p.name.lower())[:60]:
-                        if sub.name in skip_dirs:
+                        if _skip_dir(sub.name):
                             continue
                         sub_rel = f"{item.name}/{sub.name}"
                         known_files.append(sub_rel)
                         if sub.is_dir():
                             try:
                                 for leaf in sorted(sub.iterdir(), key=lambda p: p.name.lower())[:120]:
-                                    if leaf.name in skip_dirs:
+                                    if _skip_dir(leaf.name):
                                         continue
                                     known_files.append(f"{item.name}/{sub.name}/{leaf.name}")
                                     if leaf.is_dir() and len(known_files) < 500:
                                         try:
                                             for subleaf in sorted(leaf.iterdir(), key=lambda p: p.name.lower())[:60]:
-                                                if subleaf.name in skip_dirs:
+                                                if _skip_dir(subleaf.name):
                                                     continue
                                                 known_files.append(f"{item.name}/{sub.name}/{leaf.name}/{subleaf.name}")
                                         except OSError:
@@ -580,18 +597,46 @@ def _score_text_relevance(text: str, keywords: set[str]) -> int:
     return score
 
 
+def _is_token_or_confusion_audit(goal: str) -> bool:
+    """Detect open-ended audit prompts investigating token waste and/or AI confusion."""
+    pos = _strip_negated_clauses(goal)
+    return bool(_AUDIT_INTENT_RE.search(pos) and _AUDIT_TOKEN_OR_CONFUSION_RE.search(pos))
+
+
 def _select_relevant_files(goal: str, evidence: PromptEvidence, *, limit: int = 12) -> list[str]:
     """Rank repo files relevant to the positive goal keywords for helper grounding."""
     if not evidence.known_files:
         return []
+    out: list[str] = []
+    seen: set[str] = set()
+    if _is_token_or_confusion_audit(goal):
+        known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
+        for core in (
+            "src/frostbyte/mitm_pipeline.py",
+            "src/frostbyte/mitm_summarizer.py",
+            "src/frostbyte/hook.py",
+            "src/frostbyte/prompt_improve.py",
+            "src/frostbyte/context_store.py",
+            "src/frostbyte/token_audit.py",
+        ):
+            actual = known_lookup.get(core)
+            if actual and actual not in seen:
+                seen.add(actual)
+                out.append(actual)
     kws = _extract_goal_keywords(goal)
     scored: list[tuple[int, int, str]] = []
     for idx, fp in enumerate(evidence.known_files):
+        if fp in seen:
+            continue
         sc = _score_text_relevance(fp, kws)
         if sc > 0:
             scored.append((sc, -idx, fp))
     scored.sort(reverse=True)
-    return [fp for _sc, _ord, fp in scored[:limit]]
+    for _sc, _ord, fp in scored:
+        if len(out) >= limit:
+            break
+        out.append(fp)
+    return out[:limit]
 
 
 def _parse_memory_md(path: Path) -> tuple[str, list[str], list[str]]:
@@ -735,7 +780,7 @@ def collect_prompt_evidence(
     )
 
 
-_SUPERSEDED_MARKER_RE = re.compile(r"\b(tergantikan|superseded|obsolete|deprecated|basi)\b", re.IGNORECASE)
+_SUPERSEDED_MARKER_RE = re.compile(r"\b(tergantikan|superseded|obsolete|deprecated)\b", re.IGNORECASE)
 _UNIFORM_270_RE = re.compile(r"(?i)(?:idle_sec\s*=\s*270|\bambang\s+(?:default\s+)?(?:tetap\s+)?270\s*s?\b|\b270\s*detik\b)")
 _PER_MODEL_TTL_RE = re.compile(r"(?i)(?:per[- ]model.*ttl|ttl.*per[- ]model|helium\s*=?\s*180|hydrogen\s*=?\s*1800|36c949e)")
 _MEMORY_NUM_KV_RE = re.compile(r"\b((?:FROSTBYTE|DEFAULT)_[A-Z0-9_]+)\s*=\s*(\d+(?:_\d+)*(?:\.\d+)?)")
@@ -1000,7 +1045,7 @@ def _select_relevant_facts(
             continue
         compact = _compact_fact_line(line, primary_kws, kws, max_chars=260)
         key = compact.lower()
-        if key not in seen:
+        if key not in seen and not _is_near_duplicate_item(compact, selected):
             seen.add(key)
             selected.append(compact)
         if len(selected) >= limit:
@@ -1044,6 +1089,28 @@ def _build_specific_tasks(
             matched_paths.append(p)
         if len(matched_paths) >= 4:
             break
+
+    if _is_token_or_confusion_audit(clean_goal):
+        known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
+        hook_file = known_lookup.get("src/frostbyte/hook.py", "")
+        ctx_files = [
+            known_lookup[p]
+            for p in (
+                "src/frostbyte/prompt_improve.py",
+                "src/frostbyte/context_store.py",
+                "src/frostbyte/mitm_summarizer.py",
+                "src/frostbyte/mitm_pipeline.py",
+            )
+            if p in known_lookup
+        ]
+        hook_ref = f" di `{hook_file}`" if hook_file else ""
+        ctx_ref = f" di {', '.join(f'`{p}`' for p in ctx_files[:3])}" if ctx_files else ""
+        return [
+            "Periksa log `usage.jsonl` dan `debug.jsonl`: klasifikasikan setiap label cache drop (`cache_drop_reason`, mis. `thoughts_dropped`, `upstream_eviction`, `restart_deep_prune`, mutasi prefix), hitung harga token uncached per label, dan tentukan apakah masih ada drop berulang.",
+            "Ukur dampak pemborosan terhadap denominator panggilan normal di `usage.jsonl`: bandingkan jumlah event drop, overhead helper, dan total token uncached terhadap total panggilan normal agar skala pemborosan terukur secara proporsional.",
+            f"Audit injeksi hook per turn{hook_ref} (`PreInvocation`/`PreToolUse`/`PostInvocation`): ukur ukuran teks yang disuntikkan per turn dan pastikan tidak ada advisory/banner yang menimbulkan konflik instruksi terhadap `[DRY RUN]` atau format laporan pengguna.",
+            f"Periksa potensi konteks basi dan kebocoran memori{ctx_ref}: pastikan fakta/risiko lintas-sesi basi, fakta tidak relevan, atau pruning yang memutasi prefix tidak lagi lolos dan membingungkan model utama.",
+        ]
 
     if "cache" in kws:
         target_files = ", ".join(matched_paths[:3]) or "mitm_pipeline.py, context_store.py"
@@ -1134,6 +1201,18 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         ev_blocks.append(f"REPO_MAP:\n{evidence.repo_map[:500]}")
     ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
 
+    is_audit = _is_token_or_confusion_audit(original)
+    tugas_rule = (
+        "- `tugas`: usulkan rencana audit spesifik yang menyebut sumber bukti nyata (log `usage.jsonl`/`debug.jsonl`, label cache drop & harga token uncached-nya, denominator panggilan normal, injeksi hook per turn, konflik instruksi, dan konteks basi) beserta pertanyaan yang menentukan — jangan tulis langkah generik seperti 'periksa modul X'. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+        if is_audit
+        else "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES bila relevan (jangan menambah ruang lingkup di luar prompt).\n"
+    )
+    konteks_rule = (
+        "- `konteks`: hanya fakta dari EVIDENCE yang langsung menyentuh ruang lingkup audit ini; buang riwayat fitur lain dan jangan mengulang fakta deterministik yang sudah sama.\n"
+        if is_audit
+        else "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
+    )
+
     return (
         "Ubah prompt pendek pengguna menjadi slot JSON terstruktur yang konkret, spesifik, dan siap dieksekusi engineer. "
         "Jawab HANYA JSON valid dengan kunci: "
@@ -1142,9 +1221,9 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         "Aturan ketat:\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
-        "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
+        f"{konteks_rule}"
         "- `batasan`: larangan pengguna dan guardrail repo yang relevan.\n"
-        "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES (jangan menambah ruang lingkup di luar prompt).\n"
+        f"{tugas_rule}"
         "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
         "- `bukti_lulus`: kriteria verifikasi konkret untuk tujuan ini (hindari kalimat generik kosong).\n"
         "- `keraguan_typo`: hanya typo ambigu pada path file, angka, atau kata larangan.\n"
@@ -1291,6 +1370,11 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
         "Semua larangan, angka, dan path dari prompt asli tetap utuh.",
         "Fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
     ]
+    if _is_token_or_confusion_audit(clean_goal):
+        bukti_lulus.extend([
+            "Setiap temuan pemborosan token menyertakan angka nyata dari `usage.jsonl`/`debug.jsonl` (label drop, token uncached, dan denominator panggilan normal).",
+            "Setiap potensi kebingungan AI menyertakan bukti injeksi hook per turn, konflik instruksi, atau konteks basi dari kode/log nyata.",
+        ])
     return {
         "tujuan": clean_goal,
         "konteks": konteks,
@@ -1302,7 +1386,21 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
     }
 
 
-def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, threshold: float = 0.60) -> bool:
+def _extract_dedup_identifiers(text: str) -> set[str]:
+    """Extract distinguishing identifiers (file basenames and 3+ digit numbers) for paraphrase dedup."""
+    ids: set[str] = set()
+    for p in _extract_paths(text):
+        base = p.split(":", 1)[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base:
+            ids.add(base)
+    for n in _extract_numbers(text):
+        digits = re.sub(r"[^0-9]", "", n)
+        if len(digits) >= 3:
+            ids.add(digits)
+    return ids
+
+
+def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, threshold: float = 0.50) -> bool:
     """Return True if ``candidate`` mostly paraphrases an existing item in ``existing_items``."""
     cand_toks = {
         tok.strip(".,:;()[]`\"'")
@@ -1311,10 +1409,12 @@ def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, thresh
     }
     if len(cand_toks) < 3:
         return False
+    cand_ids = _extract_dedup_identifiers(candidate)
     for ex in existing_items:
+        ex_str = str(ex)
         ex_toks = {
             tok.strip(".,:;()[]`\"'")
-            for tok in _WORD_RE.findall(str(ex).lower())
+            for tok in _WORD_RE.findall(ex_str.lower())
             if len(tok.strip(".,:;()[]`\"'")) >= 3 and tok.strip(".,:;()[]`\"'") not in _STOPWORDS
         }
         if not ex_toks:
@@ -1322,7 +1422,24 @@ def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, thresh
         overlap = len(cand_toks & ex_toks) / max(1, min(len(cand_toks), len(ex_toks)))
         if overlap >= threshold:
             return True
+        if cand_ids:
+            ex_ids = _extract_dedup_identifiers(ex_str)
+            shared_ids = cand_ids & ex_ids
+            if len(shared_ids) >= 2 and overlap >= 0.30:
+                return True
+            if len(shared_ids) >= 1 and overlap >= 0.40:
+                return True
     return False
+
+
+def _runtime_audit_artifacts(evidence: PromptEvidence) -> str:
+    """Return known FrostByte runtime log/store filenames when operating inside the FrostByte repo."""
+    if evidence.mode == "no_repo":
+        return ""
+    known_low = {fp.replace("\\", "/").lower() for fp in evidence.known_files}
+    if "src/frostbyte/mitm_pipeline.py" in known_low or "src/frostbyte/context_store.py" in known_low:
+        return "usage.jsonl debug.jsonl prompt_improve_log.jsonl context.db"
+    return ""
 
 
 def validate_and_merge_slots(
@@ -1331,8 +1448,15 @@ def validate_and_merge_slots(
     base_slots: dict[str, Any],
     raw_helper_json: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Gate every helper-supplied slot item via ``verify_summary_grounding``."""
+    """Gate every helper-supplied slot item via ``verify_summary_grounding``.
+
+    For ``tugas`` and ``bukti_lulus``, LLM-proposed audit/action plans do not require
+    citations; the gate verifies only that any mentioned paths, hashes, and numbers
+    are grounded in real evidence (plus known FrostByte runtime log artifacts).
+    """
     source_text = f"{original}\n\n{evidence.combined_source_text()}"
+    runtime_artifacts = _runtime_audit_artifacts(evidence)
+    plan_source_text = f"{source_text}\n\n{runtime_artifacts}" if runtime_artifacts else source_text
     cleaned = _CODE_FENCE_RE.sub("", str(raw_helper_json or "")).strip()
     stats: dict[str, Any] = {
         "parse_ok": False,
@@ -1382,7 +1506,7 @@ def validate_and_merge_slots(
         for raw_it in items:
             if not isinstance(raw_it, str):
                 continue
-            it = " ".join(raw_it.split()).strip()[:260]
+            it = " ".join(raw_it.split()).strip()[:360]
             if not it:
                 continue
             if field_name != "keraguan_typo":
@@ -1396,7 +1520,8 @@ def validate_and_merge_slots(
                         "ungrounded": ["incomplete_fragment"],
                     })
                     continue
-                ok, rep = verify_summary_grounding(it, source_text)
+                check_src = plan_source_text if field_name in ("tugas", "bukti_lulus") else source_text
+                ok, rep = verify_summary_grounding(it, check_src)
                 if not ok:
                     cat = "fabricated_fact" if field_name in ("konteks", "batasan") else "fabricated_ref"
                     stats["rejected"] += 1

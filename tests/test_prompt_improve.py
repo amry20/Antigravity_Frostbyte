@@ -1027,6 +1027,120 @@ def test_no_cross_session_epoch_memory_leak_and_near_dup_konteks_dedup(tmp_path:
     assert len(pi_mentions) == 1, f"Near-duplicate LLM konteks leaked: {pi_mentions}"
 
 
+def test_open_audit_prompt_produces_evidence_backed_audit_plan_and_focused_facts() -> None:
+    from frostbyte.prompt_improve import _select_relevant_files, collect_prompt_evidence
+
+    prompt = (
+        "[DRY RUN} Cek apakah masih ada celah pemborosan token dan juga "
+        "potensi AI jadi kebingungan karena adanya frostbyte"
+    )
+    res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+    assert res.status == "improved"
+
+    facts_joined = "\n".join(res.slots["konteks"])
+    tasks_joined = "\n".join(res.slots["tugas"]).lower()
+
+    # 1. Audit tasks must name concrete evidence sources and decisive questions
+    assert "usage.jsonl" in tasks_joined
+    assert "debug.jsonl" in tasks_joined
+    assert "label" in tasks_joined and "drop" in tasks_joined
+    assert "denominator" in tasks_joined
+    assert "hook" in tasks_joined and "konflik instruksi" in tasks_joined
+    assert "konteks basi" in tasks_joined
+    assert "belum ada fakta/file spesifik" not in tasks_joined
+
+    # 2. Facts must only include audit-relevant facts (no unrelated feature history or generic principles)
+    assert "Tutup Celah Pemborosan Token & Kebingungan AI" in facts_joined
+    for noise in (
+        "Prompt Improvement Tahap 1",
+        "Tujuan Bokir",
+        "Disiplin kerja",
+        "Web relay dibuang",
+        "Arsitektur default C",
+        "Supervisor",
+        "Restart Deep Pruning",
+    ):
+        assert noise not in facts_joined, f"Unrelated fact leaked into audit prompt: {noise}"
+
+    # 3. RELEVANT_FILES must prioritize core audit modules and never leak gemini-web2api*
+    ev = collect_prompt_evidence(REPO_ROOT)
+    rel_files = _select_relevant_files(prompt, ev, limit=12)
+    assert "src/frostbyte/mitm_pipeline.py" in rel_files
+    assert "src/frostbyte/hook.py" in rel_files
+    assert "src/frostbyte/mitm_summarizer.py" in rel_files
+    assert not any("gemini-web2api" in fp.lower() for fp in rel_files)
+
+
+def test_llm_audit_plan_accepted_without_citations_while_gate_still_verifies_paths_and_numbers(
+    tmp_path: Path,
+) -> None:
+    from frostbyte.prompt_improve import summarize_rejection_meta
+
+    prompt = (
+        "[DRY RUN} Cek apakah masih ada celah pemborosan token dan juga "
+        "potensi AI jadi kebingungan karena adanya frostbyte"
+    )
+
+    def _audit_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Audit celah pemborosan token dan potensi kebingungan AI pada FrostByte.",
+                "konteks": [
+                    # Paraphrase of deterministic MEMORY.md audit fact (must be deduped)
+                    "mitm_summarizer.py membatasi drop_old_thoughts dengan LRU 16384 dan hook.py menahan advisory waiting_main pada mode verifier.",
+                ],
+                "batasan": [],
+                "tugas": [
+                    # Valid specific audit steps WITHOUT file:line citations (must be accepted)
+                    "Hitung total token uncached per label cache drop di usage.jsonl dan debug.jsonl lalu bandingkan terhadap denominator panggilan normal.",
+                    "Ukur ukuran injeksi hook per turn dan evaluasi apakah masih ada konflik instruksi atau konteks basi yang membingungkan model utama.",
+                    # Fabricated path (must be rejected by gate)
+                    "Periksa modul src/frostbyte/modul_fiktif_99.py untuk kebocoran token.",
+                    # Fabricated number (must be rejected by gate)
+                    "Pastikan overhead tidak melampaui 888888 token per sesi.",
+                ],
+                "bukti_lulus": [
+                    "Laporan audit menyertakan tabel label drop, harga token uncached, dan denominator panggilan normal dari usage.jsonl.",
+                ],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 260,
+            "output_tokens": 110,
+            "latency_ms": 340,
+        }
+
+    res = improve_prompt(prompt, cwd=REPO_ROOT, slot_filler=_audit_helper, use_helper=True)
+    assert res.status == "improved"
+    assert res.helper_used is True
+
+    tasks_joined = "\n".join(res.slots["tugas"])
+    assert "usage.jsonl" in tasks_joined and "denominator panggilan normal" in tasks_joined
+    assert "konflik instruksi" in tasks_joined and "konteks basi" in tasks_joined
+    assert "modul_fiktif_99.py" not in tasks_joined
+    assert "888888" not in tasks_joined
+
+    # Paraphrased deterministic fact must be deduplicated
+    meta = summarize_rejection_meta(res.rejected_items)
+    reasons = [m["reason"] for m in meta]
+    assert "duplicate" in reasons
+    assert any(r.startswith("fabricated_ref:") for r in reasons)
+    mitm_mentions = [f for f in res.slots["konteks"] if "mitm_summarizer.py" in f]
+    assert len(mitm_mentions) == 1, f"Duplicate audit konteks leaked: {mitm_mentions}"
+
+
+def test_ui_composer_prompt_remains_domain_focused_alongside_audit_upgrade() -> None:
+    prompt = "[DRY-RUN] rapikan ui composer, jangan ubah model default atau hapus test"
+    res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+    facts_joined = "\n".join(res.slots["konteks"])
+    tasks_joined = "\n".join(res.slots["tugas"]).lower()
+    assert "Prompt Improvement" in facts_joined
+    assert "Tutup Celah Pemborosan Token" not in facts_joined
+    assert "usage.jsonl" not in tasks_joined
+    assert "denominator" not in tasks_joined
+    assert res.missing_negations == []
+
+
+
 
 
 
