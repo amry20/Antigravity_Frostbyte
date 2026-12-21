@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 _IDEMPOTENT_RE = re.compile(
     r"^\s*(?:"
     r"git(?:\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)|--no-pager|-c\s+\S+))*\s+"
-    r"(?:status|diff|log|branch|show|rev-parse|remote\s+-v|tag)"
+    r"(?:status|diff|log|show|rev-parse|remote\s+-v"
+    r"|(?:branch|tag)(?:\s+(?:--list|-l|-a|--all|-r|--remotes|-v|-vv|--show-current|--contains\b|--merged\b|--no-merged\b)|\s*$))"
     r"|ls(?:\s|$)"
     r"|dir(?:\s|$)"
     r"|pwd(?:\s|$)"
@@ -30,6 +33,12 @@ _IDEMPOTENT_RE = re.compile(
     r"|Get-Content(?:\s|$)"
     r"|(?:python|python3|node|uv|rtk|frostbyte|git|rustc|cargo|go)\s+--version"
     r")",
+    re.IGNORECASE,
+)
+
+# Flags that turn otherwise read-only commands into mutating or streaming commands
+_NON_IDEMPOTENT_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:--output(?:=|\s|$)|-f(?:\s|$)|--follow(?:\s|$)|-Wait(?:\s|$))",
     re.IGNORECASE,
 )
 
@@ -103,6 +112,8 @@ def is_idempotent_command(cmd: str) -> bool:
                     for st in stages[1:]
                 ):
                     return True
+        return False
+    if _NON_IDEMPOTENT_FLAG_RE.search(unquoted):
         return False
     return bool(_IDEMPOTENT_RE.match(stripped))
 
@@ -190,7 +201,7 @@ class CommandCache:
             "strategy": strategy,
             "ts": time.time() if now is None else now,
         }
-        tmp_path = path.with_suffix(".tmp")
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp_path.replace(path)
         return True

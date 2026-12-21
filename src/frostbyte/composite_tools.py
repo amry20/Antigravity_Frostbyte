@@ -108,7 +108,8 @@ def read_slices(
     used_bytes = 0
     resolved_store = context_store
     file_cache: dict[Path, list[str]] = {}
-    for item in requests[:25]:
+    reqs = requests[:25]
+    for req_i, item in enumerate(reqs):
         if not isinstance(item, dict):
             continue
         raw_sid = item.get("source_id")
@@ -216,7 +217,21 @@ def read_slices(
 
         b_len = len(block.encode("utf-8", errors="replace"))
         if used_bytes + b_len > max_bytes and parts:
-            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap]")
+            omitted_labels: list[str] = []
+            for rem_item in reqs[req_i:]:
+                if not isinstance(rem_item, dict):
+                    continue
+                rp = str(rem_item.get("path") or "").strip()
+                rsid = rem_item.get("source_id")
+                rs = rem_item.get("start_line")
+                re_ = rem_item.get("end_line")
+                if rp:
+                    rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
+                    omitted_labels.append(f"{rp}{rng_sfx}")
+                elif rsid is not None:
+                    omitted_labels.append(f"source_id={rsid}")
+            omitted_tail = f": {', '.join(omitted_labels[:8])}" + (" ..." if len(omitted_labels) > 8 else "") if omitted_labels else ""
+            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{omitted_tail}]")
             break
         parts.append(block)
         used_bytes += b_len
@@ -662,7 +677,16 @@ def batch_search(
             )
 
         if hits:
-            sections.append(f"## `{pattern}` ({len(hits)} hits)\n" + "\n".join(hits))
+            real_hits = [h for h in hits if not h.startswith("[")]
+            if not real_hits:
+                sections.append(f"## `{pattern}` (0 hits)\n" + "\n".join(hits))
+            elif len(real_hits) >= max_results_per_query:
+                sections.append(
+                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query})\n"
+                    + "\n".join(hits)
+                )
+            else:
+                sections.append(f"## `{pattern}` ({len(real_hits)} hits)\n" + "\n".join(hits))
         else:
             sections.append(f"## `{pattern}` (0 hits)")
 

@@ -599,7 +599,7 @@ def extract_symbol(
     next_start = min(sym.end_line, sym.start_line + max(1, len(kept_lines)))
     next_end = min(sym.end_line, next_start + 119)
     footer = (
-        f'\n… [truncated {sym_bytes}→{kept_bytes} bytes; next: `frostbyte read "{path}" --start {next_start} --end {next_end}` or `--max-bytes {sym_bytes}`]'
+        f'\n… [truncated {sym_bytes}→{kept_bytes} bytes; next: `frostbyte read "{path}" --start {next_start} --end {next_end}` or `--max-bytes {full_out_bytes}`]'
         f"{child_note}"
     )
     est_saved = max(0, (index.raw_bytes - (kept_bytes + len(header_probe.encode("utf-8")) + len(footer.encode("utf-8")))) // 4)

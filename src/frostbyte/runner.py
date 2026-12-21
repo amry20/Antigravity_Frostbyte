@@ -166,7 +166,12 @@ def execute_raw_command(
         )
         return proc.returncode, proc.stdout or ""
     except subprocess.TimeoutExpired as exc:
-        partial = exc.stdout or "" if isinstance(exc.stdout, str) else ""
+        if isinstance(exc.stdout, bytes):
+            partial = exc.stdout.decode("utf-8", errors="replace")
+        elif isinstance(exc.stdout, str):
+            partial = exc.stdout
+        else:
+            partial = ""
         timeout_msg = f"\n[frostbyte: command timed out after {timeout} seconds]\n"
         return 124, partial + timeout_msg
 
@@ -381,13 +386,47 @@ def condense_file(
         lines = content.splitlines()
         s = max(1, start_line or 1)
         e = min(len(lines), end_line or len(lines))
-        content = "\n".join(lines[s - 1 : e])
+        slice_lines = lines[s - 1 : e]
+        slice_text = "\n".join(slice_lines)
+        raw_b = len(slice_text.encode("utf-8", errors="replace"))
         if not (max_bytes and max_bytes > 0):
             effective_max = max(effective_max, 32768)
+        # Return explicit line-range slices verbatim (no whitespace/dedup mutation or LLM prose rewrite)
+        # so exact-match edit tools always see unmodified source lines.
+        if raw_b <= effective_max:
+            out_text = slice_text
+            strategy = "slice_verbatim"
+        else:
+            kept: list[str] = []
+            used = 0
+            budget = max(128, effective_max - 120)
+            for ln in slice_lines:
+                ln_b = len((ln + "\n").encode("utf-8", errors="replace"))
+                if kept and used + ln_b > budget:
+                    break
+                kept.append(ln)
+                used += ln_b
+            shown_e = s + len(kept) - 1 if kept else s
+            out_text = "\n".join(kept) + f"\n… [frostbyte slice truncated at L{shown_e} of L{s}-L{e}; read L{shown_e + 1}-L{e} for remainder]"
+            strategy = "slice_truncated"
+        out_b = len(out_text.encode("utf-8", errors="replace"))
+        SavingsLedger(config.ledger_path).record(
+            cmd=f"frostbyte read {path.name}",
+            cwd=str(path.parent),
+            raw_bytes=raw_b,
+            out_bytes=out_b,
+            est_tokens_saved=max(0, (raw_b - out_b) // 4),
+            exit_code=0,
+            cached=False,
+            strategy=strategy,
+            session_id=session_id,
+        )
+        return 0, out_text
     result = condense_with_optional_llm(
         content,
         cmd=f"read {path}",
         max_bytes=effective_max,
+        safe_max_bytes=config.safe_max_bytes,
         llm_enabled=config.llm_enabled,
         llm_min_bytes=config.llm_min_bytes,
         llm_timeout_seconds=config.llm_timeout_seconds,

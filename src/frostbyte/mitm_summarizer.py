@@ -52,6 +52,7 @@ from .tail_condenser import (
     _extract_read_meta_from_response,
     _extract_read_range_from_args,
     _extract_response_text,
+    _extract_write_paths_from_args,
     _has_thought_signature,
     _is_droppable_unsigned_thought,
     _is_error_read_response,
@@ -660,15 +661,21 @@ class PrefixRewriter:
                             pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
                     if self.tail_read_dedup:
                         eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
-                        raw_path = _extract_path_from_args(eff_args)
-                        norm_path = _norm_dedup_path(raw_path)
-                        if eff_name in _WRITE_TOOL_NAMES and norm_path:
-                            seen_full.pop(norm_path, None)
-                            for k_rng in [k for k in seen_rng if k[0] == norm_path]:
-                                seen_rng.pop(k_rng, None)
-                            for k_sha in [k for k in seen_sha if k[0] == norm_path]:
-                                seen_sha.pop(k_sha, None)
+                        is_dry_run = bool(eff_args.get("dry_run")) or (
+                            isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
+                        )
+                        if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
+                            for wp in _extract_write_paths_from_args(eff_args):
+                                wn = _norm_dedup_path(wp)
+                                if wn:
+                                    seen_full.pop(wn, None)
+                                    for k_rng in [k for k in seen_rng if k[0] == wn]:
+                                        seen_rng.pop(k_rng, None)
+                                    for k_sha in [k for k in seen_sha if k[0] == wn]:
+                                        seen_sha.pop(k_sha, None)
                         elif eff_name in _READ_TOOL_NAMES:
+                            raw_path = _extract_path_from_args(eff_args)
+                            norm_path = _norm_dedup_path(raw_path)
                             rng = _extract_read_range_from_args(eff_args)
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
@@ -823,9 +830,11 @@ class PrefixRewriter:
                                     out_chars += out_len
                                     continue
                             if norm_path:
-                                if rng == ":" and not _is_non_verbatim_read_summary(resp, resp_rendered):
-                                    seen_full.setdefault(norm_path, idx)
-                                seen_rng.setdefault((norm_path, rng), idx)
+                                is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
+                                if not is_non_verbatim:
+                                    if rng == ":":
+                                        seen_full.setdefault(norm_path, idx)
+                                    seen_rng.setdefault((norm_path, rng), idx)
                                 seen_sha.setdefault((norm_path, sha16), idx)
                             else:
                                 seen_sha.setdefault(("", sha16), idx)
@@ -853,15 +862,16 @@ class PrefixRewriter:
                 if not can_mutate or is_curated_cmd or self.presend_condense_min_chars <= 0 or not _is_presend_condense_tool(fr_name):
                     continue
                 raw_rendered = _dumps(part)
-                if len(raw_rendered) < self.presend_condense_min_chars:
+                if len(raw_rendered) < self.presend_condense_min_chars or "<SYSTEM_MESSAGE>" in raw_rendered:
                     continue
                 cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
                 cached = self._tail_response_cache.get(cache_key)
+                presend_budget = max(self.response_budget, min(2000, max(600, len(raw_rendered) // 3)))
                 if cached is None:
                     new_part = _summarize_part(
                         part,
                         text_threshold=self.text_threshold,
-                        response_budget=max(self.response_budget, 600),
+                        response_budget=presend_budget,
                         condense_fn=condense_fn,
                         call_arg_budget=self.call_arg_budget,
                         call_arg_tier=self.call_arg_tier,
@@ -1154,15 +1164,21 @@ class PrefixRewriter:
                             pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
                     if self.tail_read_dedup:
                         eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
-                        raw_path = _extract_path_from_args(eff_args)
-                        norm_path = _norm_dedup_path(raw_path)
-                        if eff_name in _WRITE_TOOL_NAMES and norm_path:
-                            seen_full.pop(norm_path, None)
-                            for k_rng in [k for k in seen_rng if k[0] == norm_path]:
-                                seen_rng.pop(k_rng, None)
-                            for k_sha in [k for k in seen_sha if k[0] == norm_path]:
-                                seen_sha.pop(k_sha, None)
+                        is_dry_run = bool(eff_args.get("dry_run")) or (
+                            isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
+                        )
+                        if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
+                            for wp in _extract_write_paths_from_args(eff_args):
+                                wn = _norm_dedup_path(wp)
+                                if wn:
+                                    seen_full.pop(wn, None)
+                                    for k_rng in [k for k in seen_rng if k[0] == wn]:
+                                        seen_rng.pop(k_rng, None)
+                                    for k_sha in [k for k in seen_sha if k[0] == wn]:
+                                        seen_sha.pop(k_sha, None)
                         elif eff_name in _READ_TOOL_NAMES:
+                            raw_path = _extract_path_from_args(eff_args)
+                            norm_path = _norm_dedup_path(raw_path)
                             rng = _extract_read_range_from_args(eff_args)
                             fc_id = fc.get("id")
                             if isinstance(fc_id, str) and fc_id:
@@ -1321,9 +1337,11 @@ class PrefixRewriter:
                                     mutated_now = True
                                     continue
                             if norm_path:
-                                if rng == ":" and not _is_non_verbatim_read_summary(resp, resp_rendered):
-                                    seen_full.setdefault(norm_path, cur_pos)
-                                seen_rng.setdefault((norm_path, rng), cur_pos)
+                                is_non_verbatim = _is_non_verbatim_read_summary(resp, resp_rendered)
+                                if not is_non_verbatim:
+                                    if rng == ":":
+                                        seen_full.setdefault(norm_path, cur_pos)
+                                    seen_rng.setdefault((norm_path, rng), cur_pos)
                                 seen_sha.setdefault((norm_path, sha16), cur_pos)
                             else:
                                 seen_sha.setdefault(("", sha16), cur_pos)
@@ -1336,11 +1354,12 @@ class PrefixRewriter:
                         out_len = len(_dumps(folded_part))
                         if raw_len - out_len >= 200:
                             if new_parts is None:
-                                new_parts = list(msg["parts"])
+                                new_parts = list(eff_last_parts)
                             new_parts[part_idx] = folded_part
                             part = folded_part
                             raw_chars += raw_len
                             out_chars += out_len
+                            mutated_now = True
                 is_curated_cmd = False
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
                     fr_id = fr.get("id")
@@ -1357,15 +1376,16 @@ class PrefixRewriter:
                 ):
                     continue
                 raw_rendered = _dumps(part)
-                if len(raw_rendered) < self.presend_condense_min_chars:
+                if len(raw_rendered) < self.presend_condense_min_chars or "<SYSTEM_MESSAGE>" in raw_rendered:
                     continue
                 cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
                 cached = self._tail_response_cache.get(cache_key)
+                presend_budget = max(self.response_budget, min(2000, max(600, len(raw_rendered) // 3)))
                 if cached is None:
                     new_part = _summarize_part(
                         part,
                         text_threshold=self.text_threshold,
-                        response_budget=max(self.response_budget, 600),
+                        response_budget=presend_budget,
                         condense_fn=condense_fn,
                         call_arg_budget=self.call_arg_budget,
                         call_arg_tier=self.call_arg_tier,

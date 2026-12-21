@@ -2180,7 +2180,7 @@ class MitmPipeline:
                         "max_output_tokens": gen_cfg_post_guard["max_output_tokens"],
                     }
                 elif self.helper_thinking_shape and not self._helper_shaping_disabled_reason:
-                    shaping = shape_helper_generation_config(wrapper)
+                    shaping = shape_helper_generation_config(wrapper, model=model_name)
                     if checkpoint_shaped and not shaping["shaped"]:
                         shaping["shaped"] = True
                         shaping["reason"] = f"checkpointThinking->{gen_cfg_post_guard['thinking_level'] or 'LOW'}"

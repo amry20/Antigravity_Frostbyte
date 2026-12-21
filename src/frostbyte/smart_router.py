@@ -3531,7 +3531,7 @@ _DETERMINISTIC_CHECK_PATTERNS: tuple[tuple[str, list[str]], ...] = (
     ("frostbyte doctor", [sys.executable, "-m", "frostbyte.cli", "doctor"]),
 )
 _DETERMINISTIC_PROMPT_RE = re.compile(
-    r"^(?:cek|check|run|jalankan|lihat|tampilkan)?\s*(git\s+status|git\s+diff(?:\s+--stat)?|(?:frostbyte|python\s+-m\s+frostbyte\.cli)\s+doctor)[.!?\s]*$",
+    r"^(?:cek|check|run|jalankan|lihat|tampilkan)?\s*(git\s+status|git\s+diff\s+--stat|(?:frostbyte|python\s+-m\s+frostbyte\.cli)\s+doctor)[.!?\s]*$",
     re.IGNORECASE,
 )
 

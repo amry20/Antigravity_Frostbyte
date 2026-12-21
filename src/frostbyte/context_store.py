@@ -156,8 +156,8 @@ def chunk_text(
 
         def flush_md() -> None:
             nonlocal current_lines, current_chars, has_code
-            body = "\n".join(current_lines).strip()
-            if body:
+            body = "\n".join(current_lines).rstrip("\r\n")
+            if body.strip():
                 chunks.append(TextChunk(title=current_title, body=body, has_code=has_code))
             current_lines = []
             current_chars = 0
@@ -191,8 +191,8 @@ def chunk_text(
                 buf.append(ln)
                 chars += len(ln) + 1
                 idx += 1
-            body = "\n".join(buf).strip()
-            if body:
+            body = "\n".join(buf)
+            if buf:
                 title = f"lines {start_idx + 1}-{idx}"
                 chunks.append(TextChunk(title=title, body=body, has_code=False))
             start_idx = idx
@@ -1075,7 +1075,7 @@ def externalize_large_function_responses(
         basis = preview_text if preview_text is not None else raw_text
         if len(basis) <= head_chars + tail_chars + 256 or len(basis) * 4 < min_bytes:
             return None
-        if _ARCHIVED_MARKER in raw_text:
+        if _ARCHIVED_MARKER in raw_text or "<SYSTEM_MESSAGE>" in raw_text:
             return None
         raw_bytes = len(basis) if basis.isascii() else len(basis.encode("utf-8", errors="replace"))
         if raw_bytes < min_bytes:

@@ -233,7 +233,7 @@ def shape_generation_config(
     return result
 
 
-def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
+def shape_helper_generation_config(wrapper: dict[str, Any], *, model: str = "") -> dict[str, Any]:
     """Minimize thinking cost on single-turn IDE helper calls without triggering 400 on MINIMAL-unsupported models."""
     info = inspect_generation_config(wrapper)
     result: dict[str, Any] = {
@@ -259,15 +259,18 @@ def shape_helper_generation_config(wrapper: dict[str, Any]) -> dict[str, Any]:
 
     cur_level = tc_dict.get("thinkingLevel")
     cur_budget = tc_dict.get("thinkingBudget")
-    model_str = str(wrapper.get("model") or "").lower()
+    model_str = str(model or wrapper.get("model") or "").lower()
     if "2.5" in model_str or "2-5" in model_str:
-        # Gemini 2.5 rejects thinkingLevel with HTTP 400; strip thinkingConfig entirely.
-        gc_dict.pop("thinkingConfig", None)
+        # Gemini 2.5 rejects thinkingLevel with HTTP 400, and deleting thinkingConfig
+        # re-enables dynamic thinking (-1). Set thinkingBudget=0 instead (no-op if already 0).
+        if cur_level is None and cur_budget == 0 and set(tc_dict.keys()) == {"thinkingBudget"}:
+            return result
+        gc_dict["thinkingConfig"] = {"thinkingBudget": 0}
         wrapper["generationConfig"] = gc_dict
         updated = inspect_generation_config(wrapper)
         result.update(
             shaped=True,
-            reason="gemini-2.5:strippedThinkingConfig",
+            reason="gemini-2.5:thinkingBudget=0",
             thinking_budget=updated["thinking_budget"],
             thinking_level=updated["thinking_level"],
             max_output_tokens=updated["max_output_tokens"],
@@ -1244,12 +1247,20 @@ def _compact_checkpoint_fr(fr: dict[str, Any]) -> dict[str, Any]:
     tag = "TOOL_OK"
     brief = ""
     if isinstance(resp, dict):
-        if resp.get("error"):
+        exit_val = resp.get("exit_code") if resp.get("exit_code") is not None else resp.get("returncode")
+        is_nonzero_exit = isinstance(exit_val, int) and not isinstance(exit_val, bool) and exit_val != 0
+        if (
+            resp.get("error")
+            or resp.get("is_error")
+            or resp.get("isError")
+            or resp.get("ok") is False
+            or str(resp.get("status", "")).strip().lower() == "error"
+            or is_nonzero_exit
+        ):
             tag = "TOOL_ERR"
-            brief = " ".join(str(resp["error"]).split())[:140]
-        elif resp.get("ok") is False:
-            tag = "TOOL_ERR"
-            brief = " ".join(str(resp.get("output") or resp.get("message") or "").split())[:140]
+            raw_err = resp.get("error") or resp.get("output") or resp.get("message") or resp.get("result") or ""
+            flat_err = " ".join(str(raw_err).split())
+            brief = flat_err[-140:] if len(flat_err) > 140 else flat_err
         else:
             raw = resp.get("output") or resp.get("content") or resp.get("result") or ""
             brief = " ".join(str(raw).split())[:140]

@@ -420,17 +420,23 @@ def _select_head_signal_tail(
     selected: set[int] = set(range(0, head_count))
     selected.update(range(max(0, n - tail_count), n))
 
-    # Preserve signal lines in the middle (up to max_signals to avoid flooding)
+    # Preserve signal lines across the whole output (including indices that may be
+    # trimmed from head/tail when shrinking) so errors/tracebacks are never dropped.
+    all_sig_set: set[int] = set()
     signal_indices: list[int] = []
     seen_sig: set[int] = set()
     if priority_indices:
         for idx in priority_indices:
-            if head_count <= idx < max(head_count, n - tail_count) and idx not in seen_sig:
-                signal_indices.append(idx)
+            if 0 <= idx < n and idx not in seen_sig:
+                all_sig_set.add(idx)
+                if head_count <= idx < max(head_count, n - tail_count):
+                    signal_indices.append(idx)
                 seen_sig.add(idx)
-    for idx in range(head_count, max(head_count, n - tail_count)):
+    for idx in range(0, n):
         if idx not in seen_sig and _SIGNAL_RE.search(lines[idx]):
-            signal_indices.append(idx)
+            all_sig_set.add(idx)
+            if head_count <= idx < max(head_count, n - tail_count):
+                signal_indices.append(idx)
             seen_sig.add(idx)
     signal_indices = signal_indices[:max_signals]
     for idx in signal_indices:
@@ -458,7 +464,7 @@ def _select_head_signal_tail(
     # Progressively trim non-signal middle/head/tail lines until within budget_bytes
     head_idx = list(range(0, head_count))
     tail_idx = list(range(max(0, n - tail_count), n))
-    sig_set = set(signal_indices)
+    sig_set = set(signal_indices) | (all_sig_set & selected)
 
     # Shrink head from the end and tail from the start, keeping at least 3 head & 5 tail
     while total_bytes > budget_bytes and (len(head_idx) > 3 or len(tail_idx) > 5):
@@ -483,11 +489,16 @@ def _select_head_signal_tail(
             if total_bytes <= budget_bytes:
                 break
 
-    # Final hard character clamp on individual lines if still oversized
+    # Final hard character clamp on individual lines if still oversized.
+    # Cap per-line length first so one huge head line never breaks early and drops signal/tail lines.
     if total_bytes > budget_bytes:
+        per_line_cap = max(80, budget_bytes // max(4, min(len(rendered), 12)))
         clamped: list[str] = []
         running = 0
         for line in rendered:
+            line_bytes = line.encode("utf-8")
+            if len(line_bytes) > per_line_cap:
+                line = line_bytes[: max(40, per_line_cap - 4)].decode("utf-8", errors="ignore") + "…"
             line_b = len((line + "\n").encode("utf-8"))
             if running + line_b > budget_bytes:
                 remaining = max(40, budget_bytes - running - 4)

@@ -30,10 +30,13 @@ def _default_gemini_call(
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:generateContent?key={api_key}"
     )
+    gen_cfg: dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 1024}
+    if "2.5" in model or "2-5" in model:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {
         "systemInstruction": {"parts": [{"text": _SYSTEM_INSTRUCTION}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1024},
+        "generationConfig": gen_cfg,
     }
     req = urllib.request.Request(
         url,
@@ -47,7 +50,7 @@ def _default_gemini_call(
     if not candidates:
         raise ValueError("No candidates returned by Gemini API")
     parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = "".join(str(p.get("text", "")) for p in parts).strip()
+    text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
     if not text:
         raise ValueError("Empty summary returned by Gemini API")
     return text
@@ -76,8 +79,8 @@ def condense_with_optional_llm(
     if not llm_enabled or not key or raw_bytes < llm_min_bytes:
         return level1
 
-    # Cap input sent to LLM so request stays fast within the 3s budget
-    sample = text[:24000]
+    # Cap input sent to LLM (head + tail so trailing errors/exit codes aren't lost)
+    sample = text if len(text) <= 24000 else (text[:12000] + "\n...[middle trimmed]...\n" + text[-12000:])
     prompt = f"Command: {cmd or '(unknown)'}\n\nRaw output:\n{sample}"
     caller = transport or _default_gemini_call
     try:
