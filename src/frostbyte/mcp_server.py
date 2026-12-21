@@ -171,6 +171,134 @@ _TOOLS = [
 ]
 
 
+_TOOL_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in _TOOLS}
+
+_NON_EMPTY_ARRAY_REQUIRED_TOOLS = frozenset({
+    "fb_search",
+    "fb_read_slices",
+    "fb_apply_edits",
+    "fb_batch_search",
+})
+
+
+def _format_expected_params(tool_name: str, schema: dict[str, Any]) -> str:
+    props = schema.get("properties") or {}
+    if not props:
+        return f"Expected parameters for {tool_name}: none."
+    req = set(schema.get("required") or [])
+    parts: list[str] = []
+    for k, spec in props.items():
+        t = spec.get("type", "any")
+        if isinstance(t, list):
+            t = "|".join(str(x) for x in t)
+        suffix = ", required" if k in req else ""
+        parts.append(f"{k} ({t}{suffix})")
+    return f"Expected parameters for {tool_name}: {', '.join(parts)}."
+
+
+def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
+    """Strictly validate MCP tool arguments against ``_TOOLS`` schema.
+
+    Raises ``ValueError`` with explicit parameter names and expected schema on
+    unknown keys, missing required keys, empty required strings/lists, or
+    invalid types so agents never receive silent empty/no-op responses.
+    """
+    tool = _TOOL_BY_NAME.get(tool_name)
+    if tool is None:
+        return
+    schema = tool.get("inputSchema") or {}
+    props: dict[str, Any] = schema.get("properties") or {}
+    required: list[str] = list(schema.get("required") or [])
+    hint = _format_expected_params(tool_name, schema)
+
+    unknown = [k for k in args if k not in props]
+    if unknown:
+        raise ValueError(f"Unknown parameter(s) for {tool_name}: {', '.join(unknown)}. {hint}")
+
+    for req_key in required:
+        if req_key not in args or args[req_key] is None:
+            raise ValueError(f"Missing required parameter '{req_key}' for {tool_name}. {hint}")
+
+    for key, val in args.items():
+        if val is None:
+            continue
+        spec = props.get(key) or {}
+        expected_type = spec.get("type")
+        if expected_type == "string":
+            if not isinstance(val, str):
+                raise ValueError(f"Parameter '{key}' for {tool_name} must be a string. {hint}")
+            if key in required and not val.strip():
+                raise ValueError(f"Parameter '{key}' for {tool_name} must be a non-empty string. {hint}")
+        elif expected_type == "array":
+            if not isinstance(val, list):
+                raise ValueError(f"Parameter '{key}' for {tool_name} must be a list. {hint}")
+            if key in required and tool_name in _NON_EMPTY_ARRAY_REQUIRED_TOOLS and len(val) == 0:
+                raise ValueError(f"Parameter '{key}' for {tool_name} must be a non-empty list. {hint}")
+        elif expected_type == "boolean":
+            if not isinstance(val, bool):
+                raise ValueError(f"Parameter '{key}' for {tool_name} must be a boolean. {hint}")
+        elif expected_type == "integer":
+            if isinstance(val, bool):
+                raise ValueError(f"{key} must be an integer")
+            if isinstance(val, str) and val.strip() == "":
+                continue
+            if not isinstance(val, int):
+                try:
+                    int(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be an integer") from exc
+
+    # Item-level validation for composite array-of-object tools
+    if tool_name == "fb_read_slices":
+        item_props = ((props.get("requests") or {}).get("items") or {}).get("properties") or {}
+        item_hint = f"Expected item keys: {', '.join(item_props.keys())}."
+        for idx, item in enumerate(args.get("requests") or []):
+            if not isinstance(item, dict):
+                raise ValueError(f"requests[{idx}] for {tool_name} must be an object. {item_hint}")
+            bad_keys = [k for k in item if k not in item_props]
+            if bad_keys:
+                raise ValueError(
+                    f"Unknown key(s) in requests[{idx}] for {tool_name}: {', '.join(bad_keys)}. {item_hint}"
+                )
+            has_path = isinstance(item.get("path"), str) and bool(item["path"].strip())
+            has_sid = item.get("source_id") is not None
+            if not has_path and not has_sid:
+                raise ValueError(
+                    f"requests[{idx}] for {tool_name} must include 'path' or 'source_id'. {item_hint}"
+                )
+    elif tool_name == "fb_apply_edits":
+        item_props = ((props.get("edits") or {}).get("items") or {}).get("properties") or {}
+        item_hint = f"Expected item keys: {', '.join(item_props.keys())}."
+        for idx, item in enumerate(args.get("edits") or []):
+            if not isinstance(item, dict):
+                raise ValueError(f"edits[{idx}] for {tool_name} must be an object. {item_hint}")
+            bad_keys = [k for k in item if k not in item_props]
+            if bad_keys:
+                raise ValueError(
+                    f"Unknown key(s) in edits[{idx}] for {tool_name}: {', '.join(bad_keys)}. {item_hint}"
+                )
+    elif tool_name == "fb_batch_search":
+        allowed_q_keys = ("pattern", "query", "path", "regex")
+        item_hint = f"Expected string pattern or object with keys: {', '.join(allowed_q_keys)}."
+        for idx, item in enumerate(args.get("queries") or []):
+            if isinstance(item, str):
+                if not item.strip():
+                    raise ValueError(f"queries[{idx}] for {tool_name} must be a non-empty string. {item_hint}")
+            elif isinstance(item, dict):
+                bad_keys = [k for k in item if k not in allowed_q_keys]
+                if bad_keys:
+                    raise ValueError(
+                        f"Unknown key(s) in queries[{idx}] for {tool_name}: {', '.join(bad_keys)}. {item_hint}"
+                    )
+                pat = item.get("pattern") if item.get("pattern") is not None else item.get("query")
+                if not isinstance(pat, str) or not pat.strip():
+                    raise ValueError(
+                        f"queries[{idx}] for {tool_name} must include a non-empty 'pattern'. {item_hint}"
+                    )
+            else:
+                raise ValueError(f"queries[{idx}] for {tool_name} must be a string or object. {item_hint}")
+
+
 def _tool_text(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": cap_utf8_bytes(text, max_bytes=8800)}]}
 
@@ -269,10 +397,18 @@ def handle_mcp_request(
             return store
 
         try:
+            if name not in _TOOL_BY_NAME:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {name}"},
+                }
+            _validate_tool_args(name, args)
+
             if name == "fb_execute":
                 res = execute_code(
-                    str(args.get("language") or "python"),
-                    str(args.get("code") or ""),
+                    str(args["language"]),
+                    str(args["code"]),
                     timeout_ms=_opt_int(args, "timeout_ms", 30_000, minimum=500, maximum=300_000),
                     store=_get_store(),
                     intent=str(args.get("intent") or ""),

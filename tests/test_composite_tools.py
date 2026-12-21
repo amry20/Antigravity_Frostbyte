@@ -544,6 +544,173 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("4: line-00004", out)
         self.assertIn("(of 4+)", out)
 
+    def test_mcp_strict_arg_validation_rejects_wrong_and_missing_params(self) -> None:
+        # 1) fb_read_slices with wrong param 'slices' instead of 'requests'
+        r1 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {"name": "fb_read_slices", "arguments": {"slices": [{"path": "a.py"}]}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r1["result"].get("isError"))
+        txt1 = r1["result"]["content"][0]["text"]
+        self.assertIn("slices", txt1)
+        self.assertIn("requests", txt1)
+        self.assertNotIn("no slices requested", txt1)
+
+        # 2) fb_execute with wrong param 'command' instead of 'language' + 'code'
+        r2 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {"name": "fb_execute", "arguments": {"command": "git log -n 5 --oneline"}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r2["result"].get("isError"))
+        txt2 = r2["result"]["content"][0]["text"]
+        self.assertIn("command", txt2)
+        self.assertIn("language", txt2)
+        self.assertIn("code", txt2)
+        self.assertNotIn("exit 0", txt2)
+
+        # 3) fb_execute with empty code must fail explicitly (never silent exit 0)
+        r3 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {"name": "fb_execute", "arguments": {"language": "python", "code": "   "}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r3["result"].get("isError"))
+        self.assertIn("code", r3["result"]["content"][0]["text"])
+
+        # 4) fb_read_slices with empty requests list and unknown item key
+        r4 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {"name": "fb_read_slices", "arguments": {"requests": []}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r4["result"].get("isError"))
+        self.assertIn("requests", r4["result"]["content"][0]["text"])
+
+        r5 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "tools/call",
+                "params": {"name": "fb_read_slices", "arguments": {"requests": [{"file": "a.py"}]}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r5["result"].get("isError"))
+        txt5 = r5["result"]["content"][0]["text"]
+        self.assertIn("file", txt5)
+        self.assertIn("path", txt5)
+
+        # 5) fb_batch_search with wrong param name and wrong item key
+        r6 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 206,
+                "method": "tools/call",
+                "params": {"name": "fb_batch_search", "arguments": {"pattern": "UseNativeADSend"}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r6["result"].get("isError"))
+        txt6 = r6["result"]["content"][0]["text"]
+        self.assertIn("pattern", txt6)
+        self.assertIn("queries", txt6)
+
+        r7 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 207,
+                "method": "tools/call",
+                "params": {"name": "fb_batch_search", "arguments": {"queries": [{"text": "foo"}]}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r7["result"].get("isError"))
+        self.assertIn("text", r7["result"]["content"][0]["text"])
+
+        # 6) fb_stats with unexpected arg
+        r8 = handle_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 208,
+                "method": "tools/call",
+                "params": {"name": "fb_stats", "arguments": {"verbose": True}},
+            },
+            self.cfg,
+        )
+        self.assertTrue(r8["result"].get("isError"))
+        self.assertIn("verbose", r8["result"]["content"][0]["text"])
+
+    def test_batch_search_respects_gitignore_and_cbmignore_in_rg_and_fallback(self) -> None:
+        from unittest.mock import patch
+
+        (self.root / ".gitignore").write_text("generated/\n*.generated.cs\n!important.generated.cs\n", encoding="utf-8")
+        (self.root / ".cbmignore").write_text("Digitizer_CSW/\n", encoding="utf-8")
+
+        # Noise / published / generated files that must be excluded
+        (self.root / "Digitizer_CSW" / "Config").mkdir(parents=True)
+        (self.root / "Digitizer_CSW" / "Default").mkdir(parents=True)
+        (self.root / "Digitizer_CSW" / "Config" / "AppConfig.json").write_text(
+            '{"UseNativeADSend": true}\n', encoding="utf-8"
+        )
+        (self.root / "Digitizer_CSW" / "Default" / "AppConfig.json").write_text(
+            '{"UseNativeADSend": true}\n', encoding="utf-8"
+        )
+        (self.root / "generated").mkdir(parents=True)
+        (self.root / "generated" / "auto.cs").write_text("bool UseNativeADSend = true;\n", encoding="utf-8")
+        (self.root / "noise.generated.cs").write_text("bool UseNativeADSend = true;\n", encoding="utf-8")
+
+        # Real source files + negated file that must be included
+        (self.root / "NSIDigitizerCSW" / "Config").mkdir(parents=True)
+        (self.root / "NSIDigitizerCSW" / "Config" / "AppConfig.json").write_text(
+            '{"UseNativeADSend": true}\n', encoding="utf-8"
+        )
+        (self.root / "NSIDigitizerCSW" / "DigitizerCSW.cs").write_text(
+            "var flag = UseNativeADSend;\n", encoding="utf-8"
+        )
+        (self.root / "important.generated.cs").write_text("var keep = UseNativeADSend;\n", encoding="utf-8")
+
+        # 1) Pure-Python fallback
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            out_fb = batch_search(["UseNativeADSend"], root=self.root)
+        self.assertIn("NSIDigitizerCSW", out_fb)
+        self.assertIn("DigitizerCSW.cs", out_fb)
+        self.assertIn("important.generated.cs", out_fb)
+        self.assertNotIn("Digitizer_CSW", out_fb)
+        self.assertNotIn("generated/auto.cs", out_fb)
+        self.assertNotIn("generated\\auto.cs", out_fb)
+        self.assertNotIn("noise.generated.cs", out_fb)
+
+        # 2) Real ripgrep path (when rg is installed) — even without .git directory
+        import shutil
+
+        if shutil.which("rg"):
+            out_rg = batch_search(["UseNativeADSend"], root=self.root)
+            self.assertIn("NSIDigitizerCSW", out_rg)
+            self.assertIn("DigitizerCSW.cs", out_rg)
+            self.assertIn("important.generated.cs", out_rg)
+            self.assertNotIn("Digitizer_CSW", out_rg)
+            self.assertNotIn("generated/auto.cs", out_rg)
+            self.assertNotIn("generated\\auto.cs", out_rg)
+            self.assertNotIn("noise.generated.cs", out_rg)
+
 
 if __name__ == "__main__":
     unittest.main()

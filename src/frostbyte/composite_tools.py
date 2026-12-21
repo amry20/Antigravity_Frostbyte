@@ -486,6 +486,196 @@ def apply_edits(
     }
 
 
+_IGNORE_FILENAMES = (".gitignore", ".cbmignore")
+
+
+def _find_ignore_root(search_root: Path, base_root: Path | None = None) -> Path:
+    """Locate the repo/workspace root for ignore files (`.git` ancestor or `base_root`)."""
+    start = search_root.parent if search_root.is_file() else search_root
+    cur = start
+    while True:
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if base_root is not None:
+        try:
+            start.relative_to(base_root)
+            return base_root
+        except ValueError:
+            pass
+    return start
+
+
+def _ancestor_chain(ignore_root: Path, target_dir: Path) -> list[Path]:
+    """Return directories from ``ignore_root`` down to ``target_dir`` (inclusive)."""
+    try:
+        rel_parts = target_dir.relative_to(ignore_root).parts
+    except ValueError:
+        return [target_dir]
+    chain = [ignore_root]
+    cur = ignore_root
+    for part in rel_parts:
+        cur = cur / part
+        chain.append(cur)
+    return chain
+
+
+def _collect_cbmignore_files(search_root: Path, ignore_root: Path) -> list[Path]:
+    target_dir = search_root.parent if search_root.is_file() else search_root
+    out: list[Path] = []
+    for d in _ancestor_chain(ignore_root, target_dir):
+        cand = d / ".cbmignore"
+        if cand.is_file():
+            out.append(cand)
+    return out
+
+
+def _gitignore_glob_to_regex(pat: str) -> str:
+    """Convert a single gitignore glob pattern (no leading/trailing slash) to a regex fragment."""
+    i = 0
+    n = len(pat)
+    out: list[str] = []
+    while i < n:
+        ch = pat[i]
+        if ch == "\\":
+            if i + 1 < n:
+                out.append(re.escape(pat[i + 1]))
+                i += 2
+            else:
+                out.append(re.escape(ch))
+                i += 1
+        elif ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                body = pat[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append(f"[{body}]")
+                i = j + 1
+            else:
+                out.append(r"\[")
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return "".join(out)
+
+
+class _IgnoreMatcher:
+    """Lightweight `.gitignore` / `.cbmignore` matcher for pure-Python search fallbacks."""
+
+    def __init__(self, ignore_root: Path) -> None:
+        self.ignore_root = ignore_root
+        self._rules: list[tuple[Path, bool, bool, re.Pattern[str]]] = []
+        self._loaded_dirs: set[Path] = set()
+        self._rx_flags = re.IGNORECASE if os.name == "nt" else 0
+
+    def load_dir(self, directory: Path) -> None:
+        if directory in self._loaded_dirs:
+            return
+        self._loaded_dirs.add(directory)
+        for fname in _IGNORE_FILENAMES:
+            fpath = directory / fname
+            if not fpath.is_file():
+                continue
+            try:
+                raw_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for raw in raw_lines:
+                line = raw.rstrip("\r\n")
+                # Strip unescaped trailing spaces
+                while line.endswith(" ") and not line.endswith("\\ "):
+                    line = line[:-1]
+                if not line or line.startswith("#"):
+                    continue
+                negated = False
+                if line.startswith("!"):
+                    negated = True
+                    line = line[1:]
+                elif line.startswith("\\#") or line.startswith("\\!"):
+                    line = line[1:]
+                if not line:
+                    continue
+                line = line.replace("\\", "/")
+                dir_only = line.endswith("/")
+                if dir_only:
+                    line = line[:-1]
+                if not line:
+                    continue
+                anchored = line.startswith("/")
+                if anchored:
+                    line = line[1:]
+                elif "/" in line:
+                    anchored = True
+                if not line:
+                    continue
+                rx_body = _gitignore_glob_to_regex(line)
+                full_rx = f"^{rx_body}$" if anchored else f"(?:^|/){rx_body}$"
+                try:
+                    compiled = re.compile(full_rx, self._rx_flags)
+                except re.error:
+                    continue
+                self._rules.append((directory, negated, dir_only, compiled))
+
+    def load_ancestors(self, target_dir: Path) -> None:
+        for d in _ancestor_chain(self.ignore_root, target_dir):
+            self.load_dir(d)
+
+    def is_ignored(self, path: Path, *, is_dir: bool) -> bool:
+        if not self._rules:
+            return False
+        ignored = False
+        for base_dir, negated, dir_only, compiled in self._rules:
+            if dir_only and not is_dir:
+                continue
+            try:
+                rel = path.relative_to(base_dir).as_posix()
+            except ValueError:
+                continue
+            if compiled.search(rel):
+                ignored = not negated
+        return ignored
+
+    def is_path_ignored(self, path: Path, *, is_dir: bool, stop_at: Path | None = None) -> bool:
+        """Check whether ``path`` or any of its parent directories (down from ``stop_at``) is ignored."""
+        if not self._rules:
+            return False
+        root = stop_at or self.ignore_root
+        try:
+            rel_parts = path.relative_to(root).parts
+        except ValueError:
+            return self.is_ignored(path, is_dir=is_dir)
+        cur = root
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if self.is_ignored(cur, is_dir=True):
+                return True
+        return self.is_ignored(path, is_dir=is_dir)
+
+
 def _search_with_rg(
     rg_bin: str,
     pattern: str,
@@ -494,7 +684,10 @@ def _search_with_rg(
     is_regex: bool,
     limit: int,
     timeout_s: float = 10.0,
+    base_root: Path | None = None,
 ) -> list[str] | None:
+    ignore_root = _find_ignore_root(search_root, base_root=base_root)
+    cbm_files = _collect_cbmignore_files(search_root, ignore_root)
     cmd = [
         rg_bin,
         "--no-heading",
@@ -502,12 +695,15 @@ def _search_with_rg(
         "-H",
         "--color",
         "never",
+        "--no-require-git",
         "--max-count",
         "5",
         "--max-columns",
         "500",
         "--max-columns-preview",
     ]
+    for cbm_file in cbm_files:
+        cmd.extend(["--ignore-file", str(cbm_file)])
     if not is_regex:
         cmd.append("--fixed-strings")
     cmd.extend(["--", pattern, str(search_root)])
@@ -516,6 +712,7 @@ def _search_with_rg(
         rc, stdout, stderr, timed_out, _ = run_bounded_subprocess(
             cmd,
             shell=False,
+            cwd=str(ignore_root),
             timeout_s=eff_timeout,
             max_capture_bytes=256_000,
         )
@@ -555,6 +752,7 @@ def _search_python_fallback(
     limit: int,
     max_file_bytes: int = 512_000,
     timeout_s: float = 5.0,
+    base_root: Path | None = None,
 ) -> list[str]:
     try:
         rx = re.compile(pattern if is_regex else re.escape(pattern))
@@ -567,14 +765,27 @@ def _search_python_fallback(
     if search_root.is_file():
         files = [(search_root, search_root.name)]
     else:
+        ignore_root = _find_ignore_root(search_root, base_root=base_root)
+        matcher = _IgnoreMatcher(ignore_root)
+        matcher.load_ancestors(search_root)
         files = []
         for dirpath, dirnames, filenames in os.walk(search_root):
             if time.monotonic() >= deadline:
                 timed_out = True
                 break
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+            cur_dir = Path(dirpath)
+            matcher.load_dir(cur_dir)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in _SKIP_DIRS
+                and not d.startswith(".")
+                and not matcher.is_ignored(cur_dir / d, is_dir=True)
+            ]
             for fname in filenames:
-                fpath = Path(dirpath) / fname
+                fpath = cur_dir / fname
+                if matcher.is_ignored(fpath, is_dir=False):
+                    continue
                 files.append((fpath, str(fpath.relative_to(search_root))))
     for fpath, rel in files:
         if time.monotonic() >= deadline:
@@ -665,6 +876,7 @@ def batch_search(
                 is_regex=is_regex,
                 limit=max_results_per_query,
                 timeout_s=min(10.0, rem),
+                base_root=base_root,
             )
             if rg_bin
             else None
@@ -677,6 +889,7 @@ def batch_search(
                 is_regex=is_regex,
                 limit=max_results_per_query,
                 timeout_s=min(5.0, rem_fb),
+                base_root=base_root,
             )
 
         if hits:

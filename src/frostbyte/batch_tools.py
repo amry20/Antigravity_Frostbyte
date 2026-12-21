@@ -272,14 +272,28 @@ def run_checks(
     }
 
 
-def _iter_repo_files(root: Path, limit: int = 4000) -> list[Path]:
+def _iter_repo_files(root: Path, limit: int = 4000, *, base_root: Path | None = None) -> list[Path]:
     if root.is_file():
         return [root]
+    from .composite_tools import _IgnoreMatcher, _find_ignore_root
+
+    ignore_root = _find_ignore_root(root, base_root=base_root)
+    matcher = _IgnoreMatcher(ignore_root)
+    matcher.load_ancestors(root)
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        cur_dir = Path(dirpath)
+        matcher.load_dir(cur_dir)
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if d not in _SKIP_DIRS and not matcher.is_ignored(cur_dir / d, is_dir=True)
+        ]
         for fn in sorted(filenames):
-            out.append(Path(dirpath) / fn)
+            fpath = cur_dir / fn
+            if matcher.is_ignored(fpath, is_dir=False):
+                continue
+            out.append(fpath)
             if len(out) >= limit:
                 return out
     return out
@@ -355,10 +369,17 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
             return idx, header, f"(git error: {exc})"
 
     if qtype == "glob":
+        from .composite_tools import _IgnoreMatcher, _find_ignore_root
+
+        ignore_root = _find_ignore_root(target_path, base_root=default_root)
+        matcher = _IgnoreMatcher(ignore_root)
+        matcher.load_ancestors(target_path.parent if target_path.is_file() else target_path)
         matches = []
         try:
             for p in target_path.rglob(pattern):
                 if any(part in _SKIP_DIRS for part in p.parts):
+                    continue
+                if matcher.is_path_ignored(p, is_dir=p.is_dir(), stop_at=target_path):
                     continue
                 matches.append(p.relative_to(target_path).as_posix())
                 if len(matches) >= limit:
@@ -370,7 +391,7 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
     if qtype == "fuzzy":
         needle = pattern.lower().replace(" ", "")
         scored: list[tuple[int, str]] = []
-        for p in _iter_repo_files(target_path):
+        for p in _iter_repo_files(target_path, base_root=default_root):
             rel = p.name if p == target_path else p.relative_to(target_path).as_posix()
             low = rel.lower()
             pos = 0
@@ -388,13 +409,20 @@ def _run_one_search(idx: int, q: dict[str, Any], default_root: Path) -> tuple[in
     # text / regex search: prefer rg if available
     rg_bin = shutil.which("rg")
     if rg_bin:
-        args = [rg_bin, "--no-heading", "--line-number", "-H", "--max-count", "3"]
+        from .composite_tools import _collect_cbmignore_files, _find_ignore_root
+
+        ignore_root = _find_ignore_root(target_path, base_root=default_root)
+        cbm_files = _collect_cbmignore_files(target_path, ignore_root)
+        args = [rg_bin, "--no-heading", "--line-number", "-H", "--no-require-git", "--max-count", "3"]
+        for cbm_file in cbm_files:
+            args.extend(["--ignore-file", str(cbm_file)])
         if qtype == "text":
             args.append("-F")
         args.extend(["--", pattern, str(target_path)])
         try:
             proc = subprocess.run(
                 args,
+                cwd=str(ignore_root),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
