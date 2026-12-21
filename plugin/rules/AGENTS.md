@@ -11,3 +11,4 @@
   - `fb_execute({language, code, intent?})` / `fb_batch({commands, queries})` — run scripts/commands in sandbox; large outputs auto-index into SQLite FTS5.
   - `fb_fetch({url, label?, query?})` / `fb_search({queries, source_id?})` / `fb_index({content | path, label?})` / `fb_stats({})` — web-to-Markdown & BM25 archive retrieval.
 - **Multimodal & Long-Context Hygiene**: Do not load screenshots/images into main coding sessions once context exceeds `~150k` tokens; delegate visual inspection to a subagent or separate session to keep prompt-cache prefix alignment high.
+- **No Parallel Subagents Without Permission**: Never launch multiple subagents concurrently (parallel `invoke_subagent`, `run_workflow` fan-out, or `swarm`) without explicit user approval—keep at most 1 active subagent at a time to prevent multiplicative token burn.
