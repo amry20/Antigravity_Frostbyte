@@ -5055,6 +5055,54 @@ class TestSmartTailCondensation(unittest.TestCase):
             self.assertEqual(out_parts[0]["functionResponse"]["response"]["output"], dotnet_trace)
             self.assertEqual(out_parts[1]["functionResponse"]["response"]["output"], listing_out)
 
+    def test_mitm_summary_attaches_truncated_fields_and_preserves_numbered_code_structure(self) -> None:
+        from frostbyte.tail_condenser import _summarize_part, select_key_lines
+
+        arch_payload = {
+            "project": "Super-RTK",
+            "entry_points": [{"name": f"ep_{i}", "file": f"src/mod_{i}.py", "line": i * 10} for i in range(20)],
+            "hotspots": [{"name": f"hot_{i}", "fan_in": 30 - i, "file": f"src/core_{i}.py"} for i in range(10)],
+        }
+        arch_part = {
+            "functionResponse": {
+                "name": "get_architecture",
+                "response": arch_payload,
+            }
+        }
+        out_arch = _summarize_part(
+            arch_part,
+            text_threshold=400,
+            response_budget=450,
+            condense_fn=select_key_lines,
+        )
+        resp_arch = out_arch["functionResponse"]["response"]
+        self.assertTrue(resp_arch["frostbyte_mitm_summary"])
+        self.assertEqual(resp_arch.get("truncated"), "entry_points (20), hotspots (10)")
+        self.assertIn("truncated: entry_points (20), hotspots (10)", resp_arch["output"])
+        self.assertIn("jangan dijadikan bukti exhaustive", resp_arch["output"])
+        self.assertLessEqual(len(resp_arch["output"]), 450)
+
+        numbered_code = "Showing lines 10-55 of 200\n" + "\n".join(
+            f"{10 + i}:     value_{i} = compute_step({i})" for i in range(45)
+        )
+        read_part = {
+            "functionResponse": {
+                "name": "read_file",
+                "response": {"output": numbered_code},
+            }
+        }
+        out_read = _summarize_part(
+            read_part,
+            text_threshold=400,
+            response_budget=320,
+            condense_fn=select_key_lines,
+        )
+        resp_read = out_read["functionResponse"]["response"]
+        self.assertTrue(resp_read["frostbyte_mitm_summary"])
+        self.assertNotIn("[×", resp_read["output"])
+        self.assertIn("lines omitted]", resp_read["output"])
+        self.assertIn("baca baris asli sebelum edit atau klaim pasti", resp_read["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

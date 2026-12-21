@@ -61,7 +61,8 @@ def test_evidence_modes(tmp_path: Path) -> None:
     r_none = improve_prompt("Buat modul parser CSV baru dengan test.", cwd=non_repo, use_helper=False)
     assert r_none.evidence_mode == "no_repo"
     assert "Fakta project: kosong" in r_none.improved
-    assert "Petakan keadaan" in r_none.improved
+    assert "tanpa asumsi repo" in r_none.improved
+    assert "repositori" not in r_none.improved.lower()
 
     # 2. repo_no_memory
     repo_no_mem = tmp_path / "repo_no_mem"
@@ -2101,6 +2102,43 @@ def test_classify_prompt_skips_harness_retry_and_idiomatic_bikin_halu_question()
     ok_q, cls_q = should_trigger_auto_improve(conv_q)
     assert ok_q is False
     assert cls_q.action == "skip_pure_question"
+
+
+def test_small_model_selective_and_concise_prompt_improver(tmp_path: Path) -> None:
+    """Small-model safeguards: skip non-repo chat/opinion/rating/casual continuation & already-clear prompts; keep compact auto output to 1-3 concise lines."""
+    from frostbyte.prompt_improve import should_trigger_auto_improve
+
+    for non_tech in [
+        "lanjut bang, tadi kuota hasbi terus ganti akun",
+        "menurutmu lebih bagus warna biru atau hijau untuk tema poster?",
+        "kasih nilai 1 sampai 10 buat kalimat slogan ini",
+        "mau konfirmasi aja, besok jadwal libur nasional kan",
+        "halo bang selamat malam, sehat selalu ya",
+    ]:
+        ok, cls = should_trigger_auto_improve(non_tech)
+        assert ok is False, f"Expected skip for: {non_tech} (got {cls})"
+
+    already_clear = (
+        "Kerjakan perubahan berikut secara berurutan:\n"
+        "1. Ubah batas `header_reserve` di `src/frostbyte/condenser.py` menjadi 160.\n"
+        "2. Tambahkan sinyal `truncated:` di `src/frostbyte/tail_condenser.py`.\n"
+        "3. Jalankan `pytest -q tests/test_condenser.py` sampai hijau."
+    )
+    ok_clear, cls_clear = should_trigger_auto_improve(already_clear)
+    assert ok_clear is False
+    assert cls_clear.action == "skip_already_clear"
+
+    res_compact = improve_prompt(
+        "perbaiki strip clixml di condenser.py supaya tag Objs inline ikut bersih",
+        cwd=REPO_ROOT,
+        use_helper=False,
+        compact=True,
+    )
+    assert res_compact.status == "improved"
+    compact_lines = [ln for ln in res_compact.improved.splitlines() if ln.strip()]
+    assert 1 <= len(compact_lines) <= 4
+    assert "PROMPT ASLI" not in res_compact.improved
+    assert "Melakukan inspeksi repositori" not in res_compact.improved
 
 
 

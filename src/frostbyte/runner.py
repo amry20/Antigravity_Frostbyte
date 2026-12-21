@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from .cache import CommandCache
+from .condenser import strip_clixml
 from .config import Config
 from .context_store import ContextStore
 from .ledger import SavingsLedger
@@ -48,13 +49,14 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
         ) or shutil.which("powershell.exe") or "powershell.exe"
         script = (
             "$global:LASTEXITCODE = 0\n"
+            "$ProgressPreference = 'SilentlyContinue'\n"
             "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
             f"{cmd}\n"
             "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
             "if (-not $?) { exit 1 }\n"
         )
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-        return [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+        return [ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded]
 
     sh_exe = shutil.which("bash") or "/bin/sh"
     if shell_mode not in {"auto", "sh", "bash"} and shutil.which(shell_mode):
@@ -168,7 +170,15 @@ def execute_raw_command(
             errors="replace",
             timeout=timeout,
         )
-        return proc.returncode, proc.stdout or ""
+        out = proc.stdout or ""
+        if os.name == "nt" and (
+            "#< CLIXML" in out
+            or "#<CLIXML" in out
+            or 'xmlns="http://schemas.microsoft.com/powershell/' in out
+            or '<Objs Version="' in out
+        ):
+            out = strip_clixml(out)
+        return proc.returncode, out
     except subprocess.TimeoutExpired as exc:
         if isinstance(exc.stdout, bytes):
             partial = exc.stdout.decode("utf-8", errors="replace")

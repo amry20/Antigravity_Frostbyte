@@ -19,6 +19,11 @@ _ANSI_RE = re.compile(
 
 # PowerShell CLIXML stream pattern
 _CLIXML_HEADER_RE = re.compile(r"^#<\s*CLIXML\b", re.IGNORECASE)
+_CLIXML_INLINE_HEADER_RE = re.compile(r"#<\s*CLIXML\b", re.IGNORECASE)
+_CLIXML_OBJS_OPEN_RE = re.compile(
+    r'<Objs\b[^>]*\bVersion="[^"]+"[^>]*>',
+    re.IGNORECASE,
+)
 _CLIXML_TAG_RE = re.compile(r"<[^>]+>")
 _CLIXML_HEX_ESCAPE_RE = re.compile(r"_x[0-9a-fA-F]{4}_")
 
@@ -65,12 +70,21 @@ def _decode_clixml_escapes(match: re.Match[str]) -> str:
 
 def strip_clixml(text: str) -> str:
     """Extract human-readable error/output streams from PowerShell CLIXML XML wrappers."""
-    if "#< CLIXML" not in text and "#<CLIXML" not in text:
+    if (
+        "#< CLIXML" not in text
+        and "#<CLIXML" not in text
+        and 'xmlns="http://schemas.microsoft.com/powershell/' not in text
+        and '<Objs Version="' not in text
+    ):
         return text
+
+    # Normalize mid-line `#< CLIXML` or inline `<Objs Version="...">` onto its own line
+    normalized = _CLIXML_INLINE_HEADER_RE.sub("\n#< CLIXML\n", text)
+    normalized = _CLIXML_OBJS_OPEN_RE.sub(lambda m: f"\n#< CLIXML\n{m.group(0)}", normalized)
 
     lines: list[str] = []
     in_clixml = False
-    for line in text.splitlines():
+    for line in normalized.splitlines():
         if _CLIXML_HEADER_RE.match(line.strip()):
             in_clixml = True
             continue
@@ -86,8 +100,12 @@ def strip_clixml(text: str) -> str:
                 xml_part = line[: idx + len("</Objs>")]
                 trailing_plain = line[idx + len("</Objs>") :]
                 in_clixml = False
-            # Extract text from error strings <S S="Error">...</S> or warning <S S="Warning">
-            error_matches = re.findall(r'<S\s+S="(?:Error|Warning|Information)">([^<]*)</S>', xml_part, re.IGNORECASE)
+            # Extract text from error/warning/info/output strings <S S="Error">...</S>
+            error_matches = re.findall(
+                r'<S\s+S="(?:Error|Warning|Information|Output|Verbose)">([^<]*)</S>',
+                xml_part,
+                re.IGNORECASE,
+            )
             if error_matches:
                 for chunk in error_matches:
                     decoded = html.unescape(_CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, chunk))
@@ -545,7 +563,11 @@ def _select_head_signal_tail(
 def _format_with_header(body: str, raw_bytes: int, *, omitted_lines: int = 0) -> tuple[str, int, int]:
     """Prepend the frostbyte summary header and compute exact out_bytes and est_tokens_saved."""
     body_bytes = len(body.encode("utf-8"))
-    omit_tag = f"; {omitted_lines} lines omitted — partial view" if omitted_lines > 0 else ""
+    omit_tag = (
+        f"; {omitted_lines} lines omitted — partial view; baca baris asli sebelum edit atau klaim pasti"
+        if omitted_lines > 0
+        else ""
+    )
     # Two-pass header measurement so header byte count reflects final out_bytes
     est_saved = max(0, (raw_bytes - body_bytes) // 4)
     header = f"[frostbyte: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved{omit_tag})]"
@@ -624,9 +646,15 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
 
-    # Passthrough when already within max_bytes unless substantial duplicate/whitespace spam
+    # Passthrough when already within max_bytes unless substantial duplicate/whitespace/CLIXML spam
+    had_clixml = (
+        "#< CLIXML" in text
+        or "#<CLIXML" in text
+        or 'xmlns="http://schemas.microsoft.com/powershell/' in text
+        or '<Objs Version="' in text
+    )
     passthrough_floor = raw_bytes // 2 if raw_bytes <= 4096 else int(raw_bytes * 0.75)
-    if raw_bytes <= max_bytes and (
+    if raw_bytes <= max_bytes and not had_clixml and (
         cleaned_bytes >= raw_bytes - 32
         or cleaned_bytes > passthrough_floor
     ):
@@ -641,12 +669,25 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             strategy="passthrough",
             condensed=False,
         )
+    if raw_bytes <= max_bytes and had_clixml and cleaned_body.strip():
+        clean_out_b = len(cleaned.encode("utf-8"))
+        return CondenseResult(
+            text=cleaned,
+            raw_bytes=raw_bytes,
+            out_bytes=clean_out_b,
+            raw_lines=raw_lines,
+            out_lines=len(cleaned.splitlines()),
+            omitted_lines=0,
+            est_tokens_saved=max(0, (raw_bytes - clean_out_b) // 4),
+            strategy="clean_clixml",
+            condensed=False,
+        )
 
     strategy = "clean"
     omitted = max(0, raw_lines - len(cleaned_lines))
     candidate_lines = cleaned_lines
 
-    header_reserve = 80
+    header_reserve = 160
     body_budget = max(128, max_bytes - header_reserve)
 
     if cleaned_bytes > max_bytes:
@@ -686,6 +727,23 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
         raw_bytes,
         omitted_lines=omitted if "head_tail" in strategy else 0,
     )
+    if out_bytes > max_bytes and max_bytes >= 256:
+        header_only_bytes = max(80, out_bytes - len(candidate_body.encode("utf-8")))
+        tight_budget = max(64, max_bytes - header_only_bytes - 4)
+        truncated_lines, trunc_omitted = _select_head_signal_tail(
+            candidate_lines,
+            tight_budget,
+            max_signals=50,
+        )
+        candidate_body = "\n".join(truncated_lines) or candidate_body[:tight_budget]
+        if "head_tail" not in strategy:
+            strategy = "head_tail" if strategy == "clean" else f"{strategy}+head_tail"
+        omitted = max(omitted, trunc_omitted)
+        final_text, out_bytes, est_saved = _format_with_header(
+            candidate_body,
+            raw_bytes,
+            omitted_lines=omitted,
+        )
     if out_bytes >= raw_bytes:
         # Never expand output beyond raw input
         return CondenseResult(

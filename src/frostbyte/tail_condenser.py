@@ -424,8 +424,8 @@ def _compress_json_list(items: list[Any], *, head_keep: int = 3, tail_keep: int 
     return out
 
 
-def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
-    """Compress homogeneous JSON arrays/lists in tool responses while preserving head, tail, and anomalies."""
+def _compress_structural_json_with_meta(resp: Any, *, budget: int) -> tuple[str | None, list[tuple[str, int]]]:
+    """Compress homogeneous JSON arrays/lists in tool responses while preserving head, tail, anomalies, and truncated field counts."""
     obj: Any = resp
     if isinstance(resp, dict):
         # Unwrap common {"output": "..."} / {"result": "..."} JSON strings
@@ -440,13 +440,15 @@ def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
         try:
             obj = json.loads(resp)
         except ValueError:
-            return None
+            return None, []
     else:
-        return None
+        return None, []
 
     changed = False
+    truncated_fields: list[tuple[str, int]] = []
+    seen_trunc_keys: set[str] = set()
 
-    def _walk(node: Any, depth: int = 0) -> Any:
+    def _walk(node: Any, depth: int = 0, key_label: str = "") -> Any:
         nonlocal changed
         if depth > 3:
             return node
@@ -454,21 +456,31 @@ def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
             compressed = _compress_json_list(node)
             if len(compressed) < len(node):
                 changed = True
+                lbl = key_label or "items"
+                if lbl not in seen_trunc_keys:
+                    seen_trunc_keys.add(lbl)
+                    truncated_fields.append((lbl, len(node)))
                 return compressed
             return node
         if isinstance(node, dict):
-            return {k: _walk(v, depth + 1) for k, v in node.items()}
+            return {k: _walk(v, depth + 1, str(k)) for k, v in node.items()}
         return node
 
     comp_obj = _walk(obj)
     if not changed:
-        return None
+        return None, []
     rendered = json.dumps(comp_obj, ensure_ascii=False, separators=(",", ":"))
     raw_len = len(resp if isinstance(resp, str) else _dumps(resp))
     if len(rendered) >= int(raw_len * 0.78):
-        return None
+        return None, []
     if len(rendered) > budget:
-        return rendered[: max(1, budget - 1)] + "…"
+        return rendered[: max(1, budget - 1)] + "…", truncated_fields
+    return rendered, truncated_fields
+
+
+def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
+    """Compress homogeneous JSON arrays/lists in tool responses while preserving head, tail, and anomalies."""
+    rendered, _ = _compress_structural_json_with_meta(resp, budget=budget)
     return rendered
 
 
@@ -694,6 +706,106 @@ def _is_droppable_unsigned_thought(part: dict[str, Any]) -> bool:
     return True
 
 
+_NUMBERED_CODE_LINE_RE = re.compile(r"^\s*\d{1,6}[:|]\s")
+_DOTNET_STACK_FRAME_RE = re.compile(r"^\s*at\s+\S+.*(?:\bin\s+.+:line\s+\d+|\()")
+
+
+def _slice_structure_sensitive_output(text: str, *, budget: int) -> str | None:
+    """Trim middle noise from diffs, stack traces, or line-numbered code slices without TF-IDF `[×N]` mutation."""
+    if not text or len(text) <= budget or budget < 120:
+        return None
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines()]
+    non_empty = [ln for ln in lines if ln.strip()]
+    if len(non_empty) < 6:
+        return None
+
+    sample = non_empty[:80]
+    is_diff = any(ln.startswith(("diff --git ", "@@ -", "--- a/", "+++ b/")) for ln in sample)
+    numbered_hits = sum(1 for ln in sample if _NUMBERED_CODE_LINE_RE.match(ln))
+    is_numbered_code = text.lstrip().startswith(("Showing lines ", "### ")) or numbered_hits >= 4
+    is_stack = (
+        "Unhandled exception" in text
+        or "Traceback (most recent call last):" in text
+        or sum(1 for ln in sample if _DOTNET_STACK_FRAME_RE.match(ln)) >= 3
+    )
+    if not (is_diff or is_numbered_code or is_stack):
+        return None
+
+    keep_idx: set[int] = set()
+    n = len(non_empty)
+    # Keep head, high-signal hunk/error anchor lines, and tail in exact structural order
+    for idx in range(min(3, n)):
+        keep_idx.add(idx)
+    for idx in range(max(0, n - 2), n):
+        keep_idx.add(idx)
+    for idx in range(3, max(3, n - 2)):
+        ln = non_empty[idx]
+        if (
+            ln.startswith(("diff --git ", "@@ -", "### ", "Showing lines "))
+            or _TRACEBACK_ERR_SIG_RE.match(ln.strip())
+            or ":line " in ln
+        ):
+            keep_idx.add(idx)
+            if len(keep_idx) >= 14:
+                break
+
+    ordered = sorted(keep_idx)
+    assembled: list[str] = []
+    used = 0
+    prev_i = -1
+    for idx in ordered:
+        gap_line = ""
+        if prev_i != -1 and idx - prev_i > 1:
+            gap_line = f"... [{idx - prev_i - 1} lines omitted] ..."
+        cand_ln = non_empty[idx]
+        if len(cand_ln) > max(80, budget // 2):
+            cand_ln = cand_ln[: max(79, budget // 2 - 1)] + "…"
+        extra = len(cand_ln) + (1 if assembled else 0) + (len(gap_line) + 1 if gap_line else 0)
+        if used + extra > budget:
+            break
+        if gap_line:
+            assembled.append(gap_line)
+            used += len(gap_line) + 1
+        assembled.append(cand_ln)
+        used += len(cand_ln) + (1 if len(assembled) > 1 else 0)
+        prev_i = idx
+
+    if prev_i < n - 1 and used + 28 <= budget:
+        assembled.append(f"... [{n - 1 - prev_i} lines omitted] ...")
+    result = "\n".join(assembled)
+    if not result or len(result) > budget:
+        return result[: max(1, budget - 1)] + "…" if result else None
+    return result
+
+
+def _append_mitm_truncation_signal(
+    condensed: str,
+    *,
+    budget: int,
+    truncated_fields: list[tuple[str, int]] | None = None,
+) -> tuple[str, str]:
+    """Attach a concise proximity reminder / field truncation signal strictly within `budget`."""
+    trunc_desc = ""
+    if truncated_fields:
+        trunc_desc = ", ".join(f"{k} ({n})" for k, n in truncated_fields[:4])
+        note = f"\ntruncated: {trunc_desc} — jangan dijadikan bukti exhaustive sebelum dibaca penuh."
+    elif "baca baris asli" in condensed.lower() or "truncated:" in condensed.lower():
+        return condensed, ""
+    else:
+        note = "\n(ringkasan; baca baris asli sebelum edit atau klaim pasti)"
+
+    if budget < len(note) + 60:
+        return condensed, trunc_desc
+    if len(condensed) > budget:
+        # Respect custom condense_fn outputs that intentionally exceed budget (e.g. low-reduction ratio gates)
+        return condensed, trunc_desc
+    if len(condensed) + len(note) <= budget:
+        return condensed + note, trunc_desc
+    body_cap = max(40, budget - len(note) - 1)
+    trimmed = condensed[:body_cap].rstrip() + "…"
+    return trimmed + note, trunc_desc
+
+
 def _summarize_part(
     part: dict[str, Any],
     *,
@@ -737,21 +849,34 @@ def _summarize_part(
         if len(rendered) <= budget:
             return part
         condensed: str | None = None
+        truncated_fields: list[tuple[str, int]] = []
+        note_allowance = 62 if budget >= 160 else 0
+        inner_budget = max(80, budget - note_allowance) if note_allowance else budget
         if name not in _READ_TOOL_NAMES:
-            condensed = _compress_structural_json(resp, budget=budget)
+            condensed, truncated_fields = _compress_structural_json_with_meta(resp, budget=inner_budget)
             if condensed is None:
-                condensed = _fold_failed_traceback(rendered, budget=budget)
+                condensed = _fold_failed_traceback(rendered, budget=inner_budget)
         if condensed is None:
-            condensed = condense_fn(rendered, budget)
+            condensed = _slice_structure_sensitive_output(rendered, budget=inner_budget)
+        if condensed is None:
+            condensed = condense_fn(rendered, inner_budget)
         if not condensed:
-            condensed = rendered[: budget - 1] + "…"
+            condensed = rendered[: max(1, inner_budget - 1)] + "…"
+        condensed, trunc_desc = _append_mitm_truncation_signal(
+            condensed,
+            budget=budget,
+            truncated_fields=truncated_fields,
+        )
         if len(condensed) >= len(raw_rendered):
             return part
-        fr["response"] = {
+        summary_payload: dict[str, Any] = {
             "frostbyte_mitm_summary": True,
             "original_bytes": len(raw_rendered.encode("utf-8")),
             "output": condensed,
         }
+        if trunc_desc:
+            summary_payload["truncated"] = trunc_desc
+        fr["response"] = summary_payload
         return {"functionResponse": fr}
 
     text = part.get("text")

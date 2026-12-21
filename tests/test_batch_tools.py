@@ -193,3 +193,21 @@ def test_session_snapshot_preserves_complete_top_level_dirs_without_midword_omis
     for d in expected_dirs:
         assert f"{d}/" in snap
 
+
+def test_session_snapshot_detects_workspace_stack_markers(tmp_path: Path) -> None:
+    (tmp_path / "SeismicApp.sln").write_text("", encoding="utf-8")
+    (tmp_path / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        encoding="utf-8",
+    )
+    (tmp_path / "makefile.nt").write_text("all:\n", encoding="utf-8")
+    (tmp_path / "ringserver").mkdir()
+    (tmp_path / "package.json").write_text(
+        json.dumps({"devDependencies": {"esbuild": "^0.24.0"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+
+    snap = session_snapshot(str(tmp_path))
+    assert "Stack: .NET 10 (SeismicApp.sln) | Earthworm C | Ringserver | Node/TS (package.json + esbuild)" in snap
+

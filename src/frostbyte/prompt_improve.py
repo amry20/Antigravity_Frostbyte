@@ -199,9 +199,13 @@ _STATUS_QUESTION_RE = re.compile(
 )
 
 _ACTION_VERB_RE = re.compile(
-    r"\b(fix|perbaiki|buat|bangun|tambah|tambahkan|hapus|audit|cek|verifikasi|uji|refactor|"
-    r"ubah|ganti|update|implement|bikin|tulis|rapikan|investigasi|temukan|buktikan|commit|"
-    r"pasang|install|debug|analisa|analisis|optimasi|migrasi|sinkron)\b",
+    r"\b(fix|perbaiki|memperbaiki|buat|membuat|bangun|membangun|tambah|menambah|tambahkan|menambahkan|"
+    r"hapus|menghapus|audit|mengaudit|cek|mengecek|verifikasi|memverifikasi|uji|menguji|refactor|"
+    r"ubah|mengubah|ganti|mengganti|update|mengupdate|implement|implementasi(?:kan)?|mengimplementasi(?:kan)?|"
+    r"bikin|membikin|tulis|menulis|rapikan|merapikan|investigasi|menginvestigasi|temukan|menemukan|"
+    r"buktikan|membuktikan|commit|pasang|memasang|install|menginstall|debug|analisa|menganalisa|"
+    r"analisis|menganalisis|optimasi|mengoptimasi|migrasi|memigrasi|sinkron|menyinkron(?:kan)?|"
+    r"tutup|menutup|bereskan|membereskan|selesaikan|menyelesaikan|sempurnakan|menyempurnakan)\b",
     re.IGNORECASE,
 )
 
@@ -217,7 +221,8 @@ _SYNTHETIC_HARNESS_RE = re.compile(
 )
 
 _IDIOMATIC_BIKIN_STATE_RE = re.compile(
-    r"\bbikin\s+(?:halu|halusinasi|bingung|lambat|lemot|boros|bengkak|berat|rusak|error|masalah|kacau|pusing|ribet|susah|ngawur|melenceng)\b",
+    r"\bbikin\s+(?:halu|halusinasi|bingung|lambat|lemot|boros|bengkak|berat|rusak|error|masalah|kacau|pusing|ribet|susah|ngawur|melenceng)\b"
+    r"|\b(?:ganti|pindah|tukar)\s+(?:akun|account|wifi|jaringan|laptop|pc|device)\b",
     re.IGNORECASE,
 )
 
@@ -226,6 +231,79 @@ _CONVERSATIONAL_QUESTION_RE = re.compile(
     r"(?:enak|bagus|aman|cocok|layak|worth|stabil)\s+(?:gak|nggak|tidak|ga|kah))\b",
     re.IGNORECASE,
 )
+
+_NON_REPO_CHAT_OPINION_CONFIRM_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:halo|hai|hi|hello|hey|pagi|siang|sore|malam|selamat\s+(?:pagi|siang|sore|malam)|permisi|bang|gan|bro|kak)(?:\s+[a-zA-Z0-9_,'\"!?.-]+){0,6}"
+    r"|(?:menurutmu|menurut\s+(?:kamu|anda|lu|loe)|pendapat(?:mu)?|opini(?:mu)?|minta\s+(?:opini|pendapat|pandangan|masukan\s+singkat))\b.*"
+    r"|(?:(?:kasih|beri|berikan|tolong\s+(?:kasih|beri))\s+(?:nilai|skor|rating|angka)\b.*|(?:berapa|brp)\s+(?:nilai|skor|rating|harga|angka)\b.*)"
+    r"|(?:(?:mau\s+)?konfirmasi(?:\s+dulu|\s+aja|\s+saja)?\b.*|(?:cuma|hanya)\s+(?:mau\s+)?(?:tanya|nanya|konfirmasi|mastikan|memastikan)\b.*)"
+    r"|(?:setuju\s+(?:gak|nggak|tidak|ga|kah)\b.*|benar\s+(?:gak|nggak|tidak|ga|kah)\b.*|betul\s+(?:gak|nggak|tidak|ga|kah)\b.*)"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+_REPO_TECHNICAL_CUE_RE = re.compile(
+    r"(?:"
+    r"[A-Za-z0-9_./\\-]+\.(?:py|js|ts|tsx|jsx|cs|sln|csproj|c|cc|cpp|h|hpp|rs|go|java|kt|html|css|json|jsonl|toml|yaml|yml|md|sh|ps1|bat|sql)\b"
+    r"|`[^`\n]+`"
+    r"|\b(?:repo|repositori|repository|project|proyek|codebase|kode|file|folder|branch|commit|diff|patch|"
+    r"test|pytest|build|compile|deploy|hook|proxy|mitm|mcp|cli|api|endpoint|bug|error|exception|traceback|"
+    r"stack\s*trace|config|fungsi|function|class|method|modul|module|prompt|improvement|improver|cache|ttl|"
+    r"token|ui|ux|composer|dashboard|arsitektur|architecture|supervisor|relay|slot|bocor|leak|bermasalah|"
+    r"berisik|noise|halu|truncat\w*|summary|ringkasan|snapshot|log|db|sqlite|schema|regex|parser|header|"
+    r"payload|request|response|stream|stdout|stderr|clixml|powershell|bash|shell)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CASUAL_CONTINUATION_LEAD_RE = re.compile(
+    r"^\s*(?:(?:ya|iya|ok|oke|okay|sip|siap|boleh|tolong|yuk|ayo)\s+)?"
+    r"(?:lanjut|lanjutkan|teruskan|gas)(?:\s+(?:bang|gan|bos|bro|kak|pak|mas|ya|dong|deh|dulu|lagi|aja|saja))*\b",
+    re.IGNORECASE,
+)
+
+_NUMBERED_LIST_LINE_RE = re.compile(r"(?m)^\s*\d+[.)]\s+\S+")
+_BULLET_LIST_LINE_RE = re.compile(r"(?m)^\s*[-*•]\s+\S+")
+_GENERIC_INSPECT_TASK_RE = re.compile(
+    r"(?i)\b(?:melakukan\s+inspeksi\s+(?:repositori|pada\s+file\s+terkait)|belum\s+ada\s+fakta/file\s+spesifik|kerjakan\s+tujuan\s+utama)\b"
+)
+
+
+def _has_repo_or_technical_work_intent(text: str) -> bool:
+    """Return True when the prompt carries concrete technical/repo work intent."""
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    action_probe = _IDIOMATIC_BIKIN_STATE_RE.sub(" ", clean)
+    norm_probe = _normalize_light_typos(action_probe)
+    has_act = bool(_ACTION_VERB_RE.search(action_probe) or _ACTION_VERB_RE.search(norm_probe))
+    has_cue = bool(_REPO_TECHNICAL_CUE_RE.search(clean) or _EXPLORATION_INTENT_RE.search(clean))
+    if _COMPLAINT_TOKEN_QUALITY_RE.search(clean):
+        return True
+    return has_act or has_cue
+
+
+def _is_already_clear_prompt(text: str) -> bool:
+    """Return True when a user prompt is already well-structured and self-contained for auto mode."""
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    words = clean.split()
+    word_count = len(words)
+    numbered_count = len(_NUMBERED_LIST_LINE_RE.findall(clean))
+    if numbered_count >= 3:
+        return True
+    if numbered_count >= 2 and word_count >= 35:
+        return True
+    bullet_count = len(_BULLET_LIST_LINE_RE.findall(clean))
+    if bullet_count >= 4 and word_count >= 35:
+        return True
+    if "```" in clean and word_count >= 35:
+        return True
+    if word_count >= 85 and not _COMPLAINT_TOKEN_QUALITY_RE.search(clean):
+        return True
+    return False
 
 _EXPLORATION_INTENT_RE = re.compile(
     r"\b(?:pelajari|mempelajari|pahami|memahami|kenali|eksplorasi|overview|"
@@ -391,6 +469,13 @@ def classify_prompt(prompt: str) -> PromptClassification:
     action_probe = _IDIOMATIC_BIKIN_STATE_RE.sub(" ", clean)
     norm_for_action = _normalize_light_typos(action_probe)
     has_action = bool(_ACTION_VERB_RE.search(action_probe) or _ACTION_VERB_RE.search(norm_for_action))
+    if (
+        _CASUAL_CONTINUATION_LEAD_RE.match(clean)
+        and not has_action
+        and not _REPO_TECHNICAL_CUE_RE.search(clean)
+        and len(clean.split()) <= 18
+    ):
+        return PromptClassification("skip_short_continuation", "short_continuation")
     if _STATUS_QUESTION_RE.match(clean) and not has_action:
         return PromptClassification("skip_pure_question", "pure_question")
 
@@ -401,6 +486,22 @@ def classify_prompt(prompt: str) -> PromptClassification:
     if _PURE_QUESTION_START_RE.search(clean) and not has_action and len(clean.split()) <= 16:
         return PromptClassification("skip_pure_question", "pure_question")
 
+    if _NON_REPO_CHAT_OPINION_CONFIRM_RE.match(clean):
+        # Skip opinion/rating/confirmation/chitchat unless there is an explicit imperative edit/fix command
+        has_imperative_edit = bool(
+            re.search(
+                r"\b(fix|perbaiki|ubah|ganti|tambah|tambahkan|hapus|implement|refactor|rapikan|commit|pasang|install|debug)\b",
+                norm_for_action,
+                re.IGNORECASE,
+            )
+            and _REPO_TECHNICAL_CUE_RE.search(clean)
+        )
+        if not has_imperative_edit:
+            return PromptClassification("skip_pure_question", "non_technical_or_opinion")
+
+    if not has_action and not _has_repo_or_technical_work_intent(clean):
+        return PromptClassification("skip_pure_question", "no_technical_work_intent")
+
     if len(clean) < 12 and not has_action:
         return PromptClassification("skip_short_continuation", "too_short")
 
@@ -410,7 +511,12 @@ def classify_prompt(prompt: str) -> PromptClassification:
 def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification]:
     """Return ``(should_trigger, classification)`` for ``FROSTBYTE_PROMPT_IMPROVE=auto`` gate."""
     cls = classify_prompt(prompt)
-    return cls.action == "improve", cls
+    if cls.action != "improve":
+        return False, cls
+    clean = str(prompt or "").strip()
+    if _is_already_clear_prompt(clean):
+        return False, PromptClassification("skip_already_clear", "already_clear_prompt")
+    return True, cls
 
 
 def _extract_negations(text: str) -> list[str]:
@@ -1386,9 +1492,8 @@ def _build_specific_tasks(
     """Derive goal-specific numbered tasks from keywords, matched files, and facts."""
     if evidence.mode == "no_repo":
         return [
-            "Petakan keadaan dan struktur direktori/file yang relevan terlebih dahulu.",
-            f"Kerjakan tujuan utama: {clean_goal}",
-            "Verifikasi hasil dengan pemeriksaan nyata lalu laporkan bukti keluaran apa adanya.",
+            f"Kerjakan tujuan secara langsung tanpa asumsi repo: {clean_goal}",
+            "Verifikasi hasil dengan pemeriksaan yang relevan terhadap permintaan pengguna.",
         ]
 
     kws = _extract_goal_keywords(clean_goal)
@@ -1628,7 +1733,14 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
 
     is_explore_only = _is_exploration_only_prompt(original)
     audit_domain = _detect_open_audit_domain(original)
-    if is_explore_only:
+    if evidence.mode == "no_repo":
+        tugas_rule = (
+            "- `tugas`: maksimal 1-2 langkah langsung sesuai permintaan; DILARANG menulis 'Melakukan inspeksi repositori' atau menyuruh membaca file repo karena mode saat ini `no_repo`.\n"
+        )
+        bukti_rule = (
+            "- `bukti_lulus`: cukup 1 syarat lulus ringkas yang relevan langsung dengan permintaan pengguna tanpa mengarang file/test repo.\n"
+        )
+    elif is_explore_only:
         tugas_rule = (
             "- `tugas`: usulkan 2-3 butir checklist orientasi/pemetaan proyek yang ringkas, luwes, dan non-kaku (mis. struktur direktori, manifest/konfigurasi build, modul inti & entry point) sebagai panduan opsional; JANGAN memaksakan siklus edit/bugfix atau menjalankan test suite penuh bila tidak diminta.\n"
         )
@@ -2020,6 +2132,19 @@ def validate_and_merge_slots(
                         "ungrounded": rep,
                     })
                     continue
+                if field_name == "tugas" and evidence.mode == "no_repo" and re.search(
+                    r"\b(?:repositori|repository|repo\s+map|git\s+status)\b",
+                    it,
+                    re.IGNORECASE,
+                ):
+                    stats["rejected"] += 1
+                    stats["rejected_items"].append({
+                        "field": field_name,
+                        "item": it[:160],
+                        "reason": "repo_inspection_without_repo",
+                        "ungrounded": [],
+                    })
+                    continue
                 if field_name == "bukti_lulus" and (
                     (_VAGUE_BUKTI_RE.search(it) and not _MEASURABLE_BUKTI_RE.search(it))
                     or (
@@ -2104,20 +2229,17 @@ def render_improved_prompt(
 ) -> str:
     """Deterministically assemble the structured working prompt.
 
-    When ``compact=True`` (used by native ``auto`` mode), emits a lean,
-    non-intrusive supplement that never forces an unrequested report format
-    and marks suggested steps as non-exclusive starting points.
+    When ``compact=True`` (used by native ``auto`` mode as an append-only
+    supplement right below ``<USER_REQUEST>``), emits a concise 1-3 line core
+    summary (goal + pass criterion + high-signal context/typo warning only when
+    non-empty) without re-echoing the verbatim prompt or generic step templates.
     """
     if compact:
-        lines = [
-            "PROMPT ASLI (verbatim — menang bila terjadi konflik):",
-            f"> {original.strip()}",
-        ]
-        tujuan = str(slots.get("tujuan") or "").strip()
-        if tujuan and tujuan.lower() != original.strip().lower():
-            lines.extend(["", f"TUJUAN: {tujuan}"])
-
+        lines: list[str] = []
         is_explore_only = _is_exploration_only_prompt(original)
+        tujuan = " ".join(str(slots.get("tujuan") or original).split()).strip()
+        lines.append(f"TUJUAN (non-eksklusif — prompt asli menang): {_trim_at_boundary(tujuan, 220)}")
+
         konteks = [
             str(x).strip()
             for x in (slots.get("konteks") or [])
@@ -2125,61 +2247,42 @@ def render_improved_prompt(
             and not str(x).strip().startswith(("Git: ", "Commit terakhir: ", "MEMORY.md: tidak ditemukan"))
         ]
         if konteks:
-            lines.extend(["", f"KONTEKS RINGKAS (mode={evidence.mode}):"])
-            for x in konteks[:2]:
-                lines.append(f"- {_trim_at_boundary(x, 200)}")
-
-        # Keep only explicit user-stated constraints in compact mode (skip generic boilerplate)
-        _generic_batasan = {
-            "prompt asli pengguna menang bila terjadi konflik.",
-            "jangan mengarang path, hash commit, angka, atau status yang tidak terbukti.",
-            "snapshot git status/mtime sebelum mengedit; jangan timpa kerja belum ter-commit.",
-        }
-        batasan = [
-            str(x).strip()
-            for x in (slots.get("batasan") or [])
-            if str(x).strip() and str(x).strip().lower() not in _generic_batasan
-        ]
-        if batasan:
-            lines.extend(["", "BATASAN:"])
-            for x in batasan[:3]:
-                lines.append(f"- {_trim_at_boundary(x, 200)}")
+            lines.append(f"KONTEKS ({evidence.mode}): {_trim_at_boundary(konteks[0], 210)}")
 
         tugas = [str(x).strip() for x in (slots.get("tugas") or []) if str(x).strip()]
-        if tugas:
-            tugas_hdr = (
-                "TITIK AWAL (checklist opsional, non-eksklusif — ikuti prompt asli):"
-                if is_explore_only
-                else "TITIK AWAL (non-eksklusif — perluas sesuai prompt asli):"
-            )
-            lines.extend(["", tugas_hdr])
-            for idx, x in enumerate(tugas[:3], start=1):
-                lines.append(f"{idx}. {_trim_at_boundary(x, 200)}")
+        if is_explore_only and tugas:
+            joined_explore = "; ".join(_trim_at_boundary(t, 110) for t in tugas[:2])
+            lines.append(f"PANDUAN (checklist opsional, non-eksklusif): {joined_explore}")
+        else:
+            # Only surface a 1-line starting anchor if it names a concrete file/artifact and isn't generic filler
+            specific_tugas = [
+                t for t in tugas
+                if not _GENERIC_INSPECT_TASK_RE.search(t)
+                and (_extract_paths(t) or "`" in t)
+            ]
+            if specific_tugas and not konteks:
+                lines.append(f"TITIK AWAL (non-eksklusif): {_trim_at_boundary(specific_tugas[0], 190)}")
 
-        # Include 1 concise measurable pass criterion in compact mode when budget allows (< 1380 chars),
-        # except for short read-only exploration prompts where rigid pass quotas feel over-structured.
         _generic_bukti = {
             "semua larangan, angka, dan path dari prompt asli tetap utuh.",
             "fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
         }
-        bukti = (
-            []
-            if is_explore_only
-            else [
+        if not is_explore_only:
+            bukti = [
                 str(x).strip()
                 for x in (slots.get("bukti_lulus") or [])
                 if str(x).strip() and str(x).strip().lower() not in _generic_bukti
             ]
-        )
-        if bukti:
-            candidate_bukti = f"- {_trim_at_boundary(bukti[0], 190)}"
-            if len("\n".join(lines)) + len(candidate_bukti) + 16 < 1380:
-                lines.extend(["", "BUKTI LULUS:", candidate_bukti])
+            chosen_bukti = (
+                _trim_at_boundary(bukti[0], 200)
+                if bukti
+                else "Perubahan minimal terverifikasi check/test nyata sesuai batasan prompt asli."
+            )
+            lines.append(f"BUKTI LULUS: {chosen_bukti}")
 
         typos = [str(x).strip() for x in (slots.get("keraguan_typo") or []) if str(x).strip()]
         if typos:
-            lines.extend(["", "KERAGUAN:"])
-            lines.extend(f"- {x}" for x in typos[:2])
+            lines.append(f"KERAGUAN: {' | '.join(typos[:2])}")
 
         return "\n".join(lines)
 
@@ -2359,7 +2462,8 @@ def improve_prompt(
             )
 
     improved = render_improved_prompt(raw, slots, evidence, compact=compact)
-    m_neg, m_num, m_path = check_preservation(raw, improved)
+    preservation_target = f"{raw}\n{improved}" if compact else improved
+    m_neg, m_num, m_path = check_preservation(raw, preservation_target)
 
     return PromptImproveResult(
         original=raw,

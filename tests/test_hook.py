@@ -1080,6 +1080,30 @@ class TestHookContract(unittest.TestCase):
             cfg_off = Config(data_dir=Path(tmp), anti_stall_hook=False)
             self.assertEqual(handle_post_invocation({"conversationId": "conv-off", "text": ""}, config=cfg_off), {})
 
+    def test_skips_lightweight_single_statement_shell_probes_but_wraps_chained(self) -> None:
+        for light_cmd in [
+            "Get-Location",
+            "pwd",
+            "Test-Path src/frostbyte/hook.py",
+            "git rev-parse --short HEAD",
+            "git branch --show-current",
+            "python --version",
+        ]:
+            payload = {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": light_cmd}},
+            }
+            res = process_hook_payload(payload, runner_prefix="frostbyte")
+            self.assertEqual(res, {"decision": "allow"}, f"Expected direct passthrough for: {light_cmd}")
+
+        chained_payload = {
+            "conversationId": "conv-chain",
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Location; npm test"}},
+        }
+        res_chained = process_hook_payload(chained_payload, runner_prefix="frostbyte")
+        self.assertIn("overwrite", res_chained)
+
 
 if __name__ == "__main__":
     unittest.main()

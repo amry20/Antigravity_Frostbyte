@@ -1,5 +1,7 @@
 # FrostByte Output & Read Rules
 
+- **Priority workflow (1 hierarchy across all rules)**: `cari lokasi -> baca baris asli seperlunya -> edit minimal -> verifikasi`. Whenever any output is marked condensed/truncated/partial view, read the exact original lines before editing or making exhaustive claims.
+
 - **Auto-anchor first (`codebase-memory-mcp` -> `frostbyte`)**: If a prompt omits file paths, symbols, or error lines, locate them in 1 step via `codebase-memory-mcp` or `frostbyte map` / `frostbyte refs <symbol>` / `frostbyte read "<path>" --outline` & `--symbol <Class.method>` (`--signatures-only`). Never chain sequential `list_dir`/`find_by_name`/`grep_search` scans.
 - **Targeted reads & edits**: Use `frostbyte read "<path>"` (`#TABLE`/summary) for JSON/JSONL/logs. For source code lines before editing, use `frostbyte read "<path>" --start <A> --end <B>` (lossless up to `32 KB`), `--symbol <Class.method>`, or `read_file`/`view_file` (`StartLine`/`EndLine <= 200`, `<= 32 KB`) — avoid raw shell `Get-Content`/`cat`/`sed` dumps unless wrapped with `frostbyte bypass -- <cmd>` (or bounded line slices). Edit with `edit_file` or `frostbyte edit "<path>" --symbol <name> --target ... --replacement ...`.
 - **Bypass rule**: Do not re-run condensed `frostbyte` outputs unless a missing detail is strictly needed (`frostbyte bypass -- <cmd>`).

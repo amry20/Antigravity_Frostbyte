@@ -480,6 +480,110 @@ def batch_search(
     return {"count": len(items), "truncated": truncated, "text": full_text}
 
 
+def _detect_workspace_stack(
+    root_path: Path,
+    top_files: list[str],
+    top_dirs: list[tuple[str, list[str]]],
+    deadline: float,
+) -> str:
+    """Cheaply detect a 1-line workspace stack/entrypoint summary from root markers without subprocesses."""
+    if not top_files and not top_dirs:
+        return ""
+    files_lower = {f.lower(): f for f in top_files}
+    dir_names_lower = {d.lower(): d for d, _ in top_dirs}
+    tags: list[str] = []
+
+    # 1. .NET solutions / projects
+    sln_files = [f for f in top_files if f.lower().endswith((".sln", ".slnx"))]
+    csproj_files = [f for f in top_files if f.lower().endswith(".csproj")]
+    if sln_files or csproj_files:
+        tfm = ""
+        probe_candidates: list[Path] = [root_path / "Directory.Build.props"]
+        probe_candidates.extend(root_path / f for f in csproj_files[:2])
+        if not csproj_files and time.perf_counter() < deadline:
+            for dname, _ in top_dirs[:6]:
+                for sub_cs in (root_path / dname).glob("*.csproj"):
+                    probe_candidates.append(sub_cs)
+                    break
+                if len(probe_candidates) >= 3:
+                    break
+        for p in probe_candidates:
+            if time.perf_counter() >= deadline:
+                break
+            try:
+                if p.is_file():
+                    chunk = p.read_text(encoding="utf-8", errors="ignore")[:8192]
+                    m = re.search(r"<TargetFrameworks?>\s*net(\d+)(?:\.\d+)?", chunk, re.IGNORECASE)
+                    if m:
+                        tfm = f" {m.group(1)}"
+                        break
+            except OSError:
+                pass
+        entry = sln_files[0] if sln_files else csproj_files[0]
+        tags.append(f".NET{tfm} ({entry})")
+
+    # 2. Embedded / Earthworm / Ringserver / C & C++
+    has_earthworm = (
+        any("earthworm" in k for k in dir_names_lower)
+        or "makefile.nt" in files_lower
+        or "makefile.unix" in files_lower
+        or any(k.startswith("ew_") for k in files_lower)
+    )
+    if has_earthworm:
+        tags.append("Earthworm C")
+    if any("ringserver" in k for k in dir_names_lower) or any("ringserver" in k for k in files_lower):
+        tags.append("Ringserver")
+    if "platformio.ini" in files_lower:
+        tags.append("PlatformIO")
+    elif ("sdkconfig" in files_lower or "sdkconfig.defaults" in files_lower) and "cmakelists.txt" in files_lower:
+        tags.append("ESP-IDF C/C++ (CMakeLists.txt)")
+    elif "cmakelists.txt" in files_lower:
+        tags.append(f"C/C++ ({files_lower['cmakelists.txt']})")
+    elif "makefile" in files_lower and not has_earthworm:
+        tags.append(f"Make ({files_lower['makefile']})")
+
+    # 3. Python
+    if "pyproject.toml" in files_lower:
+        tags.append("Python (pyproject.toml)")
+    elif "setup.py" in files_lower or "requirements.txt" in files_lower:
+        marker = files_lower.get("setup.py") or files_lower["requirements.txt"]
+        tags.append(f"Python ({marker})")
+
+    # 4. Node / TypeScript / bundlers
+    has_esbuild_file = any(k.startswith("esbuild.") for k in files_lower)
+    has_vite_file = any(k.startswith("vite.config.") for k in files_lower)
+    if "package.json" in files_lower:
+        bundlers: list[str] = []
+        if has_esbuild_file:
+            bundlers.append("esbuild")
+        if has_vite_file:
+            bundlers.append("Vite")
+        if time.perf_counter() < deadline:
+            try:
+                pkg_raw = (root_path / files_lower["package.json"]).read_text(encoding="utf-8", errors="ignore")[:16384]
+                if "esbuild" in pkg_raw and "esbuild" not in bundlers:
+                    bundlers.append("esbuild")
+                if '"vite"' in pkg_raw and "Vite" not in bundlers:
+                    bundlers.append("Vite")
+                if '"next"' in pkg_raw:
+                    bundlers.append("Next.js")
+            except OSError:
+                pass
+        lang = "Node/TS" if "tsconfig.json" in files_lower else "Node"
+        extra = f" + {', '.join(bundlers)}" if bundlers else ""
+        tags.append(f"{lang} (package.json{extra})")
+    elif has_esbuild_file:
+        tags.append("esbuild")
+
+    # 5. Rust / Go
+    if "cargo.toml" in files_lower:
+        tags.append("Rust (Cargo.toml)")
+    if "go.mod" in files_lower:
+        tags.append("Go (go.mod)")
+
+    return " | ".join(tags[:5])
+
+
 def session_snapshot(
     root: str = ".",
     *,
@@ -539,7 +643,11 @@ def session_snapshot(
         except OSError:
             pass
 
-    # 3. Package / Python scripts
+    # 3. Cheap 1-line detected stack / entrypoint summary + package / Python scripts
+    stack_summary = _detect_workspace_stack(root_path, top_files, top_dirs, deadline)
+    if stack_summary:
+        header_lines.append(f"Stack: {stack_summary}")
+
     footer_lines: list[str] = []
     pkg = root_path / "package.json"
     if pkg.is_file() and time.perf_counter() < deadline:

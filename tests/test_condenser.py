@@ -183,6 +183,20 @@ class TestCondenser(unittest.TestCase):
         self.assertTrue(sm.matched)
         self.assertIn("stack_trace", sm.reasons)
 
+    def test_inline_objs_clixml_stripped_without_header(self) -> None:
+        raw = (
+            'clean line 1\n'
+            '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<Obj S="progress" RefId="0"><MS><I64 N="SourceId">1</I64></MS></Obj>'
+            '<S S="Warning">LF will be replaced by CRLF</S></Objs>\n'
+            'clean line 2\n'
+        )
+        res = condense(raw, max_bytes=2048)
+        self.assertNotIn("<Objs", res.text)
+        self.assertIn("clean line 1", res.text)
+        self.assertIn("LF will be replaced by CRLF", res.text)
+        self.assertIn("clean line 2", res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

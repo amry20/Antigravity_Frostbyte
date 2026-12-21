@@ -1722,6 +1722,17 @@ def resolve_runner_prefix(runner_override: str | None = None) -> str:
     return f"{exe} -m frostbyte"
 
 
+_LIGHTWEIGHT_PASSTHROUGH_CMD_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:pwd|Get-Location|gl|hostname|whoami|Get-Date)\s*$"
+    r"|Test-Path\s+(?:-(?:Path|LiteralPath|PathType)\s+\S+\s*)*(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+)\s*$"
+    r"|git(?:\.exe)?\s+(?:rev-parse\s+(?:--short\s+)?(?:HEAD|--abbrev-ref\s+HEAD|--show-toplevel)|branch\s+--show-current|remote\s+-v)\s*$"
+    r"|(?:python(?:\d+(?:\.\d+)?)?|py|node|npm|dotnet|git|rustc|cargo|go|cmake)(?:\.exe)?\s+(?:--version|-V)\s*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
     """Return True if the command must not be wrapped by frostbyte."""
     if args.get("RunPersistent"):
@@ -1730,6 +1741,8 @@ def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
     if not stripped:
         return True
     if _SKIP_CMD_RE.match(stripped) or _INTERACTIVE_FLAG_RE.search(stripped):
+        return True
+    if not _has_unquoted_shell_meta(stripped) and _LIGHTWEIGHT_PASSTHROUGH_CMD_RE.match(stripped):
         return True
     return False
 

@@ -78,7 +78,10 @@ def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text
-    notice = f"\n\n[frostbyte: output capped at {max_bytes:,} B to prevent disk spill]"
+    notice = (
+        f"\n\n[frostbyte: output capped at {max_bytes:,} B to prevent disk spill "
+        "— ringkasan; baca baris asli sebelum edit atau klaim pasti]"
+    )
     notice_bytes = notice.encode("utf-8")
     budget = max(64, max_bytes - len(notice_bytes))
     sliced = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
@@ -682,7 +685,7 @@ def batch_search(
                 sections.append(f"## `{pattern}` (0 hits)\n" + "\n".join(hits))
             elif len(real_hits) >= max_results_per_query:
                 sections.append(
-                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query})\n"
+                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query} — ringkasan; baca baris asli sebelum edit atau klaim pasti)\n"
                     + "\n".join(hits)
                 )
             else:
