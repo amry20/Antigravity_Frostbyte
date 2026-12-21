@@ -22,6 +22,7 @@ DEFAULT_EXTEND_MIN_CHARS = 56_000  # minimum rewritable delta chars (~14k tokens
 DEFAULT_EXTEND_FORCE_CHARS = 140_000  # force boundary extension when rewritable delta chars grow past ~35k tokens
 DEFAULT_TAIL_EAGER_MIN_CHARS = 0  # disabled by default: rewriting sent tail msgs busts Gemini prefix cache (~10x net loss)
 DEFAULT_MIN_REWRITE_SAVINGS_CHARS = 16_000  # minimum actual chars removed (~4k tok) to justify a non-compact cache bust
+DEFAULT_REWRITE_BUST_RATIO = 2.5  # saved / bust_out_chars ratio (~4 warm turns break-even at 10% cached cost)
 DEFAULT_TEXT_THRESHOLD = 400  # chars; shorter text turns pass through
 DEFAULT_RESPONSE_BUDGET = 250  # max chars for a condensed functionResponse payload
 DEFAULT_READ_RESPONSE_BUDGET = 600  # preserve more context for file-read tools to avoid re-reads

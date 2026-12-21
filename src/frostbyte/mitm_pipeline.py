@@ -41,6 +41,7 @@ from frostbyte.mitm_summarizer import (
     DEFAULT_MIN_CHARS,
     DEFAULT_MIN_MESSAGES,
     DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
+    DEFAULT_REWRITE_BUST_RATIO,
     DEFAULT_MODEL_CONDENSE_BUDGET,
     DEFAULT_MODEL_CONDENSE_MIN_CHARS,
     DEFAULT_RESPONSE_BUDGET,
@@ -348,6 +349,9 @@ class MitmPipeline:
             in {"1", "true", "yes", "on"},
             min_rewrite_savings_chars=int(
                 os.environ.get("FROSTBYTE_MITM_MIN_REWRITE_SAVINGS_CHARS", DEFAULT_MIN_REWRITE_SAVINGS_CHARS)
+            ),
+            rewrite_bust_ratio=float(
+                os.environ.get("FROSTBYTE_MITM_REWRITE_BUST_RATIO", DEFAULT_REWRITE_BUST_RATIO)
             ),
         )
         self.ledger_path = d / "ledger.jsonl"

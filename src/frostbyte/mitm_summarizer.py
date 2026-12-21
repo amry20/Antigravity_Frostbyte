@@ -174,6 +174,7 @@ class PrefixRewriter:
         model_summary_store: ModelSummaryStore | None = None,
         model_condense_fn: Callable[[str, int, str], str] | None = None,
         min_rewrite_savings_chars: int = DEFAULT_MIN_REWRITE_SAVINGS_CHARS,
+        rewrite_bust_ratio: float = DEFAULT_REWRITE_BUST_RATIO,
         drop_old_thoughts: bool = False,
         condense_fn: Condenser | None = None,
         context_store: Any = None,
@@ -203,6 +204,7 @@ class PrefixRewriter:
         self.model_summary_store = model_summary_store
         self.model_condense_fn = model_condense_fn
         self.min_rewrite_savings_chars = max(0, int(min_rewrite_savings_chars))
+        self.rewrite_bust_ratio = max(0.0, float(rewrite_bust_ratio))
         self.drop_old_thoughts = bool(drop_old_thoughts)
         self.condense_fn = condense_fn
         self.context_store = context_store
@@ -2627,7 +2629,7 @@ class PrefixRewriter:
             if base_prefix_chars > 0 and self.min_rewrite_savings_chars > 0:
                 tail_chars = sum(len(_dumps(m)) for m in contents[target:])
                 bust_out_chars = base_prefix_chars + out + tail_chars
-                required_fresh = max(required_fresh, int(bust_out_chars * 1.25))
+                required_fresh = max(required_fresh, int(bust_out_chars * self.rewrite_bust_ratio))
             if saved <= 0 or (required_fresh > 0 and saved < required_fresh):
                 stats["skipped"] = True
                 return {"contents": contents, **stats}
@@ -2691,13 +2693,13 @@ class PrefixRewriter:
         prev_out = p_out
         # Gemini invalidates the entire contents cache on any prefix mutation (down to sys+tools),
         # so extending an already-frozen prefix must clear both prev_out (+ base_prefix_chars)
-        # and 75% of the full uncached re-send cost (base_prefix_chars + prev_out + out + tail).
+        # and rewrite_bust_ratio * the full uncached re-send cost (base_prefix_chars + prev_out + out + tail).
         tail_chars_ext = sum(len(_dumps(m)) for m in contents[target:]) if self.min_rewrite_savings_chars > 0 else 0
         required_savings = (
             max(
                 self.min_rewrite_savings_chars,
                 base_prefix_chars + prev_out,
-                int((base_prefix_chars + prev_out + out + tail_chars_ext) * 1.25),
+                int((base_prefix_chars + prev_out + out + tail_chars_ext) * self.rewrite_bust_ratio),
             )
             if self.min_rewrite_savings_chars > 0
             else 0
