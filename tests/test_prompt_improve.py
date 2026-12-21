@@ -823,3 +823,25 @@ def test_validator_separates_fact_vs_step_and_logs_duplicates() -> None:
     assert "fiktif_abc.py" not in res.improved
     assert "file_tidak_nyata.py" not in res.improved
 
+
+def test_ruthless_fact_filter_drops_project_noise_and_compacts_long_bullets() -> None:
+    prompt = "[DRY-RUN] rapikan ui composer, jangan ubah model default atau hapus test"
+    res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+    facts = res.slots["konteks"]
+    facts_joined = "\n".join(facts)
+    # Only the composer/prompt_improve fact (+ Git/Commit) should survive
+    assert "Prompt Improvement" in facts_joined
+    for noise in (
+        "Dashboard Daya Tahan Cache",
+        "Web relay dibuang sepenuhnya",
+        "Bridge Gemini web",
+        "Tujuan Bokir",
+        "Arsitektur default C",
+        "Supervisor",
+    ):
+        assert noise not in facts_joined, f"Unexpected noise leaked: {noise}"
+    # Long bullet must be compacted (first sentence only, no giant history dump)
+    pi_facts = [f for f in facts if "Prompt Improvement" in f]
+    assert pi_facts and len(pi_facts[0]) < 320
+
+

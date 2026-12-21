@@ -380,6 +380,7 @@ def prompt_improve_mode() -> str:
     return "prefix"
 
 
+_LEADING_MODE_TAG_RE = re.compile(r"^\s*\[(?:dry[- ]?run|test|wip|draft)\]\s*", re.IGNORECASE)
 _NEGATED_CLAUSE_RE = re.compile(
     r"(?:,|;|\s+-\s+|\s+)(?:jangan|tanpa|dilarang|hindari|kecuali)\b.*$",
     re.IGNORECASE,
@@ -387,31 +388,36 @@ _NEGATED_CLAUSE_RE = re.compile(
 
 
 def _strip_negated_clauses(goal: str) -> str:
-    """Drop trailing negated constraint clauses when extracting positive relevance terms."""
-    cleaned = _NEGATED_CLAUSE_RE.sub("", goal).strip()
+    """Drop leading mode tags and trailing negated constraint clauses for positive relevance."""
+    cleaned = _LEADING_MODE_TAG_RE.sub("", goal).strip()
+    cleaned = _NEGATED_CLAUSE_RE.sub("", cleaned).strip()
     return cleaned if cleaned else goal
 
 
-def _extract_goal_keywords(goal: str) -> set[str]:
+def _extract_primary_keywords(goal: str) -> set[str]:
+    """Extract only explicit positive keywords from the user prompt (no synonym expansion)."""
     norm = _normalize_light_typos(_strip_negated_clauses(goal)).lower()
-    kws: set[str] = set()
+    primary: set[str] = set()
     for tok in _WORD_RE.findall(norm):
         clean = tok.strip(".,:;()[]`\"'")
         if len(clean) >= 2 and clean not in _STOPWORDS:
-            kws.add(clean)
-            for syn_key, syns in _DOMAIN_SYNONYMS.items():
-                if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
-                    kws.update(syns)
-    if not kws:
-        # Fallback to full goal if positive clause had only stopwords
-        norm_full = _normalize_light_typos(goal).lower()
+            primary.add(clean)
+    if not primary:
+        norm_full = _normalize_light_typos(_LEADING_MODE_TAG_RE.sub("", goal)).lower()
         for tok in _WORD_RE.findall(norm_full):
             clean = tok.strip(".,:;()[]`\"'")
             if len(clean) >= 2 and clean not in _STOPWORDS:
-                kws.add(clean)
-                for syn_key, syns in _DOMAIN_SYNONYMS.items():
-                    if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
-                        kws.update(syns)
+                primary.add(clean)
+    return primary
+
+
+def _extract_goal_keywords(goal: str) -> set[str]:
+    primary = _extract_primary_keywords(goal)
+    kws = set(primary)
+    for clean in primary:
+        for syn_key, syns in _DOMAIN_SYNONYMS.items():
+            if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
+                kws.update(syns)
     return kws
 
 
@@ -793,41 +799,122 @@ def check_memory_freshness(evidence: PromptEvidence) -> tuple[set[str], list[str
     return stale_lines, dedup_warn
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=\.)\s+(?=[A-Z`*])")
+
+
+def _score_fact_relevance(text: str, primary_kws: set[str], expanded_kws: set[str]) -> tuple[int, int]:
+    """Return ``(primary_hits, score)`` prioritizing direct prompt terms over synonyms."""
+    if not primary_kws and not expanded_kws:
+        return 0, 0
+    low = text.lower()
+    primary_hits = 0
+    score = 0
+    for kw in primary_kws:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", low):
+            primary_hits += 1
+            score += 5
+        elif len(kw) >= 4 and re.search(rf"(?<![a-z0-9_]){re.escape(kw)}", low) and f"{kw}_" not in low:
+            primary_hits += 1
+            score += 2
+    for kw in expanded_kws - primary_kws:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", low):
+            score += 1
+    return primary_hits, score
+
+
+def _compact_fact_line(
+    line: str,
+    primary_kws: set[str],
+    expanded_kws: set[str] | None = None,
+    *,
+    max_chars: int = 260,
+) -> str:
+    """Compact multi-sentence MEMORY.md bullets without slicing mid-sentence."""
+    text = " ".join(line.split()).strip()
+    if len(text) <= max_chars:
+        return text
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if len(sentences) <= 1:
+        return text
+    first = sentences[0]
+    if len(first) >= max_chars:
+        return first
+    chosen = [first]
+    exp = expanded_kws if expanded_kws is not None else primary_kws
+    best_rest: list[tuple[int, int, str]] = []
+    for idx, sent in enumerate(sentences[1:], start=1):
+        ph, sc = _score_fact_relevance(sent, primary_kws, exp)
+        if ph > 0 or sc >= 2:
+            best_rest.append((sc, -idx, sent))
+    best_rest.sort(reverse=True)
+    total = len(first)
+    for _sc, _ord, sent in best_rest:
+        if total + 1 + len(sent) <= max_chars:
+            chosen.append(sent)
+            total += 1 + len(sent)
+            break
+    return " ".join(chosen)
+
+
+def _is_eligible_fact(
+    text: str,
+    primary_kws: set[str],
+    expanded_kws: set[str],
+    p_hits: int,
+    score: int,
+) -> bool:
+    """Strict eligibility gate so generic project facts never flood focused prompts."""
+    if p_hits >= 2 or (p_hits >= 1 and score >= 6):
+        return True
+    if p_hits >= 1:
+        low = text.lower()
+        return any(
+            len(kw) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low)
+            for kw in primary_kws
+        )
+    # Single-topic short prompts (e.g. "perbaiki masalah cache") may match exact domain synonyms (e.g. "ttl")
+    if len(primary_kws) == 1 and score >= 1:
+        return True
+    return False
+
+
 def _select_relevant_facts(
     goal: str,
     evidence: PromptEvidence,
     *,
-    limit: int = 6,
+    limit: int = 3,
     stale_lines: set[str] | None = None,
 ) -> list[str]:
-    """Select relevant, complete, FRESH facts from MEMORY.md and structured epoch memory."""
+    """Select strictly relevant, compact, FRESH facts from MEMORY.md and structured epoch memory."""
     if evidence.mode == "no_repo":
         return ["Fakta project: kosong (tidak ada repo terdeteksi)."]
 
     stale_set = stale_lines if stale_lines is not None else check_memory_freshness(evidence)[0]
+    primary_kws = _extract_primary_keywords(goal)
     kws = _extract_goal_keywords(goal)
     scored: list[tuple[int, int, str]] = []
     for idx, line in enumerate(evidence.memory_facts):
         if line.lower() in stale_set:
             continue
-        sc = _score_text_relevance(line, kws)
-        if sc > 0:
+        p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
+        if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
             scored.append((sc + 1, -idx, line))
     for idx, line in enumerate(evidence.epoch_facts):
         if _SUPERSEDED_MARKER_RE.search(line):
             continue
-        sc = _score_text_relevance(line, kws)
-        if sc > 0:
+        p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
+        if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
             scored.append((sc, -idx - 1000, line))
 
     scored.sort(reverse=True)
     selected: list[str] = []
     seen: set[str] = set()
     for _sc, _ord, line in scored:
-        key = line.lower()
+        compact = _compact_fact_line(line, primary_kws, kws, max_chars=260)
+        key = compact.lower()
         if key not in seen:
             seen.add(key)
-            selected.append(line)
+            selected.append(compact)
         if len(selected) >= limit:
             break
 
@@ -855,12 +942,18 @@ def _build_specific_tasks(
 
     kws = _extract_goal_keywords(clean_goal)
     matched_paths: list[str] = []
+    seen_bases: set[str] = set()
     _code_exts = (".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".toml", ".bat", ".sh", ".sql")
     for fact in relevant_facts:
         for p in _extract_paths(fact):
-            base_p = p.split(":", 1)[0].lower()
-            if p not in matched_paths and base_p.endswith(_code_exts):
-                matched_paths.append(p)
+            norm_p = p.split(":", 1)[0].replace("\\", "/").lower()
+            base_name = norm_p.rsplit("/", 1)[-1]
+            if not norm_p.endswith(_code_exts):
+                continue
+            if base_name in seen_bases:
+                continue
+            seen_bases.add(base_name)
+            matched_paths.append(p)
         if len(matched_paths) >= 4:
             break
 
@@ -929,7 +1022,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     """Build relevance-focused prompt for the flash-lite helper to fill structured slots as JSON."""
     ev_blocks = []
     stale_lines, _ = check_memory_freshness(evidence)
-    relevant_facts = _select_relevant_facts(original, evidence, limit=10, stale_lines=stale_lines)
+    relevant_facts = _select_relevant_facts(original, evidence, limit=4, stale_lines=stale_lines)
     # Exclude boilerplate git lines already shown below
     curated_facts = [
         f for f in relevant_facts
@@ -937,7 +1030,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     ]
     if curated_facts:
         facts_text = "\n".join(f"- {f}" for f in curated_facts)
-        ev_blocks.append(f"RELEVANT_MEMORY_AND_EPOCH_FACTS:\n{facts_text[:2800]}")
+        ev_blocks.append(f"RELEVANT_MEMORY_AND_EPOCH_FACTS:\n{facts_text[:1200]}")
     elif evidence.memory_md:
         ev_blocks.append(f"MEMORY.md:\n{evidence.memory_md[:1400]}")
     if evidence.epoch_memory_text and not any(f.startswith("[") for f in curated_facts):
@@ -1085,7 +1178,7 @@ def call_prompt_slot_fill_helper(
 def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, Any]:
     clean_goal = _normalize_light_typos(" ".join(original.split()).strip())
     stale_lines, stale_warnings = check_memory_freshness(evidence)
-    konteks = _select_relevant_facts(clean_goal, evidence, limit=6, stale_lines=stale_lines)
+    konteks = _select_relevant_facts(clean_goal, evidence, limit=3, stale_lines=stale_lines)
 
     batasan = [
         "Prompt asli pengguna menang bila terjadi konflik.",
