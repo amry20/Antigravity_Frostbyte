@@ -381,23 +381,43 @@ def prompt_improve_mode() -> str:
 
 
 _LEADING_MODE_TAG_RE = re.compile(r"^\s*[\[\(](?:dry[- ]?run|test|wip|draft)[\]\}\)]\s*", re.IGNORECASE)
+_FORWARD_NEGATED_LIST_RE = re.compile(
+    r"\b(?:tidak|bukan|kurang)\s+(?:relevan|terkait|perlu|dibutuhkan)\s*"
+    r"(?:(?::|\()|\b(?:seperti|misalnya|misal|yaitu|berupa|macam|contohnya)\b)[^.!?\n;]*",
+    re.IGNORECASE,
+)
+_REJECTED_TOPIC_CLAUSE_RE = re.compile(
+    r"[^.!?\n;]*\b(?:untuk\s+ditolak|yang\s+ditolak|ingin\s+ditolak|malah\s+(?:jadi|menjadi|masuk|muncul)|keluhan\s+noise)\b[^.!?\n;]*",
+    re.IGNORECASE,
+)
+_NOISE_EXAMPLE_CLAUSE_RE = re.compile(
+    r"\b(?:bullet\s+fakta|fakta\s+(?:noise|bocor|salah|nyasar)|noise|bocor)\s+"
+    r"(?:pertama\s+)?(?:raksasa\s+)?(?:memuat|menampilkan|berisi|menghasilkan|seperti|:)[^.!?\n;]*",
+    re.IGNORECASE,
+)
 _TRAILING_NEGATED_LIST_RE = re.compile(
-    r"[^.!?\n]*?\b(?:tidak|bukan|kurang)\s+(?:relevan|terkait|perlu|dibutuhkan)(?:\s+(?:untuk|bagi|dengan|pada))?\b",
+    r"[^.!?\n;]*?\b(?:tidak|bukan|kurang)\s+(?:relevan|terkait|perlu|dibutuhkan)(?:\s+(?:untuk|bagi|dengan|pada))?\b",
     re.IGNORECASE,
 )
 _NEGATED_CLAUSE_RE = re.compile(
-    r"(?:,|;|\s+-\s+|\s+)(?:jangan|tanpa|dilarang|hindari|kecuali)\b.*$",
+    r"(?:,|;|:|\s+-\s+|\s+|^)(?:jangan|tanpa|dilarang|hindari|kecuali|bukan\s+(?:tentang|soal|untuk|memeriksa|mengubah))\b[^.!?\n;]*",
     re.IGNORECASE,
 )
 
 
 def _strip_negated_clauses(goal: str) -> str:
-    """Drop leading mode tags, trailing-negation noise lists, and negated constraint clauses."""
+    """Drop leading mode tags, forward/trailing negated noise lists, rejected-topic clauses, and negated constraints."""
     cleaned = _LEADING_MODE_TAG_RE.sub("", goal).strip()
-    cleaned_no_irrel = _TRAILING_NEGATED_LIST_RE.sub(" ", cleaned).strip()
-    if cleaned_no_irrel:
-        cleaned = cleaned_no_irrel
-    cleaned = _NEGATED_CLAUSE_RE.sub("", cleaned).strip()
+    for pat in (
+        _FORWARD_NEGATED_LIST_RE,
+        _REJECTED_TOPIC_CLAUSE_RE,
+        _NOISE_EXAMPLE_CLAUSE_RE,
+        _TRAILING_NEGATED_LIST_RE,
+        _NEGATED_CLAUSE_RE,
+    ):
+        cand = pat.sub(" ", cleaned).strip()
+        if cand:
+            cleaned = cand
     return cleaned if cleaned else goal
 
 
@@ -899,24 +919,28 @@ def _select_relevant_facts(
     stale_set = stale_lines if stale_lines is not None else check_memory_freshness(evidence)[0]
     primary_kws = _extract_primary_keywords(goal)
     kws = _extract_goal_keywords(goal)
-    scored: list[tuple[int, int, str]] = []
+    scored: list[tuple[int, int, int, str]] = []
     for idx, line in enumerate(evidence.memory_facts):
         if line.lower() in stale_set:
             continue
         p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
         if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
-            scored.append((sc + 1, -idx, line))
+            scored.append((sc + 1, p_hits, -idx, line))
     for idx, line in enumerate(evidence.epoch_facts):
         if _SUPERSEDED_MARKER_RE.search(line):
             continue
         p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
         if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
-            scored.append((sc, -idx - 1000, line))
+            scored.append((sc, p_hits, -idx - 1000, line))
 
     scored.sort(reverse=True)
+    best_sc = scored[0][0] if scored else 0
+    best_ph = max((it[1] for it in scored), default=0)
     selected: list[str] = []
     seen: set[str] = set()
-    for _sc, _ord, line in scored:
+    for sc, ph, _ord, line in scored:
+        if best_ph >= 2 and best_sc >= 9 and ph < 2 and sc < (best_sc * 0.5):
+            continue
         compact = _compact_fact_line(line, primary_kws, kws, max_chars=260)
         key = compact.lower()
         if key not in seen:
@@ -1064,6 +1088,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
         "- `batasan`: larangan pengguna dan guardrail repo yang relevan.\n"
         "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES (jangan menambah ruang lingkup di luar prompt).\n"
+        "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
         "- `bukti_lulus`: kriteria verifikasi konkret untuk tujuan ini (hindari kalimat generik kosong).\n"
         "- `keraguan_typo`: hanya typo ambigu pada path file, angka, atau kata larangan.\n"
         "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"

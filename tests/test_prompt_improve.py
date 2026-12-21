@@ -877,4 +877,64 @@ def test_trailing_negation_noise_list_does_not_leak_cache_tasks() -> None:
     assert "helium=180s" not in "\n".join(res.slots["tugas"])
 
 
+def test_forward_negation_and_rejected_topic_complaints_do_not_hijack_facts_or_tasks() -> None:
+    """Complaints mentioning rejected topics (forward 'tidak relevan: ...', 'untuk ditolak',
+    'malah jadi pusat tugas', 'bullet fakta memuat ...') must neither leak those topics into
+    FAKTA TERBUKTI nor hijack TUGAS BERNOMOR with cache/TTL inspection.
+    """
+    complaint_prompts = [
+        (
+            "perbaiki prompt improvement yang menghasilkan fakta tidak relevan seperti "
+            "dashboard daya tahan cache, web relay, arsitektur C, supervisor, "
+            "jangan periksa log cache drop dan ambang TTL"
+        ),
+        (
+            "Prompt improvement masih bermasalah: bullet fakta memuat dashboard daya tahan cache, "
+            "web relay, arsitektur C, supervisor; topik yang disebut untuk ditolak seperti "
+            "log cache drop dan ambang TTL malah jadi pusat tugas"
+        ),
+        (
+            "perbaiki prompt improvement yang masih bocor fakta tidak relevan: "
+            "dashboard daya tahan cache, web relay, arsitektur C, supervisor. "
+            "Topik yang disebut untuk ditolak (log cache drop, ambang TTL) malah jadi pusat tugas."
+        ),
+        (
+            "tutup kelemahan prompt improvement: jangan masukkan fakta dashboard daya tahan cache, "
+            "web relay, arsitektur C, supervisor dan jangan buat tugas tentang log cache drop atau ambang TTL"
+        ),
+    ]
+    for prompt in complaint_prompts:
+        res = improve_prompt(prompt, cwd=REPO_ROOT, use_helper=False)
+        facts_joined = "\n".join(res.slots["konteks"])
+        tasks_joined = "\n".join(res.slots["tugas"])
+        assert "Prompt Improvement" in facts_joined, prompt
+        for noise in (
+            "Dashboard Daya Tahan Cache",
+            "Web relay dibuang sepenuhnya",
+            "Arsitektur default C",
+            "Supervisor",
+            "Tujuan Bokir",
+            "Biaya jujur",
+        ):
+            assert noise not in facts_joined, f"{noise} leaked for: {prompt}"
+        assert "helium=180s" not in tasks_joined, f"cache/TTL task hijacked: {prompt}"
+        assert "usage.jsonl" not in tasks_joined, f"cache log task hijacked: {prompt}"
+        assert "src/frostbyte/prompt_improve.py" in tasks_joined, prompt
+
+
+def test_positive_cache_prompt_still_gets_cache_facts_and_tasks() -> None:
+    """Ensure negation stripping never over-strips legitimate positive cache prompts."""
+    res = improve_prompt(
+        "perbaiki masalah cache drop di mitm_pipeline.py, jangan ubah TTL",
+        cwd=REPO_ROOT,
+        use_helper=False,
+    )
+    facts_joined = "\n".join(res.slots["konteks"])
+    tasks_joined = "\n".join(res.slots["tugas"])
+    assert "Cache" in facts_joined or "cache" in facts_joined
+    assert "usage.jsonl" in tasks_joined
+    assert "helium=180s" in tasks_joined
+
+
+
 
