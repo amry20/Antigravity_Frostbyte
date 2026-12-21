@@ -297,6 +297,7 @@ def test_rejection_meta_logs_reason_without_sensitive_item_text() -> None:
                 "batasan": [],
                 "tugas": [
                     "Cek penggunaan token di usage.jsonl tanpa titik",
+                    "Cek file:",
                     "Buka file rahasia_internal_xyz.py dengan 999999 token.",
                 ],
                 "bukti_lulus": [],
@@ -316,8 +317,10 @@ def test_rejection_meta_logs_reason_without_sensitive_item_text() -> None:
     meta = summarize_rejection_meta(res.rejected_items)
     assert len(meta) == 2
     reasons = [m["reason"] for m in meta]
-    assert any(r.startswith("incomplete:no_terminal_punct") for r in reasons)
-    assert any(r.startswith("ungrounded:") for r in reasons)
+    assert any(r.startswith("fragment:") for r in reasons)
+    assert any(r.startswith("fabricated_ref:") for r in reasons)
+    # Valid action step without trailing period is now accepted
+    assert "Cek penggunaan token di usage.jsonl tanpa titik" in res.improved
     # Metadata summary must never contain raw rejected item content
     meta_dump = json.dumps(meta)
     assert "rahasia_internal_xyz.py" not in meta_dump
@@ -736,4 +739,87 @@ def test_save_prompt_improve_cache_trims_in_place(tmp_path: Path) -> None:
 
     on_disk = json.loads((tmp_path / "mitm" / "prompt_improve_cache.json").read_text(encoding="utf-8"))
     assert on_disk == cache
+
+
+def test_relevance_excludes_negated_clauses_and_short_substrings() -> None:
+    from frostbyte.prompt_improve import (
+        _extract_goal_keywords,
+        _score_text_relevance,
+        _select_relevant_files,
+        build_prompt_improve_slot_prompt,
+        collect_prompt_evidence,
+    )
+
+    prompt = "[DRY-RUN] rapikan ui composer, jangan ubah model default atau hapus test"
+    kws = _extract_goal_keywords(prompt)
+    assert "composer" in kws
+    assert "dashboard" in kws
+    assert "model" not in kws
+    assert "default" not in kws
+    assert "hapus" not in kws
+
+    # Short keyword "ui" must NOT match inside "suite" or "build"
+    assert _score_text_relevance("Suite build selesai tanpa masalah.", {"ui"}) == 0
+    assert _score_text_relevance("Rapikan UI composer sekarang.", {"ui"}) == 3
+
+    ev = collect_prompt_evidence(REPO_ROOT)
+    rel_files = _select_relevant_files(prompt, ev, limit=12)
+    assert any("dashboard.html" in f for f in rel_files)
+    assert any("prompt_improve.py" in f for f in rel_files)
+
+    slot_prompt = build_prompt_improve_slot_prompt(prompt, ev)
+    assert "RELEVANT_FILES:" in slot_prompt
+    assert "dashboard.html" in slot_prompt
+    assert "prompt_improve.py" in slot_prompt
+
+
+def test_validator_separates_fact_vs_step_and_logs_duplicates() -> None:
+    from frostbyte.prompt_improve import summarize_rejection_meta
+
+    def _mixed_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Rapikan tampilan tab Composer di dashboard.html",
+                "konteks": [
+                    "file fiktif_abc.py menyimpan state composer",
+                    "prompt_improve.py menangani alur prompt improvement",
+                ],
+                "batasan": [
+                    "jangan ubah model default",
+                    "Jangan hapus test yang ada.",
+                ],
+                "tugas": [
+                    "rapikan layout panel composer di src/frostbyte/static/dashboard.html",
+                    "rapikan layout panel composer di src/frostbyte/static/dashboard.html",
+                    "cek fungsi khayalan di file_tidak_nyata.py",
+                ],
+                "bukti_lulus": [
+                    "tampilan composer tidak overflow dan semua test terkait lulus",
+                    "short",
+                ],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 220,
+            "output_tokens": 90,
+            "latency_ms": 300,
+        }
+
+    res = improve_prompt(
+        "Rapikan ui composer, jangan ubah model default atau hapus test",
+        cwd=REPO_ROOT,
+        slot_filler=_mixed_helper,
+        use_helper=True,
+    )
+    meta = summarize_rejection_meta(res.rejected_items)
+    reasons = [m["reason"] for m in meta]
+    assert any(r.startswith("fabricated_fact:") for r in reasons)
+    assert any(r.startswith("fabricated_ref:") for r in reasons)
+    assert any(r.startswith("fragment:") for r in reasons)
+    assert "duplicate" in reasons
+    # Valid lowercase/unpunctuated items must be preserved
+    assert "jangan ubah model default" in res.improved
+    assert "rapikan layout panel composer di src/frostbyte/static/dashboard.html" in res.improved
+    assert "tampilan composer tidak overflow dan semua test terkait lulus" in res.improved
+    assert "fiktif_abc.py" not in res.improved
+    assert "file_tidak_nyata.py" not in res.improved
 

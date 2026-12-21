@@ -50,6 +50,9 @@ _STOPWORDS = frozenset({
     "ada", "bisa", "akan", "sudah", "belum", "tidak", "jangan", "tanpa", "masalah",
     "perbaiki", "fix", "cek", "tolong", "buat", "bangun", "update", "ubah", "audit",
     "the", "and", "for", "with", "that", "this", "from", "into", "bug", "error", "issue",
+    "default", "model", "test", "tests", "hapus", "rapikan", "dry", "run", "pastikan",
+    "tetap", "file", "kode", "code", "tambah", "tambahkan", "ganti", "pakai", "jalankan",
+    "lihat", "simpan", "semua",
 })
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -58,6 +61,9 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "backoff": ("backoff", "401", "403", "cooldown", "retry", "900", "300"),
     "401": ("401", "403", "backoff", "slot-fill", "helper", "proxyhandler", "generatecontent"),
     "dashboard": ("dashboard", "panel", "tab", "composer", "html", "dropdown", "8787"),
+    "composer": ("composer", "dashboard", "html", "prompt_improve", "prompt", "riwayat", "history", "ui"),
+    "ui": ("ui", "dashboard", "html", "css", "panel", "tab", "composer", "dropdown"),
+    "prompt": ("prompt", "prompt_improve", "composer", "slot-fill", "awalan"),
     "compact": ("compact", "compaction", "breakeven", "impas", "prune", "hard-size", "expiry"),
     "helper": ("helper", "slot-fill", "proxyhandler", "generatecontent", "flash-lite", "flash"),
 }
@@ -317,19 +323,27 @@ def _build_compact_repo_map(cwd: Path, *, max_entries: int = 40) -> tuple[str, l
             rel = item.name + ("/" if item.is_dir() else "")
             entries.append(rel)
             known_files.append(item.name)
-            if item.is_dir() and len(known_files) < 120:
+            if item.is_dir() and len(known_files) < 500:
                 try:
-                    for sub in sorted(item.iterdir(), key=lambda p: p.name.lower())[:25]:
+                    for sub in sorted(item.iterdir(), key=lambda p: p.name.lower())[:60]:
                         if sub.name in skip_dirs:
                             continue
                         sub_rel = f"{item.name}/{sub.name}"
                         known_files.append(sub_rel)
                         if sub.is_dir():
                             try:
-                                for leaf in sorted(sub.iterdir(), key=lambda p: p.name.lower())[:20]:
+                                for leaf in sorted(sub.iterdir(), key=lambda p: p.name.lower())[:120]:
                                     if leaf.name in skip_dirs:
                                         continue
                                     known_files.append(f"{item.name}/{sub.name}/{leaf.name}")
+                                    if leaf.is_dir() and len(known_files) < 500:
+                                        try:
+                                            for subleaf in sorted(leaf.iterdir(), key=lambda p: p.name.lower())[:60]:
+                                                if subleaf.name in skip_dirs:
+                                                    continue
+                                                known_files.append(f"{item.name}/{sub.name}/{leaf.name}/{subleaf.name}")
+                                        except OSError:
+                                            pass
                             except OSError:
                                 pass
                 except OSError:
@@ -366,17 +380,60 @@ def prompt_improve_mode() -> str:
     return "prefix"
 
 
+_NEGATED_CLAUSE_RE = re.compile(
+    r"(?:,|;|\s+-\s+|\s+)(?:jangan|tanpa|dilarang|hindari|kecuali)\b.*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_negated_clauses(goal: str) -> str:
+    """Drop trailing negated constraint clauses when extracting positive relevance terms."""
+    cleaned = _NEGATED_CLAUSE_RE.sub("", goal).strip()
+    return cleaned if cleaned else goal
+
+
 def _extract_goal_keywords(goal: str) -> set[str]:
-    norm = _normalize_light_typos(goal).lower()
+    norm = _normalize_light_typos(_strip_negated_clauses(goal)).lower()
     kws: set[str] = set()
     for tok in _WORD_RE.findall(norm):
         clean = tok.strip(".,:;()[]`\"'")
         if len(clean) >= 2 and clean not in _STOPWORDS:
             kws.add(clean)
             for syn_key, syns in _DOMAIN_SYNONYMS.items():
-                if syn_key in clean:
+                if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
                     kws.update(syns)
+    if not kws:
+        # Fallback to full goal if positive clause had only stopwords
+        norm_full = _normalize_light_typos(goal).lower()
+        for tok in _WORD_RE.findall(norm_full):
+            clean = tok.strip(".,:;()[]`\"'")
+            if len(clean) >= 2 and clean not in _STOPWORDS:
+                kws.add(clean)
+                for syn_key, syns in _DOMAIN_SYNONYMS.items():
+                    if syn_key == clean or (len(syn_key) >= 4 and syn_key in clean):
+                        kws.update(syns)
     return kws
+
+
+def _slot_item_fragment_reason(text: str, field_name: str) -> str:
+    """Validate LLM-generated JSON slot items without rejecting normal lowercase/unpunctuated bullets."""
+    s = " ".join(str(text or "").split()).strip()
+    min_len = 12 if field_name == "konteks" else 10
+    if len(s) < min_len:
+        return "too_short"
+    if s.endswith((":", "/", ",", "-", ";", "...")):
+        return "trailing_punct"
+    if s.startswith("[FrostByte Tool Policy]"):
+        return "hook_policy"
+    if re.match(r"^[a-z][a-z0-9_-]{2,}\.\s+[A-Z]", s):
+        return "mid_sentence_wrap"
+    if re.match(r"^(?:dan|atau|dengan|untuk|pada|yang|serta|karena|bila|jika|sebelum|sesudah|melalui)\b", s, re.IGNORECASE):
+        return "starts_conjunction"
+    if re.search(r"/\s*$", s):
+        return "trailing_slash"
+    if s.count("`") % 2 != 0:
+        return "unbalanced_backticks"
+    return ""
 
 
 def _incomplete_reason(text: str) -> str:
@@ -479,9 +536,23 @@ def _score_text_relevance(text: str, keywords: set[str]) -> int:
         if kw in low:
             if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low):
                 score += 3
-            else:
+            elif len(kw) >= 4:
                 score += 1
     return score
+
+
+def _select_relevant_files(goal: str, evidence: PromptEvidence, *, limit: int = 12) -> list[str]:
+    """Rank repo files relevant to the positive goal keywords for helper grounding."""
+    if not evidence.known_files:
+        return []
+    kws = _extract_goal_keywords(goal)
+    scored: list[tuple[int, int, str]] = []
+    for idx, fp in enumerate(evidence.known_files):
+        sc = _score_text_relevance(fp, kws)
+        if sc > 0:
+            scored.append((sc, -idx, fp))
+    scored.sort(reverse=True)
+    return [fp for _sc, _ord, fp in scored[:limit]]
 
 
 def _parse_memory_md(path: Path) -> tuple[str, list[str], list[str]]:
@@ -855,12 +926,25 @@ def _normalize_light_typos(text: str) -> str:
 
 
 def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) -> str:
-    """Build compact prompt for the flash-lite helper to fill structured slots as JSON."""
+    """Build relevance-focused prompt for the flash-lite helper to fill structured slots as JSON."""
     ev_blocks = []
-    if evidence.memory_md:
-        ev_blocks.append(f"MEMORY.md:\n{evidence.memory_md[:1000]}")
-    if evidence.epoch_memory_text:
-        ev_blocks.append(f"EPOCH_MEMORY:\n{evidence.epoch_memory_text[:800]}")
+    stale_lines, _ = check_memory_freshness(evidence)
+    relevant_facts = _select_relevant_facts(original, evidence, limit=10, stale_lines=stale_lines)
+    # Exclude boilerplate git lines already shown below
+    curated_facts = [
+        f for f in relevant_facts
+        if not f.startswith(("Git: ", "Commit terakhir: ", "Fakta project: "))
+    ]
+    if curated_facts:
+        facts_text = "\n".join(f"- {f}" for f in curated_facts)
+        ev_blocks.append(f"RELEVANT_MEMORY_AND_EPOCH_FACTS:\n{facts_text[:2800]}")
+    elif evidence.memory_md:
+        ev_blocks.append(f"MEMORY.md:\n{evidence.memory_md[:1400]}")
+    if evidence.epoch_memory_text and not any(f.startswith("[") for f in curated_facts):
+        ev_blocks.append(f"EPOCH_MEMORY:\n{evidence.epoch_memory_text[:1000]}")
+    rel_files = _select_relevant_files(original, evidence, limit=12)
+    if rel_files:
+        ev_blocks.append("RELEVANT_FILES:\n" + "\n".join(f"- {f}" for f in rel_files))
     if evidence.git_status:
         ev_blocks.append(f"GIT_STATUS:\n{evidence.git_status[:300]}")
     if evidence.git_log:
@@ -870,14 +954,19 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
 
     return (
-        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur. "
+        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur yang konkret, spesifik, dan siap dieksekusi engineer. "
         "Jawab HANYA JSON valid dengan kunci: "
         '{"tujuan": str, "konteks": [str], "batasan": [str], "tugas": [str], '
         '"bukti_lulus": [str], "keraguan_typo": [str]}.\n'
         "Aturan ketat:\n"
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
-        "- Typo ringan boleh diperjelas di `tujuan`; typo ambigu pada file/angka/larangan wajib ditulis di `keraguan_typo`.\n"
+        "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
+        "- `batasan`: larangan pengguna dan guardrail repo yang relevan.\n"
+        "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES (jangan menambah ruang lingkup di luar prompt).\n"
+        "- `bukti_lulus`: kriteria verifikasi konkret untuk tujuan ini (hindari kalimat generik kosong).\n"
+        "- `keraguan_typo`: hanya typo ambigu pada path file, angka, atau kata larangan.\n"
+        "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"
         f"PROMPT:\n{original}\n\n"
         f"EVIDENCE:\n{ev_text}"
     )
@@ -902,7 +991,7 @@ def call_prompt_slot_fill_helper(
     url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
     model_low = model.lower()
     gen_cfg: dict[str, Any] = {
-        "maxOutputTokens": 512,
+        "maxOutputTokens": 768,
         "responseMimeType": "application/json",
     }
     if "2.5" in model_low or "2-5" in model_low:
@@ -1070,7 +1159,7 @@ def validate_and_merge_slots(
             stats["rejected_items"].append({
                 "field": "tujuan",
                 "item": cand_goal[:160],
-                "reason": _format_ungrounded_reason(rep),
+                "reason": "fabricated_ref:" + _format_ungrounded_reason(rep).removeprefix("ungrounded:"),
                 "ungrounded": rep,
             })
 
@@ -1087,23 +1176,24 @@ def validate_and_merge_slots(
             if not it:
                 continue
             if field_name != "keraguan_typo":
-                inc_reason = _incomplete_reason(it)
-                if inc_reason:
+                frag_reason = _slot_item_fragment_reason(it, field_name)
+                if frag_reason:
                     stats["rejected"] += 1
                     stats["rejected_items"].append({
                         "field": field_name,
                         "item": it[:160],
-                        "reason": f"incomplete:{inc_reason}",
+                        "reason": f"fragment:{frag_reason}",
                         "ungrounded": ["incomplete_fragment"],
                     })
                     continue
                 ok, rep = verify_summary_grounding(it, source_text)
                 if not ok:
+                    cat = "fabricated_fact" if field_name in ("konteks", "batasan") else "fabricated_ref"
                     stats["rejected"] += 1
                     stats["rejected_items"].append({
                         "field": field_name,
                         "item": it[:160],
-                        "reason": _format_ungrounded_reason(rep),
+                        "reason": f"{cat}:" + _format_ungrounded_reason(rep).removeprefix("ungrounded:"),
                         "ungrounded": rep,
                     })
                     continue
@@ -1114,6 +1204,14 @@ def validate_and_merge_slots(
                 dest.append(it)
                 existing.add(it.lower())
                 stats["accepted"] += 1
+            else:
+                stats["rejected"] += 1
+                stats["rejected_items"].append({
+                    "field": field_name,
+                    "item": it[:160],
+                    "reason": "duplicate",
+                    "ungrounded": [],
+                })
 
     return merged, stats
 
