@@ -1372,6 +1372,224 @@ def test_prompt_improve_mode_roundtrip_shaping_config_and_live_mitm_toggle(tmp_p
     assert "function setPromptImproveMode(" in html
 
 
+def test_mitm_prompt_improve_never_mutates_cached_prefix_on_tool_turn_or_mode_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import frostbyte.prompt_improve as pi
+    from frostbyte.generation_shaper import save_shaping_config
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
+    calls = {"n": 0}
+
+    def _fake_helper(*args, **kwargs):
+        calls["n"] += 1
+        return {
+            "text": json.dumps({
+                "tujuan": f"Perbaiki masalah cache ke-{calls['n']}",
+                "konteks": ["Auto-Compact V2 aktif di mitm_pipeline.py."],
+                "batasan": ["Jangan mengubah prefix ter-cache."],
+                "tugas": ["Inspeksi cache drop di debug.jsonl."],
+                "bukti_lulus": ["Cache >= 95%."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 100,
+            "output_tokens": 40,
+            "latency_ms": 80,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    mitm_dir = tmp_path / "mitm"
+    save_shaping_config(mitm_dir, {"prompt_improve_mode": "off"})
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+
+    # Turn 1 (mode=off): user_0 goes into cached prefix without supplement
+    c1 = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nAudit masalah cache dan boros token di frostbyte\n</USER_REQUEST>"}]},
+    ]
+    assert pipe._apply_prompt_improve_supplement(
+        c1,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_prefix_guard",),
+        fb_sid="sid_pg",
+    ) is False
+    assert len(c1[0]["parts"]) == 1
+
+    # Mode toggled to AUTO mid-session during a tool-response turn (after model turn).
+    # Step 2 MUST NOT walk back past model[1] and mutate historical user[0]!
+    save_shaping_config(mitm_dir, {"prompt_improve_mode": "auto"})
+    c2 = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nAudit masalah cache dan boros token di frostbyte\n</USER_REQUEST>"}]},
+        {"role": "model", "parts": [{"text": "Memeriksa log cache."}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]},
+    ]
+    assert pipe._apply_prompt_improve_supplement(
+        c2,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_prefix_guard",),
+        fb_sid="sid_pg",
+    ) is False
+    assert calls["n"] == 0
+    assert len(c2[0]["parts"]) == 1  # cached prefix user[0] untouched!
+
+    # Turn 3: brand-new second user prompt strictly AFTER model[3] -> append-only at tail
+    c3 = [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nAudit masalah cache dan boros token di frostbyte\n</USER_REQUEST>"}]},
+        {"role": "model", "parts": [{"text": "Memeriksa log cache."}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]},
+        {"role": "model", "parts": [{"text": "Selesai memeriksa."}]},
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nPerbaiki bug externalize dan cache drop di mitm_pipeline.py\n</USER_REQUEST>"}]},
+        {"role": "user", "parts": [{"text": "The following is a <SYSTEM_MESSAGE> hook note."}]},
+    ]
+    assert pipe._apply_prompt_improve_supplement(
+        c3,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        headers={"authorization": "Bearer dummy"},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s_prefix_guard",),
+        fb_sid="sid_pg",
+    ) is True
+    assert calls["n"] == 1
+    assert len(c3[0]["parts"]) == 1  # historical user[0] still untouched!
+    assert len(c3[4]["parts"]) == 2  # new tail user[4] received supplement
+    assert pi.PROMPT_IMPROVE_MARKER in c3[4]["parts"][1]["text"]
+    assert len(c3[5]["parts"]) == 1
+
+
+def test_mitm_two_sequential_improved_prompts_preserve_prefix_externalize_pin_and_ignore_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import frostbyte.prompt_improve as pi
+    from frostbyte.generation_shaper import save_shaping_config
+    from frostbyte.mitm_pipeline import MitmPipeline
+
+    monkeypatch.delenv("FROSTBYTE_PROMPT_IMPROVE", raising=False)
+    calls = {"n": 0}
+
+    def _fake_helper(*args, **kwargs):
+        calls["n"] += 1
+        return {
+            "text": json.dumps({
+                "tujuan": f"Perbaikan prompt ke-{calls['n']}",
+                "konteks": ["mitm_pipeline.py menjaga prefix cache."],
+                "batasan": ["Jangan memutasi pesan lama."],
+                "tugas": ["Verifikasi msg_hashes stabil."],
+                "bukti_lulus": ["Tidak ada msg[i]_changed."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 110,
+            "output_tokens": 45,
+            "latency_ms": 90,
+        }
+
+    monkeypatch.setattr(pi, "call_prompt_slot_fill_helper", _fake_helper)
+    mitm_dir = tmp_path / "mitm"
+    save_shaping_config(
+        mitm_dir,
+        {
+            "prompt_improve_mode": "auto",
+            "externalize_large_responses": True,
+            "externalize_min_bytes": 16384,
+            "externalize_preserve_latest": False,
+        },
+    )
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    pipe.auto_compact = False
+    pipe.drop_old_thoughts = False
+
+    big_tool_out = "A" * 20_000  # between 16384 and 32768
+
+    def _send_turn(contents: list[dict], label_step: str, pt: int, ct: int):
+        payload = {
+            "model": "gemini-4-neon-medium",
+            "project": "p1",
+            "request": {
+                "sessionId": "conv:two-prompt-cache-test",
+                "labels": {"step": label_step, "trace": f"t-{label_step}"},
+                "contents": contents,
+            },
+        }
+        req = asyncio.run(
+            pipe.process_request(
+                method="POST",
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent?alt=sse",
+                pretty_url="https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+                headers={"content-type": "application/json", "authorization": "Bearer dummy"},
+                raw_text=json.dumps(payload),
+            )
+        )
+        resp = pipe.process_response(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            status_code=200,
+            headers={"content-type": "application/json"},
+            raw_content=json.dumps(
+                {"response": {"usageMetadata": {"promptTokenCount": pt, "cachedContentTokenCount": ct}}}
+            ).encode("utf-8"),
+            metadata=req.metadata,
+        )
+        return req, resp
+
+    # Turn 1: Prompt 1 improved
+    u1 = {"role": "user", "parts": [{"text": "<USER_REQUEST>\nAudit masalah boros token pada mitm_pipeline.py sekarang\n</USER_REQUEST>"}]}
+    r1, _ = _send_turn([u1], "1", pt=20000, ct=15000)
+    h1 = r1.metadata["frostbyte_req"]["msg_hashes"]
+    assert calls["n"] == 1
+    assert "wrapper:labels" not in r1.metadata["frostbyte_req"]["req_meta_parts"]
+
+    # Turn 2: Tool response (20 KB) externalized at pinned 16384
+    m1 = {"role": "model", "parts": [{"text": "Memanggil tool baca log."}]}
+    u2_tool = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_tool_out}}}]}
+    r2, _ = _send_turn([u1, m1, u2_tool], "2", pt=24000, ct=20000)
+    h2 = r2.metadata["frostbyte_req"]["msg_hashes"]
+    assert h2[0] == h1[0]  # Prompt 1 + supplement byte-identical
+
+    # Turn 3: Prompt 2 improved in the SAME session + wrapper.labels changed
+    m2 = {"role": "model", "parts": [{"text": "Hasil audit siap."}]}
+    u3 = {"role": "user", "parts": [{"text": "<USER_REQUEST>\nTerapkan perbaikan cache dan externalize di mitm_pipeline.py\n</USER_REQUEST>"}]}
+    r3, _ = _send_turn([u1, m1, u2_tool, m2, u3], "3", pt=28000, ct=24000)
+    h3 = r3.metadata["frostbyte_req"]["msg_hashes"]
+    assert calls["n"] == 2
+    assert h3[:3] == h2[:3]  # ENTIRE cached prefix untouched after Prompt 2 improvement!
+
+    # Turn 4: Mid-session shaping_config.json raises externalize_min_bytes 16384 -> 32768!
+    # Per-session pinning MUST keep msg[2] externalized so msg[2] hash NEVER changes!
+    save_shaping_config(
+        mitm_dir,
+        {
+            "prompt_improve_mode": "auto",
+            "externalize_large_responses": True,
+            "externalize_min_bytes": 32768,
+            "externalize_preserve_latest": True,
+        },
+    )
+    m3 = {"role": "model", "parts": [{"text": "Menerapkan perbaikan."}]}
+    u4_tool = {"role": "user", "parts": [{"functionResponse": {"name": "edit_file", "response": {"output": "edited"}}}]}
+    r4, _ = _send_turn([u1, m1, u2_tool, m2, u3, m3, u4_tool], "4", pt=30000, ct=28000)
+    h4 = r4.metadata["frostbyte_req"]["msg_hashes"]
+    assert h4[:5] == h3[:5]  # msg[2] stayed externalized & msg[4] supplement stayed byte-identical!
+    assert "wrapper:labels" not in r4.metadata["frostbyte_req"]["req_meta_parts"]
+
+
+
 
 
 

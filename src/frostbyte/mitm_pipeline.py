@@ -463,13 +463,20 @@ class MitmPipeline:
             disabled = v.get("disabled_prompt_components")
             if not isinstance(disabled, list):
                 continue
-            out[k] = {
+            entry: dict[str, Any] = {
                 "disabled_prompt_components": [str(x) for x in disabled if isinstance(x, str)],
                 "minify_tool_schemas": bool(v.get("minify_tool_schemas", False)),
                 "compact_manifests": bool(v.get("compact_manifests", False)),
                 "tool_desc_max_chars": int(v.get("tool_desc_max_chars", 120)),
                 "relocate_dynamic_sys_tags": bool(v.get("relocate_dynamic_sys_tags", True)),
             }
+            if "externalize_large_responses" in v:
+                entry["externalize_large_responses"] = bool(v["externalize_large_responses"])
+            if "externalize_min_bytes" in v:
+                entry["externalize_min_bytes"] = max(4096, int(v["externalize_min_bytes"]))
+            if "externalize_preserve_latest" in v:
+                entry["externalize_preserve_latest"] = bool(v["externalize_preserve_latest"])
+            out[k] = entry
         return out
 
     def _save_strip_snapshots(self) -> None:
@@ -1208,13 +1215,21 @@ class MitmPipeline:
         if mode == "off":
             return reapplied_any
 
-        # Step 2: Find most recent real user prompt message (skip functionResponse-only turns
-        # and trailing hook-injected <SYSTEM_MESSAGE> user messages that follow <USER_REQUEST>).
+        # Step 2: Append-only at the uncached tail strictly AFTER the last model turn.
+        # Never walk backward into already-cached historical user messages (idx <= last_model_idx),
+        # even if mode changes mid-session or backoff expires on a tool-response turn.
+        last_model_idx = -1
+        for _idx, _m in enumerate(contents):
+            if isinstance(_m, dict) and str(_m.get("role") or "").strip().lower() == "model":
+                last_model_idx = _idx
+        tail_start = last_model_idx + 1
+
         target_msg: dict[str, Any] | None = None
         target_text = ""
         fallback_msg: dict[str, Any] | None = None
         fallback_text = ""
-        for msg in reversed(contents):
+        for _idx in range(len(contents) - 1, tail_start - 1, -1):
+            msg = contents[_idx]
             if not isinstance(msg, dict):
                 continue
             joined = _msg_user_text(msg)
@@ -2496,6 +2511,9 @@ class MitmPipeline:
         eff_compact_manifests = bool(self.compact_manifests)
         eff_td_max = int(self.tool_desc_max_chars)
         eff_reloc = bool(self.relocate_dynamic_sys_tags)
+        eff_ext_enabled = bool(self.externalize_large_responses)
+        eff_ext_min_bytes = int(self.externalize_min_bytes)
+        eff_ext_preserve_latest = bool(self.externalize_preserve_latest)
         if not is_helper and not is_checkpoint:
             raw_parts = hash_context_parts(wrapper)
             raw_catalog = inspect_prompt_components(wrapper, contents)
@@ -2506,6 +2524,9 @@ class MitmPipeline:
                 "compact_manifests": bool(self.compact_manifests),
                 "tool_desc_max_chars": int(self.tool_desc_max_chars),
                 "relocate_dynamic_sys_tags": bool(self.relocate_dynamic_sys_tags),
+                "externalize_large_responses": bool(self.externalize_large_responses),
+                "externalize_min_bytes": int(self.externalize_min_bytes),
+                "externalize_preserve_latest": bool(self.externalize_preserve_latest),
             }
             if self.defer_component_changes:
                 pinned_strip = self._session_strip_snapshots.get(td_pin_key)
@@ -2519,16 +2540,27 @@ class MitmPipeline:
                     }
                     self._session_strip_snapshots[td_pin_key] = pinned_strip
                     self._save_strip_snapshots()
-                elif pinned_strip != live_strip:
-                    self._debug_req(
-                        method, host, path,
-                        f"STRIP-DEFERRED session={td_pin_key[:24]} kept pinned prefix config to protect cache",
-                    )
+                else:
+                    _backfilled = False
+                    for _ek in ("externalize_large_responses", "externalize_min_bytes", "externalize_preserve_latest"):
+                        if _ek not in pinned_strip:
+                            pinned_strip[_ek] = live_strip[_ek]
+                            _backfilled = True
+                    if _backfilled:
+                        self._save_strip_snapshots()
+                    if pinned_strip != live_strip:
+                        self._debug_req(
+                            method, host, path,
+                            f"STRIP-DEFERRED session={td_pin_key[:24]} kept pinned prefix config to protect cache",
+                        )
                 eff_disabled = list(pinned_strip["disabled_prompt_components"])
                 eff_minify = bool(pinned_strip["minify_tool_schemas"])
                 eff_compact_manifests = bool(pinned_strip["compact_manifests"])
                 eff_td_max = int(pinned_strip["tool_desc_max_chars"])
                 eff_reloc = bool(pinned_strip["relocate_dynamic_sys_tags"])
+                eff_ext_enabled = bool(pinned_strip["externalize_large_responses"])
+                eff_ext_min_bytes = int(pinned_strip["externalize_min_bytes"])
+                eff_ext_preserve_latest = bool(pinned_strip["externalize_preserve_latest"])
             else:
                 next_snap = {
                     **live_strip,
@@ -3376,13 +3408,13 @@ class MitmPipeline:
                         f"stub_idx={_estub_disp} reapply={not expiry_committed_new}",
                     )
             ext_res: dict[str, Any] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
-            if self.externalize_large_responses:
+            if eff_ext_enabled:
                 _ext_pinned = self._externalize_preserved_raw_indices.get(session_key) if session_key is not None else None
                 ext_res = externalize_large_function_responses(
                     contents,
                     self._get_context_store(),
-                    min_bytes=self.externalize_min_bytes,
-                    preserve_latest=self.externalize_preserve_latest and codex_meta is None,
+                    min_bytes=eff_ext_min_bytes,
+                    preserve_latest=eff_ext_preserve_latest and codex_meta is None,
                     skip_msg_indices=_ext_pinned,
                 )
                 if session_key is not None and ext_res.get("raw_preserved_indices"):
@@ -3854,7 +3886,7 @@ class MitmPipeline:
                     msg_thought_hashes.append("")
 
         _env_skip_body = {"request", "requestId", "contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
-        _env_skip_wrap = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
+        _env_skip_wrap = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels"}
         _meta_cache_body_keys = ("model", "project")
         _meta_cache_wrapper_keys = ("model", "cachedContent")
 
