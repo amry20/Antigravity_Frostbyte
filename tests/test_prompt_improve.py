@@ -1140,6 +1140,52 @@ def test_ui_composer_prompt_remains_domain_focused_alongside_audit_upgrade() -> 
     assert res.missing_negations == []
 
 
+def test_open_audit_non_token_domains_mcp_sandbox_and_safe_mode() -> None:
+    from frostbyte.prompt_improve import (
+        _detect_open_audit_domain,
+        _select_relevant_files,
+        build_prompt_improve_slot_prompt,
+        collect_prompt_evidence,
+    )
+
+    ev = collect_prompt_evidence(REPO_ROOT)
+
+    # 1. MCP / sandbox reliability audit
+    mcp_prompt = "[DRY RUN] Audit keandalan MCP dan sandbox frostbyte, cek apakah masih ada celah timeout atau hang"
+    assert _detect_open_audit_domain(mcp_prompt) == "mcp_sandbox"
+    res_mcp = improve_prompt(mcp_prompt, cwd=REPO_ROOT, use_helper=False)
+    assert res_mcp.status == "improved"
+    mcp_tasks = "\n".join(res_mcp.slots["tugas"]).lower()
+    assert "_kill_process_tree" in mcp_tasks
+    assert "json-rpc" in mcp_tasks
+    assert "context.db" in mcp_tasks
+    assert "usage.jsonl" not in mcp_tasks
+    mcp_rel = _select_relevant_files(mcp_prompt, ev, limit=8)
+    assert "src/frostbyte/mcp_server.py" in mcp_rel
+    assert "src/frostbyte/sandbox.py" in mcp_rel
+    assert "mcp_server.py" in build_prompt_improve_slot_prompt(mcp_prompt, ev)
+
+    # 2. safe_mode security audit (even when mentioning token/secret leakage)
+    safe_prompt = "[DRY RUN] Cek apakah masih ada celah keamanan safe_mode atau kebocoran token/secret di frostbyte"
+    assert _detect_open_audit_domain(safe_prompt) == "safe_mode_security"
+    res_safe = improve_prompt(safe_prompt, cwd=REPO_ROOT, use_helper=False)
+    assert res_safe.status == "improved"
+    safe_tasks = "\n".join(res_safe.slots["tugas"]).lower()
+    assert "detect_safe_mode" in safe_tasks
+    assert "safe_mode:*" in safe_tasks
+    assert "_strip_env_vars" in safe_tasks
+    assert "denominator" not in safe_tasks
+    safe_rel = _select_relevant_files(safe_prompt, ev, limit=8)
+    assert "src/frostbyte/safe_mode.py" in safe_rel
+    assert "src/frostbyte/condenser.py" in safe_rel
+    assert "safe_mode.py" in build_prompt_improve_slot_prompt(safe_prompt, ev)
+
+    # 3. Negated topic must NOT trigger non-token audit domain
+    neg_prompt = "[DRY RUN] Cek apakah masih ada celah pemborosan token, jangan sentuh safe_mode atau sandbox"
+    assert _detect_open_audit_domain(neg_prompt) == "token_confusion"
+
+
+
 
 
 

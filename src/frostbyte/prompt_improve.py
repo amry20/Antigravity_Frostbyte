@@ -77,6 +77,11 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "kebingungan": ("kebingungan", "bingung", "hook", "advisory", "konflik", "instruksi", "konteks", "basi", "epoch"),
     "bingung": ("bingung", "kebingungan", "hook", "advisory", "konflik", "instruksi", "konteks", "basi"),
     "hook": ("hook", "preinvocation", "pretooluse", "postinvocation", "advisory", "injeksi", "instruksi"),
+    "mcp": ("mcp", "sandbox", "context_store", "composite_tools", "fts5", "timeout", "stdio", "json-rpc"),
+    "sandbox": ("sandbox", "mcp", "execute_code", "execute_batch", "timeout", "taskkill", "env", "context_store"),
+    "safe_mode": ("safe_mode", "safe", "secret", "credential", "kredensial", "pem", "redaction", "keamanan", "security", "condenser"),
+    "keamanan": ("keamanan", "security", "safe_mode", "secret", "kredensial", "credential", "pem", "bypass", "env"),
+    "security": ("security", "keamanan", "safe_mode", "secret", "credential", "pem", "bypass", "env"),
 }
 
 _AUDIT_INTENT_RE = re.compile(
@@ -85,6 +90,18 @@ _AUDIT_INTENT_RE = re.compile(
 )
 _AUDIT_TOKEN_OR_CONFUSION_RE = re.compile(
     r"\b(pemborosan|boros|token|uncached|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook|overhead)\b",
+    re.IGNORECASE,
+)
+_AUDIT_TOKEN_STRONG_RE = re.compile(
+    r"\b(pemborosan|boros|uncached|cache\s+drop|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook)\b",
+    re.IGNORECASE,
+)
+_AUDIT_MCP_SANDBOX_RE = re.compile(
+    r"\b(mcp|sandbox|fb_execute|fb_batch|context_store|fts5|json-rpc|stdio|keandalan\s+mcp|keandalan\s+sandbox|process\s+tree)\b",
+    re.IGNORECASE,
+)
+_AUDIT_SAFE_MODE_RE = re.compile(
+    r"\b(safe[_\s-]?mode|keamanan|security|kredensial|credential|secret|pem|kebocoran\s+rahasia|redaction|bypass\s+safe)\b",
     re.IGNORECASE,
 )
 
@@ -597,10 +614,23 @@ def _score_text_relevance(text: str, keywords: set[str]) -> int:
     return score
 
 
+def _detect_open_audit_domain(goal: str) -> str:
+    """Classify open-ended audit prompts into a concrete domain or return ''."""
+    pos = _strip_negated_clauses(goal)
+    if not _AUDIT_INTENT_RE.search(pos):
+        return ""
+    if _AUDIT_SAFE_MODE_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
+        return "safe_mode_security"
+    if _AUDIT_MCP_SANDBOX_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
+        return "mcp_sandbox"
+    if _AUDIT_TOKEN_OR_CONFUSION_RE.search(pos):
+        return "token_confusion"
+    return ""
+
+
 def _is_token_or_confusion_audit(goal: str) -> bool:
     """Detect open-ended audit prompts investigating token waste and/or AI confusion."""
-    pos = _strip_negated_clauses(goal)
-    return bool(_AUDIT_INTENT_RE.search(pos) and _AUDIT_TOKEN_OR_CONFUSION_RE.search(pos))
+    return _detect_open_audit_domain(goal) == "token_confusion"
 
 
 def _select_relevant_files(goal: str, evidence: PromptEvidence, *, limit: int = 12) -> list[str]:
@@ -609,16 +639,33 @@ def _select_relevant_files(goal: str, evidence: PromptEvidence, *, limit: int = 
         return []
     out: list[str] = []
     seen: set[str] = set()
-    if _is_token_or_confusion_audit(goal):
+    audit_domain = _detect_open_audit_domain(goal)
+    if audit_domain:
         known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
-        for core in (
-            "src/frostbyte/mitm_pipeline.py",
-            "src/frostbyte/mitm_summarizer.py",
-            "src/frostbyte/hook.py",
-            "src/frostbyte/prompt_improve.py",
-            "src/frostbyte/context_store.py",
-            "src/frostbyte/token_audit.py",
-        ):
+        domain_core_files: dict[str, tuple[str, ...]] = {
+            "token_confusion": (
+                "src/frostbyte/mitm_pipeline.py",
+                "src/frostbyte/mitm_summarizer.py",
+                "src/frostbyte/hook.py",
+                "src/frostbyte/prompt_improve.py",
+                "src/frostbyte/context_store.py",
+                "src/frostbyte/token_audit.py",
+            ),
+            "mcp_sandbox": (
+                "src/frostbyte/mcp_server.py",
+                "src/frostbyte/sandbox.py",
+                "src/frostbyte/context_store.py",
+                "src/frostbyte/composite_tools.py",
+            ),
+            "safe_mode_security": (
+                "src/frostbyte/safe_mode.py",
+                "src/frostbyte/condenser.py",
+                "src/frostbyte/llm_condenser.py",
+                "src/frostbyte/sandbox.py",
+                "src/frostbyte/prompt_improve.py",
+            ),
+        }
+        for core in domain_core_files.get(audit_domain, ()):
             actual = known_lookup.get(core)
             if actual and actual not in seen:
                 seen.add(actual)
@@ -1090,7 +1137,8 @@ def _build_specific_tasks(
         if len(matched_paths) >= 4:
             break
 
-    if _is_token_or_confusion_audit(clean_goal):
+    audit_domain = _detect_open_audit_domain(clean_goal)
+    if audit_domain == "token_confusion":
         known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
         hook_file = known_lookup.get("src/frostbyte/hook.py", "")
         ctx_files = [
@@ -1110,6 +1158,48 @@ def _build_specific_tasks(
             "Ukur dampak pemborosan terhadap denominator panggilan normal di `usage.jsonl`: bandingkan jumlah event drop, overhead helper, dan total token uncached terhadap total panggilan normal agar skala pemborosan terukur secara proporsional.",
             f"Audit injeksi hook per turn{hook_ref} (`PreInvocation`/`PreToolUse`/`PostInvocation`): ukur ukuran teks yang disuntikkan per turn dan pastikan tidak ada advisory/banner yang menimbulkan konflik instruksi terhadap `[DRY RUN]` atau format laporan pengguna.",
             f"Periksa potensi konteks basi dan kebocoran memori{ctx_ref}: pastikan fakta/risiko lintas-sesi basi, fakta tidak relevan, atau pruning yang memutasi prefix tidak lagi lolos dan membingungkan model utama.",
+        ]
+
+    if audit_domain == "mcp_sandbox":
+        known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
+        sandbox_file = known_lookup.get("src/frostbyte/sandbox.py", "")
+        mcp_files = [
+            known_lookup[p]
+            for p in ("src/frostbyte/mcp_server.py", "src/frostbyte/composite_tools.py")
+            if p in known_lookup
+        ]
+        store_file = known_lookup.get("src/frostbyte/context_store.py", "")
+        sb_ref = f" di `{sandbox_file}`" if sandbox_file else ""
+        mcp_ref = f" di {', '.join(f'`{p}`' for p in mcp_files)}" if mcp_files else ""
+        store_ref = f" di `{store_file}`" if store_file else ""
+        return [
+            f"Periksa penanganan timeout, terminasi process tree (`_kill_process_tree`), dan sanitasi environment (`_STRIP_ENV_VARS`){sb_ref} untuk memastikan tidak ada proses yatim/hang atau kebocoran variabel rahasia saat `fb_execute`/`fb_batch` gagal.",
+            f"Audit jalur protokol stdio JSON-RPC 2.0 dan batas ukuran payload (`cap_utf8_bytes`){mcp_ref}: pastikan input malformed, error alat, atau output besar tidak menjatuhkan server MCP maupun melampaui batas inline.",
+            f"Verifikasi indeksasi SQLite FTS5 dan pembersihan arsip{store_ref} (`context.db`): uji apakah akses konkuren, karakter khusus query BM25, atau pertumbuhan arsip menimbulkan lock/korupsi atau memperlambat pencarian.",
+            "Jalankan suite test MCP/sandbox terkait dan rangkum setiap celah keandalan nyata beserta bukti output perintah atau baris kode.",
+        ]
+
+    if audit_domain == "safe_mode_security":
+        known_lookup = {fp.replace("\\", "/").lower(): fp for fp in evidence.known_files}
+        safe_file = known_lookup.get("src/frostbyte/safe_mode.py", "")
+        cond_files = [
+            known_lookup[p]
+            for p in ("src/frostbyte/condenser.py", "src/frostbyte/llm_condenser.py")
+            if p in known_lookup
+        ]
+        guard_files = [
+            known_lookup[p]
+            for p in ("src/frostbyte/prompt_improve.py", "src/frostbyte/sandbox.py")
+            if p in known_lookup
+        ]
+        safe_ref = f" di `{safe_file}`" if safe_file else ""
+        cond_ref = f" di {', '.join(f'`{p}`' for p in cond_files)}" if cond_files else ""
+        guard_ref = f" di {', '.join(f'`{p}`' for p in guard_files)}" if guard_files else ""
+        return [
+            f"Audit pola deteksi kredensial, blok PEM, stack trace, dan SQL DDL{safe_ref} (`detect_safe_mode`): uji celah false-negative (format token/secret/header autentikasi yang lolos) maupun false-positive pada placeholder.",
+            f"Periksa jalur bypass dan plafon ukuran{cond_ref}: pastikan output berstatus `safe_mode:*` tidak pernah dikirim ke helper LLM maupun dipangkas sehingga menyembunyikan sinyal error kritis.",
+            f"Verifikasi proteksi kredensial{guard_ref} (`_STRIP_ENV_VARS`, `prompt_improve_log.jsonl`): pastikan prompt berisi secret tidak diperkaya/dicatat mentah dan subproses sandbox tidak mewarisi API key atau token.",
+            "Kumpulkan bukti konkret (baris kode, kasus uji positif/negatif, dan hasil pytest) untuk setiap celah keamanan sebelum mengusulkan perbaikan.",
         ]
 
     if "cache" in kws:
@@ -1201,15 +1291,26 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         ev_blocks.append(f"REPO_MAP:\n{evidence.repo_map[:500]}")
     ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
 
-    is_audit = _is_token_or_confusion_audit(original)
-    tugas_rule = (
-        "- `tugas`: usulkan rencana audit spesifik yang menyebut sumber bukti nyata (log `usage.jsonl`/`debug.jsonl`, label cache drop & harga token uncached-nya, denominator panggilan normal, injeksi hook per turn, konflik instruksi, dan konteks basi) beserta pertanyaan yang menentukan — jangan tulis langkah generik seperti 'periksa modul X'. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
-        if is_audit
-        else "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES bila relevan (jangan menambah ruang lingkup di luar prompt).\n"
-    )
+    audit_domain = _detect_open_audit_domain(original)
+    if audit_domain == "token_confusion":
+        tugas_rule = (
+            "- `tugas`: usulkan rencana audit spesifik yang menyebut sumber bukti nyata (log `usage.jsonl`/`debug.jsonl`, label cache drop & harga token uncached-nya, denominator panggilan normal, injeksi hook per turn, konflik instruksi, dan konteks basi) beserta pertanyaan yang menentukan — jangan tulis langkah generik seperti 'periksa modul X'. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+        )
+    elif audit_domain == "mcp_sandbox":
+        tugas_rule = (
+            "- `tugas`: usulkan rencana audit keandalan MCP/sandbox spesifik yang menyebut sumber bukti nyata (timeout & terminasi process tree di `sandbox.py`, protokol stdio JSON-RPC & batas payload di `mcp_server.py`/`composite_tools.py`, serta lock/query FTS5 `context.db` di `context_store.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+        )
+    elif audit_domain == "safe_mode_security":
+        tugas_rule = (
+            "- `tugas`: usulkan rencana audit keamanan `safe_mode` spesifik yang menyebut sumber bukti nyata (pola deteksi kredensial/PEM/stack trace di `safe_mode.py`, jalur bypass helper LLM di `condenser.py`/`llm_condenser.py`, dan sanitasi env/log di `sandbox.py`/`prompt_improve.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+        )
+    else:
+        tugas_rule = (
+            "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES bila relevan (jangan menambah ruang lingkup di luar prompt).\n"
+        )
     konteks_rule = (
         "- `konteks`: hanya fakta dari EVIDENCE yang langsung menyentuh ruang lingkup audit ini; buang riwayat fitur lain dan jangan mengulang fakta deterministik yang sudah sama.\n"
-        if is_audit
+        if audit_domain
         else "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
     )
 
@@ -1370,10 +1471,19 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
         "Semua larangan, angka, dan path dari prompt asli tetap utuh.",
         "Fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
     ]
-    if _is_token_or_confusion_audit(clean_goal):
+    audit_domain = _detect_open_audit_domain(clean_goal)
+    if audit_domain == "token_confusion":
         bukti_lulus.extend([
             "Setiap temuan pemborosan token menyertakan angka nyata dari `usage.jsonl`/`debug.jsonl` (label drop, token uncached, dan denominator panggilan normal).",
             "Setiap potensi kebingungan AI menyertakan bukti injeksi hook per turn, konflik instruksi, atau konteks basi dari kode/log nyata.",
+        ])
+    elif audit_domain == "mcp_sandbox":
+        bukti_lulus.extend([
+            "Setiap temuan keandalan MCP/sandbox menyertakan skenario reproduksi atau bukti kode/test nyata (timeout, process tree, JSON-RPC, atau FTS5 `context.db`).",
+        ])
+    elif audit_domain == "safe_mode_security":
+        bukti_lulus.extend([
+            "Setiap temuan keamanan `safe_mode` menyertakan kasus uji false-negative/false-positive atau jalur kebocoran nyata tanpa mencetak nilai kredensial asli.",
         ])
     return {
         "tujuan": clean_goal,
