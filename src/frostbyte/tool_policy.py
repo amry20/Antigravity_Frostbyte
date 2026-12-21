@@ -126,7 +126,7 @@ CONTENT_READ_TOOLS = frozenset(
 )
 
 _CURATED_FROSTBYTE_CMD_RE = re.compile(
-    r"""^\s*(?:&\s*)?(?:["']?(?:[^"'\s]*[/\\])?frostbyte(?:\.exe)?["']?|(?:["']?(?:[^"'\s]*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?["']?(?:\s+-\d+(?:\.\d+)?)?\s+-m\s+frostbyte))\s+(?:read|map|refs|bypass)\b""",
+    r"""^\s*(?:&\s*)?(?:["']?(?:[^"'\s]*[/\\])?frostbyte(?:\.exe)?["']?|(?:["']?(?:[^"'\s]*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?["']?(?:\s+-\d+(?:\.\d+)?)?\s+-m\s+frostbyte(?:\.cli)?))\s+(?:read|map|refs|bypass)\b""",
     re.IGNORECASE,
 )
 

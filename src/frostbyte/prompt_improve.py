@@ -211,6 +211,46 @@ _PURE_QUESTION_START_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SYNTHETIC_HARNESS_RE = re.compile(
+    r"^\s*Error:\s+A response attempt was discarded\b.*\bRetries remaining:\s*\d+\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_IDIOMATIC_BIKIN_STATE_RE = re.compile(
+    r"\bbikin\s+(?:halu|halusinasi|bingung|lambat|lemot|boros|bengkak|berat|rusak|error|masalah|kacau|pusing|ribet|susah|ngawur|melenceng)\b",
+    re.IGNORECASE,
+)
+
+_CONVERSATIONAL_QUESTION_RE = re.compile(
+    r"\b(?:apakah|kenapa|mengapa|gimana|bagaimana|apa\s+itu|"
+    r"(?:enak|bagus|aman|cocok|layak|worth|stabil)\s+(?:gak|nggak|tidak|ga|kah))\b",
+    re.IGNORECASE,
+)
+
+_EXPLORATION_INTENT_RE = re.compile(
+    r"\b(?:pelajari|mempelajari|pahami|memahami|kenali|eksplorasi|overview|"
+    r"jelaskan\s+(?:struktur|arsitektur|isi|project|proyek|repo|codebase))\b",
+    re.IGNORECASE,
+)
+
+_EXPLORATION_EXCLUDE_VERB_RE = re.compile(
+    r"\b(?:fix|perbaiki|benerin|ubah|ganti|tambah|tambahkan|hapus|audit|refactor|implement|"
+    r"update|rapikan|buat|buatkan|bikin|tulis|commit|pasang|install|debug|optimasi|migrasi|sinkron)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_exploration_only_prompt(text: str) -> bool:
+    """Return True for short read-only orientation/onboarding prompts (e.g. 'Pelajari project ini')."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean or len(clean.split()) > 14:
+        return False
+    if not _EXPLORATION_INTENT_RE.search(clean):
+        return False
+    if _EXPLORATION_EXCLUDE_VERB_RE.search(clean):
+        return False
+    return True
+
 _TYPO_NEAR_NEGATION_RE = re.compile(
     r"\b(jgn|jngan|jangn|tdk|tida|tidk|jngn|dlarang|dilrang|tnpa|tampa|bkna|hindri)\b",
     re.IGNORECASE,
@@ -219,7 +259,6 @@ _TYPO_NEAR_NEGATION_RE = re.compile(
 _LIGHT_TYPO_MAP: dict[str, str] = {
     "prbaiki": "perbaiki",
     "perbaki": "perbaiki",
-    "bikin": "buat",
     "tmbah": "tambah",
     "tmbahkan": "tambahkan",
     "cekkan": "cek",
@@ -312,13 +351,17 @@ def classify_prompt(prompt: str) -> PromptClassification:
         return PromptClassification("skip_short_continuation", "empty_prompt")
 
     upper_clean = clean.upper()
-    if upper_clean.startswith("<CONTEXT_SUMMARY>") or (
-        "<USER_REQUEST>" not in upper_clean
-        and (
-            "<CONTEXT_SUMMARY>" in upper_clean
-            or upper_clean.startswith("<SYSTEM_MESSAGE>")
-            or upper_clean.startswith("[FROSTBYTE_EPOCH_MEMORY")
-            or upper_clean.startswith("[FROSTBYTE_PROMPT_IMPROVE]")
+    if (
+        _SYNTHETIC_HARNESS_RE.search(clean)
+        or upper_clean.startswith("<CONTEXT_SUMMARY>")
+        or (
+            "<USER_REQUEST>" not in upper_clean
+            and (
+                "<CONTEXT_SUMMARY>" in upper_clean
+                or upper_clean.startswith("<SYSTEM_MESSAGE>")
+                or upper_clean.startswith("[FROSTBYTE_EPOCH_MEMORY")
+                or upper_clean.startswith("[FROSTBYTE_PROMPT_IMPROVE]")
+            )
         )
     ):
         return PromptClassification("skip_short_continuation", "synthetic_context_message")
@@ -345,13 +388,14 @@ def classify_prompt(prompt: str) -> PromptClassification:
     if _SHORT_CONTINUATION_RE.match(clean) or _CONTINUATION_PHRASE_RE.match(clean):
         return PromptClassification("skip_short_continuation", "short_continuation")
 
-    norm_for_action = _normalize_light_typos(clean)
-    has_action = bool(_ACTION_VERB_RE.search(clean) or _ACTION_VERB_RE.search(norm_for_action))
+    action_probe = _IDIOMATIC_BIKIN_STATE_RE.sub(" ", clean)
+    norm_for_action = _normalize_light_typos(action_probe)
+    has_action = bool(_ACTION_VERB_RE.search(action_probe) or _ACTION_VERB_RE.search(norm_for_action))
     if _STATUS_QUESTION_RE.match(clean) and not has_action:
         return PromptClassification("skip_pure_question", "pure_question")
 
     if clean.endswith("?") and not re.search(r"\b(tolong|silakan|langsung|gas|kerjakan)\b", clean, re.IGNORECASE):
-        if _PURE_QUESTION_START_RE.search(clean) or not has_action:
+        if _PURE_QUESTION_START_RE.search(clean) or _CONVERSATIONAL_QUESTION_RE.search(clean) or not has_action:
             return PromptClassification("skip_pure_question", "pure_question")
 
     if _PURE_QUESTION_START_RE.search(clean) and not has_action and len(clean.split()) <= 16:
@@ -1461,6 +1505,13 @@ def _build_specific_tasks(
             f"Perbaiki akar masalah untuk: {clean_goal} dan tambahkan test regresi untuk kode error tersebut.",
         ]
 
+    if _is_exploration_only_prompt(clean_goal):
+        return [
+            "Tinjau struktur direktori tingkat atas, manifest/konfigurasi build, dan dokumen utama yang ada di workspace.",
+            "Petakan modul/komponen inti beserta titik masuk (entry points) dan alur utamanya berdasarkan file nyata.",
+            "Sajikan ringkasan pemahaman yang proporsional sesuai fokus prompt asli tanpa mengubah kode atau mengasumsikan isi file yang belum dibaca.",
+        ]
+
     if matched_paths:
         files_str = ", ".join(matched_paths[:3])
         return [
@@ -1575,22 +1626,42 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         ev_blocks.append(f"REPO_MAP:\n{evidence.repo_map[:500]}")
     ev_text = "\n\n".join(ev_blocks) if ev_blocks else "(kosong)"
 
+    is_explore_only = _is_exploration_only_prompt(original)
     audit_domain = _detect_open_audit_domain(original)
-    if audit_domain == "token_confusion":
+    if is_explore_only:
+        tugas_rule = (
+            "- `tugas`: usulkan 2-3 butir checklist orientasi/pemetaan proyek yang ringkas, luwes, dan non-kaku (mis. struktur direktori, manifest/konfigurasi build, modul inti & entry point) sebagai panduan opsional; JANGAN memaksakan siklus edit/bugfix atau menjalankan test suite penuh bila tidak diminta.\n"
+        )
+        bukti_rule = (
+            "- `bukti_lulus`: cukup 1 kriteria ringkas bahwa ringkasan merujuk file/modul nyata di workspace; DILARANG mengarang target kuota kaku seperti 'kelengkapan seratus persen' / '100%' atau mewajibkan eksekusi test yang tidak diminta.\n"
+        )
+    elif audit_domain == "token_confusion":
         tugas_rule = (
             "- `tugas`: usulkan rencana audit token & mutu yang spesifik dan berurutan per tahap (1. bukti log `usage.jsonl`/`debug.jsonl`: label cache drop & harga token uncached; 2. rasio terhadap denominator panggilan normal; 3. audit injeksi hook per turn, `shaping_config.json`, konflik instruksi, & konteks basi; 4. evaluasi kriteria kualitas output terukur & perbaikan minimal) — jangan tulis langkah generik 2 file. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
+        )
+        bukti_rule = (
+            "- `bukti_lulus`: kriteria lulus TERUKUR dengan ambang/perbandingan angka sebelum vs sesudah (mis. cache hit rate %, token uncached per label drop vs denominator, ukuran injeksi hook, rasio retry/error, hasil `pytest`); DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi' atau 'lebih berkualitas'.\n"
         )
     elif audit_domain == "mcp_sandbox":
         tugas_rule = (
             "- `tugas`: usulkan rencana audit keandalan MCP/sandbox spesifik berurutan per tahap yang menyebut sumber bukti nyata (timeout & terminasi process tree di `sandbox.py`, protokol stdio JSON-RPC & batas payload di `mcp_server.py`/`composite_tools.py`, serta lock/query FTS5 `context.db` di `context_store.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
+        bukti_rule = (
+            "- `bukti_lulus`: kriteria lulus TERUKUR dengan skenario reproduksi atau bukti kode/test nyata; DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi' atau 'lebih berkualitas'.\n"
+        )
     elif audit_domain == "safe_mode_security":
         tugas_rule = (
             "- `tugas`: usulkan rencana audit keamanan `safe_mode` spesifik berurutan per tahap yang menyebut sumber bukti nyata (pola deteksi kredensial/PEM/stack trace di `safe_mode.py`, jalur bypass helper LLM di `condenser.py`/`llm_condenser.py`, dan sanitasi env/log di `sandbox.py`/`prompt_improve.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
+        bukti_rule = (
+            "- `bukti_lulus`: kriteria lulus TERUKUR dengan kasus uji positif/negatif atau hasil `pytest`; DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi' atau 'lebih berkualitas'.\n"
+        )
     else:
         tugas_rule = (
             "- `tugas`: usulkan rencana kerja spesifik dan urutan tahap (inspeksi bukti -> akar masalah -> implementasi minimal -> verifikasi) sebagai titik awal non-eksklusif; merujuk file nyata di RELEVANT_FILES bila relevan, tetapi JANGAN mempersempit tugas seluruh proyek menjadi hanya 2-3 file. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
+        )
+        bukti_rule = (
+            "- `bukti_lulus`: kriteria lulus konkret & dapat diverifikasi dari output perintah/test/file nyata; DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi', 'lebih berkualitas', atau mengarang target kuota semu seperti 'kelengkapan seratus persen'.\n"
         )
     konteks_rule = (
         "- `konteks`: HANYA tambahan fakta baru dari EVIDENCE yang langsung menyentuh tugas ini; kosongkan `[]` jika fakta relevan sudah tercakup di RELEVANT_MEMORY_AND_EPOCH_FACTS (hindari duplikasi/parafrase dan buang riwayat fitur lain).\n"
@@ -1608,7 +1679,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         "- `batasan`: larangan pengguna dan guardrail repo yang relevan (kosongkan jika tidak ada tambahan baru).\n"
         f"{tugas_rule}"
         "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
-        "- `bukti_lulus`: kriteria lulus TERUKUR dengan ambang/perbandingan angka sebelum vs sesudah (mis. cache hit rate %, token uncached per label drop vs denominator, ukuran injeksi hook, rasio retry/error, hasil `pytest`); DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi' atau 'lebih berkualitas'.\n"
+        f"{bukti_rule}"
         "- `keraguan_typo`: HANYA typo ambigu pada path file, angka, atau kata larangan; JANGAN melaporkan typo ejaan bahasa sehari-hari yang maksudnya sudah jelas (mis. kebcoran/karean).\n"
         "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"
         f"PROMPT:\n{original}\n\n"
@@ -1846,6 +1917,11 @@ _VAGUE_BUKTI_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_ARTIFICIAL_QUOTA_BUKTI_RE = re.compile(
+    r"\b(?:(?:tingkat\s+)?(?:kelengkapan|cakupan)\s+seratus\s+persen|"
+    r"seratus\s+persen\s+(?:lengkap|utuh|tercakup))\b",
+    re.IGNORECASE,
+)
 _MEASURABLE_BUKTI_RE = re.compile(
     r"(\d+|%|sebelum\s+vs\s+sesudah|sebelum\s+dan\s+sesudah|before\s+vs\s+after|"
     r"usage\.jsonl|debug\.jsonl|pytest|denominator|hit\s+rate|token\s+uncached|"
@@ -1944,10 +2020,12 @@ def validate_and_merge_slots(
                         "ungrounded": rep,
                     })
                     continue
-                if (
-                    field_name == "bukti_lulus"
-                    and _VAGUE_BUKTI_RE.search(it)
-                    and not _MEASURABLE_BUKTI_RE.search(it)
+                if field_name == "bukti_lulus" and (
+                    (_VAGUE_BUKTI_RE.search(it) and not _MEASURABLE_BUKTI_RE.search(it))
+                    or (
+                        _ARTIFICIAL_QUOTA_BUKTI_RE.search(it)
+                        and "seratus" not in original.lower()
+                    )
                 ):
                     stats["rejected"] += 1
                     stats["rejected_items"].append({
@@ -2039,10 +2117,12 @@ def render_improved_prompt(
         if tujuan and tujuan.lower() != original.strip().lower():
             lines.extend(["", f"TUJUAN: {tujuan}"])
 
+        is_explore_only = _is_exploration_only_prompt(original)
         konteks = [
             str(x).strip()
             for x in (slots.get("konteks") or [])
-            if str(x).strip() and not str(x).strip().startswith(("Git: ", "Commit terakhir: "))
+            if str(x).strip()
+            and not str(x).strip().startswith(("Git: ", "Commit terakhir: ", "MEMORY.md: tidak ditemukan"))
         ]
         if konteks:
             lines.extend(["", f"KONTEKS RINGKAS (mode={evidence.mode}):"])
@@ -2067,20 +2147,30 @@ def render_improved_prompt(
 
         tugas = [str(x).strip() for x in (slots.get("tugas") or []) if str(x).strip()]
         if tugas:
-            lines.extend(["", "TITIK AWAL (non-eksklusif — perluas sesuai prompt asli):"])
+            tugas_hdr = (
+                "TITIK AWAL (checklist opsional, non-eksklusif — ikuti prompt asli):"
+                if is_explore_only
+                else "TITIK AWAL (non-eksklusif — perluas sesuai prompt asli):"
+            )
+            lines.extend(["", tugas_hdr])
             for idx, x in enumerate(tugas[:3], start=1):
                 lines.append(f"{idx}. {_trim_at_boundary(x, 200)}")
 
-        # Include 1 concise measurable pass criterion in compact mode when budget allows (< 1380 chars)
+        # Include 1 concise measurable pass criterion in compact mode when budget allows (< 1380 chars),
+        # except for short read-only exploration prompts where rigid pass quotas feel over-structured.
         _generic_bukti = {
             "semua larangan, angka, dan path dari prompt asli tetap utuh.",
             "fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
         }
-        bukti = [
-            str(x).strip()
-            for x in (slots.get("bukti_lulus") or [])
-            if str(x).strip() and str(x).strip().lower() not in _generic_bukti
-        ]
+        bukti = (
+            []
+            if is_explore_only
+            else [
+                str(x).strip()
+                for x in (slots.get("bukti_lulus") or [])
+                if str(x).strip() and str(x).strip().lower() not in _generic_bukti
+            ]
+        )
         if bukti:
             candidate_bukti = f"- {_trim_at_boundary(bukti[0], 190)}"
             if len("\n".join(lines)) + len(candidate_bukti) + 16 < 1380:

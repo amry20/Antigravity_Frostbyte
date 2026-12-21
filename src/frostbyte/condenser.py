@@ -30,6 +30,9 @@ _SIGNAL_RE = re.compile(
     r"exit\s+(?:code|status)\s*:?\s*-?\d+|exited\s+with(?:\s+code)?\s+-?\d+|"
     r"command\s+failed|segmentation\s+fault|core\s+dumped)\b"
     r"|^\s*(?:E\s+|!+\s|FAIL\b|ERROR\b|FATAL\b|WARN(?:ING)?\b|Caused by:|File \"[^\"]+\", line \d+)"
+    r"|^(?:diff --git\s+\S+\s+\S+|---\s+(?:a/\S+|\S+\t)|\+\+\+\s+(?:b/\S+|\S+\t)|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@)"
+    r"|(?:\(\d+(?:,\d+)?\)|:\d+(?::\d+)?)\s*:\s*(?:fatal\s+)?(?:error|warning)\b"
+    r"|^\s*-->\s+\S+:\d+:\d+"
     r"|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?|xfailed|xpassed)\b"
     r"|\bRan\s+\d+\s+tests?\s+in\b"
     r"|\bTests?\s*:\s*\d+)"
@@ -539,17 +542,18 @@ def _select_head_signal_tail(
     return rendered, omitted
 
 
-def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
+def _format_with_header(body: str, raw_bytes: int, *, omitted_lines: int = 0) -> tuple[str, int, int]:
     """Prepend the frostbyte summary header and compute exact out_bytes and est_tokens_saved."""
     body_bytes = len(body.encode("utf-8"))
+    omit_tag = f"; {omitted_lines} lines omitted — partial view" if omitted_lines > 0 else ""
     # Two-pass header measurement so header byte count reflects final out_bytes
     est_saved = max(0, (raw_bytes - body_bytes) // 4)
-    header = f"[frostbyte: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved)]"
+    header = f"[frostbyte: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved{omit_tag})]"
     for _ in range(2):
         full = f"{header}\n{body}" if body else header
         out_bytes = len(full.encode("utf-8"))
         est_saved = max(0, (raw_bytes - out_bytes) // 4)
-        header = f"[frostbyte: condensed {raw_bytes}→{out_bytes} bytes (~{est_saved} tokens saved)]"
+        header = f"[frostbyte: condensed {raw_bytes}→{out_bytes} bytes (~{est_saved} tokens saved{omit_tag})]"
     full = f"{header}\n{body}" if body else header
     out_bytes = len(full.encode("utf-8"))
     est_saved = max(0, (raw_bytes - out_bytes) // 4)
@@ -656,7 +660,16 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     candidate_body = "\n".join(candidate_lines)
 
     if len(candidate_body.encode("utf-8")) > body_budget:
-        truncated_lines, trunc_omitted = _select_head_signal_tail(candidate_lines, body_budget)
+        has_diff_headers = any(
+            ln.startswith(("diff --git ", "@@ -", "--- a/", "+++ b/"))
+            for ln in candidate_lines[:120]
+        )
+        sig_cap = 80 if has_diff_headers else 50
+        truncated_lines, trunc_omitted = _select_head_signal_tail(
+            candidate_lines,
+            body_budget,
+            max_signals=sig_cap,
+        )
         candidate_body = "\n".join(truncated_lines)
         if strategy in {"clean", "head_tail"}:
             strategy = "head_tail"
@@ -668,7 +681,11 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     if not candidate_body.strip():
         candidate_body = "(no printable output after stripping ANSI/CLIXML)"
 
-    final_text, out_bytes, est_saved = _format_with_header(candidate_body, raw_bytes)
+    final_text, out_bytes, est_saved = _format_with_header(
+        candidate_body,
+        raw_bytes,
+        omitted_lines=omitted if "head_tail" in strategy else 0,
+    )
     if out_bytes >= raw_bytes:
         # Never expand output beyond raw input
         return CondenseResult(

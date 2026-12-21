@@ -486,10 +486,10 @@ def session_snapshot(
     max_bytes: int = SNAPSHOT_BYTE_CAP,
     timeout_ms: int = 250,
 ) -> str:
-    """Build a <=1.5 KB workspace snapshot (git, 2-level tree, scripts) with a 250ms circuit-breaker."""
+    """Build a workspace snapshot (git, complete top-level tree, scripts) without silent mid-tree drops."""
     root_path = Path(root).resolve()
     deadline = time.perf_counter() + (timeout_ms / 1000.0)
-    lines: list[str] = [f"[Workspace Snapshot: {root_path.name}]"]
+    header_lines: list[str] = [f"[Workspace Snapshot: {root_path.name}]"]
 
     # 1. Git branch + short status
     if time.perf_counter() < deadline:
@@ -507,42 +507,47 @@ def session_snapshot(
                 st_lines = proc.stdout.strip().splitlines()
                 branch = st_lines[0]
                 dirty = len(st_lines) - 1
-                lines.append(f"Git: {branch} (dirty={dirty})")
+                header_lines.append(f"Git: {branch} (dirty={dirty})")
         except Exception:
             pass
 
-    # 2. 2-level directory tree
+    # 2. Complete top-level directories + adaptive 2-level detail
+    top_dirs: list[tuple[str, list[str]]] = []
+    top_files: list[str] = []
+    scan_complete = True
     if time.perf_counter() < deadline:
-        tree_items: list[str] = []
         try:
             for entry in sorted(root_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
                 if entry.name in _SKIP_DIRS or entry.name.startswith("."):
                     continue
-                if entry.is_dir():
-                    subs = [
-                        s.name
-                        for s in sorted(entry.iterdir(), key=lambda p: p.name.lower())
-                        if s.is_dir() and s.name not in _SKIP_DIRS
-                    ][:6]
-                    sub_txt = f" ({', '.join(subs)})" if subs else ""
-                    tree_items.append(f"{entry.name}/{sub_txt}")
-                else:
-                    tree_items.append(entry.name)
-                if len(tree_items) >= 24 or time.perf_counter() >= deadline:
+                if time.perf_counter() >= deadline:
+                    scan_complete = False
                     break
+                if entry.is_dir():
+                    subs: list[str] = []
+                    try:
+                        subs = [
+                            s.name
+                            for s in sorted(entry.iterdir(), key=lambda p: p.name.lower())
+                            if s.is_dir() and s.name not in _SKIP_DIRS and not s.name.startswith(".")
+                        ]
+                    except OSError:
+                        subs = []
+                    top_dirs.append((entry.name, subs))
+                else:
+                    top_files.append(entry.name)
         except OSError:
             pass
-        if tree_items:
-            lines.append("Tree: " + " | ".join(tree_items))
 
     # 3. Package / Python scripts
+    footer_lines: list[str] = []
     pkg = root_path / "package.json"
     if pkg.is_file() and time.perf_counter() < deadline:
         try:
             data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
             scripts = list((data.get("scripts") or {}).keys())[:10]
             if scripts:
-                lines.append("npm scripts: " + ", ".join(scripts))
+                footer_lines.append("npm scripts: " + ", ".join(scripts))
         except Exception:
             pass
 
@@ -552,9 +557,71 @@ def session_snapshot(
             txt = pyproj.read_text(encoding="utf-8", errors="ignore")
             eps = re.findall(r'^([A-Za-z0-9_-]+)\s*=\s*"[^"]+"', txt, flags=re.MULTILINE)[:8]
             if eps:
-                lines.append("pyproject entries: " + ", ".join(eps))
+                footer_lines.append("pyproject entries: " + ", ".join(eps))
         except Exception:
             pass
 
-    snapshot, _ = truncate_head_tail_utf8("\n".join(lines), max_bytes=max_bytes)
+    def _render_tree(sub_cap: int, file_cap: int, dir_cap: int | None = None) -> str:
+        if not top_dirs and not top_files:
+            return ""
+        shown_dirs = top_dirs if dir_cap is None else top_dirs[:dir_cap]
+        items: list[str] = []
+        for dname, subs in shown_dirs:
+            if sub_cap > 0 and subs:
+                shown_subs = subs[:sub_cap]
+                extra_subs = len(subs) - len(shown_subs)
+                suffix = f", +{extra_subs} subdirs" if extra_subs > 0 else ""
+                items.append(f"{dname}/ ({', '.join(shown_subs)}{suffix})")
+            elif sub_cap == 0 and subs and dir_cap is None:
+                items.append(f"{dname}/ ({len(subs)} subdirs)")
+            else:
+                items.append(f"{dname}/")
+        hidden_dirs = len(top_dirs) - len(shown_dirs)
+        if hidden_dirs > 0:
+            items.append(f"(+{hidden_dirs} more top-level dirs — run Get-ChildItem -Directory -Name for full list)")
+        shown_files = top_files[: max(0, file_cap)]
+        items.extend(shown_files)
+        hidden_files = len(top_files) - len(shown_files)
+        if hidden_files > 0:
+            items.append(f"(+{hidden_files} more root files)")
+        if not scan_complete:
+            items.append("(partial scan: 250ms timeout)")
+        if hidden_dirs == 0 and scan_complete:
+            label = f"Tree (all {len(top_dirs)} top-level dirs): "
+        else:
+            label = f"Tree (showing {len(shown_dirs)}/{len(top_dirs)} top-level dirs): "
+        return label + " | ".join(items)
+
+    def _assemble(tree_line: str, include_footer: bool = True) -> str:
+        parts = list(header_lines)
+        if tree_line:
+            parts.append(tree_line)
+        if include_footer:
+            parts.extend(footer_lines)
+        return "\n".join(parts)
+
+    candidate = ""
+    if not top_dirs and not top_files:
+        candidate = _assemble("")
+    else:
+        for sub_cap, file_cap in ((6, 16), (4, 12), (2, 8), (1, 5), (0, 5), (0, 2), (0, 0)):
+            cand = _assemble(_render_tree(sub_cap, file_cap))
+            if len(cand.encode("utf-8")) <= max_bytes:
+                candidate = cand
+                break
+        if not candidate:
+            # Drop optional script footers before ever trimming top-level directory names
+            cand_no_footer = _assemble(_render_tree(0, 0), include_footer=False)
+            if len(cand_no_footer.encode("utf-8")) <= max_bytes:
+                candidate = cand_no_footer
+            else:
+                for dcap in range(len(top_dirs) - 1, 0, -1):
+                    cand_d = _assemble(_render_tree(0, 0, dir_cap=dcap), include_footer=False)
+                    if len(cand_d.encode("utf-8")) <= max_bytes:
+                        candidate = cand_d
+                        break
+                if not candidate:
+                    candidate = cand_no_footer
+
+    snapshot, _ = truncate_head_tail_utf8(candidate, max_bytes=max_bytes)
     return snapshot

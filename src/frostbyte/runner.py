@@ -20,7 +20,11 @@ from .safe_mode import detect_safe_mode
 from .symbol_reader import extract_symbol, format_outline
 
 _LISTING_CMD_RE = re.compile(
-    r"^\s*(?:Get-ChildItem|gci|ls|dir|tree|find)\b",
+    r"^\s*(?:Get-ChildItem|gci|ls|dir|tree|find|git\s+(?:status|ls-files|branch|tag)|rg\s+--files)\b",
+    re.IGNORECASE,
+)
+_DIFF_CMD_RE = re.compile(
+    r"^\s*git\s+(?:diff|show|log\s+(?:-\S+\s+)*(?:-p|--patch|--stat)|whatchanged)\b",
     re.IGNORECASE,
 )
 
@@ -256,8 +260,14 @@ def run_wrapped_command(
     )
     _record_verified_test_evidence(session_id, cmd, exit_code, raw_output)
     _record_main_commit_if_succeeded(session_id, cmd, exit_code, raw_output)
+    is_precision_cmd = bool(
+        _LISTING_CMD_RE.match(cmd)
+        or _DIFF_CMD_RE.match(cmd)
+    )
     effective_max_bytes = (
-        max(config.max_bytes, 6144) if _LISTING_CMD_RE.match(cmd) else config.max_bytes
+        max(config.max_bytes, 16384)
+        if (is_precision_cmd and config.max_bytes >= 8192)
+        else config.max_bytes
     )
     result = condense_with_optional_llm(
         raw_output,
@@ -273,17 +283,18 @@ def run_wrapped_command(
     out_text = result.text
     out_bytes = result.out_bytes
     est_tokens_saved = result.est_tokens_saved
-    if result.condensed and result.raw_bytes >= max(effective_max_bytes, 8192):
+    if result.condensed and (result.omitted_lines > 0 or result.raw_bytes >= max(effective_max_bytes, 8192)):
         safe_check = detect_safe_mode(raw_output)
         if not safe_check.has_secrets:
             try:
                 label = f"cmd:{cmd.strip()[:60]}"
                 idx_res = ContextStore(config.context_db_path).index_text(label, raw_output)
+                omit_note = f"{result.omitted_lines} lines omitted; " if result.omitted_lines > 0 else ""
                 hint = (
-                    f"\n[frostbyte: full output ({result.raw_bytes} B) archived in ContextStore "
-                    f"source_id={idx_res.source_id}; read lines via "
-                    f"fb_read_slices(requests=[{{'source_id': {idx_res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
-                    f"or query with fb_search(source_id={idx_res.source_id}, queries=[...])]"
+                    f"\n[frostbyte: PARTIAL VIEW — {omit_note}full output ({result.raw_bytes} B) archived in ContextStore "
+                    f"source_id={idx_res.source_id}; do NOT claim 100% completeness without reading "
+                    f"fb_read_slices(requests=[{{'source_id': {idx_res.source_id}, 'start_line': 1, 'end_line': 200}}]), "
+                    f"fb_search(source_id={idx_res.source_id}, queries=[...]), or `frostbyte bypass -- <cmd>`]"
                 )
                 hint_bytes = len(hint.encode("utf-8"))
                 if out_bytes + hint_bytes < result.raw_bytes:

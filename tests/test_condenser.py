@@ -168,6 +168,20 @@ class TestCondenser(unittest.TestCase):
         self.assertLessEqual(res_big.out_bytes, 8192)
         self.assertGreater(res_big.out_bytes, 6500)
         self.assertGreater(res_big.out_lines, 60)
+        self.assertGreater(res_big.omitted_lines, 0)
+        self.assertIn("lines omitted — partial view", res_big.text)
+
+    def test_dotnet_stack_trace_triggers_safe_mode_passthrough(self) -> None:
+        from frostbyte.safe_mode import detect_safe_mode
+
+        dotnet_err = (
+            "Unhandled exception. System.InvalidOperationException: Digitizer packet CRC mismatch\n"
+            "   at NSI.Digitizer.DigitizerCSW.ParseFrame(ReadOnlySpan`1 buf) in D:\\Repo\\DigitizerCSW.cs:line 241\n"
+            "   at NSI.Digitizer.Program.Main(String[] args) in D:\\Repo\\Program.cs:line 42\n"
+        )
+        sm = detect_safe_mode(dotnet_err)
+        self.assertTrue(sm.matched)
+        self.assertIn("stack_trace", sm.reasons)
 
 
 if __name__ == "__main__":

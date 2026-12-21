@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import base64
 import hashlib
 import json
 import math
@@ -12,6 +13,7 @@ import time
 from typing import Any, Callable
 
 from frostbyte.condenser import condense
+from frostbyte.safe_mode import detect_safe_mode
 
 from .checkpoint_compactor import *  # noqa: F401, F403
 from .epoch_compactor import *  # noqa: F401, F403
@@ -73,6 +75,67 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x
 _CLI_NOISY_PROGRESS_LINE_RE = re.compile(
     r"^\s*(?:Compiling|Downloading|Downloaded|Checking|Fetching|Resolving|Installing|Updating|Building|Linking|PASSED\b|\.{3,}|\[[0-9/ ]+\]\s+(?:Compiling|Building|CC|CXX|LD)\b)"
 )
+_EXEC_B64_ARG_RE = re.compile(r"--b64\s+([A-Za-z0-9+/=]+)")
+_PRECISION_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:Get-ChildItem|gci|ls|dir|tree|git\s+(?:diff|show|status|ls-files|branch|tag|log\s+(?:-\S+\s+)*(?:-p|--patch|--stat)|whatchanged)|rg\s+--files)\b",
+    re.IGNORECASE,
+)
+
+
+def _unwrap_exec_command_text(cmd_text: str) -> str:
+    """Decode ``frostbyte exec --b64 <b64>`` or ``-- <cmd>`` wrappers to inspect the underlying command."""
+    raw = str(cmd_text or "").strip()
+    if not raw:
+        return ""
+    m = _EXEC_B64_ARG_RE.search(raw)
+    if m:
+        try:
+            return base64.b64decode(m.group(1).encode("ascii"), validate=True).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+    if " -- " in raw and "frostbyte" in raw.lower():
+        return raw.split(" -- ", 1)[1].strip()
+    return raw
+
+
+def _raw_function_response_text(part: dict[str, Any] | None) -> str:
+    if not isinstance(part, dict):
+        return ""
+    fr = part.get("functionResponse")
+    if not isinstance(fr, dict):
+        return ""
+    resp = fr.get("response")
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        chunks = [
+            resp[k]
+            for k in ("output", "stdout", "stderr", "result", "content")
+            if isinstance(resp.get(k), str) and resp.get(k)
+        ]
+        if chunks:
+            return "\n".join(chunks)
+    return ""
+
+
+def _should_skip_presend_condense(
+    fr_name: str,
+    cmd_text: str,
+    raw_rendered: str,
+    part: dict[str, Any] | None = None,
+) -> bool:
+    """Skip destructive pre-send re-condensation for already-condensed outputs, stack traces/safe-mode, and bounded diffs/listings."""
+    if "[frostbyte: condensed " in raw_rendered or "[frostbyte: PARTIAL VIEW" in raw_rendered:
+        return True
+    if len(raw_rendered) <= 36_864:
+        probe_txt = _raw_function_response_text(part) or raw_rendered
+        if detect_safe_mode(probe_txt).matched:
+            return True
+    if fr_name in _CURATED_CHECK_TOOL_NAMES and len(raw_rendered) <= 20_480:
+        inner_cmd = _unwrap_exec_command_text(cmd_text)
+        if inner_cmd and _PRECISION_SHELL_CMD_RE.match(inner_cmd):
+            return True
+    return False
 
 
 def _fold_cli_noise_text(text: str) -> str:
@@ -635,8 +698,8 @@ class PrefixRewriter:
 
         pending_by_id: dict[str, tuple[str, str, str, str]] = {}
         pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
-        pending_curated_by_id: dict[str, bool] = {}
-        pending_curated_by_name: dict[str, list[bool]] = {}
+        pending_curated_by_id: dict[str, tuple[bool, str]] = {}
+        pending_curated_by_name: dict[str, list[tuple[bool, str]]] = {}
         seen_full: dict[str, int] = {}
         seen_rng: dict[tuple[str, str], int] = {}
         seen_sha: dict[tuple[str, str], int] = {}
@@ -656,11 +719,12 @@ class PrefixRewriter:
                     args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                     if fc_name in _CURATED_CHECK_TOOL_NAMES:
                         is_curated = _is_curated_frostbyte_call(fc_name, args)
+                        cmd_str = str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
                         fc_id = fc.get("id")
                         if isinstance(fc_id, str) and fc_id:
-                            pending_curated_by_id[fc_id] = is_curated
+                            pending_curated_by_id[fc_id] = (is_curated, cmd_str)
                         else:
-                            pending_curated_by_name.setdefault(fc_name, []).append(is_curated)
+                            pending_curated_by_name.setdefault(fc_name, []).append((is_curated, cmd_str))
                     if self.tail_read_dedup:
                         eff_name, eff_args = _resolve_mcp_tool(fc_name, args)
                         is_dry_run = bool(eff_args.get("dry_run")) or (
@@ -855,16 +919,19 @@ class PrefixRewriter:
                             raw_chars += raw_len
                             out_chars += out_len
                 is_curated_cmd = False
+                cmd_text = ""
                 if fr_name in _CURATED_CHECK_TOOL_NAMES:
                     fr_id = fr.get("id")
                     if isinstance(fr_id, str) and fr_id and fr_id in pending_curated_by_id:
-                        is_curated_cmd = pending_curated_by_id.pop(fr_id)
+                        is_curated_cmd, cmd_text = pending_curated_by_id.pop(fr_id)
                     elif pending_curated_by_name.get(fr_name):
-                        is_curated_cmd = pending_curated_by_name[fr_name].pop(0)
+                        is_curated_cmd, cmd_text = pending_curated_by_name[fr_name].pop(0)
                 if not can_mutate or is_curated_cmd or self.presend_condense_min_chars <= 0 or not _is_presend_condense_tool(fr_name):
                     continue
                 raw_rendered = _dumps(part)
                 if len(raw_rendered) < self.presend_condense_min_chars or "<SYSTEM_MESSAGE>" in raw_rendered:
+                    continue
+                if _should_skip_presend_condense(fr_name, cmd_text, raw_rendered, part):
                     continue
                 cache_key = hashlib.sha256(b"presend:" + raw_rendered.encode("utf-8")).digest()
                 cached = self._tail_response_cache.get(cache_key)

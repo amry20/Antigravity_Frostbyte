@@ -39,3 +39,17 @@ def test_water_fill_budgets_distributes_fairly() -> None:
     alloc = water_fill_budgets([100, 1000, 1000], 600)
     assert alloc == [100, 250, 250]
     assert sum(alloc) <= 600
+
+
+def test_truncate_head_tail_utf8_snaps_to_clean_delimiter_boundaries() -> None:
+    items = [f"FolderModule_{i:02d}_Subsystem/" for i in range(60)]
+    text = "Tree: " + " | ".join(items)
+    out, truncated = truncate_head_tail_utf8(text, max_bytes=420)
+    assert truncated is True
+    assert len(out.encode("utf-8")) <= 420
+    before_marker, after_marker = out.split("\n\n[... omitted ", 1)
+    _, tail_part = after_marker.split(" ...]\n\n", 1)
+    # Neither head nor tail should cut a folder identifier mid-word
+    assert before_marker.endswith("/") or before_marker.endswith("|")
+    assert tail_part.startswith("FolderModule_") or tail_part.startswith("| ")
+

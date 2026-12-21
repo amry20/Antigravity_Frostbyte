@@ -5011,6 +5011,50 @@ class TestSmartTailCondensation(unittest.TestCase):
         condensed_plain = _summarize_part({"text": plain_txt}, response_budget=200, text_threshold=200, condense_fn=_default_condense)
         self.assertLess(len(condensed_plain["text"]), len(plain_txt))
 
+    def test_presend_condense_preserves_stack_traces_partial_views_and_precision_listings(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=20,
+                min_chars=240_000,
+                presend_condense_min_chars=1_200,
+                tail_read_dedup=False,
+                model_condense_min_chars=0,
+            )
+            dotnet_trace = (
+                "Unhandled exception. System.InvalidOperationException: Digitizer CRC mismatch\n"
+                + "\n".join(
+                    f"   at NSI.Digitizer.Module{i}.Run() in D:\\Repo\\Module{i}.cs:line {100 + i}"
+                    for i in range(30)
+                )
+            )
+            listing_out = "\n".join(f"DirectoryEntry_{i:03d}_SeismicModule" for i in range(70))
+            b64_gci = base64.b64encode(b"Get-ChildItem -Directory -Name").decode("ascii")
+            contents = [
+                {"role": "user", "parts": [{"text": "Inspect errors and dirs"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c_err", "name": "run_command", "args": {"CommandLine": "dotnet run"}}},
+                        {"functionCall": {"id": "c_dir", "name": "run_command", "args": {"CommandLine": f"frostbyte exec --b64 {b64_gci}"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c_err", "name": "run_command", "response": {"output": dotnet_trace}}},
+                        {"functionResponse": {"id": "c_dir", "name": "run_command", "response": {"output": listing_out}}},
+                    ],
+                },
+            ]
+            res = rw.apply(contents)
+            out_parts = res["contents"][2]["parts"]
+            self.assertEqual(out_parts[0]["functionResponse"]["response"]["output"], dotnet_trace)
+            self.assertEqual(out_parts[1]["functionResponse"]["response"]["output"], listing_out)
+
 
 if __name__ == "__main__":
     unittest.main()

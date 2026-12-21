@@ -44,7 +44,14 @@ _PLACEHOLDER_VALUES = frozenset(
 _PY_TRACE_RE = re.compile(r"^Traceback \(most recent call last\):", re.MULTILINE)
 _RUST_TRACE_RE = re.compile(r"(?:panicked at\b|stack backtrace:)", re.MULTILINE)
 _GO_TRACE_RE = re.compile(r"^goroutine \d+ \[running\]:", re.MULTILINE)
-_AT_FRAME_RE = re.compile(r"^[ \t]+at[ \t]+\S[^\n]{0,300}:\d+(?::\d+)?\)?[ \t]*$", re.MULTILINE)
+_DOTNET_TRACE_RE = re.compile(
+    r"(?:^Unhandled exception\.?[ \t]*\S+|^[ \t]*(?:System|Microsoft)\.[A-Za-z0-9_.]*Exception:\s+\S)",
+    re.MULTILINE,
+)
+_AT_FRAME_RE = re.compile(
+    r"^[ \t]+at[ \t]+\S[^\n]{0,340}(?::line[ \t]+\d+|:\d+(?::\d+)?|\([A-Za-z0-9_.$]+\.(?:java|kt|scala|cs|fs):\d+\))\)?[ \t]*$",
+    re.MULTILINE,
+)
 
 _SQL_DDL_RE = re.compile(
     r"(?im)^\s*(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|FUNCTION|TRIGGER)|"
@@ -103,6 +110,7 @@ def detect_safe_mode(text: str) -> SafeModeMatch:
         _PY_TRACE_RE.search(text)
         or _RUST_TRACE_RE.search(text)
         or _GO_TRACE_RE.search(text)
+        or _DOTNET_TRACE_RE.search(text)
         or _has_two_at_frames(text)
     ):
         reasons.append("stack_trace")
@@ -131,6 +139,7 @@ def safe_mode_signal_indices(lines: list[str], *, context_lines: int = 2) -> lis
             or _PY_TRACE_RE.search(line)
             or _RUST_TRACE_RE.search(line)
             or _GO_TRACE_RE.search(line)
+            or _DOTNET_TRACE_RE.search(line)
             or _AT_FRAME_RE.match(line)
             or _SQL_DDL_RE.search(line)
         ):

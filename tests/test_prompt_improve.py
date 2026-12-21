@@ -2040,6 +2040,70 @@ def test_prompt_improve_non_frostbyte_repo_skips_frostbyte_audit_templates(
     assert "mitm_pipeline.py" not in res.improved
 
 
+def test_exploration_prompt_compact_is_flexible_and_rejects_seratus_persen_quota(
+    tmp_path: Path,
+) -> None:
+    """Short exploration prompts ('Pelajari project ini') must stay flexible without rigid quotas or 'MEMORY.md: tidak ditemukan' noise."""
+    other_repo = tmp_path / "NSI-AD24_NEO1_SYS"
+    other_repo.mkdir()
+    _init_git_repo(other_repo)
+    (other_repo / "DigitizerCSW.cs").write_text("public class DigitizerCSW {}\n", encoding="utf-8")
+
+    def _rigid_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Mempelajari struktur proyek berdasarkan peta repositori dan file nyata.",
+                "konteks": [],
+                "batasan": [],
+                "tugas": [
+                    "Meninjau struktur direktori tingkat atas dan dokumen konfigurasi utama di repositori.",
+                    "Memetakan komponen utama seperti DigitizerCSW.cs beserta alur kerjanya.",
+                ],
+                "bukti_lulus": [
+                    "Tersedia laporan ringkasan pemahaman proyek dengan tingkat kelengkapan seratus persen.",
+                ],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 180,
+            "output_tokens": 90,
+            "latency_ms": 120,
+        }
+
+    res = improve_prompt(
+        "Pelajari project ini",
+        cwd=other_repo,
+        slot_filler=_rigid_helper,
+        use_helper=True,
+        compact=True,
+    )
+    assert res.status == "improved"
+    assert "seratus persen" not in res.improved.lower()
+    assert "BUKTI LULUS:" not in res.improved
+    assert "MEMORY.md: tidak ditemukan" not in res.improved
+    assert "checklist opsional" in res.improved
+    assert any(r["reason"] == "unmeasurable_criterion" for r in res.rejected_items)
+
+
+def test_classify_prompt_skips_harness_retry_and_idiomatic_bikin_halu_question() -> None:
+    """Harness token-limit retry notices and conversational 'bikin halu ?' questions must be skipped."""
+    from frostbyte.prompt_improve import should_trigger_auto_improve
+
+    harness_retry = (
+        "Error: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\n"
+        "Please keep your reasoning and response shorter\n"
+        "Retries remaining: 3"
+    )
+    ok_retry, cls_retry = should_trigger_auto_improve(harness_retry)
+    assert ok_retry is False
+    assert cls_retry.reason == "synthetic_context_message"
+
+    conv_q = "pakai frostbyte enak gak bang ? apakah bikin halu ?"
+    ok_q, cls_q = should_trigger_auto_improve(conv_q)
+    assert ok_q is False
+    assert cls_q.action == "skip_pure_question"
+
+
+
 
 
 

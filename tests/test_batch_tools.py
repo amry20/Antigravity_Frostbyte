@@ -170,3 +170,26 @@ def test_batch_search_missing_path_and_binary_skip_and_empty_check(tmp_path: Pat
     chk = run_checks(["   "])
     assert chk["failed"] == 1
     assert "(empty command)" in chk["text"]
+
+
+def test_session_snapshot_preserves_complete_top_level_dirs_without_midword_omission(
+    tmp_path: Path,
+) -> None:
+    from frostbyte.batch_tools import session_snapshot
+
+    expected_dirs = [f"Module_{i:02d}_SeismicCore" for i in range(18)]
+    for d in expected_dirs:
+        sub_root = tmp_path / d
+        sub_root.mkdir()
+        for j in range(6):
+            (sub_root / f"SubComponent_{j:02d}_LongName").mkdir()
+    for k in range(10):
+        (tmp_path / f"root_config_{k:02d}.json").write_text("{}", encoding="utf-8")
+
+    snap = session_snapshot(str(tmp_path), max_bytes=1536)
+    assert len(snap.encode("utf-8")) <= 1536
+    assert "omitted" not in snap
+    assert f"Tree (all {len(expected_dirs)} top-level dirs):" in snap
+    for d in expected_dirs:
+        assert f"{d}/" in snap
+

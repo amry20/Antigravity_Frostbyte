@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 INLINE_BYTE_CAP = 8800
-SNAPSHOT_BYTE_CAP = 1500
+SNAPSHOT_BYTE_CAP = 2200
 
 _ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -34,6 +34,32 @@ def slice_utf8_bytes_tail(text: str, max_bytes: int) -> str:
     return raw[-max_bytes:].decode("utf-8", errors="ignore")
 
 
+def _snap_head_boundary(head: str) -> str:
+    """Snap truncated head backward to a clean delimiter so names/paths aren't cut in half."""
+    if len(head) < 32:
+        return head
+    window = min(160, max(24, len(head) // 5))
+    tail_win = head[-window:]
+    for sep in ("\n", " | ", ", ", " "):
+        pos = tail_win.rfind(sep)
+        if pos > 0:
+            return head[: len(head) - window + pos].rstrip()
+    return head.rstrip()
+
+
+def _snap_tail_boundary(tail: str) -> str:
+    """Snap truncated tail forward to a clean delimiter so names/paths aren't cut in half."""
+    if len(tail) < 32:
+        return tail
+    window = min(160, max(24, len(tail) // 5))
+    head_win = tail[:window]
+    for sep in ("\n", " | ", ", ", " "):
+        pos = head_win.find(sep)
+        if pos >= 0:
+            return tail[pos + len(sep) :].lstrip()
+    return tail.lstrip()
+
+
 def truncate_head_tail_utf8(
     text: str,
     max_bytes: int = INLINE_BYTE_CAP,
@@ -57,8 +83,8 @@ def truncate_head_tail_utf8(
     head_budget = max(32, int(usable * head_ratio))
     tail_budget = max(32, usable - head_budget)
 
-    head = slice_utf8_bytes(text, head_budget).rstrip()
-    tail = slice_utf8_bytes_tail(text, tail_budget).lstrip()
+    head = _snap_head_boundary(slice_utf8_bytes(text, head_budget))
+    tail = _snap_tail_boundary(slice_utf8_bytes_tail(text, tail_budget))
     omitted = max(0, len(raw) - len(head.encode("utf-8")) - len(tail.encode("utf-8")))
     marker = f"\n\n[... omitted {omitted} bytes (head+tail preserved) ...]\n\n"
     combined = f"{head}{marker}{tail}"
