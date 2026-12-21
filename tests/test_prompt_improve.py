@@ -2084,6 +2084,23 @@ def test_exploration_prompt_compact_is_flexible_and_rejects_seratus_persen_quota
     assert "checklist opsional" in res.improved
     assert any(r["reason"] == "unmeasurable_criterion" for r in res.rejected_items)
 
+    # Repo WITH MEMORY.md mentioning 'workspace' in a narrow bullet must NOT inject that narrow fact
+    # into a general onboarding prompt like 'Pelajari project di workspace ini'.
+    (other_repo / "MEMORY.md").write_text(
+        "# Memory\n"
+        "- **Narrow detail**: `batch_tools.py` detects `[Workspace Snapshot]` `Stack:` line for .NET/C.\n",
+        encoding="utf-8",
+    )
+    res_ws = improve_prompt(
+        "Pelajari project di workspace ini",
+        cwd=other_repo,
+        use_helper=False,
+        compact=True,
+    )
+    assert res_ws.status == "improved"
+    assert "batch_tools.py" not in res_ws.improved
+    assert "Workspace Snapshot" not in res_ws.improved
+
 
 def test_classify_prompt_skips_harness_retry_and_idiomatic_bikin_halu_question() -> None:
     """Harness token-limit retry notices and conversational 'bikin halu ?' questions must be skipped."""

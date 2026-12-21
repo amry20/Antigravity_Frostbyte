@@ -1437,6 +1437,14 @@ def _select_relevant_facts(
     if evidence.mode == "no_repo":
         return ["Fakta project: kosong (tidak ada repo terdeteksi)."]
 
+    if _is_exploration_only_prompt(goal):
+        selected_explore: list[str] = []
+        if evidence.git_status:
+            selected_explore.append(f"Git: {evidence.git_status.splitlines()[0]}")
+        if evidence.git_log:
+            selected_explore.append(f"Commit terakhir: {evidence.git_log.splitlines()[0]}")
+        return selected_explore
+
     stale_set = stale_lines if stale_lines is not None else check_memory_freshness(evidence)[0]
     audit_domain = _detect_open_audit_domain(goal)
     primary_kws = _extract_primary_keywords(goal)
