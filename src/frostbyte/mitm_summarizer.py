@@ -1008,7 +1008,11 @@ class PrefixRewriter:
             )
             eff_drop = self.drop_old_thoughts if drop_old_thoughts is None else bool(drop_old_thoughts)
             if eff_drop:
-                cur, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(cur, start=first_unfrozen)
+                # Never retroactively strip thoughts from deep historical messages (e.g. msg[4])
+                # if _tail_frozen missed an old entry due to LRU eviction or restart: doing so
+                # saves ~hundreds of tokens while destroying 100k+ cached prefix tokens.
+                th_start = max(first_unfrozen, n - 4) if (n - first_unfrozen) > 16 else first_unfrozen
+                cur, th_rewritten, th_raw, th_out = self._apply_tail_drop_old_thoughts(cur, start=th_start)
             if prune_idle_skills and first_unfrozen < len(cur):
                 pruned_tail, pruned_skills = prune_idle_skill_messages(cur[first_unfrozen:])
                 if pruned_skills:
@@ -1034,7 +1038,7 @@ class PrefixRewriter:
                         self._tail_frozen_unchanged.pop(fkey, None)
                     self._tail_persist_order[fkey] = is_unchanged
                     self._tail_persist_order.move_to_end(fkey)
-                while len(self._tail_frozen) > 4096:
+                while len(self._tail_frozen) > 16384:
                     evicted_k, _ = self._tail_frozen.popitem(last=False)
                     self._tail_frozen_unchanged.pop(evicted_k, None)
                     self._tail_persist_order.pop(evicted_k, None)

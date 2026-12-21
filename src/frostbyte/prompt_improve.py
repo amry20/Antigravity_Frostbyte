@@ -58,7 +58,7 @@ _STOPWORDS = frozenset({
     "fakta", "project", "proyek", "tugas", "fitur", "sisanya", "masih", "hanya", "saja",
     "juga", "lagi", "baru", "lama", "lain", "lebih", "sangat", "cukup", "bukan", "skor",
     "relevansi", "relevansinya", "bullet", "memuat", "bagian", "hal", "cara", "soal",
-    "tentang",
+    "tentang", "frostbyte", "celah", "potensi", "adanya", "apakah", "jadi", "kebingungan",
 })
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -642,18 +642,24 @@ def _candidate_context_dbs(explicit: Path | None) -> list[Path]:
 def _load_epoch_memory_items(
     context_db_path: Path | None,
     sid: str = "",
+    *,
+    max_age_sec: float = 21600.0,
 ) -> tuple[list[str], list[str]]:
-    """Load structured epoch memory separated cleanly into (facts, constraints)."""
+    """Load structured epoch memory for the current ``sid`` only (never leak stale cross-session items)."""
+    clean_sid = str(sid or "").strip()
+    if not clean_sid:
+        return [], []
+    now = time.time()
     for db_path in _candidate_context_dbs(context_db_path):
         try:
             store = ContextStore(db_path)
-            rec = store.load_epoch_memory(sid) if sid else None
-            if rec is None:
-                sessions = store.list_epoch_memories(limit=1)
-                if sessions:
-                    rec = store.load_epoch_memory(str(sessions[0].get("session_key") or ""))
+            rec = store.load_epoch_memory(clean_sid)
             if not isinstance(rec, dict):
                 continue
+            updated_at = rec.get("updated_at")
+            if isinstance(updated_at, (int, float)) and updated_at > 0 and max_age_sec > 0:
+                if (now - float(updated_at)) > max_age_sec:
+                    continue
             mem = rec.get("memory")
             if not isinstance(mem, dict):
                 continue
@@ -1296,6 +1302,29 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
     }
 
 
+def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, threshold: float = 0.60) -> bool:
+    """Return True if ``candidate`` mostly paraphrases an existing item in ``existing_items``."""
+    cand_toks = {
+        tok.strip(".,:;()[]`\"'")
+        for tok in _WORD_RE.findall(candidate.lower())
+        if len(tok.strip(".,:;()[]`\"'")) >= 3 and tok.strip(".,:;()[]`\"'") not in _STOPWORDS
+    }
+    if len(cand_toks) < 3:
+        return False
+    for ex in existing_items:
+        ex_toks = {
+            tok.strip(".,:;()[]`\"'")
+            for tok in _WORD_RE.findall(str(ex).lower())
+            if len(tok.strip(".,:;()[]`\"'")) >= 3 and tok.strip(".,:;()[]`\"'") not in _STOPWORDS
+        }
+        if not ex_toks:
+            continue
+        overlap = len(cand_toks & ex_toks) / max(1, min(len(cand_toks), len(ex_toks)))
+        if overlap >= threshold:
+            return True
+    return False
+
+
 def validate_and_merge_slots(
     original: str,
     evidence: PromptEvidence,
@@ -1381,7 +1410,10 @@ def validate_and_merge_slots(
             else:
                 if not it.startswith("[RAGU]"):
                     it = f"[RAGU] {it}"
-            if it.lower() not in existing:
+            is_dup = it.lower() in existing or (
+                field_name in ("konteks", "batasan") and _is_near_duplicate_item(it, dest)
+            )
+            if not is_dup:
                 dest.append(it)
                 existing.add(it.lower())
                 stats["accepted"] += 1

@@ -2990,6 +2990,39 @@ class TestAutoCompactV2(unittest.TestCase):
             # Latest turn remains completely untouched
             self.assertEqual(res_on["contents"][3], contents[3])
 
+    def test_drop_old_thoughts_does_not_retroactively_mutate_deep_history_on_cache_miss(self) -> None:
+        """Regression for msg[4]_thoughts_dropped (1.16M uncached tok): when _tail_frozen
+        misses an old entry in a long session (e.g. LRU eviction or restart), drop_old_thoughts
+        must NOT retroactively mutate historical messages like msg[4], only the newly arrived tail.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rw = PrefixRewriter(
+                FrozenPrefixStore(tmp_path / "prefix.json"),
+                min_messages=96,
+                min_chars=420_000,
+                drop_old_thoughts=True,
+                presend_condense_min_chars=0,
+                tail_read_dedup=False,
+                model_condense_min_chars=0,
+            )
+            contents: list[dict] = []
+            for i in range(10):
+                contents.append({"role": "user", "parts": [{"text": f"user turn {i}"}]})
+                contents.append({
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": f"historical thought {i} " * 30},
+                        {"text": f"model reply {i}"},
+                    ],
+                })
+            res = rw.apply(contents, session_key="sess-deep")
+            self.assertEqual(res["contents"][3], contents[3])
+            self.assertEqual(res["contents"][5], contents[5])
+            self.assertEqual(len(res["contents"][17]["parts"]), 1)
+            self.assertEqual(res["contents"][17]["parts"][0], {"text": "model reply 8"})
+            self.assertEqual(res["contents"][19], contents[19])
+
     def test_tail_read_dedup_handles_index_zero_first_read_with_subsequent_range(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

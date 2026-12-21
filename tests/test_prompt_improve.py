@@ -982,6 +982,52 @@ def test_split_sentences_preserves_abbreviations_and_parentheses() -> None:
     assert parts2[1] == "Lalu verifikasi."
 
 
+def test_no_cross_session_epoch_memory_leak_and_near_dup_konteks_dedup(tmp_path: Path) -> None:
+    """When sid is empty, stale epoch memory from other sessions must NOT leak, and
+    LLM-paraphrased duplicates of deterministic konteks items must be deduplicated.
+    """
+    store = ContextStore(tmp_path / "context.db")
+    store.save_epoch_memory(
+        "old-session-xyz",
+        extract_structured_memory("## RISKS\n- Perubahan di src/frostbyte/mitm_pipeline.py belum aktif (05:24:31 AM).\n"),
+    )
+    res_no_sid = improve_prompt(
+        "Cek celah pemborosan token di src/frostbyte/mitm_pipeline.py",
+        cwd=REPO_ROOT,
+        context_db_path=tmp_path / "context.db",
+        sid="",
+        use_helper=False,
+    )
+    assert "05:24:31 AM" not in "\n".join(res_no_sid.slots["konteks"])
+
+    def _paraphrase_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Rapikan UI composer.",
+                "konteks": [
+                    "Dashboard prompt improvement memakai tab Composer (#sec-composer) dan src/frostbyte/prompt_improve.py.",
+                ],
+                "batasan": [],
+                "tugas": ["Rapikan tab Composer di src/frostbyte/static/dashboard.html."],
+                "bukti_lulus": ["Tab Composer rapi."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 120,
+            "output_tokens": 40,
+            "latency_ms": 100,
+        }
+
+    res_dup = improve_prompt(
+        "[DRY-RUN] rapikan ui composer",
+        cwd=REPO_ROOT,
+        slot_filler=_paraphrase_helper,
+        use_helper=True,
+    )
+    pi_mentions = [f for f in res_dup.slots["konteks"] if "prompt_improve.py" in f]
+    assert len(pi_mentions) == 1, f"Near-duplicate LLM konteks leaked: {pi_mentions}"
+
+
+
 
 
 
