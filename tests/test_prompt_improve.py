@@ -845,3 +845,36 @@ def test_ruthless_fact_filter_drops_project_noise_and_compacts_long_bullets() ->
     assert pi_facts and len(pi_facts[0]) < 320
 
 
+def test_trailing_negation_noise_list_does_not_leak_cache_tasks() -> None:
+    prompt = (
+        "[DRY RUN} Sisanya masih noise: dashboard daya tahan cache, web relay, arsitektur C, "
+        "supervisor, semua tidak relevan untuk merapikan UI composer."
+    )
+
+    def _composer_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Merapikan UI composer tanpa menyertakan noise proyek.",
+                "konteks": [],
+                "batasan": [],
+                "tugas": ["Rapikan UI composer di src/frostbyte/static/dashboard.html tanpa menyentuh fitur lain."],
+                "bukti_lulus": ["Tampilan tab Composer rapi dan test dashboard lulus."],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 200,
+            "output_tokens": 60,
+            "latency_ms": 200,
+        }
+
+    res = improve_prompt(prompt, cwd=REPO_ROOT, slot_filler=_composer_helper, use_helper=True)
+    facts_joined = "\n".join(res.slots["konteks"])
+    assert "Dashboard Daya Tahan Cache" not in facts_joined
+    assert "Web relay dibuang sepenuhnya" not in facts_joined
+    assert "Arsitektur default C" not in facts_joined
+    assert "Supervisor" not in facts_joined
+    # Verified LLM tugas replaces deterministic cache template completely
+    assert res.slots["tugas"] == ["Rapikan UI composer di src/frostbyte/static/dashboard.html tanpa menyentuh fitur lain."]
+    assert "helium=180s" not in "\n".join(res.slots["tugas"])
+
+
+

@@ -380,7 +380,11 @@ def prompt_improve_mode() -> str:
     return "prefix"
 
 
-_LEADING_MODE_TAG_RE = re.compile(r"^\s*\[(?:dry[- ]?run|test|wip|draft)\]\s*", re.IGNORECASE)
+_LEADING_MODE_TAG_RE = re.compile(r"^\s*[\[\(](?:dry[- ]?run|test|wip|draft)[\]\}\)]\s*", re.IGNORECASE)
+_TRAILING_NEGATED_LIST_RE = re.compile(
+    r"[^.!?\n]*?\b(?:tidak|bukan|kurang)\s+(?:relevan|terkait|perlu|dibutuhkan)(?:\s+(?:untuk|bagi|dengan|pada))?\b",
+    re.IGNORECASE,
+)
 _NEGATED_CLAUSE_RE = re.compile(
     r"(?:,|;|\s+-\s+|\s+)(?:jangan|tanpa|dilarang|hindari|kecuali)\b.*$",
     re.IGNORECASE,
@@ -388,8 +392,11 @@ _NEGATED_CLAUSE_RE = re.compile(
 
 
 def _strip_negated_clauses(goal: str) -> str:
-    """Drop leading mode tags and trailing negated constraint clauses for positive relevance."""
+    """Drop leading mode tags, trailing-negation noise lists, and negated constraint clauses."""
     cleaned = _LEADING_MODE_TAG_RE.sub("", goal).strip()
+    cleaned_no_irrel = _TRAILING_NEGATED_LIST_RE.sub(" ", cleaned).strip()
+    if cleaned_no_irrel:
+        cleaned = cleaned_no_irrel
     cleaned = _NEGATED_CLAUSE_RE.sub("", cleaned).strip()
     return cleaned if cleaned else goal
 
@@ -1256,12 +1263,17 @@ def validate_and_merge_slots(
                 "ungrounded": rep,
             })
 
+    llm_tugas: list[str] = []
     for field_name in ("konteks", "batasan", "tugas", "bukti_lulus", "keraguan_typo"):
         items = parsed.get(field_name)
         if not isinstance(items, list):
             continue
-        dest = merged.setdefault(field_name, [])
-        existing = {str(x).lower() for x in dest}
+        if field_name == "tugas":
+            dest = llm_tugas
+            existing: set[str] = set()
+        else:
+            dest = merged.setdefault(field_name, [])
+            existing = {str(x).lower() for x in dest}
         for raw_it in items:
             if not isinstance(raw_it, str):
                 continue
@@ -1305,6 +1317,9 @@ def validate_and_merge_slots(
                     "reason": "duplicate",
                     "ungrounded": [],
                 })
+
+    if llm_tugas:
+        merged["tugas"] = llm_tugas
 
     return merged, stats
 
