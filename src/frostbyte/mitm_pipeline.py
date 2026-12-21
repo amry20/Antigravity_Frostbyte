@@ -2081,6 +2081,30 @@ class MitmPipeline:
         )
         return skey, conv_pin_key
 
+    def _session_pin_idle_sec(self, pin_key: str) -> float | None:
+        """Return minimum elapsed idle seconds across active tracks for ``pin_key``."""
+        if not pin_key:
+            return None
+        now_mono = time.monotonic()
+        best_mono: float | None = None
+        for sk, ts in self._last_session_response_ts.items():
+            if not isinstance(sk, tuple) or not sk or sk[0] != pin_key:
+                continue
+            idle = max(0.0, now_mono - float(ts))
+            if best_mono is None or idle < best_mono:
+                best_mono = idle
+        if best_mono is not None:
+            return best_mono
+        now_wall = time.time()
+        best_wall: float | None = None
+        for sk, ts in self._last_session_response_wall.items():
+            if not isinstance(sk, tuple) or not sk or sk[0] != pin_key:
+                continue
+            idle = max(0.0, now_wall - float(ts))
+            if best_wall is None or idle < best_wall:
+                best_wall = idle
+        return best_wall
+
     def _record_codex_prewarm_resp(self, response_id: str) -> None:
         rid = (response_id or "").strip()
         if not rid:
@@ -2662,14 +2686,33 @@ class MitmPipeline:
                 int(eff_td_max),
                 bool(eff_reloc),
             ]
+            defer_sys_groups: tuple[str, ...] = ()
+            if self.defer_component_changes and len(contents) > 2:
+                _pin_idle = self._session_pin_idle_sec(td_pin_key)
+                _pin_ttl_sec, _ = self._resolve_model_cache_ttl_sec(model_name)
+                if _pin_idle is None or _pin_idle < _pin_ttl_sec:
+                    defer_sys_groups = ("user_rules", "skills", "subagents")
             pin_store = self.codex_pinned_system_store if codex_meta is not None else self.pinned_system_store
-            pin_res = pin_store.reconcile(wrapper, contents, strip_sig=strip_sig)
+            pin_res = pin_store.reconcile(
+                wrapper,
+                contents,
+                strip_sig=strip_sig,
+                defer_groups=defer_sys_groups,
+            )
             if pin_res["action"] == "restored":
                 system_pinned_restored = True
                 self._debug_req(
                     method, host, path,
                     f"SYS-PIN restored session={pin_res['session_key'][:24]} "
                     f"sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']} (non-structural drift)",
+                )
+            elif pin_res["action"] == "deferred":
+                system_pinned_restored = True
+                self._debug_req(
+                    method, host, path,
+                    f"SYS-PIN deferred session={pin_res['session_key'][:24]} "
+                    f"changed={pin_res['changed_groups']} sys={pin_res['prev_sys_hash']}->{pin_res['sys_hash']} "
+                    f"(kept pinned prefix to protect warm cache)",
                 )
             elif pin_res["action"] == "refreshed":
                 self.server_intel.observe_sys_pin_event(
@@ -4335,6 +4378,34 @@ class MitmPipeline:
                 elif prev_snap_is_stale:
                     # Matched lane is TTL-expired and no other lane is warm.
                     prev_snap = None
+            if prev_snap is None and req_meta.get("session_id"):
+                _curr_sid = str(req_meta.get("session_id") or "")
+                _curr_model_diag = str(usage.get("model") or req_meta.get("model") or "")
+                _best_cross_snap: dict[str, Any] | None = None
+                _best_cross_ts = -1.0
+                for other_skey, other_tracks in self._session_cache_tracks.items():
+                    if other_skey == skey or not isinstance(other_tracks, dict):
+                        continue
+                    cand_snap = other_tracks.get(lane_root)
+                    if not isinstance(cand_snap, dict):
+                        continue
+                    if str(cand_snap.get("session_id") or "") != _curr_sid:
+                        continue
+                    _cand_model = str(cand_snap.get("model") or "")
+                    if _curr_model_diag and _cand_model and _cand_model != _curr_model_diag:
+                        continue
+                    if int(cand_snap.get("cached_tokens") or 0) <= 0:
+                        continue
+                    _cand_ts = cand_snap.get("updated_at")
+                    if not isinstance(_cand_ts, (int, float)) or _cand_ts <= 0:
+                        continue
+                    if (now_wall_lane - float(_cand_ts)) >= cache_ttl_sec:
+                        continue
+                    if float(_cand_ts) > _best_cross_ts:
+                        _best_cross_ts = float(_cand_ts)
+                        _best_cross_snap = cand_snap
+                if _best_cross_snap is not None:
+                    prev_snap = _best_cross_snap
             prev_ct = int(prev_snap.get("cached_tokens") or 0) if prev_snap is not None else 0
             prev_peak_ct = int(prev_snap.get("peak_cached_tokens") or 0) if prev_snap is not None else 0
             prev_peak_at = prev_snap.get("peak_updated_at") if prev_snap is not None else None
@@ -4520,6 +4591,8 @@ class MitmPipeline:
                 next_peak_ct = max(curr_ct, prev_ct_eff)
                 next_peak_at = now_wall_drop
             new_snap = {
+                "session_id": str(req_meta.get("session_id") or ""),
+                "model": str(usage.get("model") or req_meta.get("model") or ""),
                 "sys_hash": req_meta.get("sys_hash"),
                 "tools_hash": req_meta.get("tools_hash"),
                 "gen_hash": req_meta.get("gen_hash"),

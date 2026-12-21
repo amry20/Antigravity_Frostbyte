@@ -449,6 +449,63 @@ sqz_read_file
         self.assertEqual(r1["action"], "pinned")
         self.assertTrue(r1["session_key"].startswith("msg0:"))
 
+    def test_pinned_system_store_defers_user_rules_drift_when_requested(self) -> None:
+        from frostbyte.prompt_inspector import PinnedSystemStore
+
+        def _make_wrapper(rule_body: str, *, extra_tool: bool = False) -> dict:
+            sys_text = (
+                "<user_rules>\n<RULE[user_global]>\n" + rule_body + "\n</RULE[user_global]>\n</user_rules>\n"
+                "<user_information>\nActive Workspaces:\n- d:\\Super RTK\n"
+                "Conversation ID: 49b219fd-d7eb-4aca-a470-ec5707b44e55\n</user_information>"
+            )
+            fdecls = [{"name": "read_file", "description": "Read file"}]
+            if extra_tool:
+                fdecls.append({"name": "write_file", "description": "Write file"})
+            return {
+                "systemInstruction": {"parts": [{"text": sys_text}]},
+                "tools": [{"functionDeclarations": fdecls}],
+            }
+
+        store = PinnedSystemStore(None)
+        w1 = _make_wrapper("- Rule v1.")
+        orig_si = w1["systemInstruction"]["parts"][0]["text"]
+        r1 = store.reconcile(w1, [{"role": "user", "parts": [{"text": "hi"}]}])
+        self.assertEqual(r1["action"], "pinned")
+
+        # Mid-session user_rules edit with defer_groups -> must restore pinned systemInstruction!
+        w2 = _make_wrapper("- Rule v2 edited on disk.")
+        r2 = store.reconcile(
+            w2,
+            [{"role": "user", "parts": [{"text": "hi"}]}],
+            defer_groups=("user_rules", "skills", "subagents"),
+        )
+        self.assertEqual(r2["action"], "deferred")
+        self.assertEqual(r2["changed_groups"], ["user_rules"])
+        self.assertEqual(r2["sys_hash"], r1["sys_hash"])
+        self.assertEqual(w2["systemInstruction"]["parts"][0]["text"], orig_si)
+
+        # Tool change is NOT in defer_groups -> must refresh immediately
+        w3 = _make_wrapper("- Rule v2 edited on disk.", extra_tool=True)
+        r3 = store.reconcile(
+            w3,
+            [{"role": "user", "parts": [{"text": "hi"}]}],
+            defer_groups=("user_rules", "skills", "subagents"),
+        )
+        self.assertEqual(r3["action"], "refreshed")
+        self.assertIn("tools", r3["changed_groups"])
+        self.assertIn("Rule v2", w3["systemInstruction"]["parts"][0]["text"])
+
+        # Without defer_groups (e.g. cold cache after TTL) -> user_rules refreshes cleanly
+        w4 = _make_wrapper("- Rule v3 after TTL.", extra_tool=True)
+        r4 = store.reconcile(
+            w4,
+            [{"role": "user", "parts": [{"text": "hi"}]}],
+            defer_groups=(),
+        )
+        self.assertEqual(r4["action"], "refreshed")
+        self.assertEqual(r4["changed_groups"], ["user_rules"])
+        self.assertIn("Rule v3", w4["systemInstruction"]["parts"][0]["text"])
+
     def test_relocate_dynamic_system_blocks_moves_volatile_meta_to_tail(self) -> None:
         from frostbyte.mitm_telemetry import hash_context_parts
         from frostbyte.prompt_inspector import relocate_dynamic_system_blocks

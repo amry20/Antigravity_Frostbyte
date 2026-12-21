@@ -384,3 +384,111 @@ def test_transient_400_after_proven_200_does_not_disable_shaping_or_stripping(tm
     )
     assert fresh_pipe._shaping_disabled_reason != ""
     assert fresh_pipe._strip_disabled_reason != ""
+
+
+def test_sys_pin_defers_mid_session_user_rules_edit_and_diagnoses_system_changed(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "shaping_config.json"
+    cfg_path.write_text(
+        json.dumps({"pin_system_instruction": True, "defer_component_changes": True}),
+        encoding="utf-8",
+    )
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    conv_id = "49b219fd-d7eb-4aca-a470-ec5707b44e55"
+
+    def _make_req(rule_text: str, messages: list[dict[str, object]]) -> str:
+        sys_text = (
+            f"<user_rules>\n<RULE[user_global]>\n{rule_text}\n</RULE[user_global]>\n</user_rules>\n"
+            f"<user_information>\nActive Workspaces:\n- d:\\Super RTK\nConversation ID: {conv_id}\n</user_information>"
+        )
+        return json.dumps({
+            "model": "gemini-4-carbon-medium",
+            "request": {
+                "systemInstruction": {"parts": [{"text": sys_text}]},
+                "contents": messages,
+            },
+        })
+
+    def _sse_usage(prompt_toks: int, cached_toks: int) -> bytes:
+        chunk = {
+            "response": {
+                "modelVersion": "gemini-4-carbon",
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": prompt_toks,
+                    "cachedContentTokenCount": cached_toks,
+                    "candidatesTokenCount": 20,
+                    "totalTokenCount": prompt_toks + 20,
+                },
+            }
+        }
+        return f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+
+    # Turn 1: pins rule v1 and warms cache
+    msgs1 = [{"role": "user", "parts": [{"text": "Start task"}]}]
+    out1 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=_make_req("Rule v1", msgs1),
+        )
+    )
+    sys_hash_v1 = out1.metadata["frostbyte_req"]["sys_hash"]
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        raw_content=_sse_usage(120_000, 116_000),
+        metadata=out1.metadata,
+    )
+
+    # Turn 2 (warm mid-session): AGENTS.md / user_rules edited on disk -> MUST defer & preserve sys_hash!
+    msgs2 = msgs1 + [
+        {"role": "model", "parts": [{"text": "ok"}]},
+        {"role": "user", "parts": [{"text": "Follow up"}]},
+    ]
+    out2 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=_make_req("Rule v2 edited mid-session", msgs2),
+        )
+    )
+    assert out2.metadata["frostbyte_req"]["sys_hash"] == sys_hash_v1
+    assert out2.rewritten_text is not None
+    assert "Rule v1" in out2.rewritten_text
+    assert "Rule v2" not in out2.rewritten_text
+
+    # Turn 3: if defer_component_changes=False and sys_hash changes causing cached=0,
+    # cache_drop_reason MUST be diagnosed as "system_changed" (not None)!
+    pipe.defer_component_changes = False
+    msgs3 = msgs2 + [
+        {"role": "model", "parts": [{"text": "ok2"}]},
+        {"role": "user", "parts": [{"text": "Third turn"}]},
+    ]
+    out3 = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:streamGenerateContent?alt=sse",
+            headers={"content-type": "application/json"},
+            raw_text=_make_req("Rule v3 forced refresh", msgs3),
+        )
+    )
+    assert out3.metadata["frostbyte_req"]["sys_hash"] != sys_hash_v1
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        raw_content=_sse_usage(121_500, 0),
+        metadata=out3.metadata,
+    )
+    usage_lines = [
+        json.loads(ln)
+        for ln in (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert usage_lines[-1]["cache_drop_reason"] == "system_changed"

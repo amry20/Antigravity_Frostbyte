@@ -1482,6 +1482,7 @@ class PinnedSystemStore:
         contents: list[Any] | None = None,
         *,
         strip_sig: Any = None,
+        defer_groups: set[str] | tuple[str, ...] | list[str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(wrapper, dict) or not isinstance(wrapper.get("systemInstruction"), dict):
             return {"action": "noop", "session_key": "", "sys_hash": "", "prev_sys_hash": "", "changed_groups": []}
@@ -1542,6 +1543,16 @@ class PinnedSystemStore:
         changed_groups = [
             g for g in cur_groups.keys() if cur_groups.get(g) != prev_groups.get(g)
         ]
+        defer_set = {str(g) for g in (defer_groups or ()) if g}
+        if defer_set and changed_groups and set(changed_groups).issubset(defer_set):
+            wrapper["systemInstruction"] = copy.deepcopy(existing["system_instruction"])
+            return {
+                "action": "deferred",
+                "session_key": session_key,
+                "sys_hash": prev_sys_hash,
+                "prev_sys_hash": cur_sys_hash,
+                "changed_groups": changed_groups,
+            }
         self._entries[session_key] = {
             "sys_hash": cur_sys_hash,
             "struct_hash": cur_struct_hash,
