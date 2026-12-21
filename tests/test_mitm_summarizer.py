@@ -4679,6 +4679,97 @@ class TestSmartTailCondensation(unittest.TestCase):
             self.assertNotEqual(out[-3], hist[-3])
             self.assertNotEqual(out[-2], hist[-2])
 
+    def test_fold_failed_traceback_preserves_compiler_errors(self) -> None:
+        from frostbyte.tail_condenser import _fold_failed_traceback
+
+        build_log = "\n".join(
+            [
+                "Command exited with code 1.",
+                "Building firmware target...",
+                *[f"[ {i:2d}%] Compiling unit_{i}.c" for i in range(1, 35)],
+                "src/main.c:44:9: error: 'adc_cfg' undeclared (first use in this function)",
+                "src/driver.cpp(123): error C2065: 'DMA_CH0': undeclared identifier",
+                "error[E0425]: cannot find value `sample_rate` in this scope",
+                "undefined reference to `nsi_crc16`",
+                "ninja: build stopped: subcommand failed.",
+            ]
+        )
+        folded = _fold_failed_traceback(build_log, budget=700)
+        self.assertIsNotNone(folded)
+        assert folded is not None
+        self.assertIn("src/main.c:44:9: error:", folded)
+        self.assertIn("error C2065", folded)
+        self.assertIn("error[E0425]", folded)
+        self.assertIn("undefined reference to `nsi_crc16`", folded)
+
+    def test_plan_dedup_targets_supersedes_reads_after_mcp_fb_apply_edits_and_keeps_verbatim(self) -> None:
+        from frostbyte.tail_condenser import _plan_dedup_targets
+
+        big_content = "def alpha():\n    return 42\n" * 20
+        msgs = [
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/a.py", "StartLine": 1, "EndLine": 50}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "e1",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_apply_edits",
+                                "Arguments": {"edits": [{"path": "src/a.py", "target": "42", "replacement": "99"}]},
+                            },
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "e1", "name": "call_mcp_tool", "response": {"result": "Applied 1 edit"}}}],
+            },
+        ]
+        resp_targets, _ = _plan_dedup_targets(msgs, msg_offset=0, label_unit="msg")
+        # Pre-edit read of src/a.py at msg[1] MUST be marked superseded by the fb_apply_edits write at msg[2]
+        self.assertIn((1, 0), resp_targets)
+
+        # Non-verbatim (ContextStore archived stub) ranged read must NOT supersede an earlier verbatim ranged read
+        msgs_stub = [
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/b.py", "StartLine": 1, "EndLine": 50}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "r2", "name": "read_file", "args": {"Path": "src/b.py", "StartLine": 1, "EndLine": 50}}}],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "r2",
+                            "name": "read_file",
+                            "response": {"output": "head\n[frostbyte: archived in ContextStore source #99 (20,000 B, 10 chunks)]\ntail"},
+                        }
+                    }
+                ],
+            },
+        ]
+        resp_targets_stub, _ = _plan_dedup_targets(msgs_stub, msg_offset=0, label_unit="msg")
+        self.assertNotIn((1, 0), resp_targets_stub)
+
 
 if __name__ == "__main__":
     unittest.main()

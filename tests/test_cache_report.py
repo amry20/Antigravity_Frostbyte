@@ -317,3 +317,14 @@ def test_invalid_cli_args_return_exit_2(
     rc_ttl = cli.main(["cache-report", "--data-dir", str(tmp_path), "--ttl", "-5"])
     assert rc_ttl == 2
     assert "--ttl must be >= 0" in capsys.readouterr().err
+
+
+def test_cache_report_ignores_post_invocation_state_file(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    cache_dir = data_dir / "cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "post_invocation_state.json").write_text('{"sess-1": 1}', encoding="utf-8")
+    rep = cache_report.build_cache_report(data_dir=data_dir, ttl_seconds=300, now=2000.0)
+    assert rep["exit_code"] == 0
+    assert rep["summary"]["corrupt_entries"] == 0
+    assert rep["summary"]["total_entries"] == 0

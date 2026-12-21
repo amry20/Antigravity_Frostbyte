@@ -257,7 +257,7 @@ def build_cache_report(
                 )
                 continue
 
-            if not name.endswith(".json"):
+            if not name.endswith(".json") or name == "post_invocation_state.json":
                 continue
 
             try:

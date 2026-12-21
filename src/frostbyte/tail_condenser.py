@@ -472,7 +472,9 @@ def _compress_structural_json(resp: Any, *, budget: int) -> str | None:
 
 
 _TRACEBACK_ERR_SIG_RE = re.compile(
-    r"^(?:FAILED\b|E\s+|\w*(?:Error|Exception)\s*:|fatal:|error:|AssertionError\b|SyntaxError\b|TypeError\b|ValueError\b|Command exited with code [1-9])",
+    r"(?:^(?:FAILED\b|E\s+|\w*(?:Error|Exception)\s*:|fatal:|error(?:\[[A-Z]\d+\])?:|AssertionError\b|SyntaxError\b|TypeError\b|ValueError\b|Command exited with code [1-9]|CMake Error\b)"
+    r"|[^\s:]+(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))\s*:\s*(?:fatal\s+)?error\b"
+    r"|\bundefined reference to\b)",
     re.IGNORECASE,
 )
 _TRACEBACK_FRAME_RE = re.compile(r'^\s*File "[^"]+", line \d+')
@@ -510,11 +512,12 @@ def _fold_failed_traceback(text: str, *, budget: int) -> str | None:
 
     kept: list[str] = []
     seen_ln: set[str] = set()
-    for ln in [*head, *frames[-2:], *sigs[:4]]:
+    picked_sigs = sigs if len(sigs) <= 6 else [*sigs[:2], *sigs[-4:]]
+    for ln in [*head, *frames[-2:], *picked_sigs]:
         if ln not in seen_ln:
             seen_ln.add(ln)
             kept.append(ln)
-    if lines[-1] not in seen_ln and len(kept) < 8:
+    if lines[-1] not in seen_ln and len(kept) < 10:
         kept.append(lines[-1])
 
     omitted = max(0, len(lines) - len(kept))
@@ -889,6 +892,28 @@ def _extract_path_from_args(args: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_write_paths_from_args(args: dict[str, Any]) -> list[str]:
+    """Return all file paths targeted by a write/edit tool call (including fb_apply_edits)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    single = _extract_path_from_args(args)
+    if single:
+        seen.add(single)
+        out.append(single)
+    edits = args.get("edits")
+    if not isinstance(edits, list) and isinstance(args.get("Arguments"), dict):
+        edits = args["Arguments"].get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            p = _extract_path_from_args(item)
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
 def _plan_dedup_targets(
     messages: list[Any],
     *,
@@ -931,18 +956,22 @@ def _plan_dedup_targets(
                     if isinstance(fc_id, str) and fc_id:
                         pending_by_id[fc_id] = meta
                     pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
-                elif fc_name == "call_mcp_tool":
-                    pending_by_name.setdefault(fc_name, []).append(None)
-                elif eff_name in _WRITE_TOOL_NAMES and norm_path:
-                    events.append(
-                        {
-                            "kind": "write",
-                            "m_idx": m_idx,
-                            "p_idx": p_idx,
-                            "norm_path": norm_path,
-                            "raw_path": raw_path,
-                        }
-                    )
+                else:
+                    if fc_name == "call_mcp_tool":
+                        pending_by_name.setdefault(fc_name, []).append(None)
+                    if eff_name in _WRITE_TOOL_NAMES:
+                        for wp in _extract_write_paths_from_args(eff_args):
+                            wn = _norm_dedup_path(wp)
+                            if wn:
+                                events.append(
+                                    {
+                                        "kind": "write",
+                                        "m_idx": m_idx,
+                                        "p_idx": p_idx,
+                                        "norm_path": wn,
+                                        "raw_path": wp,
+                                    }
+                                )
                 continue
 
             fr = part.get("functionResponse")
@@ -1062,9 +1091,9 @@ def _plan_dedup_targets(
                     ev["raw_bytes"],
                 )
 
-            if norm_path:
+            if norm_path and not ev.get("non_verbatim"):
                 latest_read_by_path_rng.setdefault((norm_path, ev["rng"]), ref_num)
-                if ev["rng"] == ":" and not ev.get("non_verbatim"):
+                if ev["rng"] == ":":
                     latest_full_read_by_path.setdefault(norm_path, ref_num)
             latest_read_by_sha.setdefault(ev["sha"], ref_num)
             continue
