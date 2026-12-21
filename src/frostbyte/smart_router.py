@@ -1833,6 +1833,30 @@ def compute_git_diff_hash(cwd: Path | None = None) -> str:
         return ""
 
 
+_GENERIC_TARGET_DIRS = frozenset({".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"})
+
+
+def _filter_generic_target_hints(hints: list[str] | None, prompt: str) -> list[str]:
+    """Drop overly broad directory hints unless explicitly referenced as a token in prompt."""
+    if not hints:
+        return []
+    p_low = str(prompt or "").lower()
+    filtered: list[str] = []
+    for h in hints:
+        norm = str(h or "").strip().lower().replace("\\", "/")
+        if not norm:
+            continue
+        if norm not in _GENERIC_TARGET_DIRS:
+            filtered.append(h)
+            continue
+        clean = norm.strip("/")
+        if not clean or clean == ".":
+            continue
+        if re.search(rf"\b{re.escape(clean)}\b", p_low):
+            filtered.append(h)
+    return filtered
+
+
 def pack_tools_gather_brief(
     prompt: str,
     *,
@@ -1852,14 +1876,7 @@ def pack_tools_gather_brief(
         lines.append(f"Workspace={telem['workspace_repo']} | Entries=[{entries}] | Modified=[{mods}]")
     hints = list(decision.get("target_hints") or [])
     if hints:
-        _generic_dirs = {".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"}
-        _p_low = str(prompt or "").lower()
-        filtered_hints = [
-            h
-            for h in hints
-            if str(h or "").strip().lower().replace("\\", "/") not in _generic_dirs
-            or str(h or "").strip().lower().strip("/\\") in _p_low
-        ]
+        filtered_hints = _filter_generic_target_hints(hints, prompt)
         if filtered_hints:
             ctx_txt, included, _ = pack_local_context(
                 prompt,
@@ -1877,7 +1894,8 @@ def pack_tools_gather_brief(
 def build_prespin_prompt(user_prompt: str, *, hints: list[str] | None = None, cwd: Path | None = None) -> str:
     """Build concise, scrubbed Pre-Fix Plan prompt for Stage-1 Senior Reviewer debate on coding/bug tasks."""
     scrubbed_q, _ = scrub_secrets(user_prompt[:1500])
-    ctx_txt, _, _ = pack_local_context(user_prompt, hints, cwd=cwd, max_files=2, max_file_bytes=2048, max_total_bytes=4096)
+    filtered_hints = _filter_generic_target_hints(hints, user_prompt)
+    ctx_txt, _, _ = pack_local_context(user_prompt, filtered_hints, cwd=cwd, max_files=2, max_file_bytes=2048, max_total_bytes=4096)
     diff_txt = ""
     if is_workspace_diff_relevant(user_prompt, None, cwd=cwd):
         d_raw, d_files = pack_git_diff_context(cwd=cwd, max_bytes=3072)

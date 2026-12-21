@@ -1084,13 +1084,21 @@ def externalize_large_function_responses(
         res = store.index_text(label, raw_text, source_type=ctype)
         pins = _extract_semantic_pins(raw_text, extra_meta=extra_meta)
         pin_clause = f" Pins: {pins}." if pins else ""
+        head_cut = basis[:head_chars]
+        nl_head = head_cut.rfind("\n", max(0, head_chars - 240))
+        if nl_head > 0:
+            head_cut = head_cut[:nl_head]
+        tail_cut = basis[-tail_chars:]
+        nl_tail = tail_cut.find("\n", 0, min(len(tail_cut), 240))
+        if nl_tail != -1 and nl_tail + 1 < len(tail_cut):
+            tail_cut = tail_cut[nl_tail + 1 :]
         stub = (
-            f"{basis[:head_chars]}\n\n"
+            f"{head_cut}\n\n"
             f"[frostbyte: archived in ContextStore source #{res.source_id} "
             f"({raw_bytes:,} B, {res.chunks} chunks).{pin_clause} "
             f"Read lines via fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
             f"or query via fb_search(source_id={res.source_id}, queries=[...])]\n\n"
-            f"{basis[-tail_chars:]}"
+            f"{tail_cut}"
         )
         if len(stub) >= len(basis):
             return None

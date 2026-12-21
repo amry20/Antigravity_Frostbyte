@@ -117,6 +117,39 @@ class TestCondenser(unittest.TestCase):
         self.assertIn("Traceback (most recent call last):", res.text)
         self.assertIn("ValueError: boom", res.text)
 
+    def test_strip_clixml_resets_after_objs_unescapes_and_avoids_empty_condense(self) -> None:
+        from frostbyte.condenser import strip_clixml
+
+        # 1) Text after </Objs> including angle-bracket lines must be preserved, and XML entities decoded
+        raw_mixed = (
+            "#< CLIXML\n"
+            '<Objs Version="1.1.0.1"><S S="Error">Expected &lt;int&gt; got &quot;str&quot;_x000D__x000A_</S></Objs>\n'
+            "<tag>preserved stdout</tag>\n"
+        )
+        cleaned = strip_clixml(raw_mixed)
+        self.assertIn('Expected <int> got "str"', cleaned)
+        self.assertIn("<tag>preserved stdout</tag>", cleaned)
+
+        # 2) Progress-only CLIXML should not produce a blank body after condensation banner
+        progress_only = (
+            "#< CLIXML\n"
+            '<Objs Version="1.1.0.1"><Obj S="progress"><MS><PR N="Record">'
+            "<AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>"
+            + (" " * 400)
+        )
+        res = condense(progress_only, max_bytes=2048)
+        self.assertTrue(res.condensed)
+        self.assertIn("no printable output after stripping ANSI/CLIXML", res.text)
+
+    def test_condense_preserves_final_signal_under_tight_budget(self) -> None:
+        lines = [f"INFO step {i}" for i in range(40)]
+        lines.extend(f"ERROR early warning {i}: " + ("a" * 80) for i in range(15))
+        lines.append("FATAL final_root_cause_marker: connection refused")
+        lines.extend(f"INFO cleanup {i}" for i in range(20))
+        res = condense("\n".join(lines), max_bytes=900)
+        self.assertTrue(res.condensed)
+        self.assertIn("final_root_cause_marker", res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

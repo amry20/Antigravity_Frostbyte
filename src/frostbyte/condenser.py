@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from dataclasses import dataclass
@@ -74,23 +75,37 @@ def strip_clixml(text: str) -> str:
             stripped = line.strip()
             if not stripped:
                 continue
+            ends_clixml = "</Objs>" in line
+            xml_part = line
+            trailing_plain = ""
+            if ends_clixml:
+                idx = line.rfind("</Objs>")
+                xml_part = line[: idx + len("</Objs>")]
+                trailing_plain = line[idx + len("</Objs>") :]
+                in_clixml = False
             # Extract text from error strings <S S="Error">...</S> or warning <S S="Warning">
-            error_matches = re.findall(r'<S\s+S="(?:Error|Warning|Information)">([^<]*)</S>', line, re.IGNORECASE)
+            error_matches = re.findall(r'<S\s+S="(?:Error|Warning|Information)">([^<]*)</S>', xml_part, re.IGNORECASE)
             if error_matches:
                 for chunk in error_matches:
-                    decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, chunk)
+                    decoded = html.unescape(_CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, chunk))
                     for sub in decoded.splitlines():
                         if sub.strip():
                             lines.append(sub.strip())
+                if trailing_plain.strip():
+                    lines.append(trailing_plain.strip())
                 continue
             # If line is purely XML tags or progress records, discard
-            if line.startswith("<") and line.endswith(">"):
+            if xml_part.strip().startswith("<") and xml_part.strip().endswith(">"):
+                if trailing_plain.strip():
+                    lines.append(trailing_plain.strip())
                 continue
             # Strip residual tags if any mixed content
-            cleaned = _CLIXML_TAG_RE.sub("", line).strip()
+            cleaned = _CLIXML_TAG_RE.sub("", xml_part).strip()
             if cleaned:
-                decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, cleaned)
+                decoded = html.unescape(_CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, cleaned))
                 lines.append(decoded)
+            if trailing_plain.strip():
+                lines.append(trailing_plain.strip())
         else:
             lines.append(line)
 
@@ -459,8 +474,9 @@ def _select_head_signal_tail(
         total_bytes = len("\n".join(rendered).encode("utf-8"))
 
     # If still over budget (e.g. many or very long signal lines), drop earlier signals
-    if total_bytes > budget_bytes and sig_set:
-        for idx in list(sorted(sig_set)):
+    # while keeping at least the last 2 signal lines so final errors/summaries aren't lost.
+    if total_bytes > budget_bytes and len(sig_set) > 2:
+        for idx in list(sorted(sig_set))[:-2]:
             selected.discard(idx)
             rendered, omitted = _render(selected)
             total_bytes = len("\n".join(rendered).encode("utf-8"))
@@ -607,6 +623,9 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
         else:
             strategy = f"{strategy}+head_tail"
             omitted = max(omitted, trunc_omitted)
+
+    if not candidate_body.strip():
+        candidate_body = "(no printable output after stripping ANSI/CLIXML)"
 
     final_text, out_bytes, est_saved = _format_with_header(candidate_body, raw_bytes)
     if out_bytes >= raw_bytes:

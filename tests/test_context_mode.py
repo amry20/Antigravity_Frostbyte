@@ -154,6 +154,24 @@ class ContextStoreTests(unittest.TestCase):
         self.assertIn("[frostbyte: archived in ContextStore source #", older_msg["parts"][0]["functionResponse"]["response"]["output"])
         self.assertEqual(latest_msg["parts"][0]["functionResponse"]["response"]["output"], big_text)
 
+    def test_externalize_snaps_head_and_tail_to_line_boundaries(self) -> None:
+        raw_lines = [f"LINE_{i:03d}: payload token alpha beta gamma delta" for i in range(1, 220)]
+        big_text = "\n".join(raw_lines) + "\n"
+        contents = [
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_text}}}],
+            }
+        ]
+        res = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+        self.assertEqual(res["externalized"], 1)
+        stub = contents[0]["parts"][0]["functionResponse"]["response"]["output"]
+        head_part, rest = stub.split("\n\n[frostbyte: archived in ContextStore source #", 1)
+        _, tail_part = rest.split("]\n\n", 1)
+        # Head must end on a complete line; tail must begin on a complete line
+        self.assertTrue(head_part.splitlines()[-1].endswith("delta"))
+        self.assertTrue(tail_part.splitlines()[0].startswith("LINE_"))
+
     def test_context_store_read_lines(self) -> None:
         raw = "\n".join(f"row_{i}" for i in range(1, 15))
         res = self.store.index_text("cmd:rows", raw)

@@ -5495,6 +5495,22 @@ class TestSmartCollab(unittest.TestCase):
                     self.assertNotIn("**Penengah (gemini-3.5-flash-lite):**", injected)
                     self.assertNotIn("test_dummy_0.py", injected)
 
+    def test_filter_generic_target_hints_uses_word_boundaries_and_drops_bare_dot(self) -> None:
+        hints = [".", "./", "src/", "tests/", "docs/", "src/frostbyte/hook.py"]
+        # Substring words ("source", "testing", "mydocs") and periods (".") must NOT unlock generic dirs
+        out_sub = smart_router._filter_generic_target_hints(
+            hints,
+            "perbaiki source code dan testing di mydocs.",
+        )
+        self.assertEqual(out_sub, ["src/frostbyte/hook.py"])
+
+        # Explicit directory tokens SHOULD pass through, while bare "." still stays excluded
+        out_explicit = smart_router._filter_generic_target_hints(
+            hints,
+            "cek folder src/ dan tests.",
+        )
+        self.assertEqual(out_explicit, ["src/", "tests/", "src/frostbyte/hook.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
