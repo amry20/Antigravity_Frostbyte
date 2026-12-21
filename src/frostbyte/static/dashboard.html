@@ -3984,12 +3984,15 @@ function renderOutputUsage(d) {
   const dropBreakdown = upDrops > 0 || localDrops > 0
     ? ` (${upLabel}/${fmtNum(localDrops)} local)`
     : '';
+  const subLock = (d && d.subagent_lock) || {};
+  const subDenied = Number(subLock.denied_count || 0);
   document.getElementById('usage-count').textContent =
     `${fmtNum(mainTurns)} main · ${fmtNum(helperTurns)} helper` +
     (wrTurns > 0 ? ` · ${fmtNum(wrTurns)} challenger` : '') +
     ` · ${usageProviderFilter} · ${usageScopeFilter}` +
     (anomaliesCount > 0 ? ` · ${fmtNum(anomaliesCount)} alerts${dropBreakdown}` : '') +
-    (ttlExpiredCount > 0 ? ` · ${fmtNum(ttlExpiredCount)} ttl` : '');
+    (ttlExpiredCount > 0 ? ` · ${fmtNum(ttlExpiredCount)} ttl` : '') +
+    (subDenied > 0 ? ` · ${fmtNum(subDenied)} ${subLock.label || 'subagent ditolak gembok'}` : '');
 
   document.getElementById('u-output-tok').textContent =
     `${fmtNum(stat.output_tokens || 0)} (${fmtNum(stat.candidates_tokens || 0)} text)`;

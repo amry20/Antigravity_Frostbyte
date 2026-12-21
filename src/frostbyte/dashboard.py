@@ -759,6 +759,12 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
     return state
 
 
+def _collect_subagent_lock(mitm_dir: Path) -> dict[str, Any]:
+    from .subagent_lock import summarize_subagent_lock_events
+
+    return summarize_subagent_lock_events(mitm_dir)
+
+
 def collect_metrics(
     config: Config,
     *,
@@ -1010,6 +1016,7 @@ def collect_metrics(
             },
         },
         "context_store": ContextStore(config.context_db_path).stats(),
+        "subagent_lock": _collect_subagent_lock(m_dir),
     }
 
 

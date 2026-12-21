@@ -1,6 +1,6 @@
 # AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-21. Status: aktif & teruji (`python -m pytest -q`, terakhir **1136 passed, 1 warning**).
+Diperbarui: 2026-12-21. Status: aktif & teruji (`python -m pytest -q`, terakhir **1145 passed, 1 warning**).
 
 ## Tujuan & Prinsip Inti
 - Penerus `rtk` sebagai hook `PreToolUse` / `PreInvocation` / `PostInvocation` + MITM proxy + MCP server (`frostbyte mcp`) untuk menjaga context tetap tipis tanpa memangkas rules.
@@ -53,6 +53,7 @@ Diperbarui: 2026-12-21. Status: aktif & teruji (`python -m pytest -q`, terakhir 
 - **Compaction-on-Expiry** (`context_store.py:prune_expired_tool_outputs`, `mitm_pipeline.py`): aktif default (`FROSTBYTE_COMPACTION_ON_EXPIRY=1`, rollback `=0`), memakai ambang TTL per model (`helium=180s`, `hydrogen=1800s`, override opsional `model_cache_ttl.json` atau env `FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC`). Cache hangat (<ambang) tidak memangkas history; idle >=ambang memangkas hanya `functionResponse` lama ke stub `ContextStore` yang bisa dibaca ulang sesudah lolos pagar titik impas.
 - **Restart Deep Prune** (`FROSTBYTE_RESTART_DEEP_PRUNE=1`, rollback `=0`): aktif pada panggilan pertama pasca restart terdeteksi. Untuk memuat perubahan Tahap 1, 3, 4 di proses live, restart FrostByte/proxy & dashboard lokal.
 - **Native Compact Epoch Memory Bridge & Heading-Aware Preslim (2026-12-21)**: `slim_checkpoint_contents` mempertahankan heading terstruktur (`DECISION/CONSTRAINTS/RISKS/IDEAS/OPEN/UNVERIFIED`, cap 3600 chars) pada pesan model lama; `SessionTruthTracker` bersifat git-neutral (`WRITES_SINCE_LAST_COMMIT` saat ada git, `GIT_STATUS` netral saat tanpa repo); `MitmPipeline` mengekstrak `[FROSTBYTE_EPOCH_MEMORY]` sebelum `preslim` pada `is_checkpoint=True` dan menyuntikkan blok ter-pin (`native_cp_pins.json`, `<=4400` chars / `~1100` tok) secara byte-stable ke `contents[0]` pasca-`/compact` agar prefix cache tetap hit antar-turn dan lintas restart.
+- **Subagent Lock Default Terkunci (2026-12-21)**: `subagent_lock.py` + `hook.py` + `plugin/hooks.json` mengunci `invoke_subagent` dan `define_subagent` di `PreToolUse` secara default (`manage_subagents` tetap terbuka). Izin hanya dibaca dari entry `USER_EXPLICIT` terbaru di `transcript.jsonl` via penanda awal baris `[ALLOW_SUBAGENT]` / `/allow-subagent` / `[ORCHESTRATOR]` (default kuota `4`, TTL `900s`, kedaluwarsa otomatis), disertai tamper guard atas `transcript.jsonl`, state gembok, dan runtime `hooks.json`. Telemetri penolakan tercatat di `mitm/subagent_lock_events.jsonl` dan tampil di dashboard sebagai `subagent ditolak gembok` (tanpa angka token "diselamatkan" karangan).
 
 ## Perintah Terverifikasi
 - Test suite: `python -m pytest -q`

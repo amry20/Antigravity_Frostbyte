@@ -2240,6 +2240,27 @@ def process_hook_payload(
     raw_step = payload.get("stepIdx")
     step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
 
+    from .subagent_lock import check_subagent_lock_tamper, evaluate_subagent_lock
+
+    subagent_decision = evaluate_subagent_lock(
+        tool_name,
+        args,
+        payload=payload,
+        sid=sid,
+        data_dir=cfg.data_dir,
+    )
+    if subagent_decision is not None:
+        return subagent_decision
+
+    tamper_decision = check_subagent_lock_tamper(
+        tool_name,
+        args,
+        sid=sid,
+        data_dir=cfg.data_dir,
+    )
+    if tamper_decision is not None:
+        return tamper_decision
+
     circuit_decision = _check_consecutive_tool_and_diff_circuit(
         cfg,
         sid=sid,
