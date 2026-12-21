@@ -67,7 +67,7 @@ def test_codex_responses_lossless_roundtrip_and_reasoning_preserved() -> None:
 def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_path: Path) -> None:
     pipeline = MitmPipeline(mitm_dir=tmp_path / "mitm")
     pipeline.externalize_large_responses = True
-    huge_log = ("INFO line ok\n" * 1600) + "ERROR: connection refused at port 8082\n"
+    huge_log = ("INFO line ok\n" * 3000) + "ERROR: connection refused at port 8082\n"
     body = {
         "model": "gpt-5.4",
         "instructions": "Be concise.",
@@ -125,7 +125,7 @@ def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_pat
 def test_codex_websocket_interception_rewrites_and_records_usage(tmp_path: Path) -> None:
     pipeline = MitmPipeline(mitm_dir=tmp_path / "mitm")
     pipeline.externalize_large_responses = True
-    huge_out = "x" * 24000
+    huge_out = "x" * 36000
     ws_req = {
         "type": "response.create",
         "model": "gpt-5.4",

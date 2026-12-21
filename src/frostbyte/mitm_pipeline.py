@@ -891,8 +891,8 @@ class MitmPipeline:
         self.defer_component_changes = bool(cfg.get("defer_component_changes", True))
         self.relocate_dynamic_sys_tags = bool(cfg.get("relocate_dynamic_sys_tags", True))
         self.externalize_large_responses = bool(cfg.get("externalize_large_responses", True))
-        self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 16384)))
-        self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", False))
+        self.externalize_min_bytes = max(4096, int(cfg.get("externalize_min_bytes", 32768)))
+        self.externalize_preserve_latest = bool(cfg.get("externalize_preserve_latest", True))
         self.compaction_on_expiry_enabled = (
             os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY", "1").strip().lower()
             not in {"0", "false", "no", "off"}

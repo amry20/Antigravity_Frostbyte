@@ -566,9 +566,9 @@ def test_codex_additional_tools_namespaces_and_reconnect_with_prev_id(tmp_path: 
     ]
     assert any(r["host"] == "chatgpt.com" and r["messages"] == 1 and r.get("pass_through") is True for r in ledger_rows)
 
-    # Now send an n=1 Codex incremental turn containing a large tool output (>= 16 KB) -> externalized & logged as tail_rewritten
+    # Now send an n=1 Codex incremental turn containing a large tool output (>= 32 KB) -> externalized & logged as tail_rewritten
     pipe.externalize_large_responses = True
-    large_out = "LOG_LINE_" + ("x" * 20_000)
+    large_out = "LOG_LINE_" + ("x" * 36_000)
     ext_outcome = asyncio.run(
         pipe.process_request(
             method="WS",
@@ -973,12 +973,12 @@ def test_codex_ws_prewarm_does_not_reset_idle_or_mark_reconnect_incremental(tmp_
 
 
 def test_codex_true_incremental_delta_skips_prefix_rewrite_but_externalizes(tmp_path: Path) -> None:
-    """True delta turn with previous_response_id skips PrefixRewriter but externalizes >=16KB tool outputs."""
+    """True delta turn with previous_response_id skips PrefixRewriter but externalizes >=32KB tool outputs."""
     from frostbyte.mitm_pipeline import MitmPipeline
 
     pipe = MitmPipeline(tmp_path / "mitm")
     pipe.externalize_large_responses = True
-    large_out = "tool output line\n" * 1300
+    large_out = "tool output line\n" * 2200
     delta_req = {
         "type": "response.create",
         "model": "gpt-5.4",

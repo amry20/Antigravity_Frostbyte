@@ -480,7 +480,7 @@ def default_shaping_config() -> dict[str, Any]:
         ),
         "idle_compact_ttl_sec": max(0, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_TTL_SEC", "0"))),
         "idle_compact_min_chars": max(20_000, int(os.environ.get("FROSTBYTE_MITM_IDLE_COMPACT_MIN_CHARS", "140000"))),
-        "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "0").strip().lower()
+        "restart_compact": os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "restart_compact_min_idle_sec": max(
             0, int(os.environ.get("FROSTBYTE_MITM_RESTART_COMPACT_MIN_IDLE_SEC", "240"))
@@ -533,7 +533,7 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "tool_desc_max_chars": max(
-            40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "120"))
+            40, int(os.environ.get("FROSTBYTE_MITM_TOOL_DESC_MAX_CHARS", "240"))
         ),
         "presend_condense_min_chars": max(
             0, int(os.environ.get("FROSTBYTE_MITM_PRESEND_CONDENSE_MIN_CHARS", "8000"))
@@ -543,10 +543,10 @@ def default_shaping_config() -> dict[str, Any]:
         "model_condense_enabled": os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE", "0").strip().lower()
         in {"1", "true", "yes", "on"},
         "model_condense_min_chars": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "8000"))
+            0, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_MIN_CHARS", "12000"))
         ),
         "model_condense_budget": max(
-            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "2500"))
+            300, int(os.environ.get("FROSTBYTE_MITM_MODEL_CONDENSE_BUDGET", "4000"))
         ),
         "model_condense_mode": (
             "llm_fallback"
@@ -589,8 +589,8 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "externalize_large_responses": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_RESPONSES", "1").strip().lower()
         in {"1", "true", "yes", "on"},
-        "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "16384"))),
-        "externalize_preserve_latest": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "0").strip().lower()
+        "externalize_min_bytes": max(4096, int(os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_MIN_BYTES", "32768"))),
+        "externalize_preserve_latest": os.environ.get("FROSTBYTE_MITM_EXTERNALIZE_PRESERVE_LATEST", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "codex_chain_reset_enabled": os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET", "1").strip().lower()
         in {"1", "true", "yes", "on"},

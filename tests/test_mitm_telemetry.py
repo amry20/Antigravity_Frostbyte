@@ -738,8 +738,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             m_dir = Path(tmp_str)
             dflt = default_shaping_config()
             self.assertFalse(dflt["model_condense_enabled"])
-            self.assertEqual(dflt["model_condense_min_chars"], 8000)
-            self.assertEqual(dflt["model_condense_budget"], 2500)
+            self.assertEqual(dflt["model_condense_min_chars"], 12000)
+            self.assertEqual(dflt["model_condense_budget"], 4000)
             self.assertEqual(dflt["model_condense_mode"], "deterministic")
             self.assertEqual(dflt["model_condense_llm_model"], "gemini-2.5-flash-lite")
             self.assertEqual(dflt["model_condense_thinking_budget"], 0)
@@ -1901,7 +1901,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             )
             self.assertIsNone(res2.usage_entry["cache_drop_reason"])
 
-    def test_externalize_preserve_latest_disabled_by_default_keeps_prefix_stable(self) -> None:
+    def test_externalize_preserve_latest_enabled_by_default_keeps_prefix_stable(self) -> None:
         import asyncio
         from pathlib import Path
         import tempfile
@@ -1909,8 +1909,10 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_str:
             addon = MitmPipeline(mitm_dir=Path(tmp_str))
-            self.assertFalse(addon.externalize_preserve_latest)
-            huge_out = "telemetry row ok\n" * 1500
+            self.assertTrue(addon.externalize_preserve_latest)
+            addon.rewriter.tail_eager_min_chars = 0
+            addon.rewriter.min_chars = 100_000
+            huge_out = "telemetry row ok\n" * 2500
             turn1_contents = [
                 {"role": "user", "parts": [{"text": "check logs"}]},
                 {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "cat log"}}}]},
@@ -1921,9 +1923,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 path="/v1internal:streamGenerateContent?alt=sse",
                 raw_text=json.dumps({"model": "gemini-4-hydrogen", "request": {"contents": turn1_contents}}),
             ))
-            self.assertIsNotNone(req1.rewritten_text)
-            assert req1.rewritten_text is not None
-            self.assertIn("[frostbyte: archived in ContextStore source #", req1.rewritten_text)
+            if req1.rewritten_text is not None:
+                self.assertNotIn("[frostbyte: archived in ContextStore source #", req1.rewritten_text)
             hashes1 = list(req1.metadata["frostbyte_req"]["msg_hashes"])
 
             turn2_contents = turn1_contents + [
@@ -2400,7 +2401,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             pipe = MitmPipeline(mitm_dir=mitm_dir)
             pipe.externalize_large_responses = True
             pipe.auto_compact = False
-            big_output = "Z" * 24_000
+            big_output = "Z" * 36_000
             payload = {
                 "model": "gemini-4-hydrogen",
                 "project": "p1",
