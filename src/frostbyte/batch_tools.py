@@ -493,6 +493,61 @@ def _detect_workspace_stack(
     dir_names_lower = {d.lower(): d for d, _ in top_dirs}
     tags: list[str] = []
 
+    # Load optional root .cbmignore directory exclusions so vendored/ignored folders don't pollute Stack
+    skip_sub_dirs = {
+        ".git",
+        "node_modules",
+        "bin",
+        "obj",
+        ".vs",
+        "packages",
+        "wwwroot",
+        "vendor",
+        "third_party",
+        "external",
+        "docs",
+        "test",
+        "tests",
+        "scripts",
+        "backup",
+    }
+    cbmignore = root_path / ".cbmignore"
+    if cbmignore.is_file() and time.perf_counter() < deadline:
+        try:
+            for raw_ln in cbmignore.read_text(encoding="utf-8", errors="ignore")[:4096].splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                first_seg = ln.strip("/\\").split("/", 1)[0].split("\\", 1)[0].lower()
+                if first_seg and "*" not in first_seg and "?" not in first_seg:
+                    skip_sub_dirs.add(first_seg)
+        except OSError:
+            pass
+
+    sub_scan_dirs = [d for d, _ in top_dirs[:12] if d.lower() not in skip_sub_dirs]
+
+    def _find_manifest(candidates: tuple[str, ...]) -> tuple[Path | None, str]:
+        """Find first matching manifest in root, else in 1st-level non-ignored subdirs."""
+        for name in candidates:
+            low = name.lower()
+            if low in files_lower:
+                actual = files_lower[low]
+                return root_path / actual, actual
+        if time.perf_counter() >= deadline:
+            return None, ""
+        for dname in sub_scan_dirs:
+            if time.perf_counter() >= deadline:
+                break
+            dpath = root_path / dname
+            for name in candidates:
+                p = dpath / name
+                try:
+                    if p.is_file():
+                        return p, f"{dname}/{name}"
+                except OSError:
+                    pass
+        return None, ""
+
     # 1. .NET solutions / projects
     sln_files = [f for f in top_files if f.lower().endswith((".sln", ".slnx"))]
     csproj_files = [f for f in top_files if f.lower().endswith(".csproj")]
@@ -575,34 +630,48 @@ def _detect_workspace_stack(
         tags.append("Earthworm C")
     if any("ringserver" in k for k in dir_names_lower) or any("ringserver" in k for k in files_lower):
         tags.append("Ringserver")
-    if "platformio.ini" in files_lower:
-        tags.append("PlatformIO")
-    elif ("sdkconfig" in files_lower or "sdkconfig.defaults" in files_lower) and "cmakelists.txt" in files_lower:
-        tags.append("ESP-IDF C/C++ (CMakeLists.txt)")
-    elif "cmakelists.txt" in files_lower:
-        tags.append(f"C/C++ ({files_lower['cmakelists.txt']})")
+    pio_path, pio_rel = _find_manifest(("platformio.ini",))
+    cmake_path, cmake_rel = _find_manifest(("CMakeLists.txt", "cmakelists.txt"))
+    if pio_path is not None:
+        tags.append(f"PlatformIO ({pio_rel})" if "/" in pio_rel else "PlatformIO")
+    elif cmake_path is not None:
+        cmake_dir = cmake_path.parent
+        has_sdkcfg = (cmake_dir / "sdkconfig").is_file() or (cmake_dir / "sdkconfig.defaults").is_file()
+        if has_sdkcfg:
+            tags.append(f"ESP-IDF C/C++ ({cmake_rel})")
+        else:
+            tags.append(f"C/C++ ({cmake_rel})")
     elif "makefile" in files_lower and not has_earthworm:
         tags.append(f"Make ({files_lower['makefile']})")
 
     # 3. Python
-    if "pyproject.toml" in files_lower:
-        tags.append("Python (pyproject.toml)")
-    elif "setup.py" in files_lower or "requirements.txt" in files_lower:
-        marker = files_lower.get("setup.py") or files_lower["requirements.txt"]
-        tags.append(f"Python ({marker})")
+    py_path, py_rel = _find_manifest(("pyproject.toml", "setup.py", "requirements.txt"))
+    if py_path is not None:
+        py_ver = ""
+        if py_path.name.lower() == "pyproject.toml" and time.perf_counter() < deadline:
+            try:
+                py_chunk = py_path.read_text(encoding="utf-8", errors="ignore")[:8192]
+                m_py = re.search(r'requires-python\s*=\s*["\']([^"\']+)["\']', py_chunk)
+                if m_py:
+                    py_ver = f" {m_py.group(1).strip()}"
+            except OSError:
+                pass
+        tags.append(f"Python{py_ver} ({py_rel})")
 
     # 4. Node / TypeScript / bundlers
     has_esbuild_file = any(k.startswith("esbuild.") for k in files_lower)
     has_vite_file = any(k.startswith("vite.config.") for k in files_lower)
-    if "package.json" in files_lower:
+    pkg_path, pkg_rel = _find_manifest(("package.json",))
+    if pkg_path is not None:
+        pkg_dir = pkg_path.parent
         bundlers: list[str] = []
-        if has_esbuild_file:
+        if has_esbuild_file or any(pkg_dir.glob("esbuild.*")):
             bundlers.append("esbuild")
-        if has_vite_file:
+        if has_vite_file or any(pkg_dir.glob("vite.config.*")):
             bundlers.append("Vite")
         if time.perf_counter() < deadline:
             try:
-                pkg_raw = (root_path / files_lower["package.json"]).read_text(encoding="utf-8", errors="ignore")[:16384]
+                pkg_raw = pkg_path.read_text(encoding="utf-8", errors="ignore")[:16384]
                 if "esbuild" in pkg_raw and "esbuild" not in bundlers:
                     bundlers.append("esbuild")
                 if '"vite"' in pkg_raw and "Vite" not in bundlers:
@@ -611,19 +680,58 @@ def _detect_workspace_stack(
                     bundlers.append("Next.js")
             except OSError:
                 pass
-        lang = "Node/TS" if "tsconfig.json" in files_lower else "Node"
+        lang = "Node/TS" if (pkg_dir / "tsconfig.json").is_file() else "Node"
         extra = f" + {', '.join(bundlers)}" if bundlers else ""
-        tags.append(f"{lang} (package.json{extra})")
+        tags.append(f"{lang} ({pkg_rel}{extra})")
     elif has_esbuild_file:
         tags.append("esbuild")
 
-    # 5. Rust / Go
-    if "cargo.toml" in files_lower:
-        tags.append("Rust (Cargo.toml)")
-    if "go.mod" in files_lower:
-        tags.append("Go (go.mod)")
+    # 5. Rust / Go / Java / Dart
+    cargo_path, cargo_rel = _find_manifest(("Cargo.toml",))
+    if cargo_path is not None:
+        rust_ed = ""
+        if time.perf_counter() < deadline:
+            try:
+                cargo_chunk = cargo_path.read_text(encoding="utf-8", errors="ignore")[:4096]
+                m_ed = re.search(r'^\s*edition\s*=\s*["\'](\d{4})["\']', cargo_chunk, re.MULTILINE)
+                if m_ed:
+                    rust_ed = f" {m_ed.group(1)}"
+            except OSError:
+                pass
+        tags.append(f"Rust{rust_ed} ({cargo_rel})")
 
-    return " | ".join(tags[:5])
+    gomod_path, gomod_rel = _find_manifest(("go.mod",))
+    if gomod_path is not None:
+        go_ver = ""
+        if time.perf_counter() < deadline:
+            try:
+                go_chunk = gomod_path.read_text(encoding="utf-8", errors="ignore")[:2048]
+                m_go = re.search(r"^\s*go\s+(\d+\.\d+(?:\.\d+)?)", go_chunk, re.MULTILINE)
+                if m_go:
+                    go_ver = f" {m_go.group(1)}"
+            except OSError:
+                pass
+        tags.append(f"Go{go_ver} ({gomod_rel})")
+
+    java_path, java_rel = _find_manifest(("pom.xml", "build.gradle.kts", "build.gradle"))
+    if java_path is not None:
+        jlabel = "Kotlin/Gradle" if java_path.name.lower().endswith(".kts") else (
+            "Java/Gradle" if "gradle" in java_path.name.lower() else "Java"
+        )
+        tags.append(f"{jlabel} ({java_rel})")
+
+    pubspec_path, pubspec_rel = _find_manifest(("pubspec.yaml",))
+    if pubspec_path is not None:
+        dlabel = "Dart"
+        if time.perf_counter() < deadline:
+            try:
+                if "flutter:" in pubspec_path.read_text(encoding="utf-8", errors="ignore")[:4096]:
+                    dlabel = "Flutter/Dart"
+            except OSError:
+                pass
+        tags.append(f"{dlabel} ({pubspec_rel})")
+
+    return " | ".join(tags[:6])
 
 
 def session_snapshot(

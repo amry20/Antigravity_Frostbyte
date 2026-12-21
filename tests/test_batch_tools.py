@@ -235,3 +235,35 @@ def test_session_snapshot_detects_multiple_dotnet_target_frameworks(tmp_path: Pa
     assert "Stack: .NET 10 / .NET 8 (NSI-AD24_NEO1_SYS.sln)" in snap
 
 
+def test_session_snapshot_detects_polyglot_monorepo_versions_and_respects_cbmignore(tmp_path: Path) -> None:
+    (tmp_path / ".cbmignore").write_text("vendored_go/\n", encoding="utf-8")
+    (tmp_path / "vendored_go").mkdir()
+    (tmp_path / "vendored_go" / "go.mod").write_text("module vendored\n\ngo 1.21\n", encoding="utf-8")
+
+    (tmp_path / "rust_core").mkdir()
+    (tmp_path / "rust_core" / "Cargo.toml").write_text(
+        '[package]\nname = "core"\nedition = "2024"\n', encoding="utf-8"
+    )
+    (tmp_path / "py_tools").mkdir()
+    (tmp_path / "py_tools" / "pyproject.toml").write_text(
+        '[project]\nname = "tools"\nrequires-python = ">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text(
+        json.dumps({"devDependencies": {"vite": "^6.0.0"}}), encoding="utf-8"
+    )
+    (tmp_path / "web" / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "firmware").mkdir()
+    (tmp_path / "firmware" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8")
+    (tmp_path / "firmware" / "sdkconfig").write_text("CONFIG_IDF_TARGET=\"esp32s3\"\n", encoding="utf-8")
+
+    snap = session_snapshot(str(tmp_path))
+    assert "ESP-IDF C/C++ (firmware/CMakeLists.txt)" in snap
+    assert "Python >=3.11 (py_tools/pyproject.toml)" in snap
+    assert "Node/TS (web/package.json + Vite)" in snap
+    assert "Rust 2024 (rust_core/Cargo.toml)" in snap
+    # Ignored in .cbmignore must NOT pollute Stack
+    assert "Go 1.21" not in snap
+
+
+
