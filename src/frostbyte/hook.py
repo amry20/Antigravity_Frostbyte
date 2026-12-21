@@ -2492,9 +2492,17 @@ def process_hook_payload(
                     return {"decision": "allow"}
                 hint = _build_read_guard_hint(cfg, abs_path, suffix)
                 if not bounded:
-                    line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines)
+                    grace_lines = min(40, max(0, cfg.guard_read_max_lines // 5)) if suffix not in _DATA_LOG_SUFFIXES else 0
+                    line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines + grace_lines)
                     byte_size = _file_byte_size(file_path)
-                    exceeds_lines = line_count is not None and line_count > cfg.guard_read_max_lines
+                    within_grace = (
+                        grace_lines > 0
+                        and line_count is not None
+                        and line_count <= cfg.guard_read_max_lines + grace_lines
+                        and byte_size is not None
+                        and byte_size <= cfg.guard_read_max_bytes
+                    )
+                    exceeds_lines = line_count is not None and line_count > cfg.guard_read_max_lines and not within_grace
                     exceeds_bytes = byte_size is not None and byte_size > cfg.guard_read_max_bytes
                     if exceeds_lines or exceeds_bytes:
                         if (

@@ -2120,6 +2120,11 @@ def test_classify_prompt_skips_harness_retry_and_idiomatic_bikin_halu_question()
     assert ok_q is False
     assert cls_q.action == "skip_pure_question"
 
+    for explore_q in ("pelajari project ini", "Pelajari project di workspace ini"):
+        ok_e, cls_e = should_trigger_auto_improve(explore_q)
+        assert ok_e is False
+        assert cls_e.action == "skip_exploration_only"
+
 
 def test_small_model_selective_and_concise_prompt_improver(tmp_path: Path) -> None:
     """Small-model safeguards: skip non-repo chat/opinion/rating/casual continuation & already-clear prompts; keep compact auto output to 1-3 concise lines."""

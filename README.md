@@ -166,7 +166,7 @@ Close the single console window (`X` or `Ctrl+C`) to stop both the MITM proxy an
 | `FROSTBYTE_DATA_DIR` | `%LOCALAPPDATA%\frostbyte` | Directory for `cache/`, `ledger.jsonl`, and `mitm/` |
 | `FROSTBYTE_BYPASS` | `0` | Set to `1` to bypass condensation globally |
 | `FROSTBYTE_GUARD_READS` | `1` | Enabled by default (`0` to disable) to block oversized un-ranged file reads and route to `frostbyte read` |
-| `FROSTBYTE_GUARD_READ_MAX_LINES` | `200` | Line threshold when `FROSTBYTE_GUARD_READS=1` |
+| `FROSTBYTE_GUARD_READ_MAX_LINES` | `513` | Line threshold when `FROSTBYTE_GUARD_READS=1` (with `32 KB` byte cap) |
 | `FROSTBYTE_GUARD_URLS` | `0` | Set to `1` to guard direct `read_url_content` calls |
 | `FROSTBYTE_LLM` | `0` | Set to `1` to enable optional Gemini Flash Level 2 condensation |
 | `FROSTBYTE_LLM_MIN_BYTES` | `8192` | Minimum raw output bytes required before invoking Level 2 |

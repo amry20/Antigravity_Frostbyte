@@ -311,6 +311,20 @@ class TestFrostShield(unittest.TestCase):
             )
             self.assertEqual(res_min["decision"], "deny")
 
+            # 4. File slightly over 200 lines (e.g. 222 lines, ~8 KB <= 16 KB) -> allowed whole without 22-line chop
+            readme_222 = Path(tmp) / "README.md"
+            readme_222.write_text("\n".join(f"Line {i}: documentation text" for i in range(222)), encoding="utf-8")
+            res_222 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(readme_222), "StartLine": 1, "EndLine": 250}}},
+                config=cfg,
+            )
+            self.assertEqual(res_222, {"decision": "allow"})
+
+            # 5. Default Config uses 513 lines with 32 KB slice cap
+            default_cfg = Config(data_dir=Path(tmp))
+            self.assertEqual(default_cfg.guard_read_max_lines, 513)
+            self.assertEqual(default_cfg.guard_read_max_bytes * 2, 32768)
+
     def test_100_turn_replay_cache_integrity_checkpoint_compression_and_latency(self) -> None:
         import asyncio
         import hashlib

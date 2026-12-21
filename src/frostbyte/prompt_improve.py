@@ -313,7 +313,8 @@ _EXPLORATION_INTENT_RE = re.compile(
 
 _EXPLORATION_EXCLUDE_VERB_RE = re.compile(
     r"\b(?:fix|perbaiki|benerin|ubah|ganti|tambah|tambahkan|hapus|audit|refactor|implement|"
-    r"update|rapikan|buat|buatkan|bikin|tulis|commit|pasang|install|debug|optimasi|migrasi|sinkron)\b",
+    r"update|rapikan|buat|buatkan|bikin|tulis|commit|pasang|install|debug|optimasi|migrasi|sinkron|"
+    r"periksa|cek|investigasi|trace|analisis)\b",
     re.IGNORECASE,
 )
 
@@ -326,6 +327,8 @@ def _is_exploration_only_prompt(text: str) -> bool:
     if not _EXPLORATION_INTENT_RE.search(clean):
         return False
     if _EXPLORATION_EXCLUDE_VERB_RE.search(clean):
+        return False
+    if _extract_paths(clean):
         return False
     return True
 
@@ -516,6 +519,8 @@ def should_trigger_auto_improve(prompt: str) -> tuple[bool, PromptClassification
     clean = str(prompt or "").strip()
     if _is_already_clear_prompt(clean):
         return False, PromptClassification("skip_already_clear", "already_clear_prompt")
+    if _is_exploration_only_prompt(clean):
+        return False, PromptClassification("skip_exploration_only", "exploration_only_prompt")
     return True, cls
 
 
