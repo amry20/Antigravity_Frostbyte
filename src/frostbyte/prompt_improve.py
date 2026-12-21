@@ -1959,7 +1959,7 @@ def validate_and_merge_slots(
                     not has_path_or_num
                     and bool(
                         re.search(
-                            r"\b(merujuk pada|maksudnya|typo dari|salah ketik|ejaan|seharusnya)\b",
+                            r"\b(merujuk pada|maksudnya|typo|salah ketik|ejaan|seharusnya)\b",
                             raw_typo_body,
                             re.IGNORECASE,
                         )

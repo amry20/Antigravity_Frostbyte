@@ -459,6 +459,32 @@ def _select_head_signal_tail(
     rendered, omitted = _render(selected)
     total_bytes = len("\n".join(rendered).encode("utf-8"))
     if total_bytes <= budget_bytes:
+        # Fill remaining budget by expanding head/tail inward instead of omitting
+        # useful middle lines when plenty of budget_bytes is still available.
+        if omitted > 0 and total_bytes < budget_bytes:
+            lo = head_count
+            hi = max(0, n - tail_count) - 1
+            take_lo = True
+            added_extras: list[int] = []
+            while lo <= hi:
+                cand = lo if take_lo else hi
+                if take_lo:
+                    lo += 1
+                else:
+                    hi -= 1
+                take_lo = not take_lo
+                if cand in selected:
+                    continue
+                line_cost = len(lines[cand].encode("utf-8")) + 1
+                if total_bytes + line_cost > budget_bytes:
+                    break
+                selected.add(cand)
+                added_extras.append(cand)
+                total_bytes += line_cost
+            rendered, omitted = _render(selected)
+            while added_extras and len("\n".join(rendered).encode("utf-8")) > budget_bytes:
+                selected.discard(added_extras.pop())
+                rendered, omitted = _render(selected)
         return rendered, omitted
 
     # Progressively trim non-signal middle/head/tail lines until within budget_bytes
@@ -594,10 +620,11 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
 
-    # Passthrough when already compact (< 4 KB unless massive duplicate spam)
+    # Passthrough when already within max_bytes unless substantial duplicate/whitespace spam
+    passthrough_floor = raw_bytes // 2 if raw_bytes <= 4096 else int(raw_bytes * 0.75)
     if raw_bytes <= max_bytes and (
         cleaned_bytes >= raw_bytes - 32
-        or (raw_bytes <= 4096 and cleaned_bytes > raw_bytes // 2)
+        or cleaned_bytes > passthrough_floor
     ):
         return CondenseResult(
             text=text,

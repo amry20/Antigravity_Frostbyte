@@ -1851,6 +1851,28 @@ def test_llm_slot_allows_ordered_plan_without_citations_and_rejects_vague_bukti_
     assert any(r.startswith("fabricated_ref:") for r in reasons)
 
 
+def test_trivial_typo_noise_rejects_dianggap_sebagai_typo() -> None:
+    from frostbyte.prompt_improve import PromptEvidence, validate_and_merge_slots
+
+    ev = PromptEvidence(mode="repo_with_memory", cwd=".")
+    det = {
+        "tujuan": "Mengaudit pemborosan token.",
+        "konteks": [],
+        "batasan": [],
+        "tugas": [],
+        "bukti_lulus": [],
+        "keraguan_typo": [],
+    }
+    raw_json = json.dumps({
+        "keraguan_typo": [
+            "Penggunaan kata 'tken' pada prompt pengguna dianggap sebagai typo untuk kata 'token'."
+        ]
+    })
+    merged, stats = validate_and_merge_slots("tken masih boros", ev, det, raw_json)
+    assert merged["keraguan_typo"] == []
+    assert any(r["reason"] == "trivial_typo_noise" for r in stats["rejected_items"])
+
+
 
 
 

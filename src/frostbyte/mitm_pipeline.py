@@ -382,6 +382,9 @@ class MitmPipeline:
         self._helper_disabled_reason = ""
         self._helper_shaping_disabled_reason = ""
         self._strip_disabled_reason = ""
+        self._shaping_succeeded_count = 0
+        self._helper_shaping_succeeded_count = 0
+        self._strip_succeeded_count = 0
         self.helper_max_bytes = int(os.environ.get("FROSTBYTE_MITM_HELPER_MAX_BYTES", DEFAULT_HELPER_MAX_BYTES))
         self.helper_thinking_shape = (
             os.environ.get("FROSTBYTE_MITM_HELPER_THINKING", "1").strip().lower() in {"1", "true", "yes", "on"}
@@ -876,6 +879,7 @@ class MitmPipeline:
             or getattr(self, "tool_desc_max_chars", None) != new_td_max
         ):
             self._strip_disabled_reason = ""
+            self._strip_succeeded_count = 0
         self.disabled_prompt_components = new_disabled
         self.minify_tool_schemas = new_minify
         self.compact_manifests = new_compact_manifests
@@ -4181,13 +4185,37 @@ class MitmPipeline:
                         output_items=output_items,
                         is_prewarm=bool(req_meta.get("is_prewarm")),
                     )
+        if status_code == 200:
+            if req_meta["budget_shaped"]:
+                if req_meta.get("is_helper") or req_meta.get("is_checkpoint"):
+                    self._helper_shaping_succeeded_count += 1
+                else:
+                    self._shaping_succeeded_count += 1
+            if req_meta.get("stripped_count", 0) > 0:
+                self._strip_succeeded_count += 1
         if req_meta["budget_shaped"] and status_code == 400:
             if (req_meta.get("is_helper") or req_meta.get("is_checkpoint")) and not self._helper_shaping_disabled_reason:
-                self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
-                self._debug_req(method, host, path, f"AUTO-DISABLED helper budget shaping: {self._helper_shaping_disabled_reason}")
+                if self._helper_shaping_succeeded_count == 0:
+                    self._helper_shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                    self._debug_req(method, host, path, f"AUTO-DISABLED helper budget shaping: {self._helper_shaping_disabled_reason}")
+                else:
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"SHAPING-400-IGNORED helper (proven_200={self._helper_shaping_succeeded_count}): {req_meta['shaping_reason']}",
+                    )
             elif not req_meta.get("is_helper") and not req_meta.get("is_checkpoint") and not self._shaping_disabled_reason:
-                self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
-                self._debug_req(method, host, path, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
+                if self._shaping_succeeded_count == 0:
+                    self._shaping_disabled_reason = f"upstream 400 on {req_meta['shaping_reason']}"
+                    self._debug_req(method, host, path, f"AUTO-DISABLED budget shaping: {self._shaping_disabled_reason}")
+                else:
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"SHAPING-400-IGNORED (proven_200={self._shaping_succeeded_count}): {req_meta['shaping_reason']}",
+                    )
         if req_meta.get("compacted") and not req_meta.get("codex_chain_reset") and status_code == 400 and not self._compact_disabled_reason:
             self._compact_disabled_reason = f"upstream 400 at compact_boundary={req_meta.get('compact_boundary', 0)}"
             self._debug_req(method, host, path, f"AUTO-DISABLED auto_compact: {self._compact_disabled_reason}")
@@ -4202,8 +4230,16 @@ class MitmPipeline:
             self._helper_disabled_reason = f"upstream 400 on helper condense ({req_meta.get('model') or '-'})"
             self._debug_req(method, host, path, f"AUTO-DISABLED helper condense: {self._helper_disabled_reason}")
         if req_meta.get("stripped_count", 0) > 0 and status_code == 400 and not self._strip_disabled_reason:
-            self._strip_disabled_reason = f"upstream 400 on stripped prompt ({req_meta.get('stripped_ids', [])[:4]})"
-            self._debug_req(method, host, path, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
+            if self._strip_succeeded_count == 0:
+                self._strip_disabled_reason = f"upstream 400 on stripped prompt ({req_meta.get('stripped_ids', [])[:4]})"
+                self._debug_req(method, host, path, f"AUTO-DISABLED prompt stripping: {self._strip_disabled_reason}")
+            else:
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"STRIP-400-IGNORED (proven_200={self._strip_succeeded_count}): kept prompt stripping active to protect warm prefix cache",
+                )
 
         cache_drop_reason = ""
         wire_identical_drop: bool | None = None

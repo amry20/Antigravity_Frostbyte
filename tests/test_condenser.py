@@ -150,6 +150,25 @@ class TestCondenser(unittest.TestCase):
         self.assertTrue(res.condensed)
         self.assertIn("final_root_cause_marker", res.text)
 
+    def test_4k_to_8k_normal_output_passthrough_and_fills_budget(self) -> None:
+        # 1) ~5.5 KB output with minor whitespace passes through losslessly when <= max_bytes
+        normal_lines = [f"row {i:03d}: metric_a={i * 7} metric_b={i * 13} status=ok   " for i in range(95)]
+        raw_5k = "\n".join(normal_lines)
+        self.assertGreater(len(raw_5k.encode("utf-8")), 4096)
+        self.assertLessEqual(len(raw_5k.encode("utf-8")), 8192)
+        res_pass = condense(raw_5k, max_bytes=8192)
+        self.assertFalse(res_pass.condensed)
+        self.assertEqual(res_pass.strategy, "passthrough")
+
+        # 2) ~11 KB output (100 lines) with max_bytes=8192 should utilize budget instead of stopping at ~4.5 KB
+        big_lines = [f"line {i:03d}: " + ("x" * 95) for i in range(105)]
+        raw_11k = "\n".join(big_lines)
+        res_big = condense(raw_11k, max_bytes=8192)
+        self.assertTrue(res_big.condensed)
+        self.assertLessEqual(res_big.out_bytes, 8192)
+        self.assertGreater(res_big.out_bytes, 6500)
+        self.assertGreater(res_big.out_lines, 60)
+
 
 if __name__ == "__main__":
     unittest.main()

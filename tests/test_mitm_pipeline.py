@@ -305,3 +305,82 @@ def test_defer_component_changes_preserves_running_session_prefix(tmp_path: Path
     assert "frostbyte_req" in out_b1.metadata
     assert out_b1.rewritten_text is not None
     assert "optional_tool" not in out_b1.rewritten_text
+
+
+def test_transient_400_after_proven_200_does_not_disable_shaping_or_stripping(tmp_path: Path) -> None:
+    """A single transient 400 after prior 200 successes must not globally disable shaping or stripping."""
+    import time
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    meta = {
+        "frostbyte_req": {
+            "host": "daily-cloudcode-pa.googleapis.com",
+            "path": "/v1internal:streamGenerateContent?alt=sse",
+            "method": "POST",
+            "model": "gemini-4-neon",
+            "turn_kind": "routine_tool",
+            "is_helper": False,
+            "is_checkpoint": False,
+            "budget_shaped": True,
+            "shaping_reason": "maxOutputTokens:262144->16384",
+            "stripped_count": 24,
+            "stripped_ids": ["tool:swarm", "sys:subagents"],
+            "messages": 6,
+            "rewrite_ms": 1.0,
+            "session_id": "sess12345678",
+            "start_mono": time.monotonic(),
+            "ts": "2026-12-21T12:00:00Z",
+            "thinking_budget_req": None,
+            "thinking_level_req": "MEDIUM",
+            "max_output_tokens_req": 16384,
+            "mitm_rewritten": True,
+            "sys_hash": "s1",
+            "tools_hash": "t1",
+            "gen_hash": "g1",
+            "context_config_hash": "c1",
+        }
+    }
+    ok_body = json.dumps({
+        "usageMetadata": {
+            "promptTokenCount": 50000,
+            "candidatesTokenCount": 100,
+            "cachedContentTokenCount": 45000,
+            "totalTokenCount": 50100,
+        }
+    }).encode("utf-8")
+    # 1. Proven 200 increments success counters
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=ok_body,
+        metadata=meta,
+    )
+    assert pipe._shaping_succeeded_count == 1
+    assert pipe._strip_succeeded_count == 1
+
+    # 2. Subsequent transient 400 must NOT disable shaping or stripping globally
+    pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=400,
+        headers={"content-type": "application/json"},
+        raw_content=b'{"error":{"code":400,"message":"transient"}}',
+        metadata=meta,
+    )
+    assert pipe._shaping_disabled_reason == ""
+    assert pipe._strip_disabled_reason == ""
+
+    # 3. Fresh pipeline with 0 prior 200s STILL auto-disables on first 400
+    fresh_pipe = MitmPipeline(mitm_dir=tmp_path / "fresh")
+    fresh_pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=400,
+        headers={"content-type": "application/json"},
+        raw_content=b'{"error":{"code":400,"message":"unsupported"}}',
+        metadata=meta,
+    )
+    assert fresh_pipe._shaping_disabled_reason != ""
+    assert fresh_pipe._strip_disabled_reason != ""
