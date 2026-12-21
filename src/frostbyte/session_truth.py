@@ -182,6 +182,9 @@ class SessionTruthTracker:
             return {}
         user_prompts: list[str] = []
         verified_writes: list[str] = []
+        writes_since_last_commit: list[str] = []
+        has_git_activity = False
+        saw_git_commit_ok = False
         read_only_files: list[str] = []
         recent_cmds: list[dict[str, Any]] = []
         active_errors: list[str] = []
@@ -246,6 +249,7 @@ class SessionTruthTracker:
                         if ok:
                             for wp in paths:
                                 _push_unique(verified_writes, wp, limit=32)
+                                _push_unique(writes_since_last_commit, wp, limit=32)
                                 norm_wp = wp.replace("\\", "/").lower()
                                 read_only_files[:] = [
                                     r for r in read_only_files if r.replace("\\", "/").lower() != norm_wp
@@ -259,6 +263,11 @@ class SessionTruthTracker:
                                 _push_unique(read_only_files, rp, limit=24)
                     elif eff_name in _EXTRA_CMD_TOOLS:
                         cmd_lbl = _extract_cmd_label(eff_name, eff_args)
+                        if re.search(r"(?:^|[;&|]\s*)git\s+", cmd_lbl, re.IGNORECASE):
+                            has_git_activity = True
+                            if ok and re.search(r"\bgit\s+commit\b", cmd_lbl, re.IGNORECASE):
+                                writes_since_last_commit.clear()
+                                saw_git_commit_ok = True
                         recent_cmds.append({"cmd": cmd_lbl, "ok": ok, "brief": brief})
                         if len(recent_cmds) > 8:
                             del recent_cmds[: len(recent_cmds) - 8]
@@ -295,12 +304,21 @@ class SessionTruthTracker:
 
             merged_cmds = recent_cmds if recent_cmds else list(prev.get("recent_commands") or [])
             merged_errs = active_errors if recent_cmds else list(prev.get("active_errors") or [])
+            merged_has_git = bool(has_git_activity or prev.get("has_git_activity"))
+            if saw_git_commit_ok:
+                merged_uncommitted = list(writes_since_last_commit)
+            else:
+                merged_uncommitted = list(prev.get("writes_since_last_commit") or [])
+                for wp in writes_since_last_commit:
+                    _push_unique(merged_uncommitted, wp, limit=32)
 
             entry = {
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "messages_seen": len(contents),
                 "user_prompts": merged_prompts,
                 "verified_writes": merged_writes,
+                "writes_since_last_commit": merged_uncommitted,
+                "has_git_activity": merged_has_git,
                 "read_only_files": merged_reads,
                 "recent_commands": merged_cmds,
                 "active_errors": merged_errs,
@@ -342,6 +360,14 @@ class SessionTruthTracker:
             lines.append("VERIFIED_WRITES:")
             for w in writes[-20:]:
                 lines.append(f"  - [VERIFIED_WRITTEN] {w}")
+        has_git = bool(entry.get("has_git_activity"))
+        uncommitted = entry.get("writes_since_last_commit") or []
+        if has_git and uncommitted:
+            lines.append("WRITES_SINCE_LAST_COMMIT (UNCOMMITTED — do NOT claim working tree is clean):")
+            for w in uncommitted[-20:]:
+                lines.append(f"  - [UNCOMMITTED] {w}")
+        elif not has_git and writes:
+            lines.append("GIT_STATUS: no git commands observed in this session (do NOT invent git/commit claims).")
         if reads:
             lines.append("READ_ONLY_INSPECTED (do NOT label as edited unless also in VERIFIED_WRITES):")
             for r in reads[-12:]:

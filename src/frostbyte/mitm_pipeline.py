@@ -305,6 +305,11 @@ class MitmPipeline:
         self._externalize_preserved_raw_indices: dict[tuple[str, ...], set[int]] = {}
         self._prune_epochs_path = d / "prune_epochs.json"
         self._prune_epochs: dict[tuple[str, ...], dict[str, Any]] = self._load_prune_epochs()
+        # Native /compact Epoch Memory pins: byte-stable per (scope, sha256(msg0_text))
+        # so post-compact prefix stays cacheable across turns and restarts.
+        self._native_cp_pins_path = d / "native_cp_pins.json"
+        self._native_cp_pins: dict[str, str] = self._load_native_cp_pins()
+        self._last_native_cp_mem_key: tuple[str, float] | None = None
         # Optional per-model empirical TTL override table (model_cache_ttl.json).
         self._model_ttl_path = d / "model_cache_ttl.json"
         self._model_ttl_overrides: dict[str, float] = self._load_model_cache_ttls()
@@ -474,6 +479,211 @@ class MitmPipeline:
             tmp.replace(self._strip_pins_path)
         except Exception:
             pass
+
+    def _load_native_cp_pins(self) -> dict[str, str]:
+        try:
+            raw = json.loads(self._native_cp_pins_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in list(raw.items())[-32:]
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+
+    def _save_native_cp_pins(self) -> None:
+        try:
+            if len(self._native_cp_pins) > 32:
+                keys = list(self._native_cp_pins.keys())[-32:]
+                self._native_cp_pins = {k: self._native_cp_pins[k] for k in keys}
+            self._native_cp_pins_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._native_cp_pins_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._native_cp_pins, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._native_cp_pins_path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_native_compaction_summary_msg(msg: Any) -> bool:
+        if not isinstance(msg, dict):
+            return False
+        parts = msg.get("parts")
+        if not isinstance(parts, list):
+            return False
+        for p in parts:
+            if not isinstance(p, dict) or p.get("thought") is True:
+                continue
+            txt = p.get("text")
+            if not isinstance(txt, str) or not txt:
+                continue
+            low = txt.lower()
+            if (
+                "# resuming from a compaction" in low
+                or "this summary was generated at " in low
+                or "summary of the conversation history that has been truncated" in low
+            ):
+                return True
+        return False
+
+    def _capture_native_checkpoint_epoch_memory(
+        self,
+        contents: list[Any],
+        *,
+        fb_sid: str,
+        truth_key: str,
+        method: str,
+        host: str,
+        path: str,
+    ) -> None:
+        """Extract deterministic Epoch Memory before native checkpoint pre-slimming."""
+        if not contents:
+            return
+        try:
+            from frostbyte.epoch_memory import (
+                extract_memory_from_contents,
+                has_meaningful_memory,
+                render_epoch_memory_block,
+            )
+
+            source_slice = contents[:-1] if len(contents) > 1 else contents
+            proposals = self._load_expansion_proposals_safe(fb_sid)
+            extracted = extract_memory_from_contents(source_slice, expansion_proposals=proposals)
+            if not has_meaningful_memory(extracted):
+                return
+            store = self._get_context_store()
+            keys: list[str] = []
+            if fb_sid:
+                keys.append(f"native_cp:{fb_sid}")
+            if truth_key:
+                tk = f"native_cp:{truth_key}"
+                if tk not in keys:
+                    keys.append(tk)
+            if not keys:
+                keys.append("native_cp:default")
+            rec: dict[str, Any] | None = None
+            for k in keys:
+                rec = store.update_epoch_memory(k, extracted)
+            self._last_native_cp_mem_key = (keys[0], time.time())
+            if rec is not None:
+                preview = render_epoch_memory_block(
+                    rec["memory"],
+                    revision=int(rec.get("revision") or 1),
+                    digest=str(rec.get("digest") or ""),
+                    max_chars=3600,
+                )
+                self._debug_req(
+                    method,
+                    host,
+                    path,
+                    f"NATIVE-CHECKPOINT-EPOCH-MEM saved key={keys[0]} rev={rec.get('revision', 1)} chars={len(preview)}",
+                )
+        except Exception:
+            pass
+
+    def _apply_native_compact_epoch_memory(
+        self,
+        contents: list[Any],
+        *,
+        fb_sid: str,
+        truth_key: str,
+        method: str,
+        host: str,
+        path: str,
+    ) -> bool:
+        """Append byte-stable Epoch Memory to a native post-compact summary prefix."""
+        if not contents or not self._is_native_compaction_summary_msg(contents[0]):
+            return False
+        try:
+            from frostbyte.epoch_memory import (
+                EPOCH_MEMORY_MARKER,
+                has_meaningful_memory,
+                render_epoch_memory_block,
+            )
+
+            msg0 = contents[0]
+            parts = msg0.get("parts")
+            if not isinstance(parts, list):
+                return False
+            target_part: dict[str, Any] | None = None
+            for p in parts:
+                if isinstance(p, dict) and p.get("thought") is not True and isinstance(p.get("text"), str):
+                    if EPOCH_MEMORY_MARKER in p["text"]:
+                        return False
+                    if target_part is None and p["text"].strip():
+                        target_part = p
+            if target_part is None:
+                return False
+
+            orig_text = target_part["text"]
+            scope = fb_sid or truth_key or "default"
+            pin_id = hashlib.sha256(f"{scope}|{orig_text}".encode("utf-8", errors="replace")).hexdigest()[:24]
+            pinned = self._native_cp_pins.get(pin_id)
+            if pinned:
+                target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
+                return True
+
+            store = self._get_context_store()
+            candidates: list[str] = []
+            if fb_sid:
+                candidates.append(f"native_cp:{fb_sid}")
+            if truth_key:
+                tk = f"native_cp:{truth_key}"
+                if tk not in candidates:
+                    candidates.append(tk)
+            if self._last_native_cp_mem_key is not None:
+                lk, lts = self._last_native_cp_mem_key
+                if (time.time() - lts) <= 300.0 and lk not in candidates:
+                    candidates.append(lk)
+
+            rec: dict[str, Any] | None = None
+            matched_key = ""
+            for cand in candidates:
+                loaded = store.load_epoch_memory(cand)
+                if loaded is not None and has_meaningful_memory(loaded.get("memory")):
+                    rec = loaded
+                    matched_key = cand
+                    break
+            if rec is None:
+                return False
+
+            mem_raw = rec.get("memory") or {}
+            compact_mem: dict[str, Any] = {
+                "ideas": [
+                    i for i in (mem_raw.get("ideas") or [])
+                    if isinstance(i, dict) and i.get("status", "open") == "open"
+                ][-6:],
+                "decisions": list(mem_raw.get("decisions") or [])[-8:],
+                "constraints": list(mem_raw.get("constraints") or [])[-8:],
+                "open_tasks": list(mem_raw.get("open_tasks") or [])[-8:],
+                "hashes": list(mem_raw.get("hashes") or [])[-8:],
+                "numbers": list(mem_raw.get("numbers") or [])[-12:],
+                "files": list(mem_raw.get("files") or [])[-10:],
+                "risks": list(mem_raw.get("risks") or [])[-4:],
+                "unverified": list(mem_raw.get("unverified") or [])[-4:],
+            }
+            block = render_epoch_memory_block(
+                compact_mem,
+                revision=int(rec.get("revision") or 1),
+                digest=str(rec.get("digest") or ""),
+                max_chars=4400,
+            )
+            if not block:
+                return False
+
+            self._native_cp_pins[pin_id] = block
+            self._save_native_cp_pins()
+            target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
+            self._debug_req(
+                method,
+                host,
+                path,
+                f"NATIVE-COMPACT-EPOCH-MEM injected key={matched_key} pin={pin_id[:8]} chars={len(block)}",
+            )
+            return True
+        except Exception:
+            return False
 
     def _load_prune_epochs(self, *, ttl_sec: float = 86400.0) -> dict[tuple[str, ...], dict[str, Any]]:
         try:
@@ -2539,6 +2749,14 @@ class MitmPipeline:
             rewritten_applied = False
             record_compaction_epoch(self._mitm_dir.parent / "cache")
             if self.frostshield_enabled:
+                self._capture_native_checkpoint_epoch_memory(
+                    contents,
+                    fb_sid=fb_sid,
+                    truth_key=truth_key,
+                    method=method,
+                    host=host,
+                    path=path,
+                )
                 gt_block = ""
                 if self.frostshield_ground_truth:
                     if len(contents) > 1:
@@ -2738,6 +2956,17 @@ class MitmPipeline:
                 self._restart_compact_checked.add(session_key)
             if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
                 self.session_truth.observe_request(truth_key, contents)
+            if codex_meta is None and self.frostshield_enabled and contents:
+                if self._apply_native_compact_epoch_memory(
+                    contents,
+                    fb_sid=fb_sid,
+                    truth_key=truth_key,
+                    method=method,
+                    host=host,
+                    path=path,
+                ):
+                    ext_modified = True
+                    outcome.metadata["frostbyte_mitm"] = True
             expiry_res: dict[str, Any] = {
                 "stubs_count": 0,
                 "raw_chars": 0,

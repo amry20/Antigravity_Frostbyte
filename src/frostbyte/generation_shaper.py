@@ -1215,6 +1215,16 @@ def guard_native_checkpoint_request(
     return {"is_checkpoint": True, "forced": forced, "orig_model": orig_model, "model": final_model}
 
 
+_CHECKPOINT_HIGH_SIGNAL_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*|\*\*\s*)?(?:"
+    r"ROOT\s+CAUSE|DECISION|CONSTRAINTS?|RISKS?|IDEAS?|OPEN(?:\s+TASKS?)?|"
+    r"NEXT(?:\s+STEPS?|\s+ACTION)?|UNVERIFIED|RESULT|NOTES(?:\s*/\s*NEXT\s+ACTION)?|"
+    r"VERIFY|VERIFICATION|SUMMARY"
+    r")(?:\s*\*\*)?\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
 def _trim_text_head_tail(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
@@ -1223,6 +1233,72 @@ def _trim_text_head_tail(text: str, limit: int) -> str:
     head = max(32, int(limit * 0.65))
     tail = max(16, limit - head - 20)
     return text[:head].rstrip() + "\n...[trimmed]...\n" + text[-tail:].lstrip()
+
+
+def _trim_model_text_preserving_sections(text: str, limit: int = 3600) -> str:
+    """Trim old model replies while keeping high-signal structured sections.
+
+    Falls back to ``_trim_text_head_tail(text, 2500)`` when no structured
+    decision/risk/idea/open-task headings are present.
+    """
+    if len(text) <= 2500:
+        return text
+    lines = text.splitlines()
+    heading_indices: list[tuple[int, bool]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        is_high = bool(_CHECKPOINT_HIGH_SIGNAL_HEADING_RE.match(stripped))
+        is_generic_md = bool(re.match(r"^#{1,4}\s+\S", stripped))
+        if is_high or is_generic_md:
+            heading_indices.append((idx, is_high))
+    if not any(is_high for _, is_high in heading_indices):
+        return _trim_text_head_tail(text, 2500)
+    if len(text) <= limit:
+        return text
+
+    high_count = sum(1 for _, h in heading_indices if h)
+    per_sec_cap = max(550, min(1100, limit // max(1, high_count)))
+    kept_sections: list[str] = []
+    for pos, (start_idx, is_high) in enumerate(heading_indices):
+        if not is_high:
+            continue
+        end_idx = heading_indices[pos + 1][0] if pos + 1 < len(heading_indices) else len(lines)
+        sec_text = "\n".join(lines[start_idx:end_idx]).strip()
+        if not sec_text:
+            continue
+        if len(sec_text) > per_sec_cap:
+            sec_text = _trim_text_head_tail(sec_text, per_sec_cap)
+        kept_sections.append(sec_text)
+
+    if not kept_sections:
+        return _trim_text_head_tail(text, 2500)
+
+    out_parts: list[str] = []
+    used = 0
+    first_heading_line = heading_indices[0][0]
+    if first_heading_line > 0:
+        intro = "\n".join(lines[:first_heading_line]).strip()
+        if intro:
+            intro_snippet = intro[:400].rstrip() + ("..." if len(intro) > 400 else "")
+            out_parts.append(intro_snippet)
+            used += len(intro_snippet)
+
+    for sec in kept_sections:
+        sep = "\n...[trimmed]...\n" if out_parts else ""
+        if used + len(sep) + len(sec) > limit:
+            rem = limit - used - len(sep)
+            if rem >= 200:
+                out_parts.append(_trim_text_head_tail(sec, rem))
+            break
+        out_parts.append(sec)
+        used += len(sep) + len(sec)
+
+    joined = "\n...[trimmed]...\n".join(out_parts)
+    if len(joined) >= len(text):
+        return _trim_text_head_tail(text, limit)
+    return joined
 
 
 def _compact_checkpoint_fc(fc: dict[str, Any]) -> dict[str, Any]:
@@ -1347,8 +1423,10 @@ def slim_checkpoint_contents(
                         new_parts.append({"functionResponse": _compact_checkpoint_fr(p["functionResponse"])})
                         continue
                     if isinstance(p.get("text"), str):
-                        cap = 2000 if role == "user" else 2500
-                        new_parts.append({"text": _trim_text_head_tail(p["text"], cap)})
+                        if role == "model":
+                            new_parts.append({"text": _trim_model_text_preserving_sections(p["text"], 3600)})
+                        else:
+                            new_parts.append({"text": _trim_text_head_tail(p["text"], 2000)})
                         continue
                 else:
                     clean_p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}

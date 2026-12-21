@@ -432,6 +432,242 @@ class TestFrostShield(unittest.TestCase):
             self.assertIn("[CMD_OK]", anchor_text)
             self.assertNotIn("[VERIFIED_WRITTEN] src/read_", anchor_text)
 
+    def test_slim_checkpoint_preserves_high_signal_model_sections(self) -> None:
+        from frostbyte.generation_shaper import slim_checkpoint_contents
+
+        structured_reply = (
+            "### ROOT CAUSE\n"
+            + ("Long narrative context explaining background details. " * 40)
+            + "\n### EVIDENCE\n"
+            + ("Verbose log excerpt line\n" * 160)
+            + "\n### DECISION\nUse Windows Job Object with KILL_ON_JOB_CLOSE for sandbox cleanup.\n"
+            + "\n### RISKS\nTiny race window between Popen and AssignProcessToJobObject.\n"
+            + "\n### IDEAS\nAdd stdin dispatcher thread for parallel MCP ping/cancel.\n"
+            + "\n### UNVERIFIED\nPOSIX killpg and flock paths not executed on Windows.\n"
+        )
+        contents = [
+            {"role": "user", "parts": [{"text": "Audit sandbox reliability"}]},
+            {"role": "model", "parts": [{"text": structured_reply}]},
+        ]
+        # Pad tail so message 1 is outside active tail (keep_tail_msgs=4)
+        for i in range(10):
+            contents.append({"role": "user", "parts": [{"text": f"Turn {i} " + ("x" * 2500)}]})
+            contents.append({"role": "model", "parts": [{"text": f"Ack {i} " + ("y" * 2500)}]})
+        contents.append(
+            {
+                "role": "user",
+                "parts": [{"text": "Write a continuation summary.\nWrap your response in <summary></summary> tags."}],
+            }
+        )
+
+        res = slim_checkpoint_contents(
+            contents,
+            preslim_enabled=True,
+            keep_tail_msgs=4,
+            min_chars=10_000,
+        )
+        self.assertTrue(res["slimmed"])
+        old_model_text = res["contents"][1]["parts"][0]["text"]
+        self.assertLessEqual(len(old_model_text), 3700)
+        self.assertIn("Windows Job Object", old_model_text)
+        self.assertIn("AssignProcessToJobObject", old_model_text)
+        self.assertIn("stdin dispatcher thread", old_model_text)
+        self.assertIn("POSIX killpg", old_model_text)
+
+    def test_session_truth_git_neutral_and_uncommitted_tracking(self) -> None:
+        from frostbyte.session_truth import SessionTruthTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionTruthTracker(Path(tmp) / "session_truth.json")
+            # Case 1: No git repo / no git commands at all
+            no_git_contents = [
+                {"role": "user", "parts": [{"text": "Create app.py"}]},
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": "w1", "name": "write_file", "args": {"Path": "app.py"}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"functionResponse": {"id": "w1", "name": "write_file", "response": {"output": "ok"}}}],
+                },
+            ]
+            store.observe_request("no-git-sess", no_git_contents)
+            anchor_no_git = store.render_anchor_block("no-git-sess")
+            self.assertIn("[VERIFIED_WRITTEN] app.py", anchor_no_git)
+            self.assertIn("GIT_STATUS: no git commands observed", anchor_no_git)
+            self.assertNotIn("WRITES_SINCE_LAST_COMMIT", anchor_no_git)
+
+            # Case 2: Git activity present + write after commit -> flagged UNCOMMITTED
+            git_contents = [
+                {"role": "user", "parts": [{"text": "Commit and then edit b.py"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "git commit -m 'init'"}}},
+                        {"functionCall": {"id": "w2", "name": "edit_file", "args": {"Path": "src/b.py"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c1", "name": "run_command", "response": {"output": "[main 1234567] init"}}},
+                        {"functionResponse": {"id": "w2", "name": "edit_file", "response": {"output": "ok"}}},
+                    ],
+                },
+            ]
+            store.observe_request("git-sess", git_contents)
+            anchor_git = store.render_anchor_block("git-sess")
+            self.assertIn("WRITES_SINCE_LAST_COMMIT", anchor_git)
+            self.assertIn("[UNCOMMITTED] src/b.py", anchor_git)
+
+            # Case 3: Subsequent git commit clears UNCOMMITTED list
+            git_commit_after = git_contents + [
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": "c2", "name": "run_command", "args": {"CommandLine": "git commit -m 'save b'"}}}],
+                },
+                {
+                    "role": "user",
+                    "parts": [{"functionResponse": {"id": "c2", "name": "run_command", "response": {"output": "[main 89abcde] save b"}}}],
+                },
+            ]
+            store.observe_request("git-sess", git_commit_after)
+            anchor_clean = store.render_anchor_block("git-sess")
+            self.assertNotIn("WRITES_SINCE_LAST_COMMIT", anchor_clean)
+            self.assertIn("[VERIFIED_WRITTEN] src/b.py", anchor_clean)
+
+    def test_native_compact_epoch_memory_bridge_byte_stable_across_turns_and_restart(self) -> None:
+        import asyncio
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp) / "mitm"
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            pipe.auto_compact = False
+            pipe.frostshield_enabled = True
+            sys_inst = {"parts": [{"text": "You are an engineer."}]}
+            pre_contents = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "Jangan sentuh gemini-web2api/. Perbaiki timeout sandbox tanpa commit."}],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "text": (
+                                "Keputusan: gunakan Windows Job Object di src/frostbyte/sandbox.py.\n"
+                                "Hasil verifikasi: 54 passed in 1.22s.\n"
+                                "TODO: Perubahan belum di-commit; tunggu konfirmasi pemilik."
+                            )
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "You have been working on the task described above.\n"
+                                "Write a continuation summary.\n"
+                                "Wrap your response in <summary></summary> tags."
+                            )
+                        }
+                    ],
+                },
+            ]
+            cp_raw = json.dumps(
+                {
+                    "model": "gemini-3.5-flash-lite",
+                    "request": {"systemInstruction": sys_inst, "contents": pre_contents},
+                }
+            )
+            asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=cp_raw,
+                )
+            )
+
+            # Post-compact Turn 1 (n=3)
+            summary_msg0 = {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "# Resuming from a compaction\n"
+                            "This summary was generated at 2026-12-21T11:06:38+07:00.\n"
+                            "Working tree clean."
+                        )
+                    }
+                ],
+            }
+            turn1_contents = [
+                summary_msg0,
+                {"role": "model", "parts": [{"text": "Ready."}]},
+                {"role": "user", "parts": [{"text": "Lanjutkan audit"}]},
+            ]
+            t1_raw = json.dumps(
+                {
+                    "model": "gemini-4-neon-medium",
+                    "request": {"systemInstruction": sys_inst, "contents": turn1_contents},
+                }
+            )
+            t1_res = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=t1_raw,
+                )
+            )
+            self.assertIsNotNone(t1_res.rewritten_text)
+            assert t1_res.rewritten_text is not None
+            t1_msg0 = json.loads(t1_res.rewritten_text)["request"]["contents"][0]["parts"][0]["text"]
+            self.assertIn("[FROSTBYTE_EPOCH_MEMORY", t1_msg0)
+            self.assertIn("Windows Job Object", t1_msg0)
+            self.assertIn("gemini-web2api", t1_msg0)
+            self.assertIn("Perubahan belum di-commit", t1_msg0)
+
+            # Post-compact Turn 2 (n=5) -> msg0 MUST be byte-identical for prefix cache hit
+            turn2_contents = turn1_contents + [
+                {"role": "model", "parts": [{"text": "Checking..."}]},
+                {"role": "user", "parts": [{"text": "Status?"}]},
+            ]
+            t2_raw = json.dumps(
+                {
+                    "model": "gemini-4-neon-medium",
+                    "request": {"systemInstruction": sys_inst, "contents": turn2_contents},
+                }
+            )
+            t2_res = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=t2_raw,
+                )
+            )
+            self.assertIsNotNone(t2_res.rewritten_text)
+            assert t2_res.rewritten_text is not None
+            t2_msg0 = json.loads(t2_res.rewritten_text)["request"]["contents"][0]["parts"][0]["text"]
+            self.assertEqual(t1_msg0, t2_msg0)
+
+            # Simulated proxy restart -> new MitmPipeline instance MUST produce byte-identical msg0
+            pipe2 = MitmPipeline(mitm_dir=mitm_dir)
+            pipe2.auto_compact = False
+            pipe2.frostshield_enabled = True
+            t3_res = asyncio.run(
+                pipe2.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=t2_raw,
+                )
+            )
+            self.assertIsNotNone(t3_res.rewritten_text)
+            assert t3_res.rewritten_text is not None
+            t3_msg0 = json.loads(t3_res.rewritten_text)["request"]["contents"][0]["parts"][0]["text"]
+            self.assertEqual(t1_msg0, t3_msg0)
+
 
 if __name__ == "__main__":
     unittest.main()
