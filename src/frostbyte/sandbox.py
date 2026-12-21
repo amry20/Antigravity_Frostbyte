@@ -50,6 +50,7 @@ class _WinJobObject:
     def __init__(self) -> None:
         self._handle: int = 0
         self._kernel32: Any = None
+        self._assigned: bool = False
         if os.name != "nt":
             return
         try:
@@ -129,24 +130,30 @@ class _WinJobObject:
         if not proc_handle:
             return False
         try:
-            return bool(self._kernel32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+            ok = bool(self._kernel32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+            if ok:
+                self._assigned = True
+            return ok
         except Exception:
             return False
 
-    def terminate(self) -> None:
+    def terminate(self) -> bool:
         if not self._handle or self._kernel32 is None:
-            return
+            return False
+        terminated = False
         try:
-            self._kernel32.TerminateJobObject(self._handle, 1)
+            terminated = bool(self._kernel32.TerminateJobObject(self._handle, 1)) and self._assigned
         except Exception:
-            pass
+            terminated = False
         self.close()
+        return terminated
 
     def close(self) -> None:
         if not self._handle or self._kernel32 is None:
             return
         handle = self._handle
         self._handle = 0
+        self._assigned = False
         try:
             self._kernel32.CloseHandle(handle)
         except Exception:
@@ -154,16 +161,22 @@ class _WinJobObject:
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any], job: _WinJobObject | None = None) -> None:
-    if job is not None:
-        job.terminate()
+    if job is not None and job.terminate():
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return
     try:
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                check=False,
-                timeout=5,
-            )
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
         else:
             import signal
 

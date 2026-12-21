@@ -497,13 +497,12 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertIn("timed out", res["verify"]["output"].lower())
 
     def test_batch_search_rg_timeout_does_not_fallback_to_python(self) -> None:
-        import subprocess
         from unittest.mock import patch
 
         (self.root / "sample.txt").write_text("needle\n", encoding="utf-8")
         with (
             patch("shutil.which", return_value="rg"),
-            patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["rg"], timeout=10)),
+            patch("frostbyte.composite_tools.run_bounded_subprocess", return_value=(-1, "", "", True, False)),
             patch("frostbyte.composite_tools._search_python_fallback") as mock_fb,
         ):
             out = batch_search([{"pattern": "needle"}], root=self.root)
@@ -511,7 +510,6 @@ class CompositeToolsTests(unittest.TestCase):
         mock_fb.assert_not_called()
 
     def test_rg_passes_max_columns_and_python_fallback_bounds_long_lines(self) -> None:
-        import subprocess
         from unittest.mock import patch
 
         (self.root / "minified.js").write_text(("x" * 10000) + "hidden_tail\n", encoding="utf-8")
@@ -519,11 +517,11 @@ class CompositeToolsTests(unittest.TestCase):
 
         def _fake_run(cmd: list[str], **_kwargs: object):
             captured_cmds.append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 1, "", "")
+            return (1, "", "", False, False)
 
         with (
             patch("shutil.which", return_value="rg"),
-            patch("subprocess.run", side_effect=_fake_run),
+            patch("frostbyte.composite_tools.run_bounded_subprocess", side_effect=_fake_run),
         ):
             batch_search([{"pattern": "hidden_tail"}], root=self.root)
         self.assertTrue(captured_cmds)
@@ -533,6 +531,18 @@ class CompositeToolsTests(unittest.TestCase):
             out = batch_search([{"pattern": "hidden_tail"}], root=self.root)
         # Line scanning is capped at 4096 chars per line to guard against single-line ReDoS.
         self.assertIn("(0 hits)", out)
+
+    def test_read_slices_streams_large_files_without_full_read(self) -> None:
+        big = self.root / "huge.log"
+        line = ("A" * 100) + "\n"
+        # > 2 MB file (~2.5 MB)
+        with big.open("w", encoding="utf-8") as fh:
+            for i in range(25_000):
+                fh.write(f"line-{i + 1:05d} {line}")
+        out = read_slices([{"path": "huge.log", "start_line": 2, "end_line": 4}], root=self.root)
+        self.assertIn("2: line-00002", out)
+        self.assertIn("4: line-00004", out)
+        self.assertIn("(of 4+)", out)
 
 
 if __name__ == "__main__":

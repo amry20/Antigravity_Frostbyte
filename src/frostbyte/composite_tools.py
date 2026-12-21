@@ -173,19 +173,44 @@ def read_slices(
                 block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
             else:
                 try:
-                    lines = file_cache.get(path)
-                    if lines is None:
-                        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                        file_cache[path] = lines
-                    total = len(lines)
-                    if total == 0:
-                        block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                    file_size = path.stat().st_size
+                    if path not in file_cache and file_size > 2_000_000:
+                        # Stream large files line-by-line so huge logs never stall/OOM MCP.
+                        numbered: list[str] = []
+                        last_seen = 0
+                        reached_eof = True
+                        with path.open("r", encoding="utf-8", errors="replace") as fh:
+                            for idx, raw_ln in enumerate(fh, start=1):
+                                last_seen = idx
+                                if idx < start_line:
+                                    continue
+                                if idx > end_line:
+                                    reached_eof = False
+                                    break
+                                numbered.append(f"{idx}: {raw_ln.rstrip(chr(10)).rstrip(chr(13))}")
+                        if last_seen == 0:
+                            block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                        elif not numbered:
+                            block = f"### {raw_path}:{start_line}-{end_line} (of {last_seen})\n(range past EOF)\n"
+                        else:
+                            actual_end = start_line + len(numbered) - 1
+                            total_label = str(last_seen) if reached_eof else f"{actual_end}+"
+                            body = "\n".join(numbered)
+                            block = f"### {raw_path}:{start_line}-{actual_end} (of {total_label})\n{body}\n"
                     else:
-                        s = min(start_line, total)
-                        e = min(end_line, total)
-                        numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
-                        body = "\n".join(numbered)
-                        block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
+                        lines = file_cache.get(path)
+                        if lines is None:
+                            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                            file_cache[path] = lines
+                        total = len(lines)
+                        if total == 0:
+                            block = f"### {raw_path}:0-0 (of 0)\n(empty file)\n"
+                        else:
+                            s = min(start_line, total)
+                            e = min(end_line, total)
+                            numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+                            body = "\n".join(numbered)
+                            block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
                 except OSError as exc:
                     block = f"### {raw_path}\n[error: {exc}]\n"
 
@@ -470,21 +495,18 @@ def _search_with_rg(
     cmd.extend(["--", pattern, str(search_root)])
     eff_timeout = max(0.5, float(timeout_s))
     try:
-        proc = subprocess.run(
+        rc, stdout, stderr, timed_out, _ = run_bounded_subprocess(
             cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=eff_timeout,
+            shell=False,
+            timeout_s=eff_timeout,
+            max_capture_bytes=256_000,
         )
-    except subprocess.TimeoutExpired:
-        return [f"[search timed out after {eff_timeout:.1f}s]"]
     except OSError:
         return None
-    if proc.returncode == 2 and not (proc.stdout or "").strip() and proc.stderr:
-        err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+    if timed_out:
+        return [f"[search timed out after {eff_timeout:.1f}s]"]
+    if rc == 2 and not (stdout or "").strip() and stderr:
+        err_lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
         err_line = next((ln for ln in err_lines if ln.startswith("error:")), err_lines[0])[:180]
         err_kind = "invalid regex" if is_regex else "search error"
         return [f"[{err_kind}: {err_line}]"]
@@ -492,7 +514,7 @@ def _search_with_rg(
     sep_prefix = str(base_root) + os.sep
     slash_prefix = str(base_root) + "/"
     hits: list[str] = []
-    for line in (proc.stdout or "").splitlines():
+    for line in (stdout or "").splitlines():
         try:
             rel_part = line
             if rel_part.startswith(sep_prefix):

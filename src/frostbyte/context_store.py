@@ -1824,7 +1824,7 @@ def _validate_public_http_url(url: str, *, dns_timeout_s: float = 5.0) -> str:
     return parsed.geturl()
 
 
-def _make_safe_redirect_handler(max_redirects: int = 5):
+def _make_safe_redirect_handler(max_redirects: int = 5, *, deadline: float | None = None):
     import urllib.request
     from urllib.parse import urljoin
 
@@ -1836,11 +1836,33 @@ def _make_safe_redirect_handler(max_redirects: int = 5):
             self._hops += 1
             if self._hops > max_redirects:
                 raise ValueError(f"Too many HTTP redirects (> {max_redirects})")
+            dns_timeout = 5.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Timed out following HTTP redirects")
+                dns_timeout = min(5.0, max(0.2, rem))
             target = urljoin(req.full_url, newurl)
-            safe_target = _validate_public_http_url(target)
+            safe_target = (
+                _validate_public_http_url(target, dns_timeout_s=dns_timeout)
+                if dns_timeout < 5.0
+                else _validate_public_http_url(target)
+            )
             return super().redirect_request(req, fp, code, msg, headers, safe_target)
 
     return _SafeRedirectHandler()
+
+
+def _set_resp_socket_timeout(resp: Any, timeout_s: float) -> None:
+    """Best-effort tighten the underlying HTTPResponse socket timeout to remaining deadline."""
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(max(0.1, float(timeout_s)))
+    except Exception:
+        pass
 
 
 def fetch_url_to_markdown(
@@ -1852,7 +1874,14 @@ def fetch_url_to_markdown(
     """Fetch an HTTP(S) URL and convert HTML responses to clean Markdown."""
     import urllib.request
 
-    safe_url = _validate_public_http_url(url)
+    eff_timeout = max(1.0, float(timeout))
+    deadline = time.monotonic() + eff_timeout
+    dns_timeout = min(5.0, max(0.2, eff_timeout))
+    safe_url = (
+        _validate_public_http_url(url, dns_timeout_s=dns_timeout)
+        if dns_timeout < 5.0
+        else _validate_public_http_url(url)
+    )
     req = urllib.request.Request(
         safe_url,
         headers={
@@ -1860,12 +1889,14 @@ def fetch_url_to_markdown(
             "Accept": "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5",
         },
     )
+    open_timeout = deadline - time.monotonic()
+    if open_timeout <= 0:
+        raise TimeoutError(f"Timed out before connecting to {url!r} after {timeout}s")
     if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
-        opener = urllib.request.build_opener(_make_safe_redirect_handler())
-        resp_ctx = opener.open(req, timeout=timeout)
+        opener = urllib.request.build_opener(_make_safe_redirect_handler(deadline=deadline))
+        resp_ctx = opener.open(req, timeout=max(0.2, open_timeout))
     else:
-        resp_ctx = urllib.request.urlopen(req, timeout=timeout)
-    deadline = time.monotonic() + max(1.0, float(timeout))
+        resp_ctx = urllib.request.urlopen(req, timeout=max(0.2, open_timeout))
     with resp_ctx as resp:
         ctype = str(resp.headers.get("Content-Type") or "text/plain")
         charset = "utf-8"
@@ -1874,9 +1905,11 @@ def fetch_url_to_markdown(
         if hasattr(resp, "read1"):
             buf = bytearray()
             while True:
-                if time.monotonic() > deadline:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
                     raise TimeoutError(f"Timed out reading response body after {timeout}s")
-                chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+                _set_resp_socket_timeout(resp, rem)
+                chunk = resp.read1(min(65536, max_bytes + 1 - len(buf)))
                 if not chunk:
                     break
                 buf.extend(chunk)

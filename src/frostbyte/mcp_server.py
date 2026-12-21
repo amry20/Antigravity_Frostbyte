@@ -430,21 +430,35 @@ def serve_stdio(cfg: Config) -> int:
     max_line_bytes = _max_stdio_line_bytes()
     shared_store: ContextStore | None = None
 
-    def _emit(payload: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(payload) + "\n")
-        sys.stdout.flush()
+    def _emit(payload: dict[str, Any]) -> bool:
+        try:
+            sys.stdout.write(json.dumps(payload) + "\n")
+            sys.stdout.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False
 
     while True:
-        raw_line = sys.stdin.readline(max_line_bytes + 1)
+        try:
+            raw_line = sys.stdin.readline(max_line_bytes + 1)
+        except UnicodeDecodeError:
+            if not _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: invalid UTF-8"}}):
+                break
+            continue
+        except OSError:
+            break
         if not raw_line:
             break
         if len(raw_line) > max_line_bytes and not raw_line.endswith("\n"):
             # Drain remainder of oversized line so framing stays synchronized.
             while True:
-                chunk = sys.stdin.readline(65_536)
+                try:
+                    chunk = sys.stdin.readline(65_536)
+                except (UnicodeDecodeError, OSError):
+                    break
                 if not chunk or chunk.endswith("\n"):
                     break
-            _emit(
+            if not _emit(
                 {
                     "jsonrpc": "2.0",
                     "id": None,
@@ -453,7 +467,8 @@ def serve_stdio(cfg: Config) -> int:
                         "message": f"Invalid Request: line exceeds {max_line_bytes} char limit",
                     },
                 }
-            )
+            ):
+                break
             continue
 
         line = raw_line.strip()
@@ -462,7 +477,8 @@ def serve_stdio(cfg: Config) -> int:
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
-            _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            if not _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}):
+                break
             continue
 
         try:
@@ -486,5 +502,6 @@ def serve_stdio(cfg: Config) -> int:
                 "error": {"code": -32603, "message": f"Internal error: {exc}"},
             }
         if resp is not None:
-            _emit(resp)
+            if not _emit(resp):
+                break
     return 0

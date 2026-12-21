@@ -740,5 +740,94 @@ class McpAndCliTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.2)
         self.assertIn("DNS lookup timed out", str(dns_ctx.exception))
 
+    def test_fetch_url_uses_read1_and_enforces_body_deadline(self) -> None:
+        from frostbyte.context_store import fetch_url_to_markdown
+
+        calls: list[str] = []
+
+        class _FakeResp:
+            headers = {"Content-Type": "text/plain; charset=utf-8"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, _n: int = -1) -> bytes:
+                calls.append("read")
+                return b"should-not-use-read"
+
+            def read1(self, _n: int = -1) -> bytes:
+                calls.append("read1")
+                return b"hello" if len(calls) == 1 else b""
+
+        with (
+            patch("frostbyte.context_store._validate_public_http_url", return_value="https://example.com/a"),
+            patch("urllib.request.urlopen", return_value=_FakeResp()),
+        ):
+            md, raw_b, _ct = fetch_url_to_markdown("https://example.com/a", timeout=2)
+        self.assertEqual(md, "hello")
+        self.assertEqual(raw_b, 5)
+        self.assertTrue(calls and all(c == "read1" for c in calls))
+
+    def test_serve_stdio_handles_broken_pipe_and_unicode_error(self) -> None:
+        import io
+        from frostbyte.mcp_server import serve_stdio
+
+        class _BadStdout:
+            def write(self, _s: str) -> int:
+                raise BrokenPipeError("pipe closed")
+
+            def flush(self) -> None:
+                pass
+
+        fake_in = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        with patch("sys.stdin", fake_in), patch("sys.stdout", _BadStdout()):
+            rc = serve_stdio(self.cfg)
+        self.assertEqual(rc, 0)
+
+        class _CorruptOnceStdin:
+            def __init__(self) -> None:
+                self._step = 0
+
+            def readline(self, _limit: int = -1) -> str:
+                self._step += 1
+                if self._step == 1:
+                    raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+                if self._step == 2:
+                    return '{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+                return ""
+
+        fake_out = io.StringIO()
+        with patch("sys.stdin", _CorruptOnceStdin()), patch("sys.stdout", fake_out):
+            rc2 = serve_stdio(self.cfg)
+        self.assertEqual(rc2, 0)
+        lines = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["error"]["code"], -32700)
+        self.assertEqual(lines[1], {"jsonrpc": "2.0", "id": 9, "result": {}})
+
+    def test_kill_process_tree_skips_taskkill_when_job_terminate_succeeds(self) -> None:
+        from frostbyte.sandbox import _kill_process_tree
+
+        class _FakeJob:
+            def terminate(self) -> bool:
+                return True
+
+        class _FakeProc:
+            pid = 99999
+
+            def poll(self) -> int:
+                return 1
+
+            def kill(self) -> None:
+                raise AssertionError("kill should not be called when already exited")
+
+        with patch("subprocess.run") as mock_run:
+            _kill_process_tree(_FakeProc(), _FakeJob())  # type: ignore[arg-type]
+        mock_run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
