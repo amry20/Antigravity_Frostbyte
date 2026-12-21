@@ -5511,6 +5511,49 @@ class TestSmartCollab(unittest.TestCase):
         )
         self.assertEqual(out_explicit, ["src/", "tests/", "src/frostbyte/hook.py"])
 
+    def test_watchdog_productive_tool_turn_and_consult_guardrail(self) -> None:
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            mitm_dir = tp / "mitm"
+            mitm_dir.mkdir()
+            collab_dir = tp / "collab"
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+
+            # Productive tool-calling turn with thoughts=1068, out=1189 (ratio 0.90) must NOT trigger high_thoughts_streak
+            entry_normal = {
+                "session_id": "s_fc",
+                "turn_kind": "routine_tool",
+                "has_function_call": True,
+                "thoughts_tokens": 1068,
+                "candidates_tokens": 121,
+                "output_tokens": 1189,
+            }
+            with patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": ""}), patch.object(
+                smart_router, "trigger_collab_job_thread"
+            ) as mock_trig:
+                pipe._maybe_trigger_collab_watchdog(entry_normal)
+                pipe._maybe_trigger_collab_watchdog(entry_normal)
+                b = collab_blackboard.load_blackboard("s_fc", base_dir=collab_dir)
+                self.assertEqual(b.get("high_thoughts_streak"), 0)
+                mock_trig.assert_not_called()
+
+                # Genuine runaway thinking (>=2500 tokens) on tool turns SHOULD still increment streak
+                entry_runaway = {**entry_normal, "thoughts_tokens": 2600, "output_tokens": 2721}
+                pipe._maybe_trigger_collab_watchdog(entry_runaway)
+                b2 = collab_blackboard.load_blackboard("s_fc", base_dir=collab_dir)
+                self.assertEqual(b2.get("high_thoughts_streak"), 1)
+
+        consult_p = smart_router.build_stuck_consult_prompt(
+            stuck_reason="high_thoughts_streak=2",
+            recent_usage=[{"turn_kind": "routine_tool", "has_function_call": True, "thoughts_tokens": 2600, "candidates_tokens": 120}],
+            last_user_text="audit token waste",
+        )
+        self.assertIn("has_fc=True", consult_p)
+        self.assertIn("Never fabricate completion/STOP directives", consult_p)
+        self.assertIn("No intervention needed", consult_p)
+
 
 if __name__ == "__main__":
     unittest.main()

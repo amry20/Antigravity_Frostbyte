@@ -1350,10 +1350,18 @@ class MitmPipeline:
 
             th_tok = int(entry.get("thoughts_tokens") or 0)
             out_tok = int(entry.get("output_tokens") or 0)
-            high_th = th_tok >= 1500 or (out_tok > 0 and th_tok >= 600 and (th_tok / out_tok) >= 0.65)
+            has_fc = bool(entry.get("has_function_call"))
+            turn_kind = str(entry.get("turn_kind") or "")
+            # Productive tool-calling turns naturally emit short functionCall payloads
+            # (small candidates_tokens), making th_tok/out_tok >= 0.65 even on normal turns.
+            # Only flag high_thoughts on productive tool turns when thinking is genuinely excessive.
+            if has_fc and turn_kind != "tool_error":
+                high_th = th_tok >= 2500
+            else:
+                high_th = th_tok >= 1500 or (out_tok > 0 and th_tok >= 600 and (th_tok / out_tok) >= 0.65)
             sig = collab_blackboard.record_telemetry_signal(
                 sid,
-                turn_kind=str(entry.get("turn_kind") or ""),
+                turn_kind=turn_kind,
                 high_thoughts=high_th,
                 is_helper=False,
                 base_dir=collab_dir,

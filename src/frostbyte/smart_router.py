@@ -3489,8 +3489,14 @@ def build_stuck_consult_prompt(
     error_excerpt: str = "",
 ) -> str:
     """Distill stuck loop context safely (<=3KB) for a Senior Reviewer second opinion."""
+    is_thought_trigger = str(stuck_reason or "").startswith("high_thoughts_streak")
+    header = (
+        "Our coding agent had consecutive high-thought turns (may be deep analysis or a loop)."
+        if is_thought_trigger
+        else "Our coding agent appears stuck in a loop."
+    )
     lines = [
-        "Our coding agent appears stuck in a loop.",
+        header,
         f"Trigger: {stuck_reason}",
     ]
     if last_user_text:
@@ -3506,12 +3512,15 @@ def build_stuck_consult_prompt(
                 continue
             lines.append(
                 f"- turn={ev.get('turn_kind','-')} model={ev.get('model','-')} "
+                f"has_fc={bool(ev.get('has_function_call'))} "
                 f"finish={ev.get('finish_reason','-')} thoughts={ev.get('thoughts_tokens',0)} "
                 f"out={ev.get('candidates_tokens',0)} err_status={ev.get('status_code',200)}"
             )
     lines.append(
         "Give 2-3 concise root-cause hypotheses and the single concrete next patch or cheapest diagnostic check "
-        "so the Main IDE executor can act directly without extra thinking."
+        "so the Main IDE executor can act directly without extra thinking. "
+        "Never fabricate completion/STOP directives or fake diagnostic print commands; if recent turns show "
+        "normal productive tool progress without errors, reply 'No intervention needed - continue current task.'"
     )
     return "\n".join(lines)[:3000]
 

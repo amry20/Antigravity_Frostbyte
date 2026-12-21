@@ -4770,6 +4770,183 @@ class TestSmartTailCondensation(unittest.TestCase):
         resp_targets_stub, _ = _plan_dedup_targets(msgs_stub, msg_offset=0, label_unit="msg")
         self.assertNotIn((1, 0), resp_targets_stub)
 
+    def test_dedup_signed_fc_dry_run_failed_write_slices_and_list_call_args(self) -> None:
+        from frostbyte.tail_condenser import _condense_call_args, _default_condense, _plan_dedup_targets
+
+        big_content = "def foo():\n" + ("    x = 42\n" * 40)
+
+        # 1. Signed functionCall parts (with sibling thoughtSignature) must still participate in dedup planning
+        msgs_signed = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/signed.py", "StartLine": 1, "EndLine": 50}},
+                        "thoughtSignature": "sig-read-1",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"id": "e1", "name": "edit_file", "args": {"Path": "src/signed.py", "Target": "42", "Replacement": "99"}},
+                        "thoughtSignature": "sig-edit-1",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "e1", "name": "edit_file", "response": {"output": "Made 1 replacement"}}}],
+            },
+        ]
+        resp_signed, _ = _plan_dedup_targets(msgs_signed, msg_offset=0, label_unit="msg")
+        self.assertIn((1, 0), resp_signed)
+
+        # 2. dry_run=True fb_apply_edits must NOT supersede earlier reads
+        msgs_dry = [
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/dry.py", "StartLine": 1, "EndLine": 50}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "e1",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_apply_edits",
+                                "Arguments": {"dry_run": True, "edits": [{"path": "src/dry.py", "target": "42", "replacement": "99"}]},
+                            },
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "e1", "name": "call_mcp_tool", "response": {"result": "Dry run ok"}}}],
+            },
+        ]
+        resp_dry, _ = _plan_dedup_targets(msgs_dry, msg_offset=0, label_unit="msg")
+        self.assertNotIn((1, 0), resp_dry)
+
+        # 3. Failed edit_file response must NOT supersede earlier reads needed to retry
+        msgs_fail_write = [
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "r1", "name": "read_file", "args": {"Path": "src/fail.py", "StartLine": 1, "EndLine": 50}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "r1", "name": "read_file", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "e1", "name": "edit_file", "args": {"Path": "src/fail.py", "Target": "nope", "Replacement": "99"}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "e1", "name": "edit_file", "response": {"error": "Target not found"}}}],
+            },
+        ]
+        resp_fail_write, _ = _plan_dedup_targets(msgs_fail_write, msg_offset=0, label_unit="msg")
+        self.assertNotIn((1, 0), resp_fail_write)
+
+        # 4. Single-file fb_read_slices IS superseded after edit, while multi-file fb_read_slices is NOT
+        msgs_single_slice = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "s1",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_read_slices",
+                                "Arguments": {"requests": [{"path": "src/one.py", "start_line": 1, "end_line": 50}]},
+                            },
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "s1", "name": "call_mcp_tool", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "w1", "name": "edit_file", "args": {"Path": "src/one.py", "Target": "42", "Replacement": "99"}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "w1", "name": "edit_file", "response": {"output": "ok"}}}],
+            },
+        ]
+        resp_single_slice, _ = _plan_dedup_targets(msgs_single_slice, msg_offset=0, label_unit="msg")
+        self.assertIn((1, 0), resp_single_slice)
+
+        msgs_multi_slice = [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "s2",
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "frostbyte",
+                                "ToolName": "fb_read_slices",
+                                "Arguments": {
+                                    "requests": [
+                                        {"path": "src/one.py", "start_line": 1, "end_line": 50},
+                                        {"path": "src/two.py", "start_line": 1, "end_line": 50},
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "s2", "name": "call_mcp_tool", "response": {"output": big_content}}}],
+            },
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"id": "w2", "name": "edit_file", "args": {"Path": "src/one.py", "Target": "42", "Replacement": "99"}}}],
+            },
+            {
+                "role": "user",
+                "parts": [{"functionResponse": {"id": "w2", "name": "edit_file", "response": {"output": "ok"}}}],
+            },
+        ]
+        resp_multi_slice, _ = _plan_dedup_targets(msgs_multi_slice, msg_offset=0, label_unit="msg")
+        self.assertNotIn((1, 0), resp_multi_slice)
+
+        # 5. _condense_call_args recurses into list-of-dict edit arrays (edit_file.Edits / fb_apply_edits.edits)
+        long_target = "def alpha():\n" + ("    val = 1234567890\n" * 80)
+        long_repl = "def alpha():\n" + ("    val = 9876543210\n" * 80)
+        condensed_args, changed = _condense_call_args(
+            {"Path": "src/big.py", "Edits": [{"Target": long_target, "Replacement": long_repl}]},
+            budget=240,
+            condense_fn=_default_condense,
+            tier="all",
+        )
+        self.assertTrue(changed)
+        self.assertLess(len(str(condensed_args["Edits"][0]["Replacement"])), len(long_repl))
+
 
 if __name__ == "__main__":
     unittest.main()

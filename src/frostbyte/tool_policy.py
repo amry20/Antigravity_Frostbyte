@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 FILE_READ_TOOLS = frozenset({"view_file", "read_file", "open_file", "sqz_read_file"})
-MITM_READ_TOOLS = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet"})
+MITM_READ_TOOLS = frozenset({"read_file", "view_file", "sqz_read_file", "get_code_snippet", "fb_read_slices"})
 WRITE_TOOLS = frozenset(
     {
         "write_file",

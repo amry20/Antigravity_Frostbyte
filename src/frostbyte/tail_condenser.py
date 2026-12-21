@@ -637,6 +637,28 @@ def _condense_call_args(
                 out[k] = sub
                 changed = True
                 continue
+        elif isinstance(v, list) and depth < 2:
+            new_list: list[Any] = []
+            list_changed = False
+            for item in v:
+                if isinstance(item, dict):
+                    sub, sub_changed = _condense_call_args(
+                        item,
+                        budget=budget,
+                        condense_fn=condense_fn,
+                        tier=norm_tier,
+                        path_hint=cur_path,
+                        depth=depth + 1,
+                    )
+                    new_list.append(sub)
+                    if sub_changed:
+                        list_changed = True
+                else:
+                    new_list.append(item)
+            if list_changed:
+                out[k] = new_list
+                changed = True
+                continue
         out[k] = v
     return (out, True) if changed else (obj, False)
 
@@ -752,6 +774,41 @@ def _norm_dedup_path(raw_path: str) -> str:
     return p
 
 
+def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
+    """Extract (path, range) for fb_read_slices when all requests target a single file path."""
+    reqs = args.get("requests")
+    if not isinstance(reqs, list) and isinstance(args.get("Arguments"), dict):
+        reqs = args["Arguments"].get("requests")
+    if not isinstance(reqs, list) or not reqs:
+        return "", ""
+    paths: set[str] = set()
+    first_raw = ""
+    ranges: list[str] = []
+    for item in reqs:
+        if not isinstance(item, dict):
+            return "", ""
+        p = ""
+        for pk in ("Path", "path", "TargetFile", "AbsolutePath", "file", "file_path"):
+            pv = item.get(pk)
+            if isinstance(pv, str) and pv.strip():
+                p = pv.strip()
+                break
+        if not p:
+            return "", ""
+        norm = _norm_dedup_path(p)
+        paths.add(norm)
+        if not first_raw:
+            first_raw = p
+        s = item.get("start_line") if item.get("start_line") is not None else item.get("StartLine")
+        e = item.get("end_line") if item.get("end_line") is not None else item.get("EndLine")
+        s_str = str(s) if isinstance(s, int) and not isinstance(s, bool) else ""
+        e_str = str(e) if isinstance(e, int) and not isinstance(e, bool) else ""
+        ranges.append(f"{s_str}:{e_str}")
+    if len(paths) != 1:
+        return "", ""
+    return first_raw, ",".join(ranges)
+
+
 def _extract_read_range_from_args(args: dict[str, Any]) -> str:
     if "offset" in args or "limit" in args:
         return f"sqz:{args.get('offset')}:{args.get('limit')}"
@@ -759,6 +816,10 @@ def _extract_read_range_from_args(args: dict[str, Any]) -> str:
     end = args.get("EndLine") if args.get("EndLine") is not None else args.get("end_line")
     s_str = str(start) if isinstance(start, int) and not isinstance(start, bool) else ""
     e_str = str(end) if isinstance(end, int) and not isinstance(end, bool) else ""
+    if not s_str and not e_str:
+        _, slice_rng = _extract_single_slice_request(args)
+        if slice_rng:
+            return slice_rng
     return f"{s_str}:{e_str}"
 
 
@@ -889,6 +950,9 @@ def _extract_path_from_args(args: dict[str, Any]) -> str:
             pv = nested.get(pk)
             if isinstance(pv, str) and pv.strip():
                 return pv.strip()
+    slice_path, _ = _extract_single_slice_request(args)
+    if slice_path:
+        return slice_path
     return ""
 
 
@@ -927,7 +991,9 @@ def _plan_dedup_targets(
       - text_block_targets: (msg_idx, part_idx, start_char, end_char) -> (path_label, ref_label)
     """
     pending_by_id: dict[str, tuple[str, str, str, str]] = {}
-    pending_by_name: dict[str, list[tuple[str, str, str]]] = {}
+    pending_by_name: dict[str, list[tuple[str, str, str] | None]] = {}
+    pending_write_by_id: dict[str, list[dict[str, Any]]] = {}
+    pending_write_by_name: dict[str, list[list[dict[str, Any]]]] = {}
     events: list[dict[str, Any]] = []
 
     for m_idx, msg in enumerate(messages):
@@ -939,7 +1005,7 @@ def _plan_dedup_targets(
         for p_idx, part in enumerate(parts):
             if not isinstance(part, dict):
                 continue
-            if part.get("thought") or part.get("thoughtSignature"):
+            if part.get("thought"):
                 continue
 
             fc = part.get("functionCall")
@@ -957,27 +1023,53 @@ def _plan_dedup_targets(
                         pending_by_id[fc_id] = meta
                     pending_by_name.setdefault(fc_name, []).append((norm_path, raw_path, rng))
                 else:
-                    if fc_name == "call_mcp_tool":
-                        pending_by_name.setdefault(fc_name, []).append(None)
-                    if eff_name in _WRITE_TOOL_NAMES:
+                    is_dry_run = bool(eff_args.get("dry_run")) or (
+                        isinstance(eff_args.get("Arguments"), dict) and bool(eff_args["Arguments"].get("dry_run"))
+                    )
+                    w_evs: list[dict[str, Any]] = []
+                    if eff_name in _WRITE_TOOL_NAMES and not is_dry_run:
                         for wp in _extract_write_paths_from_args(eff_args):
                             wn = _norm_dedup_path(wp)
                             if wn:
-                                events.append(
-                                    {
-                                        "kind": "write",
-                                        "m_idx": m_idx,
-                                        "p_idx": p_idx,
-                                        "norm_path": wn,
-                                        "raw_path": wp,
-                                    }
-                                )
+                                ev = {
+                                    "kind": "write",
+                                    "m_idx": m_idx,
+                                    "p_idx": p_idx,
+                                    "norm_path": wn,
+                                    "raw_path": wp,
+                                    "failed": False,
+                                }
+                                events.append(ev)
+                                w_evs.append(ev)
+                        if w_evs:
+                            fc_id = fc.get("id")
+                            if isinstance(fc_id, str) and fc_id:
+                                pending_write_by_id[fc_id] = w_evs
+                            elif fc_name != "call_mcp_tool":
+                                pending_write_by_name.setdefault(fc_name, []).append(w_evs)
+                    if fc_name == "call_mcp_tool":
+                        fc_id = fc.get("id")
+                        if not (isinstance(fc_id, str) and fc_id):
+                            pending_by_name.setdefault(fc_name, []).append(("__write__", w_evs) if w_evs else None)
                 continue
 
             fr = part.get("functionResponse")
             if isinstance(fr, dict):
                 fr_name = str(fr.get("name", ""))
                 fr_id = fr.get("id")
+                resp = fr.get("response")
+                # Cancel pending write events if the write tool returned an error,
+                # so failed edits never supersede earlier reads needed to retry.
+                matched_writes: list[dict[str, Any]] | None = None
+                if isinstance(fr_id, str) and fr_id and fr_id in pending_write_by_id:
+                    matched_writes = pending_write_by_id.pop(fr_id)
+                elif fr_name in _WRITE_TOOL_NAMES and pending_write_by_name.get(fr_name):
+                    matched_writes = pending_write_by_name[fr_name].pop(0)
+                if matched_writes is not None:
+                    if _is_error_read_response(resp):
+                        for wev in matched_writes:
+                            wev["failed"] = True
+                    continue
                 is_mcp_read = fr_name == "call_mcp_tool" and (
                     (isinstance(fr_id, str) and fr_id in pending_by_id)
                     or bool(pending_by_name.get("call_mcp_tool"))
@@ -993,10 +1085,14 @@ def _plan_dedup_targets(
                     item = pending_by_name[fr_name].pop(0)
                     if item is None:
                         continue
+                    if isinstance(item, tuple) and len(item) == 2 and item[0] == "__write__":
+                        if _is_error_read_response(resp):
+                            for wev in item[1]:
+                                wev["failed"] = True
+                        continue
                     norm_path, raw_path, rng = item
                 elif fr_name == "call_mcp_tool":
                     continue
-                resp = fr.get("response")
                 if _is_error_read_response(resp):
                     continue
                 fb_path, fb_rng = _extract_read_meta_from_response(resp)
@@ -1021,6 +1117,9 @@ def _plan_dedup_targets(
                         "non_verbatim": _is_non_verbatim_read_summary(resp, raw_rendered),
                     }
                 )
+                continue
+
+            if part.get("thoughtSignature") or part.get("thought_signature"):
                 continue
 
             text = part.get("text")
@@ -1065,7 +1164,8 @@ def _plan_dedup_targets(
         norm_path = ev["norm_path"]
 
         if kind == "write":
-            latest_write_by_path.setdefault(norm_path, ref_num)
+            if not ev.get("failed"):
+                latest_write_by_path.setdefault(norm_path, ref_num)
             continue
 
         if kind == "read":
