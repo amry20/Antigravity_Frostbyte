@@ -1033,8 +1033,15 @@ class PrefixRewriter:
             tail_raw = eager_raw + pre_raw + th_raw
             tail_out_chars = eager_out + pre_out + th_out
 
+            freeze_end = -1
             if not pruned_skills and len(cur) == n:
                 freeze_end = max(first_unfrozen, n - 1) if self.tail_eager_min_chars > 0 else n
+            elif pruned_skills and safe_tail_start > first_unfrozen:
+                # Even when idle skills were pruned in the active tail, freeze untouched
+                # historical messages before safe_tail_start so the next turn does not rescan them.
+                freeze_end = safe_tail_start
+
+            if freeze_end > first_unfrozen:
                 added_tail = False
                 for idx in range(first_unfrozen, freeze_end):
                     fkey = (tail_scope, idx, chain_hashes[idx - eff_start])

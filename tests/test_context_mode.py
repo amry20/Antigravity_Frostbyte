@@ -594,11 +594,22 @@ class McpAndCliTests(unittest.TestCase):
                     config=self.cfg,
                 )
 
-        # Q&A routes to the native hybrid_pack debate.
+        # Q&A routes to the native hybrid_pack debate when enabled.
         out_qa = _handle("Jelaskan perbedaan MQTT dan CoAP secara singkat", "hybrid_pack")
         msg_qa = out_qa["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("mode=hybrid_pack", msg_qa)
         self.assertIn("model=gemini-3-flash", msg_qa)
+
+        # Disabling background verifier skips hybrid_pack dispatch & banner cleanly.
+        with patch.dict("os.environ", {"FROSTBYTE_BG_VERIFIER": "0"}):
+            self.assertEqual(
+                _handle(
+                    "Jelaskan perbedaan MQTT dan CoAP secara singkat",
+                    "hybrid_pack",
+                    sid="conv-bg-verifier-off",
+                ),
+                {},
+            )
 
         # Ambiguous prompt injects the decide hint, no reviewer dispatch.
         out_amb = _handle(ambig, "auto")

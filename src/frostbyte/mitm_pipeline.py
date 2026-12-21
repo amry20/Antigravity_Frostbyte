@@ -1235,10 +1235,17 @@ class MitmPipeline:
             joined = _msg_user_text(msg)
             if not joined:
                 continue
-            if fallback_msg is None and "<SYSTEM_MESSAGE>" not in joined.upper():
+            upper_joined = joined.upper()
+            _is_synthetic_msg = (
+                "<SYSTEM_MESSAGE>" in upper_joined
+                or "<CONTEXT_SUMMARY>" in upper_joined
+                or "[FROSTBYTE_EPOCH_MEMORY" in upper_joined
+                or "[FROSTBYTE_PROMPT_IMPROVE]" in upper_joined
+            )
+            if fallback_msg is None and not _is_synthetic_msg:
                 fallback_msg = msg
                 fallback_text = joined
-            if "<USER_REQUEST>" in joined.upper():
+            if "<USER_REQUEST>" in upper_joined:
                 target_msg = msg
                 target_text = joined
                 break
@@ -1310,6 +1317,7 @@ class MitmPipeline:
                 sid=fb_sid,
                 slot_filler=_invoke_pi if pretty_url else None,
                 use_helper=bool(pretty_url),
+                compact=(mode == "auto" and not has_prefix),
             )
         except Exception as _exc:
             err_info.append(type(_exc).__name__)

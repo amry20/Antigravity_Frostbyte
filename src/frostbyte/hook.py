@@ -2828,6 +2828,35 @@ def _extract_workspace_cwd(data: dict[str, Any]) -> Path:
     return Path.cwd()
 
 
+def _bg_verifier_dispatch_enabled(*, mitm_dir: Path | None = None) -> bool:
+    """Return True when background verifier/prespin dispatches are enabled.
+
+    - Always enabled in explicit ``collaboration`` architecture mode.
+    - Controlled by ``FROSTBYTE_BG_VERIFIER`` env var (``0``/``1``) or
+      ``bg_verifier_enabled`` in ``mitm/shaping_config.json`` (default ``True``
+      when unset so existing tests/setups remain backward-compatible; set
+      ``bg_verifier_enabled: false`` in ``shaping_config.json`` to stop
+      unprompted background verifier calls in pull-only mode).
+    """
+    from . import collab_blackboard
+
+    if collab_blackboard.architecture_mode() == "collaboration":
+        return True
+    raw_env = os.environ.get("FROSTBYTE_BG_VERIFIER", "").strip().lower()
+    if raw_env:
+        return raw_env not in {"0", "false", "no", "off"}
+    if mitm_dir is not None:
+        shaping_path = Path(mitm_dir) / "shaping_config.json"
+        if shaping_path.is_file():
+            try:
+                raw_cfg = json.loads(shaping_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("bg_verifier_enabled"), bool):
+                    return raw_cfg["bg_verifier_enabled"]
+            except Exception:
+                pass
+    return True
+
+
 def _try_dashboard_collab_dispatch(
     job: dict[str, Any],
     *,
@@ -3490,7 +3519,7 @@ def handle_pre_invocation(
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": plan_msg}}]}
             prespin_dispatched = False
-            if decision.get("plan_prespin") and allow_bg:
+            if decision.get("plan_prespin") and allow_bg and _bg_verifier_dispatch_enabled(mitm_dir=mdir):
                 plan_prompt = smart_router.build_prespin_prompt(prompt, hints=decision.get("target_hints"), cwd=ws_cwd)
                 prespin_job = {
                     "session_key": rid,
@@ -3626,6 +3655,22 @@ def handle_pre_invocation(
             return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
         # ---- hybrid_pack: evidence pack + native Senior Reviewer debate ----
+        is_all_three = bool(decision.get("addressed_to_all_three"))
+        if not is_all_three and not _bg_verifier_dispatch_enabled(mitm_dir=mdir):
+            _log_route(
+                "tools",
+                f"{reason}:bg_verifier_disabled",
+                reviewer_model,
+                False,
+                inv_num,
+                router_source=router_src,
+                router_model=router_mdl,
+                helper_error=helper_err,
+                outcome="bg_verifier_disabled_skip",
+                router_ms=router_ms,
+            )
+            return {}
+
         clean_q, _ = smart_router.scrub_secrets(prompt)
         ctx_sections: list[str] = []
         is_meta_audit = bool(decision.get("meta_orchestrator_audit"))

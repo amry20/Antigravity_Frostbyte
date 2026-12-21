@@ -179,7 +179,11 @@ def shape_generation_config(
     # 1. Thinking budget / level shaping
     target_budget: int | None = None
     if thinking_budget_cap > 0:
-        target_budget = thinking_budget_cap
+        # Preserve deeper reasoning on non-routine turns when cap is below 8192
+        if turn_kind == "reasoning" and thinking_budget_cap < 8192:
+            target_budget = 8192
+        else:
+            target_budget = thinking_budget_cap
     if adaptive_thinking and turn_kind == "routine_tool" and routine_thinking_budget > 0:
         if has_tc or thinking_budget_cap > 0:
             target_budget = (
@@ -613,6 +617,8 @@ def default_shaping_config() -> dict[str, Any]:
         "codex_chain_reset_summary_budget": max(
             2_000, int(os.environ.get("FROSTBYTE_CODEX_CHAIN_RESET_SUMMARY_BUDGET", "8000"))
         ),
+        "bg_verifier_enabled": os.environ.get("FROSTBYTE_BG_VERIFIER", "1").strip().lower()
+        not in {"0", "false", "no", "off"},
         "prompt_improve_mode": (
             "off"
             if os.environ.get("FROSTBYTE_PROMPT_IMPROVE", "prefix").strip().lower() in {"off", "0", "false", "no"}
@@ -787,6 +793,7 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         "frostshield_ground_truth",
         "frostshield_archive_tool_args",
         "frostshield_auto_slice_read",
+        "bg_verifier_enabled",
     ):
         if isinstance(raw.get(fs_bool), bool):
             cfg[fs_bool] = raw[fs_bool]

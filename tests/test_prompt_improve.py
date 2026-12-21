@@ -1589,6 +1589,81 @@ def test_mitm_two_sequential_improved_prompts_preserve_prefix_externalize_pin_an
     assert "wrapper:labels" not in r4.metadata["frostbyte_req"]["req_meta_parts"]
 
 
+def test_native_auto_compact_mode_no_format_hijack_and_no_false_typo_noise() -> None:
+    """Native auto mode (compact=True) must stay lean, never force REPORT_FORMAT,
+    never flag prose slash-phrases/runtime files/bare typos as [RAGU]."""
+    def _noisy_helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Periksa potensi kebocoran token dan penurunan kualitas output AI di seluruh frostbyte.",
+                "konteks": [],
+                "batasan": [],
+                "tugas": [
+                    "Periksa usage.jsonl dan mitm_summarizer.py sebagai titik awal audit kebocoran token.",
+                ],
+                "bukti_lulus": ["Laporan audit tersedia."],
+                "keraguan_typo": ["kebcoran", "karean"],
+            }),
+            "prompt_tokens": 120,
+            "output_tokens": 60,
+            "latency_ms": 150,
+        }
+
+    res = improve_prompt(
+        "Di project frostbyte ini cek kebcoran token saat coding/audit dan cek shaping_config.json karean kualitas turun",
+        cwd=REPO_ROOT,
+        slot_filler=_noisy_helper,
+        use_helper=True,
+        compact=True,
+    )
+    assert res.status == "improved"
+    assert REPORT_FORMAT not in res.improved
+    assert "FORMAT LAPORAN" not in res.improved
+    assert "wajib persis" not in res.improved
+    assert "non-eksklusif" in res.improved
+    assert "coding/audit" not in " ".join(res.typo_warnings)
+    assert "shaping_config.json" not in " ".join(res.typo_warnings)
+    assert "kebcoran" not in " ".join(res.typo_warnings)
+    assert "karean" not in " ".join(res.typo_warnings)
+    assert len(res.improved) < 1400
+
+
+def test_auto_improve_skips_compaction_context_summary(tmp_path: Path, monkeypatch) -> None:
+    """Compaction turns (<CONTEXT_SUMMARY> + [FROSTBYTE_EPOCH_MEMORY]) must NEVER trigger auto prompt improve."""
+    from frostbyte.mitm_pipeline import MitmPipeline
+    from frostbyte.prompt_improve import should_trigger_auto_improve
+
+    compaction_text = (
+        "<CONTEXT_SUMMARY>\n"
+        "# Previous Session Summary:\n"
+        "User asked to audit token leakage and fix prompt_improve.py.\n"
+        "</CONTEXT_SUMMARY>\n\n"
+        "[FROSTBYTE_EPOCH_MEMORY rev=1 digest=abc]\nDECISIONS:\n- fixed\n[/FROSTBYTE_EPOCH_MEMORY]"
+    )
+    should_run, cls = should_trigger_auto_improve(compaction_text)
+    assert should_run is False
+    assert cls.reason == "synthetic_context_message"
+
+    monkeypatch.setenv("FROSTBYTE_PROMPT_IMPROVE", "auto")
+    pipe = MitmPipeline(mitm_dir=tmp_path / "mitm")
+    contents = [{"role": "user", "parts": [{"text": compaction_text}]}]
+    changed = pipe._apply_prompt_improve_supplement(
+        contents,
+        method="POST",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent",
+        pretty_url="",
+        headers={},
+        body={"project": "p1"},
+        wrapper={},
+        session_key=("s-compact",),
+        fb_sid="fb-compact",
+    )
+    assert changed is False
+    assert len(contents[0]["parts"]) == 1
+
+
+
 
 
 

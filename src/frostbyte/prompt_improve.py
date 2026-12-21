@@ -287,6 +287,15 @@ def classify_prompt(prompt: str) -> PromptClassification:
     if not clean:
         return PromptClassification("skip_short_continuation", "empty_prompt")
 
+    upper_clean = clean.upper()
+    if "<USER_REQUEST>" not in upper_clean and (
+        "<CONTEXT_SUMMARY>" in upper_clean
+        or upper_clean.startswith("<SYSTEM_MESSAGE>")
+        or upper_clean.startswith("[FROSTBYTE_EPOCH_MEMORY")
+        or upper_clean.startswith("[FROSTBYTE_PROMPT_IMPROVE]")
+    ):
+        return PromptClassification("skip_short_continuation", "synthetic_context_message")
+
     flags: list[str] = []
     safe = detect_safe_mode(clean)
     if safe.has_secrets:
@@ -1320,6 +1329,43 @@ def _build_specific_tasks(
     ]
 
 
+_RUNTIME_KNOWN_FILENAMES = frozenset({
+    "shaping_config.json",
+    "usage.jsonl",
+    "debug.jsonl",
+    "prompt_improve_log.jsonl",
+    "prompt_improve_cache.json",
+    "context.db",
+    "hooks.json",
+    "ledger.jsonl",
+    "tail_frozen.json",
+    "strip_pins.json",
+    "native_cp_pins.json",
+    "frozen_prefixes.json",
+    "compact_epochs.json",
+    "prune_epochs.json",
+    "model_cache_ttl.json",
+})
+
+_KNOWN_PATH_PREFIXES = ("src/", "tests/", "docs/", "plugin/", "scripts/", "tools/", "reports/")
+
+
+def _looks_like_real_file_path(raw_p: str) -> bool:
+    """Distinguish real file paths from prose slash-phrases like ``coding/audit``."""
+    clean = raw_p.split(":", 1)[0].replace("\\", "/").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if "\\" in raw_p or ":" in raw_p:
+        return True
+    if any(low.startswith(pref) for pref in _KNOWN_PATH_PREFIXES):
+        return True
+    base = clean.rsplit("/", 1)[-1]
+    if "." in base and not base.startswith(".") and len(base.rsplit(".", 1)[-1]) in range(1, 7):
+        return True
+    return False
+
+
 def detect_ambiguous_typos(original: str, evidence: PromptEvidence) -> list[str]:
     """Flag ambiguous typos in file paths, numbers, or near negations without guessing."""
     warnings: list[str] = []
@@ -1330,8 +1376,12 @@ def detect_ambiguous_typos(original: str, evidence: PromptEvidence) -> list[str]
     known_norm = {f.replace("\\", "/").lower() for f in evidence.known_files}
     known_bases = {f.rsplit("/", 1)[-1] for f in known_norm}
     for raw_p in _extract_paths(original):
+        if not _looks_like_real_file_path(raw_p):
+            continue
         clean_p = raw_p.split(":", 1)[0].replace("\\", "/").lower()
         base = clean_p.rsplit("/", 1)[-1]
+        if base in _RUNTIME_KNOWN_FILENAMES:
+            continue
         if evidence.mode != "no_repo" and clean_p not in known_norm and base not in known_bases:
             target = Path(evidence.cwd) / raw_p.split(":", 1)[0]
             if not target.exists():
@@ -1393,7 +1443,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         )
     else:
         tugas_rule = (
-            "- `tugas`: langkah kerja spesifik yang merujuk file nyata di RELEVANT_FILES bila relevan (jangan menambah ruang lingkup di luar prompt).\n"
+            "- `tugas`: langkah kerja spesifik sebagai titik awal (non-eksklusif); merujuk file nyata di RELEVANT_FILES bila relevan, tetapi JANGAN mempersempit audit/tugas seluruh proyek menjadi hanya 2-3 file.\n"
         )
     konteks_rule = (
         "- `konteks`: hanya fakta dari EVIDENCE yang langsung menyentuh ruang lingkup audit ini; buang riwayat fitur lain dan jangan mengulang fakta deterministik yang sudah sama.\n"
@@ -1414,7 +1464,7 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         f"{tugas_rule}"
         "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
         "- `bukti_lulus`: kriteria verifikasi konkret untuk tujuan ini (hindari kalimat generik kosong).\n"
-        "- `keraguan_typo`: hanya typo ambigu pada path file, angka, atau kata larangan.\n"
+        "- `keraguan_typo`: HANYA typo ambigu pada path file, angka, atau kata larangan; JANGAN melaporkan typo ejaan bahasa sehari-hari yang maksudnya sudah jelas (mis. kebcoran/karean).\n"
         "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"
         f"PROMPT:\n{original}\n\n"
         f"EVIDENCE:\n{ev_text}"
@@ -1730,6 +1780,24 @@ def validate_and_merge_slots(
                     })
                     continue
             else:
+                raw_typo_body = re.sub(r"^\[RAGU\]\s*", "", it, flags=re.IGNORECASE).strip()
+                # Reject noisy bare single-word everyday typos (e.g. "[RAGU] kebcoran")
+                # that have no path/number/negation ambiguity.
+                if (
+                    " " not in raw_typo_body
+                    and "/" not in raw_typo_body
+                    and "\\" not in raw_typo_body
+                    and "." not in raw_typo_body
+                    and not any(ch.isdigit() for ch in raw_typo_body)
+                ):
+                    stats["rejected"] += 1
+                    stats["rejected_items"].append({
+                        "field": field_name,
+                        "item": it[:160],
+                        "reason": "trivial_typo_noise",
+                        "ungrounded": [],
+                    })
+                    continue
                 if not it.startswith("[RAGU]"):
                     it = f"[RAGU] {it}"
             is_dup = it.lower() in existing or (
@@ -1758,8 +1826,63 @@ def render_improved_prompt(
     original: str,
     slots: dict[str, Any],
     evidence: PromptEvidence,
+    *,
+    compact: bool = False,
 ) -> str:
-    """Deterministically assemble the structured working prompt."""
+    """Deterministically assemble the structured working prompt.
+
+    When ``compact=True`` (used by native ``auto`` mode), emits a lean,
+    non-intrusive supplement that never forces an unrequested report format
+    and marks suggested steps as non-exclusive starting points.
+    """
+    if compact:
+        lines = [
+            "PROMPT ASLI (verbatim — menang bila terjadi konflik):",
+            f"> {original.strip()}",
+        ]
+        tujuan = str(slots.get("tujuan") or "").strip()
+        if tujuan and tujuan.lower() != original.strip().lower():
+            lines.extend(["", f"TUJUAN: {tujuan}"])
+
+        konteks = [
+            str(x).strip()
+            for x in (slots.get("konteks") or [])
+            if str(x).strip() and not str(x).strip().startswith(("Git: ", "Commit terakhir: "))
+        ]
+        if konteks:
+            lines.extend(["", f"KONTEKS RINGKAS (mode={evidence.mode}):"])
+            for x in konteks[:2]:
+                lines.append(f"- {x[:240]}")
+
+        # Keep only explicit user-stated constraints in compact mode (skip generic boilerplate)
+        _generic_batasan = {
+            "prompt asli pengguna menang bila terjadi konflik.",
+            "jangan mengarang path, hash commit, angka, atau status yang tidak terbukti.",
+            "snapshot git status/mtime sebelum mengedit; jangan timpa kerja belum ter-commit.",
+        }
+        batasan = [
+            str(x).strip()
+            for x in (slots.get("batasan") or [])
+            if str(x).strip() and str(x).strip().lower() not in _generic_batasan
+        ]
+        if batasan:
+            lines.extend(["", "BATASAN:"])
+            for x in batasan[:3]:
+                lines.append(f"- {x[:220]}")
+
+        tugas = [str(x).strip() for x in (slots.get("tugas") or []) if str(x).strip()]
+        if tugas:
+            lines.extend(["", "TITIK AWAL (non-eksklusif — perluas sesuai prompt asli):"])
+            for idx, x in enumerate(tugas[:3], start=1):
+                lines.append(f"{idx}. {x[:260]}")
+
+        typos = [str(x).strip() for x in (slots.get("keraguan_typo") or []) if str(x).strip()]
+        if typos:
+            lines.extend(["", "KERAGUAN:"])
+            lines.extend(f"- {x}" for x in typos[:2])
+
+        return "\n".join(lines)
+
     lines: list[str] = [
         "PROMPT ASLI (verbatim — menang bila terjadi konflik):",
         f"> {original.strip()}",
@@ -1780,7 +1903,7 @@ def render_improved_prompt(
         if str(x).strip():
             lines.append(f"- {str(x).strip()}")
 
-    lines.extend(["", "TUGAS BERNOMOR:"])
+    lines.extend(["", "TUGAS BERNOMOR (titik awal, ikuti ruang lingkup prompt asli):"])
     for idx, x in enumerate((slots.get("tugas") or []), start=1):
         if str(x).strip():
             lines.append(f"{idx}. {str(x).strip()}")
@@ -1802,7 +1925,7 @@ def render_improved_prompt(
 
     lines.extend([
         "",
-        f"FORMAT LAPORAN (wajib persis): {REPORT_FORMAT}",
+        f"FORMAT LAPORAN (opsional, ikuti format pengguna bila diminta): {REPORT_FORMAT}",
     ])
     return "\n".join(lines)
 
@@ -1824,6 +1947,7 @@ def improve_prompt(
     sid: str = "",
     slot_filler: Callable[[str], dict[str, Any] | str] | None = None,
     use_helper: bool = True,
+    compact: bool = False,
 ) -> PromptImproveResult:
     """Improve a short user prompt with fail-open safety and strict grounding."""
     raw = str(original or "").strip()
@@ -1928,7 +2052,7 @@ def improve_prompt(
                 metrics=metrics,
             )
 
-    improved = render_improved_prompt(raw, slots, evidence)
+    improved = render_improved_prompt(raw, slots, evidence, compact=compact)
     m_neg, m_num, m_path = check_preservation(raw, improved)
 
     return PromptImproveResult(

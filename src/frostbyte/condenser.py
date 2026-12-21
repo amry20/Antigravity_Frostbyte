@@ -594,8 +594,11 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
 
-    # Passthrough when already compact and nothing significant changed
-    if raw_bytes <= max_bytes and cleaned_bytes >= raw_bytes - 32:
+    # Passthrough when already compact (< 4 KB unless massive duplicate spam)
+    if raw_bytes <= max_bytes and (
+        cleaned_bytes >= raw_bytes - 32
+        or (raw_bytes <= 4096 and cleaned_bytes > raw_bytes // 2)
+    ):
         return CondenseResult(
             text=text,
             raw_bytes=raw_bytes,
