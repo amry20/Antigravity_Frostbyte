@@ -44,7 +44,7 @@ _PLACEHOLDER_VALUES = frozenset(
 _PY_TRACE_RE = re.compile(r"^Traceback \(most recent call last\):", re.MULTILINE)
 _RUST_TRACE_RE = re.compile(r"(?:panicked at\b|stack backtrace:)", re.MULTILINE)
 _GO_TRACE_RE = re.compile(r"^goroutine \d+ \[running\]:", re.MULTILINE)
-_AT_FRAME_RE = re.compile(r"^\s+at\s+\S+.*:\d+(?::\d+)?\)?\s*$", re.MULTILINE)
+_AT_FRAME_RE = re.compile(r"^[ \t]+at[ \t]+\S[^\n]{0,300}:\d+(?::\d+)?\)?[ \t]*$", re.MULTILINE)
 
 _SQL_DDL_RE = re.compile(
     r"(?im)^\s*(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|FUNCTION|TRIGGER)|"
@@ -74,6 +74,15 @@ def _has_real_credential(text: str) -> bool:
     return False
 
 
+def _has_two_at_frames(text: str) -> bool:
+    hits = 0
+    for _ in _AT_FRAME_RE.finditer(text):
+        hits += 1
+        if hits >= 2:
+            return True
+    return False
+
+
 def detect_safe_mode(text: str) -> SafeModeMatch:
     """Detect PEM blocks, credentials, stack traces, or SQL DDL migrations."""
     if not text:
@@ -94,7 +103,7 @@ def detect_safe_mode(text: str) -> SafeModeMatch:
         _PY_TRACE_RE.search(text)
         or _RUST_TRACE_RE.search(text)
         or _GO_TRACE_RE.search(text)
-        or len(_AT_FRAME_RE.findall(text)) >= 2
+        or _has_two_at_frames(text)
     ):
         reasons.append("stack_trace")
 

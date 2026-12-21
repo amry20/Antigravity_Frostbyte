@@ -246,7 +246,11 @@ def run_bounded_subprocess(
         popen_kwargs["start_new_session"] = True
 
     job = _WinJobObject()
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except Exception:
+        job.close()
+        raise
     job.assign(proc)
 
     out_chunks: list[bytes] = []

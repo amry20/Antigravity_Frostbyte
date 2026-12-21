@@ -344,9 +344,18 @@ def _save_cached_index(idx_file: Path, index: FileSymbolIndex) -> None:
         pass
 
 
-def get_or_build_index(path: Path, *, index_dir: Path | None = None) -> FileSymbolIndex:
+def get_or_build_index(
+    path: Path,
+    *,
+    index_dir: Path | None = None,
+    max_bytes: int = 5_000_000,
+) -> FileSymbolIndex:
     """Return symbol index for file, hitting incremental sha256 cache when unchanged."""
     resolved = str(path.resolve())
+    cap = max(1024, int(max_bytes))
+    size = path.stat().st_size
+    if size > cap:
+        raise ValueError(f"file exceeds {cap:,} byte symbol-index limit ({size:,} B): {path.name}")
     raw = path.read_bytes()
     file_sha = hashlib.sha256(raw).hexdigest()
     idx_file = _index_path(index_dir, resolved) if index_dir else None
@@ -419,7 +428,11 @@ def format_outline(
         msg = f"frostbyte read: file not found: {path}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
 
-    index = get_or_build_index(path, index_dir=index_dir)
+    try:
+        index = get_or_build_index(path, index_dir=index_dir)
+    except (OSError, ValueError) as exc:
+        msg = f"frostbyte read: {exc}"
+        return 1, msg, 0, len(msg.encode("utf-8")), False
     cache_label = "hit" if index.cache_hit else "miss"
     header = (
         f"[frostbyte outline: {path.name} ({index.lang}, {index.line_count} lines, "
@@ -511,7 +524,11 @@ def extract_symbol(
         msg = f"frostbyte read: file not found: {path}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
 
-    index = get_or_build_index(path, index_dir=index_dir)
+    try:
+        index = get_or_build_index(path, index_dir=index_dir)
+    except (OSError, ValueError) as exc:
+        msg = f"frostbyte read: {exc}"
+        return 1, msg, 0, len(msg.encode("utf-8")), False
     sym, err_msg = resolve_symbol(index, symbol_query, filename=path.name)
     if sym is None:
         msg = err_msg or f"frostbyte read: symbol '{symbol_query}' not found in {path.name}."

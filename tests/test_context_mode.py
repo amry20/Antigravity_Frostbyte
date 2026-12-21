@@ -828,6 +828,44 @@ class McpAndCliTests(unittest.TestCase):
             _kill_process_tree(_FakeProc(), _FakeJob())  # type: ignore[arg-type]
         mock_run.assert_not_called()
 
+    def test_safe_mode_at_frame_regex_is_linear_on_long_lines(self) -> None:
+        import time
+        from frostbyte.safe_mode import detect_safe_mode
+
+        adversarial = "    at " + ("a" * 100_000) + "\n    at " + ("b" * 100_000)
+        t0 = time.monotonic()
+        res = detect_safe_mode(adversarial)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(res.matched)
+        self.assertLess(elapsed, 0.2)
+
+    def test_symbol_reader_enforces_max_bytes_and_job_closes_on_popen_error(self) -> None:
+        from frostbyte.sandbox import run_bounded_subprocess
+        from frostbyte.symbol_reader import get_or_build_index
+
+        big_py = Path(self.cfg.data_dir) / "big.py"
+        big_py.write_bytes(b"x = 1\n" * 1000)
+        with self.assertRaises(ValueError) as ctx:
+            get_or_build_index(big_py, max_bytes=1024)
+        self.assertIn("symbol-index limit", str(ctx.exception))
+
+        closed = [False]
+
+        class _FakeJob:
+            def close(self) -> None:
+                closed[0] = True
+
+            def assign(self, _p: object) -> bool:
+                return False
+
+        with (
+            patch("frostbyte.sandbox._WinJobObject", return_value=_FakeJob()),
+            patch("subprocess.Popen", side_effect=FileNotFoundError("no such bin")),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                run_bounded_subprocess(["definitely_missing_binary_xyz"])
+        self.assertTrue(closed[0])
+
 
 if __name__ == "__main__":
     unittest.main()
