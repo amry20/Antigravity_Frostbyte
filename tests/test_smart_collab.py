@@ -5442,6 +5442,59 @@ class TestSmartCollab(unittest.TestCase):
                         self.assertEqual(res_dry, {})
                         mock_dispatch.assert_not_called()
 
+    def test_tools_gather_skips_generic_dir_dump_and_verifier_omits_penengah_mandate(self) -> None:
+        from frostbyte import hook
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "src").mkdir()
+            (ws / "tests").mkdir()
+            for i in range(15):
+                (ws / "tests" / f"test_dummy_{i}.py").write_text("x = 1\n", encoding="utf-8")
+            # 1) pack_tools_gather_brief must not dump generic tests/ listing when prompt doesn't ask for tests
+            brief = smart_router.pack_tools_gather_brief(
+                "perbaiki",
+                decision={"target_hints": ["src/", "tests/"]},
+                cwd=ws,
+            )
+            self.assertNotIn("test_dummy_0.py", brief)
+
+            # 2) In default verifier mode, Mini-Team tools injection must NOT mandate **Penengah** label
+            cdir = ws / "collab"
+            cdir.mkdir()
+            sid = "sess-tools-verifier-clean"
+            fake_decision = {
+                "route": "tools",
+                "reason": "Direct fix",
+                "requires_post_review": True,
+                "plan_prespin": False,
+                "helper_note": "Check hook filter.",
+                "target_hints": ["src/", "tests/"],
+                "reviewer_model": "gemini-3-flash",
+                "router_source": "helper_llm",
+                "router_model": "gemini-3.5-flash-lite",
+                "router_ms": 1,
+            }
+            env_patch = {"FROSTBYTE_ARCHITECTURE": "verifier", "PYTEST_CURRENT_TEST": ""}
+            with patch.dict(os.environ, env_patch, clear=False):
+                with patch.object(collab_blackboard, "resolve_collab_dir", return_value=cdir), \
+                     patch.object(smart_router, "classify_prompt_hybrid", return_value=fake_decision), \
+                     patch.object(smart_router, "trigger_collab_job_async", return_value=False), \
+                     patch.object(hook, "_try_dashboard_collab_dispatch", return_value={}):
+                    res = hook.handle_pre_invocation(
+                        {
+                            "conversationId": sid,
+                            "invocationNumber": 0,
+                            "prompt": "perbaiki",
+                            "cwd": str(ws),
+                        }
+                    )
+                    injected = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("[FrostByte Mini-Team", injected)
+                    self.assertIn("advisory-only", injected)
+                    self.assertNotIn("**Penengah (gemini-3.5-flash-lite):**", injected)
+                    self.assertNotIn("test_dummy_0.py", injected)
+
 
 if __name__ == "__main__":
     unittest.main()

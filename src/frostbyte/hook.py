@@ -3529,9 +3529,16 @@ def handle_pre_invocation(
                     k in prev_goal.lower() for k in ("orchestrator", "frostbyte", "smart_router", "hook.py")
                 )
                 is_external_repo_ctx = prev_is_meta and not any(tok in ws_cwd.name.lower() for tok in ("super rtk", "frostbyte"))
+                _generic_hint_dirs = {".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"}
+                _raw_hints = [
+                    str(h or "").strip().lower().replace("\\", "/")
+                    for h in (decision.get("target_hints") or [])
+                    if str(h or "").strip()
+                ]
+                _has_specific_hints = any(h not in _generic_hint_dirs for h in _raw_hints)
                 gather_brief = (
                     ""
-                    if is_external_repo_ctx
+                    if (is_external_repo_ctx or (is_followup_msg and not _has_specific_hints))
                     else smart_router.pack_tools_gather_brief(prompt, decision=decision, cwd=ws_cwd)
                 )
                 parts_msg = [
@@ -3539,10 +3546,15 @@ def handle_pre_invocation(
                 ]
                 helper_note_tools = str(decision.get("helper_note") or "").strip()
                 if helper_note_tools:
-                    parts_msg.append(
-                        f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note_tools}\n"
-                        "(Sertakan ringkasan singkat berlabel `**Penengah (gemini-3.5-flash-lite):**` pada balasan Anda ke user bila relevan dengan keluhan/koordinasi tim.)"
-                    )
+                    if collab_blackboard.architecture_mode() == "collaboration":
+                        parts_msg.append(
+                            f"Helper (`gemini-3.5-flash-lite`) Mediator: {helper_note_tools}\n"
+                            "(Sertakan ringkasan singkat berlabel `**Penengah (gemini-3.5-flash-lite):**` pada balasan Anda ke user bila relevan dengan keluhan/koordinasi tim.)"
+                        )
+                    else:
+                        parts_msg.append(
+                            f"Helper (`gemini-3.5-flash-lite`, advisory-only): {helper_note_tools}"
+                        )
                 if gather_brief:
                     parts_msg.append(gather_brief)
                 if prespin_dispatched or decision.get("plan_prespin"):

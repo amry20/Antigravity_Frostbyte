@@ -1852,16 +1852,25 @@ def pack_tools_gather_brief(
         lines.append(f"Workspace={telem['workspace_repo']} | Entries=[{entries}] | Modified=[{mods}]")
     hints = list(decision.get("target_hints") or [])
     if hints:
-        ctx_txt, included, _ = pack_local_context(
-            prompt,
-            hints,
-            cwd=root,
-            max_files=2,
-            max_file_bytes=1200,
-            max_total_bytes=max(800, max_total_bytes - 400),
-        )
-        if ctx_txt:
-            lines.append(f"Helper pre-packed ({', '.join(included)}):\n{ctx_txt}")
+        _generic_dirs = {".", "./", "src", "src/", "tests", "tests/", "docs", "docs/"}
+        _p_low = str(prompt or "").lower()
+        filtered_hints = [
+            h
+            for h in hints
+            if str(h or "").strip().lower().replace("\\", "/") not in _generic_dirs
+            or str(h or "").strip().lower().strip("/\\") in _p_low
+        ]
+        if filtered_hints:
+            ctx_txt, included, _ = pack_local_context(
+                prompt,
+                filtered_hints,
+                cwd=root,
+                max_files=2,
+                max_file_bytes=1200,
+                max_total_bytes=max(800, max_total_bytes - 400),
+            )
+            if ctx_txt:
+                lines.append(f"Helper pre-packed ({', '.join(included)}):\n{ctx_txt}")
     return "\n".join(lines)[:max_total_bytes]
 
 
