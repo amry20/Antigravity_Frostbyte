@@ -1734,6 +1734,124 @@ def test_auto_improve_skips_context_summary_quoting_user_request_and_drops_prose
     assert any(it["reason"] == "trivial_typo_noise" for it in stats["rejected_items"])
 
 
+def test_general_token_and_quality_complaint_routes_to_audit_with_compact_facts_and_measurable_criteria() -> None:
+    """General complaints ('token masih boros dan AI seperti kurang berkualitas') must route into
+    token_confusion audit with evidence-backed tasks, compact non-noisy facts, and measurable before/after criteria.
+    """
+    from frostbyte.prompt_improve import _detect_open_audit_domain, should_trigger_auto_improve
+
+    complaint = (
+        "Di project frostbyte ini saya merasa token masih boros "
+        "dan AI seperti kurang berkualitas dalam mengerjakan"
+    )
+    assert _detect_open_audit_domain(complaint) == "token_confusion"
+    # Multi-line complaint must also match (re.DOTALL)
+    assert _detect_open_audit_domain(
+        "Saya merasa token masih boros\ndan AI seperti kurang berkualitas"
+    ) == "token_confusion"
+    ok_auto, _cls = should_trigger_auto_improve(complaint)
+    assert ok_auto is True
+
+    res = improve_prompt(complaint, cwd=REPO_ROOT, use_helper=False)
+    assert res.status == "improved"
+
+    tasks_joined = "\n".join(res.slots["tugas"]).lower()
+    assert "usage.jsonl" in tasks_joined
+    assert "debug.jsonl" in tasks_joined
+    assert "label" in tasks_joined and "drop" in tasks_joined
+    assert "harga token uncached" in tasks_joined
+    assert "denominator" in tasks_joined
+    assert "injeksi hook" in tasks_joined
+    assert "shaping_config.json" in tasks_joined
+    assert "kriteria kualitas output terukur" in tasks_joined
+    assert "inspeksi file relevan" not in tasks_joined
+
+    # Facts must be relevant, compact (no 800+ char giant bullets), and free of unrelated subsystem noise
+    fact_lines = [
+        f for f in res.slots["konteks"]
+        if not f.startswith(("Git: ", "Commit terakhir: "))
+    ]
+    assert fact_lines, "Expected at least one relevant audit fact"
+    for f in fact_lines:
+        assert len(f) <= 420, f"Fact bullet still giant ({len(f)} chars): {f[:120]}"
+    facts_joined = "\n".join(fact_lines)
+    for noise in (
+        "Prompt Improvement Tahap",
+        "Subagent Lock",
+        "Disiplin kerja",
+        "Web relay dibuang",
+        "Supervisor",
+    ):
+        assert noise not in facts_joined, f"Unrelated noise fact leaked: {noise}"
+
+    # Bukti lulus must have measurable before-vs-after criteria
+    bukti_joined = "\n".join(res.slots["bukti_lulus"]).lower()
+    assert "sebelum vs sesudah" in bukti_joined
+    assert "usage.jsonl" in bukti_joined
+    assert "denominator" in bukti_joined
+    assert "pytest" in bukti_joined
+
+    # Compact mode (native auto) must stay < 1400 chars and include concise measurable BUKTI LULUS
+    res_compact = improve_prompt(complaint, cwd=REPO_ROOT, use_helper=False, compact=True)
+    assert len(res_compact.improved) < 1400
+    assert "BUKTI LULUS:" in res_compact.improved
+    assert "FORMAT LAPORAN" not in res_compact.improved
+
+
+def test_llm_slot_allows_ordered_plan_without_citations_and_rejects_vague_bukti_lulus() -> None:
+    """Helper may propose specific ordered steps without file:line citations (including shaping_config.json),
+    while the gate rejects vague unmeasurable bukti_lulus ('meningkat sesuai ekspektasi') and fabricated refs.
+    """
+    from frostbyte.prompt_improve import summarize_rejection_meta
+
+    complaint = (
+        "Di project frostbyte ini saya merasa token masih boros "
+        "dan AI seperti kurang berkualitas dalam mengerjakan"
+    )
+
+    def _helper(_p: str) -> dict:
+        return {
+            "text": json.dumps({
+                "tujuan": "Audit pemborosan token dan penurunan kualitas output AI di FrostByte berbasis log nyata.",
+                "konteks": [],
+                "batasan": [],
+                "tugas": [
+                    "Tahap 1: agregasi label cache drop dan harga token uncached di usage.jsonl dan debug.jsonl terhadap denominator panggilan normal.",
+                    "Tahap 2: audit ukuran injeksi hook per turn di hook.py dan batas shaping di shaping_config.json.",
+                    "Tahap 3: verifikasi modul palsu src/frostbyte/phantom_99.py agar tidak bocor.",
+                ],
+                "bukti_lulus": [
+                    "Kualitas jawaban AI meningkat sesuai ekspektasi.",
+                    "Token menjadi lebih efisien dan lebih berkualitas.",
+                    "Tabel sebelum vs sesudah dari usage.jsonl menunjukkan token uncached per label drop turun dan 0 konflik instruksi.",
+                ],
+                "keraguan_typo": [],
+            }),
+            "prompt_tokens": 310,
+            "output_tokens": 130,
+            "latency_ms": 280,
+        }
+
+    res = improve_prompt(complaint, cwd=REPO_ROOT, slot_filler=_helper, use_helper=True)
+    assert res.status == "improved"
+    assert res.helper_used is True
+
+    tasks_joined = "\n".join(res.slots["tugas"])
+    assert "Tahap 1:" in tasks_joined and "usage.jsonl" in tasks_joined
+    assert "Tahap 2:" in tasks_joined and "shaping_config.json" in tasks_joined
+    assert "phantom_99.py" not in tasks_joined
+
+    bukti_joined = "\n".join(res.slots["bukti_lulus"])
+    assert "sesuai ekspektasi" not in bukti_joined.lower()
+    assert "lebih berkualitas" not in bukti_joined.lower()
+    assert "sebelum vs sesudah" in bukti_joined.lower()
+
+    reasons = [m["reason"] for m in summarize_rejection_meta(res.rejected_items)]
+    assert "unmeasurable_criterion" in reasons
+    assert any(r.startswith("fabricated_ref:") for r in reasons)
+
+
+
 
 
 

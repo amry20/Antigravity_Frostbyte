@@ -59,6 +59,12 @@ _STOPWORDS = frozenset({
     "juga", "lagi", "baru", "lama", "lain", "lebih", "sangat", "cukup", "bukan", "skor",
     "relevansi", "relevansinya", "bullet", "memuat", "bagian", "hal", "cara", "soal",
     "tentang", "frostbyte", "celah", "potensi", "adanya", "apakah", "jadi",
+    "saya", "aku", "kamu", "anda", "kita", "kami", "merasa", "rasa", "seperti",
+    "kayak", "dalam", "mengerjakan", "kerjakan", "kerja", "perlu", "ingin", "mau",
+    "mohon", "kurang", "memang", "agak", "benar", "sering", "kadang", "biasanya",
+    "padahal", "supaya", "agar", "ketika", "saat", "waktu", "kalau", "jika", "bila",
+    "harus", "wajib", "dapat", "punya", "sebagai", "terhadap", "antara", "melalui",
+    "oleh",
 })
 
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -75,8 +81,14 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "noise": ("noise", "berisik", "prompt_improve", "prompt", "relevansi", "filter"),
     "compact": ("compact", "compaction", "breakeven", "impas", "prune", "hard-size", "expiry"),
     "helper": ("helper", "slot-fill", "proxyhandler", "generatecontent", "flash-lite", "flash"),
-    "token": ("token", "pemborosan", "uncached", "usage", "debug", "drop", "thoughts_dropped", "hook", "mitm", "prefix", "compact", "prune"),
-    "pemborosan": ("pemborosan", "token", "uncached", "drop", "usage", "debug", "overhead", "hook", "mitm"),
+    "token": ("token", "pemborosan", "boros", "uncached", "usage", "debug", "drop", "thoughts_dropped", "hook", "mitm", "prefix", "compact", "prune", "shaping"),
+    "pemborosan": ("pemborosan", "boros", "token", "uncached", "drop", "usage", "debug", "overhead", "hook", "mitm", "shaping"),
+    "boros": ("boros", "pemborosan", "token", "uncached", "drop", "usage", "debug", "overhead", "hook", "mitm", "cache", "shaping"),
+    "kebocoran": ("kebocoran", "bocor", "token", "uncached", "drop", "usage", "debug", "shaping_config", "hook", "mitm"),
+    "bocor": ("bocor", "kebocoran", "token", "uncached", "drop", "usage", "debug", "shaping_config", "hook", "mitm"),
+    "kualitas": ("kualitas", "mutu", "berkualitas", "thinking_budget_cap", "tool_desc_max_chars", "shaping_config", "advisory", "hook", "konteks", "benchmark", "quality"),
+    "berkualitas": ("berkualitas", "kualitas", "mutu", "thinking_budget_cap", "tool_desc_max_chars", "shaping_config", "advisory", "hook", "konteks", "benchmark", "quality"),
+    "mutu": ("mutu", "kualitas", "berkualitas", "thinking_budget_cap", "tool_desc_max_chars", "shaping_config", "advisory", "hook", "konteks", "benchmark", "quality"),
     "kebingungan": ("kebingungan", "bingung", "hook", "advisory", "konflik", "instruksi", "konteks", "basi", "epoch"),
     "bingung": ("bingung", "kebingungan", "hook", "advisory", "konflik", "instruksi", "konteks", "basi"),
     "hook": ("hook", "preinvocation", "pretooluse", "postinvocation", "advisory", "injeksi", "instruksi"),
@@ -88,16 +100,28 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 _AUDIT_INTENT_RE = re.compile(
-    r"\b(audit|cek\s+apakah|masih\s+ada|celah|investigasi|analisis|analisa|evaluasi|periksa\s+apakah)\b",
+    r"\b(audit|cek\s+apakah|masih\s+ada|celah|investigasi|analisis|analisa|evaluasi|periksa\s+apakah|cek\s+potensi)\b",
     re.IGNORECASE,
 )
 _AUDIT_TOKEN_OR_CONFUSION_RE = re.compile(
-    r"\b(pemborosan|boros|token|uncached|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook|overhead)\b",
+    r"\b(pemborosan|boros|kebocoran\s+token|token\s+bocor|token|uncached|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook|overhead)\b",
     re.IGNORECASE,
 )
 _AUDIT_TOKEN_STRONG_RE = re.compile(
     r"\b(pemborosan|boros|uncached|cache\s+drop|kebingungan|bingung|konflik\s+instruksi|konteks\s+basi|injeksi\s+hook)\b",
     re.IGNORECASE,
+)
+_AUDIT_QUALITY_COMPLAINT_RE = re.compile(
+    r"\b(kualitas|berkualitas|mutu|output\s+(?:turun|jelek|buruk|kurang|ngawur)|kurang\s+(?:berkualitas|bagus|akurat|tajam|optimal)|ngawur)\b",
+    re.IGNORECASE,
+)
+_COMPLAINT_TOKEN_QUALITY_RE = re.compile(
+    r"(?:"
+    r"\b(?:token\s+(?:masih\s+)?(?:boros|bocor|bengkak|tinggi|mahal)|(?:masih\s+)?boros\s+token|pemborosan\s+token|kebocoran\s+token)\b"
+    r"|\b(?:boros|pemborosan)\b.{0,80}\b(?:kualitas|berkualitas|mutu|bingung|kebingungan|ngawur)\b"
+    r"|\b(?:kualitas|berkualitas|mutu)\b.{0,80}\b(?:boros|pemborosan|token|turun|kurang|jelek|buruk)\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
 )
 _AUDIT_MCP_SANDBOX_RE = re.compile(
     r"\b(mcp|sandbox|fb_execute|fb_batch|context_store|fts5|json-rpc|stdio|keandalan\s+mcp|keandalan\s+sandbox|process\s+tree)\b",
@@ -702,15 +726,19 @@ def _score_text_relevance(text: str, keywords: set[str]) -> int:
 
 
 def _detect_open_audit_domain(goal: str) -> str:
-    """Classify open-ended audit prompts into a concrete domain or return ''."""
+    """Classify open-ended audit or general token/quality complaint prompts into a concrete domain."""
     pos = _strip_negated_clauses(goal)
-    if not _AUDIT_INTENT_RE.search(pos):
+    has_audit_intent = bool(_AUDIT_INTENT_RE.search(pos))
+    has_token_quality_complaint = bool(_COMPLAINT_TOKEN_QUALITY_RE.search(pos))
+    if not has_audit_intent and not has_token_quality_complaint:
         return ""
     if _AUDIT_SAFE_MODE_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
         return "safe_mode_security"
-    if _AUDIT_MCP_SANDBOX_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
+    if has_audit_intent and _AUDIT_MCP_SANDBOX_RE.search(pos) and not _AUDIT_TOKEN_STRONG_RE.search(pos):
         return "mcp_sandbox"
-    if _AUDIT_TOKEN_OR_CONFUSION_RE.search(pos):
+    if has_token_quality_complaint:
+        return "token_confusion"
+    if _AUDIT_TOKEN_OR_CONFUSION_RE.search(pos) or _AUDIT_QUALITY_COMPLAINT_RE.search(pos):
         return "token_confusion"
     return ""
 
@@ -734,9 +762,11 @@ def _select_relevant_files(goal: str, evidence: PromptEvidence, *, limit: int = 
                 "src/frostbyte/mitm_pipeline.py",
                 "src/frostbyte/mitm_summarizer.py",
                 "src/frostbyte/hook.py",
-                "src/frostbyte/prompt_improve.py",
+                "src/frostbyte/generation_shaper.py",
+                "src/frostbyte/prompt_inspector.py",
                 "src/frostbyte/context_store.py",
                 "src/frostbyte/token_audit.py",
+                "src/frostbyte/prompt_improve.py",
             ),
             "mcp_sandbox": (
                 "src/frostbyte/mcp_server.py",
@@ -1085,6 +1115,27 @@ def _score_fact_relevance(text: str, primary_kws: set[str], expanded_kws: set[st
     return primary_hits, score
 
 
+def _trim_at_boundary(text: str, max_chars: int) -> str:
+    """Trim ``text`` cleanly at a clause or word boundary without slicing mid-word or breaking backticks."""
+    s = " ".join(str(text or "").split()).strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max(20, max_chars - 3)]
+    for sep in ("; ", ". ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= max_chars // 2:
+            cut = cut[:idx].rstrip(" ,;:-(")
+            break
+    if cut.count("`") % 2 != 0:
+        last_bt = cut.rfind("`")
+        if last_bt > 0:
+            cut = cut[:last_bt].rstrip(" ,;:-(")
+    return cut + "..."
+
+
+_BOLD_HEADER_RE = re.compile(r"^(\*\*[^*]+\*\*(?:\s*\([^)]*\))?:\s*)(.+)$")
+
+
 def _compact_fact_line(
     line: str,
     primary_kws: set[str],
@@ -1092,18 +1143,56 @@ def _compact_fact_line(
     *,
     max_chars: int = 260,
 ) -> str:
-    """Compact multi-sentence MEMORY.md bullets without slicing mid-sentence."""
+    """Compact multi-sentence or multi-clause MEMORY.md bullets without slicing mid-word."""
     text = " ".join(line.split()).strip()
     if len(text) <= max_chars:
         return text
+    exp = expanded_kws if expanded_kws is not None else primary_kws
+
+    # Handle giant numbered-clause MEMORY.md bullets: "**Title**: (1) ...; (2) ...; (3) ..."
+    hdr_m = _BOLD_HEADER_RE.match(text)
+    if hdr_m:
+        header, body = hdr_m.group(1), hdr_m.group(2)
+        clauses = re.split(r";\s*(?=\(\d+\)\s*)", body)
+        if len(clauses) > 1:
+            scored_clauses: list[tuple[int, int, str]] = []
+            for idx, clause in enumerate(clauses):
+                ph, sc = _score_fact_relevance(clause, primary_kws, exp)
+                low_c = clause.lower()
+                if "prompt_improve" in low_c and not ({"prompt", "improvement", "composer"} & primary_kws):
+                    sc -= 4
+                if "subagent" in low_c and not ({"subagent", "gembok"} & primary_kws):
+                    sc -= 4
+                lead_bonus = 3 if idx == 0 else 0
+                scored_clauses.append((sc + ph + lead_bonus, -idx, clause.strip().rstrip(";")))
+            scored_clauses.sort(reverse=True)
+            chosen_clauses: list[str] = []
+            budget = max(max_chars, len(header) + 230)
+            total = len(header)
+            for _sc, _ord, cl in scored_clauses:
+                sep_len = 2 if chosen_clauses else 0
+                if not chosen_clauses:
+                    if total + len(cl) <= budget:
+                        chosen_clauses.append(cl)
+                        total += len(cl)
+                    else:
+                        chosen_clauses.append(_trim_at_boundary(cl, max(180, budget - total)))
+                        total = budget
+                        break
+                elif total + sep_len + len(cl) <= budget:
+                    chosen_clauses.append(cl)
+                    total += sep_len + len(cl)
+                if len(chosen_clauses) >= 2:
+                    break
+            return f"{header}{'; '.join(chosen_clauses)}"
+
     sentences = _split_sentences(text)
     if len(sentences) <= 1:
-        return text
+        return _trim_at_boundary(text, max(max_chars, 300))
     first = sentences[0]
     if len(first) >= max_chars:
-        return first
+        return _trim_at_boundary(first, max(max_chars, 300))
     chosen = [first]
-    exp = expanded_kws if expanded_kws is not None else primary_kws
     best_rest: list[tuple[int, int, str]] = []
     for idx, sent in enumerate(sentences[1:], start=1):
         ph, sc = _score_fact_relevance(sent, primary_kws, exp)
@@ -1117,6 +1206,46 @@ def _compact_fact_line(
             total += 1 + len(sent)
             break
     return " ".join(chosen)
+
+
+def _is_domain_noise_fact(
+    line: str,
+    audit_domain: str,
+    primary_kws: set[str],
+) -> bool:
+    """Reject unrelated MEMORY.md history bullets that leak into focused audits via incidental words."""
+    low = line.lower()
+    if audit_domain == "token_confusion":
+        noise_guards: tuple[tuple[str, set[str]], ...] = (
+            ("prompt improvement tahap", {"prompt", "improvement", "composer", "awalan"}),
+            ("subagent lock", {"subagent", "gembok", "lock"}),
+            ("web relay dibuang", {"relay", "web", "sidecar", "cdp"}),
+            ("otomatisasi expansion", {"expansion", "ekspansi"}),
+            ("dashboard daya tahan cache", {"dashboard", "panel"}),
+            ("restart deep pruning", {"restart"}),
+            ("supervisor", {"supervisor", "job object"}),
+            ("arsitektur default c", {"arsitektur", "collaboration", "challenger"}),
+            ("disiplin kerja", {"disiplin", "idle"}),
+            ("tujuan bokir", {"bokir", "cie"}),
+        )
+        for marker, allow_kws in noise_guards:
+            if marker in low and not (allow_kws & primary_kws):
+                return True
+    elif audit_domain == "safe_mode_security":
+        for marker in (
+            "audit & perbaikan kebocoran token + kualitas",
+            "tutup celah pemborosan token",
+            "audit `shaping_config.json`",
+            "prompt improvement tahap",
+            "fix negasi topik",
+            "subagent lock",
+        ):
+            if marker in low:
+                return True
+    elif "cache" in primary_kws and not ({"prompt", "improvement", "composer"} & primary_kws):
+        if "prompt improvement tahap" in low or "subagent lock" in low:
+            return True
+    return False
 
 
 def _is_eligible_fact(
@@ -1153,17 +1282,22 @@ def _select_relevant_facts(
         return ["Fakta project: kosong (tidak ada repo terdeteksi)."]
 
     stale_set = stale_lines if stale_lines is not None else check_memory_freshness(evidence)[0]
+    audit_domain = _detect_open_audit_domain(goal)
     primary_kws = _extract_primary_keywords(goal)
     kws = _extract_goal_keywords(goal)
     scored: list[tuple[int, int, int, str]] = []
     for idx, line in enumerate(evidence.memory_facts):
         if line.lower() in stale_set:
             continue
+        if _is_domain_noise_fact(line, audit_domain, primary_kws):
+            continue
         p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
         if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
             scored.append((sc + 1, p_hits, -idx, line))
     for idx, line in enumerate(evidence.epoch_facts):
         if _SUPERSEDED_MARKER_RE.search(line):
+            continue
+        if _is_domain_noise_fact(line, audit_domain, primary_kws):
             continue
         p_hits, sc = _score_fact_relevance(line, primary_kws, kws)
         if _is_eligible_fact(line, primary_kws, kws, p_hits, sc):
@@ -1255,8 +1389,8 @@ def _build_specific_tasks(
         return [
             "Periksa log `usage.jsonl` dan `debug.jsonl`: klasifikasikan setiap label cache drop (`cache_drop_reason`, mis. `thoughts_dropped`, `upstream_eviction`, `restart_deep_prune`, mutasi prefix), hitung harga token uncached per label, dan tentukan apakah masih ada drop berulang.",
             "Ukur dampak pemborosan terhadap denominator panggilan normal di `usage.jsonl`: bandingkan jumlah event drop, overhead helper, dan total token uncached terhadap total panggilan normal agar skala pemborosan terukur secara proporsional.",
-            f"Audit injeksi hook per turn{hook_ref} (`PreInvocation`/`PreToolUse`/`PostInvocation`): ukur ukuran teks yang disuntikkan per turn dan pastikan tidak ada advisory/banner yang menimbulkan konflik instruksi terhadap `[DRY RUN]` atau format laporan pengguna.",
-            f"Periksa potensi konteks basi dan kebocoran memori{ctx_ref}: pastikan fakta/risiko lintas-sesi basi, fakta tidak relevan, atau pruning yang memutasi prefix tidak lagi lolos dan membingungkan model utama.",
+            f"Audit injeksi hook per turn{hook_ref} (`PreInvocation`/`PreToolUse`/`PostInvocation`) dan batas shaping (`shaping_config.json`: `thinking_budget_cap`, `tool_desc_max_chars`, `externalize_min_bytes`): ukur ukuran teks yang disuntikkan per turn dan pastikan tidak ada advisory/pemangkasan yang menimbulkan konflik instruksi terhadap `[DRY RUN]`/format laporan atau menurunkan mutu jawaban.",
+            f"Periksa potensi konteks basi, kebocoran memori{ctx_ref}, dan kriteria kualitas output terukur: bandingkan sebelum vs sesudah (cache hit rate, token uncached per label drop, rasio tool-error/retry, dan validitas sitasi `file:line`) agar model utama tidak bingung.",
         ]
 
     if audit_domain == "mcp_sandbox":
@@ -1434,28 +1568,26 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
     audit_domain = _detect_open_audit_domain(original)
     if audit_domain == "token_confusion":
         tugas_rule = (
-            "- `tugas`: usulkan rencana audit spesifik yang menyebut sumber bukti nyata (log `usage.jsonl`/`debug.jsonl`, label cache drop & harga token uncached-nya, denominator panggilan normal, injeksi hook per turn, konflik instruksi, dan konteks basi) beserta pertanyaan yang menentukan — jangan tulis langkah generik seperti 'periksa modul X'. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+            "- `tugas`: usulkan rencana audit token & mutu yang spesifik dan berurutan per tahap (1. bukti log `usage.jsonl`/`debug.jsonl`: label cache drop & harga token uncached; 2. rasio terhadap denominator panggilan normal; 3. audit injeksi hook per turn, `shaping_config.json`, konflik instruksi, & konteks basi; 4. evaluasi kriteria kualitas output terukur & perbaikan minimal) — jangan tulis langkah generik 2 file. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
     elif audit_domain == "mcp_sandbox":
         tugas_rule = (
-            "- `tugas`: usulkan rencana audit keandalan MCP/sandbox spesifik yang menyebut sumber bukti nyata (timeout & terminasi process tree di `sandbox.py`, protokol stdio JSON-RPC & batas payload di `mcp_server.py`/`composite_tools.py`, serta lock/query FTS5 `context.db` di `context_store.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+            "- `tugas`: usulkan rencana audit keandalan MCP/sandbox spesifik berurutan per tahap yang menyebut sumber bukti nyata (timeout & terminasi process tree di `sandbox.py`, protokol stdio JSON-RPC & batas payload di `mcp_server.py`/`composite_tools.py`, serta lock/query FTS5 `context.db` di `context_store.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
     elif audit_domain == "safe_mode_security":
         tugas_rule = (
-            "- `tugas`: usulkan rencana audit keamanan `safe_mode` spesifik yang menyebut sumber bukti nyata (pola deteksi kredensial/PEM/stack trace di `safe_mode.py`, jalur bypass helper LLM di `condenser.py`/`llm_condenser.py`, dan sanitasi env/log di `sandbox.py`/`prompt_improve.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Langkah audit tidak wajib bersitasi `file:line`, tetapi setiap path file repo, hash, dan angka yang disebut wajib nyata sesuai EVIDENCE.\n"
+            "- `tugas`: usulkan rencana audit keamanan `safe_mode` spesifik berurutan per tahap yang menyebut sumber bukti nyata (pola deteksi kredensial/PEM/stack trace di `safe_mode.py`, jalur bypass helper LLM di `condenser.py`/`llm_condenser.py`, dan sanitasi env/log di `sandbox.py`/`prompt_improve.py`) beserta pertanyaan yang menentukan — jangan tulis langkah generik. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
     else:
         tugas_rule = (
-            "- `tugas`: langkah kerja spesifik sebagai titik awal (non-eksklusif); merujuk file nyata di RELEVANT_FILES bila relevan, tetapi JANGAN mempersempit audit/tugas seluruh proyek menjadi hanya 2-3 file.\n"
+            "- `tugas`: usulkan rencana kerja spesifik dan urutan tahap (inspeksi bukti -> akar masalah -> implementasi minimal -> verifikasi) sebagai titik awal non-eksklusif; merujuk file nyata di RELEVANT_FILES bila relevan, tetapi JANGAN mempersempit tugas seluruh proyek menjadi hanya 2-3 file. Usulan langkah TIDAK wajib bersitasi `file:line`; gate hanya memverifikasi path file repo, hash, angka, dan larangan.\n"
         )
     konteks_rule = (
-        "- `konteks`: hanya fakta dari EVIDENCE yang langsung menyentuh ruang lingkup audit ini; buang riwayat fitur lain dan jangan mengulang fakta deterministik yang sudah sama.\n"
-        if audit_domain
-        else "- `konteks`: fakta relevan dari EVIDENCE (sebutkan path/angka persis bila ada; kosongkan jika tidak relevan).\n"
+        "- `konteks`: HANYA tambahan fakta baru dari EVIDENCE yang langsung menyentuh tugas ini; kosongkan `[]` jika fakta relevan sudah tercakup di RELEVANT_MEMORY_AND_EPOCH_FACTS (hindari duplikasi/parafrase dan buang riwayat fitur lain).\n"
     )
 
     return (
-        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur yang konkret, spesifik, dan siap dieksekusi engineer. "
+        "Ubah prompt pendek pengguna menjadi slot JSON terstruktur yang luwes, konkret, spesifik, dan siap dieksekusi engineer. "
         "Jawab HANYA JSON valid dengan kunci: "
         '{"tujuan": str, "konteks": [str], "batasan": [str], "tugas": [str], '
         '"bukti_lulus": [str], "keraguan_typo": [str]}.\n'
@@ -1463,10 +1595,10 @@ def build_prompt_improve_slot_prompt(original: str, evidence: PromptEvidence) ->
         "- Jangan mengarang hash commit, path file, atau angka yang tidak ada di PROMPT atau EVIDENCE.\n"
         "- Pertahankan semua kata larangan/negasi (jangan, tidak, tanpa, dilarang, dll.) dan angka asli.\n"
         f"{konteks_rule}"
-        "- `batasan`: larangan pengguna dan guardrail repo yang relevan.\n"
+        "- `batasan`: larangan pengguna dan guardrail repo yang relevan (kosongkan jika tidak ada tambahan baru).\n"
         f"{tugas_rule}"
         "- Topik yang disebut pengguna untuk ditolak/diabaikan/dikeluhkan sebagai noise TIDAK boleh dijadikan `konteks` maupun pusat `tugas`.\n"
-        "- `bukti_lulus`: kriteria verifikasi konkret untuk tujuan ini (hindari kalimat generik kosong).\n"
+        "- `bukti_lulus`: kriteria lulus TERUKUR dengan ambang/perbandingan angka sebelum vs sesudah (mis. cache hit rate %, token uncached per label drop vs denominator, ukuran injeksi hook, rasio retry/error, hasil `pytest`); DILARANG menulis kalimat kabur seperti 'meningkat sesuai ekspektasi' atau 'lebih berkualitas'.\n"
         "- `keraguan_typo`: HANYA typo ambigu pada path file, angka, atau kata larangan; JANGAN melaporkan typo ejaan bahasa sehari-hari yang maksudnya sudah jelas (mis. kebcoran/karean).\n"
         "- Tulis tiap butir sebagai kalimat lengkap dalam Bahasa Indonesia yang ringkas.\n"
         f"PROMPT:\n{original}\n\n"
@@ -1614,8 +1746,8 @@ def _deterministic_slots(original: str, evidence: PromptEvidence) -> dict[str, A
     audit_domain = _detect_open_audit_domain(clean_goal)
     if audit_domain == "token_confusion":
         bukti_lulus.extend([
-            "Setiap temuan pemborosan token menyertakan angka nyata dari `usage.jsonl`/`debug.jsonl` (label drop, token uncached, dan denominator panggilan normal).",
-            "Setiap potensi kebingungan AI menyertakan bukti injeksi hook per turn, konflik instruksi, atau konteks basi dari kode/log nyata.",
+            "Setiap temuan pemborosan token menyertakan angka sebelum vs sesudah dari `usage.jsonl`/`debug.jsonl` (cache hit rate %, total token uncached per label drop, dan rasio terhadap denominator panggilan normal).",
+            "Setiap temuan mutu/kebingungan AI menyertakan metrik terukur sebelum vs sesudah (ukuran injeksi hook per turn, 0 konflik instruksi/konteks basi, rasio tool-error/retry atau validitas sitasi `file:line`, serta hasil `pytest` penuh).",
         ])
     elif audit_domain == "mcp_sandbox":
         bukti_lulus.extend([
@@ -1675,9 +1807,9 @@ def _is_near_duplicate_item(candidate: str, existing_items: list[str], *, thresh
         if cand_ids:
             ex_ids = _extract_dedup_identifiers(ex_str)
             shared_ids = cand_ids & ex_ids
-            if len(shared_ids) >= 2 and overlap >= 0.30:
+            if len(shared_ids) >= 2 and overlap >= 0.25:
                 return True
-            if len(shared_ids) >= 1 and overlap >= 0.40:
+            if len(shared_ids) >= 1 and overlap >= 0.33:
                 return True
     return False
 
@@ -1688,8 +1820,24 @@ def _runtime_audit_artifacts(evidence: PromptEvidence) -> str:
         return ""
     known_low = {fp.replace("\\", "/").lower() for fp in evidence.known_files}
     if "src/frostbyte/mitm_pipeline.py" in known_low or "src/frostbyte/context_store.py" in known_low:
-        return "usage.jsonl debug.jsonl prompt_improve_log.jsonl context.db"
+        return "usage.jsonl debug.jsonl prompt_improve_log.jsonl context.db shaping_config.json hooks.json"
     return ""
+
+
+_VAGUE_BUKTI_RE = re.compile(
+    r"\b("
+    r"sesuai\s+ekspektasi|sesuai\s+harapan|meningkat\s+secara\s+signifikan|"
+    r"lebih\s+berkualitas|lebih\s+baik|lebih\s+optimal|lebih\s+efisien|"
+    r"berjalan\s+dengan\s+baik|memuaskan|teratasi\s+dengan\s+baik"
+    r")\b",
+    re.IGNORECASE,
+)
+_MEASURABLE_BUKTI_RE = re.compile(
+    r"(\d+|%|sebelum\s+vs\s+sesudah|sebelum\s+dan\s+sesudah|before\s+vs\s+after|"
+    r"usage\.jsonl|debug\.jsonl|pytest|denominator|hit\s+rate|token\s+uncached|"
+    r"label\s+drop|sitasi|rasio|ambang|tabel|retry|tool-error|0\s+konflik|0\s+error|pass)",
+    re.IGNORECASE,
+)
 
 
 def validate_and_merge_slots(
@@ -1782,6 +1930,19 @@ def validate_and_merge_slots(
                         "ungrounded": rep,
                     })
                     continue
+                if (
+                    field_name == "bukti_lulus"
+                    and _VAGUE_BUKTI_RE.search(it)
+                    and not _MEASURABLE_BUKTI_RE.search(it)
+                ):
+                    stats["rejected"] += 1
+                    stats["rejected_items"].append({
+                        "field": field_name,
+                        "item": it[:160],
+                        "reason": "unmeasurable_criterion",
+                        "ungrounded": [],
+                    })
+                    continue
             else:
                 raw_typo_body = re.sub(r"^\[RAGU\]\s*", "", it, flags=re.IGNORECASE).strip()
                 # Reject noisy everyday spelling typos (bare single-word like "[RAGU] kebcoran"
@@ -1872,7 +2033,7 @@ def render_improved_prompt(
         if konteks:
             lines.extend(["", f"KONTEKS RINGKAS (mode={evidence.mode}):"])
             for x in konteks[:2]:
-                lines.append(f"- {x[:240]}")
+                lines.append(f"- {_trim_at_boundary(x, 200)}")
 
         # Keep only explicit user-stated constraints in compact mode (skip generic boilerplate)
         _generic_batasan = {
@@ -1888,13 +2049,28 @@ def render_improved_prompt(
         if batasan:
             lines.extend(["", "BATASAN:"])
             for x in batasan[:3]:
-                lines.append(f"- {x[:220]}")
+                lines.append(f"- {_trim_at_boundary(x, 200)}")
 
         tugas = [str(x).strip() for x in (slots.get("tugas") or []) if str(x).strip()]
         if tugas:
             lines.extend(["", "TITIK AWAL (non-eksklusif — perluas sesuai prompt asli):"])
             for idx, x in enumerate(tugas[:3], start=1):
-                lines.append(f"{idx}. {x[:260]}")
+                lines.append(f"{idx}. {_trim_at_boundary(x, 200)}")
+
+        # Include 1 concise measurable pass criterion in compact mode when budget allows (< 1380 chars)
+        _generic_bukti = {
+            "semua larangan, angka, dan path dari prompt asli tetap utuh.",
+            "fakta yang dilaporkan merujuk ke bukti nyata (output perintah, log, atau baris file).",
+        }
+        bukti = [
+            str(x).strip()
+            for x in (slots.get("bukti_lulus") or [])
+            if str(x).strip() and str(x).strip().lower() not in _generic_bukti
+        ]
+        if bukti:
+            candidate_bukti = f"- {_trim_at_boundary(bukti[0], 190)}"
+            if len("\n".join(lines)) + len(candidate_bukti) + 16 < 1380:
+                lines.extend(["", "BUKTI LULUS:", candidate_bukti])
 
         typos = [str(x).strip() for x in (slots.get("keraguan_typo") or []) if str(x).strip()]
         if typos:
