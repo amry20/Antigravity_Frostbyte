@@ -578,7 +578,13 @@ def _discover_repo_docs(root_path: Path, *, max_docs: int = 60) -> dict[str, lis
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             dl = d.lower()
-            if dl in _DOC_SKIP_DIRS_LOWER or d.startswith(".") or _VENDORED_DIR_RE.match(d):
+            if (
+                dl in _DOC_SKIP_DIRS_LOWER
+                or d.startswith(".")
+                or _VENDORED_DIR_RE.match(d)
+                or "backup" in dl
+                or "archive" in dl
+            ):
                 continue
             if matcher.is_ignored(cur_dir / d, is_dir=True):
                 continue
@@ -692,8 +698,9 @@ def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000, max_docs: int = 
                     "detail": f"mentions .NET {sorted(mentioned)} but repo .csproj targets .NET {highest} ({net_vers})",
                 })
 
-    # 3. Backticked repo file paths that no longer exist
+    # 3. Backticked repo file paths that no longer exist (resolve relative to root OR doc's subproject dir)
     for dn, lines in docs.items():
+        doc_dir = (root_path / dn).parent
         missing_in_doc = 0
         for idx, ln in enumerate(lines, start=1):
             prose_low = re.sub(r"`[^`]*`", "", ln).lower()
@@ -701,7 +708,10 @@ def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000, max_docs: int = 
                 continue
             for m in path_ref_re.finditer(ln):
                 rel = m.group(1)
-                if not (root_path / rel).exists():
+                candidates = [root_path / rel, doc_dir / rel]
+                if doc_dir != root_path and doc_dir.parent != root_path:
+                    candidates.append(doc_dir.parent / rel)
+                if not any(cand.exists() for cand in candidates):
                     findings.append({
                         "kind": "missing_path",
                         "location": f"{dn}:{idx}",

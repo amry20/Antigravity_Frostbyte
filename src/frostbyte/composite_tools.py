@@ -893,13 +893,14 @@ def batch_search(
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
     deadline = time.monotonic() + max(1.0, float(total_timeout_s))
-    sections: list[str] = []
+    # Each entry: (header, body_lines)
+    section_specs: list[tuple[str, list[str]]] = []
 
     for item in queries[:20]:
         rem = deadline - time.monotonic()
         if rem <= 0.1:
-            sections.append(
-                f"[frostbyte: remaining search queries omitted after {total_timeout_s:.1f}s batch timeout]"
+            section_specs.append(
+                (f"[frostbyte: remaining search queries omitted after {total_timeout_s:.1f}s batch timeout]", [])
             )
             break
         if isinstance(item, str):
@@ -917,7 +918,7 @@ def batch_search(
             continue
         target_root = _resolve_path(str(sub_path), base_root) if sub_path else base_root
         if not target_root.exists():
-            sections.append(f"## `{pattern}`\n[path not found: {sub_path}]")
+            section_specs.append((f"## `{pattern}`", [f"[path not found: {sub_path}]"]))
             continue
 
         hits = (
@@ -949,17 +950,73 @@ def batch_search(
         if hits:
             real_hits = [h for h in hits if not h.startswith("[")]
             if not real_hits:
-                sections.append(f"## `{pattern}` (0 hits)\n" + "\n".join(hits))
+                section_specs.append((f"## `{pattern}` (0 hits)", hits))
             elif len(real_hits) >= max_results_per_query:
-                sections.append(
-                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query} — ringkasan; baca baris asli sebelum edit atau klaim pasti)\n"
-                    + "\n".join(hits)
+                hdr = (
+                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query} "
+                    "— ringkasan; baca baris asli sebelum edit atau klaim pasti)"
                 )
+                section_specs.append((hdr, hits))
             else:
-                sections.append(f"## `{pattern}` ({len(real_hits)} hits)\n" + "\n".join(hits))
+                section_specs.append((f"## `{pattern}` ({len(real_hits)} hits)", hits))
         else:
-            sections.append(f"## `{pattern}` (0 hits)")
+            section_specs.append((f"## `{pattern}` (0 hits)", []))
 
-    if not sections:
+    if not section_specs:
         return "[frostbyte: no valid search queries provided]"
-    return cap_utf8_bytes("\n\n".join(sections), max_bytes=max_bytes)
+
+    full_sections = [
+        f"{hdr}\n" + "\n".join(body) if body else hdr
+        for hdr, body in section_specs
+    ]
+    joined_full = "\n\n".join(full_sections)
+    if len(joined_full.encode("utf-8", errors="replace")) <= max_bytes:
+        return joined_full
+
+    # Fair-share water-filling budget per query so no query is starved to 0 lines.
+    n_sec = len(section_specs)
+    sep_overhead = 2 * max(0, n_sec - 1)
+    avail_total = max(256, max_bytes - sep_overhead)
+    raw_sizes = [len(sec.encode("utf-8", errors="replace")) for sec in full_sections]
+    alloc: dict[int, int] = {}
+    remaining_budget = avail_total
+    active = list(range(n_sec))
+    while active:
+        share = max(128, remaining_budget // len(active))
+        settled = [i for i in active if raw_sizes[i] <= share]
+        if not settled:
+            per = max(128, remaining_budget // len(active))
+            for i in active:
+                alloc[i] = per
+            break
+        for i in settled:
+            alloc[i] = raw_sizes[i]
+            remaining_budget = max(0, remaining_budget - raw_sizes[i])
+        active = [i for i in active if i not in alloc]
+
+    rendered: list[str] = []
+    for idx, (hdr, body) in enumerate(section_specs):
+        q_budget = alloc.get(idx, 256)
+        if raw_sizes[idx] <= q_budget or not body:
+            rendered.append(full_sections[idx])
+            continue
+        hdr_bytes = len((hdr + "\n").encode("utf-8", errors="replace"))
+        footer_reserve = 72
+        used_q = hdr_bytes
+        kept: list[str] = []
+        for ln in body:
+            ln_b = len((ln + "\n").encode("utf-8", errors="replace"))
+            if kept and used_q + ln_b > q_budget - footer_reserve:
+                break
+            if not kept and used_q + ln_b > q_budget - footer_reserve:
+                avail_chars = max(8, q_budget - hdr_bytes - footer_reserve - 4)
+                kept.append(ln[:avail_chars])
+                break
+            kept.append(ln)
+            used_q += ln_b
+        omitted_lines = len(body) - len(kept)
+        if omitted_lines > 0:
+            kept.append(f"… (+{omitted_lines} more line(s) omitted in per-query budget)")
+        rendered.append(f"{hdr}\n" + "\n".join(kept))
+
+    return cap_utf8_bytes("\n\n".join(rendered), max_bytes=max_bytes)

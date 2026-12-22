@@ -93,7 +93,13 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             dl = d.lower()
-            if dl in _MAP_SKIP_DIRS_LOWER or d.startswith(".git") or _MAP_VENDORED_DIR_RE.match(d):
+            if (
+                dl in _MAP_SKIP_DIRS_LOWER
+                or d.startswith(".git")
+                or _MAP_VENDORED_DIR_RE.match(d)
+                or "backup" in dl
+                or "archive" in dl
+            ):
                 continue
             # Skip vendored web libs under wwwroot/lib or wwwroot/assets/libs
             if dl in {"lib", "libs"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
@@ -119,13 +125,13 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
 
 
 def _entry_rank(rel: str, entry: dict[str, Any]) -> tuple[int, str]:
-    """Rank active source code ahead of tests/scripts and markdown/documentation."""
+    """Rank active application source code ahead of tests/scripts and markdown/documentation."""
     low = rel.lower()
     parts = [seg for seg in low.split("/") if seg]
     lang = str(entry.get("lang") or "")
     if lang == "markdown" or low.endswith(".md") or any(seg in _MAP_DOC_SEGMENTS_LOWER for seg in parts[:-1]):
         return (2, low)
-    if any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
+    if lang in {"shell", "powershell"} or any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
         return (1, low)
     return (0, low)
 

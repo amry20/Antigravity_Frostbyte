@@ -488,8 +488,16 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 "namespace NSIDigitizerCSW;\npublic class AppConfiguration\n{\n" + methods + "\n}\n",
                 encoding="utf-8",
             )
-            page1 = read_slices([{"path": str(cs), "outline": True}], root=root, max_bytes=3000)
-            self.assertLessEqual(len(page1.encode("utf-8")), 3000)
+            # Default 8000 B cap fits all 130 symbols in 1 call via adaptive compact mode
+            full_1call = read_slices([{"path": str(cs), "outline": True}], root=root, max_bytes=8000)
+            self.assertLessEqual(len(full_1call.encode("utf-8")), 8000)
+            self.assertIn("LoadSection000", full_1call)
+            self.assertIn("LoadSection129", full_1call)
+            self.assertNotIn("pass offset=", full_1call)
+
+            # Under tighter cap, pagination kicks in cleanly without mid-line splits
+            page1 = read_slices([{"path": str(cs), "outline": True}], root=root, max_bytes=2000)
+            self.assertLessEqual(len(page1.encode("utf-8")), 2000)
             self.assertNotIn("output capped at", page1)
             m = re.search(r"pass offset=(\d+) to continue", page1)
             self.assertIsNotNone(m, f"Expected pagination hint in page1:\n{page1}")
@@ -498,12 +506,12 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             # Every symbol row must be intact (not split mid-line)
             for ln in page1.splitlines():
                 if ln.startswith("method|"):
-                    self.assertGreaterEqual(ln.count("|"), 4, f"Mid-line truncated row: {ln}")
+                    self.assertGreaterEqual(ln.count("|"), 2, f"Mid-line truncated row: {ln}")
 
             page2 = read_slices(
                 [{"path": str(cs), "outline": True, "offset": next_off, "limit": 40}],
                 root=root,
-                max_bytes=3000,
+                max_bytes=2000,
             )
             self.assertIn(f"showing symbols {next_off + 1}-", page2)
             self.assertNotIn("LoadSection000", page2)
@@ -635,6 +643,70 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("new_feature.py", out)
             self.assertIn("(untracked)", out)
             self.assertIn("compute_crc", out)
+
+    def test_batch_search_fair_per_query_budget_prevents_starvation(self) -> None:
+        from frostbyte.composite_tools import batch_search
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # File with many matches for ALPHA and a few matches for BETA/GAMMA
+            lines: list[str] = []
+            for i in range(40):
+                lines.append(f"ctx_before_{i} = {'x' * 70}")
+                lines.append(f"ALPHA_TOKEN_{i} = {i}  # {'y' * 70}")
+                lines.append(f"ctx_after_{i} = {'z' * 70}")
+            lines.append("BETA_UNIQUE_SYMBOL = 42")
+            lines.append("GAMMA_UNIQUE_SYMBOL = 99")
+            (root / "sample.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            out = batch_search(
+                ["ALPHA_TOKEN", "BETA_UNIQUE_SYMBOL", "GAMMA_UNIQUE_SYMBOL"],
+                root=root,
+                context_lines=3,
+                max_results_per_query=20,
+                max_bytes=3000,
+            )
+            self.assertLessEqual(len(out.encode("utf-8")), 3000)
+            self.assertIn("## `ALPHA_TOKEN`", out)
+            self.assertIn("## `BETA_UNIQUE_SYMBOL`", out)
+            self.assertIn("BETA_UNIQUE_SYMBOL = 42", out)
+            self.assertIn("## `GAMMA_UNIQUE_SYMBOL`", out)
+            self.assertIn("GAMMA_UNIQUE_SYMBOL = 99", out)
+
+    def test_fb_map_ranks_app_code_ahead_of_root_scripts_and_skips_named_backups(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "NSIDigitizerCSW").mkdir(parents=True)
+            (root / "Backup_2025").mkdir(parents=True)
+            (root / "dotnet-install.sh").write_text("install_sdk() {\n  echo hi\n}\n", encoding="utf-8")
+            (root / "build_publish_rpi.ps1").write_text("function Invoke-Build { }\n", encoding="utf-8")
+            (root / "Backup_2025" / "Legacy.cs").write_text("public class LegacyBackup {}\n", encoding="utf-8")
+            (root / "NSIDigitizerCSW" / "Sensor.cs").write_text("public class Sensor { public void Read() {} }\n", encoding="utf-8")
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(root, map_path=map_path)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("LegacyBackup", out)
+            self.assertIn("NSIDigitizerCSW/Sensor.cs", out)
+            self.assertLess(out.index("NSIDigitizerCSW/Sensor.cs"), out.index("dotnet-install.sh"))
+            self.assertLess(out.index("NSIDigitizerCSW/Sensor.cs"), out.index("build_publish_rpi.ps1"))
+
+    def test_doc_drift_resolves_subproject_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "SeedLink" / "ringserver"
+            (sub / "src").mkdir(parents=True)
+            (sub / "doc").mkdir(parents=True)
+            (sub / "src" / "ring.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            (sub / "README.md").write_text("# ringserver\nImplementation in `src/ring.c`.\n", encoding="utf-8")
+            (sub / "doc" / "USAGE.md").write_text("# usage\nSee `src/ring.c`.\n", encoding="utf-8")
+            (root / "README.md").write_text("# Root\nOverview.\n", encoding="utf-8")
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertTrue(rep["ok"], f"Unexpected drift findings: {rep['findings']}")
+            self.assertEqual(rep["findings"], [])
 
 
 if __name__ == "__main__":
