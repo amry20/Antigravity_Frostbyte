@@ -42,6 +42,16 @@ _MSBUILD_PROJ_TRAILER_RE = re.compile(
     r"\[([^\[\]]+\.(?:csproj|vbproj|fsproj|vcxproj|props|targets))\]\s*$",
     re.IGNORECASE,
 )
+_MSBUILD_ERROR_LINE_RE = re.compile(
+    r":\s*((?:fatal\s+)?error\b.*)$",
+    re.IGNORECASE,
+)
+_MSBUILD_LEADING_PROJ_RE = re.compile(
+    r"^\s*(?:\d+>)?([A-Za-z]:[^:\r\n]+?\.(?:csproj|vbproj|fsproj|vcxproj|props|targets)|[^\s:\r\n]+?\.(?:csproj|vbproj|fsproj|vcxproj|props|targets))\s*:\s*(?:fatal\s+)?error\b",
+    re.IGNORECASE,
+)
+_QUOTED_REF_RE = re.compile(r"['\"]([^'\"]{2,260})['\"]")
+_NUGET_PKG_RE = re.compile(r"\bpackage\s+([A-Za-z0-9_.-]+)", re.IGNORECASE)
 
 _SKIP_EXTERNAL_LOC_RE = re.compile(
     r"(?:site-packages|dist-packages|[/\\]Lib[/\\]|[/\\]_pytest[/\\]|[/\\]pluggy[/\\]|[/\\]usr[/\\]include)",
@@ -89,15 +99,16 @@ def _resolve_error_path(
     return None
 
 
-def _extract_error_locations(
+def _extract_error_locations_with_indices(
     raw_text: str,
     *,
     base_dir: Path,
     max_locations: int = 6,
-) -> list[tuple[Path, int, str]]:
-    """Extract unique repo-local (file, line, detail) tuples from compiler/test output."""
+) -> tuple[list[tuple[Path, int, str]], set[int]]:
+    """Extract unique repo-local (file, line, detail) tuples and the raw line indices they came from."""
     found: list[tuple[Path, int, str]] = []
     seen: set[tuple[str, int]] = set()
+    matched_line_indices: set[int] = set()
     lines = raw_text.splitlines()
 
     for idx, ln in enumerate(lines):
@@ -143,14 +154,159 @@ def _extract_error_locations(
             resolved = _resolve_error_path(raw_p, base_dir, extra_base_dirs=extra_bases)
             if resolved is None:
                 break
+            matched_line_indices.add(idx)
             key = (str(resolved).lower(), lineno)
             if key not in seen:
                 seen.add(key)
                 found.append((resolved, lineno, detail[:140]))
                 if len(found) >= max_locations:
-                    return found
+                    return found, matched_line_indices
             break
+    return found, matched_line_indices
+
+
+def _extract_error_locations(
+    raw_text: str,
+    *,
+    base_dir: Path,
+    max_locations: int = 6,
+) -> list[tuple[Path, int, str]]:
+    """Extract unique repo-local (file, line, detail) tuples from compiler/test output."""
+    found, _ = _extract_error_locations_with_indices(
+        raw_text,
+        base_dir=base_dir,
+        max_locations=max_locations,
+    )
     return found
+
+
+def _extract_project_error_contexts(
+    raw_text: str,
+    *,
+    base_dir: Path,
+    skip_line_indices: set[int] | None = None,
+    max_projects: int = 3,
+) -> list[tuple[Path, list[str]]]:
+    """Extract unique MSBuild project files (.csproj/.props/etc.) referenced on non-source error lines."""
+    skip = skip_line_indices or set()
+    by_key: dict[str, tuple[Path, list[str]]] = {}
+    order: list[str] = []
+
+    for idx, ln in enumerate(raw_text.splitlines()):
+        if idx in skip:
+            continue
+        m_err = _MSBUILD_ERROR_LINE_RE.search(ln)
+        if not m_err:
+            continue
+        raw_proj: str | None = None
+        m_tr = _MSBUILD_PROJ_TRAILER_RE.search(ln)
+        if m_tr:
+            raw_proj = m_tr.group(1).strip()
+        else:
+            m_lead = _MSBUILD_LEADING_PROJ_RE.match(ln)
+            if m_lead:
+                raw_proj = m_lead.group(1).strip()
+        if not raw_proj:
+            continue
+        resolved = _resolve_error_path(raw_proj, base_dir)
+        if resolved is None:
+            continue
+        detail = _MSBUILD_PROJ_TRAILER_RE.sub("", m_err.group(1)).strip()[:160]
+        key = str(resolved).lower()
+        if key not in by_key:
+            if len(order) >= max_projects:
+                continue
+            by_key[key] = (resolved, [detail] if detail else [])
+            order.append(key)
+        else:
+            _, details = by_key[key]
+            if detail and detail not in details and len(details) < 3:
+                details.append(detail)
+    return [by_key[k] for k in order]
+
+
+def _render_project_error_slice(
+    proj_path: Path,
+    details: list[str],
+    *,
+    base_dir: Path,
+    max_lines: int = 28,
+) -> str:
+    """Render a compact, line-numbered XML context slice of an MSBuild project file for project-level errors."""
+    try:
+        file_lines = proj_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"### {proj_path.name} (project-level error context)\n[error reading file: {exc}]"
+    total = len(file_lines)
+    if total == 0:
+        return f"### {proj_path.name} (project-level error context)\n(empty file)"
+    try:
+        rel = proj_path.relative_to(base_dir).as_posix()
+    except ValueError:
+        rel = str(proj_path)
+
+    # Collect match tokens from error details (e.g. missing DLL stem from CS0006, NuGet package name, etc.)
+    joined_details = "\n".join(details)
+    joined_low = joined_details.lower()
+    tokens: set[str] = set()
+    for m_q in _QUOTED_REF_RE.finditer(joined_details):
+        val = m_q.group(1).strip()
+        stem = Path(val.replace("\\", "/")).stem
+        if len(stem) >= 3:
+            tokens.add(stem.lower())
+        name = Path(val.replace("\\", "/")).name
+        if len(name) >= 4:
+            tokens.add(name.lower())
+    for m_pkg in _NUGET_PKG_RE.finditer(joined_details):
+        pkg = m_pkg.group(1).strip().rstrip(".")
+        if len(pkg) >= 3:
+            tokens.add(pkg.lower())
+
+    tag_hints: tuple[str, ...] = ()
+    if any(code in joined_low for code in ("cs0006", "msb3245", "msb3277", "metadata file", "assembly")):
+        tag_hints = ("<projectreference", "<reference", "<hintpath", "<assemblyname", "<outputpath")
+    elif any(code in joined_low for code in ("nu1", "package", "restore")):
+        tag_hints = ("<packagereference", "<targetframework", "<restore")
+    elif any(code in joined_low for code in ("netsdk", "targetframework", "msb4019")):
+        tag_hints = ("<project ", "<targetframework", "<outputtype", "<implicitusings", "<nullable")
+
+    hit_lines: set[int] = set()
+    for i, ln in enumerate(file_lines, start=1):
+        low = ln.lower()
+        if any(tok in low for tok in tokens) or (tag_hints and any(th in low for th in tag_hints)):
+            hit_lines.add(i)
+
+    if total <= max_lines:
+        keep_indices = list(range(1, total + 1))
+    else:
+        keep_set: set[int] = set()
+        for h in hit_lines:
+            for k in range(max(1, h - 1), min(total, h + 1) + 1):
+                keep_set.add(k)
+        # Always include top <Project> and core framework/reference lines while under max_lines
+        structural_tags = ("<project ", "<targetframework", "<outputtype", "<projectreference", "<packagereference", "<reference ")
+        for i, ln in enumerate(file_lines, start=1):
+            if len(keep_set) >= max_lines:
+                break
+            low = ln.lower()
+            if i <= 3 or any(st in low for st in structural_tags):
+                keep_set.add(i)
+        if not keep_set:
+            keep_indices = list(range(1, min(total, max_lines) + 1))
+        else:
+            keep_indices = sorted(keep_set)[:max_lines]
+
+    rendered = [f"### {rel} (project-level error context, {total}L)"]
+    prev_i: int | None = None
+    for i in keep_indices:
+        if prev_i is not None and i - prev_i > 1:
+            rendered.append("    ...")
+        prefix = ">>>" if i in hit_lines else "   "
+        rendered.append(f"{prefix} {i}: {file_lines[i - 1]}")
+        prev_i = i
+    for d in details[:2]:
+        rendered.append(f"    ^ {d}")
+    return "\n".join(rendered)
 
 
 def _render_error_slice(path: Path, lineno: int, *, context_lines: int, base_dir: Path) -> str:
@@ -242,12 +398,31 @@ def diagnose_command(
     # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
     diag_budget = max(1200, int(max_bytes * 0.45))
     cond = condense(combined, max_bytes=diag_budget)
-    locs = _extract_error_locations(combined, base_dir=base_dir, max_locations=6)
+    locs, matched_src_lines = _extract_error_locations_with_indices(
+        combined,
+        base_dir=base_dir,
+        max_locations=6,
+    )
+    proj_contexts = _extract_project_error_contexts(
+        combined,
+        base_dir=base_dir,
+        skip_line_indices=matched_src_lines,
+        max_projects=3,
+    )
 
     parts = [header, "\n## Diagnostics\n" + cond.text]
-    if locs:
-        parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
+    if locs or proj_contexts:
+        if locs and proj_contexts:
+            parts.append(
+                f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines; "
+                f"{len(proj_contexts)} project file(s))"
+            )
+        elif locs:
+            parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
+        else:
+            parts.append(f"\n## Auto-Sliced Error Context ({len(proj_contexts)} project-level file(s))")
         used = len("\n".join(parts).encode("utf-8", errors="replace"))
+        capped = False
         for fpath, lineno, detail in locs:
             block = _render_error_slice(fpath, lineno, context_lines=ctx, base_dir=base_dir)
             if detail:
@@ -255,9 +430,23 @@ def diagnose_command(
             b_len = len(block.encode("utf-8", errors="replace"))
             if used + b_len + 64 > max_bytes:
                 parts.append("[... additional error slices omitted at byte cap]")
+                capped = True
                 break
             parts.append(block)
             used += b_len
+        if not capped:
+            for proj_path, proj_details in proj_contexts:
+                block = _render_project_error_slice(
+                    proj_path,
+                    proj_details,
+                    base_dir=base_dir,
+                )
+                b_len = len(block.encode("utf-8", errors="replace"))
+                if used + b_len + 64 > max_bytes:
+                    parts.append("[... additional project error slices omitted at byte cap]")
+                    break
+                parts.append(block)
+                used += b_len
     else:
         parts.append("\n## Auto-Sliced Error Context\n(no local file:line error locations parsed from output)")
 

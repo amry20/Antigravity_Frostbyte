@@ -1822,6 +1822,162 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertEqual(rc_q, 0)
             self.assertIn("NSI-AD24_NEO-1_CSW.csproj", out_q)
 
+    def test_batch_search_strict_context_preserves_full_context_lines(self) -> None:
+        from frostbyte.composite_tools import batch_search
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pad = "x" * 60
+            for q_idx, sym in enumerate(("ADSendNative_", "OtherWorker_", "ThirdHandler_")):
+                for f_idx in range(12):
+                    blocks = [
+                        f"// pre1 {f_idx} {pad}",
+                        f"// pre2 {f_idx} {pad}",
+                        f"// pre3 {f_idx} {pad}",
+                        f"void {sym}{f_idx:02d}() {{ /* {pad} */ }}",
+                        f"// post1 {f_idx} {pad}",
+                        f"// post2 {f_idx} {pad}",
+                        f"// post3 {f_idx} {pad}",
+                    ]
+                    (root / f"mod_{q_idx}_{f_idx:02d}.c").write_text("\n".join(blocks) + "\n", encoding="utf-8")
+
+            # Default strict_context=False auto-trims and includes strict_context hint
+            out_default = batch_search(
+                [
+                    {"pattern": "ADSendNative_"},
+                    {"pattern": "OtherWorker_"},
+                    {"pattern": "ThirdHandler_"},
+                ],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=8800,
+            )
+            self.assertIn("context auto-trimmed 3→", out_default)
+            self.assertIn("strict_context=true", out_default)
+
+            # strict_context=True preserves all ±3 context lines on kept hit groups
+            out_strict = batch_search(
+                [
+                    {"pattern": "ADSendNative_"},
+                    {"pattern": "OtherWorker_"},
+                    {"pattern": "ThirdHandler_"},
+                ],
+                root=root,
+                context_lines=3,
+                strict_context=True,
+                max_results_per_query=12,
+                max_bytes=8800,
+            )
+            self.assertNotIn("context auto-trimmed", out_strict)
+            self.assertIn("hit group(s) omitted to preserve ±3 context lines", out_strict)
+            self.assertIn("// pre1 0", out_strict)
+            self.assertIn("// post3 0", out_strict)
+
+    def test_diagnose_auto_slices_msbuild_project_level_error(self) -> None:
+        from frostbyte.dev_tools import diagnose_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "NSIDigitizerCSW"
+            proj_dir.mkdir(parents=True)
+            csproj = proj_dir / "NSIDigitizerCSW.csproj"
+            # >35 lines to also test smart XML slicing around matching <ProjectReference>
+            extra_props = "\n".join(f"    <CustomProp{i}>Val{i}</CustomProp{i}>" for i in range(30))
+            csproj.write_text(
+                "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n"
+                "  <PropertyGroup>\n"
+                "    <TargetFramework>net10.0</TargetFramework>\n"
+                "    <Nullable>enable</Nullable>\n"
+                f"{extra_props}\n"
+                "  </PropertyGroup>\n"
+                "  <ItemGroup>\n"
+                "    <ProjectReference Include=\"..\\NSIDigitizerCore\\NSIDigitizerCore.csproj\" />\n"
+                "    <PackageReference Include=\"Serilog.AspNetCore\" Version=\"8.0.0\" />\n"
+                "  </ItemGroup>\n"
+                "</Project>\n",
+                encoding="utf-8",
+            )
+            script = root / "fake_msbuild.py"
+            script.write_text(
+                "import sys\n"
+                f"print(r\"CSC : error CS0006: Metadata file 'D:\\build\\NSIDigitizerCore.dll' could not be found [{csproj}]\")\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            out = diagnose_command(f'"{sys.executable}" "{script}"', cwd=str(root))
+            self.assertIn("Auto-Sliced Error Context (1 project-level file(s))", out)
+            self.assertNotIn("no local file:line error locations parsed", out)
+            self.assertIn("NSIDigitizerCSW/NSIDigitizerCSW.csproj (project-level error context", out)
+            self.assertIn(">>> ", out)
+            self.assertIn("NSIDigitizerCore.csproj", out)
+            self.assertIn("error CS0006", out)
+
+    def test_fb_map_excludes_wwwroot_template_dirs_and_deprioritizes_static_omitted_dirs(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            app = root / "NSIDigitizerCSW"
+            widgets_dir = app / "wwwroot" / "assets" / "js" / "widgets"
+            charts_dir = app / "wwwroot" / "assets" / "js" / "chart_maps"
+            custom_js_dir = app / "wwwroot" / "assets" / "js"
+            svc_dir = app / "Services"
+            ctrl_dir = app / "Controllers"
+            for d in (widgets_dir, charts_dir, custom_js_dir, svc_dir, ctrl_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 45 template widget files + 11 chart_maps files must NOT be counted or appear in Omitted dirs
+            for i in range(45):
+                (widgets_dir / f"widget_{i:02d}.js").write_text(
+                    f"function initWidget{i}() {{ return {i}; }}\n" * 10,
+                    encoding="utf-8",
+                )
+            for i in range(11):
+                (charts_dir / f"chart_{i:02d}.js").write_text(
+                    f"function initChart{i}() {{ return {i}; }}\n" * 10,
+                    encoding="utf-8",
+                )
+            # Custom app JS directly under wwwroot/assets/js/ is still retained
+            (custom_js_dir / "app.js").write_text(
+                "function initDigitizerApp() { return true; }\n" * 25,
+                encoding="utf-8",
+            )
+            for i in range(4):
+                (svc_dir / f"Service{i}.cs").write_text(
+                    f"public class Service{i} {{ public void Run() {{}} }}\n",
+                    encoding="utf-8",
+                )
+            for i in range(4):
+                (ctrl_dir / f"Controller{i}.cs").write_text(
+                    f"public class Controller{i} {{ public void Handle() {{}} }}\n",
+                    encoding="utf-8",
+                )
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                limit=4,
+                max_bytes=2048,
+                hint_style="mcp",
+            )
+            self.assertEqual(rc, 0)
+            # Total files = 4 Services + 4 Controllers + 1 app.js = 9 (NOT 65!)
+            self.assertIn("/9 files,", out)
+            self.assertNotIn("widgets/", out)
+            self.assertNotIn("chart_maps/", out)
+            # Omitted dirs should list code dir before wwwroot/assets/js/
+            self.assertIn("Omitted dirs:", out)
+            omitted_line = next(ln for ln in out.splitlines() if ln.startswith("Omitted dirs:"))
+            self.assertNotIn("widgets/", omitted_line)
+            self.assertNotIn("chart_maps/", omitted_line)
+            if "wwwroot/assets/js/" in omitted_line and "Controllers/" in omitted_line:
+                self.assertLess(
+                    omitted_line.index("Controllers/"),
+                    omitted_line.index("wwwroot/assets/js/"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,6 +169,7 @@ _TOOLS = [
                 },
                 "max_results_per_query": {"type": "integer"},
                 "context_lines": {"type": "integer", "description": "Optional ±N context lines around each match (0..12)"},
+                "strict_context": {"type": "boolean", "default": False, "description": "Keep full ±context_lines without auto-trimming (omits trailing hit groups instead)"},
                 "max_bytes": {"type": "integer"},
             },
             "required": ["queries"],
@@ -625,6 +626,7 @@ def handle_mcp_request(
                     list(raw_qs or []),
                     max_results_per_query=_opt_int(args, "max_results_per_query", 12, minimum=1, maximum=50),
                     context_lines=ctx_lines,
+                    strict_context=bool(args.get("strict_context", False)),
                     max_bytes=_opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)

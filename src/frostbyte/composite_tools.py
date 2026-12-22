@@ -1185,6 +1185,7 @@ def batch_search(
     root: Path | None = None,
     max_results_per_query: int = 12,
     context_lines: int = 0,
+    strict_context: bool = False,
     max_bytes: int | None = None,
     total_timeout_s: float = 25.0,
 ) -> str:
@@ -1314,6 +1315,68 @@ def batch_search(
             carry_slack = max(0, q_budget - raw_sizes[idx])
             continue
 
+        # When strict_context=True and context_lines > 0, preserve full ±ctx lines
+        # on complete hit groups and drop only trailing hit groups that exceed q_budget.
+        if ctx > 0 and strict_context:
+            status_lines = [ln for ln in body if ln.startswith("[")]
+            content_lines = [ln for ln in body if not ln.startswith("[")]
+            groups: list[list[str]] = []
+            cur_grp: list[str] = []
+            for ln in content_lines:
+                if ln == "--":
+                    if cur_grp:
+                        groups.append(cur_grp)
+                        cur_grp = []
+                else:
+                    cur_grp.append(ln)
+            if cur_grp:
+                groups.append(cur_grp)
+
+            hdr_bytes = len((hdr + "\n").encode("utf-8", errors="replace"))
+            footer_reserve = 96
+            used_q = hdr_bytes
+            kept_groups: list[list[str]] = []
+            for grp in groups:
+                sep_b = 3 if kept_groups else 0  # "--\n"
+                grp_b = sum(len((ln + "\n").encode("utf-8", errors="replace")) for ln in grp)
+                if kept_groups and used_q + sep_b + grp_b > q_budget - footer_reserve:
+                    break
+                if not kept_groups and used_q + grp_b > q_budget - footer_reserve:
+                    # Keep as many lines of the first hit group as fit so we never return empty
+                    partial: list[str] = []
+                    for ln in grp:
+                        ln_b = len((ln + "\n").encode("utf-8", errors="replace"))
+                        if partial and used_q + ln_b > q_budget - footer_reserve:
+                            break
+                        if not partial and used_q + ln_b > q_budget - footer_reserve:
+                            avail_chars = max(8, q_budget - hdr_bytes - footer_reserve - 4)
+                            partial.append(ln[:avail_chars])
+                            used_q += len((partial[-1] + "\n").encode("utf-8", errors="replace"))
+                            break
+                        partial.append(ln)
+                        used_q += ln_b
+                    if partial:
+                        kept_groups.append(partial)
+                    break
+                kept_groups.append(grp)
+                used_q += sep_b + grp_b
+
+            out_lines: list[str] = []
+            for g_idx, grp in enumerate(kept_groups):
+                if g_idx > 0:
+                    out_lines.append("--")
+                out_lines.extend(grp)
+            omitted_groups = len(groups) - len(kept_groups)
+            if omitted_groups > 0:
+                out_lines.append(
+                    f"… (+{omitted_groups} hit group(s) omitted to preserve ±{ctx} context lines; narrow path or increase max_bytes)"
+                )
+            out_lines.extend(status_lines)
+            sec_text = f"{hdr}\n" + "\n".join(out_lines)
+            rendered.append(sec_text)
+            carry_slack = max(0, q_budget - len(sec_text.encode("utf-8", errors="replace")))
+            continue
+
         # When context_lines > 0 overflows per-query budget, adaptively trim context
         # (e.g. 3 -> 2 -> 1 -> 0) before dropping match hits so all hits stay visible.
         trimmed_fit: str | None = None
@@ -1324,7 +1387,10 @@ def batch_search(
                 cand_body = _trim_search_context(body, cand_ctx)
                 if not cand_body:
                     continue
-                note = f"… (context auto-trimmed {ctx}→{cand_ctx} line(s) to fit per-query budget)"
+                note = (
+                    f"… (context auto-trimmed {ctx}→{cand_ctx} line(s) to fit per-query budget; "
+                    f"pass strict_context=true to keep ±{ctx})"
+                )
                 cand_text = f"{hdr}\n" + "\n".join([*cand_body, note])
                 if len(cand_text.encode("utf-8", errors="replace")) <= q_budget:
                     trimmed_fit = cand_text

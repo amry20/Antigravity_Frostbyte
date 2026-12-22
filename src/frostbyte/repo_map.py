@@ -38,6 +38,27 @@ _MAP_SKIP_DIRS_LOWER = frozenset(
 _MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
 _MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
 _MAP_STATIC_ASSET_SEGMENTS_LOWER = frozenset({"wwwroot", "assets", "static"})
+_WWWROOT_VENDORED_TEMPLATE_DIRS_LOWER = frozenset({
+    "lib",
+    "libs",
+    "plugins",
+    "vendor",
+    "vendors",
+    "widgets",
+    "chart_maps",
+    "charts",
+    "maps",
+    "demo",
+    "demos",
+    "theme",
+    "themes",
+    "template",
+    "templates",
+    "icons",
+    "fonts",
+    "bundles",
+    "dist",
+})
 _MAP_ENTRYPOINT_NAMES_LOWER = frozenset({
     "program.cs",
     "startup.cs",
@@ -178,8 +199,13 @@ def _iter_workspace_files(root: Path) -> tuple[list[tuple[str, Path]], list[str]
                 or is_vendored_or_backup_dir(d, dir_path=cur_dir / d)
             ):
                 continue
-            # Skip vendored web libs under wwwroot/lib, wwwroot/assets/libs, or wwwroot/assets/plugins
-            if dl in {"lib", "libs", "plugins"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
+            # Skip vendored web libs & UI template asset packs anywhere under wwwroot/
+            in_wwwroot = (
+                cur_rel_low == "wwwroot"
+                or cur_rel_low.endswith("/wwwroot")
+                or "/wwwroot/" in f"/{cur_rel_low}/"
+            )
+            if in_wwwroot and dl in _WWWROOT_VENDORED_TEMPLATE_DIRS_LOWER:
                 continue
             if matcher.is_ignored(cur_dir / d, is_dir=True):
                 continue
@@ -381,9 +407,13 @@ def _summarize_omitted_dirs(
                 bucket["largest_lines"] = lines
                 bucket["largest_file"] = fname
 
+    def _is_static_asset_dir(dname: str) -> int:
+        segs = [s for s in dname.lower().strip("/").split("/") if s]
+        return 1 if any(s in _MAP_STATIC_ASSET_SEGMENTS_LOWER for s in segs) else 0
+
     ranked = sorted(
         stats.items(),
-        key=lambda item: (-item[1]["total_lines"], -item[1]["count"], item[0]),
+        key=lambda item: (_is_static_asset_dir(item[0]), -item[1]["total_lines"], -item[1]["count"], item[0]),
     )
     chunks: list[str] = []
     prefix = "Omitted dirs: "
