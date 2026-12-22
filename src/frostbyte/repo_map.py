@@ -39,6 +39,7 @@ _MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
 _MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
 _MAP_STATIC_ASSET_SEGMENTS_LOWER = frozenset({"wwwroot", "assets", "static"})
 _WWWROOT_VENDORED_TEMPLATE_DIRS_LOWER = frozenset({
+    "assets",
     "lib",
     "libs",
     "plugins",

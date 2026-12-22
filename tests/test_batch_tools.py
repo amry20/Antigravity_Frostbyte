@@ -66,6 +66,10 @@ def test_session_start_hook_inject_steps(tmp_path: Path) -> None:
     assert "[Workspace Snapshot:" in msg
     assert "[FrostByte Tool Policy]" in msg
     assert "codebase-memory-mcp" in msg
+    assert "fb_map" in msg
+    assert "fb_doc_drift" in msg
+    assert "fb_impact" in msg
+    assert "fb_diagnose" in msg
     assert "frostbyte read" in msg
     assert "frostbyte edit" in msg
     assert len(msg.encode("utf-8")) <= SNAPSHOT_BYTE_CAP

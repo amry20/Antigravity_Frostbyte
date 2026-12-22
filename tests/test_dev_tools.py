@@ -1361,10 +1361,14 @@ class TestDevToolsAndToolchains(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
-            js_dir = root / "NSIDigitizerCSW" / "wwwroot" / "assets" / "js"
-            plugins_dir = root / "NSIDigitizerCSW" / "wwwroot" / "assets" / "plugins" / "chart"
+            js_dir = root / "NSIDigitizerCSW" / "wwwroot" / "js"
+            assets_js_dir = root / "NSIDigitizerCSW" / "wwwroot" / "assets" / "js"
+            lib_dir = root / "NSIDigitizerCSW" / "wwwroot" / "lib" / "bootstrap"
+            plugins_dir = root / "NSIDigitizerCSW" / "wwwroot" / "plugins" / "chart"
             svc_dir = root / "NSIDigitizerCSW" / "Services"
             js_dir.mkdir(parents=True)
+            assets_js_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
             plugins_dir.mkdir(parents=True)
             svc_dir.mkdir(parents=True)
 
@@ -1372,6 +1376,8 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             (js_dir / "jquery.min.js").write_text("function jQueryMin() {}\n", encoding="utf-8")
             (js_dir / "popper-2.11.8.js").write_text("function PopperVer() {}\n", encoding="utf-8")
             (js_dir / "bootstrap.js").write_text("function BootstrapLib() {}\n", encoding="utf-8")
+            (assets_js_dir / "template-ui.js").write_text("function TemplateUi() {}\n", encoding="utf-8")
+            (lib_dir / "bootstrap-lib.js").write_text("function BootstrapPkg() {}\n", encoding="utf-8")
             (plugins_dir / "chart-plugin.js").write_text("function ChartPlugin() {}\n", encoding="utf-8")
             (js_dir / "app.js").write_text("function initDigitizerUi() { return true; }\n", encoding="utf-8")
             (svc_dir / "Worker.cs").write_text("public class Worker { public void Run() {} }\n", encoding="utf-8")
@@ -1383,8 +1389,10 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("jquery.min.js", out)
             self.assertNotIn("popper-2.11.8.js", out)
             self.assertNotIn("bootstrap.js", out)
+            self.assertNotIn("template-ui.js", out)
+            self.assertNotIn("bootstrap-lib.js", out)
             self.assertNotIn("chart-plugin.js", out)
-            self.assertIn("NSIDigitizerCSW/wwwroot/assets/js/app.js", out)
+            self.assertIn("NSIDigitizerCSW/wwwroot/js/app.js", out)
             self.assertIn("NSIDigitizerCSW/Services/Worker.cs", out)
 
     def test_doc_drift_filters_placeholders_and_resolves_nested_subproject_paths(self) -> None:
@@ -1561,7 +1569,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             app = root / "NSIDigitizerCSW"
-            js_dir = app / "wwwroot" / "assets" / "js"
+            js_dir = app / "wwwroot" / "js"
             svc_dir = app / "Services"
             mdl_dir = app / "Models"
             js_dir.mkdir(parents=True)
@@ -1598,11 +1606,11 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("bootstrap.esm.js", out)
             self.assertIn("NSIDigitizerCSW/Services/SystemConfiguration.cs", out)
             self.assertIn("NSIDigitizerCSW/Models/DigitizerModel.cs", out)
-            # Core code & Models must rank ahead of wwwroot/assets/js
-            if "wwwroot/assets/js/" in out:
+            # Core code & Models must rank ahead of wwwroot/js
+            if "wwwroot/js/" in out:
                 self.assertLess(
                     out.index("NSIDigitizerCSW/Models/DigitizerModel.cs"),
-                    out.index("wwwroot/assets/js/"),
+                    out.index("wwwroot/js/"),
                 )
             # Symbol-bearing file in Services/ must rank ahead of (no symbols) stub
             if "EmptyStub.cs" in out:
@@ -1611,7 +1619,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                     out.index("NSIDigitizerCSW/Services/EmptyStub.cs"),
                 )
 
-            # Explicit query for wwwroot still surfaces non-vendored JS files
+            # Explicit query for wwwroot still surfaces non-vendored JS files outside assets/lib
             rc_w, out_w, _, _, _ = build_repo_map(
                 root,
                 map_path=map_path,
@@ -1620,7 +1628,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 max_bytes=4096,
             )
             self.assertEqual(rc_w, 0)
-            self.assertIn("NSIDigitizerCSW/wwwroot/assets/js/widget_", out_w)
+            self.assertIn("NSIDigitizerCSW/wwwroot/js/widget_", out_w)
             self.assertNotIn("bootstrap.esm.js", out_w)
 
     def test_batch_search_scales_budget_for_context_lines_and_trims_dangling_separator(self) -> None:
@@ -1921,13 +1929,15 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             app = root / "NSIDigitizerCSW"
             widgets_dir = app / "wwwroot" / "assets" / "js" / "widgets"
             charts_dir = app / "wwwroot" / "assets" / "js" / "chart_maps"
-            custom_js_dir = app / "wwwroot" / "assets" / "js"
+            lib_dir = app / "wwwroot" / "lib" / "jquery"
+            custom_js_dir = app / "wwwroot" / "js"
             svc_dir = app / "Services"
             ctrl_dir = app / "Controllers"
-            for d in (widgets_dir, charts_dir, custom_js_dir, svc_dir, ctrl_dir):
+            for d in (widgets_dir, charts_dir, lib_dir, custom_js_dir, svc_dir, ctrl_dir):
                 d.mkdir(parents=True, exist_ok=True)
 
-            # 45 template widget files + 11 chart_maps files must NOT be counted or appear in Omitted dirs
+            # 45 template widget files + 11 chart_maps + 5 lib files under wwwroot/assets & wwwroot/lib
+            # must NOT be counted or appear in Omitted dirs
             for i in range(45):
                 (widgets_dir / f"widget_{i:02d}.js").write_text(
                     f"function initWidget{i}() {{ return {i}; }}\n" * 10,
@@ -1938,7 +1948,12 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                     f"function initChart{i}() {{ return {i}; }}\n" * 10,
                     encoding="utf-8",
                 )
-            # Custom app JS directly under wwwroot/assets/js/ is still retained
+            for i in range(5):
+                (lib_dir / f"jquery_{i:02d}.js").write_text(
+                    f"function jqMod{i}() {{ return {i}; }}\n" * 10,
+                    encoding="utf-8",
+                )
+            # Custom app JS directly under wwwroot/js/ is still retained
             (custom_js_dir / "app.js").write_text(
                 "function initDigitizerApp() { return true; }\n" * 25,
                 encoding="utf-8",
@@ -1963,19 +1978,23 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 hint_style="mcp",
             )
             self.assertEqual(rc, 0)
-            # Total files = 4 Services + 4 Controllers + 1 app.js = 9 (NOT 65!)
+            # Total files = 4 Services + 4 Controllers + 1 app.js = 9 (NOT 70!)
             self.assertIn("/9 files,", out)
+            self.assertNotIn("wwwroot/assets/", out)
+            self.assertNotIn("wwwroot/lib/", out)
             self.assertNotIn("widgets/", out)
             self.assertNotIn("chart_maps/", out)
-            # Omitted dirs should list code dir before wwwroot/assets/js/
+            # Omitted dirs should list code dir before wwwroot/js/
             self.assertIn("Omitted dirs:", out)
             omitted_line = next(ln for ln in out.splitlines() if ln.startswith("Omitted dirs:"))
+            self.assertNotIn("wwwroot/assets/", omitted_line)
+            self.assertNotIn("wwwroot/lib/", omitted_line)
             self.assertNotIn("widgets/", omitted_line)
             self.assertNotIn("chart_maps/", omitted_line)
-            if "wwwroot/assets/js/" in omitted_line and "Controllers/" in omitted_line:
+            if "wwwroot/js/" in omitted_line and "Controllers/" in omitted_line:
                 self.assertLess(
                     omitted_line.index("Controllers/"),
-                    omitted_line.index("wwwroot/assets/js/"),
+                    omitted_line.index("wwwroot/js/"),
                 )
 
 

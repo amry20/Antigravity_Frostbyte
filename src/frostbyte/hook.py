@@ -2754,14 +2754,17 @@ def _resolve_session_workspace(payload: dict[str, Any] | None) -> Path | None:
 def _build_session_tool_reminder(cfg: Config) -> str:
     """Return a compact tool-policy reminder for SessionStart context injection."""
     discover = (
-        "codebase-memory-mcp (search_graph/get_file_outline/get_code_snippet/trace_path) -> frostbyte map/refs"
+        "codebase-memory-mcp -> fb_map + fb_doc_drift (parallel)"
         if cfg.prefer_codebase_memory
-        else "frostbyte map/refs"
+        else "fb_map + fb_doc_drift (parallel)"
     )
     return (
-        f"[FrostByte Tool Policy] Discover: {discover}. "
-        "Single small file: native read_file/edit_file directly. "
-        "Multi-file/large output: fb_batch_search, fb_read_slices, fb_apply_edits, frostbyte read --outline/--start/--end, or frostbyte edit (avoid full-file write_file overwrite). "
+        f"[FrostByte Tool Policy] Default workflow — Orient/Audit: {discover}; "
+        "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
+        "search: fb_batch_search(context_lines=3). "
+        "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: native read_file/edit_file; "
+        "multi-file: fb_apply_edits / frostbyte edit. "
+        "Build/Test/Lint: fb_diagnose default (one-shot). "
         "Advisories: frostbyte advisory --sid <sid>."
     )
 
