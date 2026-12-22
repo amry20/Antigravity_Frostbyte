@@ -644,6 +644,7 @@ def handle_mcp_request(
                     include_tests=bool(args.get("include_tests", True)),
                     depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
                     max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
+                    index_dir=cfg.symbol_index_dir,
                 )
                 result = _tool_text(text)
             elif name == "fb_doc_drift":
@@ -661,6 +662,7 @@ def handle_mcp_request(
                     limit=_opt_int(args, "limit", 20, minimum=1, maximum=100),
                     max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
                     index_dir=cfg.symbol_index_dir,
+                    truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
                 )
                 result = _tool_text(ref_out)
             elif name == "fb_map":

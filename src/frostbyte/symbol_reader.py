@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 5
+_INDEX_PARSER_VERSION = 7
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -148,7 +148,7 @@ def _span_for_lines(spans: list[tuple[int, int]], start_line: int, end_line: int
     return spans[s_idx][0], spans[e_idx][1]
 
 
-def _clean_sig(line: str, limit: int = 90) -> str:
+def _clean_sig(line: str, limit: int = 240) -> str:
     compact = " ".join(line.strip().split())
     compact = compact.replace("|", "/")
     if len(compact) <= limit:
@@ -176,7 +176,7 @@ def _python_header_sig(lines: list[str], node: ast.AST) -> str:
     joined = " ".join(parts)
     if joined.endswith(":"):
         joined = joined[:-1].rstrip()
-    return _clean_sig(joined, limit=120)
+    return _clean_sig(joined, limit=280)
 
 
 def _extract_python_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
@@ -465,7 +465,38 @@ def _cs_header_sig(lines: list[str], start_idx: int) -> str:
             break
     if joined.endswith(";"):
         joined = joined[:-1].rstrip()
-    return _clean_sig(joined, limit=120)
+    return _clean_sig(joined, limit=280)
+
+
+def _collect_cs_multiline_header(
+    lines: list[str], start_idx: int, initial_candidate: str, max_lookahead: int = 8
+) -> tuple[re.Match[str], int] | None:
+    """Match a C# method header split across multiple lines (e.g. multi-line value tuple return type)."""
+    init_s = initial_candidate.strip()
+    if not init_s or ";" in init_s or "{" in init_s or "}" in init_s:
+        return None
+    before_paren = init_s.split("(", 1)[0]
+    if "=" in before_paren:
+        return None
+    parts = [init_s]
+    in_block = False
+    limit = min(len(lines), start_idx + 1 + max_lookahead)
+    for j in range(start_idx + 1, limit):
+        code_j, in_block = _strip_cs_line(lines[j], in_block)
+        seg = code_j.strip()
+        if not seg or seg.startswith("#"):
+            continue
+        if seg.startswith(("{", "}", ";")):
+            break
+        parts.append(seg)
+        joined = " ".join(parts)
+        if "(" in joined:
+            m = _CS_METHOD_RE.match(joined)
+            if m and m.group(1) not in _CS_NON_METHOD_NAMES and m.group(1) not in _CS_MOD_NAMES:
+                return m, j
+        if "{" in seg or ";" in seg or "=>" in seg:
+            break
+    return None
 
 
 def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
@@ -477,6 +508,7 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
     # Stack of (qualname, body_depth, end_line) for enclosing types
     type_stack: list[tuple[str, int, int]] = []
     first_code_line: int | None = None
+    skip_member_until_idx = -1
 
     for idx, raw_line in enumerate(lines):
         lineno = idx + 1
@@ -533,7 +565,7 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                 matched_name = t_name
                 matched_qual = f"{type_stack[-1][0]}.{t_name}" if type_stack else t_name
                 push_type = has_body and matched_kind != "enum"
-            elif type_stack and depth == type_stack[-1][1]:
+            elif type_stack and depth == type_stack[-1][1] and idx > skip_member_until_idx:
                 parent_qual = type_stack[-1][0]
                 parent_short = parent_qual.rsplit(".", 1)[-1]
                 m_del = _CS_DELEGATE_RE.match(candidate)
@@ -548,29 +580,39 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                     matched_name = f"~{m_dtor.group(1)}"
                     matched_qual = f"{parent_qual}.{matched_name}"
                     end_line, _ = _find_cs_decl_end(lines, idx)
-                elif "(" in candidate:
-                    before_paren = candidate.split("(", 1)[0]
-                    # Reject field/property initializers such as `private readonly Foo _x = new();`
-                    if "=" not in before_paren:
-                        ctor_re = re.compile(
-                            rf"^\s*(?:{_CS_MOD_PAT}\s+)*{re.escape(parent_short)}\s*\("
-                        )
-                        if ctor_re.match(candidate):
-                            matched_kind = "ctor"
-                            matched_name = parent_short
-                            matched_qual = f"{parent_qual}.{parent_short}"
-                            end_line, _ = _find_cs_decl_end(lines, idx)
-                        else:
-                            m_meth = _CS_METHOD_RE.match(candidate)
-                            if (
-                                m_meth
-                                and m_meth.group(1) not in _CS_NON_METHOD_NAMES
-                                and m_meth.group(1) not in _CS_MOD_NAMES
-                            ):
-                                matched_kind = "method"
-                                matched_name = m_meth.group(1)
-                                matched_qual = f"{parent_qual}.{matched_name}"
+                else:
+                    if "(" in candidate:
+                        before_paren = candidate.split("(", 1)[0]
+                        # Reject field/property initializers such as `private readonly Foo _x = new();`
+                        if "=" not in before_paren:
+                            ctor_re = re.compile(
+                                rf"^\s*(?:{_CS_MOD_PAT}\s+)*{re.escape(parent_short)}\s*\("
+                            )
+                            if ctor_re.match(candidate):
+                                matched_kind = "ctor"
+                                matched_name = parent_short
+                                matched_qual = f"{parent_qual}.{parent_short}"
                                 end_line, _ = _find_cs_decl_end(lines, idx)
+                            else:
+                                m_meth = _CS_METHOD_RE.match(candidate)
+                                if (
+                                    m_meth
+                                    and m_meth.group(1) not in _CS_NON_METHOD_NAMES
+                                    and m_meth.group(1) not in _CS_MOD_NAMES
+                                ):
+                                    matched_kind = "method"
+                                    matched_name = m_meth.group(1)
+                                    matched_qual = f"{parent_qual}.{matched_name}"
+                                    end_line, _ = _find_cs_decl_end(lines, idx)
+                    if matched_kind is None:
+                        ml_hit = _collect_cs_multiline_header(lines, idx, candidate)
+                        if ml_hit is not None:
+                            m_ml, header_end_idx = ml_hit
+                            matched_kind = "method"
+                            matched_name = m_ml.group(1)
+                            matched_qual = f"{parent_qual}.{matched_name}"
+                            end_line, _ = _find_cs_decl_end(lines, idx)
+                            skip_member_until_idx = header_end_idx
             elif not type_stack and depth == 0:
                 m_del = _CS_DELEGATE_RE.match(candidate)
                 if m_del:

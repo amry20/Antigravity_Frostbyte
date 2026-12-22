@@ -130,7 +130,7 @@ def _build_symbol_pattern(symbol: str) -> tuple[re.Pattern[str], str, str]:
     return pat, clean, clean
 
 
-def _clip_line(line: str, limit: int = 120) -> str:
+def _clip_line(line: str, limit: int = 140) -> str:
     compact = " ".join(line.strip().split())
     if len(compact) <= limit:
         return compact
@@ -183,7 +183,13 @@ _DASH_COMMENT_EXTS = frozenset({".sql", ".lua", ".hs", ".elm"})
 _XML_COMMENT_EXTS = frozenset({".xml", ".html", ".htm", ".csproj", ".vbproj", ".xaml", ".razor", ".svg"})
 
 
-def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str, bool]:
+def _strip_comments_from_line(
+    line: str,
+    ext: str,
+    in_block: bool,
+    *,
+    strip_strings: bool = False,
+) -> tuple[str, bool]:
     """Return (code_only_portion, next_in_block_comment) for a source line."""
     low_ext = ext.lower()
     if low_ext in _C_COMMENT_EXTS:
@@ -191,6 +197,8 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
         i = 0
         n = len(line)
         in_quote: str | None = None
+        interpolated = False
+        brace_depth = 0
         while i < n:
             if in_block:
                 end = line.find("*/", i)
@@ -201,18 +209,58 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
                 continue
             ch = line[i]
             if in_quote is not None:
-                out.append(ch)
+                if interpolated and brace_depth > 0:
+                    if ch == "{":
+                        brace_depth += 1
+                        out.append(ch)
+                    elif ch == "}":
+                        brace_depth -= 1
+                        out.append(" " if brace_depth == 0 else ch)
+                    else:
+                        out.append(ch)
+                    i += 1
+                    continue
                 if ch == "\\" and i + 1 < n:
-                    out.append(line[i + 1])
+                    if not strip_strings:
+                        out.append(ch)
+                        out.append(line[i + 1])
                     i += 2
                     continue
                 if ch == in_quote:
                     in_quote = None
+                    interpolated = False
+                    if not strip_strings:
+                        out.append(ch)
+                    else:
+                        out.append(" ")
+                    i += 1
+                    continue
+                if strip_strings and interpolated:
+                    if in_quote == "`" and ch == "$" and i + 1 < n and line[i + 1] == "{":
+                        brace_depth = 1
+                        out.append(" ")
+                        i += 2
+                        continue
+                    if in_quote == '"' and ch == "{":
+                        if i + 1 < n and line[i + 1] == "{":
+                            i += 2
+                            continue
+                        brace_depth = 1
+                        out.append(" ")
+                        i += 1
+                        continue
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
-            if ch in {'"', "'"}:
+            if ch in {'"', "'", "`"}:
                 in_quote = ch
-                out.append(ch)
+                prev = line[i - 1] if i > 0 else ""
+                prev2 = line[i - 2] if i > 1 else ""
+                interpolated = (ch == "`") or (ch == '"' and (prev == "$" or (prev == "@" and prev2 == "$")))
+                brace_depth = 0
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
             if ch == "/" and i + 1 < n:
@@ -233,6 +281,8 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
         i = 0
         n = len(line)
         in_quote = None
+        interpolated = False
+        brace_depth = 0
         while i < n:
             if in_block and is_ps:
                 end = line.find("#>", i)
@@ -243,18 +293,48 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
                 continue
             ch = line[i]
             if in_quote is not None:
-                out.append(ch)
+                if interpolated and brace_depth > 0:
+                    if ch == "{":
+                        brace_depth += 1
+                        out.append(ch)
+                    elif ch == "}":
+                        brace_depth -= 1
+                        out.append(" " if brace_depth == 0 else ch)
+                    else:
+                        out.append(ch)
+                    i += 1
+                    continue
                 if ch == "\\" and i + 1 < n:
-                    out.append(line[i + 1])
+                    if not strip_strings:
+                        out.append(ch)
+                        out.append(line[i + 1])
                     i += 2
                     continue
                 if ch == in_quote:
                     in_quote = None
+                    interpolated = False
+                    out.append(" " if strip_strings else ch)
+                    i += 1
+                    continue
+                if strip_strings and interpolated and ch == "{":
+                    if i + 1 < n and line[i + 1] == "{":
+                        i += 2
+                        continue
+                    brace_depth = 1
+                    out.append(" ")
+                    i += 1
+                    continue
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
             if ch in {'"', "'"}:
                 in_quote = ch
-                out.append(ch)
+                prev = line[i - 1] if i > 0 else ""
+                interpolated = prev in {"f", "F"}
+                brace_depth = 0
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
             if is_ps and ch == "<" and i + 1 < n and line[i + 1] == "#":
@@ -275,18 +355,25 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
         while i < n:
             ch = line[i]
             if in_quote is not None:
-                out.append(ch)
                 if ch == "\\" and i + 1 < n:
-                    out.append(line[i + 1])
+                    if not strip_strings:
+                        out.append(ch)
+                        out.append(line[i + 1])
                     i += 2
                     continue
                 if ch == in_quote:
                     in_quote = None
+                    out.append(" " if strip_strings else ch)
+                    i += 1
+                    continue
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
             if ch in {'"', "'"}:
                 in_quote = ch
-                out.append(ch)
+                if not strip_strings:
+                    out.append(ch)
                 i += 1
                 continue
             if ch == "-" and i + 1 < n and line[i + 1] == "-":
@@ -319,6 +406,17 @@ def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str,
     return line, False
 
 
+def _block_comment_delims(ext: str) -> tuple[str | None, str | None]:
+    low = ext.lower()
+    if low in _C_COMMENT_EXTS:
+        return "/*", "*/"
+    if low in {".ps1", ".psm1", ".psd1"}:
+        return "<#", "#>"
+    if low in _XML_COMMENT_EXTS:
+        return "<!--", "-->"
+    return None, None
+
+
 def find_references(
     symbol: str,
     root: Path,
@@ -328,6 +426,10 @@ def find_references(
     index_dir: Path | None = None,
     code_only: bool = False,
     skip_comments: bool | None = None,
+    skip_strings: bool | None = None,
+    truncation_hint: str = "use --limit or narrow path",
+    source_files: list[Path] | None = None,
+    file_cache: dict[Path, bytes] | None = None,
 ) -> tuple[int, str, int, int, int]:
     """Find bounded [def]/[ref] occurrences of symbol in file or directory."""
     query = symbol.strip()
@@ -340,39 +442,80 @@ def find_references(
         return 1, msg, 0, len(msg.encode("utf-8")), 0
 
     pattern, full_sym, leaf_sym = _build_symbol_pattern(query)
-    eff_skip_comments = code_only if skip_comments is None else bool(skip_comments)
+    leaf_bytes = leaf_sym.encode("utf-8")
+    eff_skip_comments = True if skip_comments is None else bool(skip_comments)
+    eff_skip_strings = True if skip_strings is None else bool(skip_strings)
     base_dir = root.parent if root.is_file() else root
     hits: list[RefHit] = []
     matched_bytes = 0
     matched_files = 0
 
-    for fpath in _iter_source_files(root, code_only=code_only):
-        try:
-            st = fpath.stat()
-        except OSError:
+    files_to_scan = source_files if source_files is not None else _iter_source_files(root, code_only=code_only)
+    for fpath in files_to_scan:
+        raw: bytes | None = file_cache.get(fpath) if file_cache is not None else None
+        if raw is None:
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            if st.st_size == 0 or st.st_size > _MAX_SCAN_FILE_BYTES:
+                continue
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:1024]:
+                if file_cache is not None:
+                    file_cache[fpath] = b""
+                continue
+            if file_cache is not None:
+                file_cache[fpath] = raw
+        elif not raw:
             continue
-        if st.st_size == 0 or st.st_size > _MAX_SCAN_FILE_BYTES:
-            continue
-        try:
-            raw = fpath.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw[:1024]:
+
+        if leaf_bytes not in raw:
             continue
         text = raw.decode("utf-8", errors="replace")
-        if leaf_sym not in text:
-            continue
 
         file_hits: list[tuple[int, str]] = []
         in_block_comment = False
         ext = fpath.suffix.lower()
+        block_open, block_close = _block_comment_delims(ext)
+        strip_active = eff_skip_comments or eff_skip_strings
         for line_no, line in enumerate(text.splitlines(), start=1):
-            if eff_skip_comments:
-                code_part, in_block_comment = _strip_comments_from_line(line, ext, in_block_comment)
-                if pattern.search(code_part):
-                    file_hits.append((line_no, _clip_line(line)))
-            elif pattern.search(line):
-                file_hits.append((line_no, _clip_line(line)))
+            if strip_active:
+                if in_block_comment:
+                    if block_close is not None and block_close not in line:
+                        continue
+                    code_part, in_block_comment = _strip_comments_from_line(
+                        line,
+                        ext,
+                        in_block_comment,
+                        strip_strings=eff_skip_strings,
+                    )
+                    if leaf_sym in code_part and pattern.search(code_part):
+                        file_hits.append((line_no, line))
+                else:
+                    has_sym = leaf_sym in line
+                    if not has_sym:
+                        if block_open is not None and block_open in line:
+                            _, in_block_comment = _strip_comments_from_line(
+                                line,
+                                ext,
+                                False,
+                                strip_strings=eff_skip_strings,
+                            )
+                        continue
+                    code_part, in_block_comment = _strip_comments_from_line(
+                        line,
+                        ext,
+                        False,
+                        strip_strings=eff_skip_strings,
+                    )
+                    if leaf_sym in code_part and pattern.search(code_part):
+                        file_hits.append((line_no, line))
+            elif leaf_sym in line and pattern.search(line):
+                file_hits.append((line_no, line))
 
         if not file_hits:
             continue
@@ -385,14 +528,15 @@ def find_references(
         except ValueError:
             rel = str(fpath).replace("\\", "/")
 
-        for line_no, snippet in file_hits:
+        for line_no, raw_line in file_hits:
             is_def = line_no in def_lines and (
                 full_sym == leaf_sym
-                or f"def {leaf_sym}" in snippet
-                or f"class {leaf_sym}" in snippet
-                or f"function {leaf_sym}" in snippet
-                or leaf_sym in snippet
+                or f"def {leaf_sym}" in raw_line
+                or f"class {leaf_sym}" in raw_line
+                or f"function {leaf_sym}" in raw_line
+                or leaf_sym in raw_line
             )
+            snippet = _clip_line(raw_line, limit=280 if is_def else 140)
             hits.append(RefHit(is_def=is_def, rel_path=rel, line_no=line_no, snippet=snippet))
 
     if not hits:
@@ -415,7 +559,7 @@ def find_references(
         f"[frostbyte refs: {query} in {root.name or str(root)} "
         f"({len(hits)}/{len(hits)} matches across {matched_files} files, ~999999 tokens saved)]"
     )
-    footer_probe = f"\n… +{len(hits)} more matches omitted (use --limit or narrow path)"
+    footer_probe = f"\n… +{len(hits)} more matches omitted ({truncation_hint})"
     avail = budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16
 
     shown_lines: list[str] = []
@@ -438,6 +582,6 @@ def find_references(
     )
     parts = [header, *shown_lines]
     if omitted > 0:
-        parts.append(f"… +{omitted} more matches omitted (use --limit or narrow path)")
+        parts.append(f"… +{omitted} more matches omitted ({truncation_hint})")
     output = "\n".join(parts)
     return 0, output, matched_bytes, len(output.encode("utf-8")), len(hits)

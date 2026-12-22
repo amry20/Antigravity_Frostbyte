@@ -19,7 +19,7 @@ from .composite_tools import (
 )
 from .condenser import condense, strip_ansi
 from .context_store import ContextStore
-from .refs import find_references
+from .refs import _iter_source_files, find_references
 from .symbol_reader import get_or_build_index
 
 # Error location extractors ordered from most specific to general
@@ -358,7 +358,13 @@ def _is_test_file(path: Path) -> bool:
     return any(p.match(name) for p in _TEST_FILE_PATTERNS)
 
 
-def _find_related_tests(root: Path, changed_files: list[str], ref_files: set[str]) -> list[str]:
+def _find_related_tests(
+    root: Path,
+    changed_files: list[str],
+    ref_files: set[str],
+    *,
+    source_files: list[Path] | None = None,
+) -> list[str]:
     """Discover test files matching changed module stems or referencing changed symbols."""
     candidates: list[str] = []
     seen: set[str] = set()
@@ -371,6 +377,22 @@ def _find_related_tests(root: Path, changed_files: list[str], ref_files: set[str
 
     stems = {Path(cf).stem.lower() for cf in changed_files if not _is_test_file(Path(cf))}
     if stems:
+        if source_files is not None:
+            for fp in source_files:
+                if not _is_test_file(fp):
+                    continue
+                low = fp.name.lower()
+                if any(st and len(st) >= 3 and st in low for st in stems):
+                    try:
+                        rel = fp.relative_to(root).as_posix()
+                    except ValueError:
+                        rel = str(fp)
+                    if rel not in seen:
+                        seen.add(rel)
+                        candidates.append(rel)
+                        if len(candidates) >= 16:
+                            return candidates
+            return candidates
         skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "bin", "obj", ".backup", "dist", "build"}
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
@@ -439,6 +461,7 @@ def _resolve_enclosing_symbol(
     line_no: int,
     *,
     allow_container_fallback: bool = False,
+    index_dir: Path | None = None,
 ) -> str | None:
     """Resolve the innermost enclosing callable symbol at `rel_path:line_no`.
 
@@ -449,7 +472,7 @@ def _resolve_enclosing_symbol(
     if not fpath.is_file() or _is_test_file(fpath):
         return None
     try:
-        idx = get_or_build_index(fpath)
+        idx = get_or_build_index(fpath, index_dir=index_dir)
     except (OSError, ValueError):
         return None
     best_callable: tuple[int, str] | None = None
@@ -539,6 +562,7 @@ def analyze_impact(
     include_tests: bool = True,
     depth: int = 2,
     max_bytes: int = 8400,
+    index_dir: Path | None = None,
 ) -> str:
     """Analyze git diff (or explicit symbols) -> changed symbols, cross-file callers (bounded hops + DI/interface), and related tests."""
     root_path = Path(root).resolve()
@@ -576,7 +600,7 @@ def analyze_impact(
                 continue
             line_set = set(changed_map[rel])
             try:
-                idx = get_or_build_index(fpath)
+                idx = get_or_build_index(fpath, index_dir=index_dir)
             except (OSError, ValueError):
                 continue
             file_syms: list[str] = []
@@ -602,7 +626,7 @@ def analyze_impact(
                 continue
             file_syms = []
             try:
-                idx = get_or_build_index(fpath)
+                idx = get_or_build_index(fpath, index_dir=index_dir)
             except (OSError, ValueError):
                 idx = None
             if idx is not None and idx.lang != "text":
@@ -632,6 +656,8 @@ def analyze_impact(
     hop_frontier: list[tuple[str, str]] = []  # (caller_sym, via_sym)
     di_notes: list[str] = []
     di_extra_syms: list[tuple[str, str]] = []
+    shared_code_files = _iter_source_files(root_path, code_only=True) if target_symbols else []
+    shared_file_cache: dict[Path, bytes] = {}
 
     parts.append("\n## Callers / References (hop 1)")
     if not target_symbols:
@@ -645,14 +671,18 @@ def analyze_impact(
                 root_path,
                 limit=10,
                 max_bytes=min(1400, per_sym_budget),
+                index_dir=index_dir,
                 code_only=True,
+                truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
+                source_files=shared_code_files,
+                file_cache=shared_file_cache,
             )
             parts.append(f"### `{sym}`\n{ref_text}")
             hits = _parse_ref_hits(ref_text)
             for tag, rel, lineno, _ in hits:
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
-                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
                     if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
                         visited_syms.add(enclosing)
                         hop_frontier.append((enclosing, sym))
@@ -671,13 +701,17 @@ def analyze_impact(
                 root_path,
                 limit=6,
                 max_bytes=900,
+                index_dir=index_dir,
                 code_only=True,
+                truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
+                source_files=shared_code_files,
+                file_cache=shared_file_cache,
             )
             parts.append(f"### `{rel_sym}` (via `{via_sym}`)\n{ref_text}")
             for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
-                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
                     if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
                         visited_syms.add(enclosing)
                         hop_frontier.append((enclosing, rel_sym))
@@ -696,20 +730,29 @@ def analyze_impact(
                 root_path,
                 limit=6,
                 max_bytes=per_hop_budget,
+                index_dir=index_dir,
                 code_only=True,
+                truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
+                source_files=shared_code_files,
+                file_cache=shared_file_cache,
             )
             parts.append(f"### `{caller_sym}` (calls `{via_sym}`)\n{ref_text}")
             for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
                 ref_files.add(rel)
                 if tag == "ref" and hop < eff_depth:
-                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
                     if enclosing and enclosing not in visited_syms and len(next_frontier) < 6:
                         visited_syms.add(enclosing)
                         next_frontier.append((enclosing, caller_sym))
         cur_frontier = next_frontier
 
     if include_tests:
-        rel_tests = _find_related_tests(root_path, changed_files, ref_files)
+        rel_tests = _find_related_tests(
+            root_path,
+            changed_files,
+            ref_files,
+            source_files=shared_code_files if shared_code_files else None,
+        )
         parts.append("\n## Suggested Tests")
         if rel_tests:
             for tf in rel_tests[:12]:
@@ -845,19 +888,86 @@ def _discover_repo_docs(
     return docs
 
 
-def _build_doc_backtick_path_re(root_path: Path) -> re.Pattern[str]:
-    prefixes = {"src", "plugin", "scripts", "tools", "tests", "docs"}
+_DOC_PATH_EXTS = frozenset({
+    "cs", "csproj", "sln", "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx",
+    "c", "h", "cpp", "hpp", "cc", "go", "rs", "java", "kt", "swift", "rb", "php",
+    "sh", "bash", "ps1", "psm1", "bat", "cmd", "md", "txt", "json", "yaml", "yml",
+    "toml", "xml", "ini", "cfg", "conf", "sql", "html", "htm", "css", "scss",
+    "razor", "cshtml", "proto", "cmake", "service", "env",
+})
+_DOC_INLINE_BACKTICK_RE = re.compile(r"`([^`\r\n]+)`")
+_DOC_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_DOC_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.([A-Za-z0-9]+)$")
+_DOC_PATH_ANCHOR_RE = re.compile(r"(?:#[^\s]*|:L?\d+(?:-L?\d+)?|:[A-Za-z_][A-Za-z0-9_.]*)$")
+
+
+def _collect_doc_path_roots(root_path: Path) -> tuple[set[str], dict[str, list[Path]]]:
+    """Collect top-level and 2nd-level project directory prefixes for doc path verification."""
+    top_prefixes: set[str] = {"src", "plugin", "scripts", "tools", "tests", "docs"}
+    sub_prefix_map: dict[str, list[Path]] = {}
     try:
         for child in root_path.iterdir():
-            if child.is_dir():
-                name = child.name
-                if not name.startswith(".") and name.lower() not in _DOC_SKIP_DIRS_LOWER:
-                    if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-                        prefixes.add(name)
+            if not child.is_dir():
+                continue
+            name = child.name
+            if name.startswith(".") or name.lower() in _DOC_SKIP_DIRS_LOWER or is_vendored_or_backup_dir(name, dir_path=child):
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                top_prefixes.add(name)
+            try:
+                for sub in child.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    sname = sub.name
+                    if sname.startswith(".") or sname.lower() in _DOC_SKIP_DIRS_LOWER or is_vendored_or_backup_dir(sname, dir_path=sub):
+                        continue
+                    if re.fullmatch(r"[A-Za-z0-9_.-]+", sname):
+                        sub_prefix_map.setdefault(sname, []).append(child)
+            except OSError:
+                pass
     except OSError:
         pass
-    joined = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
-    return re.compile(rf"`((?:{joined})/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
+    return top_prefixes, sub_prefix_map
+
+
+def _normalize_doc_path_candidate(raw: str) -> str | None:
+    s = raw.strip()
+    if not s or " " in s or "\t" in s or "://" in s:
+        return None
+    if any(ch in s for ch in ("*", "?", "<", ">", "{", "}", "$", "|")):
+        return None
+    if s.startswith(("/", "\\", "~", "#")) or (len(s) >= 2 and s[1] == ":" and s[0].isalpha()):
+        return None
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = _DOC_PATH_ANCHOR_RE.sub("", s)
+    m = _DOC_REL_PATH_RE.match(s)
+    if not m:
+        return None
+    if m.group(1).lower() not in _DOC_PATH_EXTS:
+        return None
+    return s
+
+
+def _extract_doc_path_refs(
+    line: str,
+    top_prefixes: set[str],
+    sub_prefix_map: dict[str, list[Path]],
+) -> list[str]:
+    """Extract normalized repo-relative file paths from inline backticks and markdown links."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for regex in (_DOC_INLINE_BACKTICK_RE, _DOC_MD_LINK_RE):
+        for m in regex.finditer(line):
+            norm = _normalize_doc_path_candidate(m.group(1))
+            if not norm or norm in seen:
+                continue
+            first_seg = norm.split("/", 1)[0]
+            if first_seg in top_prefixes or first_seg in sub_prefix_map:
+                seen.add(norm)
+                found.append(norm)
+    return found
 
 
 def detect_doc_drift(
@@ -874,7 +984,11 @@ def detect_doc_drift(
         return {"ok": False, "findings": [{"kind": "error", "detail": f"directory not found: {root_path}"}], "rendered": f"[fb_doc_drift: directory not found: {root_path}]"}
 
     docs = _discover_repo_docs(root_path, max_docs=max_docs, include_vendored=include_vendored)
-    path_ref_re = _build_doc_backtick_path_re(root_path)
+    top_prefixes, sub_prefix_map = _collect_doc_path_roots(root_path)
+    paths_checked = 0
+    test_claims_checked = 0
+    framework_refs_checked = 0
+    retired_tokens_checked = 0
 
     # 1. Cross-doc test count contradictions & comparison with tests/ file count
     test_claims: dict[str, list[tuple[int, int, str]]] = {}
@@ -887,6 +1001,7 @@ def detect_doc_drift(
                     continue
                 if val > 0:
                     test_claims.setdefault(dn, []).append((idx, val, ln.strip()[:100]))
+                    test_claims_checked += 1
 
     max_claim = max((val for lst in test_claims.values() for _, val, _ in lst), default=0)
     if max_claim >= 20:
@@ -912,6 +1027,7 @@ def detect_doc_drift(
                     v = int(m.group(1))
                     if 5 <= v <= 20:
                         mentioned.add(v)
+                        framework_refs_checked += 1
                         if not first_line:
                             first_line = idx
             if mentioned and highest not in mentioned and max(mentioned) < highest:
@@ -921,11 +1037,18 @@ def detect_doc_drift(
                     "detail": f"mentions .NET {sorted(mentioned)} but repo .csproj targets .NET {highest} ({net_vers})",
                 })
 
-    # 3. Backticked repo file paths that no longer exist (resolve relative to root OR doc's subproject dir)
+    # 3. Backticked / markdown-linked repo file paths that no longer exist
     for dn, lines in docs.items():
         doc_dir = (root_path / dn).parent
         missing_in_doc = 0
+        in_fence = False
         for idx, ln in enumerate(lines, start=1):
+            stripped_ln = ln.lstrip()
+            if stripped_ln.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
             prose_low = re.sub(r"`[^`]*`", "", ln).lower()
             if any(
                 w in prose_low
@@ -942,11 +1065,14 @@ def detect_doc_drift(
                 )
             ):
                 continue
-            for m in path_ref_re.finditer(ln):
-                rel = m.group(1)
+            for rel in _extract_doc_path_refs(ln, top_prefixes, sub_prefix_map):
+                paths_checked += 1
+                first_seg = rel.split("/", 1)[0]
                 candidates = [root_path / rel, doc_dir / rel]
                 if doc_dir != root_path and doc_dir.parent != root_path:
                     candidates.append(doc_dir.parent / rel)
+                for sub_parent in sub_prefix_map.get(first_seg, ()):
+                    candidates.append(sub_parent / rel)
                 if not any(cand.exists() for cand in candidates):
                     findings.append({
                         "kind": "missing_path",
@@ -973,6 +1099,7 @@ def detect_doc_drift(
                 for tok in re.findall(r"`([A-Za-z0-9_./-]{4,40})`", ln):
                     if tok not in retired_tokens and not tok.startswith(("git ", "python", "FROSTBYTE_")):
                         retired_tokens.append(tok)
+    retired_tokens_checked = len(retired_tokens[:12])
     if retired_tokens:
         for dn, lines in docs.items():
             dn_base = Path(dn).name.lower()
@@ -1013,11 +1140,26 @@ def detect_doc_drift(
                 "detail": f"heavy directory(ies) present without ignore entry: {', '.join(unignored)}",
             })
 
+    ordered_docs = sorted(docs.keys(), key=lambda dn: (0 if "/" not in dn else 1, dn.lower()))
+    preview_limit = 12
+    audited_preview = ", ".join(ordered_docs[:preview_limit])
+    if len(ordered_docs) > preview_limit:
+        audited_preview += f" (+{len(ordered_docs) - preview_limit} more)"
+
+    checks_summary = (
+        f"Verified: {paths_checked} path ref(s), {test_claims_checked} test claim(s), "
+        f"{framework_refs_checked} framework ref(s), {retired_tokens_checked} retired token(s)"
+    )
     header = f"[fb_doc_drift: {len(findings)} finding(s) across {len(docs)} doc(s)]"
     if not findings:
-        rendered = f"{header}\nNo contradictions or stale doc references detected."
+        rendered = (
+            f"{header}\n"
+            f"Audited docs: {audited_preview}\n"
+            f"{checks_summary}\n"
+            "No contradictions or stale doc references detected."
+        )
     else:
-        rows = [header]
+        rows = [header, f"Audited docs: {audited_preview}", checks_summary]
         for f in findings[:25]:
             rows.append(f"- [{f['kind']}] `{f['location']}` — {f['detail']}")
         if len(findings) > 25:
@@ -1027,6 +1169,12 @@ def detect_doc_drift(
     return {
         "ok": len(findings) == 0,
         "docs_checked": sorted(docs.keys()),
+        "checks": {
+            "paths_checked": paths_checked,
+            "test_claims_checked": test_claims_checked,
+            "framework_refs_checked": framework_refs_checked,
+            "retired_tokens_checked": retired_tokens_checked,
+        },
         "findings": findings,
         "rendered": rendered,
     }

@@ -14,6 +14,7 @@ from .composite_tools import (
     _IgnoreMatcher,
     _ancestor_chain,
     _find_ignore_root,
+    is_vendored_asset_file,
     is_vendored_or_backup_dir,
 )
 from .refs import SKIP_DIRS
@@ -82,8 +83,8 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
                 or is_vendored_or_backup_dir(d, dir_path=cur_dir / d)
             ):
                 continue
-            # Skip vendored web libs under wwwroot/lib or wwwroot/assets/libs
-            if dl in {"lib", "libs"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
+            # Skip vendored web libs under wwwroot/lib, wwwroot/assets/libs, or wwwroot/assets/plugins
+            if dl in {"lib", "libs", "plugins"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
                 continue
             if matcher.is_ignored(cur_dir / d, is_dir=True):
                 continue
@@ -93,6 +94,8 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
         for fname in sorted(filenames):
             p = cur_dir / fname
             if p.suffix.lower() not in _CODE_EXT_LANG:
+                continue
+            if is_vendored_asset_file(fname, rel_dir_low=cur_rel_low):
                 continue
             if matcher.is_ignored(p, is_dir=False):
                 continue

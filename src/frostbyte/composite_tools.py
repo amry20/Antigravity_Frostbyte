@@ -610,6 +610,61 @@ _BACKUP_ARCHIVE_TOKEN_RE = re.compile(
     r"(?:^|[\s_.-])(backup|backups|bak|archive|archives|old|copy|copied|deprecated|obsolete|publish|published)(?:$|[\s_.-])",
     re.IGNORECASE,
 )
+_VENDORED_ASSET_SUFFIXES = (
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".min.css",
+    ".bundle.js",
+    ".bundle.min.js",
+    ".bundle.css",
+    ".chunk.js",
+    ".vendor.js",
+    ".umd.js",
+    ".umd.min.js",
+    ".esm.min.js",
+)
+_VENDORED_ASSET_VER_RE = re.compile(
+    r"^[a-z0-9_.-]+[-.]v?\d+\.\d+(?:\.\d+)*(?:[.-][a-z0-9]+)*\.(?:js|mjs|cjs|css)$"
+)
+_VENDORED_WEB_LIB_BASENAMES_LOWER = frozenset({
+    "bootstrap.js",
+    "jquery.js",
+    "popper.js",
+    "moment.js",
+    "lodash.js",
+    "datatables.js",
+    "feather.js",
+    "fontawesome.js",
+    "sweetalert2.js",
+    "select2.js",
+    "leaflet.js",
+    "echarts.js",
+    "highcharts.js",
+    "plotly.js",
+    "axios.js",
+    "chart.js",
+})
+
+
+def is_vendored_asset_file(filename: str, *, rel_dir_low: str = "") -> bool:
+    """Return True if a file is a vendored/minified/bundled frontend asset."""
+    fl = filename.lower()
+    if any(fl.endswith(sfx) for sfx in _VENDORED_ASSET_SUFFIXES):
+        return True
+    in_web_assets = (
+        rel_dir_low == "wwwroot"
+        or rel_dir_low.endswith("/wwwroot")
+        or "/wwwroot/" in f"/{rel_dir_low}/"
+        or rel_dir_low.endswith("/assets/js")
+        or rel_dir_low == "assets/js"
+        or rel_dir_low.endswith("/static/js")
+        or rel_dir_low == "static/js"
+    )
+    if in_web_assets:
+        if fl in _VENDORED_WEB_LIB_BASENAMES_LOWER or _VENDORED_ASSET_VER_RE.match(fl):
+            return True
+    return False
 
 
 def is_upstream_vendored_subtree(dir_path: Path) -> bool:

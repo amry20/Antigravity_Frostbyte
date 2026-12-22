@@ -1103,6 +1103,252 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("+1 more", out_edge)
             self.assertIn("LoadConfigItem142", out_edge)
 
+    def test_impact_skips_string_literals_uses_mcp_hint_and_doc_drift_lists_audited_docs(self) -> None:
+        from frostbyte.refs import find_references
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create enough callers to trigger truncation in fb_impact
+            callers = "\n".join(
+                f"    public void Caller{i:02d}() {{ ApplyNewSettings(); }}"
+                for i in range(14)
+            )
+            (root / "SystemConfiguration.cs").write_text(
+                "public class AppConfiguration\n"
+                "{\n"
+                "    public void ApplyNewSettings()\n"
+                "    {\n"
+                '        _logger.LogWarning("ApplyNewSettings is already in progress...");\n'
+                '        _logger.LogInformation($"ApplyNewSettings started: {GetStatus()}");\n'
+                "    }\n"
+                "    public string GetStatus() => \"ok\";\n"
+                f"{callers}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "MEMORY.md").write_text("# Memory\nClean notes.\n", encoding="utf-8")
+            (root / "AGENT_HANDOVER_ADSEND_MIGRATION.md").write_text("# Handover\nAll good.\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "guide.md").write_text("# Guide\nNo broken refs.\n", encoding="utf-8")
+
+            # 1. String literals containing symbol name must NOT appear as [ref] in code_only mode
+            rc, refs_out, _, _, _ = find_references("ApplyNewSettings", root, code_only=True)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("already in progress", refs_out)
+            self.assertNotIn("ApplyNewSettings started", refs_out)
+            # Interpolated expression {GetStatus()} MUST still be detected as a real code ref
+            rc_st, refs_st, _, _, _ = find_references("GetStatus", root, code_only=True)
+            self.assertEqual(rc_st, 0)
+            self.assertIn("GetStatus()", refs_st)
+
+            # 2. fb_impact truncation hint must be MCP-aware (no CLI --limit/narrow path)
+            imp = analyze_impact(root=str(root), symbols=["ApplyNewSettings"], depth=1)
+            self.assertNotIn("already in progress", imp)
+            self.assertNotIn("use --limit or narrow path", imp)
+            self.assertIn("fb_refs(symbol=..., limit=...)", imp)
+
+            # 3. fb_doc_drift = 0 must list audited docs (root docs prioritized) and verification counts
+            drift = detect_doc_drift(root=str(root))
+            self.assertTrue(drift["ok"])
+            self.assertIn("Audited docs:", drift["rendered"])
+            self.assertIn("Verified:", drift["rendered"])
+            self.assertIn("MEMORY.md", drift["rendered"])
+            self.assertIn("AGENT_HANDOVER_ADSEND_MIGRATION.md", drift["rendered"])
+
+    def test_full_signatures_default_refs_noise_filter_shared_impact_scan_and_drift_counts(self) -> None:
+        from unittest.mock import patch
+
+        from frostbyte import dev_tools as dev_tools_mod
+        from frostbyte.refs import find_references
+        from frostbyte.symbol_reader import extract_symbol, format_outline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Services").mkdir()
+            cs_file = root / "Services" / "SystemConfiguration.cs"
+            full_sig = (
+                "public async Task<(bool success, bool hasError, string message, ApplyReport report)> "
+                "ApplyNewSettings(SignalRCommandRequest cmd)"
+            )
+            cs_file.write_text(
+                "public class AppConfiguration\n"
+                "{\n"
+                "    // Guard: only allow 1 concurrent ApplyNewSettings\n"
+                f"    {full_sig}\n"
+                "    {\n"
+                '        _logger.LogWarning("ApplyNewSettings is already in progress...");\n'
+                '        _logger.LogInformation("ApplyNewSettings completed");\n'
+                "        return (true, false, \"ok\", null);\n"
+                "    }\n"
+                "    public Task RunCaller(SignalRCommandRequest cmd)\n"
+                "    {\n"
+                "        return ApplyNewSettings(cmd);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "Controllers.cs").write_text(
+                "public class SignalRController\n"
+                "{\n"
+                "    private readonly AppConfiguration _cfg;\n"
+                "    public Task Dispatch(SignalRCommandRequest cmd) => _cfg.RunCaller(cmd);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "App.csproj").write_text(
+                "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n",
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "# App\n"
+                "Targets .NET 10. Verified 42 tests passed.\n"
+                "Core entry: `Services/SystemConfiguration.cs` (see ApplyNewSettings).\n",
+                encoding="utf-8",
+            )
+
+            # 1. signatures_only=True (both format_outline & extract_symbol) must NOT truncate 132-char signature
+            rc_out, out_sigs, _, _, _ = format_outline(cs_file, signatures_only=True, max_bytes=4096)
+            self.assertEqual(rc_out, 0)
+            self.assertIn(full_sig, out_sigs)
+            self.assertNotIn("SignalRCommandReq…", out_sigs)
+
+            rc_sym, sym_sigs, _, _, _ = extract_symbol(cs_file, "AppConfiguration.ApplyNewSettings", signatures_only=True)
+            self.assertEqual(rc_sym, 0)
+            self.assertIn(full_sig, sym_sigs)
+
+            # 2. Standalone fb_refs (code_only=False) skips comments & strings in code, preserves full [def], keeps .md below code
+            rc_ref, refs_out, _, _, ref_count = find_references("ApplyNewSettings", root)
+            self.assertEqual(rc_ref, 0)
+            self.assertIn(full_sig, refs_out)
+            self.assertNotIn("already in progress", refs_out)
+            self.assertNotIn("ApplyNewSettings completed", refs_out)
+            self.assertNotIn("only allow 1 concurrent", refs_out)
+            self.assertIn("Services/SystemConfiguration.cs", refs_out)
+            self.assertIn("README.md", refs_out)
+            self.assertLess(refs_out.index("Services/SystemConfiguration.cs"), refs_out.index("README.md"))
+            # Exactly 3 hits: [def] ApplyNewSettings, [ref] RunCaller call, [ref] README.md
+            self.assertEqual(ref_count, 3)
+
+            # 3. analyze_impact(depth=2) scans _iter_source_files only ONCE across hops
+            orig_iter = dev_tools_mod._iter_source_files
+            iter_calls = 0
+
+            def _counting_iter(*args, **kwargs):
+                nonlocal iter_calls
+                iter_calls += 1
+                return orig_iter(*args, **kwargs)
+
+            with patch.object(dev_tools_mod, "_iter_source_files", side_effect=_counting_iter):
+                imp = analyze_impact(root=str(root), symbols=["ApplyNewSettings"], depth=2)
+            self.assertEqual(iter_calls, 1)
+            self.assertIn(full_sig, imp)
+            self.assertIn("Transitive Callers (hop 2)", imp)
+            self.assertIn("Controllers.cs", imp)
+            self.assertIn("Dispatch", imp)
+
+            # 4. fb_doc_drift = 0 reports verified counts for paths, test claims, and framework refs
+            drift = detect_doc_drift(root=str(root))
+            self.assertTrue(drift["ok"])
+            self.assertEqual(drift["checks"]["paths_checked"], 1)
+            self.assertEqual(drift["checks"]["test_claims_checked"], 1)
+            self.assertEqual(drift["checks"]["framework_refs_checked"], 1)
+            self.assertIn("Verified: 1 path ref(s), 1 test claim(s), 1 framework ref(s), 0 retired token(s)", drift["rendered"])
+
+    def test_csharp_multiline_value_tuple_method_outline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cs_file = root / "SystemConfiguration.cs"
+            cs_file.write_text(
+                "namespace NSIDigitizerCSW;\n"
+                "public class AppConfiguration\n"
+                "{\n"
+                "    public async Task<(\n"
+                "        bool success,\n"
+                "        bool hasError,\n"
+                "        string message,\n"
+                "        ApplyReport report\n"
+                "    )> ApplyNewSettings(SignalRCommandRequest cmd)\n"
+                "    {\n"
+                "        return (true, false, \"ok\", new ApplyReport());\n"
+                "    }\n\n"
+                "    public async Task<(bool ok, string msg)>\n"
+                "        ReloadWaveserver(int timeoutMs)\n"
+                "    {\n"
+                "        return (true, \"reloaded\");\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc, outline, _, _, _ = format_outline(cs_file)
+            self.assertEqual(rc, 0)
+            self.assertIn("method|AppConfiguration.ApplyNewSettings|", outline)
+            self.assertIn("method|AppConfiguration.ReloadWaveserver|", outline)
+
+    def test_doc_drift_expanded_backtick_windows_anchors_subproject_and_md_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NSIDigitizerCSW" / "Services").mkdir(parents=True)
+            (root / "NSIDigitizerCSW" / "Services" / "CSWtoADSendProtoV2.cs").write_text(
+                "public class CSWtoADSendProtoV2 {}\n",
+                encoding="utf-8",
+            )
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "deploy.ps1").write_text("Write-Host 'ok'\n", encoding="utf-8")
+
+            (root / "MEMORY.md").write_text(
+                "# Memory\n"
+                "- Primary: `NSIDigitizerCSW/Services/CSWtoADSendProtoV2.cs:12-30`\n"
+                "- Symbol ref: `NSIDigitizerCSW/Services/CSWtoADSendProtoV2.cs:RunAsync`\n"
+                "- Windows path: `NSIDigitizerCSW\\Services\\CSWtoADSendProtoV2.cs`\n"
+                "- Subproject relative: `Services/CSWtoADSendProtoV2.cs#L1-L5`\n"
+                "- Dot-slash: `./scripts/deploy.ps1`\n"
+                "- Link: [Proto](NSIDigitizerCSW/Services/CSWtoADSendProtoV2.cs#L1)\n"
+                "- Stale ref: `Services/DeletedLegacyService.cs:40`\n"
+                "```bash\n"
+                "# Inside fenced code block, should not be flagged\n"
+                "echo `Services/NotCheckedInFence.cs`\n"
+                "```\n",
+                encoding="utf-8",
+            )
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertFalse(rep["ok"])
+            self.assertGreaterEqual(rep["checks"]["paths_checked"], 7)
+            missing = [f["detail"] for f in rep["findings"] if f["kind"] == "missing_path"]
+            self.assertEqual(len(missing), 1)
+            self.assertIn("Services/DeletedLegacyService.cs", missing[0])
+
+    def test_fb_map_skips_vendored_bundle_and_minified_js_assets(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            js_dir = root / "NSIDigitizerCSW" / "wwwroot" / "assets" / "js"
+            plugins_dir = root / "NSIDigitizerCSW" / "wwwroot" / "assets" / "plugins" / "chart"
+            svc_dir = root / "NSIDigitizerCSW" / "Services"
+            js_dir.mkdir(parents=True)
+            plugins_dir.mkdir(parents=True)
+            svc_dir.mkdir(parents=True)
+
+            (js_dir / "bootstrap.bundle.js").write_text("function BootstrapBundle() {}\n", encoding="utf-8")
+            (js_dir / "jquery.min.js").write_text("function jQueryMin() {}\n", encoding="utf-8")
+            (js_dir / "popper-2.11.8.js").write_text("function PopperVer() {}\n", encoding="utf-8")
+            (js_dir / "bootstrap.js").write_text("function BootstrapLib() {}\n", encoding="utf-8")
+            (plugins_dir / "chart-plugin.js").write_text("function ChartPlugin() {}\n", encoding="utf-8")
+            (js_dir / "app.js").write_text("function initDigitizerUi() { return true; }\n", encoding="utf-8")
+            (svc_dir / "Worker.cs").write_text("public class Worker { public void Run() {} }\n", encoding="utf-8")
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(root, map_path=map_path)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("bootstrap.bundle.js", out)
+            self.assertNotIn("jquery.min.js", out)
+            self.assertNotIn("popper-2.11.8.js", out)
+            self.assertNotIn("bootstrap.js", out)
+            self.assertNotIn("chart-plugin.js", out)
+            self.assertIn("NSIDigitizerCSW/wwwroot/assets/js/app.js", out)
+            self.assertIn("NSIDigitizerCSW/Services/Worker.cs", out)
+
 
 if __name__ == "__main__":
     unittest.main()
