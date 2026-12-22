@@ -1997,6 +1997,89 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                     omitted_line.index("wwwroot/js/"),
                 )
 
+    def test_cpp_parser_extern_c_attribute_and_struct_pointer_functions(self) -> None:
+        from frostbyte.symbol_reader import get_or_build_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) C header wrapped in extern "C" { ... } must NOT return (no symbols)
+            hdr = root / "msc_host.h"
+            hdr.write_text(
+                "#pragma once\n"
+                "#ifdef __cplusplus\n"
+                'extern "C" {\n'
+                "#endif\n"
+                "typedef struct {\n"
+                "    int dev_addr;\n"
+                "} msc_host_device_handle_t;\n"
+                "int msc_host_install(const msc_host_device_handle_t *cfg);\n"
+                "int msc_host_uninstall(void);\n"
+                "#ifdef __cplusplus\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            idx_h = get_or_build_index(hdr)
+            names_h = [s.name for s in idx_h.symbols]
+            self.assertIn("msc_host_device_handle_t", names_h)
+            self.assertIn("msc_host_install", names_h)
+            self.assertIn("msc_host_uninstall", names_h)
+
+            # 2) __attribute__((packed)) struct typedef & struct* return functions must NOT yield
+            # `__attribute__` or duplicate `wireguard_peer`
+            src = root / "wireguard.c"
+            src.write_text(
+                "typedef struct __attribute__((packed)) {\n"
+                "    unsigned short len;\n"
+                "} nsi_pkt_hdr_t;\n"
+                "struct wireguard_peer {\n"
+                "    int id;\n"
+                "};\n"
+                "struct wireguard_peer *peer_lookup_by_id(int id) {\n"
+                "    return 0;\n"
+                "}\n"
+                "struct wireguard_peer *peer_alloc(void) {\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            idx_c = get_or_build_index(src)
+            names_c = [s.name for s in idx_c.symbols]
+            self.assertNotIn("__attribute__", names_c)
+            self.assertIn("nsi_pkt_hdr_t", names_c)
+            self.assertEqual(names_c.count("wireguard_peer"), 1)
+            self.assertIn("peer_lookup_by_id", names_c)
+            self.assertIn("peer_alloc", names_c)
+
+    def test_fb_refs_code_only_option_and_code_vs_docs_header_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.c").write_text("void target_route(void) {}\nvoid init(void) { target_route(); }\n", encoding="utf-8")
+            (root / "memory.md").write_text("Notes: target_route is documented here.\nAgain target_route.\n", encoding="utf-8")
+            cfg = Config(data_dir=root / "data")
+            store = ContextStore(cfg.context_db_path)
+
+            # Default includes docs and annotates [code, docs] split in header
+            r_all = handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fb_refs", "arguments": {"symbol": "target_route", "root": str(root)}}},
+                cfg,
+                store=store,
+            )
+            txt_all = r_all["result"]["content"][0]["text"]
+            self.assertIn("[2 code, 2 docs]", txt_all)
+            self.assertIn("memory.md", txt_all)
+
+            # code_only=True excludes memory.md completely
+            r_code = handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fb_refs", "arguments": {"symbol": "target_route", "root": str(root), "code_only": True}}},
+                cfg,
+                store=store,
+            )
+            txt_code = r_code["result"]["content"][0]["text"]
+            self.assertIn("app.c", txt_code)
+            self.assertNotIn("memory.md", txt_code)
+            self.assertNotIn("docs]", txt_code)
+
 
 if __name__ == "__main__":
     unittest.main()

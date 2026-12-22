@@ -711,6 +711,66 @@ class CompositeToolsTests(unittest.TestCase):
             self.assertNotIn("generated\\auto.cs", out_rg)
             self.assertNotIn("noise.generated.cs", out_rg)
 
+    def test_batch_search_single_file_not_silently_capped_at_5_and_marks_truncated(self) -> None:
+        from unittest.mock import patch
+
+        web_c = self.root / "web_server.c"
+        routes = [
+            "/api/login",
+            "/api/status",
+            "/api/config",
+            "/api/license",
+            "/api/license/upload",
+            "/api/license/reboot",
+            "/api/tailscale",
+            "/ws",
+            "/*",
+        ]
+        web_c.write_text(
+            "\n".join(f'httpd_register_uri_handler(srv, "{r}");' for r in routes) + "\n",
+            encoding="utf-8",
+        )
+
+        # Default limit (20) must return ALL 9 hits in a single file (never silently capped at 5)
+        out_all = batch_search([{"pattern": "httpd_register_uri_handler", "path": "web_server.c"}], root=self.root)
+        for r in routes:
+            self.assertIn(r, out_all)
+        self.assertIn("(9 hits)", out_all)
+        self.assertNotIn("TRUNCATED:", out_all)
+
+        # Explicit limit=5 must clearly emit TRUNCATED warning in both rg and Python fallback
+        out_cap_rg = batch_search(
+            [{"pattern": "httpd_register_uri_handler", "path": "web_server.c"}],
+            root=self.root,
+            max_results_per_query=5,
+        )
+        self.assertIn("TRUNCATED: showing 5 of 5+ hits, limit=5", out_cap_rg)
+
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            out_cap_fb = batch_search(
+                [{"pattern": "httpd_register_uri_handler", "path": "web_server.c"}],
+                root=self.root,
+                max_results_per_query=5,
+            )
+        self.assertIn("TRUNCATED: showing 5 of 5+ hits, limit=5", out_cap_fb)
+
+    def test_batch_search_preserves_subfolder_prefix_relative_to_root(self) -> None:
+        from unittest.mock import patch
+
+        main_dir = self.root / "main"
+        main_dir.mkdir(parents=True, exist_ok=True)
+        (main_dir / "app_main.c").write_text("void app_main(void) { ESP_LOGI(\"ok\"); }\n", encoding="utf-8")
+        (main_dir / "CMakeLists.txt").write_text("# ESP_LOGI note\n", encoding="utf-8")
+
+        out_rg = batch_search([{"pattern": "ESP_LOGI", "path": "main"}], root=self.root)
+        self.assertIn("main/app_main.c:1:", out_rg)
+        self.assertIn("main/CMakeLists.txt:1:", out_rg)
+
+        with patch("frostbyte.composite_tools._search_with_rg", return_value=None):
+            out_fb = batch_search([{"pattern": "ESP_LOGI", "path": "main"}], root=self.root)
+        self.assertIn("main/app_main.c:1:", out_fb)
+        self.assertIn("main/CMakeLists.txt:1:", out_fb)
+
 
 if __name__ == "__main__":
     unittest.main()

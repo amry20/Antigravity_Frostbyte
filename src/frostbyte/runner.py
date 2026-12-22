@@ -49,11 +49,15 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
         ) or shutil.which("powershell.exe") or "powershell.exe"
         script = (
             "$global:LASTEXITCODE = 0\n"
+            "$global:__fb_ok = $true\n"
             "$ProgressPreference = 'SilentlyContinue'\n"
             "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            "& {\n"
             f"{cmd}\n"
+            "$global:__fb_ok = $?\n"
+            "} 6>&1\n"
             "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            "if (-not $?) { exit 1 }\n"
+            "if (-not $global:__fb_ok) { exit 1 }\n"
         )
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         return [ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded]

@@ -1985,6 +1985,42 @@ _CONSENSUS_SCHEMA: dict[str, Any] = {
 }
 
 
+_DOCS_ONLY_SUFFIXES = frozenset({
+    ".md",
+    ".markdown",
+    ".txt",
+    ".rst",
+    ".adoc",
+    ".org",
+})
+_DOCS_ONLY_BASENAMES = frozenset({
+    "readme",
+    "changelog",
+    "license",
+    "notice",
+    "authors",
+    ".gitignore",
+    ".cbmignore",
+    ".fbignore",
+    ".dockerignore",
+})
+
+
+def is_docs_only_files(files: list[Any] | None) -> bool:
+    """Return True when `files` is non-empty and every entry is a documentation/ignore file."""
+    cleaned = [str(f or "").strip() for f in (files or []) if str(f or "").strip()]
+    if not cleaned:
+        return False
+    for raw in cleaned:
+        p = Path(raw.replace("\\", "/"))
+        name_l = p.name.lower()
+        suf_l = p.suffix.lower()
+        if suf_l in _DOCS_ONLY_SUFFIXES or name_l in _DOCS_ONLY_BASENAMES:
+            continue
+        return False
+    return True
+
+
 def verify_consensus_with_helper(
     *,
     primary_goal: str = "",
@@ -3316,16 +3352,26 @@ def run_collab_job(job: dict[str, Any]) -> dict[str, Any]:
         elif verdict == "approved":
             test_info = cur_b_rev.get("last_test_summary") if isinstance(cur_b_rev.get("last_test_summary"), dict) else {}
             has_test_record = bool(test_info)
-            has_edits = bool(cur_b_rev.get("requires_post_review") or cur_b_rev.get("modified_files"))
+            mod_files_rev = cur_b_rev.get("modified_files") or []
+            has_edits = bool(cur_b_rev.get("requires_post_review") or mod_files_rev)
+            docs_only_rev = is_docs_only_files(mod_files_rev)
+            no_test_failure = test_info.get("exit_code") in (None, 0)
             if bool(cur_b_rev.get("executor_verified")) or (test_info.get("exit_code") == 0) or bool(test_info.get("verified")):
                 exec_ok = True
             elif not has_edits and not has_test_record:
+                exec_ok = True
+            elif docs_only_rev and no_test_failure:
                 exec_ok = True
             else:
                 exec_ok = False
             test_cmd = str(test_info.get("command") or "")
             test_sum = str(test_info.get("summary") or "")
-            test_desc = f"{test_cmd} ({test_sum})".strip() if (test_cmd or test_sum) else "none"
+            if test_cmd or test_sum:
+                test_desc = f"{test_cmd} ({test_sum})".strip()
+            elif docs_only_rev:
+                test_desc = "docs-only edit (no code tests required)"
+            else:
+                test_desc = "none"
             hlp_res = verify_consensus_with_helper(
                 primary_goal=str(cur_b_rev.get("primary_goal") or cur_b_rev.get("goal_summary") or ""),
                 diff_summary=prompt[:400],

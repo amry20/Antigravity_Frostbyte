@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 8
+_INDEX_PARSER_VERSION = 9
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -702,7 +702,13 @@ _CPP_TYPE_RE = re.compile(
     r"(?:alignas\s*\([^)]*\)\s*)?"
     r"([A-Za-z_][A-Za-z0-9_]*)\b"
 )
-_CPP_TYPEDEF_ANON_RE = re.compile(r"^\s*typedef\s+(struct|union|enum)\s*(?:\{|$)")
+_CPP_TYPEDEF_ANON_RE = re.compile(
+    r"^\s*typedef\s+(struct|union|enum)\s+"
+    r"(?:__attribute__\s*\(\([^)]*\)\)\s*)?"
+    r"(?:alignas\s*\([^)]*\)\s*)?"
+    r"(?:\{|$)"
+)
+_CPP_EXTERN_C_RE = re.compile(r'^\s*extern\s+"C"\s*\{')
 _CPP_DTOR_RE = re.compile(r"^\s*(?:virtual\s+|inline\s+)*~([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _CPP_FUNC_RE = re.compile(
     r"^\s*(?:template\s*<[^>]*>\s*)?"
@@ -739,6 +745,15 @@ def _extract_cpp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Symbol
             depth = max(0, depth + delta)
             continue
 
+        # Handle `extern "C" {` blocks transparently so top-level C header declarations
+        # inside `#ifdef __cplusplus extern "C" { #endif` remain at scope level.
+        if _CPP_EXTERN_C_RE.match(raw_line):
+            ext_end, ext_has_body = _find_cs_decl_end(lines, idx)
+            if ext_has_body:
+                scope_stack.append((scope_stack[-1][0] if scope_stack else "", depth + 1, ext_end, False))
+            depth = max(0, depth + delta)
+            continue
+
         # Only inspect declarations at top-level or directly inside an enclosing namespace/type body
         at_scope_level = (not scope_stack and depth == 0) or (
             bool(scope_stack) and depth == scope_stack[-1][1]
@@ -769,13 +784,28 @@ def _extract_cpp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Symbol
         else:
             m_anon = _CPP_TYPEDEF_ANON_RE.match(code)
             m_type = _CPP_TYPE_RE.match(code) if not m_anon else None
+            if m_type:
+                # Reject `__attribute__` / keywords captured via backtracking, and reject
+                # functions/vars returning `struct Foo *bar(...)` so they fall through to function parsing.
+                t_cand = m_type.group(2)
+                after_t = code[m_type.end() :]
+                before_brace = after_t.split("{", 1)[0]
+                if (
+                    t_cand in _CPP_NON_FUNC_NAMES
+                    or re.match(r"^\s*[\*&(]", after_t)
+                    or "(" in before_brace
+                ):
+                    m_type = None
             if m_anon:
                 end_line, has_body = _find_cs_decl_end(lines, idx)
                 if has_body:
-                    # Extract trailing typedef alias on the closing line: `} MyType;`
+                    # Extract trailing typedef alias on the closing line: `} [__attribute__((...))] MyType;`
                     tail_line = lines[end_line - 1] if 1 <= end_line <= len(lines) else ""
-                    m_alias = re.search(r"\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", tail_line)
-                    if m_alias:
+                    m_alias = re.search(
+                        r"\}\s*(?:__attribute__\s*\(\([^)]*\)\)\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*;",
+                        tail_line,
+                    )
+                    if m_alias and m_alias.group(1) not in _CPP_NON_FUNC_NAMES:
                         t_name = m_alias.group(1)
                         matched_kind = m_anon.group(1)
                         matched_name = t_name

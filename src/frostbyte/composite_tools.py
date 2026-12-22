@@ -929,7 +929,7 @@ def _search_with_rg(
         "never",
         "--no-require-git",
         "--max-count",
-        "5",
+        str(max(1, limit) + 1),
         "--max-columns",
         "500",
         "--max-columns-preview",
@@ -959,13 +959,20 @@ def _search_with_rg(
         err_line = next((ln for ln in err_lines if ln.startswith("error:")), err_lines[0])[:180]
         err_kind = "invalid regex" if is_regex else "search error"
         return [f"[{err_kind}: {err_line}]"]
-    base_root = search_root.parent if search_root.is_file() else search_root
-    sep_prefix = str(base_root) + os.sep
-    slash_prefix = str(base_root) + "/"
+    display_root = search_root.parent if search_root.is_file() else search_root
+    if base_root is not None:
+        try:
+            search_root.resolve().relative_to(base_root.resolve())
+            display_root = base_root.resolve()
+        except ValueError:
+            pass
+    sep_prefix = str(display_root) + os.sep
+    slash_prefix = str(display_root) + "/"
     line_cap = limit * (2 * ctx + 2) if ctx > 0 else limit
     hits: list[str] = []
     match_count = 0
     trailing_ctx = 0
+    truncated = False
     for line in (stdout or "").splitlines():
         try:
             rel_part = line
@@ -973,14 +980,21 @@ def _search_with_rg(
                 rel_part = rel_part[len(sep_prefix):]
             elif rel_part.startswith(slash_prefix):
                 rel_part = rel_part[len(slash_prefix):]
+            if "\\" in rel_part:
+                m_win = re.match(r"^([^:]+?)([:-]\d+[:-].*)$", rel_part)
+                if m_win:
+                    rel_part = m_win.group(1).replace("\\", "/") + m_win.group(2)
             clipped = _clip_search_line(rel_part, 320)
         except Exception:
             clipped = _clip_search_line(line, 320)
         if ctx > 0:
             is_match = clipped != "--" and bool(_RG_MATCH_LINE_RE.match(clipped))
             if match_count >= limit:
-                if is_match or clipped == "--" or trailing_ctx >= ctx:
+                if is_match:
+                    truncated = True
                     break
+                if clipped == "--" or trailing_ctx >= ctx:
+                    continue
                 trailing_ctx += 1
                 hits.append(clipped)
                 continue
@@ -989,12 +1003,16 @@ def _search_with_rg(
                 match_count += 1
                 trailing_ctx = 0
         else:
+            if match_count >= limit:
+                truncated = True
+                break
             hits.append(clipped)
             match_count += 1
-            if match_count >= limit:
-                break
-        if len(hits) >= line_cap:
+        if len(hits) >= line_cap and match_count >= limit:
+            truncated = True
             break
+    if truncated:
+        hits.append(f"[TRUNCATED: more than {limit} hits]")
     return hits
 
 
@@ -1038,8 +1056,19 @@ def _search_python_fallback(
     match_count = 0
     skipped_large = 0
     timed_out = False
+    display_root = search_root.parent if search_root.is_file() else search_root
+    if base_root is not None:
+        try:
+            search_root.resolve().relative_to(base_root.resolve())
+            display_root = base_root.resolve()
+        except ValueError:
+            pass
     if search_root.is_file():
-        files = [(search_root, search_root.name)]
+        try:
+            rel_single = str(search_root.resolve().relative_to(display_root)).replace("\\", "/")
+        except ValueError:
+            rel_single = search_root.name
+        files = [(search_root, rel_single)]
     else:
         ignore_root = _find_ignore_root(search_root, base_root=base_root)
         matcher = _IgnoreMatcher(ignore_root)
@@ -1062,7 +1091,11 @@ def _search_python_fallback(
                 fpath = cur_dir / fname
                 if matcher.is_ignored(fpath, is_dir=False):
                     continue
-                files.append((fpath, str(fpath.relative_to(search_root))))
+                try:
+                    rel_f = str(fpath.resolve().relative_to(display_root)).replace("\\", "/")
+                except ValueError:
+                    rel_f = str(fpath.relative_to(search_root)).replace("\\", "/")
+                files.append((fpath, rel_f))
     for fpath, rel in files:
         if time.monotonic() >= deadline:
             timed_out = True
@@ -1086,6 +1119,9 @@ def _search_python_fallback(
                         break
                     scan_line = raw_line[:4096] if len(raw_line) > 4096 else raw_line
                     if rx.search(scan_line):
+                        if match_count >= limit:
+                            hits.append(f"[TRUNCATED: more than {limit} hits]")
+                            return hits
                         if match_count > 0:
                             hits.append("--")
                         s = max(0, idx0 - ctx)
@@ -1094,8 +1130,6 @@ def _search_python_fallback(
                             sep = ":" if j == idx0 else "-"
                             hits.append(_clip_search_line(f"{rel}{sep}{j + 1}{sep}{all_lines[j]}", 320))
                         match_count += 1
-                        if match_count >= limit:
-                            return hits
             else:
                 with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
                     for lineno, line in enumerate(fh, start=1):
@@ -1104,10 +1138,11 @@ def _search_python_fallback(
                             break
                         scan_line = line[:4096] if len(line) > 4096 else line
                         if rx.search(scan_line):
+                            if match_count >= limit:
+                                hits.append(f"[TRUNCATED: more than {limit} hits]")
+                                return hits
                             hits.append(_clip_search_line(f"{rel}:{lineno}: {scan_line.strip()}", 320))
                             match_count += 1
-                            if match_count >= limit:
-                                return hits
             if timed_out:
                 break
         except OSError:
@@ -1183,7 +1218,7 @@ def batch_search(
     queries: list[dict[str, Any] | str],
     *,
     root: Path | None = None,
-    max_results_per_query: int = 12,
+    max_results_per_query: int = 20,
     context_lines: int = 0,
     strict_context: bool = False,
     max_bytes: int | None = None,
@@ -1193,7 +1228,7 @@ def batch_search(
     if not queries:
         return "[frostbyte: no search queries provided]"
 
-    max_results_per_query = max(1, min(50, int(max_results_per_query or 12)))
+    max_results_per_query = max(1, min(100, int(max_results_per_query or 20)))
     ctx = max(0, min(12, int(context_lines or 0)))
     if max_bytes is None:
         base_cap = _env_max_bytes(8000)
@@ -1260,17 +1295,19 @@ def batch_search(
             )
 
         if hits:
-            match_count = _count_search_matches(hits, ctx)
+            hit_truncated = any(h.startswith("[TRUNCATED:") for h in hits)
+            clean_hits = [h for h in hits if not h.startswith("[TRUNCATED:")]
+            match_count = _count_search_matches(clean_hits, ctx)
             if match_count == 0:
-                section_specs.append((f"## `{pattern}` (0 hits)", hits))
-            elif match_count >= max_results_per_query:
+                section_specs.append((f"## `{pattern}` (0 hits)", clean_hits))
+            elif hit_truncated or match_count >= max_results_per_query:
                 hdr = (
-                    f"## `{pattern}` ({match_count}+ hits, capped at {max_results_per_query} "
-                    "— ringkasan; baca baris asli sebelum edit atau klaim pasti)"
+                    f"## `{pattern}` (TRUNCATED: showing {match_count} of {match_count}+ hits, "
+                    f"limit={max_results_per_query} — pass max_results_per_query or read file directly before claiming completeness)"
                 )
-                section_specs.append((hdr, hits))
+                section_specs.append((hdr, clean_hits))
             else:
-                section_specs.append((f"## `{pattern}` ({match_count} hits)", hits))
+                section_specs.append((f"## `{pattern}` ({match_count} hits)", clean_hits))
         else:
             section_specs.append((f"## `{pattern}` (0 hits)", []))
 

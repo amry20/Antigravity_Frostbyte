@@ -1751,7 +1751,7 @@ _HEAVY_GIT_LOG_FLAG_RE = re.compile(
 )
 
 _SHALLOW_LS_CMD_RE = re.compile(
-    r"^\s*(?:Get-ChildItem|gci|ls|dir)\b",
+    r"^\s*(?:Get-ChildItem|gci|Get-Item|gi|ls|dir)\b",
     re.IGNORECASE,
 )
 _RECURSIVE_LS_FLAG_RE = re.compile(
@@ -2625,42 +2625,57 @@ def process_hook_payload(
                             "reason": f"{reason_prefix} {hint}",
                         }
                 elif slice_start is not None and slice_end is not None:
-                    bounded_byte_cap = cfg.guard_read_max_bytes * 2
-                    byte_size = _file_byte_size(file_path)
-                    if byte_size is not None and byte_size > bounded_byte_cap:
-                        slice_bytes = _slice_byte_size_up_to(file_path, slice_start, slice_end, bounded_byte_cap)
-                        if slice_bytes is not None and slice_bytes > bounded_byte_cap:
-                            if (
-                                _effective_auto_slice_read(cfg)
-                                and not is_mcp
-                                and tool_name in {"read_file", "view_file"}
-                                and suffix not in _DATA_LOG_SUFFIXES
-                            ):
-                                fitted_end = _fit_slice_end_to_bytes(
-                                    file_path, slice_start, slice_end, bounded_byte_cap
-                                )
-                                if fitted_end is not None:
-                                    overwrite_args = {"StartLine": slice_start, "EndLine": fitted_end}
-                                    eff_args = {**args, **overwrite_args}
-                                    dedup_decision = _check_and_record_session_read(
-                                        cfg,
-                                        sid=sid,
-                                        tool_name=tool_name,
-                                        abs_path=abs_path,
-                                        args=eff_args,
-                                        step_idx=step_idx,
+                    byte_offset = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
+                    has_byte_offset = (
+                        isinstance(byte_offset, int)
+                        and not isinstance(byte_offset, bool)
+                        and byte_offset >= 0
+                    )
+                    if not has_byte_offset:
+                        base_bounded_cap = cfg.guard_read_max_bytes * 2
+                        req_lines = slice_end - slice_start + 1
+                        # For small explicit line ranges under default config (>=16 KB),
+                        # align with native read_file's 45 KB (46080 B) cap so short tool-output
+                        # or JSON slices aren't blocked at 32 KB.
+                        bounded_byte_cap = (
+                            max(base_bounded_cap, 46080)
+                            if (cfg.guard_read_max_bytes >= 16384 and req_lines <= 40)
+                            else base_bounded_cap
+                        )
+                        byte_size = _file_byte_size(file_path)
+                        if byte_size is not None and byte_size > bounded_byte_cap:
+                            slice_bytes = _slice_byte_size_up_to(file_path, slice_start, slice_end, bounded_byte_cap)
+                            if slice_bytes is not None and slice_bytes > bounded_byte_cap:
+                                if (
+                                    _effective_auto_slice_read(cfg)
+                                    and not is_mcp
+                                    and tool_name in {"read_file", "view_file"}
+                                ):
+                                    fitted_end = _fit_slice_end_to_bytes(
+                                        file_path, slice_start, slice_end, bounded_byte_cap
                                     )
-                                    if dedup_decision is not None:
-                                        return dedup_decision
-                                    _reset_discovery_streak(cfg, sid)
-                                    return {
-                                        "decision": "allow",
-                                        "overwrite": overwrite_args,
-                                    }
-                            return {
-                                "decision": "deny",
-                                "reason": f"Requested line range exceeds {bounded_byte_cap} bytes. {hint}",
-                            }
+                                    if fitted_end is not None:
+                                        overwrite_args = {"StartLine": slice_start, "EndLine": fitted_end}
+                                        eff_args = {**args, **overwrite_args}
+                                        dedup_decision = _check_and_record_session_read(
+                                            cfg,
+                                            sid=sid,
+                                            tool_name=tool_name,
+                                            abs_path=abs_path,
+                                            args=eff_args,
+                                            step_idx=step_idx,
+                                        )
+                                        if dedup_decision is not None:
+                                            return dedup_decision
+                                        _reset_discovery_streak(cfg, sid)
+                                        return {
+                                            "decision": "allow",
+                                            "overwrite": overwrite_args,
+                                        }
+                                return {
+                                    "decision": "deny",
+                                    "reason": f"Requested line range exceeds {bounded_byte_cap} bytes. {hint}",
+                                }
         dedup_decision = _check_and_record_session_read(
             cfg,
             sid=sid,
@@ -4503,9 +4518,19 @@ def handle_post_invocation(
                             mdir_env = (os.environ.get("FROSTBYTE_MITM_DIR") or "").strip()
                             mdir_fg: Path | None = Path(mdir_env) if mdir_env else (None if os.environ.get("PYTEST_CURRENT_TEST") else resolve_mitm_dir())
                             t_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
-                            exec_ok = bool(board.get("executor_verified")) or (t_info.get("exit_code") == 0) or bool(t_info.get("verified"))
-                            t_desc = f"{t_info.get('command') or ''} ({t_info.get('summary') or ''})".strip() or "none"
-                            mod_f = ", ".join(str(x) for x in (board.get("modified_files") or [])[-6:]) or "(none)"
+                            mod_files_list = board.get("modified_files") or []
+                            docs_only_edit = smart_router.is_docs_only_files(mod_files_list)
+                            no_test_failure = t_info.get("exit_code") in (None, 0)
+                            exec_ok = (
+                                bool(board.get("executor_verified"))
+                                or (t_info.get("exit_code") == 0)
+                                or bool(t_info.get("verified"))
+                                or (docs_only_edit and no_test_failure)
+                            )
+                            t_desc = f"{t_info.get('command') or ''} ({t_info.get('summary') or ''})".strip()
+                            if not t_desc:
+                                t_desc = "docs-only edit (no code tests required)" if docs_only_edit else "none"
+                            mod_f = ", ".join(str(x) for x in mod_files_list[-6:]) or "(none)"
                             hlp_fg = smart_router.verify_consensus_with_helper(
                                 primary_goal=str(board.get("primary_goal") or board.get("goal_summary") or ""),
                                 diff_summary=f"Modified: {mod_f} | Response: {text[:240]}",

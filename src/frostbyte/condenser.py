@@ -498,10 +498,19 @@ def strip_clixml(text: str) -> str:
                 xml_part = line[: idx + len("</Objs>")]
                 trailing_plain = line[idx + len("</Objs>") :]
                 in_clixml = False
+            # Drop serialized InformationRecord / ProgressRecord XML objects
+            # (PowerShell 5.1 emits these on stderr alongside stdout Write-Host,
+            # and partial lines would otherwise leak System.Management.Automation.*).
+            xml_clean = re.sub(
+                r'<Obj\s+S="(?:information|progress)"[^>]*>.*?</Obj>',
+                "",
+                xml_part,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
             # Extract text from error/warning/info/output strings <S S="Error">...</S>
             error_matches = re.findall(
                 r'<S\s+S="(?:Error|Warning|Information|Output|Verbose)">([^<]*)</S>',
-                xml_part,
+                xml_clean,
                 re.IGNORECASE,
             )
             if error_matches:
@@ -513,13 +522,30 @@ def strip_clixml(text: str) -> str:
                 if trailing_plain.strip():
                     lines.append(trailing_plain.strip())
                 continue
-            # If line is purely XML tags or progress records, discard
-            if xml_part.strip().startswith("<") and xml_part.strip().endswith(">"):
+            # If line is purely XML tags, progress/information records, or CLIXML metadata fragments, discard
+            if (
+                not xml_clean.strip()
+                or (xml_clean.strip().startswith("<") and xml_clean.strip().endswith(">"))
+                or any(
+                    tok in xml_clean
+                    for tok in (
+                        "<TNRef",
+                        "<TN ",
+                        "System.Management.Automation.",
+                        "<Obj ",
+                        "</Obj>",
+                        "<Props>",
+                        "</Props>",
+                        "<Objs ",
+                        "</Objs>",
+                    )
+                )
+            ):
                 if trailing_plain.strip():
                     lines.append(trailing_plain.strip())
                 continue
             # Strip residual tags if any mixed content
-            cleaned = _CLIXML_TAG_RE.sub("", xml_part).strip()
+            cleaned = _CLIXML_TAG_RE.sub("", xml_clean).strip()
             if cleaned:
                 decoded = html.unescape(_CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, cleaned))
                 lines.append(decoded)

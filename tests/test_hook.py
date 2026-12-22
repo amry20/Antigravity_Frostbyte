@@ -1091,6 +1091,8 @@ class TestHookContract(unittest.TestCase):
             "git status -sb",
             "git log -n 15 --oneline",
             "Get-ChildItem",
+            "Get-Item build,build_waveshare",
+            "gi src",
             "git status; git log -n 15; Get-ChildItem",
             "python --version",
         ]:
@@ -1115,6 +1117,62 @@ class TestHookContract(unittest.TestCase):
             }
             res_heavy = process_hook_payload(heavy_payload, runner_prefix="frostbyte")
             self.assertIn("overwrite", res_heavy, f"Expected wrap for heavy cmd: {heavy_cmd}")
+
+    def test_read_guard_allows_small_bounded_slice_up_to_45kb_and_byte_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            default_cfg = Config(data_dir=Path(tmp) / "data")
+            # 34 lines, lines 21-34 total ~38 KB (>32 KB, <=45 KB native read_file cap)
+            out_json = Path(tmp) / "coverage.json"
+            lines = [f'{{"idx": {i}, "pad": "' + ("x" * 2700) + '"}' for i in range(34)]
+            out_json.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res_small = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "read_file",
+                        "args": {"Path": str(out_json), "StartLine": 21, "EndLine": 34},
+                    },
+                },
+                config=default_cfg,
+            )
+            self.assertEqual(res_small, {"decision": "allow"})
+
+            # Explicit ByteOffset pagination on a huge single-line file must be allowed
+            huge_line = Path(tmp) / "huge_line.txt"
+            huge_line.write_text("a" * 80_000 + "\n", encoding="utf-8")
+            res_bo = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "read_file",
+                        "args": {"Path": str(huge_line), "StartLine": 1, "EndLine": 1, "ByteOffset": 0},
+                    },
+                },
+                config=default_cfg,
+            )
+            self.assertEqual(res_bo, {"decision": "allow"})
+
+    def test_docs_only_files_helper_and_runner_ps51_clean_write_host(self) -> None:
+        import os
+        from frostbyte.runner import execute_raw_command
+        from frostbyte.smart_router import is_docs_only_files
+
+        self.assertTrue(is_docs_only_files(["MEMORY.md"]))
+        self.assertTrue(is_docs_only_files(["docs/guide.md", ".cbmignore", "README"]))
+        self.assertFalse(is_docs_only_files([]))
+        self.assertFalse(is_docs_only_files(["MEMORY.md", "src/main.c"]))
+
+        if os.name == "nt":
+            rc_ok, out_ok = execute_raw_command('Write-Host "PS_INFO_OK"; Write-Output "PS_OUT_OK"')
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("PS_INFO_OK", out_ok)
+            self.assertIn("PS_OUT_OK", out_ok)
+            self.assertNotIn("InformationRecord", out_ok)
+            self.assertNotIn("TNRef", out_ok)
+
+            rc_err, _ = execute_raw_command('Write-Host "BEFORE_ERR"; Get-Item __definitely_missing_fb_path__')
+            self.assertNotEqual(rc_err, 0)
 
 
 if __name__ == "__main__":

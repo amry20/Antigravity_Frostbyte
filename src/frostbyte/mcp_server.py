@@ -167,7 +167,7 @@ _TOOLS = [
                     "items": {"type": ["string", "object"]},
                     "description": "List of patterns or {pattern, path?, regex?} objects",
                 },
-                "max_results_per_query": {"type": "integer"},
+                "max_results_per_query": {"type": "integer", "default": 20, "description": "Max matches per query (default 20, max 100)"},
                 "context_lines": {"type": "integer", "description": "Optional ±N context lines around each match (0..12)"},
                 "strict_context": {"type": "boolean", "default": False, "description": "Keep full ±context_lines without auto-trimming (omits trailing hit groups instead)"},
                 "max_bytes": {"type": "integer"},
@@ -234,6 +234,7 @@ _TOOLS = [
             "properties": {
                 "symbol": {"type": "string", "description": "Symbol name or qualname (e.g. Class.Method)"},
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "code_only": {"type": "boolean", "default": False, "description": "Exclude markdown/doc files from references"},
                 "limit": {"type": "integer", "default": 20},
                 "max_bytes": {"type": "integer", "default": 4096},
             },
@@ -624,7 +625,7 @@ def handle_mcp_request(
                 default_search_bytes = 8800 if ctx_lines > 0 else 8000
                 text = batch_search(
                     list(raw_qs or []),
-                    max_results_per_query=_opt_int(args, "max_results_per_query", 12, minimum=1, maximum=50),
+                    max_results_per_query=_opt_int(args, "max_results_per_query", 20, minimum=1, maximum=100),
                     context_lines=ctx_lines,
                     strict_context=bool(args.get("strict_context", False)),
                     max_bytes=_opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=8800),
@@ -666,7 +667,8 @@ def handle_mcp_request(
                     limit=_opt_int(args, "limit", 20, minimum=1, maximum=100),
                     max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
                     index_dir=cfg.symbol_index_dir,
-                    truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
+                    code_only=bool(args.get("code_only", False)),
+                    truncation_hint="use fb_refs(symbol=..., limit=..., code_only=true) for full list",
                 )
                 result = _tool_text(ref_out)
             elif name == "fb_map":

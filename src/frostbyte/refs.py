@@ -575,10 +575,13 @@ def find_references(
 
     shown_count = len(shown_lines)
     omitted = len(hits) - shown_count
+    doc_hits_total = sum(1 for h in hits if Path(h.rel_path).suffix.lower() in _DOC_EXTS)
+    code_hits_total = len(hits) - doc_hits_total
+    split_note = f" [{code_hits_total} code, {doc_hits_total} docs]" if doc_hits_total > 0 else ""
     est_saved = max(0, (matched_bytes - (running + len(header_probe.encode("utf-8")))) // 4)
     header = (
         f"[frostbyte refs: {query} in {root.name or str(root)} "
-        f"({shown_count}/{len(hits)} matches across {matched_files} files, ~{est_saved} tokens saved)]"
+        f"({shown_count}/{len(hits)} matches{split_note} across {matched_files} files, ~{est_saved} tokens saved)]"
     )
     parts = [header, *shown_lines]
     if omitted > 0:

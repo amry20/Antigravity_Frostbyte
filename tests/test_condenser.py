@@ -220,6 +220,27 @@ class TestCondenser(unittest.TestCase):
         self.assertIn("Error: failed to load native module", res.text)
         self.assertNotIn("pkg-25/index.js", res.text)
 
+    def test_strip_clixml_drops_information_record_and_tnref_metadata(self) -> None:
+        from frostbyte.condenser import strip_clixml
+
+        raw = (
+            "#< CLIXML\n"
+            "HELLO_INFO\n"
+            '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<Obj S="information" RefId="0"><TN RefId="0">'
+            "<T>System.Management.Automation.InformationRecord</T><T>System.Object</T></TN>"
+            "<ToString>HELLO_INFO</ToString></Obj>"
+            '<Obj S="information" RefId="1"><TNRef RefId="0" /><ToString>SECOND</ToString></Obj>'
+            "</Objs>\n"
+            "CLEAN_TAIL\n"
+        )
+        cleaned = strip_clixml(raw)
+        self.assertIn("HELLO_INFO", cleaned)
+        self.assertIn("CLEAN_TAIL", cleaned)
+        self.assertNotIn("InformationRecord", cleaned)
+        self.assertNotIn("TNRef", cleaned)
+        self.assertNotIn("<Objs", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()
