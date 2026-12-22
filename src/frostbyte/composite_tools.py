@@ -168,13 +168,14 @@ def read_slices(
                     signatures_only=signatures_only,
                 )
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
-            elif want_outline:
+            elif want_outline or signatures_only:
                 code, out_out, _, _, _ = format_outline(
                     path,
                     max_bytes=max(512, max_bytes - used_bytes),
                     signatures_only=signatures_only,
                 )
-                block = f"### {raw_path} (outline)\n{out_out}\n" if code == 0 else f"### {raw_path} (outline)\n[error: {out_out}]\n"
+                label = "signatures" if signatures_only and not want_outline else "outline"
+                block = f"### {raw_path} ({label})\n{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
                 try:
                     file_size = path.stat().st_size

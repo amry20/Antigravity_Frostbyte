@@ -940,7 +940,22 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
         e = item.get("end_line") if item.get("end_line") is not None else item.get("EndLine")
         s_str = str(s) if isinstance(s, int) and not isinstance(s, bool) else ""
         e_str = str(e) if isinstance(e, int) and not isinstance(e, bool) else ""
-        ranges.append(f"{s_str}:{e_str}")
+        sym = str(item.get("symbol") or "").strip()
+        want_outline = bool(item.get("outline", False))
+        sigs_only = bool(item.get("signatures_only", False))
+        mode_parts: list[str] = []
+        if sym:
+            mode_parts.append(f"sym={sym}")
+        if want_outline:
+            mode_parts.append("outline=1")
+        if sigs_only:
+            mode_parts.append("sigs=1")
+        if mode_parts:
+            mode_tag = ";".join(mode_parts)
+            rng_tok = f"{s_str}:{e_str}|{mode_tag}" if (s_str or e_str) else mode_tag
+        else:
+            rng_tok = f"{s_str}:{e_str}"
+        ranges.append(rng_tok)
     if len(paths) != 1:
         return "", ""
     return first_raw, ",".join(ranges)

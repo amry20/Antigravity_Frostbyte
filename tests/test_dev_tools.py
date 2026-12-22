@@ -300,6 +300,178 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertFalse(r_drift["result"].get("isError", False))
             self.assertIn("fb_doc_drift", r_drift["result"]["content"][0]["text"])
 
+    def test_fb_read_slices_dedup_key_distinguishes_outline_symbol_and_signatures_only(self) -> None:
+        from frostbyte.tail_condenser import _extract_single_slice_request, _plan_dedup_targets
+
+        p = "NSIDigitizerCSW/Sensor.cs"
+        _, r_outline = _extract_single_slice_request({"requests": [{"path": p, "outline": True}]})
+        _, r_symbol = _extract_single_slice_request({"requests": [{"path": p, "symbol": "Sensor.Connect"}]})
+        _, r_sigs = _extract_single_slice_request({"requests": [{"path": p, "signatures_only": True}]})
+        _, r_sym_sigs = _extract_single_slice_request({"requests": [{"path": p, "symbol": "Sensor", "signatures_only": True}]})
+        _, r_lines = _extract_single_slice_request({"requests": [{"path": p, "start_line": 1, "end_line": 40}]})
+
+        keys = {r_outline, r_symbol, r_sigs, r_sym_sigs, r_lines}
+        self.assertEqual(len(keys), 5)
+        self.assertNotIn(":", {r_outline, r_symbol, r_sigs, r_sym_sigs})
+
+        # End-to-end dedup planner: outline -> symbol -> signatures_only on same file must NOT dedup
+        big_body = "x" * 700
+        messages = [
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "fb_read_slices", "args": {"requests": [{"path": p, "outline": True}]}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "fb_read_slices", "response": {"output": "OUTLINE " + big_body}}}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c2", "name": "fb_read_slices", "args": {"requests": [{"path": p, "symbol": "Sensor.Connect"}]}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c2", "name": "fb_read_slices", "response": {"output": "SYMBOL " + big_body}}}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c3", "name": "fb_read_slices", "args": {"requests": [{"path": p, "signatures_only": True}]}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c3", "name": "fb_read_slices", "response": {"output": "SIGS " + big_body}}}]},
+        ]
+        resp_targets, _ = _plan_dedup_targets(messages)
+        self.assertEqual(resp_targets, {})
+
+    def test_fb_read_slices_signatures_only_csharp_extracts_signatures_without_bodies(self) -> None:
+        from frostbyte.composite_tools import read_slices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cs_file = root / "Sensor.cs"
+            cs_file.write_text(
+                "namespace NSIDigitizerCSW;\n\n"
+                "public class Sensor\n"
+                "{\n"
+                "    public int ReadSample(int ch)\n"
+                "    {\n"
+                "        var secretBodyToken = ch * 42;\n"
+                "        return secretBodyToken;\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            out = read_slices([{"path": str(cs_file), "signatures_only": True}], root=root)
+            self.assertIn("kind|qualname|lines|sig", out)
+            self.assertIn("Sensor.ReadSample", out)
+            self.assertIn("public int ReadSample(int ch)", out)
+            self.assertNotIn("secretBodyToken", out)
+
+    def test_fb_diagnose_dotnet_prioritizes_errors_over_msb3106_warnings_and_slices_csproj_relpaths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "NSIDigitizerCSW"
+            proj_dir.mkdir()
+            cs_file = proj_dir / "MainForm.cs"
+            cs_file.write_text(
+                "\n".join(
+                    [
+                        "namespace NSIDigitizerCSW;",
+                        "public class MainForm {",
+                        "    public void A() { int x = ; }",
+                        "    public void B() { var y = Unknown1; }",
+                        "    public void C() { var z = Unknown2; }",
+                        "    public void D() { var w = Unknown3; }",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            csproj = proj_dir / "NSIDigitizerCSW.csproj"
+            csproj.write_text("<Project></Project>", encoding="utf-8")
+
+            warn_lines = [
+                f"C:\\Program Files\\dotnet\\sdk\\Microsoft.Common.CurrentVersion.targets(2401,5): warning MSB3106: Assembly strong name noise #{i} " + ("detail " * 25) + f" [{csproj}]"
+                for i in range(18)
+            ]
+            err_lines = [
+                f"  MainForm.cs(3,31,3,32): error CS1525: Invalid expression term ';' [{csproj}]",
+                f"  MainForm.cs(4,31): error CS0103: The name 'Unknown1' does not exist [{csproj}]",
+                f"  1>MainForm.cs(5,31): error CS0103: The name 'Unknown2' does not exist [{csproj}]",
+                f"  MainForm.cs(6,31): error CS0103: The name 'Unknown3' does not exist [{csproj}]",
+            ]
+            fake_log = "\n".join(
+                [
+                    "MSBuild version 17.10.0+104a2037c for .NET",
+                    "  Determining projects to restore...",
+                    *warn_lines,
+                    *err_lines,
+                    "Build FAILED.",
+                    "    18 Warning(s)",
+                    "    4 Error(s)",
+                ]
+            )
+            # 1. Condenser must preserve all 4 errors under tight budget despite 18 verbose MSB3106 warnings
+            cond = condense(fake_log, max_bytes=2000)
+            self.assertIn("CS1525", cond.text)
+            self.assertIn("Unknown1", cond.text)
+            self.assertIn("Unknown2", cond.text)
+            self.assertIn("Unknown3", cond.text)
+            self.assertIn("Build FAILED.", cond.text)
+
+            # 2. diagnose_command must auto-slice all 4 error locations resolved via [csproj]
+            script = root / "emit_build.py"
+            log_path = root / "build.log"
+            log_path.write_text(fake_log, encoding="utf-8")
+            script.write_text(
+                "import pathlib, sys\n"
+                f"sys.stdout.write(pathlib.Path({str(log_path)!r}).read_text(encoding='utf-8'))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            diag = diagnose_command(f'"{sys.executable}" "{script}"', cwd=str(root), context_lines=1)
+            self.assertIn("CS1525", diag)
+            self.assertIn("Unknown3", diag)
+            self.assertIn("Auto-Sliced Error Context (4 location(s)", diag)
+            self.assertIn(">>> 3:     public void A()", diag)
+            self.assertIn(">>> 6:     public void D()", diag)
+
+    def test_fb_doc_drift_scans_nested_markdown_docs_and_skips_backup_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NSIDigitizerCSW").mkdir()
+            (root / "docs").mkdir()
+            (root / "Documentation" / "Backup").mkdir(parents=True)
+            (root / "README.md").write_text("# Root\nOverview only.\n", encoding="utf-8")
+            (root / "docs" / "guide.md").write_text("# Guide\nSee `NSIDigitizerCSW/MissingForm.cs`.\n", encoding="utf-8")
+            (root / "Documentation" / "design.md").write_text("# Design\nStatus: 10 passed.\n", encoding="utf-8")
+            (root / "MEMORY.md").write_text("# Memory\nStatus: 500 passed.\n", encoding="utf-8")
+            # Backup archive doc must be ignored
+            (root / "Documentation" / "Backup" / "old.md").write_text("See `NSIDigitizerCSW/Ancient.cs`.\n", encoding="utf-8")
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertIn("README.md", rep["docs_checked"])
+            self.assertIn("docs/guide.md", rep["docs_checked"])
+            self.assertIn("Documentation/design.md", rep["docs_checked"])
+            self.assertNotIn("Documentation/Backup/old.md", rep["docs_checked"])
+            self.assertGreaterEqual(len(rep["docs_checked"]), 4)
+            locs = [f["location"] for f in rep["findings"]]
+            self.assertTrue(any("docs/guide.md" in loc for loc in locs))
+            self.assertTrue(any("Documentation/design.md" in loc for loc in locs))
+
+    def test_fb_map_skips_backup_archives_respects_ignore_and_ranks_active_code_first(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "Documentation" / "Backup").mkdir(parents=True)
+            (root / "NSIDigitizerCSW").mkdir(parents=True)
+            (root / "obj" / "Debug").mkdir(parents=True)
+            (root / "ignored_dir").mkdir(parents=True)
+            (root / ".cbmignore").write_text("ignored_dir/\n", encoding="utf-8")
+
+            (root / "Documentation" / "Backup" / "Old.cs").write_text("public class OldBackup {}\n", encoding="utf-8")
+            (root / "Documentation" / "Guide.md").write_text("# Guide\nDetails\n", encoding="utf-8")
+            (root / "obj" / "Debug" / "Generated.cs").write_text("public class Generated {}\n", encoding="utf-8")
+            (root / "ignored_dir" / "Skip.cs").write_text("public class Skipped {}\n", encoding="utf-8")
+            (root / "NSIDigitizerCSW" / "MainForm.cs").write_text("public class MainForm { public void Run() {} }\n", encoding="utf-8")
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(root, map_path=map_path)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("OldBackup", out)
+            self.assertNotIn("Generated", out)
+            self.assertNotIn("Skipped", out)
+            self.assertIn("NSIDigitizerCSW/MainForm.cs", out)
+            self.assertIn("Documentation/Guide.md", out)
+            # Active code must appear before documentation
+            self.assertLess(out.index("NSIDigitizerCSW/MainForm.cs"), out.index("Documentation/Guide.md"))
+
 
 if __name__ == "__main__":
     unittest.main()

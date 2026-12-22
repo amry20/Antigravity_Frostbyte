@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .batch_tools import unwrap_windows_shell_wrapper
-from .composite_tools import cap_utf8_bytes
+from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root, cap_utf8_bytes
 from .condenser import condense, strip_ansi
 from .context_store import ContextStore
 from .refs import find_references
@@ -18,8 +18,11 @@ from .symbol_reader import get_or_build_index
 
 # Error location extractors ordered from most specific to general
 _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # MSBuild / dotnet: path\File.cs(123,45): error CS1002: ; expected
-    re.compile(r"^\s*([A-Za-z]:[^(\r\n]+|[^(\s\r\n][^\r\n(]*?)\((\d+)(?:,\d+)?\)\s*:\s*((?:fatal\s+)?error\b.*)$", re.IGNORECASE),
+    # MSBuild / dotnet: [1>]path\File.cs(123,45[,123,50]): error CS1002: ; expected [Proj.csproj]
+    re.compile(
+        r"^\s*(?:\d+>)?([A-Za-z]:[^(\r\n]+|[^(\s\r\n][^\r\n(]*?)\((\d+)(?:,\d+){0,3}\)\s*:\s*((?:fatal\s+)?error\b.*)$",
+        re.IGNORECASE,
+    ),
     # .NET stack trace: at Foo.Bar() in C:\path\File.cs:line 123
     re.compile(r"\bin\s+([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+\.(?:cs|fs|vb)):line\s+(\d+)\b", re.IGNORECASE),
     # Python traceback: File "path/to/file.py", line 123, in func
@@ -28,6 +31,10 @@ _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^\s*([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.(?:py|cs|c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|rs|go|java)):(\d+)(?::\d+)?\s*:\s*(.*)$"
     ),
+)
+_MSBUILD_PROJ_TRAILER_RE = re.compile(
+    r"\[([^\[\]]+\.(?:csproj|vbproj|fsproj|vcxproj|props|targets))\]\s*$",
+    re.IGNORECASE,
 )
 
 _SKIP_EXTERNAL_LOC_RE = re.compile(
@@ -55,16 +62,24 @@ _DOC_BACKTICK_PATH_RE = re.compile(
 _CSPROJ_TFM_RE = re.compile(r"<TargetFrameworks?>([^<]+)</TargetFrameworks?>", re.IGNORECASE)
 
 
-def _resolve_error_path(raw_path: str, base_dir: Path) -> Path | None:
+def _resolve_error_path(
+    raw_path: str,
+    base_dir: Path,
+    extra_base_dirs: list[Path] | None = None,
+) -> Path | None:
     cleaned = raw_path.strip().strip('"').strip("'")
     if not cleaned:
         return None
     p = Path(cleaned)
     if p.is_absolute():
         return p if p.is_file() else None
-    cand = (base_dir / p).resolve()
-    if cand.is_file():
-        return cand
+    for root_cand in (base_dir, *(extra_base_dirs or ())):
+        try:
+            cand = (root_cand / p).resolve()
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -111,7 +126,15 @@ def _extract_error_locations(
                         break
             if _SKIP_EXTERNAL_LOC_RE.search(raw_p):
                 break
-            resolved = _resolve_error_path(raw_p, base_dir)
+            extra_bases: list[Path] = []
+            m_proj = _MSBUILD_PROJ_TRAILER_RE.search(ln)
+            if m_proj:
+                proj_p = Path(m_proj.group(1).strip())
+                if not proj_p.is_absolute():
+                    proj_p = (base_dir / proj_p).resolve()
+                if proj_p.parent.is_dir():
+                    extra_bases.append(proj_p.parent)
+            resolved = _resolve_error_path(raw_p, base_dir, extra_base_dirs=extra_bases)
             if resolved is None:
                 break
             key = (str(resolved).lower(), lineno)
@@ -418,22 +441,133 @@ def _detect_repo_net_versions(root: Path) -> list[int]:
     return sorted(versions, reverse=True)
 
 
-def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000) -> dict[str, Any]:
-    """Deterministically detect stale/contradictory claims across README/Architecture/MEMORY docs."""
+_DOC_SKIP_DIRS_LOWER = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "bin",
+    "obj",
+    "packages",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    "third_party",
+    "bower_components",
+    ".backup",
+    "backup",
+    "backups",
+    "_backup",
+    "old_backups",
+    "archive",
+    "archives",
+    "_archive",
+    "legacy",
+    "old",
+    ".frostbyte",
+    ".gemini",
+    ".vs",
+    ".idea",
+    "reports",
+})
+
+_CANONICAL_ROOT_DOCS = (
+    "README.md",
+    "Architecture.md",
+    "MEMORY.md",
+    "GLOSSARY.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+)
+
+
+def _discover_repo_docs(root_path: Path, *, max_docs: int = 60) -> dict[str, list[str]]:
+    """Discover active markdown docs across root and subdirectories (respecting ignore rules)."""
+    ignore_root = _find_ignore_root(root_path)
+    matcher = _IgnoreMatcher(ignore_root)
+    for anc in _ancestor_chain(ignore_root, root_path):
+        matcher.load_dir(anc)
+
+    candidates: list[tuple[int, str, Path]] = []
+    seen_rel: set[str] = set()
+    canonical_order = {name.lower(): idx for idx, name in enumerate(_CANONICAL_ROOT_DOCS)}
+
+    for dirpath, dirnames, filenames in os.walk(root_path):
+        cur_dir = Path(dirpath)
+        matcher.load_dir(cur_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dl = d.lower()
+            if dl in _DOC_SKIP_DIRS_LOWER or d.startswith("."):
+                continue
+            if matcher.is_ignored(cur_dir / d, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(".md"):
+                continue
+            p = cur_dir / fn
+            if matcher.is_ignored(p, is_dir=False):
+                continue
+            try:
+                if p.stat().st_size > 512_000:
+                    continue
+                rel = p.relative_to(root_path).as_posix()
+            except (OSError, ValueError):
+                continue
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            parts_low = [seg.lower() for seg in Path(rel).parts]
+            if len(parts_low) == 1 and parts_low[0] in canonical_order:
+                prio = canonical_order[parts_low[0]]
+            elif len(parts_low) == 1:
+                prio = 10
+            elif parts_low[0] in {"docs", "doc", "documentation"}:
+                prio = 20
+            else:
+                prio = 30
+            candidates.append((prio, rel.lower(), p))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    docs: dict[str, list[str]] = {}
+    for _, _, p in candidates[:max_docs]:
+        try:
+            rel = p.relative_to(root_path).as_posix()
+            docs[rel] = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except (OSError, ValueError):
+            continue
+    return docs
+
+
+def _build_doc_backtick_path_re(root_path: Path) -> re.Pattern[str]:
+    prefixes = {"src", "plugin", "scripts", "tools", "tests", "docs"}
+    try:
+        for child in root_path.iterdir():
+            if child.is_dir():
+                name = child.name
+                if not name.startswith(".") and name.lower() not in _DOC_SKIP_DIRS_LOWER:
+                    if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                        prefixes.add(name)
+    except OSError:
+        pass
+    joined = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
+    return re.compile(rf"`((?:{joined})/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
+
+
+def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000, max_docs: int = 60) -> dict[str, Any]:
+    """Deterministically detect stale/contradictory claims across active repository markdown docs."""
     root_path = Path(root).resolve()
     findings: list[dict[str, str]] = []
     if not root_path.is_dir():
         return {"ok": False, "findings": [{"kind": "error", "detail": f"directory not found: {root_path}"}], "rendered": f"[fb_doc_drift: directory not found: {root_path}]"}
 
-    doc_names = ("README.md", "Architecture.md", "MEMORY.md", "GLOSSARY.md")
-    docs: dict[str, list[str]] = {}
-    for dn in doc_names:
-        p = root_path / dn
-        if p.is_file():
-            try:
-                docs[dn] = p.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                pass
+    docs = _discover_repo_docs(root_path, max_docs=max_docs)
+    path_ref_re = _build_doc_backtick_path_re(root_path)
 
     # 1. Cross-doc test count contradictions & comparison with tests/ file count
     test_claims: dict[str, list[tuple[int, int, str]]] = {}
@@ -487,7 +621,7 @@ def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000) -> dict[str, Any
             prose_low = re.sub(r"`[^`]*`", "", ln).lower()
             if any(w in prose_low for w in ("removed", "deleted", "dibuang", "dihapus", "deprecated", "tergantikan")):
                 continue
-            for m in _DOC_BACKTICK_PATH_RE.finditer(ln):
+            for m in path_ref_re.finditer(ln):
                 rel = m.group(1)
                 if not (root_path / rel).exists():
                     findings.append({
@@ -516,10 +650,11 @@ def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000) -> dict[str, Any
                     if tok not in retired_tokens and not tok.startswith(("git ", "python", "FROSTBYTE_")):
                         retired_tokens.append(tok)
     if retired_tokens:
-        for dn in ("README.md", "Architecture.md"):
-            if dn not in docs:
+        for dn, lines in docs.items():
+            dn_base = Path(dn).name.lower()
+            if dn_base in {"memory.md", "changelog.md"}:
                 continue
-            for idx, ln in enumerate(docs[dn], start=1):
+            for idx, ln in enumerate(lines, start=1):
                 prose_low = re.sub(r"`[^`]*`", "", ln).lower()
                 if any(w in prose_low for w in ("removed", "deleted", "dibuang", "dihapus", "deprecated")):
                     continue

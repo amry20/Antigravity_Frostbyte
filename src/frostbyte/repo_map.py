@@ -9,10 +9,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root
 from .refs import SKIP_DIRS
 from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
 
 _MAX_MAP_FILE_BYTES = 1_048_576  # 1 MiB
+
+_MAP_SKIP_DIRS_LOWER = frozenset(
+    {d.lower() for d in SKIP_DIRS}
+    | {
+        "bin",
+        "obj",
+        "packages",
+        "target",
+        "out",
+        "vendor",
+        "third_party",
+        "bower_components",
+        ".vs",
+        ".idea",
+        ".backup",
+        "backup",
+        "backups",
+        "_backup",
+        "old_backups",
+        "archive",
+        "archives",
+        "_archive",
+        "legacy",
+    }
+)
+
+_MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
+_MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
 
 
 @dataclass(frozen=True)
@@ -36,11 +65,38 @@ def default_map_path(map_dir: Path, root: Path) -> Path:
 
 def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
     items: list[tuple[str, Path]] = []
+    ignore_root = _find_ignore_root(root)
+    matcher = _IgnoreMatcher(ignore_root)
+    for anc in _ancestor_chain(ignore_root, root):
+        matcher.load_dir(anc)
+
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git"))
+        cur_dir = Path(dirpath)
+        matcher.load_dir(cur_dir)
+        cur_rel_low = ""
+        try:
+            cur_rel_low = cur_dir.relative_to(root).as_posix().lower()
+        except ValueError:
+            cur_rel_low = ""
+
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dl = d.lower()
+            if dl in _MAP_SKIP_DIRS_LOWER or d.startswith(".git"):
+                continue
+            # Skip vendored web libs under wwwroot/lib or wwwroot/assets/libs
+            if dl in {"lib", "libs"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
+                continue
+            if matcher.is_ignored(cur_dir / d, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
         for fname in sorted(filenames):
-            p = Path(dirpath) / fname
+            p = cur_dir / fname
             if p.suffix.lower() not in _CODE_EXT_LANG:
+                continue
+            if matcher.is_ignored(p, is_dir=False):
                 continue
             try:
                 rel = str(p.relative_to(root)).replace("\\", "/")
@@ -49,6 +105,18 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
             items.append((rel, p))
     items.sort(key=lambda pair: pair[0])
     return items
+
+
+def _entry_rank(rel: str, entry: dict[str, Any]) -> tuple[int, str]:
+    """Rank active source code ahead of tests/scripts and markdown/documentation."""
+    low = rel.lower()
+    parts = [seg for seg in low.split("/") if seg]
+    lang = str(entry.get("lang") or "")
+    if lang == "markdown" or low.endswith(".md") or any(seg in _MAP_DOC_SEGMENTS_LOWER for seg in parts[:-1]):
+        return (2, low)
+    if any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
+        return (1, low)
+    return (0, low)
 
 
 def _load_snapshot(map_path: Path) -> dict[str, Any] | None:
@@ -225,7 +293,9 @@ def build_repo_map(
             continue
 
         try:
-            idx = get_or_build_index(fpath, index_dir=index_dir)
+            # Avoid thousands of redundant per-file cache writes during bulk map indexing;
+            # build_repo_map persists the consolidated snapshot directly to map_path.
+            idx = get_or_build_index(fpath, index_dir=None)
         except OSError:
             continue
 
@@ -274,7 +344,7 @@ def build_repo_map(
 
     q = (query or "").strip().lower()
     entries: list[tuple[str, dict[str, Any]]] = []
-    for rel in sorted(new_files):
+    for rel in sorted(new_files, key=lambda r: _entry_rank(r, new_files[r])):
         entry = new_files[rel]
         if q:
             in_path = q in rel.lower()

@@ -43,6 +43,18 @@ _SIGNAL_RE = re.compile(
     r"|\bTests?\s*:\s*\d+)"
 )
 
+_HIGH_PRIORITY_ERR_RE = re.compile(
+    r"(?i)"
+    r"(?:\b(?:fatal|panic|exception|traceback|assert(?:ion)?error|"
+    r"syntaxerror|typeerror|valueerror|keyerror|importerror|modulenotfounderror|"
+    r"command\s+failed|segmentation\s+fault|core\s+dumped)\b"
+    r"|^\s*(?:E\s+|!+\s|FAIL\b|FAILED\b|ERROR\b|FATAL\b|Caused by:|File \"[^\"]+\", line \d+|\[(?:dotnet|c/cpp) errors:)"
+    r"|(?:\(\d+(?:,\d+){0,3}\)|:\d+(?::\d+)?)\s*:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9_]+)?\s*:"
+    r"|:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9_]+)?\s*:"
+    r"|^Build FAILED\."
+    r"|\b[1-9]\d*\s+Error\(s\))"
+)
+
 _ERROR_KEY_RE = re.compile(
     r"(?i)^(?:err(?:or)?s?|exception|traceback|stack|fail(?:ed|ure|ures)?|warn(?:ing)?s?|status|exit_?code|code)$"
 )
@@ -69,7 +81,10 @@ _DOTNET_DETECT_RE = re.compile(
     r"(?:Passed|Failed)!\s*-\s*Failed:\s*\d+|:\s*(?:error|warning)\s+(?:CS|MSB|NETSDK|NU)\d+)",
     re.IGNORECASE,
 )
-_DOTNET_ERR_RE = re.compile(r":\s*(?:fatal\s+)?error\s+[A-Z]+\d+\s*:|^\s*Failed\s+\S+", re.IGNORECASE)
+_DOTNET_ERR_RE = re.compile(
+    r":\s*(?:fatal\s+)?error(?:\s+[A-Z0-9_]+)?\s*:|^\s*Failed\s+\S+",
+    re.IGNORECASE,
+)
 _DOTNET_WARN_RE = re.compile(r":\s*warning\s+[A-Z]+\d+\s*:", re.IGNORECASE)
 _DOTNET_SUMMARY_RE = re.compile(
     r"(?:^Build (?:FAILED|succeeded)\.|^\s*\d+\s+(?:Warning|Error)\(s\)|^Time Elapsed|"
@@ -103,7 +118,7 @@ _CPP_WARN_RE = re.compile(
 )
 
 
-def _condense_dotnet_output(lines: list[str]) -> list[str] | None:
+def _condense_dotnet_output(lines: list[str], *, body_budget: int | None = None) -> list[str] | None:
     """Condense verbose MSBuild / dotnet build & test output to errors, unique warnings, and summary."""
     errors: list[str] = []
     seen_errors: dict[str, int] = {}
@@ -156,28 +171,53 @@ def _condense_dotnet_output(lines: list[str]) -> list[str] | None:
     if not errors and not failed_blocks and not summary:
         return None
 
-    out: list[str] = []
+    err_section: list[str] = []
     if errors:
-        out.append(f"[dotnet errors: {len(errors)} unique]")
+        err_section.append(f"[dotnet errors: {len(errors)} unique]")
         for e in errors[:25]:
             key = re.sub(r"\[[^\]]+\.csproj\]\s*$", "", e.strip()).strip()
             cnt = seen_errors.get(key, 1)
-            out.append(f"{e} (x{cnt})" if cnt > 1 else e)
+            err_section.append(f"{e} (x{cnt})" if cnt > 1 else e)
         if len(errors) > 25:
-            out.append(f"... +{len(errors) - 25} more unique errors omitted")
+            err_section.append(f"... +{len(errors) - 25} more unique errors omitted")
     if failed_blocks:
-        out.append("[dotnet failed tests]")
-        out.extend(failed_blocks[:40])
-    if warnings:
-        extra_w = len(seen_warnings) - len(warnings)
-        out.append(f"[dotnet warnings: {len(seen_warnings)} unique]")
-        out.extend(warnings)
-        if extra_w > 0:
-            out.append(f"... +{extra_w} more unique warnings omitted")
+        err_section.append("[dotnet failed tests]")
+        err_section.extend(failed_blocks[:40])
+
+    summary_section: list[str] = []
     if summary:
-        out.append("[dotnet summary]")
-        out.extend(summary[-8:])
-    return out
+        summary_section.append("[dotnet summary]")
+        summary_section.extend(summary[-8:])
+
+    # Reserve budget for errors + failed tests + summary so verbose warnings (e.g. MSB3106)
+    # never crowd out or trigger truncation of root-cause build errors.
+    warn_section: list[str] = []
+    if warnings:
+        if body_budget is not None and (errors or failed_blocks):
+            reserved_bytes = len("\n".join(err_section + summary_section).encode("utf-8", errors="replace"))
+            warn_budget = body_budget - reserved_bytes - 96
+            kept_warnings: list[str] = []
+            used_w = 0
+            for w in warnings:
+                wb = len((w + "\n").encode("utf-8", errors="replace"))
+                if warn_budget > 0 and used_w + wb <= warn_budget:
+                    kept_warnings.append(w)
+                    used_w += wb
+                else:
+                    break
+            warn_section.append(f"[dotnet warnings: {len(seen_warnings)} unique]")
+            warn_section.extend(kept_warnings)
+            omitted_w = len(seen_warnings) - len(kept_warnings)
+            if omitted_w > 0:
+                warn_section.append(f"... +{omitted_w} unique warnings omitted (errors prioritized)")
+        else:
+            extra_w = len(seen_warnings) - len(warnings)
+            warn_section.append(f"[dotnet warnings: {len(seen_warnings)} unique]")
+            warn_section.extend(warnings)
+            if extra_w > 0:
+                warn_section.append(f"... +{extra_w} more unique warnings omitted")
+
+    return err_section + warn_section + summary_section
 
 
 def _condense_pytest_output(lines: list[str]) -> list[str] | None:
@@ -267,11 +307,15 @@ def _condense_cpp_build_output(lines: list[str]) -> list[str] | None:
     return out
 
 
-def _try_condense_toolchain_output(lines: list[str]) -> tuple[list[str], str] | None:
+def _try_condense_toolchain_output(
+    lines: list[str],
+    *,
+    body_budget: int | None = None,
+) -> tuple[list[str], str] | None:
     """Detect and apply specialized condensation for .NET/MSBuild, pytest, or C/C++/CMake/ESP-IDF logs."""
     sample = "\n".join(lines[:120] + lines[-40:])
     if _DOTNET_DETECT_RE.search(sample):
-        res = _condense_dotnet_output(lines)
+        res = _condense_dotnet_output(lines, body_budget=body_budget)
         if res:
             return res, "dotnet_msbuild"
     if _PYTEST_DETECT_RE.search(sample):
@@ -711,23 +755,38 @@ def _select_head_signal_tail(
 
     # Preserve signal lines across the whole output (including indices that may be
     # trimmed from head/tail when shrinking) so errors/tracebacks are never dropped.
+    # Prioritize hard error lines ahead of warning-only signal lines.
     all_sig_set: set[int] = set()
-    signal_indices: list[int] = []
+    err_sig_set: set[int] = set()
+    prio_mid: list[int] = []
+    err_mid: list[int] = []
+    other_mid: list[int] = []
     seen_sig: set[int] = set()
+    mid_end = max(head_count, n - tail_count)
     if priority_indices:
         for idx in priority_indices:
             if 0 <= idx < n and idx not in seen_sig:
                 all_sig_set.add(idx)
-                if head_count <= idx < max(head_count, n - tail_count):
-                    signal_indices.append(idx)
+                err_sig_set.add(idx)
+                if head_count <= idx < mid_end:
+                    prio_mid.append(idx)
                 seen_sig.add(idx)
     for idx in range(0, n):
-        if idx not in seen_sig and _SIGNAL_RE.search(lines[idx]):
+        if idx in seen_sig:
+            continue
+        ln = lines[idx]
+        if _HIGH_PRIORITY_ERR_RE.search(ln):
             all_sig_set.add(idx)
-            if head_count <= idx < max(head_count, n - tail_count):
-                signal_indices.append(idx)
+            err_sig_set.add(idx)
+            if head_count <= idx < mid_end:
+                err_mid.append(idx)
             seen_sig.add(idx)
-    signal_indices = signal_indices[:max_signals]
+        elif _SIGNAL_RE.search(ln):
+            all_sig_set.add(idx)
+            if head_count <= idx < mid_end:
+                other_mid.append(idx)
+            seen_sig.add(idx)
+    signal_indices = (prio_mid + err_mid + other_mid)[:max_signals]
     for idx in signal_indices:
         selected.add(idx)
 
@@ -794,10 +853,20 @@ def _select_head_signal_tail(
         rendered, omitted = _render(selected)
         total_bytes = len("\n".join(rendered).encode("utf-8"))
 
-    # If still over budget (e.g. many or very long signal lines), drop earlier signals
-    # while keeping at least the last 2 signal lines so final errors/summaries aren't lost.
+    # If still over budget (e.g. many or very long signal lines), drop non-error signals
+    # (such as warnings) first, and only drop error signals as a last resort while keeping
+    # at least the first & last error lines so root causes aren't lost.
     if total_bytes > budget_bytes and len(sig_set) > 2:
-        for idx in list(sorted(sig_set))[:-2]:
+        low_prio_sigs = sorted(sig_set - err_sig_set)
+        for idx in low_prio_sigs:
+            selected.discard(idx)
+            rendered, omitted = _render(selected)
+            total_bytes = len("\n".join(rendered).encode("utf-8"))
+            if total_bytes <= budget_bytes:
+                break
+    if total_bytes > budget_bytes and len(sig_set & selected) > 2:
+        rem_sigs = sorted(sig_set & selected)
+        for idx in rem_sigs[1:-1]:
             selected.discard(idx)
             rendered, omitted = _render(selected)
             total_bytes = len("\n".join(rendered).encode("utf-8"))
@@ -964,7 +1033,7 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             candidate_lines, strategy = json_summary
             omitted = max(0, raw_lines - len(candidate_lines))
         else:
-            tc_summary = _try_condense_toolchain_output(candidate_lines)
+            tc_summary = _try_condense_toolchain_output(candidate_lines, body_budget=body_budget)
             if tc_summary is not None:
                 candidate_lines, strategy = tc_summary
                 omitted = max(0, raw_lines - len(candidate_lines))
