@@ -1,0 +1,573 @@
+"""High-ROI developer intelligence tools: fb_diagnose, fb_impact, and fb_doc_drift."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .batch_tools import unwrap_windows_shell_wrapper
+from .composite_tools import cap_utf8_bytes
+from .condenser import condense, strip_ansi
+from .context_store import ContextStore
+from .refs import find_references
+from .symbol_reader import get_or_build_index
+
+# Error location extractors ordered from most specific to general
+_LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # MSBuild / dotnet: path\File.cs(123,45): error CS1002: ; expected
+    re.compile(r"^\s*([A-Za-z]:[^(\r\n]+|[^(\s\r\n][^\r\n(]*?)\((\d+)(?:,\d+)?\)\s*:\s*((?:fatal\s+)?error\b.*)$", re.IGNORECASE),
+    # .NET stack trace: at Foo.Bar() in C:\path\File.cs:line 123
+    re.compile(r"\bin\s+([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+\.(?:cs|fs|vb)):line\s+(\d+)\b", re.IGNORECASE),
+    # Python traceback: File "path/to/file.py", line 123, in func
+    re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+(\d+)(?:,\s*(.*))?$'),
+    # gcc/clang/ruff/mypy/pytest/go/rust: path/file.ext:123:45: error: ...  or  tests/x.py:42: AssertionError
+    re.compile(
+        r"^\s*([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.(?:py|cs|c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|rs|go|java)):(\d+)(?::\d+)?\s*:\s*(.*)$"
+    ),
+)
+
+_SKIP_EXTERNAL_LOC_RE = re.compile(
+    r"(?:site-packages|dist-packages|[/\\]Lib[/\\]|[/\\]_pytest[/\\]|[/\\]pluggy[/\\]|[/\\]usr[/\\]include)",
+    re.IGNORECASE,
+)
+
+_GIT_DIFF_FILE_RE = re.compile(r"^\+\+\+\s+b/(.+)$")
+_GIT_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+_TEST_FILE_PATTERNS = (
+    re.compile(r"^test_.+\.py$", re.IGNORECASE),
+    re.compile(r"^.+_test\.py$", re.IGNORECASE),
+    re.compile(r"^.+Tests?\.cs$", re.IGNORECASE),
+    re.compile(r"^.+_test\.(?:c|cc|cpp|cxx|go|rs)$", re.IGNORECASE),
+    re.compile(r"^test_.+\.(?:c|cc|cpp|cxx)$", re.IGNORECASE),
+    re.compile(r"^.+\.(?:test|spec)\.(?:ts|tsx|js|jsx)$", re.IGNORECASE),
+)
+
+_DOC_TEST_CLAIM_RE = re.compile(r"\b(\d[\d,]*)\s+(?:tests?\s+passed|passed|tests?(?!\s+files?\b))\b", re.IGNORECASE)
+_DOC_NET_VER_RE = re.compile(r"(?:^|[\s(`])(?:\.NET\s+|net)(\d+)(?:\.0)?\b", re.IGNORECASE)
+_DOC_BACKTICK_PATH_RE = re.compile(
+    r"`((?:src|plugin|scripts|tools|tests|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`"
+)
+_CSPROJ_TFM_RE = re.compile(r"<TargetFrameworks?>([^<]+)</TargetFrameworks?>", re.IGNORECASE)
+
+
+def _resolve_error_path(raw_path: str, base_dir: Path) -> Path | None:
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    if p.is_absolute():
+        return p if p.is_file() else None
+    cand = (base_dir / p).resolve()
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _extract_error_locations(
+    raw_text: str,
+    *,
+    base_dir: Path,
+    max_locations: int = 6,
+) -> list[tuple[Path, int, str]]:
+    """Extract unique repo-local (file, line, detail) tuples from compiler/test output."""
+    found: list[tuple[Path, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+    lines = raw_text.splitlines()
+
+    for idx, ln in enumerate(lines):
+        for pat in _LOC_PATTERNS:
+            m = pat.match(ln) or (pat.search(ln) if "in\\s+" in pat.pattern else None)
+            if not m:
+                continue
+            raw_p = m.group(1)
+            try:
+                lineno = int(m.group(2))
+            except (TypeError, ValueError):
+                continue
+            if lineno <= 0:
+                continue
+            detail = (m.group(3) or "").strip() if m.lastindex and m.lastindex >= 3 else ""
+            # Skip noisy non-error matches on generic `path:line: text` unless error-like
+            if pat is _LOC_PATTERNS[-1] and detail:
+                low = detail.lower()
+                if low.startswith("warning:") or low.startswith("note:"):
+                    break
+                if not any(
+                    tok in low
+                    for tok in (
+                        "error", "fail", "assert", "exception", "traceback",
+                        "undefined", "syntax", "typeerror", "valueerror", "keyerror",
+                        "nameerror", "attributeerror", "importerror", "e ", "e1", "e2", "e3", "e4", "e5", "f4", "f8",
+                    )
+                ):
+                    # Also accept pytest failure line if followed by `E   ` within 3 lines
+                    nxt_window = "\n".join(lines[idx + 1 : idx + 4])
+                    if "E   " not in nxt_window and "AssertionError" not in nxt_window:
+                        break
+            if _SKIP_EXTERNAL_LOC_RE.search(raw_p):
+                break
+            resolved = _resolve_error_path(raw_p, base_dir)
+            if resolved is None:
+                break
+            key = (str(resolved).lower(), lineno)
+            if key not in seen:
+                seen.add(key)
+                found.append((resolved, lineno, detail[:140]))
+                if len(found) >= max_locations:
+                    return found
+            break
+    return found
+
+
+def _render_error_slice(path: Path, lineno: int, *, context_lines: int, base_dir: Path) -> str:
+    try:
+        file_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"### {path.name}:{lineno}\n[error reading file: {exc}]"
+    total = len(file_lines)
+    if total == 0:
+        return f"### {path.name}:{lineno}\n(empty file)"
+    start = max(1, lineno - context_lines)
+    end = min(total, lineno + context_lines)
+    try:
+        rel = path.relative_to(base_dir).as_posix()
+    except ValueError:
+        rel = str(path)
+    rendered = [f"### {rel}:{start}-{end} (error at L{lineno} of {total})"]
+    for i in range(start, end + 1):
+        prefix = ">>>" if i == lineno else "   "
+        rendered.append(f"{prefix} {i}: {file_lines[i - 1]}")
+    return "\n".join(rendered)
+
+
+def diagnose_command(
+    command: str,
+    *,
+    cwd: str | None = None,
+    context_lines: int = 8,
+    timeout_ms: int = 60_000,
+    max_bytes: int = 8400,
+    store: ContextStore | None = None,
+) -> str:
+    """Run a build/test command, condense errors, and auto-bundle code slices around failing lines."""
+    raw_cmd = str(command or "").strip()
+    if not raw_cmd:
+        return "[frostbyte diagnose: empty command]"
+
+    base_dir = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    if not base_dir.is_dir():
+        return f"[frostbyte diagnose: directory not found: {base_dir}]"
+
+    ctx = max(1, min(20, int(context_lines)))
+    timeout_s = max(1.0, min(300.0, float(timeout_ms) / 1000.0))
+    eff_cmd = unwrap_windows_shell_wrapper(raw_cmd) if os.name == "nt" else raw_cmd
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            eff_cmd,
+            shell=True,
+            cwd=str(base_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        rc = proc.returncode
+        combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    except subprocess.TimeoutExpired:
+        rc = 124
+        combined = f"TIMEOUT after {timeout_s:.1f}s"
+    except Exception as exc:
+        rc = 1
+        combined = f"ERROR: {exc}"
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    source_note = ""
+    if store is not None and combined:
+        try:
+            idx = store.index_text(
+                f"diagnose:{raw_cmd[:60]}",
+                combined,
+                source_type="log",
+            )
+            source_note = f" | source_id={idx.source_id}"
+        except Exception:
+            source_note = ""
+
+    raw_bytes = len(combined.encode("utf-8", errors="replace"))
+    status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+    header = f"[fb_diagnose {status} | {elapsed_ms}ms | raw={raw_bytes:,} B{source_note}]\ncmd: {raw_cmd}"
+
+    if rc == 0:
+        tail_lines = combined.splitlines()[-12:] if combined else ["(no output)"]
+        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(tail_lines), max_bytes=max_bytes)
+
+    # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
+    diag_budget = max(1200, int(max_bytes * 0.45))
+    cond = condense(combined, max_bytes=diag_budget)
+    locs = _extract_error_locations(combined, base_dir=base_dir, max_locations=6)
+
+    parts = [header, "\n## Diagnostics\n" + cond.text]
+    if locs:
+        parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
+        used = len("\n".join(parts).encode("utf-8", errors="replace"))
+        for fpath, lineno, detail in locs:
+            block = _render_error_slice(fpath, lineno, context_lines=ctx, base_dir=base_dir)
+            if detail:
+                block = f"{block}\n    ^ {detail}"
+            b_len = len(block.encode("utf-8", errors="replace"))
+            if used + b_len + 64 > max_bytes:
+                parts.append("[... additional error slices omitted at byte cap]")
+                break
+            parts.append(block)
+            used += b_len
+    else:
+        parts.append("\n## Auto-Sliced Error Context\n(no local file:line error locations parsed from output)")
+
+    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+
+
+def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | None]:
+    """Return {rel_path: [changed_line_numbers]} from git diff HEAD (or unstaged diff)."""
+    for args in (["git", "diff", "-U0", "HEAD"], ["git", "diff", "-U0"]):
+        try:
+            proc = subprocess.run(
+                args,
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {}, f"git diff unavailable: {exc}"
+        if proc.returncode == 0:
+            changed: dict[str, list[int]] = {}
+            cur_file: str | None = None
+            for ln in (proc.stdout or "").splitlines():
+                mf = _GIT_DIFF_FILE_RE.match(ln)
+                if mf:
+                    cur_file = mf.group(1).strip()
+                    changed.setdefault(cur_file, [])
+                    continue
+                mh = _GIT_DIFF_HUNK_RE.match(ln)
+                if mh and cur_file is not None:
+                    start = int(mh.group(1))
+                    count = int(mh.group(2)) if mh.group(2) is not None else 1
+                    if count == 0:
+                        changed[cur_file].append(max(1, start))
+                    else:
+                        changed[cur_file].extend(range(start, start + min(count, 200)))
+            return changed, None
+    return {}, "git diff failed (not a git repository or no commits)"
+
+
+def _is_test_file(path: Path) -> bool:
+    name = path.name
+    return any(p.match(name) for p in _TEST_FILE_PATTERNS)
+
+
+def _find_related_tests(root: Path, changed_files: list[str], ref_files: set[str]) -> list[str]:
+    """Discover test files matching changed module stems or referencing changed symbols."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    for rf in sorted(ref_files):
+        p = Path(rf)
+        if _is_test_file(p) and rf not in seen:
+            seen.add(rf)
+            candidates.append(rf)
+
+    stems = {Path(cf).stem.lower() for cf in changed_files if not _is_test_file(Path(cf))}
+    if stems:
+        skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "bin", "obj", ".backup", "dist", "build"}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+            for fn in filenames:
+                fp = Path(dirpath) / fn
+                if not _is_test_file(fp):
+                    continue
+                low = fn.lower()
+                if any(st and len(st) >= 3 and st in low for st in stems):
+                    rel = fp.relative_to(root).as_posix()
+                    if rel not in seen:
+                        seen.add(rel)
+                        candidates.append(rel)
+                        if len(candidates) >= 16:
+                            return candidates
+    return candidates
+
+
+def analyze_impact(
+    *,
+    root: str = ".",
+    symbols: list[str] | None = None,
+    include_tests: bool = True,
+    max_bytes: int = 8400,
+) -> str:
+    """Analyze git diff (or explicit symbols) -> changed symbols, cross-file callers, and related tests."""
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        return f"[fb_impact: directory not found: {root_path}]"
+
+    target_symbols: list[str] = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    changed_files: list[str] = []
+    changed_sym_lines: list[str] = []
+
+    if not target_symbols:
+        changed_map, err = _git_changed_file_lines(root_path)
+        if err:
+            return f"[fb_impact: {err}; pass explicit symbols=[...] to analyze without git]"
+        if not changed_map:
+            return "[fb_impact: working tree clean (no modified lines in git diff); pass symbols=[...] to inspect specific symbols]"
+        changed_files = sorted(changed_map.keys())
+        seen_syms: set[str] = set()
+        for rel in changed_files:
+            fpath = root_path / rel
+            if not fpath.is_file():
+                continue
+            line_set = set(changed_map[rel])
+            try:
+                idx = get_or_build_index(fpath)
+            except (OSError, ValueError):
+                continue
+            file_syms: list[str] = []
+            for sym in idx.symbols:
+                if any(sym.start_line <= ln <= sym.end_line for ln in line_set):
+                    # Prefer innermost symbol (method/function) over broad namespace
+                    if sym.kind == "namespace":
+                        continue
+                    file_syms.append(f"{sym.qualname} ({sym.kind} L{sym.start_line}-{sym.end_line})")
+                    if sym.qualname not in seen_syms and len(target_symbols) < 12:
+                        seen_syms.add(sym.qualname)
+                        target_symbols.append(sym.qualname)
+            if file_syms:
+                changed_sym_lines.append(f"- `{rel}`: {', '.join(file_syms[:6])}")
+            else:
+                changed_sym_lines.append(f"- `{rel}`: (no enclosing code symbols)")
+
+    parts: list[str] = [f"[fb_impact: root={root_path.name}]"]
+    if changed_sym_lines:
+        parts.append("\n## Changed Files & Symbols")
+        parts.extend(changed_sym_lines[:20])
+
+    ref_files: set[str] = set()
+    parts.append("\n## Callers / References")
+    if not target_symbols:
+        parts.append("(no symbols identified)")
+    else:
+        per_sym_budget = max(512, (max_bytes - 1600) // max(1, min(len(target_symbols), 8)))
+        for sym in target_symbols[:10]:
+            _, ref_text, _, _, _ = find_references(
+                sym,
+                root_path,
+                limit=10,
+                max_bytes=min(1400, per_sym_budget),
+            )
+            parts.append(f"### `{sym}`\n{ref_text}")
+            for ln in ref_text.splitlines():
+                m = re.match(r"^([^\s:|]+):\d+", ln.strip())
+                if m:
+                    ref_files.add(m.group(1).replace("\\", "/"))
+
+    if include_tests:
+        rel_tests = _find_related_tests(root_path, changed_files, ref_files)
+        parts.append("\n## Suggested Tests")
+        if rel_tests:
+            for tf in rel_tests[:12]:
+                parts.append(f"- `{tf}`")
+        else:
+            parts.append("(no matching test files found)")
+
+    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+
+
+def _detect_repo_net_versions(root: Path) -> list[int]:
+    versions: set[int] = set()
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "bin", "obj", ".backup"}
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fn in filenames:
+            if not fn.lower().endswith(".csproj"):
+                continue
+            scanned += 1
+            try:
+                txt = (Path(dirpath) / fn).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for m in _CSPROJ_TFM_RE.finditer(txt):
+                for part in m.group(1).split(";"):
+                    vm = re.search(r"net(\d+)\.0", part.strip(), re.IGNORECASE)
+                    if vm:
+                        versions.add(int(vm.group(1)))
+            if scanned >= 24:
+                break
+        if scanned >= 24:
+            break
+    return sorted(versions, reverse=True)
+
+
+def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000) -> dict[str, Any]:
+    """Deterministically detect stale/contradictory claims across README/Architecture/MEMORY docs."""
+    root_path = Path(root).resolve()
+    findings: list[dict[str, str]] = []
+    if not root_path.is_dir():
+        return {"ok": False, "findings": [{"kind": "error", "detail": f"directory not found: {root_path}"}], "rendered": f"[fb_doc_drift: directory not found: {root_path}]"}
+
+    doc_names = ("README.md", "Architecture.md", "MEMORY.md", "GLOSSARY.md")
+    docs: dict[str, list[str]] = {}
+    for dn in doc_names:
+        p = root_path / dn
+        if p.is_file():
+            try:
+                docs[dn] = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                pass
+
+    # 1. Cross-doc test count contradictions & comparison with tests/ file count
+    test_claims: dict[str, list[tuple[int, int, str]]] = {}
+    for dn, lines in docs.items():
+        for idx, ln in enumerate(lines, start=1):
+            for m in _DOC_TEST_CLAIM_RE.finditer(ln):
+                try:
+                    val = int(m.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                if val > 0:
+                    test_claims.setdefault(dn, []).append((idx, val, ln.strip()[:100]))
+
+    max_claim = max((val for lst in test_claims.values() for _, val, _ in lst), default=0)
+    if max_claim >= 20:
+        for dn, claims in test_claims.items():
+            for lineno, val, snippet in claims:
+                if val < max_claim * 0.5:
+                    findings.append({
+                        "kind": "test_count_drift",
+                        "location": f"{dn}:{lineno}",
+                        "detail": f"claims {val} tests/passed while another doc reports {max_claim}: {snippet}",
+                    })
+                    break
+
+    # 2. TargetFramework (.NET) drift against .csproj files
+    net_vers = _detect_repo_net_versions(root_path)
+    if net_vers:
+        highest = net_vers[0]
+        for dn, lines in docs.items():
+            mentioned: set[int] = set()
+            first_line = 0
+            for idx, ln in enumerate(lines, start=1):
+                for m in _DOC_NET_VER_RE.finditer(ln):
+                    v = int(m.group(1))
+                    if 5 <= v <= 20:
+                        mentioned.add(v)
+                        if not first_line:
+                            first_line = idx
+            if mentioned and highest not in mentioned and max(mentioned) < highest:
+                findings.append({
+                    "kind": "framework_drift",
+                    "location": f"{dn}:{first_line}",
+                    "detail": f"mentions .NET {sorted(mentioned)} but repo .csproj targets .NET {highest} ({net_vers})",
+                })
+
+    # 3. Backticked repo file paths that no longer exist
+    for dn, lines in docs.items():
+        missing_in_doc = 0
+        for idx, ln in enumerate(lines, start=1):
+            prose_low = re.sub(r"`[^`]*`", "", ln).lower()
+            if any(w in prose_low for w in ("removed", "deleted", "dibuang", "dihapus", "deprecated", "tergantikan")):
+                continue
+            for m in _DOC_BACKTICK_PATH_RE.finditer(ln):
+                rel = m.group(1)
+                if not (root_path / rel).exists():
+                    findings.append({
+                        "kind": "missing_path",
+                        "location": f"{dn}:{idx}",
+                        "detail": f"references `{rel}` which does not exist on disk",
+                    })
+                    missing_in_doc += 1
+                    if missing_in_doc >= 5:
+                        break
+            if missing_in_doc >= 5:
+                break
+
+    # 4. Retired features listed in MEMORY.md still advertised in README.md / Architecture.md
+    retired_tokens: list[str] = []
+    if "MEMORY.md" in docs:
+        in_retired = False
+        for ln in docs["MEMORY.md"]:
+            if re.match(r"^##\s+.*(?:dibuang|removed|deprecated|retired)", ln, re.IGNORECASE):
+                in_retired = True
+                continue
+            if in_retired and ln.startswith("## "):
+                in_retired = False
+            if in_retired:
+                for tok in re.findall(r"`([A-Za-z0-9_./-]{4,40})`", ln):
+                    if tok not in retired_tokens and not tok.startswith(("git ", "python", "FROSTBYTE_")):
+                        retired_tokens.append(tok)
+    if retired_tokens:
+        for dn in ("README.md", "Architecture.md"):
+            if dn not in docs:
+                continue
+            for idx, ln in enumerate(docs[dn], start=1):
+                prose_low = re.sub(r"`[^`]*`", "", ln).lower()
+                if any(w in prose_low for w in ("removed", "deleted", "dibuang", "dihapus", "deprecated")):
+                    continue
+                for tok in retired_tokens[:12]:
+                    if tok in ln:
+                        findings.append({
+                            "kind": "retired_feature_mention",
+                            "location": f"{dn}:{idx}",
+                            "detail": f"still mentions retired `{tok}` (listed as removed in MEMORY.md)",
+                        })
+                        break
+
+    # 5. Ignore hygiene check for heavy directories in repo root
+    heavy_present = [
+        d for d in ("node_modules", "bin", "obj", ".backup", "dist", "build")
+        if (root_path / d).is_dir()
+    ]
+    if heavy_present:
+        ignore_text = ""
+        for ig in (".gitignore", ".cbmignore"):
+            p = root_path / ig
+            if p.is_file():
+                try:
+                    ignore_text += "\n" + p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    pass
+        unignored = [d for d in heavy_present if d not in ignore_text]
+        if unignored:
+            findings.append({
+                "kind": "ignore_hygiene",
+                "location": ".cbmignore/.gitignore",
+                "detail": f"heavy directory(ies) present without ignore entry: {', '.join(unignored)}",
+            })
+
+    header = f"[fb_doc_drift: {len(findings)} finding(s) across {len(docs)} doc(s)]"
+    if not findings:
+        rendered = f"{header}\nNo contradictions or stale doc references detected."
+    else:
+        rows = [header]
+        for f in findings[:25]:
+            rows.append(f"- [{f['kind']}] `{f['location']}` — {f['detail']}")
+        if len(findings) > 25:
+            rows.append(f"... +{len(findings) - 25} more findings omitted")
+        rendered = cap_utf8_bytes("\n".join(rows), max_bytes=max_bytes)
+
+    return {
+        "ok": len(findings) == 0,
+        "docs_checked": sorted(docs.keys()),
+        "findings": findings,
+        "rendered": rendered,
+    }

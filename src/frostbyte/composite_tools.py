@@ -683,11 +683,13 @@ def _search_with_rg(
     *,
     is_regex: bool,
     limit: int,
+    context_lines: int = 0,
     timeout_s: float = 10.0,
     base_root: Path | None = None,
 ) -> list[str] | None:
     ignore_root = _find_ignore_root(search_root, base_root=base_root)
     cbm_files = _collect_cbmignore_files(search_root, ignore_root)
+    ctx = max(0, min(12, int(context_lines or 0)))
     cmd = [
         rg_bin,
         "--no-heading",
@@ -702,6 +704,8 @@ def _search_with_rg(
         "500",
         "--max-columns-preview",
     ]
+    if ctx > 0:
+        cmd.extend(["-C", str(ctx)])
     for cbm_file in cbm_files:
         cmd.extend(["--ignore-file", str(cbm_file)])
     if not is_regex:
@@ -728,6 +732,7 @@ def _search_with_rg(
     base_root = search_root.parent if search_root.is_file() else search_root
     sep_prefix = str(base_root) + os.sep
     slash_prefix = str(base_root) + "/"
+    line_cap = limit * (2 * ctx + 2) if ctx > 0 else limit
     hits: list[str] = []
     for line in (stdout or "").splitlines():
         try:
@@ -739,7 +744,7 @@ def _search_with_rg(
             hits.append(rel_part[:220])
         except Exception:
             hits.append(line[:220])
-        if len(hits) >= limit:
+        if len(hits) >= line_cap:
             break
     return hits
 
@@ -750,6 +755,7 @@ def _search_python_fallback(
     *,
     is_regex: bool,
     limit: int,
+    context_lines: int = 0,
     max_file_bytes: int = 512_000,
     timeout_s: float = 5.0,
     base_root: Path | None = None,
@@ -758,8 +764,10 @@ def _search_python_fallback(
         rx = re.compile(pattern if is_regex else re.escape(pattern))
     except re.error as exc:
         return [f"[invalid regex: {exc}]"]
+    ctx = max(0, min(12, int(context_lines or 0)))
     deadline = time.monotonic() + max(0.2, float(timeout_s))
     hits: list[str] = []
+    match_count = 0
     skipped_large = 0
     timed_out = False
     if search_root.is_file():
@@ -801,16 +809,37 @@ def _search_python_fallback(
                 head = fh.read(1024)
             if b"\x00" in head:
                 continue
-            with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
-                for lineno, line in enumerate(fh, start=1):
-                    if (lineno & 255) == 0 and time.monotonic() >= deadline:
+            if ctx > 0:
+                all_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                total_ln = len(all_lines)
+                for idx0, raw_line in enumerate(all_lines):
+                    if (idx0 & 255) == 0 and time.monotonic() >= deadline:
                         timed_out = True
                         break
-                    scan_line = line[:4096] if len(line) > 4096 else line
+                    scan_line = raw_line[:4096] if len(raw_line) > 4096 else raw_line
                     if rx.search(scan_line):
-                        hits.append(f"{rel}:{lineno}: {scan_line.strip()[:160]}")
-                        if len(hits) >= limit:
+                        if match_count > 0:
+                            hits.append("--")
+                        s = max(0, idx0 - ctx)
+                        e = min(total_ln - 1, idx0 + ctx)
+                        for j in range(s, e + 1):
+                            sep = ":" if j == idx0 else "-"
+                            hits.append(f"{rel}{sep}{j + 1}{sep}{all_lines[j][:180]}")
+                        match_count += 1
+                        if match_count >= limit:
                             return hits
+            else:
+                with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        if (lineno & 255) == 0 and time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        scan_line = line[:4096] if len(line) > 4096 else line
+                        if rx.search(scan_line):
+                            hits.append(f"{rel}:{lineno}: {scan_line.strip()[:160]}")
+                            match_count += 1
+                            if match_count >= limit:
+                                return hits
             if timed_out:
                 break
         except OSError:
@@ -829,6 +858,7 @@ def batch_search(
     *,
     root: Path | None = None,
     max_results_per_query: int = 12,
+    context_lines: int = 0,
     max_bytes: int | None = None,
     total_timeout_s: float = 25.0,
 ) -> str:
@@ -837,6 +867,7 @@ def batch_search(
         return "[frostbyte: no search queries provided]"
 
     max_results_per_query = max(1, min(50, int(max_results_per_query or 12)))
+    ctx = max(0, min(12, int(context_lines or 0)))
     max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
@@ -875,6 +906,7 @@ def batch_search(
                 target_root,
                 is_regex=is_regex,
                 limit=max_results_per_query,
+                context_lines=ctx,
                 timeout_s=min(10.0, rem),
                 base_root=base_root,
             )
@@ -888,6 +920,7 @@ def batch_search(
                 target_root,
                 is_regex=is_regex,
                 limit=max_results_per_query,
+                context_lines=ctx,
                 timeout_s=min(5.0, rem_fb),
                 base_root=base_root,
             )

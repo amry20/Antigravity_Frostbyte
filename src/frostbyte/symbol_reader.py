@@ -35,9 +35,11 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
+_INDEX_PARSER_VERSION = 3
+
 _BRACE_DECL_RE = re.compile(
     r"^\s*(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]*\))?\s+)?"
-    r"(?:async\s+|static\s+|abstract\s+|final\s+|inline\s+|unsafe\s+)?"
+    r"(?:(?:public|private|protected|internal|async|static|abstract|final|sealed|partial|readonly|inline|unsafe)\s+)*"
     r"(class|interface|type|struct|enum|trait|impl|function|func|fn|def)\s+"
     r"([A-Za-z_][A-Za-z0-9_:<>\.\*]*)"
 )
@@ -46,6 +48,35 @@ _TS_ARROW_RE = re.compile(
 )
 _SH_FUNC_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{")
 _MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+
+_CS_MOD_PAT = (
+    r"(?:public|private|protected|internal|file|static|abstract|sealed|partial|"
+    r"readonly|ref|new|unsafe|virtual|override|extern|async|volatile|required)"
+)
+_CS_ATTR_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*)+")
+_CS_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_\.]*)")
+_CS_TYPE_RE = re.compile(
+    rf"^\s*(?:{_CS_MOD_PAT}\s+)*"
+    r"(record\s+class|record\s+struct|record|class|interface|struct|enum)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)"
+)
+_CS_DELEGATE_RE = re.compile(
+    rf"^\s*(?:{_CS_MOD_PAT}\s+)*delegate\s+.+?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("
+)
+_CS_DTOR_RE = re.compile(r"^\s*(?:extern\s+|unsafe\s+)*~([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_CS_METHOD_RE = re.compile(
+    rf"^\s*(?:{_CS_MOD_PAT}\s+)*"
+    r"(?:ref\s+(?:readonly\s+)?)?"
+    r"(?:[A-Za-z_][A-Za-z0-9_<>,\.\?\*\[\]\s]*|\([^)]+\)\??)\s+"
+    r"(?:[A-Za-z_][A-Za-z0-9_<>\.]*\.)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\("
+)
+_CS_NON_METHOD_NAMES = frozenset({
+    "if", "for", "foreach", "while", "switch", "catch", "using", "lock", "fixed",
+    "checked", "unchecked", "return", "throw", "yield", "else", "try", "finally",
+    "case", "default", "where", "new", "await", "nameof", "typeof", "sizeof",
+    "get", "set", "init", "add", "remove", "operator", "when",
+})
 
 
 @dataclass(frozen=True)
@@ -265,10 +296,434 @@ def _extract_markdown_symbols(lines: list[str], spans: list[tuple[int, int]]) ->
     return entries
 
 
+def _strip_cs_line(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Strip C# comments and string/char literal bodies from a single line."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_single = False
+    in_double = False
+    verbatim = False
+    escaped = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_double:
+            if verbatim:
+                if ch == '"' and nxt == '"':
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    verbatim = False
+                i += 1
+                continue
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "@" and nxt == '"':
+            in_double = True
+            verbatim = True
+            out.append('""')
+            i += 2
+            continue
+        if ch == "$" and nxt == "@" and i + 2 < n and line[i + 2] == '"':
+            in_double = True
+            verbatim = True
+            out.append('""')
+            i += 3
+            continue
+        if ch == "@" and nxt == "$" and i + 2 < n and line[i + 2] == '"':
+            in_double = True
+            verbatim = True
+            out.append('""')
+            i += 3
+            continue
+        if ch == '"':
+            in_double = True
+            verbatim = False
+            out.append('""')
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append("''")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
+
+
+def _find_cs_decl_end(lines: list[str], start_idx: int) -> tuple[int, bool]:
+    """Find 1-based end line and whether a C# declaration has a brace body."""
+    rel_brace = 0
+    rel_paren = 0
+    seen_brace = False
+    seen_arrow = False
+    in_block_comment = False
+    for idx in range(start_idx, len(lines)):
+        code, in_block_comment = _strip_cs_line(lines[idx], in_block_comment)
+        i = 0
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            nxt = code[i + 1] if i + 1 < n else ""
+            if ch == "(":
+                rel_paren += 1
+            elif ch == ")":
+                rel_paren = max(0, rel_paren - 1)
+            elif ch == "=" and nxt == ">" and rel_brace == 0 and rel_paren == 0 and not seen_brace:
+                seen_arrow = True
+                i += 2
+                continue
+            elif ch == "{":
+                rel_brace += 1
+                if not seen_arrow:
+                    seen_brace = True
+            elif ch == "}":
+                if rel_brace > 0:
+                    rel_brace -= 1
+                    if seen_brace and rel_brace == 0:
+                        return idx + 1, True
+            elif ch == ";" and rel_brace == 0 and rel_paren == 0 and not seen_brace:
+                return idx + 1, False
+            i += 1
+    return start_idx + 1, seen_brace
+
+
+def _cs_header_sig(lines: list[str], start_idx: int) -> str:
+    """Join multi-line C# declaration header up to body opener or terminator."""
+    parts: list[str] = []
+    for idx in range(start_idx, min(len(lines), start_idx + 6)):
+        stripped = lines[idx].strip()
+        if not stripped:
+            break
+        parts.append(stripped)
+        if "{" in stripped or ";" in stripped or "=>" in stripped:
+            break
+    joined = " ".join(parts)
+    for sep in ("{", "=>"):
+        if sep in joined:
+            joined = joined.split(sep, 1)[0].rstrip()
+            break
+    if joined.endswith(";"):
+        joined = joined[:-1].rstrip()
+    return _clean_sig(joined, limit=120)
+
+
+def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
+    """Extract namespaces, types, constructors, destructors, delegates, and methods from C#."""
+    lines = text.splitlines()
+    entries: list[SymbolEntry] = []
+    depth = 0
+    in_block_comment = False
+    # Stack of (qualname, body_depth, end_line) for enclosing types
+    type_stack: list[tuple[str, int, int]] = []
+
+    for idx, raw_line in enumerate(lines):
+        lineno = idx + 1
+        while type_stack and lineno > type_stack[-1][2]:
+            type_stack.pop()
+
+        code, in_block_comment = _strip_cs_line(raw_line, in_block_comment)
+        delta = code.count("{") - code.count("}")
+        stripped = code.strip()
+
+        if not stripped or stripped.startswith("#"):
+            depth = max(0, depth + delta)
+            continue
+
+        # Strip inline leading attributes like `[DllImport("...")] public static ...`
+        candidate = _CS_ATTR_PREFIX_RE.sub("", code)
+        cand_stripped = candidate.strip()
+        if not cand_stripped:
+            depth = max(0, depth + delta)
+            continue
+
+        matched_kind: str | None = None
+        matched_name: str | None = None
+        matched_qual: str | None = None
+        push_type = False
+        end_line = lineno
+
+        m_ns = _CS_NAMESPACE_RE.match(candidate) if not type_stack else None
+        if m_ns:
+            ns_name = m_ns.group(1)
+            end_line, has_body = _find_cs_decl_end(lines, idx)
+            if not has_body:
+                # File-scoped namespace spans the remainder of the file
+                end_line = len(lines)
+            matched_kind = "namespace"
+            matched_name = ns_name
+            matched_qual = ns_name
+        else:
+            at_type_level = (not type_stack) or (depth == type_stack[-1][1])
+            m_type = _CS_TYPE_RE.match(candidate) if at_type_level else None
+            if m_type:
+                raw_kind = " ".join(m_type.group(1).split())
+                t_name = m_type.group(2)
+                end_line, has_body = _find_cs_decl_end(lines, idx)
+                matched_kind = raw_kind.replace(" ", "_")
+                matched_name = t_name
+                matched_qual = f"{type_stack[-1][0]}.{t_name}" if type_stack else t_name
+                push_type = has_body and matched_kind != "enum"
+            elif type_stack and depth == type_stack[-1][1]:
+                parent_qual = type_stack[-1][0]
+                parent_short = parent_qual.rsplit(".", 1)[-1]
+                m_del = _CS_DELEGATE_RE.match(candidate)
+                m_dtor = _CS_DTOR_RE.match(candidate) if not m_del else None
+                if m_del:
+                    matched_kind = "delegate"
+                    matched_name = m_del.group(1)
+                    matched_qual = f"{parent_qual}.{matched_name}"
+                    end_line, _ = _find_cs_decl_end(lines, idx)
+                elif m_dtor:
+                    matched_kind = "dtor"
+                    matched_name = f"~{m_dtor.group(1)}"
+                    matched_qual = f"{parent_qual}.{matched_name}"
+                    end_line, _ = _find_cs_decl_end(lines, idx)
+                elif "(" in candidate:
+                    before_paren = candidate.split("(", 1)[0]
+                    # Reject field/property initializers such as `private readonly Foo _x = new();`
+                    if "=" not in before_paren:
+                        ctor_re = re.compile(
+                            rf"^\s*(?:{_CS_MOD_PAT}\s+)*{re.escape(parent_short)}\s*\("
+                        )
+                        if ctor_re.match(candidate):
+                            matched_kind = "ctor"
+                            matched_name = parent_short
+                            matched_qual = f"{parent_qual}.{parent_short}"
+                            end_line, _ = _find_cs_decl_end(lines, idx)
+                        else:
+                            m_meth = _CS_METHOD_RE.match(candidate)
+                            if m_meth and m_meth.group(1) not in _CS_NON_METHOD_NAMES:
+                                matched_kind = "method"
+                                matched_name = m_meth.group(1)
+                                matched_qual = f"{parent_qual}.{matched_name}"
+                                end_line, _ = _find_cs_decl_end(lines, idx)
+
+        if matched_kind and matched_name and matched_qual:
+            start_b, end_b = _span_for_lines(spans, lineno, end_line)
+            entries.append(
+                SymbolEntry(
+                    name=matched_name,
+                    qualname=matched_qual,
+                    kind=matched_kind,
+                    start_line=lineno,
+                    end_line=end_line,
+                    start_byte=start_b,
+                    end_byte=end_b,
+                    sig=_cs_header_sig(lines, idx),
+                )
+            )
+            if push_type:
+                type_stack.append((matched_qual, depth + 1, end_line))
+
+        depth = max(0, depth + delta)
+
+    return entries
+
+
+_CPP_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_:]*)")
+_CPP_TYPE_RE = re.compile(
+    r"^\s*(?:typedef\s+)?(?:template\s*<[^>]*>\s*)?"
+    r"(class|struct|union|enum(?:\s+(?:class|struct))?)\s+"
+    r"(?:__attribute__\s*\(\([^)]*\)\)\s*)?"
+    r"(?:alignas\s*\([^)]*\)\s*)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_CPP_TYPEDEF_ANON_RE = re.compile(r"^\s*typedef\s+(struct|union|enum)\s*(?:\{|$)")
+_CPP_DTOR_RE = re.compile(r"^\s*(?:virtual\s+|inline\s+)*~([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_CPP_FUNC_RE = re.compile(
+    r"^\s*(?:template\s*<[^>]*>\s*)?"
+    r"(?:(?:static|inline|extern|virtual|explicit|constexpr|consteval|constinit|friend|volatile|register|unsigned|signed|const|struct|enum)\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_:<>]*[\s\*&]+)+"
+    r"([A-Za-z_][A-Za-z0-9_:~]*)\s*\("
+)
+_CPP_NON_FUNC_NAMES = frozenset({
+    "if", "for", "while", "switch", "catch", "sizeof", "alignof", "typeof",
+    "decltype", "return", "throw", "new", "delete", "else", "case", "default",
+    "__attribute__", "static_assert", "assert", "typedef", "using", "namespace",
+})
+
+
+def _extract_cpp_symbols(text: str, spans: list[tuple[int, int]]) -> list[SymbolEntry]:
+    """Extract namespaces, structs/classes/unions/enums, and C/C++ functions/methods."""
+    lines = text.splitlines()
+    entries: list[SymbolEntry] = []
+    depth = 0
+    in_block_comment = False
+    # Stack of (qualname, body_depth, end_line) for enclosing namespaces/types
+    scope_stack: list[tuple[str, int, int, bool]] = []  # (qualname, body_depth, end_line, is_type)
+
+    for idx, raw_line in enumerate(lines):
+        lineno = idx + 1
+        while scope_stack and lineno > scope_stack[-1][2]:
+            scope_stack.pop()
+
+        code, in_block_comment = _strip_cs_line(raw_line, in_block_comment)
+        delta = code.count("{") - code.count("}")
+        stripped = code.strip()
+
+        if not stripped or stripped.startswith("#"):
+            depth = max(0, depth + delta)
+            continue
+
+        # Only inspect declarations at top-level or directly inside an enclosing namespace/type body
+        at_scope_level = (not scope_stack and depth == 0) or (
+            bool(scope_stack) and depth == scope_stack[-1][1]
+        )
+        if not at_scope_level:
+            depth = max(0, depth + delta)
+            continue
+
+        parent_qual = scope_stack[-1][0] if scope_stack else ""
+        parent_is_type = scope_stack[-1][3] if scope_stack else False
+        matched_kind: str | None = None
+        matched_name: str | None = None
+        matched_qual: str | None = None
+        push_scope = False
+        push_is_type = False
+        end_line = lineno
+
+        m_ns = _CPP_NAMESPACE_RE.match(code) if not parent_is_type else None
+        if m_ns:
+            ns_name = m_ns.group(1)
+            end_line, has_body = _find_cs_decl_end(lines, idx)
+            if has_body:
+                matched_kind = "namespace"
+                matched_name = ns_name
+                matched_qual = f"{parent_qual}::{ns_name}" if parent_qual else ns_name
+                push_scope = True
+                push_is_type = False
+        else:
+            m_anon = _CPP_TYPEDEF_ANON_RE.match(code)
+            m_type = _CPP_TYPE_RE.match(code) if not m_anon else None
+            if m_anon:
+                end_line, has_body = _find_cs_decl_end(lines, idx)
+                if has_body:
+                    # Extract trailing typedef alias on the closing line: `} MyType;`
+                    tail_line = lines[end_line - 1] if 1 <= end_line <= len(lines) else ""
+                    m_alias = re.search(r"\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", tail_line)
+                    if m_alias:
+                        t_name = m_alias.group(1)
+                        matched_kind = m_anon.group(1)
+                        matched_name = t_name
+                        matched_qual = f"{parent_qual}::{t_name}" if parent_qual else t_name
+                        push_scope = matched_kind != "enum"
+                        push_is_type = True
+            elif m_type:
+                raw_kind = " ".join(m_type.group(1).split())
+                t_name = m_type.group(2)
+                # Ignore forward declarations / variable declarations like `struct Foo *ptr;`
+                end_line, has_body = _find_cs_decl_end(lines, idx)
+                if has_body:
+                    matched_kind = raw_kind.replace(" ", "_")
+                    matched_name = t_name
+                    matched_qual = f"{parent_qual}::{t_name}" if parent_qual else t_name
+                    push_scope = not matched_kind.startswith("enum")
+                    push_is_type = True
+            elif "(" in code:
+                before_paren = code.split("(", 1)[0]
+                if "=" not in before_paren:
+                    parent_short = parent_qual.rsplit("::", 1)[-1] if parent_qual else ""
+                    m_dtor = _CPP_DTOR_RE.match(code) if parent_is_type else None
+                    if m_dtor:
+                        matched_kind = "dtor"
+                        matched_name = f"~{m_dtor.group(1)}"
+                        matched_qual = f"{parent_qual}::{matched_name}" if parent_qual else matched_name
+                        end_line, _ = _find_cs_decl_end(lines, idx)
+                    elif parent_is_type and parent_short and re.match(
+                        rf"^\s*(?:(?:explicit|inline|constexpr|virtual)\s+)*{re.escape(parent_short)}\s*\(",
+                        code,
+                    ):
+                        matched_kind = "ctor"
+                        matched_name = parent_short
+                        matched_qual = f"{parent_qual}::{parent_short}"
+                        end_line, _ = _find_cs_decl_end(lines, idx)
+                    else:
+                        m_fn = _CPP_FUNC_RE.match(code)
+                        if m_fn:
+                            fn_raw = m_fn.group(1)
+                            fn_short = fn_raw.rsplit("::", 1)[-1]
+                            if fn_short not in _CPP_NON_FUNC_NAMES and fn_raw not in _CPP_NON_FUNC_NAMES:
+                                end_line, has_body = _find_cs_decl_end(lines, idx)
+                                # Require brace body or header prototype/pure-virtual ending with `;`
+                                matched_kind = "method" if (parent_is_type or "::" in fn_raw) else "function"
+                                matched_name = fn_short
+                                if "::" in fn_raw:
+                                    matched_qual = f"{parent_qual}::{fn_raw}" if parent_qual else fn_raw
+                                elif parent_qual:
+                                    matched_qual = f"{parent_qual}::{fn_raw}"
+                                else:
+                                    matched_qual = fn_raw
+
+        if matched_kind and matched_name and matched_qual:
+            start_b, end_b = _span_for_lines(spans, lineno, end_line)
+            entries.append(
+                SymbolEntry(
+                    name=matched_name,
+                    qualname=matched_qual,
+                    kind=matched_kind,
+                    start_line=lineno,
+                    end_line=end_line,
+                    start_byte=start_b,
+                    end_byte=end_b,
+                    sig=_cs_header_sig(lines, idx),
+                )
+            )
+            if push_scope:
+                scope_stack.append((matched_qual, depth + 1, end_line, push_is_type))
+
+        depth = max(0, depth + delta)
+
+    return entries
+
+
 def _extract_regex_symbols(text: str, spans: list[tuple[int, int]], lang: str) -> list[SymbolEntry]:
     lines = text.splitlines()
     if lang == "markdown":
         return _extract_markdown_symbols(lines, spans)
+    if lang == "csharp":
+        return _extract_csharp_symbols(text, spans)
+    if lang in {"c", "cpp"}:
+        return _extract_cpp_symbols(text, spans)
 
     entries: list[SymbolEntry] = []
     for idx, line in enumerate(lines):
@@ -312,7 +767,7 @@ def _load_cached_index(idx_file: Path, file_sha: str) -> FileSymbolIndex | None:
         return None
     try:
         data: dict[str, Any] = json.loads(idx_file.read_text(encoding="utf-8"))
-        if data.get("sha256") != file_sha:
+        if data.get("sha256") != file_sha or data.get("parser_version") != _INDEX_PARSER_VERSION:
             return None
         symbols = tuple(SymbolEntry(**item) for item in data.get("symbols", []))
         return FileSymbolIndex(
@@ -332,6 +787,7 @@ def _save_cached_index(idx_file: Path, index: FileSymbolIndex) -> None:
     try:
         idx_file.parent.mkdir(parents=True, exist_ok=True)
         payload = {
+            "parser_version": _INDEX_PARSER_VERSION,
             "path": index.path,
             "sha256": index.sha256,
             "lang": index.lang,

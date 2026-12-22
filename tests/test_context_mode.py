@@ -254,6 +254,11 @@ class McpAndCliTests(unittest.TestCase):
                 "fb_read_slices",
                 "fb_apply_edits",
                 "fb_batch_search",
+                "fb_diagnose",
+                "fb_impact",
+                "fb_doc_drift",
+                "fb_refs",
+                "fb_map",
             },
         )
 

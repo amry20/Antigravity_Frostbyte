@@ -12,6 +12,9 @@ from frostbyte import __version__
 from frostbyte.config import Config
 from frostbyte.composite_tools import apply_edits, batch_search, cap_utf8_bytes, read_slices
 from frostbyte.context_store import ContextStore, fetch_and_index
+from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
+from frostbyte.refs import find_references
+from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
 
 
@@ -163,9 +166,84 @@ _TOOLS = [
                     "description": "List of patterns or {pattern, path?, regex?} objects",
                 },
                 "max_results_per_query": {"type": "integer"},
+                "context_lines": {"type": "integer", "description": "Optional ±N context lines around each match (0..12)"},
                 "max_bytes": {"type": "integer"},
             },
             "required": ["queries"],
+        },
+    },
+    {
+        "name": "fb_diagnose",
+        "description": (
+            "Run a build/test command (dotnet, pytest, ruff, cmake/idf.py), condense errors, "
+            "and auto-bundle ±N lines of code around each failing file:line in 1 call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Build/test/lint command to execute"},
+                "cwd": {"type": "string", "description": "Optional working directory"},
+                "context_lines": {"type": "integer", "default": 8},
+                "timeout_ms": {"type": "integer", "default": 60000},
+                "max_bytes": {"type": "integer", "default": 8400},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "fb_impact",
+        "description": (
+            "Analyze git diff (or explicit symbols) to list changed symbols, cross-file callers/references, "
+            "and suggested related test files in 1 call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit symbols instead of git diff"},
+                "include_tests": {"type": "boolean", "default": True},
+                "max_bytes": {"type": "integer", "default": 8400},
+            },
+        },
+    },
+    {
+        "name": "fb_doc_drift",
+        "description": (
+            "Deterministically detect contradictions and stale claims across README.md, Architecture.md, "
+            "and MEMORY.md against actual repo state (test counts, .NET TargetFramework, missing paths, retired features)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "max_bytes": {"type": "integer", "default": 8000},
+            },
+        },
+    },
+    {
+        "name": "fb_refs",
+        "description": "Find cross-file references and callers for a symbol in the repository without spawning a shell.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Symbol name or qualname (e.g. Class.Method)"},
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "limit": {"type": "integer", "default": 20},
+                "max_bytes": {"type": "integer", "default": 4096},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "fb_map",
+        "description": "Build or query the compact structural repository symbol map without spawning a shell.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "query": {"type": "string", "description": "Optional filter keyword for files/symbols"},
+                "max_bytes": {"type": "integer", "default": 4096},
+            },
         },
     },
 ]
@@ -537,9 +615,56 @@ def handle_mcp_request(
                 text = batch_search(
                     list(raw_qs or []),
                     max_results_per_query=_opt_int(args, "max_results_per_query", 12, minimum=1, maximum=50),
+                    context_lines=_opt_int(args, "context_lines", 0, minimum=0, maximum=12),
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)
+            elif name == "fb_diagnose":
+                text = diagnose_command(
+                    str(args["command"]),
+                    cwd=str(args["cwd"]) if args.get("cwd") else None,
+                    context_lines=_opt_int(args, "context_lines", 8, minimum=1, maximum=20),
+                    timeout_ms=_opt_int(args, "timeout_ms", 60_000, minimum=1000, maximum=300_000),
+                    max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
+                    store=_get_store(),
+                )
+                result = _tool_text(text)
+            elif name == "fb_impact":
+                raw_syms = args.get("symbols")
+                text = analyze_impact(
+                    root=str(args.get("root") or "."),
+                    symbols=[str(s) for s in raw_syms] if isinstance(raw_syms, list) else None,
+                    include_tests=bool(args.get("include_tests", True)),
+                    max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
+                )
+                result = _tool_text(text)
+            elif name == "fb_doc_drift":
+                rep = detect_doc_drift(
+                    root=str(args.get("root") or "."),
+                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=512, maximum=8800),
+                )
+                result = _tool_text(str(rep["rendered"]))
+            elif name == "fb_refs":
+                root_p = Path(str(args.get("root") or ".")).resolve()
+                _, ref_out, _, _, _ = find_references(
+                    str(args["symbol"]),
+                    root_p,
+                    limit=_opt_int(args, "limit", 20, minimum=1, maximum=100),
+                    max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
+                    index_dir=cfg.symbol_index_dir,
+                )
+                result = _tool_text(ref_out)
+            elif name == "fb_map":
+                root_p = Path(str(args.get("root") or ".")).resolve()
+                map_p = default_map_path(cfg.data_dir / "repo_maps", root_p)
+                _, map_out, _, _, _ = build_repo_map(
+                    root_p,
+                    map_path=map_p,
+                    index_dir=cfg.symbol_index_dir,
+                    query=str(args["query"]) if args.get("query") else None,
+                    max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
+                )
+                result = _tool_text(map_out)
             else:
                 return {
                     "jsonrpc": "2.0",
@@ -621,7 +746,7 @@ def serve_stdio(cfg: Config) -> int:
             if shared_store is None and isinstance(req, dict) and req.get("method") == "tools/call":
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
                 tool_name = str(params.get("name") or "")
-                if tool_name in {"fb_execute", "fb_batch", "fb_index", "fb_search", "fb_stats", "fb_fetch", "fb_read_slices"}:
+                if tool_name in {"fb_execute", "fb_batch", "fb_index", "fb_search", "fb_stats", "fb_fetch", "fb_read_slices", "fb_diagnose"}:
                     try:
                         shared_store = ContextStore(cfg.context_db_path)
                     except Exception:

@@ -64,6 +64,226 @@ _NOISE_SIGNAL_KEEP_RE = re.compile(
     r"(?i)\b(?:error|exception|traceback|fatal|failed|failure|panic|segfault)\b"
 )
 
+_DOTNET_DETECT_RE = re.compile(
+    r"(?:MSBuild version|Determining projects to restore|Build (?:FAILED|succeeded)\.|"
+    r"(?:Passed|Failed)!\s*-\s*Failed:\s*\d+|:\s*(?:error|warning)\s+(?:CS|MSB|NETSDK|NU)\d+)",
+    re.IGNORECASE,
+)
+_DOTNET_ERR_RE = re.compile(r":\s*(?:fatal\s+)?error\s+[A-Z]+\d+\s*:|^\s*Failed\s+\S+", re.IGNORECASE)
+_DOTNET_WARN_RE = re.compile(r":\s*warning\s+[A-Z]+\d+\s*:", re.IGNORECASE)
+_DOTNET_SUMMARY_RE = re.compile(
+    r"(?:^Build (?:FAILED|succeeded)\.|^\s*\d+\s+(?:Warning|Error)\(s\)|^Time Elapsed|"
+    r"^(?:Passed|Failed)!\s*-\s*Failed:|^\s*Total tests:|^\s*Passed:|^\s*Failed:)",
+    re.IGNORECASE,
+)
+
+_PYTEST_DETECT_RE = re.compile(
+    r"(?:={3,}\s*(?:FAILURES|ERRORS|short test summary info|test session starts)\s*={3,}|"
+    r"^\s*FAILED\s+\S+::\S+)"
+)
+_PYTEST_FRAMEWORK_FRAME_RE = re.compile(
+    r"(?:site-packages|dist-packages|_pytest[/\\]|pluggy[/\\]|importlib|unittest[/\\]case\.py)",
+    re.IGNORECASE,
+)
+
+_CPP_BUILD_DETECT_RE = re.compile(
+    r"(?:^\[\s*\d+%\]\s+(?:Building|Linking)|^ninja:\s|CMake Error|idf\.py|"
+    r"[^\s:]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx):\d+(?::\d+)?:\s*(?:fatal\s+)?(?:error|warning):|"
+    r"undefined reference to\s)",
+    re.IGNORECASE,
+)
+_CPP_ERR_RE = re.compile(
+    r"(?:[^\s:]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx):\d+(?::\d+)?:\s*(?:fatal\s+)?error:|"
+    r"CMake Error|undefined reference to\s|collect2:\s*error:|ninja:\s*build stopped|make(?:\[\d+\])?:\s*\*\*\*)",
+    re.IGNORECASE,
+)
+_CPP_WARN_RE = re.compile(
+    r"[^\s:]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx):\d+(?::\d+)?:\s*warning:",
+    re.IGNORECASE,
+)
+
+
+def _condense_dotnet_output(lines: list[str]) -> list[str] | None:
+    """Condense verbose MSBuild / dotnet build & test output to errors, unique warnings, and summary."""
+    errors: list[str] = []
+    seen_errors: dict[str, int] = {}
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    summary: list[str] = []
+    failed_blocks: list[str] = []
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        s = ln.strip()
+        if not s:
+            i += 1
+            continue
+        if s.startswith("Failed ") and " [" in s:
+            failed_blocks.append(ln)
+            # Capture up to 6 detail lines (Error Message / Stack Trace)
+            j = i + 1
+            captured = 0
+            while j < n and captured < 6:
+                nxt = lines[j]
+                ns = nxt.strip()
+                if ns.startswith(("Failed ", "Passed ", "Skipped ", "Failed!", "Passed!")):
+                    break
+                if ns:
+                    failed_blocks.append(nxt)
+                    captured += 1
+                j += 1
+            i = j
+            continue
+        if _DOTNET_ERR_RE.search(ln):
+            key = re.sub(r"\[[^\]]+\.csproj\]\s*$", "", s).strip()
+            if key not in seen_errors:
+                seen_errors[key] = 1
+                errors.append(ln)
+            else:
+                seen_errors[key] += 1
+        elif _DOTNET_WARN_RE.search(ln):
+            key = re.sub(r"\[[^\]]+\.csproj\]\s*$", "", s).strip()
+            if key not in seen_warnings:
+                seen_warnings.add(key)
+                if len(warnings) < 8:
+                    warnings.append(ln)
+        elif _DOTNET_SUMMARY_RE.search(s):
+            summary.append(ln)
+        i += 1
+
+    if not errors and not failed_blocks and not summary:
+        return None
+
+    out: list[str] = []
+    if errors:
+        out.append(f"[dotnet errors: {len(errors)} unique]")
+        for e in errors[:25]:
+            key = re.sub(r"\[[^\]]+\.csproj\]\s*$", "", e.strip()).strip()
+            cnt = seen_errors.get(key, 1)
+            out.append(f"{e} (x{cnt})" if cnt > 1 else e)
+        if len(errors) > 25:
+            out.append(f"... +{len(errors) - 25} more unique errors omitted")
+    if failed_blocks:
+        out.append("[dotnet failed tests]")
+        out.extend(failed_blocks[:40])
+    if warnings:
+        extra_w = len(seen_warnings) - len(warnings)
+        out.append(f"[dotnet warnings: {len(seen_warnings)} unique]")
+        out.extend(warnings)
+        if extra_w > 0:
+            out.append(f"... +{extra_w} more unique warnings omitted")
+    if summary:
+        out.append("[dotnet summary]")
+        out.extend(summary[-8:])
+    return out
+
+
+def _condense_pytest_output(lines: list[str]) -> list[str] | None:
+    """Condense pytest tracebacks by stripping third-party/framework frames while preserving repo frames."""
+    has_framework = any(_PYTEST_FRAMEWORK_FRAME_RE.search(ln) for ln in lines)
+    has_failures = any("FAILURES" in ln or "short test summary info" in ln or ln.lstrip().startswith("FAILED ") for ln in lines)
+    if not (has_framework or has_failures):
+        return None
+
+    out: list[str] = []
+    in_framework_frame = False
+    skipped_fw_lines = 0
+
+    def _flush_fw() -> None:
+        nonlocal skipped_fw_lines
+        if skipped_fw_lines > 0:
+            out.append(f"  ... [{skipped_fw_lines} framework/site-packages traceback lines omitted]")
+            skipped_fw_lines = 0
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith(("===", "___", "FAILED ", "ERROR ", "E   ")):
+            _flush_fw()
+            in_framework_frame = False
+            out.append(ln)
+            continue
+        if _PYTEST_FRAMEWORK_FRAME_RE.search(ln):
+            in_framework_frame = True
+            skipped_fw_lines += 1
+            continue
+        if in_framework_frame:
+            # Stay skipping framework frame body until next file/header/assertion line
+            if re.match(r"^\S+:\d+:", s) or s.startswith(("File ", "> ", "E ")):
+                _flush_fw()
+                in_framework_frame = False
+                out.append(ln)
+            else:
+                skipped_fw_lines += 1
+            continue
+        out.append(ln)
+    _flush_fw()
+    return out if len(out) < len(lines) else None
+
+
+def _condense_cpp_build_output(lines: list[str]) -> list[str] | None:
+    """Condense verbose C/C++ / CMake / ESP-IDF build logs to root-cause errors and unique warnings."""
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    tail_summary: list[str] = []
+
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s:
+            continue
+        if _CPP_ERR_RE.search(ln):
+            if s not in seen_errors:
+                seen_errors.add(s)
+                errors.append(ln)
+                if idx + 1 < len(lines) and lines[idx + 1].strip() and not _CPP_ERR_RE.search(lines[idx + 1]):
+                    nxt = lines[idx + 1]
+                    if len(nxt) <= 180:
+                        errors.append(nxt)
+        elif _CPP_WARN_RE.search(ln):
+            if s not in seen_warnings:
+                seen_warnings.add(s)
+                if len(warnings) < 8:
+                    warnings.append(ln)
+        elif any(tok in s.lower() for tok in ("build failed", "build complete", "errors generated", "ninja: build stopped")):
+            tail_summary.append(ln)
+
+    if not errors and not warnings:
+        return None
+    out: list[str] = []
+    if errors:
+        out.append(f"[c/cpp errors: {len(seen_errors)} unique]")
+        out.extend(errors[:40])
+    if warnings:
+        extra_w = len(seen_warnings) - len(warnings)
+        out.append(f"[c/cpp warnings: {len(seen_warnings)} unique]")
+        out.extend(warnings)
+        if extra_w > 0:
+            out.append(f"... +{extra_w} more unique warnings omitted")
+    if tail_summary:
+        out.extend(tail_summary[-4:])
+    return out
+
+
+def _try_condense_toolchain_output(lines: list[str]) -> tuple[list[str], str] | None:
+    """Detect and apply specialized condensation for .NET/MSBuild, pytest, or C/C++/CMake/ESP-IDF logs."""
+    sample = "\n".join(lines[:120] + lines[-40:])
+    if _DOTNET_DETECT_RE.search(sample):
+        res = _condense_dotnet_output(lines)
+        if res:
+            return res, "dotnet_msbuild"
+    if _PYTEST_DETECT_RE.search(sample):
+        res = _condense_pytest_output(lines)
+        if res:
+            return res, "pytest_traceback"
+    if _CPP_BUILD_DETECT_RE.search(sample):
+        res = _condense_cpp_build_output(lines)
+        if res:
+            return res, "cpp_cmake"
+    return None
+
 
 def _filter_dependency_noise_lines(lines: list[str]) -> tuple[list[str], int]:
     """Filter bulk third-party/generated path noise lines before head/tail truncation."""
@@ -744,13 +964,18 @@ def condense(text: str, max_bytes: int = 2048, *, safe_max_bytes: int = 32768) -
             candidate_lines, strategy = json_summary
             omitted = max(0, raw_lines - len(candidate_lines))
         else:
-            filtered_lines, noise_dropped = _filter_dependency_noise_lines(candidate_lines)
-            if noise_dropped > 0:
-                candidate_lines = filtered_lines
-                omitted = max(omitted, noise_dropped)
-                strategy = "noise_filter"
+            tc_summary = _try_condense_toolchain_output(candidate_lines)
+            if tc_summary is not None:
+                candidate_lines, strategy = tc_summary
+                omitted = max(0, raw_lines - len(candidate_lines))
             else:
-                strategy = "head_tail"
+                filtered_lines, noise_dropped = _filter_dependency_noise_lines(candidate_lines)
+                if noise_dropped > 0:
+                    candidate_lines = filtered_lines
+                    omitted = max(omitted, noise_dropped)
+                    strategy = "noise_filter"
+                else:
+                    strategy = "head_tail"
 
     candidate_body = "\n".join(candidate_lines)
 

@@ -204,6 +204,103 @@ class TestSymbolReader(unittest.TestCase):
             self.assertIn("kind|qualname|lines|sig", out_line)
             self.assertNotIn("kind|qualname|lines|bytes|sig", out_line)
 
+    def test_csharp_outline_symbol_extract_and_cache_version_invalidation(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            idx_dir = tmp_path / "idx"
+            cs_file = tmp_path / "ADSendNativeService.cs"
+            cs_file.write_text(
+                (
+                    "using System;\n"
+                    "using System.Runtime.InteropServices;\n"
+                    "using System.Threading;\n"
+                    "using System.Threading.Tasks;\n\n"
+                    "namespace NSIDigitizerCSW.Services;\n\n"
+                    "public record PacketHeader(int Id, int Length);\n\n"
+                    "public sealed partial class ADSendNativeService : IDisposable\n"
+                    "{\n"
+                    "    private readonly SemaphoreSlim _lock = new(1, 1);\n"
+                    "    private bool _disposed;\n\n"
+                    "    public delegate void PacketCallback(int code);\n\n"
+                    "    public ADSendNativeService(int port)\n"
+                    "    {\n"
+                    "        _disposed = port < 0;\n"
+                    "    }\n\n"
+                    '    [DllImport("adsend.dll")]\n'
+                    "    private static extern int NativeSend(IntPtr handle, byte[] buffer, int length);\n\n"
+                    "    public async Task<bool> SendAsync(\n"
+                    "        ReadOnlyMemory<byte> payload,\n"
+                    "        CancellationToken ct = default)\n"
+                    "    {\n"
+                    "        if (payload.IsEmpty)\n"
+                    "        {\n"
+                    "            return false;\n"
+                    "        }\n"
+                    "        return await Task.FromResult(true);\n"
+                    "    }\n\n"
+                    "    public bool IsReady() => !_disposed;\n\n"
+                    "    public void Dispose()\n"
+                    "    {\n"
+                    "        _disposed = true;\n"
+                    "    }\n\n"
+                    "    private struct NativeBuffer\n"
+                    "    {\n"
+                    "        public int Reset() => 0;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                encoding="utf-8",
+            )
+
+            code, outline, _, _, hit1 = format_outline(cs_file, index_dir=idx_dir)
+            self.assertEqual(code, 0)
+            self.assertFalse(hit1)
+            self.assertIn("namespace|NSIDigitizerCSW.Services|", outline)
+            self.assertIn("record|PacketHeader|", outline)
+            self.assertIn("class|ADSendNativeService|", outline)
+            self.assertIn("delegate|ADSendNativeService.PacketCallback|", outline)
+            self.assertIn("ctor|ADSendNativeService.ADSendNativeService|", outline)
+            self.assertIn("method|ADSendNativeService.NativeSend|", outline)
+            self.assertIn("method|ADSendNativeService.SendAsync|", outline)
+            self.assertIn("method|ADSendNativeService.IsReady|", outline)
+            self.assertIn("method|ADSendNativeService.Dispose|", outline)
+            self.assertIn("struct|ADSendNativeService.NativeBuffer|", outline)
+            self.assertIn("method|ADSendNativeService.NativeBuffer.Reset|", outline)
+            # Must NOT misclassify field initializers or control-flow statements as methods
+            self.assertNotIn("_lock", outline)
+            self.assertNotIn("|if|", outline)
+
+            # Extract single method by qualname
+            c_sym, sym_out, _, _, hit2 = extract_symbol(cs_file, "ADSendNativeService.SendAsync", index_dir=idx_dir)
+            self.assertEqual(c_sym, 0)
+            self.assertTrue(hit2)
+            self.assertIn("public async Task<bool> SendAsync(", sym_out)
+            self.assertIn("return await Task.FromResult(true);", sym_out)
+            self.assertNotIn("public void Dispose()", sym_out)
+
+            # Signatures-only on class lists child methods without bodies
+            c_sig, sig_out, _, _, _ = extract_symbol(
+                cs_file, "ADSendNativeService", index_dir=idx_dir, signatures_only=True
+            )
+            self.assertEqual(c_sig, 0)
+            self.assertIn("ADSendNativeService.SendAsync", sig_out)
+            self.assertNotIn("Task.FromResult", sig_out)
+
+            # Stale cache entry without parser_version (e.g., old 0-symbol cache) must auto-invalidate
+            cached_files = list(idx_dir.glob("*.json"))
+            self.assertEqual(len(cached_files), 1)
+            stale = json.loads(cached_files[0].read_text(encoding="utf-8"))
+            stale.pop("parser_version", None)
+            stale["symbols"] = []
+            cached_files[0].write_text(json.dumps(stale), encoding="utf-8")
+
+            c_re, out_re, _, _, hit_re = format_outline(cs_file, index_dir=idx_dir)
+            self.assertEqual(c_re, 0)
+            self.assertFalse(hit_re)
+            self.assertIn("method|ADSendNativeService.SendAsync|", out_re)
+
 
 if __name__ == "__main__":
     unittest.main()

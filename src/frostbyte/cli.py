@@ -125,7 +125,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--codex", action="store_true", help="Install Codex integration (~/.codex) only")
     p_install.add_argument("--all", action="store_true", help="Install both Antigravity and OpenAI Codex integrations")
 
-    sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
+    p_doctor = sub.add_parser("doctor", help="Check frostbyte environment and plugin status")
+    p_doctor.add_argument("--doc-drift", action="store_true", help="Also run deterministic doc-drift audit on current workspace")
+    p_doctor.add_argument("--root", default=".", help="Workspace root for --doc-drift (default: current directory)")
 
     p_plan_vote = sub.add_parser("plan-vote", help="Record pre-execution 3-party plan consensus vote")
     p_plan_vote.add_argument("--sid", required=True, help="Collab blackboard session key")
@@ -1636,6 +1638,10 @@ def main(argv: list[str] | None = None) -> int:
             "codex_issues": codex_issues,
             "hygiene": audit_gemini_hygiene(),
         }
+        if getattr(args, "doc_drift", False):
+            from .dev_tools import detect_doc_drift
+
+            report["doc_drift"] = detect_doc_drift(root=str(getattr(args, "root", ".") or "."))
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
         return 0
 
