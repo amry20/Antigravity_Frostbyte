@@ -195,8 +195,8 @@ _TOOLS = [
     {
         "name": "fb_impact",
         "description": (
-            "Analyze git diff (or explicit symbols) to list changed symbols, cross-file callers/references, "
-            "and suggested related test files in 1 call."
+            "Analyze git diff (or explicit symbols) to list changed symbols, cross-file callers/references "
+            "(bounded transitive hops + heuristic interface/DI relations), and suggested related test files in 1 call."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,6 +204,7 @@ _TOOLS = [
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
                 "symbols": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit symbols instead of git diff"},
                 "include_tests": {"type": "boolean", "default": True},
+                "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 3, "description": "Transitive caller hop depth (1=direct, 2=callers-of-callers, max 3)"},
                 "max_bytes": {"type": "integer", "default": 8400},
             },
         },
@@ -211,13 +212,15 @@ _TOOLS = [
     {
         "name": "fb_doc_drift",
         "description": (
-            "Deterministically detect contradictions and stale claims across README.md, Architecture.md, "
-            "and MEMORY.md against actual repo state (test counts, .NET TargetFramework, missing paths, retired features)."
+            "Deterministically detect contradictions and stale claims across active repo markdown docs "
+            "against actual repo state (test counts, .NET TargetFramework, missing paths, retired features). "
+            "Excludes vendored/third-party and backup directories by default."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "include_vendored": {"type": "boolean", "default": False, "description": "Include vendored/third-party subdirectories in drift scan"},
                 "max_bytes": {"type": "integer", "default": 8000},
             },
         },
@@ -244,6 +247,7 @@ _TOOLS = [
             "properties": {
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
                 "query": {"type": "string", "description": "Optional filter keyword for files/symbols"},
+                "limit": {"type": "integer", "default": 40, "description": "Max files to display before omitting (1-120)"},
                 "max_bytes": {"type": "integer", "default": 4096},
             },
         },
@@ -638,12 +642,14 @@ def handle_mcp_request(
                     root=str(args.get("root") or "."),
                     symbols=[str(s) for s in raw_syms] if isinstance(raw_syms, list) else None,
                     include_tests=bool(args.get("include_tests", True)),
+                    depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
                     max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
                 )
                 result = _tool_text(text)
             elif name == "fb_doc_drift":
                 rep = detect_doc_drift(
                     root=str(args.get("root") or "."),
+                    include_vendored=bool(args.get("include_vendored", False)),
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=512, maximum=8800),
                 )
                 result = _tool_text(str(rep["rendered"]))
@@ -665,6 +671,7 @@ def handle_mcp_request(
                     map_path=map_p,
                     index_dir=cfg.symbol_index_dir,
                     query=str(args["query"]) if args.get("query") else None,
+                    limit=_opt_int(args, "limit", 40, minimum=1, maximum=120),
                     max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
                 )
                 result = _tool_text(map_out)

@@ -507,7 +507,149 @@ def apply_edits(
     }
 
 
-_IGNORE_FILENAMES = (".gitignore", ".cbmignore")
+_IGNORE_FILENAMES = (".gitignore", ".cbmignore", ".fbignore")
+
+VENDORED_DIR_NAMES_LOWER = frozenset({
+    "vendor",
+    "vendored",
+    "third_party",
+    "third-party",
+    "thirdparty",
+    "3rdparty",
+    "3rd-party",
+    "3rd_party",
+    "external",
+    "extern",
+    "deps",
+    "submodules",
+    "contrib",
+    "bower_components",
+    # Common embedded / C / C++ vendored libraries
+    "mbedtls",
+    "openssl",
+    "wolfssl",
+    "boringssl",
+    "zlib",
+    "libcurl",
+    "curl",
+    "pcre",
+    "pcre2",
+    "sqlite",
+    "sqlite3",
+    "googletest",
+    "catch2",
+    "boost",
+    "eigen",
+    "protobuf",
+    "grpc",
+    "fftw",
+    "libsodium",
+    "cjson",
+    "nlohmann",
+    "libmseed",
+    "mxml",
+    "expat",
+    "libpng",
+    "libjpeg",
+    "freetype",
+    "harfbuzz",
+    "lua",
+    "lz4",
+    "zstd",
+    "brotli",
+    "bzip2",
+    "xz",
+    "libuv",
+    "libevent",
+    "nghttp2",
+    "fmt",
+    "spdlog",
+    "abseil",
+    "re2",
+    "snappy",
+    "yaml-cpp",
+    "rapidjson",
+    "xxhash",
+    "miniz",
+    "tinyxml",
+    "tinyxml2",
+    "stb",
+    "imgui",
+    "glfw",
+    "sdl",
+    "sdl2",
+    "lwip",
+    "freertos",
+    "cmsis",
+})
+
+BACKUP_ARCHIVE_DIR_NAMES_LOWER = frozenset({
+    ".backup",
+    "backup",
+    "backups",
+    "_backup",
+    "old_backups",
+    "archive",
+    "archives",
+    "_archive",
+    "legacy",
+    "old",
+    "bak",
+    "publish",
+    "published",
+    "staging",
+    "snapshots",
+    "deprecated",
+    "obsolete",
+})
+
+_VENDORED_RELEASE_DIR_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_.-]*-v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?$"
+)
+_BACKUP_ARCHIVE_TOKEN_RE = re.compile(
+    r"(?:^|[\s_.-])(backup|backups|bak|archive|archives|old|copy|copied|deprecated|obsolete|publish|published)(?:$|[\s_.-])",
+    re.IGNORECASE,
+)
+
+
+def is_upstream_vendored_subtree(dir_path: Path) -> bool:
+    """Detect embedded upstream third-party packages (e.g. autotools/COPYING/AUTHORS trees)."""
+    try:
+        names = {p.name.lower() for p in dir_path.iterdir() if p.is_file()}
+    except OSError:
+        return False
+    has_license = any(n in names for n in ("copying", "copying.txt", "licence", "license", "license.txt"))
+    has_autotools = any(n in names for n in ("configure.ac", "configure.in", "makefile.am"))
+    if has_license and has_autotools:
+        return True
+    if has_license and "authors" in names and any(
+        n in names for n in ("changelog", "cmakelists.txt", "meson.build", "configure")
+    ):
+        return True
+    return False
+
+
+def is_vendored_or_backup_dir(
+    dirname: str,
+    *,
+    dir_path: Path | None = None,
+    include_vendored: bool = False,
+) -> bool:
+    """Return True if a directory represents vendored third-party code or a backup/archive copy."""
+    dl = dirname.lower()
+    if (
+        dl in BACKUP_ARCHIVE_DIR_NAMES_LOWER
+        or "backup" in dl
+        or "archive" in dl
+        or _BACKUP_ARCHIVE_TOKEN_RE.search(dl)
+    ):
+        return True
+    if not include_vendored:
+        if dl in VENDORED_DIR_NAMES_LOWER or _VENDORED_RELEASE_DIR_RE.match(dirname):
+            return True
+        if dir_path is not None and is_upstream_vendored_subtree(dir_path):
+            return True
+    return False
 
 
 def _find_ignore_root(search_root: Path, base_root: Path | None = None) -> Path:
@@ -755,6 +897,8 @@ def _search_with_rg(
     slash_prefix = str(base_root) + "/"
     line_cap = limit * (2 * ctx + 2) if ctx > 0 else limit
     hits: list[str] = []
+    match_count = 0
+    trailing_ctx = 0
     for line in (stdout or "").splitlines():
         try:
             rel_part = line
@@ -762,12 +906,48 @@ def _search_with_rg(
                 rel_part = rel_part[len(sep_prefix):]
             elif rel_part.startswith(slash_prefix):
                 rel_part = rel_part[len(slash_prefix):]
-            hits.append(rel_part[:220])
+            clipped = _clip_search_line(rel_part, 320)
         except Exception:
-            hits.append(line[:220])
+            clipped = _clip_search_line(line, 320)
+        if ctx > 0:
+            is_match = clipped != "--" and bool(_RG_MATCH_LINE_RE.match(clipped))
+            if match_count >= limit:
+                if is_match or clipped == "--" or trailing_ctx >= ctx:
+                    break
+                trailing_ctx += 1
+                hits.append(clipped)
+                continue
+            hits.append(clipped)
+            if is_match:
+                match_count += 1
+                trailing_ctx = 0
+        else:
+            hits.append(clipped)
+            match_count += 1
+            if match_count >= limit:
+                break
         if len(hits) >= line_cap:
             break
     return hits
+
+
+_RG_MATCH_LINE_RE = re.compile(r"^.+?:\d+:")
+
+
+def _clip_search_line(text: str, max_chars: int = 320) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _count_search_matches(hits: list[str], ctx: int) -> int:
+    if ctx <= 0:
+        return sum(1 for h in hits if not h.startswith("["))
+    return sum(
+        1
+        for h in hits
+        if h != "--" and not h.startswith("[") and bool(_RG_MATCH_LINE_RE.match(h))
+    )
 
 
 def _search_python_fallback(
@@ -845,7 +1025,7 @@ def _search_python_fallback(
                         e = min(total_ln - 1, idx0 + ctx)
                         for j in range(s, e + 1):
                             sep = ":" if j == idx0 else "-"
-                            hits.append(f"{rel}{sep}{j + 1}{sep}{all_lines[j][:180]}")
+                            hits.append(_clip_search_line(f"{rel}{sep}{j + 1}{sep}{all_lines[j]}", 320))
                         match_count += 1
                         if match_count >= limit:
                             return hits
@@ -857,7 +1037,7 @@ def _search_python_fallback(
                             break
                         scan_line = line[:4096] if len(line) > 4096 else line
                         if rx.search(scan_line):
-                            hits.append(f"{rel}:{lineno}: {scan_line.strip()[:160]}")
+                            hits.append(_clip_search_line(f"{rel}:{lineno}: {scan_line.strip()}", 320))
                             match_count += 1
                             if match_count >= limit:
                                 return hits
@@ -948,17 +1128,17 @@ def batch_search(
             )
 
         if hits:
-            real_hits = [h for h in hits if not h.startswith("[")]
-            if not real_hits:
+            match_count = _count_search_matches(hits, ctx)
+            if match_count == 0:
                 section_specs.append((f"## `{pattern}` (0 hits)", hits))
-            elif len(real_hits) >= max_results_per_query:
+            elif match_count >= max_results_per_query:
                 hdr = (
-                    f"## `{pattern}` ({len(real_hits)}+ hits, capped at {max_results_per_query} "
+                    f"## `{pattern}` ({match_count}+ hits, capped at {max_results_per_query} "
                     "— ringkasan; baca baris asli sebelum edit atau klaim pasti)"
                 )
                 section_specs.append((hdr, hits))
             else:
-                section_specs.append((f"## `{pattern}` ({len(real_hits)} hits)", hits))
+                section_specs.append((f"## `{pattern}` ({match_count} hits)", hits))
         else:
             section_specs.append((f"## `{pattern}` (0 hits)", []))
 

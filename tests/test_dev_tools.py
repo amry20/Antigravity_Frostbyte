@@ -708,6 +708,401 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertTrue(rep["ok"], f"Unexpected drift findings: {rep['findings']}")
             self.assertEqual(rep["findings"], [])
 
+    def test_doc_drift_skips_pcre2_and_upstream_autotools_subtrees_with_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Root\nClean docs.\n", encoding="utf-8")
+            pcre2 = root / "SeedLink" / "ringserver" / "pcre2"
+            pcre2.mkdir(parents=True)
+            (pcre2 / "README.md").write_text(
+                "# PCRE2\nPlease rename `src/config.h.generic` to `src/config.h`.\nSee `src/missing_upstream.c`.\n",
+                encoding="utf-8",
+            )
+            custom_up = root / "deps_custom" / "mylib"
+            custom_up.mkdir(parents=True)
+            (custom_up / "COPYING").write_text("BSD License\n", encoding="utf-8")
+            (custom_up / "configure.ac").write_text("AC_INIT([mylib], [1.0])\n", encoding="utf-8")
+            (custom_up / "README.md").write_text("# mylib\nSee `src/missing_mylib.c`.\n", encoding="utf-8")
+
+            # Default excludes both pcre2 and autotools+COPYING upstream subtrees
+            rep_default = detect_doc_drift(root=str(root))
+            self.assertEqual(rep_default["docs_checked"], ["README.md"])
+            self.assertTrue(rep_default["ok"])
+
+            # Explicit opt-in includes vendored docs, while still skipping rename instruction lines
+            rep_all = detect_doc_drift(root=str(root), include_vendored=True)
+            self.assertIn("SeedLink/ringserver/pcre2/README.md", rep_all["docs_checked"])
+            details = "\n".join(f["detail"] for f in rep_all["findings"])
+            self.assertNotIn("config.h.generic", details)
+            self.assertIn("missing_upstream.c", details)
+
+    def test_impact_transitive_callers_and_interface_di_relations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "leaf.py").write_text(
+                "def leaf_calc(x: int) -> int:\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "mid.py").write_text(
+                "from src.leaf import leaf_calc\n\ndef mid_process(v: int) -> int:\n    return leaf_calc(v) + 1\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "top.py").write_text(
+                "from src.mid import mid_process\n\ndef top_entry(v: int) -> int:\n    return mid_process(v)\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_top.py").write_text(
+                "from src.top import top_entry\n\ndef test_entry():\n    assert top_entry(3) == 7\n",
+                encoding="utf-8",
+            )
+
+            out_d2 = analyze_impact(root=str(root), symbols=["leaf_calc"], depth=2)
+            self.assertIn("depth=2", out_d2)
+            self.assertIn("Transitive Callers (hop 2)", out_d2)
+            self.assertIn("mid_process", out_d2)
+            self.assertIn("top.py", out_d2)
+
+            out_d1 = analyze_impact(root=str(root), symbols=["leaf_calc"], depth=1)
+            self.assertIn("depth=1", out_d1)
+            self.assertNotIn("Transitive Callers (hop 2)", out_d1)
+
+            # C# interface / DI relation discovery
+            cs_root = root / "cs_app"
+            cs_root.mkdir()
+            (cs_root / "ISensorService.cs").write_text(
+                "namespace Demo;\npublic interface ISensorService {\n    int ReadSample();\n}\n",
+                encoding="utf-8",
+            )
+            (cs_root / "SensorService.cs").write_text(
+                "namespace Demo;\npublic class SensorService : ISensorService {\n    public int ReadSample() { return 42; }\n}\n",
+                encoding="utf-8",
+            )
+            (cs_root / "Startup.cs").write_text(
+                "namespace Demo;\npublic class Startup {\n    public void Configure() { AddSingleton<ISensorService, SensorService>(); }\n}\n",
+                encoding="utf-8",
+            )
+            out_di = analyze_impact(root=str(cs_root), symbols=["SensorService.ReadSample"], depth=2)
+            self.assertIn("Interface / DI Relations", out_di)
+            self.assertIn("ISensorService.ReadSample", out_di)
+
+    def test_fb_map_omitted_dir_rollup_and_copy_dir_exclusion(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "NSIDigitizerCSW" / "Components").mkdir(parents=True)
+            (root / "NSIDigitizerCSW" / "Services").mkdir(parents=True)
+            (root / "NSIDigitizerCSW_old" / "Services").mkdir(parents=True)
+            (root / "NSIDigitizerCSW_copy").mkdir(parents=True)
+            (root / "Publish" / "NSIDigitizerCSW").mkdir(parents=True)
+            (root / "SeedLink" / "ringserver" / "pcre2").mkdir(parents=True)
+
+            for i in range(18):
+                (root / "NSIDigitizerCSW" / "Components" / f"Comp{i:02d}.cs").write_text(
+                    f"namespace NSIDigitizerCSW;\npublic class Comp{i:02d} {{ public void Render() {{}} }}\n",
+                    encoding="utf-8",
+                )
+            big_lines = "\n".join(f"    public void Load{i:03d}() {{}}" for i in range(120))
+            (root / "NSIDigitizerCSW" / "Services" / "SystemConfiguration.cs").write_text(
+                f"namespace NSIDigitizerCSW;\npublic class SystemConfiguration {{\n{big_lines}\n}}\n",
+                encoding="utf-8",
+            )
+            (root / "NSIDigitizerCSW_old" / "Services" / "SystemConfiguration.cs").write_text(
+                "public class OldConfig {}\n",
+                encoding="utf-8",
+            )
+            (root / "NSIDigitizerCSW_copy" / "CopyFile.cs").write_text(
+                "public class CopyFile {}\n",
+                encoding="utf-8",
+            )
+            (root / "Publish" / "NSIDigitizerCSW" / "PubFile.cs").write_text(
+                "public class PubFile {}\n",
+                encoding="utf-8",
+            )
+            (root / "SeedLink" / "ringserver" / "pcre2" / "pcre2.c").write_text(
+                "int pcre2_match(void) { return 0; }\n",
+                encoding="utf-8",
+            )
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                query="NSIDigitizerCSW",
+                limit=8,
+                max_bytes=2048,
+            )
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(len(out.encode("utf-8")), 2048)
+            self.assertNotIn("OldConfig", out)
+            self.assertNotIn("CopyFile", out)
+            self.assertNotIn("PubFile", out)
+            self.assertNotIn("pcre2", out)
+            self.assertIn("Omitted dirs:", out)
+            self.assertIn("NSIDigitizerCSW/Services/", out)
+            self.assertIn("SystemConfiguration.cs", out)
+
+            # Verify MCP wiring accepts new optional params (limit, depth, include_vendored)
+            cfg = Config(data_dir=Path(tmp) / "data")
+            store = ContextStore(cfg.context_db_path)
+            r_map = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_map",
+                        "arguments": {"root": str(root), "query": "NSIDigitizerCSW", "limit": 8, "max_bytes": 2048},
+                    },
+                },
+                cfg,
+                store=store,
+            )
+            self.assertFalse(r_map["result"].get("isError", False))
+            self.assertIn("Omitted dirs:", r_map["result"]["content"][0]["text"])
+
+            r_imp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_impact",
+                        "arguments": {"root": str(root), "symbols": ["SystemConfiguration"], "depth": 2},
+                    },
+                },
+                cfg,
+                store=store,
+            )
+            self.assertFalse(r_imp["result"].get("isError", False))
+            self.assertIn("depth=2", r_imp["result"]["content"][0]["text"])
+
+            r_drift = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_doc_drift",
+                        "arguments": {"root": str(root), "include_vendored": False},
+                    },
+                },
+                cfg,
+                store=store,
+            )
+            self.assertFalse(r_drift["result"].get("isError", False))
+
+    def test_csharp_value_tuple_return_types_outline_and_impact_no_md_noise(self) -> None:
+        from frostbyte.dev_tools import _resolve_enclosing_symbol
+        from frostbyte.refs import find_references
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Services").mkdir()
+            (root / "Controllers").mkdir()
+            (root / "Examples" / "Metadata").mkdir(parents=True)
+
+            sys_cfg = root / "Services" / "SystemConfiguration.cs"
+            sys_cfg.write_text(
+                "namespace NSIDigitizerCSW.Services;\n\n"
+                "public class AppConfiguration\n"
+                "{\n"
+                "    private readonly (int a, int b) _pair = (1, 2);\n"
+                "    private static readonly int _anchor = ApplyWaveserverConfig();\n\n"
+                "    public async Task<(bool success, bool hasError, string message, ApplyReport report)> ApplyNewSettings(SignalRCommandRequest cmd)\n"
+                "    {\n"
+                "        var ok = ApplyWaveserverConfig();\n"
+                "        return (ok, !ok, \"done\", new ApplyReport());\n"
+                "    }\n\n"
+                "    public Dictionary<string, List<(int a, string b)>> GetBuckets()\n"
+                "    {\n"
+                "        return new();\n"
+                "    }\n\n"
+                "    public (bool ok, string? err)? ValidateQuick()\n"
+                "    {\n"
+                "        return (true, null);\n"
+                "    }\n\n"
+                "    public static bool ApplyWaveserverConfig()\n"
+                "    {\n"
+                "        return true;\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "Controllers" / "SignalRController.cs").write_text(
+                "namespace NSIDigitizerCSW.Controllers;\n"
+                "public class SignalRController\n"
+                "{\n"
+                "    public async Task Handle(AppConfiguration cfg, SignalRCommandRequest cmd)\n"
+                "    {\n"
+                "        await cfg.ApplyNewSettings(cmd);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "Examples" / "Metadata" / "METADATA_BUILDER_USAGE.md").write_text(
+                "# Usage\n"
+                "Call `AppConfiguration.ApplyNewSettings` which invokes `ApplyWaveserverConfig`.\n",
+                encoding="utf-8",
+            )
+
+            # 1. C# outline must detect generic value-tuple, nested generic tuple, and nullable tuple methods (not field _pair)
+            rc, outline, _, _, _ = format_outline(sys_cfg)
+            self.assertEqual(rc, 0)
+            self.assertIn("method|AppConfiguration.ApplyNewSettings|", outline)
+            self.assertIn("method|AppConfiguration.GetBuckets|", outline)
+            self.assertIn("method|AppConfiguration.ValidateQuick|", outline)
+            self.assertNotIn("_pair", outline)
+            self.assertNotIn("AppConfiguration.readonly", outline)
+
+            # 2. _resolve_enclosing_symbol on a class-level field line (L6) must NOT fall back to container class
+            self.assertIsNone(_resolve_enclosing_symbol(root, "Services/SystemConfiguration.cs", 6))
+            # Inside ApplyNewSettings (L10), it must resolve directly to ApplyNewSettings
+            self.assertEqual(
+                _resolve_enclosing_symbol(root, "Services/SystemConfiguration.cs", 10),
+                "AppConfiguration.ApplyNewSettings",
+            )
+
+            # 3. fb_impact(depth=2) traces ApplyWaveserverConfig -> ApplyNewSettings -> SignalRController.cs without .md noise
+            imp = analyze_impact(root=str(root), symbols=["ApplyWaveserverConfig"], depth=2)
+            self.assertIn("Transitive Callers (hop 2)", imp)
+            self.assertIn("ApplyNewSettings", imp)
+            self.assertIn("SignalRController.cs", imp)
+            self.assertNotIn("METADATA_BUILDER_USAGE.md", imp)
+            self.assertNotIn("### `AppConfiguration` (calls", imp)
+
+            # 4. Standalone fb_refs ranks code files ahead of .md docs
+            _, refs_out, _, _, _ = find_references("AppConfiguration", root)
+            self.assertIn("SignalRController.cs", refs_out)
+            self.assertIn("METADATA_BUILDER_USAGE.md", refs_out)
+            self.assertLess(refs_out.index("SignalRController.cs"), refs_out.index("METADATA_BUILDER_USAGE.md"))
+
+    def test_impact_dirty_deleted_file_not_reported_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            f = root / "obsolete.bin"
+            f.write_bytes(b"\x00\x01\x02\x03")
+            subprocess.run(["git", "add", "obsolete.bin"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Delete tracked file: `git diff -U0 HEAD` has `+++ /dev/null` (no `+++ b/`),
+            # but `git status --porcelain` reports ` D obsolete.bin`.
+            f.unlink()
+            out = analyze_impact(root=str(root))
+            self.assertNotIn("working tree clean", out)
+            self.assertIn("dirty git entry", out)
+            self.assertIn("obsolete.bin", out)
+
+    def test_impact_and_refs_skip_comment_false_positives(self) -> None:
+        from frostbyte.refs import find_references
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "SystemConfiguration.cs").write_text(
+                "public class AppConfiguration\n"
+                "{\n"
+                "    // Only allow 1 concurrent ApplyNewSettings\n"
+                "    /* Block mention of ApplyNewSettings\n"
+                "       still inside block ApplyNewSettings */\n"
+                "    public void ApplyNewSettings() {}\n"
+                "    public void Run()\n"
+                "    {\n"
+                "        int x = 1; // trailing comment ApplyNewSettings\n"
+                "        ApplyNewSettings(); // real call\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "helper.py").write_text(
+                "# Comment mentioning ApplyNewSettings\n"
+                "def ping():\n"
+                "    msg = 'ok'  # inline ApplyNewSettings\n"
+                "    return msg\n",
+                encoding="utf-8",
+            )
+
+            rc, out, _, _, _ = find_references("ApplyNewSettings", root, code_only=True)
+            self.assertEqual(rc, 0)
+            self.assertIn("ApplyNewSettings(); // real call", out)
+            self.assertNotIn("Only allow 1 concurrent", out)
+            self.assertNotIn("Block mention", out)
+            self.assertNotIn("still inside block", out)
+            self.assertNotIn("trailing comment", out)
+            self.assertNotIn("helper.py", out)
+
+            imp = analyze_impact(root=str(root), symbols=["ApplyNewSettings"], depth=1)
+            self.assertNotIn("Only allow 1 concurrent", imp)
+            self.assertIn("ApplyNewSettings();", imp)
+
+    def test_batch_search_hit_count_excludes_context_lines_and_clips_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            long_tail = "x" * 340
+            lines = [
+                "line 1 filler",
+                "line 2 filler",
+                "line 3 filler",
+                "line 4 TargetToken alpha",
+                "line 5 filler",
+                "line 6 filler",
+                "line 7 filler",
+                "line 8 filler",
+                "line 9 filler",
+                "line 10 TargetToken beta",
+                "line 11 filler",
+                "line 12 filler",
+                "line 13 filler",
+                "line 14 filler",
+                "line 15 filler",
+                f"line 16 TargetToken {long_tail}",
+                "line 17 filler",
+            ]
+            (root / "sample.cs").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            out = batch_search(
+                [{"pattern": "TargetToken"}],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=8000,
+            )
+            # Must count 3 actual matches, NOT 21+ context lines
+            self.assertIn("## `TargetToken` (3 hits)", out)
+            self.assertNotIn("capped at 12", out)
+            # Long line must not be abruptly cut at 220 without ellipsis
+            long_match_line = next(ln for ln in out.splitlines() if "line 16 TargetToken" in ln)
+            self.assertGreater(len(long_match_line), 250)
+            self.assertTrue(long_match_line.endswith("…"))
+
+    def test_outline_no_orphan_tail_for_last_1_to_4_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            methods = "\n".join(f"    public void LoadConfigItem{i:03d}() {{}}" for i in range(143))
+            cs_file = root / "BigConfig.cs"
+            cs_file.write_text(
+                f"public class BigConfig\n{{\n{methods}\n}}\n",
+                encoding="utf-8",
+            )
+            # Measure full minimal outline size, then pick a budget that would have
+            # dropped the final 1-2 symbols when deducting footer_reserve=112.
+            rc_full, out_full, _, full_bytes, _ = format_outline(cs_file, max_bytes=32000)
+            self.assertEqual(rc_full, 0)
+            # Tight budget: slightly larger than minimal-mode size of 143 symbols + 10 bytes
+            # so without orphan grace it would stop at 143 (+1 more).
+            rc_min, out_min, _, min_bytes, _ = format_outline(cs_file, max_bytes=full_bytes - 4000)
+            self.assertEqual(rc_min, 0)
+            # With a budget right around min_bytes + 40 (so running + last_row > budget - 112
+            # but <= budget + orphan_grace), all 144 symbols must appear without "+1 more".
+            rc_edge, out_edge, _, _, _ = format_outline(cs_file, max_bytes=min_bytes + 40)
+            self.assertEqual(rc_edge, 0)
+            self.assertNotIn("+1 more", out_edge)
+            self.assertIn("LoadConfigItem142", out_edge)
+
 
 if __name__ == "__main__":
     unittest.main()

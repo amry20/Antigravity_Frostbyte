@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 4
+_INDEX_PARSER_VERSION = 5
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -75,10 +75,15 @@ _CS_DELEGATE_RE = re.compile(
     rf"^\s*(?:{_CS_MOD_PAT}\s+)*delegate\s+.+?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("
 )
 _CS_DTOR_RE = re.compile(r"^\s*(?:extern\s+|unsafe\s+)*~([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_CS_TUPLE_PAT = r"\(\s*[^()]*(?:\([^()]*\)[^()]*)*\)\??(?:\[\])*"
+_CS_GENERIC_ARG_PAT = r"<(?:[^<>()]|\([^()]*(?:\([^()]*\)[^()]*)*\)|<(?:[^<>()]|\([^()]*\))*>)*>"
+_CS_RETURN_TYPE_PAT = (
+    rf"(?:[A-Za-z_][A-Za-z0-9_\.]*(?:{_CS_GENERIC_ARG_PAT})?[\?\*]*(?:\[\])*|{_CS_TUPLE_PAT})"
+)
 _CS_METHOD_RE = re.compile(
     rf"^\s*(?:{_CS_MOD_PAT}\s+)*"
     r"(?:ref\s+(?:readonly\s+)?)?"
-    r"(?:[A-Za-z_][A-Za-z0-9_<>,\.\?\*\[\]\s]*|\([^)]+\)\??)\s+"
+    rf"{_CS_RETURN_TYPE_PAT}\s+"
     r"(?:[A-Za-z_][A-Za-z0-9_<>\.]*\.)?"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\("
 )
@@ -87,6 +92,11 @@ _CS_NON_METHOD_NAMES = frozenset({
     "checked", "unchecked", "return", "throw", "yield", "else", "try", "finally",
     "case", "default", "where", "new", "await", "nameof", "typeof", "sizeof",
     "get", "set", "init", "add", "remove", "operator", "when",
+})
+_CS_MOD_NAMES = frozenset({
+    "public", "private", "protected", "internal", "file", "static", "abstract",
+    "sealed", "partial", "readonly", "ref", "unsafe", "virtual", "override",
+    "extern", "async", "volatile", "required", "const",
 })
 
 
@@ -552,7 +562,11 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                             end_line, _ = _find_cs_decl_end(lines, idx)
                         else:
                             m_meth = _CS_METHOD_RE.match(candidate)
-                            if m_meth and m_meth.group(1) not in _CS_NON_METHOD_NAMES:
+                            if (
+                                m_meth
+                                and m_meth.group(1) not in _CS_NON_METHOD_NAMES
+                                and m_meth.group(1) not in _CS_MOD_NAMES
+                            ):
                                 matched_kind = "method"
                                 matched_name = m_meth.group(1)
                                 matched_qual = f"{parent_qual}.{matched_name}"
@@ -569,7 +583,11 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                     first_tok = before_paren.strip().split()[0] if before_paren.strip() else ""
                     if "=" not in before_paren and first_tok not in _CS_NON_METHOD_NAMES and first_tok != "var":
                         m_fn = _CS_METHOD_RE.match(candidate)
-                        if m_fn and m_fn.group(1) not in _CS_NON_METHOD_NAMES:
+                        if (
+                            m_fn
+                            and m_fn.group(1) not in _CS_NON_METHOD_NAMES
+                            and m_fn.group(1) not in _CS_MOD_NAMES
+                        ):
                             end_line_cand, has_body = _find_cs_decl_end(lines, idx)
                             header_slice = " ".join(
                                 lines[j].strip() for j in range(idx, min(len(lines), idx + 4))
@@ -1075,21 +1093,36 @@ def format_outline(
     else:
         col_header = "kind|qualname|lines"
 
+    def _render_row(sym: SymbolEntry) -> str:
+        if mode == "full":
+            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
+        if mode == "sigs":
+            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
+        if mode == "compact":
+            sig_str = sym.sig if len(sym.sig) <= sig_trim else (sym.sig[: max(12, sig_trim - 1)] + "…")
+            return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sig_str}"
+        return f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}"
+
     rows = [header, col_header]
     running = sum(len((r + "\n").encode("utf-8")) for r in rows)
     shown_count = 0
-    for sym in window_syms:
-        if mode == "full":
-            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
-        elif mode == "sigs":
-            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
-        elif mode == "compact":
-            sig_str = sym.sig if len(sym.sig) <= sig_trim else (sym.sig[: max(12, sig_trim - 1)] + "…")
-            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sig_str}"
-        else:
-            row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}"
+    is_tail_to_end = end_cap == total_syms
+    orphan_grace = min(256, budget // 16)
+    for idx_in_win, sym in enumerate(window_syms):
+        row = _render_row(sym)
         row_bytes = len((row + "\n").encode("utf-8"))
         if shown_count > 0 and running + row_bytes > budget - footer_reserve:
+            # Avoid splitting off a tiny 1-4 symbol orphan tail (e.g., 143/144 +1 more)
+            # when finishing the list eliminates the continuation footer.
+            rem_syms = window_syms[idx_in_win:]
+            if is_tail_to_end and len(rem_syms) <= 4:
+                rem_rows = [_render_row(s) for s in rem_syms]
+                rem_bytes = sum(len((r + "\n").encode("utf-8")) for r in rem_rows)
+                end_footer_bytes = 56 if start_idx > 0 else 0
+                if running + rem_bytes + end_footer_bytes <= budget + orphan_grace:
+                    rows.extend(rem_rows)
+                    running += rem_bytes
+                    shown_count += len(rem_rows)
             break
         rows.append(row)
         running += row_bytes

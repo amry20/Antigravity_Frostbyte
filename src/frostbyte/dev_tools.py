@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from .batch_tools import unwrap_windows_shell_wrapper
-from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root, cap_utf8_bytes
+from .composite_tools import (
+    _IgnoreMatcher,
+    _ancestor_chain,
+    _find_ignore_root,
+    cap_utf8_bytes,
+    is_vendored_or_backup_dir,
+)
 from .condenser import condense, strip_ansi
 from .context_store import ContextStore
 from .refs import find_references
@@ -319,6 +325,34 @@ def _git_untracked_files(root: Path) -> list[str]:
     )
 
 
+def _git_status_entries(root: Path) -> list[tuple[str, str]]:
+    """Return [(status_code, rel_path)] from `git status --porcelain`."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    entries: list[tuple[str, str]] = []
+    for ln in (proc.stdout or "").splitlines():
+        if len(ln) < 4:
+            continue
+        code = ln[:2].strip() or "M"
+        rel = ln[3:].strip().replace("\\", "/")
+        if rel:
+            entries.append((code, rel))
+    return entries
+
+
 def _is_test_file(path: Path) -> bool:
     name = path.name
     return any(p.match(name) for p in _TEST_FILE_PATTERNS)
@@ -355,18 +389,163 @@ def _find_related_tests(root: Path, changed_files: list[str], ref_files: set[str
     return candidates
 
 
+_REF_LINE_RE = re.compile(r"^\[(def|ref)\]\s+([^\s:|]+):(\d+)\|(.*)$")
+_CSHARP_TS_IFACE_BASES_RE = re.compile(
+    r"\b(?:class|record|struct)\s+([A-Za-z_]\w*)(?:<[^>]+>)?\s*(?::|implements)\s*([^{;]+)"
+)
+_PY_IFACE_BASES_RE = re.compile(r"\bclass\s+([A-Za-z_]\w*)\s*\(([^)]+)\)\s*:")
+_DI_REG_RE = re.compile(
+    r"\bAdd(?:Singleton|Scoped|Transient|KeyedSingleton|KeyedScoped|KeyedTransient)\s*<\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*>"
+)
+
+
+def _parse_ref_hits(ref_text: str) -> list[tuple[str, str, int, str]]:
+    """Parse `[def|ref] rel_path:line|snippet` rows from `find_references` output."""
+    out: list[tuple[str, str, int, str]] = []
+    for ln in ref_text.splitlines():
+        m = _REF_LINE_RE.match(ln.strip())
+        if not m:
+            continue
+        tag, rel, lineno_s, snippet = m.group(1), m.group(2).replace("\\", "/"), m.group(3), m.group(4)
+        try:
+            lineno = int(lineno_s)
+        except ValueError:
+            continue
+        out.append((tag, rel, lineno, snippet))
+    return out
+
+
+_CONTAINER_SYMBOL_KINDS = frozenset({
+    "class",
+    "struct",
+    "record",
+    "record_class",
+    "record_struct",
+    "interface",
+    "enum",
+    "enum_class",
+    "trait",
+    "impl",
+    "namespace",
+    "top_level",
+    "module",
+    "type",
+})
+
+
+def _resolve_enclosing_symbol(
+    root_path: Path,
+    rel_path: str,
+    line_no: int,
+    *,
+    allow_container_fallback: bool = False,
+) -> str | None:
+    """Resolve the innermost enclosing callable symbol at `rel_path:line_no`.
+
+    Avoids falling back to broad container classes/structs during transitive caller
+    hops (which would otherwise fan out to unrelated lexical references of the class).
+    """
+    fpath = root_path / rel_path
+    if not fpath.is_file() or _is_test_file(fpath):
+        return None
+    try:
+        idx = get_or_build_index(fpath)
+    except (OSError, ValueError):
+        return None
+    best_callable: tuple[int, str] | None = None
+    best_container: tuple[int, str] | None = None
+    for sym in idx.symbols:
+        if sym.kind in {"namespace", "top_level"}:
+            continue
+        if sym.start_line <= line_no <= sym.end_line:
+            span = sym.end_line - sym.start_line
+            if sym.kind not in _CONTAINER_SYMBOL_KINDS:
+                if best_callable is None or span < best_callable[0]:
+                    best_callable = (span, sym.qualname)
+            elif allow_container_fallback:
+                if best_container is None or span < best_container[0]:
+                    best_container = (span, sym.qualname)
+    if best_callable is not None:
+        return best_callable[1]
+    if best_container is not None:
+        return best_container[1]
+    return None
+
+
+def _discover_interface_di_relations(
+    root_path: Path,
+    sym: str,
+    hits: list[tuple[str, str, int, str]],
+) -> list[tuple[str, str]]:
+    """Heuristically discover interface/implementation or DI companion symbols (bounded, non-LSP)."""
+    related: list[tuple[str, str]] = []
+    seen: set[str] = {sym}
+    cls_part, method_part = (sym.rsplit(".", 1)[0], sym.rsplit(".", 1)[1]) if "." in sym else (sym, "")
+    cls_leaf = cls_part.rsplit(".", 1)[-1]
+
+    # 1. Inspect class definitions in files where `sym` is defined to find base interfaces (e.g. `class Foo : IFoo`)
+    def_files = {rel for tag, rel, _, _ in hits if tag == "def"}
+    for rel in sorted(def_files)[:3]:
+        fpath = root_path / rel
+        if not fpath.is_file():
+            continue
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in _CSHARP_TS_IFACE_BASES_RE.finditer(text):
+            if m.group(1) != cls_leaf:
+                continue
+            for base in re.findall(r"\b(I[A-Z][A-Za-z0-9_]*)\b", m.group(2)):
+                cand = f"{base}.{method_part}" if method_part else base
+                if cand not in seen:
+                    seen.add(cand)
+                    related.append((cand, f"interface of {cls_leaf}"))
+        for m in _PY_IFACE_BASES_RE.finditer(text):
+            if m.group(1) != cls_leaf:
+                continue
+            for base in re.findall(r"\b([A-Za-z_]\w*)\b", m.group(2)):
+                if re.match(r"^I[A-Z]", base) or base.endswith(("Interface", "Protocol")):
+                    cand = f"{base}.{method_part}" if method_part else base
+                    if cand not in seen:
+                        seen.add(cand)
+                        related.append((cand, f"interface of {cls_leaf}"))
+
+    # 2. If `sym` looks like an interface (`IFoo` or `IFoo.Bar`), discover implementations & DI registrations from hits
+    if re.match(r"^I[A-Z][A-Za-z0-9_]*$", cls_leaf):
+        for _, _, _, snippet in hits:
+            for m in _DI_REG_RE.finditer(snippet):
+                iface, impl = m.group(1), m.group(2)
+                if iface == cls_leaf:
+                    cand = f"{impl}.{method_part}" if method_part else impl
+                    if cand not in seen:
+                        seen.add(cand)
+                        related.append((cand, f"DI impl of {cls_leaf}"))
+            m_cls = _CSHARP_TS_IFACE_BASES_RE.search(snippet)
+            if m_cls and re.search(rf"\b{re.escape(cls_leaf)}\b", m_cls.group(2)):
+                impl = m_cls.group(1)
+                cand = f"{impl}.{method_part}" if method_part else impl
+                if cand not in seen:
+                    seen.add(cand)
+                    related.append((cand, f"impl of {cls_leaf}"))
+
+    return related[:4]
+
+
 def analyze_impact(
     *,
     root: str = ".",
     symbols: list[str] | None = None,
     include_tests: bool = True,
+    depth: int = 2,
     max_bytes: int = 8400,
 ) -> str:
-    """Analyze git diff (or explicit symbols) -> changed symbols, cross-file callers, and related tests."""
+    """Analyze git diff (or explicit symbols) -> changed symbols, cross-file callers (bounded hops + DI/interface), and related tests."""
     root_path = Path(root).resolve()
     if not root_path.is_dir():
         return f"[fb_impact: directory not found: {root_path}]"
 
+    eff_depth = max(1, min(3, int(depth)))
     target_symbols: list[str] = [str(s).strip() for s in (symbols or []) if str(s).strip()]
     changed_files: list[str] = []
     changed_sym_lines: list[str] = []
@@ -377,6 +556,17 @@ def analyze_impact(
             return f"[fb_impact: {err}; pass explicit symbols=[...] to analyze without git]"
         untracked_files = _git_untracked_files(root_path)
         if not changed_map and not untracked_files:
+            status_entries = _git_status_entries(root_path)
+            if status_entries:
+                preview_items = [f"{p} ({st})" for st, p in status_entries[:8]]
+                if len(status_entries) > 8:
+                    preview_items.append(f"+{len(status_entries) - 8} more")
+                preview = ", ".join(preview_items)
+                return (
+                    f"[fb_impact: working tree has {len(status_entries)} dirty git entry(ies) "
+                    f"without text hunk diffs (e.g. deleted/binary/mode-only/submodule): {preview}; "
+                    "pass symbols=[...] to inspect specific symbols]"
+                )
             return "[fb_impact: working tree clean (no modified or untracked files); pass symbols=[...] to inspect specific symbols]"
         changed_files = sorted(set(changed_map.keys()) | set(untracked_files))
         seen_syms: set[str] = set()
@@ -430,29 +620,93 @@ def analyze_impact(
             else:
                 changed_sym_lines.append(f"- `{rel}` (untracked)")
 
-    parts: list[str] = [f"[fb_impact: root={root_path.name}]"]
+    parts: list[str] = [
+        f"[fb_impact: root={root_path.name} | depth={eff_depth} | mode=lexical+enclosing-symbol (heuristic DI/interface, non-LSP)]"
+    ]
     if changed_sym_lines:
         parts.append("\n## Changed Files & Symbols")
         parts.extend(changed_sym_lines[:20])
 
     ref_files: set[str] = set()
-    parts.append("\n## Callers / References")
+    visited_syms: set[str] = set(target_symbols[:10])
+    hop_frontier: list[tuple[str, str]] = []  # (caller_sym, via_sym)
+    di_notes: list[str] = []
+    di_extra_syms: list[tuple[str, str]] = []
+
+    parts.append("\n## Callers / References (hop 1)")
     if not target_symbols:
         parts.append("(no symbols identified)")
     else:
-        per_sym_budget = max(512, (max_bytes - 1600) // max(1, min(len(target_symbols), 8)))
+        hop1_budget = int((max_bytes - 1600) * (0.62 if eff_depth > 1 else 1.0))
+        per_sym_budget = max(512, hop1_budget // max(1, min(len(target_symbols), 8)))
         for sym in target_symbols[:10]:
             _, ref_text, _, _, _ = find_references(
                 sym,
                 root_path,
                 limit=10,
                 max_bytes=min(1400, per_sym_budget),
+                code_only=True,
             )
             parts.append(f"### `{sym}`\n{ref_text}")
-            for ln in ref_text.splitlines():
-                m = re.match(r"^([^\s:|]+):\d+", ln.strip())
-                if m:
-                    ref_files.add(m.group(1).replace("\\", "/"))
+            hits = _parse_ref_hits(ref_text)
+            for tag, rel, lineno, _ in hits:
+                ref_files.add(rel)
+                if tag == "ref" and eff_depth > 1:
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
+                        visited_syms.add(enclosing)
+                        hop_frontier.append((enclosing, sym))
+            for rel_sym, reason in _discover_interface_di_relations(root_path, sym, hits):
+                di_notes.append(f"- `{sym}` ↔ `{rel_sym}` ({reason})")
+                if rel_sym not in visited_syms and len(di_extra_syms) < 4:
+                    visited_syms.add(rel_sym)
+                    di_extra_syms.append((rel_sym, sym))
+
+    if di_notes:
+        parts.append("\n## Interface / DI Relations")
+        parts.extend(di_notes[:8])
+        for rel_sym, via_sym in di_extra_syms:
+            _, ref_text, _, _, _ = find_references(
+                rel_sym,
+                root_path,
+                limit=6,
+                max_bytes=900,
+                code_only=True,
+            )
+            parts.append(f"### `{rel_sym}` (via `{via_sym}`)\n{ref_text}")
+            for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
+                ref_files.add(rel)
+                if tag == "ref" and eff_depth > 1:
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
+                        visited_syms.add(enclosing)
+                        hop_frontier.append((enclosing, rel_sym))
+
+    # Bounded transitive caller hops (hop 2..eff_depth)
+    cur_frontier = hop_frontier
+    for hop in range(2, eff_depth + 1):
+        if not cur_frontier:
+            break
+        parts.append(f"\n## Transitive Callers (hop {hop})")
+        next_frontier: list[tuple[str, str]] = []
+        per_hop_budget = max(512, min(900, 2200 // max(1, len(cur_frontier))))
+        for caller_sym, via_sym in cur_frontier[:6]:
+            _, ref_text, _, _, _ = find_references(
+                caller_sym,
+                root_path,
+                limit=6,
+                max_bytes=per_hop_budget,
+                code_only=True,
+            )
+            parts.append(f"### `{caller_sym}` (calls `{via_sym}`)\n{ref_text}")
+            for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
+                ref_files.add(rel)
+                if tag == "ref" and hop < eff_depth:
+                    enclosing = _resolve_enclosing_symbol(root_path, rel, lineno)
+                    if enclosing and enclosing not in visited_syms and len(next_frontier) < 6:
+                        visited_syms.add(enclosing)
+                        next_frontier.append((enclosing, caller_sym))
+        cur_frontier = next_frontier
 
     if include_tests:
         rel_tests = _find_related_tests(root_path, changed_files, ref_files)
@@ -504,52 +758,12 @@ _DOC_SKIP_DIRS_LOWER = frozenset({
     "target",
     "dist",
     "build",
-    "vendor",
-    "vendored",
-    "third_party",
-    "third-party",
-    "external",
-    "extern",
-    "deps",
-    "submodules",
-    "mbedtls",
-    "openssl",
-    "zlib",
-    "libcurl",
-    "sqlite",
-    "sqlite3",
-    "googletest",
-    "catch2",
-    "boost",
-    "eigen",
-    "protobuf",
-    "grpc",
-    "fftw",
-    "libsodium",
-    "cjson",
-    "nlohmann",
-    "bower_components",
-    ".backup",
-    "backup",
-    "backups",
-    "_backup",
-    "old_backups",
-    "archive",
-    "archives",
-    "_archive",
-    "legacy",
-    "old",
     ".frostbyte",
     ".gemini",
     ".vs",
     ".idea",
     "reports",
 })
-
-# Matches vendored third-party release directories such as `ringserver-4.1.0` or `mbedtls-3.6.0`
-_VENDORED_DIR_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_.-]*-v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?$"
-)
 
 _CANONICAL_ROOT_DOCS = (
     "README.md",
@@ -561,8 +775,13 @@ _CANONICAL_ROOT_DOCS = (
 )
 
 
-def _discover_repo_docs(root_path: Path, *, max_docs: int = 60) -> dict[str, list[str]]:
-    """Discover active markdown docs across root and subdirectories (respecting ignore rules)."""
+def _discover_repo_docs(
+    root_path: Path,
+    *,
+    max_docs: int = 60,
+    include_vendored: bool = False,
+) -> dict[str, list[str]]:
+    """Discover active markdown docs across root and subdirectories (respecting ignore & vendored rules)."""
     ignore_root = _find_ignore_root(root_path)
     matcher = _IgnoreMatcher(ignore_root)
     for anc in _ancestor_chain(ignore_root, root_path):
@@ -581,9 +800,7 @@ def _discover_repo_docs(root_path: Path, *, max_docs: int = 60) -> dict[str, lis
             if (
                 dl in _DOC_SKIP_DIRS_LOWER
                 or d.startswith(".")
-                or _VENDORED_DIR_RE.match(d)
-                or "backup" in dl
-                or "archive" in dl
+                or is_vendored_or_backup_dir(d, dir_path=cur_dir / d, include_vendored=include_vendored)
             ):
                 continue
             if matcher.is_ignored(cur_dir / d, is_dir=True):
@@ -643,14 +860,20 @@ def _build_doc_backtick_path_re(root_path: Path) -> re.Pattern[str]:
     return re.compile(rf"`((?:{joined})/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 
 
-def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000, max_docs: int = 60) -> dict[str, Any]:
+def detect_doc_drift(
+    *,
+    root: str = ".",
+    max_bytes: int = 8000,
+    max_docs: int = 60,
+    include_vendored: bool = False,
+) -> dict[str, Any]:
     """Deterministically detect stale/contradictory claims across active repository markdown docs."""
     root_path = Path(root).resolve()
     findings: list[dict[str, str]] = []
     if not root_path.is_dir():
         return {"ok": False, "findings": [{"kind": "error", "detail": f"directory not found: {root_path}"}], "rendered": f"[fb_doc_drift: directory not found: {root_path}]"}
 
-    docs = _discover_repo_docs(root_path, max_docs=max_docs)
+    docs = _discover_repo_docs(root_path, max_docs=max_docs, include_vendored=include_vendored)
     path_ref_re = _build_doc_backtick_path_re(root_path)
 
     # 1. Cross-doc test count contradictions & comparison with tests/ file count
@@ -704,7 +927,20 @@ def detect_doc_drift(*, root: str = ".", max_bytes: int = 8000, max_docs: int = 
         missing_in_doc = 0
         for idx, ln in enumerate(lines, start=1):
             prose_low = re.sub(r"`[^`]*`", "", ln).lower()
-            if any(w in prose_low for w in ("removed", "deleted", "dibuang", "dihapus", "deprecated", "tergantikan")):
+            if any(
+                w in prose_low
+                for w in (
+                    "removed",
+                    "deleted",
+                    "dibuang",
+                    "dihapus",
+                    "deprecated",
+                    "tergantikan",
+                    "rename ",
+                    "renamed ",
+                    "copy ",
+                )
+            ):
                 continue
             for m in path_ref_re.finditer(ln):
                 rel = m.group(1)

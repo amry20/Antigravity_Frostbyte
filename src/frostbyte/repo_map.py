@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root
+from .composite_tools import (
+    _IgnoreMatcher,
+    _ancestor_chain,
+    _find_ignore_root,
+    is_vendored_or_backup_dir,
+)
 from .refs import SKIP_DIRS
 from .symbol_reader import _CODE_EXT_LANG, _INDEX_PARSER_VERSION, get_or_build_index
 
@@ -24,35 +29,13 @@ _MAP_SKIP_DIRS_LOWER = frozenset(
         "packages",
         "target",
         "out",
-        "vendor",
-        "vendored",
-        "third_party",
-        "third-party",
-        "external",
-        "extern",
-        "deps",
-        "submodules",
-        "mbedtls",
-        "bower_components",
         ".vs",
         ".idea",
-        ".backup",
-        "backup",
-        "backups",
-        "_backup",
-        "old_backups",
-        "archive",
-        "archives",
-        "_archive",
-        "legacy",
     }
 )
 
 _MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
 _MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
-_MAP_VENDORED_DIR_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_.-]*-v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?$"
-)
 
 
 @dataclass(frozen=True)
@@ -96,9 +79,7 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
             if (
                 dl in _MAP_SKIP_DIRS_LOWER
                 or d.startswith(".git")
-                or _MAP_VENDORED_DIR_RE.match(d)
-                or "backup" in dl
-                or "archive" in dl
+                or is_vendored_or_backup_dir(d, dir_path=cur_dir / d)
             ):
                 continue
             # Skip vendored web libs under wwwroot/lib or wwwroot/assets/libs
@@ -124,16 +105,78 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
     return items
 
 
-def _entry_rank(rel: str, entry: dict[str, Any]) -> tuple[int, str]:
-    """Rank active application source code ahead of tests/scripts and markdown/documentation."""
+def _entry_rank(rel: str, entry: dict[str, Any], *, query: str = "") -> tuple[int, int, str]:
+    """Rank active application source code ahead of tests/scripts/docs and prioritize direct query path prefixes."""
     low = rel.lower()
     parts = [seg for seg in low.split("/") if seg]
     lang = str(entry.get("lang") or "")
     if lang == "markdown" or low.endswith(".md") or any(seg in _MAP_DOC_SEGMENTS_LOWER for seg in parts[:-1]):
-        return (2, low)
-    if lang in {"shell", "powershell"} or any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
-        return (1, low)
-    return (0, low)
+        tier = 2
+    elif lang in {"shell", "powershell"} or any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
+        tier = 1
+    else:
+        tier = 0
+
+    match_tier = 0
+    if query:
+        if low.startswith(query) or (parts and parts[0].startswith(query)):
+            match_tier = 0
+        elif query in low:
+            match_tier = 1
+        else:
+            match_tier = 2
+    return (tier, match_tier, low)
+
+
+def _summarize_omitted_dirs(
+    omitted_entries: list[tuple[str, dict[str, Any]]],
+    *,
+    max_dirs: int = 6,
+    max_bytes: int = 340,
+) -> str:
+    """Summarize hidden directories by total lines/file count + largest file so agents can narrow query in 1 hop."""
+    if not omitted_entries:
+        return ""
+    stats: dict[str, dict[str, Any]] = {}
+    for rel, entry in omitted_entries:
+        parent = rel.rsplit("/", 1)[0] + "/" if "/" in rel else "./"
+        fname = rel.rsplit("/", 1)[-1]
+        lines = int(entry.get("line_count", 0))
+        bucket = stats.get(parent)
+        if bucket is None:
+            stats[parent] = {
+                "count": 1,
+                "total_lines": lines,
+                "largest_lines": lines,
+                "largest_file": fname,
+            }
+        else:
+            bucket["count"] += 1
+            bucket["total_lines"] += lines
+            if lines > bucket["largest_lines"]:
+                bucket["largest_lines"] = lines
+                bucket["largest_file"] = fname
+
+    ranked = sorted(
+        stats.items(),
+        key=lambda item: (-item[1]["total_lines"], -item[1]["count"], item[0]),
+    )
+    chunks: list[str] = []
+    prefix = "Omitted dirs: "
+    used = len(prefix.encode("utf-8"))
+    for dname, info in ranked[:max_dirs]:
+        unit = "file" if info["count"] == 1 else "files"
+        seg = f"{dname} ({info['count']} {unit}, largest: {info['largest_file']} {info['largest_lines']}L)"
+        add_len = len(((", " if chunks else "") + seg).encode("utf-8"))
+        if chunks and used + add_len + 16 > max_bytes:
+            break
+        chunks.append(seg)
+        used += add_len
+    if not chunks:
+        return ""
+    extra_dirs = len(ranked) - len(chunks)
+    suffix = f", +{extra_dirs} more dirs" if extra_dirs > 0 else ""
+    return prefix + ", ".join(chunks) + suffix
 
 
 def _load_snapshot(map_path: Path) -> dict[str, Any] | None:
@@ -364,7 +407,7 @@ def build_repo_map(
 
     q = (query or "").strip().lower()
     entries: list[tuple[str, dict[str, Any]]] = []
-    for rel in sorted(new_files, key=lambda r: _entry_rank(r, new_files[r])):
+    for rel in sorted(new_files, key=lambda r: _entry_rank(r, new_files[r], query=q)):
         entry = new_files[rel]
         if q:
             in_path = q in rel.lower()
@@ -383,8 +426,12 @@ def build_repo_map(
         f"[frostbyte map: {root.name or str(root)} ({len(entries)}/{total_files} files, "
         f"{total_symbols} symbols, drifted={drifted_total}, cache={cache_status}, hash={map_hash}, ~999999 tokens saved)]"
     )
+    rollup_reserve = 340 if len(entries) > 1 else 0
     footer_probe = f"\n… +{len(entries)} more files omitted (use --query, --limit, or --max-bytes)"
-    avail = budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16
+    avail = budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - rollup_reserve - 16
+    if avail < 256:
+        rollup_reserve = 0
+        avail = max(128, budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16)
 
     rows: list[str] = []
     running = 0
@@ -407,5 +454,10 @@ def build_repo_map(
     parts = [header, *rows]
     if omitted > 0:
         parts.append(f"… +{omitted} more files omitted (use --query, --limit, or --max-bytes)")
+        rem_budget = budget - len("\n".join(parts).encode("utf-8")) - 8
+        if rem_budget >= 80:
+            rollup = _summarize_omitted_dirs(entries[shown:], max_bytes=min(340, rem_budget))
+            if rollup:
+                parts.append(rollup)
     output = "\n".join(parts)
     return 0, output, total_raw_bytes, len(output.encode("utf-8")), cache_status

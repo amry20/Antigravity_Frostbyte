@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root, is_vendored_or_backup_dir
 from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
 
 SKIP_DIRS = frozenset(
@@ -63,6 +64,8 @@ _BINARY_EXTS = frozenset(
     }
 )
 
+_DOC_EXTS = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
+
 _MAX_SCAN_FILE_BYTES = 1_048_576  # 1 MiB
 
 
@@ -76,15 +79,42 @@ class RefHit:
     snippet: str
 
 
-def _iter_source_files(root: Path) -> list[Path]:
+def _iter_source_files(root: Path, *, code_only: bool = False) -> list[Path]:
     if root.is_file():
+        if code_only and root.suffix.lower() in _DOC_EXTS:
+            return []
         return [root]
     files: list[Path] = []
+    ignore_root = _find_ignore_root(root)
+    matcher = _IgnoreMatcher(ignore_root)
+    for anc in _ancestor_chain(ignore_root, root):
+        matcher.load_dir(anc)
+
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git"))
+        cur_dir = Path(dirpath)
+        matcher.load_dir(cur_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dl = d.lower()
+            if (
+                d in SKIP_DIRS
+                or dl in {"bin", "obj", "packages", "target", "out", ".vs", ".idea"}
+                or d.startswith(".git")
+                or is_vendored_or_backup_dir(d, dir_path=cur_dir / d)
+            ):
+                continue
+            if matcher.is_ignored(cur_dir / d, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
-            p = Path(dirpath) / fname
-            if p.suffix.lower() in _BINARY_EXTS:
+            p = cur_dir / fname
+            ext = p.suffix.lower()
+            if ext in _BINARY_EXTS:
+                continue
+            if code_only and ext in _DOC_EXTS:
+                continue
+            if matcher.is_ignored(p, is_dir=False):
                 continue
             files.append(p)
     return files
@@ -139,6 +169,156 @@ def _definition_lines_for_file(
     return def_lines
 
 
+_C_COMMENT_EXTS = frozenset({
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx",
+    ".cs", ".java", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".swift", ".kt", ".kts", ".dart", ".php",
+    ".css", ".scss", ".less", ".proto", ".m", ".mm",
+})
+_HASH_COMMENT_EXTS = frozenset({
+    ".py", ".pyi", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".psd1",
+    ".rb", ".pl", ".pm", ".r", ".yml", ".yaml", ".toml", ".cmake", ".mk",
+})
+_DASH_COMMENT_EXTS = frozenset({".sql", ".lua", ".hs", ".elm"})
+_XML_COMMENT_EXTS = frozenset({".xml", ".html", ".htm", ".csproj", ".vbproj", ".xaml", ".razor", ".svg"})
+
+
+def _strip_comments_from_line(line: str, ext: str, in_block: bool) -> tuple[str, bool]:
+    """Return (code_only_portion, next_in_block_comment) for a source line."""
+    low_ext = ext.lower()
+    if low_ext in _C_COMMENT_EXTS:
+        out: list[str] = []
+        i = 0
+        n = len(line)
+        in_quote: str | None = None
+        while i < n:
+            if in_block:
+                end = line.find("*/", i)
+                if end == -1:
+                    return "".join(out), True
+                in_block = False
+                i = end + 2
+                continue
+            ch = line[i]
+            if in_quote is not None:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if ch in {'"', "'"}:
+                in_quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n:
+                nxt = line[i + 1]
+                if nxt == "/":
+                    break
+                if nxt == "*":
+                    in_block = True
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out), in_block
+
+    if low_ext in _HASH_COMMENT_EXTS:
+        is_ps = low_ext in {".ps1", ".psm1", ".psd1"}
+        out = []
+        i = 0
+        n = len(line)
+        in_quote = None
+        while i < n:
+            if in_block and is_ps:
+                end = line.find("#>", i)
+                if end == -1:
+                    return "".join(out), True
+                in_block = False
+                i = end + 2
+                continue
+            ch = line[i]
+            if in_quote is not None:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if ch in {'"', "'"}:
+                in_quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if is_ps and ch == "<" and i + 1 < n and line[i + 1] == "#":
+                in_block = True
+                i += 2
+                continue
+            if ch == "#":
+                break
+            out.append(ch)
+            i += 1
+        return "".join(out), in_block
+
+    if low_ext in _DASH_COMMENT_EXTS:
+        out = []
+        i = 0
+        n = len(line)
+        in_quote = None
+        while i < n:
+            ch = line[i]
+            if in_quote is not None:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if ch in {'"', "'"}:
+                in_quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and line[i + 1] == "-":
+                break
+            out.append(ch)
+            i += 1
+        return "".join(out), False
+
+    if low_ext in _XML_COMMENT_EXTS:
+        out = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if in_block:
+                end = line.find("-->", i)
+                if end == -1:
+                    return "".join(out), True
+                in_block = False
+                i = end + 3
+                continue
+            start = line.find("<!--", i)
+            if start == -1:
+                out.append(line[i:])
+                break
+            out.append(line[i:start])
+            in_block = True
+            i = start + 4
+        return "".join(out), in_block
+
+    return line, False
+
+
 def find_references(
     symbol: str,
     root: Path,
@@ -146,6 +326,8 @@ def find_references(
     limit: int = 20,
     max_bytes: int = 2048,
     index_dir: Path | None = None,
+    code_only: bool = False,
+    skip_comments: bool | None = None,
 ) -> tuple[int, str, int, int, int]:
     """Find bounded [def]/[ref] occurrences of symbol in file or directory."""
     query = symbol.strip()
@@ -158,12 +340,13 @@ def find_references(
         return 1, msg, 0, len(msg.encode("utf-8")), 0
 
     pattern, full_sym, leaf_sym = _build_symbol_pattern(query)
+    eff_skip_comments = code_only if skip_comments is None else bool(skip_comments)
     base_dir = root.parent if root.is_file() else root
     hits: list[RefHit] = []
     matched_bytes = 0
     matched_files = 0
 
-    for fpath in _iter_source_files(root):
+    for fpath in _iter_source_files(root, code_only=code_only):
         try:
             st = fpath.stat()
         except OSError:
@@ -181,8 +364,14 @@ def find_references(
             continue
 
         file_hits: list[tuple[int, str]] = []
+        in_block_comment = False
+        ext = fpath.suffix.lower()
         for line_no, line in enumerate(text.splitlines(), start=1):
-            if pattern.search(line):
+            if eff_skip_comments:
+                code_part, in_block_comment = _strip_comments_from_line(line, ext, in_block_comment)
+                if pattern.search(code_part):
+                    file_hits.append((line_no, _clip_line(line)))
+            elif pattern.search(line):
                 file_hits.append((line_no, _clip_line(line)))
 
         if not file_hits:
@@ -210,8 +399,15 @@ def find_references(
         msg = f"[frostbyte refs: {query} in {root.name or str(root)} (0 matches)]"
         return 0, msg, 0, len(msg.encode("utf-8")), 0
 
-    # Definitions first, then references in stable path/line order
-    hits.sort(key=lambda h: (0 if h.is_def else 1, h.rel_path, h.line_no))
+    # Definitions first, then code references ahead of docs/markdown, in stable path/line order
+    hits.sort(
+        key=lambda h: (
+            0 if h.is_def else 1,
+            1 if Path(h.rel_path).suffix.lower() in _DOC_EXTS else 0,
+            h.rel_path,
+            h.line_no,
+        )
+    )
 
     cap = max(1, limit)
     budget = max(512, max_bytes)
