@@ -619,11 +619,13 @@ def handle_mcp_request(
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
+                ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
+                default_search_bytes = 8800 if ctx_lines > 0 else 8000
                 text = batch_search(
                     list(raw_qs or []),
                     max_results_per_query=_opt_int(args, "max_results_per_query", 12, minimum=1, maximum=50),
-                    context_lines=_opt_int(args, "context_lines", 0, minimum=0, maximum=12),
-                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
+                    context_lines=ctx_lines,
+                    max_bytes=_opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=8800),
                 )
                 result = _tool_text(text)
             elif name == "fb_diagnose":
@@ -675,6 +677,7 @@ def handle_mcp_request(
                     query=str(args["query"]) if args.get("query") else None,
                     limit=_opt_int(args, "limit", 40, minimum=1, maximum=120),
                     max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
+                    hint_style="mcp",
                 )
                 result = _tool_text(map_out)
             else:

@@ -495,64 +495,413 @@ def _resolve_enclosing_symbol(
     return None
 
 
+_CS_RECEIVER_KEYWORDS = frozenset({
+    "get", "set", "init", "where", "new", "as", "is", "in", "out", "ref",
+    "return", "await", "class", "interface", "struct", "record", "public",
+    "private", "protected", "internal", "static", "readonly", "const", "void",
+    "null", "true", "false", "default", "this", "base",
+})
+
+
+def _read_cached_text(fpath: Path, file_cache: dict[Path, bytes] | None) -> str | None:
+    raw: bytes | None = file_cache.get(fpath) if file_cache is not None else None
+    if raw is None:
+        try:
+            if fpath.stat().st_size > 1_048_576:
+                return None
+            raw = fpath.read_bytes()
+        except OSError:
+            return None
+        if file_cache is not None:
+            file_cache[fpath] = raw
+    if not raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
 def _discover_interface_di_relations(
     root_path: Path,
     sym: str,
     hits: list[tuple[str, str, int, str]],
+    *,
+    source_files: list[Path] | None = None,
+    file_cache: dict[Path, bytes] | None = None,
 ) -> list[tuple[str, str]]:
-    """Heuristically discover interface/implementation or DI companion symbols (bounded, non-LSP)."""
+    """Discover interface/implementation and DI registration companion symbols across repo files (bounded, non-LSP)."""
     related: list[tuple[str, str]] = []
     seen: set[str] = {sym}
     cls_part, method_part = (sym.rsplit(".", 1)[0], sym.rsplit(".", 1)[1]) if "." in sym else (sym, "")
     cls_leaf = cls_part.rsplit(".", 1)[-1]
+    is_iface = bool(re.match(r"^I[A-Z][A-Za-z0-9_]*$", cls_leaf))
+
+    def _add_rel(target_type: str, reason: str) -> None:
+        if not target_type or target_type == cls_leaf:
+            return
+        cand = f"{target_type}.{method_part}" if method_part else target_type
+        if cand not in seen:
+            seen.add(cand)
+            related.append((cand, reason))
 
     # 1. Inspect class definitions in files where `sym` is defined to find base interfaces (e.g. `class Foo : IFoo`)
     def_files = {rel for tag, rel, _, _ in hits if tag == "def"}
-    for rel in sorted(def_files)[:3]:
+    for rel in sorted(def_files)[:4]:
         fpath = root_path / rel
         if not fpath.is_file():
             continue
-        try:
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        text = _read_cached_text(fpath, file_cache)
+        if not text:
             continue
         for m in _CSHARP_TS_IFACE_BASES_RE.finditer(text):
             if m.group(1) != cls_leaf:
                 continue
             for base in re.findall(r"\b(I[A-Z][A-Za-z0-9_]*)\b", m.group(2)):
-                cand = f"{base}.{method_part}" if method_part else base
-                if cand not in seen:
-                    seen.add(cand)
-                    related.append((cand, f"interface of {cls_leaf}"))
+                _add_rel(base, f"interface of {cls_leaf}")
         for m in _PY_IFACE_BASES_RE.finditer(text):
             if m.group(1) != cls_leaf:
                 continue
             for base in re.findall(r"\b([A-Za-z_]\w*)\b", m.group(2)):
                 if re.match(r"^I[A-Z]", base) or base.endswith(("Interface", "Protocol")):
-                    cand = f"{base}.{method_part}" if method_part else base
-                    if cand not in seen:
-                        seen.add(cand)
-                        related.append((cand, f"interface of {cls_leaf}"))
+                    _add_rel(base, f"interface of {cls_leaf}")
 
-    # 2. If `sym` looks like an interface (`IFoo` or `IFoo.Bar`), discover implementations & DI registrations from hits
-    if re.match(r"^I[A-Z][A-Za-z0-9_]*$", cls_leaf):
+    # 2. Scan repo code files (using fast byte pre-filter) for DI registrations & interface implementations
+    # This works even when `sym` is `IFoo.Method` or when DI registrations were truncated past top-K hits.
+    cls_bytes = cls_leaf.encode("utf-8")
+    scan_files = source_files if source_files is not None else []
+    for fpath in scan_files:
+        raw: bytes | None = file_cache.get(fpath) if file_cache is not None else None
+        if raw is None:
+            try:
+                if fpath.stat().st_size > 1_048_576:
+                    continue
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if file_cache is not None:
+                file_cache[fpath] = raw
+        if not raw or cls_bytes not in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        for m in _DI_REG_RE.finditer(text):
+            iface, impl = m.group(1), m.group(2)
+            if is_iface and iface == cls_leaf:
+                _add_rel(impl, f"DI impl of {cls_leaf}")
+            elif not is_iface and impl == cls_leaf:
+                _add_rel(iface, f"DI interface of {cls_leaf}")
+        for m in _CSHARP_TS_IFACE_BASES_RE.finditer(text):
+            impl_cls, bases = m.group(1), m.group(2)
+            if is_iface and re.search(rf"\b{re.escape(cls_leaf)}\b", bases):
+                _add_rel(impl_cls, f"impl of {cls_leaf}")
+            elif not is_iface and impl_cls == cls_leaf:
+                for base in re.findall(r"\b(I[A-Z][A-Za-z0-9_]*)\b", bases):
+                    _add_rel(base, f"interface of {cls_leaf}")
+        if len(related) >= 6:
+            break
+
+    # 3. Fallback: also inspect hits snippets when source_files was not provided
+    if is_iface and not scan_files:
         for _, _, _, snippet in hits:
             for m in _DI_REG_RE.finditer(snippet):
-                iface, impl = m.group(1), m.group(2)
-                if iface == cls_leaf:
-                    cand = f"{impl}.{method_part}" if method_part else impl
-                    if cand not in seen:
-                        seen.add(cand)
-                        related.append((cand, f"DI impl of {cls_leaf}"))
+                if m.group(1) == cls_leaf:
+                    _add_rel(m.group(2), f"DI impl of {cls_leaf}")
             m_cls = _CSHARP_TS_IFACE_BASES_RE.search(snippet)
             if m_cls and re.search(rf"\b{re.escape(cls_leaf)}\b", m_cls.group(2)):
-                impl = m_cls.group(1)
-                cand = f"{impl}.{method_part}" if method_part else impl
-                if cand not in seen:
-                    seen.add(cand)
-                    related.append((cand, f"impl of {cls_leaf}"))
+                _add_rel(m_cls.group(1), f"impl of {cls_leaf}")
 
-    return related[:4]
+    return related[:6]
+
+
+def _extract_typed_receivers_in_text(text: str, owner_types: set[str]) -> dict[str, str]:
+    """Map local variable/field/param names in `text` to the matched owner type (for DI/typed call tracking)."""
+    if not owner_types:
+        return {}
+    types_alt = "|".join(re.escape(t) for t in sorted(owner_types, key=len, reverse=True))
+    receivers: dict[str, str] = {}
+    # C#/Java field, param, or local declaration: `IADSendService _adSend`, `ADSendService? svc`
+    for m in re.finditer(rf"\b({types_alt})\??\s+([A-Za-z_]\w*)\b", text):
+        tname, vname = m.group(1), m.group(2)
+        if vname not in _CS_RECEIVER_KEYWORDS and vname not in owner_types:
+            receivers[vname] = tname
+    # TS/Python type annotation: `ad_send: IADSendService`
+    for m in re.finditer(rf"\b([A-Za-z_]\w*)\s*:\s*({types_alt})\b", text):
+        vname, tname = m.group(1), m.group(2)
+        if vname not in _CS_RECEIVER_KEYWORDS and vname not in owner_types:
+            receivers[vname] = tname
+    # DI service locator: `var svc = sp.GetRequiredService<IADSendService>()`
+    for m in re.finditer(
+        rf"\b([A-Za-z_]\w*)\s*=\s*[^\n;]*Get(?:Required)?Service\s*<\s*({types_alt})\s*>",
+        text,
+    ):
+        vname, tname = m.group(1), m.group(2)
+        if vname not in _CS_RECEIVER_KEYWORDS:
+            receivers[vname] = tname
+    return receivers
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth_p = depth_a = depth_b = depth_c = 0
+    in_quote: str | None = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                i += 1
+                buf.append(s[i])
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            in_quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth_p += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+            buf.append(ch)
+        elif ch == "<":
+            depth_a += 1
+            buf.append(ch)
+        elif ch == ">":
+            depth_a = max(0, depth_a - 1)
+            buf.append(ch)
+        elif ch == "[":
+            depth_b += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+            buf.append(ch)
+        elif ch == "{":
+            depth_c += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth_c = max(0, depth_c - 1)
+            buf.append(ch)
+        elif ch == "," and depth_p == 0 and depth_a == 0 and depth_b == 0 and depth_c == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_sig_arity(sig: str, method_name: str) -> tuple[int, int | None] | None:
+    """Compute (min_args, max_args) from a method signature; max_args=None means variadic."""
+    m = re.search(rf"\b{re.escape(method_name)}\s*(?:<[^>]+>)?\s*\(", sig)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    i = start
+    while i < len(sig) and depth > 0:
+        if sig[i] == "(":
+            depth += 1
+        elif sig[i] == ")":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None
+    inner = sig[start : i - 1].strip()
+    if not inner:
+        return (0, 0)
+    params = _split_top_level_commas(inner)
+    # Strip Python `self`/`cls` or C# `this ` extension receiver
+    if params and params[0] in {"self", "cls"}:
+        params = params[1:]
+    min_args = 0
+    variadic = False
+    for p in params:
+        pl = p.strip()
+        if pl.startswith(("params ", "*", "...")) or " params " in pl:
+            variadic = True
+            continue
+        if "=" not in pl:
+            min_args += 1
+    return (min_args, None if variadic else len(params))
+
+
+def _count_call_args(snippet: str, method_name: str) -> int | None:
+    """Count top-level arguments in a single-line call `method_name(...)`."""
+    m = re.search(rf"\b{re.escape(method_name)}\s*(?:<[^>]+>)?\s*\(", snippet)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    in_quote: str | None = None
+    i = start
+    while i < len(snippet) and depth > 0:
+        ch = snippet[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < len(snippet):
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+        elif ch in {'"', "'"}:
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None
+    inner = snippet[start : i - 1].strip()
+    if not inner:
+        return 0
+    return len(_split_top_level_commas(inner))
+
+
+def _detect_method_overloads(
+    root_path: Path,
+    owner_types: set[str],
+    method_name: str,
+    def_files: set[str],
+    *,
+    index_dir: Path | None = None,
+) -> list[tuple[str, int, int, int | None, str]]:
+    """Collect overload definitions of `method_name` in `owner_types` across `def_files`."""
+    overloads: list[tuple[str, int, int, int | None, str]] = []
+    seen_loc: set[tuple[str, int]] = set()
+    for rel in sorted(def_files)[:4]:
+        fpath = root_path / rel
+        if not fpath.is_file():
+            continue
+        try:
+            idx = get_or_build_index(fpath, index_dir=index_dir)
+        except (OSError, ValueError):
+            continue
+        for s in idx.symbols:
+            if s.name != method_name or s.kind in _CONTAINER_SYMBOL_KINDS:
+                continue
+            parent = s.qualname.rsplit(".", 1)[0].rsplit(".", 1)[-1] if "." in s.qualname else ""
+            if owner_types and parent and parent not in owner_types:
+                continue
+            if (rel, s.start_line) in seen_loc:
+                continue
+            seen_loc.add((rel, s.start_line))
+            arity = _parse_sig_arity(s.sig, method_name)
+            min_a, max_a = arity if arity is not None else (0, None)
+            overloads.append((rel, s.start_line, min_a, max_a, s.sig))
+    return overloads
+
+
+def _refine_member_refs_with_types_and_overloads(
+    root_path: Path,
+    sym: str,
+    ref_text: str,
+    owner_types: set[str],
+    *,
+    file_cache: dict[Path, bytes] | None = None,
+    index_dir: Path | None = None,
+    max_bytes: int = 1400,
+) -> tuple[str, list[tuple[str, str, int, str]]]:
+    """Rank/filter qualified member refs by DI/typed receiver context and annotate method overloads."""
+    hits = _parse_ref_hits(ref_text)
+    if "." not in sym or not hits or not owner_types:
+        return ref_text, hits
+
+    method_name = sym.rsplit(".", 1)[-1]
+    def_files = {rel for tag, rel, _, _ in hits if tag == "def"}
+    overloads = _detect_method_overloads(root_path, owner_types, method_name, def_files, index_dir=index_dir)
+
+    file_receivers_cache: dict[str, tuple[dict[str, str], bool]] = {}
+    type_word_res = [re.compile(rf"\b{re.escape(t)}\b") for t in owner_types]
+    method_call_pat = re.escape(method_name)
+
+    def _file_type_info(rel: str) -> tuple[dict[str, str], bool]:
+        cached = file_receivers_cache.get(rel)
+        if cached is not None:
+            return cached
+        text = _read_cached_text(root_path / rel, file_cache) or ""
+        has_type = any(rx.search(text) for rx in type_word_res)
+        recs = _extract_typed_receivers_in_text(text, owner_types) if has_type else {}
+        file_receivers_cache[rel] = (recs, has_type)
+        return recs, has_type
+
+    # (tier, label, orig_tag, rel, lineno, snippet, arity_note)
+    scored: list[tuple[int, str, str, str, int, str, str]] = []
+    for tag, rel, lineno, snippet in hits:
+        if tag == "def":
+            scored.append((0, "[def]", tag, rel, lineno, snippet, ""))
+            continue
+        recs, has_type = _file_type_info(rel)
+        tier = 3
+        label = "[ref:lexical]"
+        # Check typed receiver call: `<var>.Method(` or `<var>?.Method(`
+        m_recv = re.search(rf"\b([A-Za-z_]\w*)\s*\??\.\s*{method_call_pat}\b", snippet)
+        if m_recv:
+            rname = m_recv.group(1)
+            if rname in recs:
+                rtype = recs[rname]
+                tier = 1
+                label = "[ref:di]" if re.match(r"^I[A-Z]", rtype) else "[ref:typed]"
+            elif rname in owner_types:
+                tier = 1
+                label = "[ref:typed]"
+            elif rname in {"this", "base", "self"} and rel in def_files:
+                tier = 1
+                label = "[ref:typed]"
+        elif rel in def_files:
+            tier = 1
+            label = "[ref:typed]"
+        if tier == 3 and has_type:
+            tier = 2
+            label = "[ref:type-ctx]"
+
+        arity_note = ""
+        if len(overloads) > 1:
+            argc = _count_call_args(snippet, method_name)
+            if argc is not None:
+                matched_lines = [
+                    f"L{ol_ln}"
+                    for _, ol_ln, min_a, max_a, _ in overloads
+                    if argc >= min_a and (max_a is None or argc <= max_a)
+                ]
+                if matched_lines:
+                    arity_note = f" [arity={argc}->{','.join(matched_lines[:3])}]"
+                else:
+                    arity_note = f" [arity={argc}]"
+        scored.append((tier, label, tag, rel, lineno, snippet, arity_note))
+
+    has_typed_or_ctx = any(item[0] in (1, 2) for item in scored)
+    lexical_omitted = 0
+    kept: list[tuple[int, str, str, str, int, str, str]] = []
+    for item in scored:
+        if has_typed_or_ctx and item[0] == 3:
+            lexical_omitted += 1
+            continue
+        kept.append(item)
+
+    kept.sort(key=lambda it: (it[0], it[3], it[4]))
+
+    lines_out: list[str] = []
+    first_hdr = ref_text.splitlines()[0] if ref_text else f"[frostbyte refs: {sym}]"
+    lines_out.append(first_hdr)
+    if len(overloads) > 1:
+        ol_parts = []
+        for _, ol_ln, min_a, max_a, ol_sig in overloads[:5]:
+            arity_s = f"{min_a}+" if max_a is None else (f"{min_a}" if min_a == max_a else f"{min_a}-{max_a}")
+            ol_parts.append(f"L{ol_ln}({arity_s}a): {ol_sig[:70]}")
+        lines_out.append("Overloads: " + " | ".join(ol_parts))
+
+    filtered_hits: list[tuple[str, str, int, str]] = []
+    for _, label, orig_tag, rel, lineno, snippet, arity_note in kept:
+        lines_out.append(f"{label} {rel}:{lineno}|{snippet}{arity_note}")
+        filtered_hits.append((orig_tag, rel, lineno, snippet))
+    if lexical_omitted > 0:
+        owners_s = "/".join(sorted(owner_types)[:3])
+        lines_out.append(f"(+{lexical_omitted} unrelated lexical match(es) in files without {owners_s} filtered)")
+
+    return cap_utf8_bytes("\n".join(lines_out), max_bytes=max_bytes), filtered_hits
 
 
 def analyze_impact(
@@ -645,7 +994,7 @@ def analyze_impact(
                 changed_sym_lines.append(f"- `{rel}` (untracked)")
 
     parts: list[str] = [
-        f"[fb_impact: root={root_path.name} | depth={eff_depth} | mode=lexical+enclosing-symbol (heuristic DI/interface, non-LSP)]"
+        f"[fb_impact: root={root_path.name} | depth={eff_depth} | mode=typed-receiver+enclosing-symbol (DI/interface+overload-aware, non-LSP)]"
     ]
     if changed_sym_lines:
         parts.append("\n## Changed Files & Symbols")
@@ -655,7 +1004,7 @@ def analyze_impact(
     visited_syms: set[str] = set(target_symbols[:10])
     hop_frontier: list[tuple[str, str]] = []  # (caller_sym, via_sym)
     di_notes: list[str] = []
-    di_extra_syms: list[tuple[str, str]] = []
+    di_extra_syms: list[tuple[str, str, set[str]]] = []
     shared_code_files = _iter_source_files(root_path, code_only=True) if target_symbols else []
     shared_file_cache: dict[Path, bytes] = {}
 
@@ -666,49 +1015,93 @@ def analyze_impact(
         hop1_budget = int((max_bytes - 1600) * (0.62 if eff_depth > 1 else 1.0))
         per_sym_budget = max(512, hop1_budget // max(1, min(len(target_symbols), 8)))
         for sym in target_symbols[:10]:
+            is_member = "." in sym
             _, ref_text, _, _, _ = find_references(
                 sym,
                 root_path,
-                limit=10,
-                max_bytes=min(1400, per_sym_budget),
+                limit=24 if is_member else 10,
+                max_bytes=min(2800 if is_member else 1400, per_sym_budget * (2 if is_member else 1)),
                 index_dir=index_dir,
                 code_only=True,
                 truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
                 source_files=shared_code_files,
                 file_cache=shared_file_cache,
             )
+            raw_hits = _parse_ref_hits(ref_text)
+            di_rels = _discover_interface_di_relations(
+                root_path,
+                sym,
+                raw_hits,
+                source_files=shared_code_files,
+                file_cache=shared_file_cache,
+            )
+            owner_types: set[str] = set()
+            if is_member:
+                owner_types.add(sym.rsplit(".", 1)[0].rsplit(".", 1)[-1])
+                for rel_sym, _ in di_rels:
+                    owner_types.add(rel_sym.rsplit(".", 1)[0].rsplit(".", 1)[-1] if "." in rel_sym else rel_sym)
+                ref_text, hits = _refine_member_refs_with_types_and_overloads(
+                    root_path,
+                    sym,
+                    ref_text,
+                    owner_types,
+                    file_cache=shared_file_cache,
+                    index_dir=index_dir,
+                    max_bytes=min(1400, per_sym_budget),
+                )
+            else:
+                hits = raw_hits
             parts.append(f"### `{sym}`\n{ref_text}")
-            hits = _parse_ref_hits(ref_text)
+            di_companion_set = {rel_sym for rel_sym, _ in di_rels}
             for tag, rel, lineno, _ in hits:
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
-                    if enclosing and enclosing not in visited_syms and len(hop_frontier) < 8:
+                    if (
+                        enclosing
+                        and enclosing not in visited_syms
+                        and enclosing not in di_companion_set
+                        and len(hop_frontier) < 8
+                    ):
                         visited_syms.add(enclosing)
                         hop_frontier.append((enclosing, sym))
-            for rel_sym, reason in _discover_interface_di_relations(root_path, sym, hits):
+            for rel_sym, reason in di_rels:
                 di_notes.append(f"- `{sym}` ↔ `{rel_sym}` ({reason})")
                 if rel_sym not in visited_syms and len(di_extra_syms) < 4:
                     visited_syms.add(rel_sym)
-                    di_extra_syms.append((rel_sym, sym))
+                    di_extra_syms.append((rel_sym, sym, set(owner_types)))
 
     if di_notes:
         parts.append("\n## Interface / DI Relations")
         parts.extend(di_notes[:8])
-        for rel_sym, via_sym in di_extra_syms:
+        for rel_sym, via_sym, rel_owners in di_extra_syms:
+            is_member_rel = "." in rel_sym
             _, ref_text, _, _, _ = find_references(
                 rel_sym,
                 root_path,
-                limit=6,
-                max_bytes=900,
+                limit=16 if is_member_rel else 6,
+                max_bytes=1800 if is_member_rel else 900,
                 index_dir=index_dir,
                 code_only=True,
                 truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
                 source_files=shared_code_files,
                 file_cache=shared_file_cache,
             )
+            if is_member_rel:
+                rel_owners.add(rel_sym.rsplit(".", 1)[0].rsplit(".", 1)[-1])
+                ref_text, rel_hits = _refine_member_refs_with_types_and_overloads(
+                    root_path,
+                    rel_sym,
+                    ref_text,
+                    rel_owners,
+                    file_cache=shared_file_cache,
+                    index_dir=index_dir,
+                    max_bytes=900,
+                )
+            else:
+                rel_hits = _parse_ref_hits(ref_text)
             parts.append(f"### `{rel_sym}` (via `{via_sym}`)\n{ref_text}")
-            for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
+            for tag, rel, lineno, _ in rel_hits:
                 ref_files.add(rel)
                 if tag == "ref" and eff_depth > 1:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
@@ -725,19 +1118,33 @@ def analyze_impact(
         next_frontier: list[tuple[str, str]] = []
         per_hop_budget = max(512, min(900, 2200 // max(1, len(cur_frontier))))
         for caller_sym, via_sym in cur_frontier[:6]:
+            is_member_caller = "." in caller_sym
             _, ref_text, _, _, _ = find_references(
                 caller_sym,
                 root_path,
-                limit=6,
-                max_bytes=per_hop_budget,
+                limit=12 if is_member_caller else 6,
+                max_bytes=per_hop_budget * (2 if is_member_caller else 1),
                 index_dir=index_dir,
                 code_only=True,
                 truncation_hint="use fb_refs(symbol=..., limit=...) for full list",
                 source_files=shared_code_files,
                 file_cache=shared_file_cache,
             )
+            if is_member_caller:
+                caller_owners = {caller_sym.rsplit(".", 1)[0].rsplit(".", 1)[-1]}
+                ref_text, hop_hits = _refine_member_refs_with_types_and_overloads(
+                    root_path,
+                    caller_sym,
+                    ref_text,
+                    caller_owners,
+                    file_cache=shared_file_cache,
+                    index_dir=index_dir,
+                    max_bytes=per_hop_budget,
+                )
+            else:
+                hop_hits = _parse_ref_hits(ref_text)
             parts.append(f"### `{caller_sym}` (calls `{via_sym}`)\n{ref_text}")
-            for tag, rel, lineno, _ in _parse_ref_hits(ref_text):
+            for tag, rel, lineno, _ in hop_hits:
                 ref_files.add(rel)
                 if tag == "ref" and hop < eff_depth:
                     enclosing = _resolve_enclosing_symbol(root_path, rel, lineno, index_dir=index_dir)
@@ -901,32 +1308,102 @@ _DOC_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.([A-Za-z0
 _DOC_PATH_ANCHOR_RE = re.compile(r"(?:#[^\s]*|:L?\d+(?:-L?\d+)?|:[A-Za-z_][A-Za-z0-9_.]*)$")
 
 
+_DOC_PLACEHOLDER_UPPER_RE = re.compile(r"(?:^|[_-])(?:X|Y|Z|N|K|M|XX+|YY+|ZZ+|NN+)(?:[_-]|$)")
+_DOC_PLACEHOLDER_DATE_RE = re.compile(
+    r"(?:^|[_-])(?:yyyy|yyyymmdd|yyyy-mm-dd|hhmmss|mmdd)(?:[_-]|$)",
+    re.IGNORECASE,
+)
+
+
+_DOC_ILLUSTRATIVE_DIR_SEGMENTS_LOWER = frozenset({
+    "examples",
+    "example",
+    "samples",
+    "sample",
+    "tutorials",
+    "tutorial",
+})
+_DOC_ILLUSTRATIVE_PROSE_MARKERS = (
+    "e.g.",
+    "e.g.,",
+    "for example",
+    "example:",
+    "examples:",
+    "sample:",
+    "such as",
+    "contoh",
+    "mis.",
+    "misalnya",
+    "ilustrasi",
+    "illustrative",
+    "output:",
+    "generated",
+)
+
+
+def _is_illustrative_doc_context(doc_rel: str, prose_low: str) -> bool:
+    """Return True when a doc path reference is in an illustrative tutorial/example context."""
+    norm_doc = doc_rel.replace("\\", "/").lower()
+    parts = [seg for seg in norm_doc.split("/") if seg]
+    if any(seg in _DOC_ILLUSTRATIVE_DIR_SEGMENTS_LOWER for seg in parts[:-1]):
+        return True
+    fname = parts[-1] if parts else norm_doc
+    if fname.endswith(("_usage.md", "_example.md", "_examples.md", "_tutorial.md")) or fname in {
+        "example.md",
+        "examples.md",
+        "tutorial.md",
+    }:
+        return True
+    return any(marker in prose_low for marker in _DOC_ILLUSTRATIVE_PROSE_MARKERS)
+
+
+def _is_placeholder_doc_path(norm_path: str) -> bool:
+    """Return True for template/placeholder paths like `DAQ_X.json`, `log_YYYYMMDD.txt`, `path/to/file.cs`."""
+    low = norm_path.lower()
+    if low.startswith(("path/to/", "your_", "your-")):
+        return True
+    segs = [seg for seg in norm_path.split("/") if seg and seg != ".."]
+    if not segs:
+        return True
+    for i, seg in enumerate(segs):
+        if seg == "..." or ".." in seg:
+            return True
+        token = seg.rsplit(".", 1)[0] if i == len(segs) - 1 else seg
+        if _DOC_PLACEHOLDER_UPPER_RE.search(token) or _DOC_PLACEHOLDER_DATE_RE.search(token):
+            return True
+        tok_low = token.lower()
+        if tok_low.startswith(("your_", "your-", "my_")) and len(segs) >= 1:
+            return True
+    return False
+
+
 def _collect_doc_path_roots(root_path: Path) -> tuple[set[str], dict[str, list[Path]]]:
-    """Collect top-level and 2nd-level project directory prefixes for doc path verification."""
+    """Collect top-level and up-to-3rd-level sub-project directory prefixes for doc path verification."""
     top_prefixes: set[str] = {"src", "plugin", "scripts", "tools", "tests", "docs"}
     sub_prefix_map: dict[str, list[Path]] = {}
-    try:
-        for child in root_path.iterdir():
+
+    def _scan_dir(cur: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        try:
+            children = list(cur.iterdir())
+        except OSError:
+            return
+        for child in children:
             if not child.is_dir():
                 continue
             name = child.name
             if name.startswith(".") or name.lower() in _DOC_SKIP_DIRS_LOWER or is_vendored_or_backup_dir(name, dir_path=child):
                 continue
             if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-                top_prefixes.add(name)
-            try:
-                for sub in child.iterdir():
-                    if not sub.is_dir():
-                        continue
-                    sname = sub.name
-                    if sname.startswith(".") or sname.lower() in _DOC_SKIP_DIRS_LOWER or is_vendored_or_backup_dir(sname, dir_path=sub):
-                        continue
-                    if re.fullmatch(r"[A-Za-z0-9_.-]+", sname):
-                        sub_prefix_map.setdefault(sname, []).append(child)
-            except OSError:
-                pass
-    except OSError:
-        pass
+                if depth == 1:
+                    top_prefixes.add(name)
+                else:
+                    sub_prefix_map.setdefault(name, []).append(cur)
+            if depth < 3:
+                _scan_dir(child, depth + 1)
+
+    _scan_dir(root_path, 1)
     return top_prefixes, sub_prefix_map
 
 
@@ -934,7 +1411,7 @@ def _normalize_doc_path_candidate(raw: str) -> str | None:
     s = raw.strip()
     if not s or " " in s or "\t" in s or "://" in s:
         return None
-    if any(ch in s for ch in ("*", "?", "<", ">", "{", "}", "$", "|")):
+    if any(ch in s for ch in ("*", "?", "<", ">", "{", "}", "[", "]", "$", "|")):
         return None
     if s.startswith(("/", "\\", "~", "#")) or (len(s) >= 2 and s[1] == ":" and s[0].isalpha()):
         return None
@@ -946,6 +1423,8 @@ def _normalize_doc_path_candidate(raw: str) -> str | None:
     if not m:
         return None
     if m.group(1).lower() not in _DOC_PATH_EXTS:
+        return None
+    if _is_placeholder_doc_path(s):
         return None
     return s
 
@@ -964,7 +1443,7 @@ def _extract_doc_path_refs(
             if not norm or norm in seen:
                 continue
             first_seg = norm.split("/", 1)[0]
-            if first_seg in top_prefixes or first_seg in sub_prefix_map:
+            if first_seg == ".." or first_seg in top_prefixes or first_seg in sub_prefix_map:
                 seen.add(norm)
                 found.append(norm)
     return found
@@ -1038,12 +1517,13 @@ def detect_doc_drift(
                 })
 
     # 3. Backticked / markdown-linked repo file paths that no longer exist
+    illustrative_paths: list[dict[str, str]] = []
     for dn, lines in docs.items():
         doc_dir = (root_path / dn).parent
         missing_in_doc = 0
         in_fence = False
         for idx, ln in enumerate(lines, start=1):
-            stripped_ln = ln.lstrip()
+            stripped_ln = ln.lstrip().lstrip(">").lstrip()
             if stripped_ln.startswith(("```", "~~~")):
                 in_fence = not in_fence
                 continue
@@ -1068,12 +1548,24 @@ def detect_doc_drift(
             for rel in _extract_doc_path_refs(ln, top_prefixes, sub_prefix_map):
                 paths_checked += 1
                 first_seg = rel.split("/", 1)[0]
-                candidates = [root_path / rel, doc_dir / rel]
-                if doc_dir != root_path and doc_dir.parent != root_path:
-                    candidates.append(doc_dir.parent / rel)
-                for sub_parent in sub_prefix_map.get(first_seg, ()):
-                    candidates.append(sub_parent / rel)
+                candidates: list[Path] = []
+                # Walk all ancestor directories from doc_dir up to root_path
+                cur_anc = doc_dir
+                while True:
+                    candidates.append(cur_anc / rel)
+                    if cur_anc == root_path or cur_anc.parent == cur_anc:
+                        break
+                    cur_anc = cur_anc.parent
+                if first_seg != "..":
+                    for sub_parent in sub_prefix_map.get(first_seg, ()):
+                        candidates.append(sub_parent / rel)
                 if not any(cand.exists() for cand in candidates):
+                    if _is_illustrative_doc_context(dn, prose_low):
+                        illustrative_paths.append({
+                            "location": f"{dn}:{idx}",
+                            "path": rel,
+                        })
+                        continue
                     findings.append({
                         "kind": "missing_path",
                         "location": f"{dn}:{idx}",
@@ -1150,16 +1642,25 @@ def detect_doc_drift(
         f"Verified: {paths_checked} path ref(s), {test_claims_checked} test claim(s), "
         f"{framework_refs_checked} framework ref(s), {retired_tokens_checked} retired token(s)"
     )
+    illustrative_note = ""
+    if illustrative_paths:
+        preview_ex = ", ".join(f"`{p['location']}` (`{p['path']}`)" for p in illustrative_paths[:3])
+        if len(illustrative_paths) > 3:
+            preview_ex += f" (+{len(illustrative_paths) - 3} more)"
+        illustrative_note = f"\nIllustrative example paths (skipped): {preview_ex}"
+
     header = f"[fb_doc_drift: {len(findings)} finding(s) across {len(docs)} doc(s)]"
     if not findings:
         rendered = (
             f"{header}\n"
             f"Audited docs: {audited_preview}\n"
-            f"{checks_summary}\n"
+            f"{checks_summary}{illustrative_note}\n"
             "No contradictions or stale doc references detected."
         )
     else:
         rows = [header, f"Audited docs: {audited_preview}", checks_summary]
+        if illustrative_note:
+            rows.append(illustrative_note.lstrip("\n"))
         for f in findings[:25]:
             rows.append(f"- [{f['kind']}] `{f['location']}` — {f['detail']}")
         if len(findings) > 25:
@@ -1176,5 +1677,6 @@ def detect_doc_drift(
             "retired_tokens_checked": retired_tokens_checked,
         },
         "findings": findings,
+        "illustrative_paths": illustrative_paths,
         "rendered": rendered,
     }

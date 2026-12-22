@@ -106,6 +106,7 @@ def read_slices(
     max_bytes: int | None = None,
     context_store: Any = None,
     index_dir: Path | None = None,
+    hint_style: str = "mcp",
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
@@ -182,6 +183,8 @@ def read_slices(
                     index_dir=index_dir,
                     max_bytes=max(512, max_bytes - used_bytes - hdr_overhead),
                     signatures_only=signatures_only,
+                    hint_style=hint_style,
+                    display_path=raw_path,
                 )
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
             elif want_outline or signatures_only:
@@ -194,6 +197,8 @@ def read_slices(
                     signatures_only=signatures_only,
                     offset=sym_offset,
                     limit=sym_limit,
+                    hint_style=hint_style,
+                    display_path=raw_path,
                 )
                 block = f"### {raw_path} ({label})\n{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
@@ -622,7 +627,14 @@ _VENDORED_ASSET_SUFFIXES = (
     ".vendor.js",
     ".umd.js",
     ".umd.min.js",
+    ".umd.mjs",
+    ".esm.js",
     ".esm.min.js",
+    ".esm.mjs",
+    ".cjs.js",
+    ".iife.js",
+    ".prod.js",
+    ".dev.js",
 )
 _VENDORED_ASSET_VER_RE = re.compile(
     r"^[a-z0-9_.-]+[-.]v?\d+\.\d+(?:\.\d+)*(?:[.-][a-z0-9]+)*\.(?:js|mjs|cjs|css)$"
@@ -1109,6 +1121,64 @@ def _search_python_fallback(
     return hits
 
 
+def _trim_search_context(body: list[str], target_ctx: int) -> list[str]:
+    """Shrink context lines in rg/python-fallback search output without re-running search."""
+    status_lines: list[str] = []
+    content_lines: list[str] = []
+    for ln in body:
+        if ln.startswith("["):
+            status_lines.append(ln)
+        else:
+            content_lines.append(ln)
+
+    if target_ctx <= 0:
+        matches = [ln for ln in content_lines if ln != "--" and bool(_RG_MATCH_LINE_RE.match(ln))]
+        return matches + status_lines
+
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    for ln in content_lines:
+        if ln == "--":
+            if cur:
+                groups.append(cur)
+                cur = []
+        else:
+            cur.append(ln)
+    if cur:
+        groups.append(cur)
+
+    out_groups: list[list[str]] = []
+    for grp in groups:
+        match_idxs = [i for i, ln in enumerate(grp) if bool(_RG_MATCH_LINE_RE.match(ln))]
+        if not match_idxs:
+            continue
+        keep_idxs = sorted(
+            {
+                i
+                for i in range(len(grp))
+                if any(abs(i - m) <= target_ctx for m in match_idxs)
+            }
+        )
+        if not keep_idxs:
+            continue
+        sub: list[str] = []
+        prev_i: int | None = None
+        for i in keep_idxs:
+            if prev_i is not None and i - prev_i > 1:
+                sub.append("--")
+            sub.append(grp[i])
+            prev_i = i
+        out_groups.append(sub)
+
+    result: list[str] = []
+    for g_idx, grp in enumerate(out_groups):
+        if g_idx > 0:
+            result.append("--")
+        result.extend(grp)
+    result.extend(status_lines)
+    return result
+
+
 def batch_search(
     queries: list[dict[str, Any] | str],
     *,
@@ -1124,7 +1194,13 @@ def batch_search(
 
     max_results_per_query = max(1, min(50, int(max_results_per_query or 12)))
     ctx = max(0, min(12, int(context_lines or 0)))
-    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
+    if max_bytes is None:
+        base_cap = _env_max_bytes(8000)
+        if ctx > 0:
+            max_bytes = min(max(base_cap, 8800), base_cap + ctx * 300)
+        else:
+            max_bytes = base_cap
+    max_bytes = max(256, int(max_bytes))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
     deadline = time.monotonic() + max(1.0, float(total_timeout_s))
@@ -1230,28 +1306,63 @@ def batch_search(
         active = [i for i in active if i not in alloc]
 
     rendered: list[str] = []
+    carry_slack = 0
     for idx, (hdr, body) in enumerate(section_specs):
-        q_budget = alloc.get(idx, 256)
+        q_budget = alloc.get(idx, 256) + carry_slack
         if raw_sizes[idx] <= q_budget or not body:
             rendered.append(full_sections[idx])
+            carry_slack = max(0, q_budget - raw_sizes[idx])
             continue
+
+        # When context_lines > 0 overflows per-query budget, adaptively trim context
+        # (e.g. 3 -> 2 -> 1 -> 0) before dropping match hits so all hits stay visible.
+        trimmed_fit: str | None = None
+        trunc_body = body
+        trimmed_to_zero = False
+        if ctx > 0:
+            for cand_ctx in range(ctx - 1, -1, -1):
+                cand_body = _trim_search_context(body, cand_ctx)
+                if not cand_body:
+                    continue
+                note = f"… (context auto-trimmed {ctx}→{cand_ctx} line(s) to fit per-query budget)"
+                cand_text = f"{hdr}\n" + "\n".join([*cand_body, note])
+                if len(cand_text.encode("utf-8", errors="replace")) <= q_budget:
+                    trimmed_fit = cand_text
+                    break
+            if trimmed_fit is not None:
+                rendered.append(trimmed_fit)
+                carry_slack = max(0, q_budget - len(trimmed_fit.encode("utf-8", errors="replace")))
+                continue
+            zero_body = _trim_search_context(body, 0)
+            if zero_body:
+                trunc_body = zero_body
+                trimmed_to_zero = True
+
         hdr_bytes = len((hdr + "\n").encode("utf-8", errors="replace"))
-        footer_reserve = 72
+        footer_reserve = 84 if trimmed_to_zero else 56
         used_q = hdr_bytes
         kept: list[str] = []
-        for ln in body:
+        for ln in trunc_body:
             ln_b = len((ln + "\n").encode("utf-8", errors="replace"))
             if kept and used_q + ln_b > q_budget - footer_reserve:
                 break
             if not kept and used_q + ln_b > q_budget - footer_reserve:
                 avail_chars = max(8, q_budget - hdr_bytes - footer_reserve - 4)
                 kept.append(ln[:avail_chars])
+                used_q += len((kept[-1] + "\n").encode("utf-8", errors="replace"))
                 break
             kept.append(ln)
             used_q += ln_b
-        omitted_lines = len(body) - len(kept)
+        while len(kept) > 1 and kept[-1].strip() == "--":
+            kept.pop()
+        omitted_lines = len(trunc_body) - len(kept)
         if omitted_lines > 0:
-            kept.append(f"… (+{omitted_lines} more line(s) omitted in per-query budget)")
-        rendered.append(f"{hdr}\n" + "\n".join(kept))
+            ctx_sfx = f"; context trimmed {ctx}→0" if trimmed_to_zero else ""
+            kept.append(f"… (+{omitted_lines} more line(s) omitted in per-query budget{ctx_sfx})")
+        elif trimmed_to_zero:
+            kept.append(f"… (context auto-trimmed {ctx}→0 line(s) to fit per-query budget)")
+        sec_text = f"{hdr}\n" + "\n".join(kept)
+        rendered.append(sec_text)
+        carry_slack = max(0, q_budget - len(sec_text.encode("utf-8", errors="replace")))
 
     return cap_utf8_bytes("\n\n".join(rendered), max_bytes=max_bytes)

@@ -86,6 +86,11 @@ _DOTNET_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 _DOTNET_WARN_RE = re.compile(r":\s*warning\s+[A-Z]+\d+\s*:", re.IGNORECASE)
+_DOTNET_WARN_PARSE_RE = re.compile(
+    r"^(?P<loc>.*?):\s*warning\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.*?)"
+    r"(?:\s*(?P<proj>\[[^\]]+\.(?:csproj|vbproj|fsproj|vcxproj|props|targets)\]))?\s*$",
+    re.IGNORECASE,
+)
 _DOTNET_SUMMARY_RE = re.compile(
     r"(?:^Build (?:FAILED|succeeded)\.|^\s*\d+\s+(?:Warning|Error)\(s\)|^Time Elapsed|"
     r"^(?:Passed|Failed)!\s*-\s*Failed:|^\s*Total tests:|^\s*Passed:|^\s*Failed:)",
@@ -116,6 +121,86 @@ _CPP_WARN_RE = re.compile(
     r"[^\s:]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx):\d+(?::\d+)?:\s*warning:",
     re.IGNORECASE,
 )
+
+
+def _common_suffix_len(a: str, b: str) -> int:
+    i = 0
+    la, lb = len(a), len(b)
+    limit = min(la, lb)
+    while i < limit and a[la - 1 - i] == b[lb - 1 - i]:
+        i += 1
+    return i
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    i = 0
+    limit = min(len(a), len(b))
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _compact_repeated_dotnet_warnings(warnings: list[str]) -> list[str]:
+    """Collapse repeated verbose MSBuild warning boilerplate (e.g. MSB3106) after the 1st sample."""
+    first_msg_by_code: dict[str, str] = {}
+    compacted: list[str] = []
+    for line in warnings:
+        m = _DOTNET_WARN_PARSE_RE.match(line)
+        if not m:
+            compacted.append(line)
+            continue
+        loc = m.group("loc")
+        code = m.group("code").upper()
+        msg = m.group("msg").strip()
+        proj = m.group("proj") or ""
+        proj_tail = f" {proj}" if proj else ""
+
+        first_msg = first_msg_by_code.get(code)
+        if first_msg is None:
+            first_msg_by_code[code] = msg
+            compacted.append(line)
+            continue
+
+        if len(msg) <= 120:
+            compacted.append(line)
+            continue
+
+        if msg == first_msg:
+            compacted.append(f"{loc}: warning {code}: (same {code} message as above){proj_tail}")
+            continue
+
+        suf = _common_suffix_len(first_msg, msg)
+        if suf >= 60:
+            cut = len(msg) - suf
+            # Snap forward past any partial token/quoted path (e.g. `.dll"`) so filenames stay intact
+            while cut < len(msg) and not msg[cut].isspace():
+                cut += 1
+            if len(msg) - cut >= 60:
+                head = msg[:cut].rstrip(" ,;:-")
+                if len(head) > 160:
+                    pre = _common_prefix_len(first_msg, head)
+                    if pre >= 60:
+                        diff = head[pre:].lstrip(" ,;:-")
+                        head = f"... {diff}" if diff else head[:140] + "..."
+                if head:
+                    compacted.append(f"{loc}: warning {code}: {head} ... (same {code} detail){proj_tail}")
+                else:
+                    compacted.append(f"{loc}: warning {code}: (same {code} detail as above){proj_tail}")
+                continue
+
+        pre = _common_prefix_len(first_msg, msg)
+        if pre >= 60:
+            tail = msg[pre:].lstrip(" ,;:-")
+            if len(tail) > 160:
+                tail = tail[:157].rstrip() + "..."
+            if tail:
+                compacted.append(f"{loc}: warning {code}: ... {tail} (same {code} prefix){proj_tail}")
+            else:
+                compacted.append(f"{loc}: warning {code}: (same {code} message as above){proj_tail}")
+            continue
+
+        compacted.append(line)
+    return compacted
 
 
 def _condense_dotnet_output(lines: list[str], *, body_budget: int | None = None) -> list[str] | None:
@@ -193,6 +278,7 @@ def _condense_dotnet_output(lines: list[str], *, body_budget: int | None = None)
     # never crowd out or trigger truncation of root-cause build errors.
     warn_section: list[str] = []
     if warnings:
+        warnings = _compact_repeated_dotnet_warnings(warnings)
         if body_budget is not None and (errors or failed_blocks):
             reserved_bytes = len("\n".join(err_section + summary_section).encode("utf-8", errors="replace"))
             warn_budget = body_budget - reserved_bytes - 96

@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 7
+_INDEX_PARSER_VERSION = 8
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -469,7 +469,7 @@ def _cs_header_sig(lines: list[str], start_idx: int) -> str:
 
 
 def _collect_cs_multiline_header(
-    lines: list[str], start_idx: int, initial_candidate: str, max_lookahead: int = 8
+    lines: list[str], start_idx: int, initial_candidate: str, max_lookahead: int = 16
 ) -> tuple[re.Match[str], int] | None:
     """Match a C# method header split across multiple lines (e.g. multi-line value tuple return type)."""
     init_s = initial_candidate.strip()
@@ -613,32 +613,49 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                             matched_qual = f"{parent_qual}.{matched_name}"
                             end_line, _ = _find_cs_decl_end(lines, idx)
                             skip_member_until_idx = header_end_idx
-            elif not type_stack and depth == 0:
+            elif not type_stack and depth == 0 and idx > skip_member_until_idx:
                 m_del = _CS_DELEGATE_RE.match(candidate)
                 if m_del:
                     matched_kind = "delegate"
                     matched_name = m_del.group(1)
                     matched_qual = matched_name
                     end_line, _ = _find_cs_decl_end(lines, idx)
-                elif "(" in candidate:
-                    before_paren = candidate.split("(", 1)[0]
-                    first_tok = before_paren.strip().split()[0] if before_paren.strip() else ""
-                    if "=" not in before_paren and first_tok not in _CS_NON_METHOD_NAMES and first_tok != "var":
-                        m_fn = _CS_METHOD_RE.match(candidate)
-                        if (
-                            m_fn
-                            and m_fn.group(1) not in _CS_NON_METHOD_NAMES
-                            and m_fn.group(1) not in _CS_MOD_NAMES
-                        ):
-                            end_line_cand, has_body = _find_cs_decl_end(lines, idx)
-                            header_slice = " ".join(
-                                lines[j].strip() for j in range(idx, min(len(lines), idx + 4))
-                            )
-                            if has_body or "=>" in header_slice:
-                                matched_kind = "function"
-                                matched_name = m_fn.group(1)
-                                matched_qual = matched_name
-                                end_line = end_line_cand
+                else:
+                    if "(" in candidate:
+                        before_paren = candidate.split("(", 1)[0]
+                        first_tok = before_paren.strip().split()[0] if before_paren.strip() else ""
+                        if "=" not in before_paren and first_tok not in _CS_NON_METHOD_NAMES and first_tok != "var":
+                            m_fn = _CS_METHOD_RE.match(candidate)
+                            if (
+                                m_fn
+                                and m_fn.group(1) not in _CS_NON_METHOD_NAMES
+                                and m_fn.group(1) not in _CS_MOD_NAMES
+                            ):
+                                end_line_cand, has_body = _find_cs_decl_end(lines, idx)
+                                header_slice = " ".join(
+                                    lines[j].strip() for j in range(idx, min(len(lines), idx + 4))
+                                )
+                                if has_body or "=>" in header_slice:
+                                    matched_kind = "function"
+                                    matched_name = m_fn.group(1)
+                                    matched_qual = matched_name
+                                    end_line = end_line_cand
+                    if matched_kind is None:
+                        first_tok = cand_stripped.split()[0] if cand_stripped else ""
+                        if first_tok not in _CS_NON_METHOD_NAMES and first_tok != "var":
+                            ml_hit = _collect_cs_multiline_header(lines, idx, candidate)
+                            if ml_hit is not None:
+                                m_ml, header_end_idx = ml_hit
+                                end_line_cand, has_body = _find_cs_decl_end(lines, idx)
+                                header_slice = " ".join(
+                                    lines[j].strip() for j in range(idx, min(len(lines), header_end_idx + 2))
+                                )
+                                if has_body or "=>" in header_slice:
+                                    matched_kind = "function"
+                                    matched_name = m_ml.group(1)
+                                    matched_qual = matched_name
+                                    end_line = end_line_cand
+                                    skip_member_until_idx = header_end_idx
 
         if matched_kind and matched_name and matched_qual:
             start_b, end_b = _span_for_lines(spans, lineno, end_line)
@@ -1065,6 +1082,8 @@ def format_outline(
     signatures_only: bool = False,
     offset: int = 0,
     limit: int | None = None,
+    hint_style: str = "cli",
+    display_path: str | None = None,
 ) -> tuple[int, str, int, int, bool]:
     """Render compact tabular symbol outline for path with optional symbol pagination."""
     if not path.is_file():
@@ -1083,11 +1102,18 @@ def format_outline(
         f"{total_syms} symbols, cache={cache_label})]"
     )
     if not index.symbols:
-        body = (
-            f"{header}\n"
-            f'(no symbols detected; use `frostbyte read "{path}"` for condensed summary/#TABLE '
-            f'or `frostbyte read "{path}" --start 1 --end 120`)'
-        )
+        label_path = display_path or str(path)
+        if hint_style == "mcp":
+            no_sym_hint = (
+                f'(no symbols detected; use `fb_read_slices(requests=[{{"path": {json.dumps(label_path)}, '
+                f'"start_line": 1, "end_line": 120}}])`)'
+            )
+        else:
+            no_sym_hint = (
+                f'(no symbols detected; use `frostbyte read "{path}"` for condensed summary/#TABLE '
+                f'or `frostbyte read "{path}" --start 1 --end 120`)'
+            )
+        body = f"{header}\n{no_sym_hint}"
         out_bytes = len(body.encode("utf-8"))
         return 0, body, index.raw_bytes, out_bytes, index.cache_hit
 
@@ -1190,6 +1216,7 @@ def _format_symbol_signatures(
     sym: SymbolEntry,
     *,
     max_bytes: int | None = None,
+    hint_style: str = "cli",
 ) -> tuple[int, str, int, int, bool]:
     """Render signature-only view of a symbol and any nested child symbols."""
     children = [
@@ -1220,7 +1247,8 @@ def _format_symbol_signatures(
         rows.append(row)
         running += row_bytes
     if omitted:
-        rows.append(f"… +{omitted} more child symbols omitted (increase --max-bytes)")
+        mb_flag = "max_bytes" if hint_style == "mcp" else "--max-bytes"
+        rows.append(f"… +{omitted} more child symbols omitted (increase {mb_flag})")
     body = "\n".join(rows)
     return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit
 
@@ -1232,6 +1260,8 @@ def extract_symbol(
     index_dir: Path | None = None,
     max_bytes: int | None = None,
     signatures_only: bool = False,
+    hint_style: str = "cli",
+    display_path: str | None = None,
 ) -> tuple[int, str, int, int, bool]:
     """Extract a single symbol using O(1) byte-offset seek from cached index."""
     if not path.is_file():
@@ -1249,7 +1279,7 @@ def extract_symbol(
         return 1, msg, index.raw_bytes, len(msg.encode("utf-8")), index.cache_hit
 
     if signatures_only:
-        return _format_symbol_signatures(path, index, sym, max_bytes=max_bytes)
+        return _format_symbol_signatures(path, index, sym, max_bytes=max_bytes, hint_style=hint_style)
     with path.open("rb") as fh:
         fh.seek(sym.start_byte)
         chunk = fh.read(max(0, sym.end_byte - sym.start_byte))
@@ -1267,6 +1297,7 @@ def extract_symbol(
         return 0, full_body, index.raw_bytes, full_out_bytes, index.cache_hit
 
     budget = max(512, max_bytes)
+    label_path = display_path or str(path)
     children = [
         s
         for s in index.symbols
@@ -1279,17 +1310,31 @@ def extract_symbol(
     child_note = ""
     if children:
         preview = ", ".join(f"{c.qualname} (L{c.start_line}-{c.end_line})" for c in children[:6])
-        extra = f" (+{len(children) - 6} more; use --outline)" if len(children) > 6 else ""
-        child_note = f"\n… child symbols (use --symbol <qualname>): {preview}{extra}"
+        if hint_style == "mcp":
+            extra = f" (+{len(children) - 6} more; pass outline=true)" if len(children) > 6 else ""
+            child_note = f'\n… child symbols (pass symbol="<qualname>"): {preview}{extra}'
+        else:
+            extra = f" (+{len(children) - 6} more; use --outline)" if len(children) > 6 else ""
+            child_note = f"\n… child symbols (use --symbol <qualname>): {preview}{extra}"
+
+    def _build_trunc_footer(kept_b: int, n_start: int, n_end: int, full_b: int) -> str:
+        if hint_style == "mcp":
+            next_call = (
+                f'fb_read_slices(requests=[{{"path": {json.dumps(label_path)}, '
+                f'"start_line": {n_start}, "end_line": {n_end}}}])'
+            )
+            mb_part = f" or `max_bytes={full_b}`" if full_b <= 8800 else ""
+            return f"\n… [truncated {sym_bytes}→{kept_b} bytes; next: `{next_call}`{mb_part}]{child_note}"
+        return (
+            f'\n… [truncated {sym_bytes}→{kept_b} bytes; next: `frostbyte read "{path}" --start {n_start} --end {n_end}` or `--max-bytes {full_b}`]'
+            f"{child_note}"
+        )
 
     header_probe = (
         f"[frostbyte symbol: {sym.qualname} L{sym.start_line}-L{sym.end_line} of L{sym.start_line}-L{sym.end_line} "
         f"({sym_bytes}/{sym_bytes} sym bytes, {index.raw_bytes} file bytes, ~999999 tokens saved, cache={cache_label})]"
     )
-    footer_probe = (
-        f'\n… [truncated {sym_bytes}→{sym_bytes} bytes; next: `frostbyte read "{path}" --start {sym.end_line} --end {sym.end_line}` or `--max-bytes {sym_bytes}`]'
-        f"{child_note}"
-    )
+    footer_probe = _build_trunc_footer(sym_bytes, sym.end_line, sym.end_line, full_out_bytes)
     avail = max(128, budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16)
 
     lines = snippet.splitlines()
@@ -1312,10 +1357,7 @@ def extract_symbol(
     shown_end = min(sym.end_line, sym.start_line + max(0, len(kept_lines) - 1))
     next_start = min(sym.end_line, sym.start_line + max(1, len(kept_lines)))
     next_end = min(sym.end_line, next_start + 119)
-    footer = (
-        f'\n… [truncated {sym_bytes}→{kept_bytes} bytes; next: `frostbyte read "{path}" --start {next_start} --end {next_end}` or `--max-bytes {full_out_bytes}`]'
-        f"{child_note}"
-    )
+    footer = _build_trunc_footer(kept_bytes, next_start, next_end, full_out_bytes)
     est_saved = max(0, (index.raw_bytes - (kept_bytes + len(header_probe.encode("utf-8")) + len(footer.encode("utf-8")))) // 4)
     header = (
         f"[frostbyte symbol: {sym.qualname} L{sym.start_line}-L{shown_end} of L{sym.start_line}-L{sym.end_line} "

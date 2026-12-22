@@ -37,6 +37,59 @@ _MAP_SKIP_DIRS_LOWER = frozenset(
 
 _MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
 _MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
+_MAP_STATIC_ASSET_SEGMENTS_LOWER = frozenset({"wwwroot", "assets", "static"})
+_MAP_ENTRYPOINT_NAMES_LOWER = frozenset({
+    "program.cs",
+    "startup.cs",
+    "main.py",
+    "app.py",
+    "cli.py",
+    "server.py",
+    "mcp_server.py",
+    "index.ts",
+    "index.js",
+    "main.c",
+    "main.cpp",
+    "main.go",
+    "main.rs",
+})
+_MAP_CORE_DIR_SEGMENTS_LOWER = frozenset({
+    "services",
+    "service",
+    "core",
+    "engine",
+    "controllers",
+    "handlers",
+    "hubs",
+    "workers",
+    "api",
+    "domain",
+    "runtime",
+    "pipeline",
+    "managers",
+    "providers",
+    "clients",
+    "drivers",
+    "src",
+})
+_MAP_LOW_PRIO_DIR_SEGMENTS_LOWER = frozenset({
+    "models",
+    "model",
+    "dtos",
+    "dto",
+    "entities",
+    "migrations",
+    "views",
+    "pages",
+    "wwwroot",
+    "assets",
+    "types",
+    "schemas",
+    "constants",
+    "resources",
+    "properties",
+    "data",
+})
 
 
 @dataclass(frozen=True)
@@ -58,8 +111,50 @@ def default_map_path(map_dir: Path, root: Path) -> Path:
     return map_dir / f"{key}.json"
 
 
-def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
+_MANIFEST_EXTS_LOWER = frozenset({
+    ".sln",
+    ".slnx",
+    ".csproj",
+    ".fsproj",
+    ".vbproj",
+    ".vcxproj",
+    ".props",
+    ".targets",
+})
+_MANIFEST_NAMES_LOWER = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "package.json",
+    "cargo.toml",
+    "go.mod",
+    "go.work",
+    "cmakelists.txt",
+    "makefile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "gemfile",
+    "pubspec.yaml",
+    "platformio.ini",
+    "idf_component.yml",
+    "directory.build.props",
+    "directory.packages.props",
+    "global.json",
+})
+
+
+def _is_manifest_file(fname: str) -> bool:
+    low = fname.lower()
+    if low in _MANIFEST_NAMES_LOWER:
+        return True
+    return Path(low).suffix in _MANIFEST_EXTS_LOWER
+
+
+def _iter_workspace_files(root: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     items: list[tuple[str, Path]] = []
+    manifests: list[str] = []
     ignore_root = _find_ignore_root(root)
     matcher = _IgnoreMatcher(ignore_root)
     for anc in _ancestor_chain(ignore_root, root):
@@ -93,9 +188,13 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
 
         for fname in sorted(filenames):
             p = cur_dir / fname
-            if p.suffix.lower() not in _CODE_EXT_LANG:
+            is_code = p.suffix.lower() in _CODE_EXT_LANG
+            is_manifest = _is_manifest_file(fname)
+            if not is_code and not is_manifest:
                 continue
-            if is_vendored_asset_file(fname, rel_dir_low=cur_rel_low):
+            if is_code and is_vendored_asset_file(fname, rel_dir_low=cur_rel_low):
+                is_code = False
+            if not is_code and not is_manifest:
                 continue
             if matcher.is_ignored(p, is_dir=False):
                 continue
@@ -103,19 +202,50 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
                 rel = str(p.relative_to(root)).replace("\\", "/")
             except ValueError:
                 rel = str(p).replace("\\", "/")
-            items.append((rel, p))
+            if is_manifest:
+                manifests.append(rel)
+            if is_code:
+                items.append((rel, p))
     items.sort(key=lambda pair: pair[0])
+    manifests.sort(key=lambda rel: (rel.count("/"), rel.lower()))
+    return items, manifests
+
+
+def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
+    items, _ = _iter_workspace_files(root)
     return items
 
 
+def _format_manifests_line(manifests: list[str], *, max_items: int = 8, max_bytes: int = 240) -> str:
+    if not manifests:
+        return ""
+    prefix = "Manifests: "
+    used = len(prefix.encode("utf-8"))
+    shown: list[str] = []
+    for rel in manifests[:max_items]:
+        add = len(((", " if shown else "") + rel).encode("utf-8"))
+        if shown and used + add + 14 > max_bytes:
+            break
+        shown.append(rel)
+        used += add
+    if not shown:
+        return ""
+    extra = len(manifests) - len(shown)
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    return prefix + ", ".join(shown) + suffix
+
+
 def _entry_rank(rel: str, entry: dict[str, Any], *, query: str = "") -> tuple[int, int, str]:
-    """Rank active application source code ahead of tests/scripts/docs and prioritize direct query path prefixes."""
+    """Rank active application source code ahead of tests/scripts/static assets/docs and prioritize direct query path prefixes."""
     low = rel.lower()
     parts = [seg for seg in low.split("/") if seg]
     lang = str(entry.get("lang") or "")
-    if lang == "markdown" or low.endswith(".md") or any(seg in _MAP_DOC_SEGMENTS_LOWER for seg in parts[:-1]):
+    dir_parts = parts[:-1]
+    if lang == "markdown" or low.endswith(".md") or any(seg in _MAP_DOC_SEGMENTS_LOWER for seg in dir_parts):
+        tier = 3
+    elif any(seg in _MAP_STATIC_ASSET_SEGMENTS_LOWER for seg in dir_parts):
         tier = 2
-    elif lang in {"shell", "powershell"} or any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in parts[:-1]):
+    elif lang in {"shell", "powershell"} or any(seg in _MAP_AUX_SEGMENTS_LOWER for seg in dir_parts):
         tier = 1
     else:
         tier = 0
@@ -129,6 +259,97 @@ def _entry_rank(rel: str, entry: dict[str, Any], *, query: str = "") -> tuple[in
         else:
             match_tier = 2
     return (tier, match_tier, low)
+
+
+def _entry_sub_tier(rel: str) -> int:
+    """Rank entry points and core logic directories ahead of pure models/DTOs/views/assets."""
+    low = rel.lower()
+    parts = [seg for seg in low.split("/") if seg]
+    fname = parts[-1] if parts else low
+    dir_parts = parts[:-1]
+    if fname in _MAP_ENTRYPOINT_NAMES_LOWER:
+        return 0
+    if any(seg in _MAP_CORE_DIR_SEGMENTS_LOWER for seg in dir_parts):
+        return 1
+    if any(seg in _MAP_LOW_PRIO_DIR_SEGMENTS_LOWER for seg in dir_parts):
+        return 3
+    return 2
+
+
+def _prioritize_entries_for_limit(
+    entries: list[tuple[str, dict[str, Any]]],
+    *,
+    cap: int,
+    query: str = "",
+) -> list[tuple[str, dict[str, Any]]]:
+    """Prevent alphabetical directory starvation when `len(entries) > cap`.
+
+    Preserves `(tier, match_tier)` ordering (active code & direct query prefixes first),
+    then orders directories by architectural importance + total line count and uses
+    stratified round-robin so core directories (e.g. `Services/`) are never omitted
+    behind alphabetical `DTOs/` or `Models/` on small limits.
+    """
+    if len(entries) <= cap:
+        return entries
+
+    groups: dict[tuple[int, int], list[tuple[str, dict[str, Any]]]] = {}
+    group_order: list[tuple[int, int]] = []
+    for rel, entry in entries:
+        tier, match_tier, _ = _entry_rank(rel, entry, query=query)
+        gkey = (tier, match_tier)
+        if gkey not in groups:
+            groups[gkey] = []
+            group_order.append(gkey)
+        groups[gkey].append((rel, entry))
+
+    ordered: list[tuple[str, dict[str, Any]]] = []
+    for gkey in group_order:
+        grp = groups[gkey]
+        by_dir: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for rel, entry in grp:
+            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            by_dir.setdefault(parent, []).append((rel, entry))
+
+        if len(by_dir) <= 1:
+            ordered.extend(grp)
+            continue
+
+        dir_queues: list[tuple[tuple[int, int, int, int, str], int, list[tuple[str, dict[str, Any]]]]] = []
+        for parent, items in by_dir.items():
+            items.sort(
+                key=lambda item: (
+                    _entry_sub_tier(item[0]),
+                    0 if item[1].get("symbols") else 1,
+                    -int(item[1].get("line_count", 0)),
+                    -len(item[1].get("symbols", [])),
+                    item[0].lower(),
+                )
+            )
+            best_st = min(_entry_sub_tier(it[0]) for it in items)
+            has_syms_rank = 0 if any(it[1].get("symbols") for it in items) else 1
+            total_lines = sum(int(it[1].get("line_count", 0)) for it in items)
+            dir_rank = (best_st, has_syms_rank, -total_lines, -len(items), parent.lower())
+            dir_queues.append((dir_rank, best_st, items))
+
+        dir_queues.sort(key=lambda x: x[0])
+        cursors = [0] * len(dir_queues)
+        round_idx = 0
+        while True:
+            progressed = False
+            for i, (_, best_st, items) in enumerate(dir_queues):
+                if cursors[i] >= len(items):
+                    continue
+                quota = 2 if (round_idx == 0 and best_st <= 1) else 1
+                for _ in range(quota):
+                    if cursors[i] < len(items):
+                        ordered.append(items[cursors[i]])
+                        cursors[i] += 1
+                        progressed = True
+            if not progressed:
+                break
+            round_idx += 1
+
+    return ordered
 
 
 def _summarize_omitted_dirs(
@@ -319,6 +540,7 @@ def build_repo_map(
     max_bytes: int = 3072,
     refresh: bool = False,
     no_save: bool = False,
+    hint_style: str = "cli",
 ) -> tuple[int, str, int, int, str]:
     """Incrementally build/refresh repo map and render compact cold-start overview.
 
@@ -332,8 +554,9 @@ def build_repo_map(
     if snap is not None and snap.get("parser_version") != _INDEX_PARSER_VERSION:
         snap = None
     prev_files: dict[str, dict[str, Any]] = snap["files"] if snap else {}
+    prev_manifests = snap.get("manifests") if isinstance(snap, dict) else None
 
-    current = _iter_code_files(root)
+    current, manifests = _iter_workspace_files(root)
     new_files: dict[str, dict[str, Any]] = {}
     drifted_count = 0
     reused_count = 0
@@ -386,13 +609,14 @@ def build_repo_map(
     drifted_total = drifted_count + deleted_count
     map_hash = _compute_map_hash(new_files)
 
-    if not no_save and (snap is None or drifted_total > 0 or refresh):
+    if not no_save and (snap is None or drifted_total > 0 or refresh or prev_manifests != manifests):
         _save_snapshot(
             map_path,
             {
                 "parser_version": _INDEX_PARSER_VERSION,
                 "root": str(root.resolve()),
                 "map_hash": map_hash,
+                "manifests": manifests,
                 "files": new_files,
             },
         )
@@ -409,6 +633,8 @@ def build_repo_map(
     total_raw_bytes = sum(int(v.get("raw_bytes", 0)) for v in new_files.values())
 
     q = (query or "").strip().lower()
+    matched_manifests = [m for m in manifests if q in m.lower()] if q else manifests
+    manifests_line = _format_manifests_line(matched_manifests)
     entries: list[tuple[str, dict[str, Any]]] = []
     for rel in sorted(new_files, key=lambda r: _entry_rank(r, new_files[r], query=q)):
         entry = new_files[rel]
@@ -420,21 +646,40 @@ def build_repo_map(
         entries.append((rel, entry))
 
     if not entries:
+        if manifests_line:
+            msg = (
+                f"[frostbyte map: {root.name or str(root)} (0/{total_files} code files matched query '{query}', "
+                f"{len(matched_manifests)} manifest(s))]\n{manifests_line}"
+            )
+            return 0, msg, total_raw_bytes, len(msg.encode("utf-8")), cache_status
         msg = f"[frostbyte map: {root.name or str(root)} (0/{total_files} files matched query '{query}')]"
         return 0, msg, total_raw_bytes, len(msg.encode("utf-8")), cache_status
 
     cap = max(1, limit)
+    entries = _prioritize_entries_for_limit(entries, cap=cap, query=q)
     budget = max(512, max_bytes)
     header_probe = (
         f"[frostbyte map: {root.name or str(root)} ({len(entries)}/{total_files} files, "
         f"{total_symbols} symbols, drifted={drifted_total}, cache={cache_status}, hash={map_hash}, ~999999 tokens saved)]"
     )
+    manifests_bytes = len((manifests_line + "\n").encode("utf-8")) if manifests_line else 0
     rollup_reserve = 340 if len(entries) > 1 else 0
-    footer_probe = f"\n… +{len(entries)} more files omitted (use --query, --limit, or --max-bytes)"
-    avail = budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - rollup_reserve - 16
+    omit_hint = "(pass query, limit, or max_bytes)" if hint_style == "mcp" else "(use --query, --limit, or --max-bytes)"
+    footer_probe = f"\n… +{len(entries)} more files omitted {omit_hint}"
+    avail = (
+        budget
+        - len(header_probe.encode("utf-8"))
+        - manifests_bytes
+        - len(footer_probe.encode("utf-8"))
+        - rollup_reserve
+        - 16
+    )
     if avail < 256:
         rollup_reserve = 0
-        avail = max(128, budget - len(header_probe.encode("utf-8")) - len(footer_probe.encode("utf-8")) - 16)
+        avail = max(
+            128,
+            budget - len(header_probe.encode("utf-8")) - manifests_bytes - len(footer_probe.encode("utf-8")) - 16,
+        )
 
     rows: list[str] = []
     running = 0
@@ -449,14 +694,17 @@ def build_repo_map(
 
     shown = len(rows)
     omitted = len(entries) - shown
-    est_saved = max(0, (total_raw_bytes - (running + len(header_probe.encode("utf-8")))) // 4)
+    est_saved = max(0, (total_raw_bytes - (running + len(header_probe.encode("utf-8")) + manifests_bytes)) // 4)
     header = (
         f"[frostbyte map: {root.name or str(root)} ({shown}/{total_files} files, "
         f"{total_symbols} symbols, drifted={drifted_total}, cache={cache_status}, hash={map_hash}, ~{est_saved} tokens saved)]"
     )
-    parts = [header, *rows]
+    parts = [header]
+    if manifests_line:
+        parts.append(manifests_line)
+    parts.extend(rows)
     if omitted > 0:
-        parts.append(f"… +{omitted} more files omitted (use --query, --limit, or --max-bytes)")
+        parts.append(f"… +{omitted} more files omitted {omit_hint}")
         rem_budget = budget - len("\n".join(parts).encode("utf-8")) - 8
         if rem_budget >= 80:
             rollup = _summarize_omitted_dirs(entries[shown:], max_bytes=min(340, rem_budget))

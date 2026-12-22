@@ -12,12 +12,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tests._path  # noqa: F401
-from frostbyte.composite_tools import batch_search
+from frostbyte.composite_tools import batch_search, read_slices
 from frostbyte.condenser import condense
 from frostbyte.config import Config
 from frostbyte.context_store import ContextStore
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
 from frostbyte.mcp_server import handle_mcp_request
+from frostbyte.repo_map import build_repo_map
 from frostbyte.symbol_reader import extract_symbol, format_outline
 
 
@@ -420,6 +421,43 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("Auto-Sliced Error Context (4 location(s)", diag)
             self.assertIn(">>> 3:     public void A()", diag)
             self.assertIn(">>> 6:     public void D()", diag)
+
+    def test_dotnet_condenser_compacts_repeated_verbose_warning_boilerplate(self) -> None:
+        boilerplate = (
+            "is either a path which could not be found or it is a full assembly name which is badly formed. "
+            "If it is a full assembly name it may contain characters that need to be escaped with backslash(\\). "
+            "Those characters are Equals(=), Comma(,), Quote(\"), Apostrophe('), Backslash(\\)."
+        )
+        warn_lines = [
+            f'C:\\Program Files\\dotnet\\sdk\\10.0\\Microsoft.Common.CurrentVersion.targets(4822,5): '
+            f'warning MSB3106: Assembly strong name "C:\\libs\\Mod{i}.dll" {boilerplate} [App.csproj]'
+            for i in range(6)
+        ]
+        log = "\n".join(
+            [
+                "MSBuild version 17.12.0 for .NET",
+                "  Determining projects to restore...",
+                *[f"  All projects are up-to-date for restore ({i})." for i in range(40)],
+                *warn_lines,
+                "  Program.cs(10,5): error CS1002: ; expected [App.csproj]",
+                "Build FAILED.",
+                "    6 Warning(s)",
+                "    1 Error(s)",
+            ]
+        )
+        res = condense(log, max_bytes=2500)
+        self.assertTrue(res.condensed)
+        self.assertIn("dotnet_msbuild", res.strategy)
+        self.assertIn("CS1002", res.text)
+        # First MSB3106 keeps full boilerplate explanation once
+        self.assertEqual(res.text.count("badly formed"), 1)
+        # Subsequent samples keep their unique assembly name while collapsing repeated boilerplate
+        self.assertIn("Mod0.dll", res.text)
+        self.assertIn("Mod1.dll", res.text)
+        self.assertIn("Mod2.dll", res.text)
+        self.assertIn("same MSB3106 detail", res.text)
+        # Significant byte savings vs repeating ~400-char lines verbatim
+        self.assertLess(len(res.text.encode("utf-8")), 1800)
 
     def test_fb_doc_drift_scans_nested_markdown_docs_and_skips_backup_archives(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1348,6 +1386,441 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("chart-plugin.js", out)
             self.assertIn("NSIDigitizerCSW/wwwroot/assets/js/app.js", out)
             self.assertIn("NSIDigitizerCSW/Services/Worker.cs", out)
+
+    def test_doc_drift_filters_placeholders_and_resolves_nested_subproject_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 3-level nested sub-project layout: NSIDigitizerCSW/NSIDigitizerCSW/Services/
+            svc = root / "NSIDigitizerCSW" / "NSIDigitizerCSW" / "Services"
+            cfg = root / "NSIDigitizerCSW" / "Configs"
+            doc_deep = root / "NSIDigitizerCSW" / "docs" / "guides"
+            svc.mkdir(parents=True)
+            cfg.mkdir(parents=True)
+            doc_deep.mkdir(parents=True)
+
+            (svc / "SystemConfiguration.cs").write_text("public class SystemConfiguration {}\n", encoding="utf-8")
+            (cfg / "SystemConfig.json").write_text("{}\n", encoding="utf-8")
+            (doc_deep / "SETUP.md").write_text(
+                "# Setup\n"
+                "- Template config: `Configs/DAQ_X.json`, `Configs/channel_N.json`, `Configs/slot_[id].json`\n"
+                "- Date log: `Configs/log_YYYYMMDD.txt`, `path/to/example.cs`\n"
+                "- Real ancestor-relative config: `Configs/SystemConfig.json`\n"
+                "- Real parent-relative link: [Cfg](../../Configs/SystemConfig.json)\n"
+                "- Real 3-level subproject service: `Services/SystemConfiguration.cs`\n",
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "# Root\nSee `Services/SystemConfiguration.cs` and `Configs/DAQ_X.json`.\n",
+                encoding="utf-8",
+            )
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertTrue(rep["ok"], f"Unexpected false-positive drift findings: {rep['findings']}")
+            self.assertEqual(rep["findings"], [])
+
+    def test_impact_di_receiver_filtering_and_overload_arity_annotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Services").mkdir()
+            (root / "Controllers").mkdir()
+            (root / "Other").mkdir()
+
+            (root / "Services" / "IADSendService.cs").write_text(
+                "namespace App.Services;\n"
+                "public interface IADSendService\n"
+                "{\n"
+                "    Task SendData(byte[] payload);\n"
+                "    Task SendData(string channel, byte[] payload);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "Services" / "ADSendService.cs").write_text(
+                "namespace App.Services;\n"
+                "public class ADSendService : IADSendService\n"
+                "{\n"
+                "    public async Task SendData(byte[] payload) { await Task.CompletedTask; }\n"
+                "    public async Task SendData(string channel, byte[] payload) { await Task.CompletedTask; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "Program.cs").write_text(
+                "builder.Services.AddSingleton<IADSendService, ADSendService>();\n",
+                encoding="utf-8",
+            )
+            (root / "Controllers" / "AcquisitionController.cs").write_text(
+                "namespace App.Controllers;\n"
+                "public class AcquisitionController\n"
+                "{\n"
+                "    private readonly IADSendService _adSend;\n"
+                "    public AcquisitionController(IADSendService adSend) { _adSend = adSend; }\n"
+                "    public async Task PushOne(byte[] buf) { await _adSend.SendData(buf); }\n"
+                "    public async Task PushTwo(string ch, byte[] buf) { await _adSend.SendData(ch, buf); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Unrelated class with identically named SendData method (no ADSendService/IADSendService)
+            (root / "Other" / "SerialTransport.cs").write_text(
+                "namespace App.Other;\n"
+                "public class SerialTransport\n"
+                "{\n"
+                "    public void SendData(int port) {}\n"
+                "    public void Flush() { SendData(1); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            out = analyze_impact(root=str(root), symbols=["ADSendService.SendData"], depth=2)
+            # Must discover IADSendService relation across repo (even when starting from method)
+            self.assertIn("IADSendService.SendData", out)
+            # Must classify DI call via `_adSend.SendData(...)` as [ref:di]
+            self.assertIn("[ref:di]", out)
+            self.assertIn("AcquisitionController.cs", out)
+            # Must detect overloads and annotate call arity
+            self.assertIn("Overloads:", out)
+            self.assertIn("[arity=1->L4]", out)
+            self.assertIn("[arity=2->L5]", out)
+            # Must filter out unrelated lexical SerialTransport.cs SendData noise
+            self.assertNotIn("SerialTransport.cs", out)
+            self.assertIn("unrelated lexical match", out)
+
+    def test_fb_map_prioritizes_core_dirs_over_alphabetical_models_on_small_limit(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            app = root / "NSIDigitizerCSW"
+            (app / "DTOs").mkdir(parents=True)
+            (app / "Models").mkdir(parents=True)
+            (app / "Services").mkdir(parents=True)
+
+            # Create 30 alphabetical DTO/Model files that would previously starve Services/ at limit=12
+            for i in range(15):
+                (app / "DTOs" / f"AlphaDto{i:02d}.cs").write_text(
+                    f"public class AlphaDto{i:02d} {{ public int Id {{ get; set; }} }}\n",
+                    encoding="utf-8",
+                )
+                (app / "Models" / f"BetaModel{i:02d}.cs").write_text(
+                    f"public class BetaModel{i:02d} {{ public string Name {{ get; set; }} }}\n",
+                    encoding="utf-8",
+                )
+            (app / "Program.cs").write_text("public class Program { public static void Main() {} }\n", encoding="utf-8")
+            big_body = "\n".join(f"    public void Step{i}() {{}}" for i in range(60))
+            (app / "Services" / "SystemConfiguration.cs").write_text(
+                f"public class SystemConfiguration {{\n{big_body}\n}}\n",
+                encoding="utf-8",
+            )
+            (app / "Services" / "ADSendService.cs").write_text(
+                "public class ADSendService {\n    public void Send() {}\n}\n",
+                encoding="utf-8",
+            )
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                query="NSIDigitizerCSW",
+                limit=10,
+                max_bytes=4096,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("NSIDigitizerCSW/Program.cs", out)
+            self.assertIn("NSIDigitizerCSW/Services/SystemConfiguration.cs", out)
+            self.assertIn("NSIDigitizerCSW/Services/ADSendService.cs", out)
+            # Core Services/ must appear ahead of DTOs/Models
+            self.assertLess(
+                out.index("NSIDigitizerCSW/Services/SystemConfiguration.cs"),
+                out.index("NSIDigitizerCSW/DTOs/") if "NSIDigitizerCSW/DTOs/" in out else len(out),
+            )
+
+    def test_csharp_multiline_and_toplevel_value_tuple_return_outline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cs = root / "TopLevelTuples.cs"
+            cs.write_text(
+                "using System.Threading.Tasks;\n\n"
+                "static async Task<(\n"
+                "    bool success,\n"
+                "    bool hasError,\n"
+                "    string message,\n"
+                "    int code\n"
+                ")>\n"
+                "    ApplyTopLevelSettings(string cmd)\n"
+                "{\n"
+                "    await Task.CompletedTask;\n"
+                "    return (true, false, cmd, 0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc, outline, _, _, _ = format_outline(cs)
+            self.assertEqual(rc, 0)
+            self.assertIn("function|ApplyTopLevelSettings|", outline)
+
+    def test_fb_map_demotes_wwwroot_assets_esm_and_no_symbol_files(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            app = root / "NSIDigitizerCSW"
+            js_dir = app / "wwwroot" / "assets" / "js"
+            svc_dir = app / "Services"
+            mdl_dir = app / "Models"
+            js_dir.mkdir(parents=True)
+            svc_dir.mkdir(parents=True)
+            mdl_dir.mkdir(parents=True)
+
+            # Vendored ESM build must be skipped completely
+            (js_dir / "bootstrap.esm.js").write_text("export class Modal {}\n", encoding="utf-8")
+            # Many static JS files (including no-symbol init scripts) must not starve Services/ or Models/
+            for i in range(12):
+                (js_dir / f"widget_{i:02d}.js").write_text(
+                    f"// widget init {i}\nconsole.log({i});\n" * 20,
+                    encoding="utf-8",
+                )
+            (svc_dir / "SystemConfiguration.cs").write_text(
+                "public class SystemConfiguration { public void Apply() {} }\n",
+                encoding="utf-8",
+            )
+            (mdl_dir / "DigitizerModel.cs").write_text(
+                "public class DigitizerModel { public int Id { get; set; } }\n",
+                encoding="utf-8",
+            )
+            (svc_dir / "EmptyStub.cs").write_text("// no symbols here\n" * 40, encoding="utf-8")
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                query="NSIDigitizerCSW",
+                limit=6,
+                max_bytes=4096,
+            )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("bootstrap.esm.js", out)
+            self.assertIn("NSIDigitizerCSW/Services/SystemConfiguration.cs", out)
+            self.assertIn("NSIDigitizerCSW/Models/DigitizerModel.cs", out)
+            # Core code & Models must rank ahead of wwwroot/assets/js
+            if "wwwroot/assets/js/" in out:
+                self.assertLess(
+                    out.index("NSIDigitizerCSW/Models/DigitizerModel.cs"),
+                    out.index("wwwroot/assets/js/"),
+                )
+            # Symbol-bearing file in Services/ must rank ahead of (no symbols) stub
+            if "EmptyStub.cs" in out:
+                self.assertLess(
+                    out.index("NSIDigitizerCSW/Services/SystemConfiguration.cs"),
+                    out.index("NSIDigitizerCSW/Services/EmptyStub.cs"),
+                )
+
+            # Explicit query for wwwroot still surfaces non-vendored JS files
+            rc_w, out_w, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                query="wwwroot",
+                limit=6,
+                max_bytes=4096,
+            )
+            self.assertEqual(rc_w, 0)
+            self.assertIn("NSIDigitizerCSW/wwwroot/assets/js/widget_", out_w)
+            self.assertNotIn("bootstrap.esm.js", out_w)
+
+    def test_batch_search_scales_budget_for_context_lines_and_trims_dangling_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Spread 12 hits across 3 files (4 per file, within rg --max-count 5)
+            # so context_lines=3 output is ~8350B (>8000B default, <=8800B scaled budget).
+            for f_idx in range(3):
+                blocks = []
+                for j in range(4):
+                    i = f_idx * 4 + j
+                    pad = f"padding_data_{i:02d}_" + ("a" * 58)
+                    blocks.extend([
+                        f"// pre3 {pad}",
+                        f"// pre2 {pad}",
+                        f"// pre1 {pad}",
+                        f"void ADSendNative_{i:02d}() {{ /* {pad} */ }}",
+                        f"// post1 {pad}",
+                        f"// post2 {pad}",
+                        f"// post3 {pad}",
+                        "",
+                    ])
+                (root / f"adsend_{f_idx}.c").write_text("\n".join(blocks), encoding="utf-8")
+
+            # Default max_bytes=None with context_lines=3 scales up to 8800B
+            out = batch_search(
+                [{"pattern": "ADSendNative_"}],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=None,
+            )
+            self.assertIn("ADSendNative_11", out)
+            self.assertNotIn("omitted in per-query budget", out)
+
+            # Under a tight explicit budget, truncation must never leave a dangling `--` line
+            tight = batch_search(
+                [{"pattern": "ADSendNative_"}, {"pattern": "ADSendNative_00"}],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=1200,
+            )
+            self.assertIn("omitted in per-query budget", tight)
+            lines = tight.splitlines()
+            for idx, ln in enumerate(lines):
+                if "omitted in per-query budget" in ln and idx > 0:
+                    self.assertNotEqual(lines[idx - 1].strip(), "--")
+
+    def test_doc_drift_distinguishes_illustrative_example_paths_from_missing_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Config").mkdir()
+            (root / "Services").mkdir()
+            (root / "Examples" / "Metadata").mkdir(parents=True)
+            (root / "Config" / "RealConfig.json").write_text("{}\n", encoding="utf-8")
+            (root / "Services" / "LiveService.cs").write_text("public class LiveService {}\n", encoding="utf-8")
+
+            # Tutorial/usage doc under Examples/ referencing illustrative config path
+            (root / "Examples" / "Metadata" / "XMLMETADATABUILDER_USAGE.md").write_text(
+                "# XML Metadata Builder Usage\n"
+                "Load FIR coefficients from `Config/FIRCoefficient_0.json`.\n",
+                encoding="utf-8",
+            )
+            # Root README with an inline example (e.g.) and one real broken ref
+            (root / "README.md").write_text(
+                "# App\n"
+                "- Real config: `Config/RealConfig.json`\n"
+                "- For example, place custom filters at `Config/FIRCoefficient_9.json`.\n"
+                "- Core service: `Services/LiveService.cs`\n",
+                encoding="utf-8",
+            )
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertTrue(rep["ok"], f"Unexpected drift findings: {rep['findings']}")
+            self.assertEqual(rep["findings"], [])
+            self.assertGreaterEqual(len(rep["illustrative_paths"]), 2)
+            self.assertIn("Illustrative example paths (skipped):", rep["rendered"])
+
+            # Now add a genuinely broken non-illustrative reference -> must be flagged
+            (root / "README.md").write_text(
+                "# App\n"
+                "- Core service: `Services/DeletedService.cs`\n",
+                encoding="utf-8",
+            )
+            rep2 = detect_doc_drift(root=str(root))
+            self.assertFalse(rep2["ok"])
+            missing = [f for f in rep2["findings"] if f["kind"] == "missing_path"]
+            self.assertEqual(len(missing), 1)
+            self.assertIn("Services/DeletedService.cs", missing[0]["detail"])
+
+    def test_read_slices_symbol_truncation_uses_mcp_hint_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body_lines = [f'        Console.WriteLine("step {i:03d} " + new string(\'x\', 50));' for i in range(200)]
+            cs_file = root / "SystemConfiguration.cs"
+            cs_file.write_text(
+                "public class AppConfiguration\n{\n"
+                "    public async Task<(bool success, bool hasError, string message, ApplyReport report)> ApplyNewSettings(SignalRCommandRequest cmd)\n"
+                "    {\n"
+                + "\n".join(body_lines)
+                + "\n        return (true, false, \"ok\", null);\n    }\n}\n",
+                encoding="utf-8",
+            )
+            # MCP read_slices truncation must emit fb_read_slices(...) hint, not CLI frostbyte read
+            out = read_slices(
+                [{"path": "SystemConfiguration.cs", "symbol": "AppConfiguration.ApplyNewSettings"}],
+                root=root,
+                max_bytes=2048,
+            )
+            self.assertIn("fb_read_slices(requests=[", out)
+            self.assertIn('"start_line":', out)
+            self.assertIn('"end_line":', out)
+            self.assertNotIn("frostbyte read", out)
+            # Full symbol > 8800 B, so MCP hint must NOT suggest an invalid max_bytes > 8800
+            self.assertNotIn("max_bytes=", out)
+
+            # CLI extract_symbol default hint_style="cli" remains backward compatible
+            code, cli_out, _, _, _ = extract_symbol(
+                cs_file, "AppConfiguration.ApplyNewSettings", max_bytes=2048
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("frostbyte read", cli_out)
+            self.assertIn("--start", cli_out)
+
+    def test_batch_search_adaptively_trims_context_lines_before_dropping_hits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for q_idx, prefix in enumerate(("ADSendNative_", "OtherWorker_", "ThirdHandler_")):
+                for f_idx in range(3):
+                    blocks: list[str] = []
+                    for j in range(4):
+                        i = f_idx * 4 + j
+                        pad = f"d{q_idx}_{i:02d}_" + ("x" * 32)
+                        blocks.extend([
+                            f"// pre3 {pad}",
+                            f"// pre2 {pad}",
+                            f"// pre1 {pad}",
+                            f"void {prefix}{i:02d}() {{ /* {pad} */ }}",
+                            f"// post1 {pad}",
+                            f"// post2 {pad}",
+                            f"// post3 {pad}",
+                            "",
+                        ])
+                    (root / f"mod_{q_idx}_{f_idx}.c").write_text("\n".join(blocks), encoding="utf-8")
+
+            # 3 queries x 12 hits with context_lines=3 exceeds 8800 B at full ctx=3,
+            # so adaptive context trimming should shrink context (3->1 or 3->0) and keep all 12 hits.
+            out = batch_search(
+                [
+                    {"pattern": "ADSendNative_"},
+                    {"pattern": "OtherWorker_"},
+                    {"pattern": "ThirdHandler_"},
+                ],
+                root=root,
+                context_lines=3,
+                max_results_per_query=12,
+                max_bytes=8800,
+            )
+            self.assertIn("ADSendNative_00", out)
+            self.assertIn("ADSendNative_11", out)
+            self.assertIn("OtherWorker_11", out)
+            self.assertIn("ThirdHandler_11", out)
+            self.assertIn("context auto-trimmed 3→", out)
+            self.assertNotIn("omitted in per-query budget", out)
+
+    def test_fb_map_includes_project_manifests_and_mcp_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NSI-AD24_NEO-1_CSW.csproj").write_text("<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n", encoding="utf-8")
+            (root / "NSI.sln").write_text("Microsoft Visual Studio Solution File\n", encoding="utf-8")
+            (root / "Services").mkdir()
+            for i in range(10):
+                (root / "Services" / f"Worker{i}.cs").write_text(
+                    f"public class Worker{i} {{ public void Run() {{}} }}\n",
+                    encoding="utf-8",
+                )
+            map_path = root / ".fb_map.json"
+            rc, out, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                limit=4,
+                max_bytes=2048,
+                hint_style="mcp",
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("Manifests:", out)
+            self.assertIn("NSI-AD24_NEO-1_CSW.csproj", out)
+            self.assertIn("NSI.sln", out)
+            self.assertIn("(pass query, limit, or max_bytes)", out)
+
+            # Querying directly for the .csproj manifest must return a match even when 0 code files match
+            rc_q, out_q, _, _, _ = build_repo_map(
+                root,
+                map_path=map_path,
+                query="NSI-AD24",
+                hint_style="mcp",
+            )
+            self.assertEqual(rc_q, 0)
+            self.assertIn("NSI-AD24_NEO-1_CSW.csproj", out_q)
 
 
 if __name__ == "__main__":
