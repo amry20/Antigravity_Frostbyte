@@ -295,6 +295,30 @@ def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | Non
     return {}, "git diff failed (not a git repository or no commits)"
 
 
+def _git_untracked_files(root: Path) -> list[str]:
+    """Return sorted relative paths of untracked non-ignored files in a git repo."""
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    return sorted(
+        ln.strip().replace("\\", "/")
+        for ln in (proc.stdout or "").splitlines()
+        if ln.strip()
+    )
+
+
 def _is_test_file(path: Path) -> bool:
     name = path.name
     return any(p.match(name) for p in _TEST_FILE_PATTERNS)
@@ -351,11 +375,12 @@ def analyze_impact(
         changed_map, err = _git_changed_file_lines(root_path)
         if err:
             return f"[fb_impact: {err}; pass explicit symbols=[...] to analyze without git]"
-        if not changed_map:
-            return "[fb_impact: working tree clean (no modified lines in git diff); pass symbols=[...] to inspect specific symbols]"
-        changed_files = sorted(changed_map.keys())
+        untracked_files = _git_untracked_files(root_path)
+        if not changed_map and not untracked_files:
+            return "[fb_impact: working tree clean (no modified or untracked files); pass symbols=[...] to inspect specific symbols]"
+        changed_files = sorted(set(changed_map.keys()) | set(untracked_files))
         seen_syms: set[str] = set()
-        for rel in changed_files:
+        for rel in sorted(changed_map.keys()):
             fpath = root_path / rel
             if not fpath.is_file():
                 continue
@@ -378,6 +403,32 @@ def analyze_impact(
                 changed_sym_lines.append(f"- `{rel}`: {', '.join(file_syms[:6])}")
             else:
                 changed_sym_lines.append(f"- `{rel}`: (no enclosing code symbols)")
+        for rel in untracked_files[:20]:
+            if rel in changed_map:
+                continue
+            fpath = root_path / rel
+            if not fpath.is_file():
+                changed_sym_lines.append(f"- `{rel}` (untracked)")
+                continue
+            file_syms = []
+            try:
+                idx = get_or_build_index(fpath)
+            except (OSError, ValueError):
+                idx = None
+            if idx is not None and idx.lang != "text":
+                for sym in idx.symbols:
+                    if sym.kind in {"namespace", "top_level"}:
+                        continue
+                    file_syms.append(f"{sym.qualname} ({sym.kind} L{sym.start_line}-{sym.end_line})")
+                    if sym.qualname not in seen_syms and len(target_symbols) < 12:
+                        seen_syms.add(sym.qualname)
+                        target_symbols.append(sym.qualname)
+                    if len(file_syms) >= 6:
+                        break
+            if file_syms:
+                changed_sym_lines.append(f"- `{rel}` (untracked): {', '.join(file_syms)}")
+            else:
+                changed_sym_lines.append(f"- `{rel}` (untracked)")
 
     parts: list[str] = [f"[fb_impact: root={root_path.name}]"]
     if changed_sym_lines:
@@ -454,7 +505,29 @@ _DOC_SKIP_DIRS_LOWER = frozenset({
     "dist",
     "build",
     "vendor",
+    "vendored",
     "third_party",
+    "third-party",
+    "external",
+    "extern",
+    "deps",
+    "submodules",
+    "mbedtls",
+    "openssl",
+    "zlib",
+    "libcurl",
+    "sqlite",
+    "sqlite3",
+    "googletest",
+    "catch2",
+    "boost",
+    "eigen",
+    "protobuf",
+    "grpc",
+    "fftw",
+    "libsodium",
+    "cjson",
+    "nlohmann",
     "bower_components",
     ".backup",
     "backup",
@@ -472,6 +545,11 @@ _DOC_SKIP_DIRS_LOWER = frozenset({
     ".idea",
     "reports",
 })
+
+# Matches vendored third-party release directories such as `ringserver-4.1.0` or `mbedtls-3.6.0`
+_VENDORED_DIR_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_.-]*-v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?$"
+)
 
 _CANONICAL_ROOT_DOCS = (
     "README.md",
@@ -500,7 +578,7 @@ def _discover_repo_docs(root_path: Path, *, max_docs: int = 60) -> dict[str, lis
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             dl = d.lower()
-            if dl in _DOC_SKIP_DIRS_LOWER or d.startswith("."):
+            if dl in _DOC_SKIP_DIRS_LOWER or d.startswith(".") or _VENDORED_DIR_RE.match(d):
                 continue
             if matcher.is_ignored(cur_dir / d, is_dir=True):
                 continue

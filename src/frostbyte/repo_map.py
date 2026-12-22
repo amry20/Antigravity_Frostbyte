@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .composite_tools import _IgnoreMatcher, _ancestor_chain, _find_ignore_root
 from .refs import SKIP_DIRS
-from .symbol_reader import _CODE_EXT_LANG, get_or_build_index
+from .symbol_reader import _CODE_EXT_LANG, _INDEX_PARSER_VERSION, get_or_build_index
 
 _MAX_MAP_FILE_BYTES = 1_048_576  # 1 MiB
 
@@ -24,7 +25,14 @@ _MAP_SKIP_DIRS_LOWER = frozenset(
         "target",
         "out",
         "vendor",
+        "vendored",
         "third_party",
+        "third-party",
+        "external",
+        "extern",
+        "deps",
+        "submodules",
+        "mbedtls",
         "bower_components",
         ".vs",
         ".idea",
@@ -42,6 +50,9 @@ _MAP_SKIP_DIRS_LOWER = frozenset(
 
 _MAP_DOC_SEGMENTS_LOWER = frozenset({"docs", "doc", "documentation", "reports"})
 _MAP_AUX_SEGMENTS_LOWER = frozenset({"tests", "test", "scripts", "tools", "examples", "samples"})
+_MAP_VENDORED_DIR_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_.-]*-v?\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?$"
+)
 
 
 @dataclass(frozen=True)
@@ -82,7 +93,7 @@ def _iter_code_files(root: Path) -> list[tuple[str, Path]]:
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             dl = d.lower()
-            if dl in _MAP_SKIP_DIRS_LOWER or d.startswith(".git"):
+            if dl in _MAP_SKIP_DIRS_LOWER or d.startswith(".git") or _MAP_VENDORED_DIR_RE.match(d):
                 continue
             # Skip vendored web libs under wwwroot/lib or wwwroot/assets/libs
             if dl in {"lib", "libs"} and (cur_rel_low == "wwwroot" or cur_rel_low.endswith("/wwwroot") or cur_rel_low.endswith("wwwroot/assets")):
@@ -266,6 +277,8 @@ def build_repo_map(
         return 1, msg, 0, len(msg.encode("utf-8")), "miss"
 
     snap = None if refresh else _load_snapshot(map_path)
+    if snap is not None and snap.get("parser_version") != _INDEX_PARSER_VERSION:
+        snap = None
     prev_files: dict[str, dict[str, Any]] = snap["files"] if snap else {}
 
     current = _iter_code_files(root)
@@ -325,6 +338,7 @@ def build_repo_map(
         _save_snapshot(
             map_path,
             {
+                "parser_version": _INDEX_PARSER_VERSION,
                 "root": str(root.resolve()),
                 "map_hash": map_hash,
                 "files": new_files,

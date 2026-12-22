@@ -472,6 +472,170 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             # Active code must appear before documentation
             self.assertLess(out.index("NSIDigitizerCSW/MainForm.cs"), out.index("Documentation/Guide.md"))
 
+    def test_outline_pagination_no_midline_truncation_and_offset(self) -> None:
+        import re
+        from frostbyte.composite_tools import read_slices
+        from frostbyte.tail_condenser import _extract_single_slice_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cs = root / "SystemConfiguration.cs"
+            methods = "\n".join(
+                f"    public void LoadSection{i:03d}(string path, int retryCount) {{ }}"
+                for i in range(130)
+            )
+            cs.write_text(
+                "namespace NSIDigitizerCSW;\npublic class AppConfiguration\n{\n" + methods + "\n}\n",
+                encoding="utf-8",
+            )
+            page1 = read_slices([{"path": str(cs), "outline": True}], root=root, max_bytes=3000)
+            self.assertLessEqual(len(page1.encode("utf-8")), 3000)
+            self.assertNotIn("output capped at", page1)
+            m = re.search(r"pass offset=(\d+) to continue", page1)
+            self.assertIsNotNone(m, f"Expected pagination hint in page1:\n{page1}")
+            next_off = int(m.group(1))
+            self.assertGreater(next_off, 10)
+            # Every symbol row must be intact (not split mid-line)
+            for ln in page1.splitlines():
+                if ln.startswith("method|"):
+                    self.assertGreaterEqual(ln.count("|"), 4, f"Mid-line truncated row: {ln}")
+
+            page2 = read_slices(
+                [{"path": str(cs), "outline": True, "offset": next_off, "limit": 40}],
+                root=root,
+                max_bytes=3000,
+            )
+            self.assertIn(f"showing symbols {next_off + 1}-", page2)
+            self.assertNotIn("LoadSection000", page2)
+
+            # Dedup key must distinguish paginated requests
+            _, k1 = _extract_single_slice_request({"requests": [{"path": str(cs), "outline": True}]})
+            _, k2 = _extract_single_slice_request({"requests": [{"path": str(cs), "outline": True, "offset": next_off}]})
+            self.assertNotEqual(k1, k2)
+
+    def test_read_slices_symbol_cache_hit_across_modes(self) -> None:
+        from frostbyte.composite_tools import read_slices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cs = root / "WorkerCacheTest.cs"
+            cs.write_text(
+                "namespace Demo;\n"
+                "public class Worker\n"
+                "{\n"
+                "    public int Run(int x) { return x + 1; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            idx_dir = root / ".sym_cache"
+            out1 = read_slices([{"path": str(cs), "outline": True}], root=root, index_dir=idx_dir)
+            out2 = read_slices([{"path": str(cs), "symbol": "Worker.Run"}], root=root, index_dir=idx_dir)
+            out3 = read_slices([{"path": str(cs), "signatures_only": True}], root=root, index_dir=idx_dir)
+            self.assertIn("cache=miss", out1)
+            self.assertIn("cache=hit", out2)
+            self.assertIn("cache=hit", out3)
+
+    def test_doc_drift_ignores_vendored_third_party_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# App\nClean root docs.\n", encoding="utf-8")
+            vendored = root / "SeedLink" / "ringserver-4.1.0" / "mbedtls"
+            vendored.mkdir(parents=True)
+            (vendored / "README.md").write_text(
+                "# mbedtls\nStatus: 25 passed.\nSee `src/nonexistent_mbedtls.c`.\n",
+                encoding="utf-8",
+            )
+            ext = root / "third-party" / "zlib"
+            ext.mkdir(parents=True)
+            (ext / "README.md").write_text("# zlib\nSee `src/missing_zlib.c`.\n", encoding="utf-8")
+
+            rep = detect_doc_drift(root=str(root))
+            self.assertEqual(rep["docs_checked"], ["README.md"])
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["findings"], [])
+
+    def test_symbol_parser_csharp_top_level_and_powershell_hyphens(self) -> None:
+        from frostbyte.repo_map import build_repo_map, default_map_path
+        from frostbyte.symbol_reader import get_or_build_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            top_cs = root / "DigitizerCSW.cs"
+            top_cs.write_text(
+                "using System;\n"
+                "using System.Threading.Tasks;\n\n"
+                "Console.WriteLine(\"Starting\");\n"
+                "await RunLoopAsync();\n\n"
+                "static async Task RunLoopAsync()\n"
+                "{\n"
+                "    await Task.Delay(10);\n"
+                "}\n\n"
+                "void PrintBanner(string title) => Console.WriteLine(title);\n",
+                encoding="utf-8",
+            )
+            pure_top = root / "Program.cs"
+            pure_top.write_text(
+                "using System;\n"
+                "var x = 1;\n"
+                "Console.WriteLine(x);\n",
+                encoding="utf-8",
+            )
+            ps1 = root / "build_publish_rpi_remote.ps1"
+            ps1.write_text(
+                "function Write-Log {\n"
+                "    param([string]$Msg)\n"
+                "    Write-Host $Msg\n"
+                "}\n\n"
+                "function Invoke-RemoteBuild {\n"
+                "    Write-Log 'go'\n"
+                "}\n\n"
+                "function script:ConvertTo-JsonSafe {\n"
+                "    return '{}'\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            cs_idx = get_or_build_index(top_cs)
+            cs_names = [s.qualname for s in cs_idx.symbols]
+            self.assertIn("RunLoopAsync", cs_names)
+            self.assertIn("PrintBanner", cs_names)
+            self.assertNotIn("WriteLine", cs_names)
+
+            pure_idx = get_or_build_index(pure_top)
+            self.assertEqual([s.qualname for s in pure_idx.symbols], ["<top-level>"])
+
+            ps_idx = get_or_build_index(ps1)
+            ps_names = [s.qualname for s in ps_idx.symbols]
+            self.assertEqual(ps_names, ["Write-Log", "Invoke-RemoteBuild", "ConvertTo-JsonSafe"])
+
+            map_path = default_map_path(Path(tmp) / "maps", root)
+            rc, out, _, _, _ = build_repo_map(root, map_path=map_path)
+            self.assertEqual(rc, 0)
+            self.assertIn("RunLoopAsync", out)
+            self.assertIn("Write-Log", out)
+            self.assertIn("Invoke-RemoteBuild", out)
+            self.assertIn("ConvertTo-JsonSafe", out)
+            self.assertNotIn("(no symbols)", out)
+
+    def test_impact_detects_untracked_files_in_dirty_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            (root / "base.py").write_text("def base_fn():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "base.py"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Add untracked file without staging
+            (root / "new_feature.py").write_text("def compute_crc(buf):\n    return len(buf)\n", encoding="utf-8")
+            out = analyze_impact(root=str(root))
+            self.assertNotIn("working tree clean", out)
+            self.assertIn("new_feature.py", out)
+            self.assertIn("(untracked)", out)
+            self.assertIn("compute_crc", out)
+
 
 if __name__ == "__main__":
     unittest.main()

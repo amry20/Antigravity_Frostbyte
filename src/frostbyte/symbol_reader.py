@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+import threading
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +37,11 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 3
+_INDEX_PARSER_VERSION = 4
+
+_MEM_INDEX_CACHE_LOCK = threading.Lock()
+_MEM_INDEX_CACHE_MAX = 128
+_MEM_INDEX_CACHE: OrderedDict[tuple[str, str, int, str | None, int, int], FileSymbolIndex] = OrderedDict()
 
 _BRACE_DECL_RE = re.compile(
     r"^\s*(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]*\))?\s+)?"
@@ -47,6 +53,11 @@ _TS_ARROW_RE = re.compile(
     r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?\([^)]*\)\s*(?::\s*[^=]+)?=>"
 )
 _SH_FUNC_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{")
+_PS_FUNC_RE = re.compile(
+    r"^\s*(?:function|filter|workflow)\s+(?:(?:global|script|local|private):)?([A-Za-z_][A-Za-z0-9_-]*)",
+    re.IGNORECASE,
+)
+_PS_TYPE_RE = re.compile(r"^\s*(class|enum)\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 _MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 
 _CS_MOD_PAT = (
@@ -455,6 +466,7 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
     in_block_comment = False
     # Stack of (qualname, body_depth, end_line) for enclosing types
     type_stack: list[tuple[str, int, int]] = []
+    first_code_line: int | None = None
 
     for idx, raw_line in enumerate(lines):
         lineno = idx + 1
@@ -475,6 +487,14 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
         if not cand_stripped:
             depth = max(0, depth + delta)
             continue
+
+        if (
+            first_code_line is None
+            and not type_stack
+            and depth == 0
+            and not cand_stripped.startswith(("using ", "global using ", "extern ", "namespace ", "{", "}"))
+        ):
+            first_code_line = lineno
 
         matched_kind: str | None = None
         matched_name: str | None = None
@@ -537,6 +557,28 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                                 matched_name = m_meth.group(1)
                                 matched_qual = f"{parent_qual}.{matched_name}"
                                 end_line, _ = _find_cs_decl_end(lines, idx)
+            elif not type_stack and depth == 0:
+                m_del = _CS_DELEGATE_RE.match(candidate)
+                if m_del:
+                    matched_kind = "delegate"
+                    matched_name = m_del.group(1)
+                    matched_qual = matched_name
+                    end_line, _ = _find_cs_decl_end(lines, idx)
+                elif "(" in candidate:
+                    before_paren = candidate.split("(", 1)[0]
+                    first_tok = before_paren.strip().split()[0] if before_paren.strip() else ""
+                    if "=" not in before_paren and first_tok not in _CS_NON_METHOD_NAMES and first_tok != "var":
+                        m_fn = _CS_METHOD_RE.match(candidate)
+                        if m_fn and m_fn.group(1) not in _CS_NON_METHOD_NAMES:
+                            end_line_cand, has_body = _find_cs_decl_end(lines, idx)
+                            header_slice = " ".join(
+                                lines[j].strip() for j in range(idx, min(len(lines), idx + 4))
+                            )
+                            if has_body or "=>" in header_slice:
+                                matched_kind = "function"
+                                matched_name = m_fn.group(1)
+                                matched_qual = matched_name
+                                end_line = end_line_cand
 
         if matched_kind and matched_name and matched_qual:
             start_b, end_b = _span_for_lines(spans, lineno, end_line)
@@ -556,6 +598,21 @@ def _extract_csharp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Sym
                 type_stack.append((matched_qual, depth + 1, end_line))
 
         depth = max(0, depth + delta)
+
+    if not entries and first_code_line is not None:
+        start_b, end_b = _span_for_lines(spans, first_code_line, len(lines))
+        entries.append(
+            SymbolEntry(
+                name="<top-level>",
+                qualname="<top-level>",
+                kind="top_level",
+                start_line=first_code_line,
+                end_line=len(lines),
+                start_byte=start_b,
+                end_byte=end_b,
+                sig=_cs_header_sig(lines, first_code_line - 1),
+            )
+        )
 
     return entries
 
@@ -716,6 +773,39 @@ def _extract_cpp_symbols(text: str, spans: list[tuple[int, int]]) -> list[Symbol
     return entries
 
 
+def _extract_powershell_symbols(lines: list[str], spans: list[tuple[int, int]]) -> list[SymbolEntry]:
+    """Extract PowerShell functions/filters/workflows (preserving Verb-Noun hyphens) and classes."""
+    entries: list[SymbolEntry] = []
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m_fn = _PS_FUNC_RE.match(line)
+        m_type = _PS_TYPE_RE.match(line) if not m_fn else None
+        if m_fn:
+            kind, name = "function", m_fn.group(1)
+        elif m_type:
+            kind, name = m_type.group(1).lower(), m_type.group(2)
+        else:
+            continue
+        start_line = idx + 1
+        end_line = _find_brace_end(lines, idx)
+        start_b, end_b = _span_for_lines(spans, start_line, end_line)
+        entries.append(
+            SymbolEntry(
+                name=name,
+                qualname=name,
+                kind=kind,
+                start_line=start_line,
+                end_line=end_line,
+                start_byte=start_b,
+                end_byte=end_b,
+                sig=_clean_sig(line.rstrip("{ ")),
+            )
+        )
+    return entries
+
+
 def _extract_regex_symbols(text: str, spans: list[tuple[int, int]], lang: str) -> list[SymbolEntry]:
     lines = text.splitlines()
     if lang == "markdown":
@@ -724,6 +814,8 @@ def _extract_regex_symbols(text: str, spans: list[tuple[int, int]], lang: str) -
         return _extract_csharp_symbols(text, spans)
     if lang in {"c", "cpp"}:
         return _extract_cpp_symbols(text, spans)
+    if lang == "powershell":
+        return _extract_powershell_symbols(lines, spans)
 
     entries: list[SymbolEntry] = []
     for idx, line in enumerate(lines):
@@ -815,10 +907,30 @@ def get_or_build_index(
     raw = path.read_bytes()
     file_sha = hashlib.sha256(raw).hexdigest()
     idx_file = _index_path(index_dir, resolved) if index_dir else None
+    idx_dir_key = str(index_dir.resolve()) if index_dir else None
+    try:
+        if idx_file is not None and idx_file.is_file():
+            st_idx = idx_file.stat()
+            idx_mtime, idx_size = st_idx.st_mtime_ns, st_idx.st_size
+        else:
+            idx_mtime, idx_size = 0, 0
+    except OSError:
+        idx_mtime, idx_size = 0, 0
+    mem_key = (resolved, file_sha, _INDEX_PARSER_VERSION, idx_dir_key, idx_mtime, idx_size)
+
+    with _MEM_INDEX_CACHE_LOCK:
+        mem_hit = _MEM_INDEX_CACHE.get(mem_key)
+        if mem_hit is not None:
+            _MEM_INDEX_CACHE.move_to_end(mem_key)
+            return replace(mem_hit, cache_hit=True)
 
     if idx_file is not None:
         cached = _load_cached_index(idx_file, file_sha)
         if cached is not None:
+            with _MEM_INDEX_CACHE_LOCK:
+                _MEM_INDEX_CACHE[mem_key] = replace(cached, cache_hit=False)
+                while len(_MEM_INDEX_CACHE) > _MEM_INDEX_CACHE_MAX:
+                    _MEM_INDEX_CACHE.popitem(last=False)
             return cached
 
     lang = _CODE_EXT_LANG.get(path.suffix.lower(), "text")
@@ -841,6 +953,19 @@ def get_or_build_index(
     )
     if idx_file is not None:
         _save_cached_index(idx_file, index)
+        try:
+            if idx_file.is_file():
+                st_idx = idx_file.stat()
+                idx_mtime, idx_size = st_idx.st_mtime_ns, st_idx.st_size
+            else:
+                idx_mtime, idx_size = 0, 0
+        except OSError:
+            idx_mtime, idx_size = 0, 0
+        mem_key = (resolved, file_sha, _INDEX_PARSER_VERSION, idx_dir_key, idx_mtime, idx_size)
+    with _MEM_INDEX_CACHE_LOCK:
+        _MEM_INDEX_CACHE[mem_key] = index
+        while len(_MEM_INDEX_CACHE) > _MEM_INDEX_CACHE_MAX:
+            _MEM_INDEX_CACHE.popitem(last=False)
     return index
 
 
@@ -878,8 +1003,10 @@ def format_outline(
     index_dir: Path | None = None,
     max_bytes: int = 4096,
     signatures_only: bool = False,
+    offset: int = 0,
+    limit: int | None = None,
 ) -> tuple[int, str, int, int, bool]:
-    """Render compact tabular symbol outline for path."""
+    """Render compact tabular symbol outline for path with optional symbol pagination."""
     if not path.is_file():
         msg = f"frostbyte read: file not found: {path}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
@@ -890,9 +1017,10 @@ def format_outline(
         msg = f"frostbyte read: {exc}"
         return 1, msg, 0, len(msg.encode("utf-8")), False
     cache_label = "hit" if index.cache_hit else "miss"
+    total_syms = len(index.symbols)
     header = (
         f"[frostbyte outline: {path.name} ({index.lang}, {index.line_count} lines, "
-        f"{len(index.symbols)} symbols, cache={cache_label})]"
+        f"{total_syms} symbols, cache={cache_label})]"
     )
     if not index.symbols:
         body = (
@@ -903,24 +1031,42 @@ def format_outline(
         out_bytes = len(body.encode("utf-8"))
         return 0, body, index.raw_bytes, out_bytes, index.cache_hit
 
+    start_idx = max(0, int(offset or 0))
+    if start_idx >= total_syms:
+        body = f"{header}\n(offset {start_idx} past end of {total_syms} symbols)"
+        return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit
+
+    end_cap = total_syms
+    if limit is not None and int(limit) > 0:
+        end_cap = min(total_syms, start_idx + int(limit))
+
     col_header = "kind|qualname|lines|sig" if signatures_only else "kind|qualname|lines|bytes|sig"
     rows = [header, col_header]
     budget = max(512, max_bytes)
+    footer_reserve = 112
     running = sum(len((r + "\n").encode("utf-8")) for r in rows)
-    omitted = 0
-    for sym in index.symbols:
+    shown_count = 0
+    for sym in index.symbols[start_idx:end_cap]:
         if signatures_only:
             row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.sig}"
         else:
             row = f"{sym.kind}|{sym.qualname}|{sym.start_line}-{sym.end_line}|{sym.start_byte}:{sym.end_byte}|{sym.sig}"
         row_bytes = len((row + "\n").encode("utf-8"))
-        if running + row_bytes > budget - 48:
-            omitted += 1
-            continue
+        if shown_count > 0 and running + row_bytes > budget - footer_reserve:
+            break
         rows.append(row)
         running += row_bytes
-    if omitted:
-        rows.append(f"… +{omitted} more symbols omitted (increase --max-bytes or query --symbol)")
+        shown_count += 1
+
+    shown_end = start_idx + shown_count
+    remaining = total_syms - shown_end
+    if remaining > 0:
+        rows.append(
+            f"… showing symbols {start_idx + 1}-{shown_end} of {total_syms} "
+            f"(+{remaining} more; pass offset={shown_end} to continue)"
+        )
+    elif start_idx > 0:
+        rows.append(f"… showing symbols {start_idx + 1}-{shown_end} of {total_syms}")
 
     body = "\n".join(rows)
     return 0, body, index.raw_bytes, len(body.encode("utf-8")), index.cache_hit

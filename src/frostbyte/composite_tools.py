@@ -74,7 +74,7 @@ def _env_max_bytes(default: int) -> int:
 
 
 def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
-    """Strictly cap text at ``max_bytes`` UTF-8 bytes without splitting codepoints."""
+    """Strictly cap text at ``max_bytes`` UTF-8 bytes without splitting codepoints or lines."""
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text
@@ -84,7 +84,11 @@ def cap_utf8_bytes(text: str, max_bytes: int = 8800) -> str:
     )
     notice_bytes = notice.encode("utf-8")
     budget = max(64, max_bytes - len(notice_bytes))
-    sliced = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    raw_slice = encoded[:budget]
+    last_nl = raw_slice.rfind(b"\n")
+    if last_nl >= int(budget * 0.5):
+        raw_slice = raw_slice[:last_nl]
+    sliced = raw_slice.decode("utf-8", errors="ignore").rstrip()
     return sliced + notice
 
 
@@ -101,6 +105,7 @@ def read_slices(
     root: Path | None = None,
     max_bytes: int | None = None,
     context_store: Any = None,
+    index_dir: Path | None = None,
 ) -> str:
     """Read multiple ``{path | source_id, start_line, end_line}`` slices in one call."""
     if not requests:
@@ -122,6 +127,15 @@ def read_slices(
         symbol_query = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
+        try:
+            sym_offset = max(0, int(item.get("offset") or 0))
+        except (TypeError, ValueError):
+            sym_offset = 0
+        raw_limit = item.get("limit")
+        try:
+            sym_limit = int(raw_limit) if raw_limit is not None else None
+        except (TypeError, ValueError):
+            sym_limit = None
         try:
             start_line = max(1, int(item.get("start_line") or 1))
         except (TypeError, ValueError):
@@ -161,20 +175,26 @@ def read_slices(
             if not path.is_file():
                 block = f"### {raw_path}\n[error: file not found]\n"
             elif symbol_query:
+                hdr_overhead = len(f"### {raw_path}::{symbol_query}\n\n".encode("utf-8", errors="replace")) + 16
                 code, sym_out, _, _, _ = extract_symbol(
                     path,
                     symbol_query,
-                    max_bytes=max(512, max_bytes - used_bytes),
+                    index_dir=index_dir,
+                    max_bytes=max(512, max_bytes - used_bytes - hdr_overhead),
                     signatures_only=signatures_only,
                 )
                 block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
             elif want_outline or signatures_only:
+                label = "signatures" if signatures_only and not want_outline else "outline"
+                hdr_overhead = len(f"### {raw_path} ({label})\n\n".encode("utf-8", errors="replace")) + 16
                 code, out_out, _, _, _ = format_outline(
                     path,
-                    max_bytes=max(512, max_bytes - used_bytes),
+                    index_dir=index_dir,
+                    max_bytes=max(512, max_bytes - used_bytes - hdr_overhead),
                     signatures_only=signatures_only,
+                    offset=sym_offset,
+                    limit=sym_limit,
                 )
-                label = "signatures" if signatures_only and not want_outline else "outline"
                 block = f"### {raw_path} ({label})\n{out_out}\n" if code == 0 else f"### {raw_path} ({label})\n[error: {out_out}]\n"
             else:
                 try:

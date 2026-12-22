@@ -120,6 +120,8 @@ _TOOLS = [
                             "symbol": {"type": "string", "description": "Optional symbol name/qualname instead of line range"},
                             "outline": {"type": "boolean", "description": "Set true to return file symbol outline"},
                             "signatures_only": {"type": "boolean"},
+                            "offset": {"type": "integer", "description": "Optional 0-based symbol offset for outline/signatures pagination"},
+                            "limit": {"type": "integer", "description": "Optional max symbol count for outline/signatures pagination"},
                         },
                     },
                 },
@@ -585,6 +587,7 @@ def handle_mcp_request(
                     list(raw_reqs or []),
                     max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
                     context_store=_get_store() if needs_store else None,
+                    index_dir=cfg.data_dir / "symbol_index",
                 )
                 result = _tool_text(text)
             elif name == "fb_apply_edits":
