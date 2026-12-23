@@ -99,6 +99,22 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
     return p.resolve()
 
 
+SAFE_INLINE_OUTLINE_MAX_BYTES = 7500
+
+
+def _is_outline_only_requests(requests: list[Any]) -> bool:
+    """Return True when every slice request asks for a file outline or signatures view."""
+    items = [r for r in requests if isinstance(r, dict)]
+    if not items:
+        return False
+    for r in items:
+        if str(r.get("symbol") or "").strip():
+            return False
+        if not (bool(r.get("outline", False)) or bool(r.get("signatures_only", False))):
+            return False
+    return True
+
+
 def read_slices(
     requests: list[dict[str, Any]],
     *,
@@ -112,12 +128,16 @@ def read_slices(
     if not requests:
         return "[frostbyte: no slices requested]"
 
-    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(24000)))
+    reqs = requests[:25]
+    if max_bytes is None:
+        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(24000)
+        max_bytes = max(256, int(default_cap))
+    else:
+        max_bytes = max(256, int(max_bytes))
     parts: list[str] = []
     used_bytes = 0
     resolved_store = context_store
     file_cache: dict[Path, list[str]] = {}
-    reqs = requests[:25]
     for req_i, item in enumerate(reqs):
         if not isinstance(item, dict):
             continue

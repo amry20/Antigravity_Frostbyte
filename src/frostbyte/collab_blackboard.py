@@ -4369,6 +4369,56 @@ def try_claim_post_fix_review(
         return True
 
 
+def find_latest_session_for_workspace(
+    workspace_cwd: str | Path,
+    *,
+    max_age_sec: float = 3600.0,
+    base_dir: Path | str | None = None,
+) -> str | None:
+    """Return the most recently updated session_key matching ``workspace_cwd`` (or an ancestor workspace)."""
+    raw_ws = str(workspace_cwd or "").strip()
+    if not raw_ws:
+        return None
+    try:
+        target_norm = os.path.normcase(os.path.normpath(str(Path(raw_ws).resolve())))
+    except OSError:
+        target_norm = os.path.normcase(os.path.normpath(raw_ws))
+    cdir = resolve_collab_dir(base_dir)
+    if not cdir.is_dir():
+        return None
+    now = time.time()
+    cutoff = now - max(60.0, float(max_age_sec))
+    best_sid: str | None = None
+    best_ts = -1.0
+    for bpath in cdir.glob("*.json"):
+        name = bpath.name
+        if name.endswith(".lock") or name.startswith("."):
+            continue
+        try:
+            if bpath.stat().st_mtime < cutoff:
+                continue
+            data = _read_json_unlocked(bpath)
+        except OSError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        sk = str(data.get("session_key") or "").strip()
+        ws = str(data.get("workspace_cwd") or "").strip()
+        if not sk or not ws:
+            continue
+        try:
+            ws_norm = os.path.normcase(os.path.normpath(str(Path(ws).resolve())))
+        except OSError:
+            ws_norm = os.path.normcase(os.path.normpath(ws))
+        if target_norm != ws_norm and not target_norm.startswith(ws_norm + os.sep):
+            continue
+        ts = float(data.get("updated_at") or bpath.stat().st_mtime or 0.0)
+        if ts >= cutoff and ts > best_ts:
+            best_ts = ts
+            best_sid = sk
+    return best_sid
+
+
 def record_test_evidence(
     session_key: str,
     *,

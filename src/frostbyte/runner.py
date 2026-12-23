@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .cache import CommandCache
@@ -128,6 +129,93 @@ def decode_command_b64(token: str) -> str:
     return base64.b64decode(token.encode("ascii"), validate=True).decode("utf-8")
 
 
+_WIN_ENCODED_CMD_MAX_CHARS = 6000
+_WIN_CMD_EXE_MAX_CHARS = 6000
+
+
+def _build_ps_script(cmd: str) -> str:
+    return (
+        "$global:LASTEXITCODE = 0\n"
+        "$global:__fb_ok = $true\n"
+        "$ProgressPreference = 'SilentlyContinue'\n"
+        "$FormatEnumerationLimit = -1\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "$env:PYTHONIOENCODING = 'utf-8'\n"
+        "if (-not $env:COLUMNS) { $env:COLUMNS = '200' }\n"
+        "try { $raw = $Host.UI.RawUI; if ($raw -and $raw.BufferSize.Width -lt 200) { $b = $raw.BufferSize; $b.Width = 200; $raw.BufferSize = $b } } catch {}\n"
+        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "& {\n"
+        f"{cmd}\n"
+        "$global:__fb_ok = $?\n"
+        "} 6>&1\n"
+        "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        "if (-not $global:__fb_ok) { exit 1 }\n"
+    )
+
+
+def _cleanup_temp_script(tmp_path: Path | None) -> None:
+    if tmp_path is None:
+        return
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _prepare_shell_argv(cmd: str, shell_mode: str = "auto") -> tuple[list[str], Path | None]:
+    """Build shell argv, spilling long Windows commands to a temp script to avoid WinError 206."""
+    if os.name == "nt":
+        if shell_mode == "cmd":
+            if len(cmd) > _WIN_CMD_EXE_MAX_CHARS:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".cmd",
+                    prefix="fb_cmd_",
+                    encoding="utf-8",
+                    newline="\r\n",
+                    delete=False,
+                ) as fh:
+                    fh.write("@echo off\n")
+                    fh.write(cmd)
+                    fh.write("\n")
+                    tmp_path = Path(fh.name)
+                return ["cmd.exe", "/c", str(tmp_path)], tmp_path
+            return ["cmd.exe", "/c", cmd], None
+        ps_exe = (
+            shutil.which("pwsh") if shell_mode == "pwsh" else None
+        ) or shutil.which("powershell.exe") or "powershell.exe"
+        script = _build_ps_script(cmd)
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        if len(encoded) > _WIN_ENCODED_CMD_MAX_CHARS:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".ps1",
+                prefix="fb_cmd_",
+                encoding="utf-8-sig",
+                newline="\r\n",
+                delete=False,
+            ) as fh:
+                fh.write(script)
+                tmp_path = Path(fh.name)
+            return [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(tmp_path),
+            ], tmp_path
+        return [ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded], None
+
+    sh_exe = shutil.which("bash") or "/bin/sh"
+    if shell_mode not in {"auto", "sh", "bash"} and shutil.which(shell_mode):
+        sh_exe = shutil.which(shell_mode) or sh_exe
+    return [sh_exe, "-c", cmd], None
+
+
 def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
     if os.name == "nt":
         if shell_mode == "cmd":
@@ -135,23 +223,7 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
         ps_exe = (
             shutil.which("pwsh") if shell_mode == "pwsh" else None
         ) or shutil.which("powershell.exe") or "powershell.exe"
-        script = (
-            "$global:LASTEXITCODE = 0\n"
-            "$global:__fb_ok = $true\n"
-            "$ProgressPreference = 'SilentlyContinue'\n"
-            "$FormatEnumerationLimit = -1\n"
-            "$env:PYTHONUTF8 = '1'\n"
-            "$env:PYTHONIOENCODING = 'utf-8'\n"
-            "if (-not $env:COLUMNS) { $env:COLUMNS = '200' }\n"
-            "try { $raw = $Host.UI.RawUI; if ($raw -and $raw.BufferSize.Width -lt 200) { $b = $raw.BufferSize; $b.Width = 200; $raw.BufferSize = $b } } catch {}\n"
-            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
-            "& {\n"
-            f"{cmd}\n"
-            "$global:__fb_ok = $?\n"
-            "} 6>&1\n"
-            "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            "if (-not $global:__fb_ok) { exit 1 }\n"
-        )
+        script = _build_ps_script(cmd)
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         return [ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded]
 
@@ -257,7 +329,7 @@ def execute_raw_command(
     timeout: float | None = None,
 ) -> tuple[int, str]:
     """Execute a command and return (exit_code, combined_output)."""
-    argv = _build_shell_argv(cmd, shell_mode=shell_mode)
+    argv, tmp_script = _prepare_shell_argv(cmd, shell_mode=shell_mode)
     try:
         proc = subprocess.run(
             argv,
@@ -289,6 +361,8 @@ def execute_raw_command(
             partial = ""
         timeout_msg = f"\n[frostbyte: command timed out after {timeout} seconds]\n"
         return 124, partial + timeout_msg
+    finally:
+        _cleanup_temp_script(tmp_script)
 
 
 _DESTRUCTIVE_CMD_RE = None  # built lazily to keep import cheap
@@ -448,9 +522,12 @@ def run_bypass_command(
     shell_mode: str = "auto",
 ) -> int:
     """Execute command directly inheriting stdio without condensation."""
-    argv = _build_shell_argv(cmd, shell_mode=shell_mode)
-    proc = subprocess.run(argv, cwd=cwd or None)
-    return proc.returncode
+    argv, tmp_script = _prepare_shell_argv(cmd, shell_mode=shell_mode)
+    try:
+        proc = subprocess.run(argv, cwd=cwd or None)
+        return proc.returncode
+    finally:
+        _cleanup_temp_script(tmp_script)
 
 
 def condense_file(

@@ -368,6 +368,159 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertIn("PARTIAL", brief)
             self.assertIn("read full target section", brief)
 
+    def test_long_windows_command_uses_temp_script_and_cmd_file(self) -> None:
+        import sys
+        from unittest import mock
+        from frostbyte import cli, hook, runner
+
+        # Build an ~10 KB inline Python script that would exceed WinError 206 limits if double-encoded.
+        payload_comment = "#" + ("x" * 10000)
+        long_cmd = f'& "{sys.executable}" -c "print(\'LONG_CMD_OK\')"\n{payload_comment}'
+
+        if os.name == "nt":
+            argv, tmp_script = runner._prepare_shell_argv(long_cmd, shell_mode="auto")
+            self.assertIsNotNone(tmp_script)
+            self.assertIn("-File", argv)
+            self.assertNotIn("-EncodedCommand", argv)
+            self.assertTrue(tmp_script.is_file())
+            runner._cleanup_temp_script(tmp_script)
+            self.assertFalse(tmp_script.exists())
+
+            rc, out = runner.execute_raw_command(long_cmd)
+            self.assertEqual(rc, 0)
+            self.assertIn("LONG_CMD_OK", out)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Config(data_dir=Path(tmp))
+                res = hook.process_hook_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "sid-long-cmd",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": long_cmd}},
+                    },
+                    config=cfg,
+                )
+                self.assertEqual(res.get("decision"), "allow")
+                rewritten = str((res.get("overwrite") or {}).get("CommandLine") or "")
+                self.assertIn("--cmd-file", rewritten)
+                self.assertNotIn("--b64", rewritten)
+                # Extract the temp file path and verify cli exec consumes and deletes it.
+                m_path = rewritten.split('--cmd-file "', 1)[1].split('"', 1)[0]
+                cmd_file = Path(m_path)
+                self.assertTrue(cmd_file.is_file())
+                with mock.patch.dict(os.environ, {"FROSTBYTE_DATA_DIR": tmp}):
+                    exit_rc = cli.main(["exec", "--cmd-file", str(cmd_file)])
+                self.assertEqual(exit_rc, 0)
+                self.assertFalse(cmd_file.exists())
+
+    def test_fb_diagnose_records_verified_test_evidence_for_workspace_session(self) -> None:
+        import sys
+        from unittest import mock
+        from frostbyte import collab_blackboard as cb
+        from frostbyte.dev_tools import diagnose_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "workspace"
+            sub = ws / "subdir"
+            sub.mkdir(parents=True)
+            cdir = root / "collab"
+            cdir.mkdir()
+            test_py = ws / "test_ok.py"
+            test_py.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_pass(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n",
+                encoding="utf-8",
+            )
+            fail_py = ws / "test_fail.py"
+            fail_py.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_fail(self):\n"
+                "        self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+
+            sid = "sid-diag-verify"
+            cb.update_blackboard(
+                sid,
+                {"workspace_cwd": str(ws), "executor_verified": False},
+                base_dir=cdir,
+            )
+            with mock.patch.dict(os.environ, {"FROSTBYTE_COLLAB_DIR": str(cdir)}):
+                found = cb.find_latest_session_for_workspace(sub)
+                self.assertEqual(found, sid)
+
+                out_pass = diagnose_command(
+                    f'"{sys.executable}" -m unittest discover -s "{ws}" -p "test_ok.py"',
+                    cwd=str(sub),
+                )
+                self.assertIn("[fb_diagnose PASS", out_pass)
+                board_pass = cb.load_blackboard(sid, base_dir=cdir)
+                self.assertTrue(board_pass["executor_verified"])
+                self.assertEqual(board_pass["last_test_summary"]["exit_code"], 0)
+                self.assertTrue(board_pass["last_test_summary"]["verified"])
+
+                out_fail = diagnose_command(
+                    f'"{sys.executable}" -m unittest discover -s "{ws}" -p "test_fail.py"',
+                    cwd=str(ws),
+                )
+                self.assertIn("[fb_diagnose FAIL", out_fail)
+                board_fail = cb.load_blackboard(sid, base_dir=cdir)
+                self.assertFalse(board_fail["executor_verified"])
+                self.assertNotEqual(board_fail["last_test_summary"]["exit_code"], 0)
+
+    def test_giant_file_outline_stays_under_safe_inline_cap_by_default(self) -> None:
+        from frostbyte.composite_tools import SAFE_INLINE_OUTLINE_MAX_BYTES, read_slices
+        from frostbyte.mcp_server import handle_mcp_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big_py = root / "giant_module.py"
+            lines = []
+            for i in range(260):
+                lines.append(
+                    f"def handler_function_{i:03d}(alpha_param: int, beta_param: str, gamma_flag: bool = False) -> dict:"
+                )
+                lines.extend(["    x = alpha_param + 1"] * 24)
+                lines.append("    return {'v': x}\n")
+            big_py.write_text("\n".join(lines), encoding="utf-8")
+
+            out_default = read_slices([{"path": str(big_py), "outline": True}])
+            self.assertIn("[frostbyte outline:", out_default)
+            self.assertIn("handler_function_000", out_default)
+            self.assertLessEqual(
+                len(out_default.encode("utf-8")),
+                SAFE_INLINE_OUTLINE_MAX_BYTES + 256,
+            )
+
+            # MCP call without max_bytes also uses the inline-safe cap
+            cfg = Config(data_dir=root / "data")
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_read_slices",
+                        "arguments": {"requests": [{"path": str(big_py), "outline": True}]},
+                    },
+                },
+                cfg,
+            )
+            mcp_text = resp["result"]["content"][0]["text"]
+            self.assertIn("[frostbyte outline:", mcp_text)
+            self.assertLessEqual(
+                len(mcp_text.encode("utf-8")),
+                SAFE_INLINE_OUTLINE_MAX_BYTES + 256,
+            )
+
+            # Explicit max_bytes override is still honored
+            out_explicit = read_slices([{"path": str(big_py), "outline": True}], max_bytes=20000)
+            self.assertGreater(len(out_explicit.encode("utf-8")), SAFE_INLINE_OUTLINE_MAX_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_exec = sub.add_parser("exec", help="Execute a command and condense its output")
     p_exec.add_argument("--b64", help="Base64-encoded UTF-8 command line")
+    p_exec.add_argument("--cmd-file", help="Path to temporary UTF-8 file containing command line (deleted after read)")
     p_exec.add_argument("--cwd", help="Working directory override")
     p_exec.add_argument("--shell", default="auto", help="Shell mode: auto, powershell, pwsh, cmd, sh")
     p_exec.add_argument("--sid", default="", help="Session/conversation ID for ledger")
@@ -60,6 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bypass = sub.add_parser("bypass", help="Execute command directly without condensation")
     p_bypass.add_argument("--b64", help="Base64-encoded UTF-8 command line")
+    p_bypass.add_argument("--cmd-file", help="Path to temporary UTF-8 file containing command line (deleted after read)")
     p_bypass.add_argument("--cwd", help="Working directory override")
     p_bypass.add_argument("--shell", default="auto", help="Shell mode")
     p_bypass.add_argument("--sid", default="", help="Session/conversation ID for ledger")
@@ -743,7 +745,19 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env()
 
     if args.subcommand == "exec":
-        if args.b64:
+        if getattr(args, "cmd_file", None):
+            cmd_path = Path(args.cmd_file)
+            try:
+                cmd = cmd_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                sys.stderr.write(f"frostbyte exec: failed to read --cmd-file: {exc}\n")
+                return 2
+            finally:
+                try:
+                    cmd_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif args.b64:
             try:
                 cmd = decode_command_b64(args.b64)
             except ValueError as exc:
@@ -769,7 +783,19 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     if args.subcommand == "bypass":
-        if args.b64:
+        if getattr(args, "cmd_file", None):
+            cmd_path = Path(args.cmd_file)
+            try:
+                cmd = cmd_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                sys.stderr.write(f"frostbyte bypass: failed to read --cmd-file: {exc}\n")
+                return 2
+            finally:
+                try:
+                    cmd_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif args.b64:
             try:
                 cmd = decode_command_b64(args.b64)
             except ValueError as exc:

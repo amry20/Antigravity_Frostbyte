@@ -10,7 +10,14 @@ from typing import Any
 
 from frostbyte import __version__
 from frostbyte.config import Config
-from frostbyte.composite_tools import apply_edits, batch_search, cap_utf8_bytes, read_slices
+from frostbyte.composite_tools import (
+    SAFE_INLINE_OUTLINE_MAX_BYTES,
+    _is_outline_only_requests,
+    apply_edits,
+    batch_search,
+    cap_utf8_bytes,
+    read_slices,
+)
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
 from frostbyte.refs import find_references
@@ -589,7 +596,12 @@ def handle_mcp_request(
                     isinstance(r, dict) and r.get("source_id") is not None
                     for r in (raw_reqs or [])
                 )
-                req_max_bytes = _opt_int(args, "max_bytes", 24000, minimum=256, maximum=32768)
+                default_slice_bytes = (
+                    SAFE_INLINE_OUTLINE_MAX_BYTES
+                    if _is_outline_only_requests(raw_reqs or [])
+                    else 24000
+                )
+                req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
                 text = read_slices(
                     list(raw_reqs or []),
                     max_bytes=req_max_bytes,

@@ -20,7 +20,15 @@ from .composite_tools import (
 from .condenser import condense, strip_ansi, strip_clixml
 from .context_store import ContextStore
 from .refs import _iter_source_files, find_references
-from .runner import _build_shell_argv, _normalize_box_drawing_ascii
+from .runner import (
+    _TEST_RUNNER_CMD_RE,
+    _build_shell_argv,
+    _cleanup_temp_script,
+    _extract_error_excerpt,
+    _extract_verified_test_summary,
+    _normalize_box_drawing_ascii,
+    _prepare_shell_argv,
+)
 from .symbol_reader import get_or_build_index
 
 # Error location extractors ordered from most specific to general
@@ -371,38 +379,43 @@ def _strip_outer_quotes_if_balanced(text: str) -> str:
     return s
 
 
-def _prepare_diagnose_command(raw_cmd: str) -> tuple[list[str] | str, bool]:
+def _prepare_diagnose_command(raw_cmd: str) -> tuple[list[str] | str, bool, Path | None]:
     """Prepare command for subprocess execution.
 
-    On Windows, executes via PowerShell 5.1 (``_build_shell_argv``) so dot-sourced
+    On Windows, executes via PowerShell 5.1 (``_prepare_shell_argv``) so dot-sourced
     profiles (e.g. ESP-IDF ``. "C:\\Espressif\\..."``), ``;`` chaining, and
-    ``$LASTEXITCODE`` propagation work reliably without false PASS exit codes.
+    ``$LASTEXITCODE`` propagation work reliably without false PASS exit codes or
+    WinError 206 command-length limits.
     Explicit ``cmd /c`` or cmd-style ``&&``/``||`` commands without PowerShell
     syntax are routed to ``cmd.exe /c``.
     """
     if os.name != "nt":
-        return raw_cmd, True
+        return raw_cmd, True, None
 
     m_cmd = _DIAG_CMD_WRAP_RE.match(raw_cmd)
     if m_cmd:
         inner_cmd = _strip_outer_quotes_if_balanced(m_cmd.group(1))
-        return _build_shell_argv(inner_cmd, shell_mode="cmd"), False
+        argv, tmp_script = _prepare_shell_argv(inner_cmd, shell_mode="cmd")
+        return argv, False, tmp_script
 
     m_ps = _DIAG_PWSH_WRAP_RE.match(raw_cmd)
     if m_ps:
         eff_ps = _strip_outer_quotes_if_balanced(m_ps.group(1))
         if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_ps):
             eff_ps = f"& {eff_ps}"
-        return _build_shell_argv(eff_ps, shell_mode="auto"), False
+        argv, tmp_script = _prepare_shell_argv(eff_ps, shell_mode="auto")
+        return argv, False, tmp_script
 
     # Preserve cmd.exe compatibility for explicit && / || chaining without PS syntax.
     if (" && " in raw_cmd or " || " in raw_cmd) and not _DIAG_PS_SYNTAX_RE.search(raw_cmd):
-        return _build_shell_argv(raw_cmd, shell_mode="cmd"), False
+        argv, tmp_script = _prepare_shell_argv(raw_cmd, shell_mode="cmd")
+        return argv, False, tmp_script
 
     eff_cmd = unwrap_windows_shell_wrapper(raw_cmd)
     if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_cmd):
         eff_cmd = f"& {eff_cmd}"
-    return _build_shell_argv(eff_cmd, shell_mode="auto"), False
+    argv, tmp_script = _prepare_shell_argv(eff_cmd, shell_mode="auto")
+    return argv, False, tmp_script
 
 
 def _detect_unreported_failure(output: str) -> bool:
@@ -418,6 +431,7 @@ def diagnose_command(
     timeout_ms: int = 120_000,
     max_bytes: int = 8400,
     store: ContextStore | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Run a build/test command, condense errors, and auto-bundle code slices around failing lines."""
     raw_cmd = str(command or "").strip()
@@ -430,7 +444,7 @@ def diagnose_command(
 
     ctx = max(1, min(20, int(context_lines)))
     timeout_s = max(1.0, min(300.0, float(timeout_ms) / 1000.0))
-    run_arg, use_shell = _prepare_diagnose_command(raw_cmd)
+    run_arg, use_shell, tmp_script = _prepare_diagnose_command(raw_cmd)
 
     t0 = time.perf_counter()
     try:
@@ -460,6 +474,8 @@ def diagnose_command(
     except Exception as exc:
         rc = 1
         combined = f"ERROR: {exc}"
+    finally:
+        _cleanup_temp_script(tmp_script)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     source_note = ""
@@ -477,6 +493,22 @@ def diagnose_command(
     raw_bytes = len(combined.encode("utf-8", errors="replace"))
     detected_failure = rc == 0 and _detect_unreported_failure(combined)
     passed = rc == 0 and not detected_failure
+    if _TEST_RUNNER_CMD_RE.search(raw_cmd):
+        try:
+            from . import collab_blackboard
+
+            eff_sid = (session_id or "").strip() or collab_blackboard.find_latest_session_for_workspace(base_dir)
+            if eff_sid:
+                eff_rc = 0 if passed else (rc if rc != 0 else 1)
+                collab_blackboard.record_test_evidence(
+                    eff_sid,
+                    command=raw_cmd[:180],
+                    summary=_extract_verified_test_summary(eff_rc, combined),
+                    exit_code=eff_rc,
+                    error_excerpt=_extract_error_excerpt(eff_rc, combined),
+                )
+        except Exception:
+            pass
     if passed:
         status = "PASS"
     elif detected_failure:

@@ -1702,6 +1702,31 @@ def _quote_cmd_token(token: str) -> str:
     return f'"{token}"'
 
 
+_WIN_HOOK_B64_MAX_CHARS = 6000
+
+
+def _write_hook_cmd_file(data_dir: Path, cmd: str) -> Path:
+    """Persist an oversized hook command to a temporary UTF-8 file to avoid WinError 206."""
+    import uuid
+
+    tmp_dir = Path(data_dir) / "cmd_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    # Opportunistically clean stale temp files older than 1 hour.
+    cutoff = time.time() - 3600.0
+    try:
+        for old in tmp_dir.glob("fb_hook_*.cmd"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    out_path = tmp_dir / f"fb_hook_{uuid.uuid4().hex}.cmd"
+    out_path.write_text(cmd, encoding="utf-8")
+    return out_path
+
+
 def resolve_runner_prefix(runner_override: str | None = None) -> str:
     """Resolve invocation prefix for `frostbyte exec` in overwritten CommandLine."""
     if runner_override:
@@ -2508,6 +2533,22 @@ def process_hook_payload(
             _record_session_edit_guard(cfg, sid, file_paths=edited_paths)
         return {"decision": "allow"}
 
+    if is_mcp and tool_name == "fb_diagnose":
+        _reset_discovery_streak(cfg, sid)
+        cmd = str(args.get("command") or "")
+        if sid and cmd and _looks_like_test_evidence_command(cmd):
+            try:
+                from . import collab_blackboard
+
+                collab_blackboard.record_test_evidence(
+                    sid,
+                    command=cmd[:180],
+                    summary="invoked via fb_diagnose (exit status unverified)",
+                )
+            except Exception:
+                pass
+        return {"decision": "allow"}
+
     if is_mcp and tool_name in _MCP_DISCOVERY_DEDUP_ONLY:
         guard_decision = _check_discovery_guard(
             cfg,
@@ -2585,18 +2626,26 @@ def process_hook_payload(
             return {"decision": "allow"}
         prefix = resolve_runner_prefix(runner_prefix)
         b64 = encode_command_b64(cmd)
+        use_cmd_file = os.name == "nt" and len(b64) > _WIN_HOOK_B64_MAX_CHARS
+        cmd_arg = f"--b64 {b64}"
+        if use_cmd_file:
+            try:
+                cmd_file = _write_hook_cmd_file(cfg.data_dir, cmd)
+                cmd_arg = f'--cmd-file "{cmd_file}"'
+            except OSError:
+                cmd_arg = f"--b64 {b64}"
         if _is_bounded_shell_file_slice(cmd, cfg.guard_read_max_lines):
             return {
                 "decision": "allow",
                 "overwrite": {
-                    "CommandLine": f"{prefix} bypass --b64 {b64}",
+                    "CommandLine": f"{prefix} bypass {cmd_arg}",
                 },
             }
         sid_flag = f" --sid {sid}" if sid else ""
         return {
             "decision": "allow",
             "overwrite": {
-                "CommandLine": f"{prefix} exec{sid_flag} --b64 {b64}",
+                "CommandLine": f"{prefix} exec{sid_flag} {cmd_arg}",
             },
         }
 
