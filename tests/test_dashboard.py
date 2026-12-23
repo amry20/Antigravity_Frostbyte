@@ -631,6 +631,23 @@ class TestDashboard(unittest.TestCase):
             self.assertFalse(by_ts["2026-12-11T15:30:43Z"]["cache_drop"])
             self.assertEqual(out_u["upstream_cache_drops"], 0)
 
+    def test_helium_idle_152s_classified_as_ttl_expired_not_upstream_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp / "data")
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"ts": "2026-12-23T01:51:32Z", "model": "gemini-4-helium", "session_id": "s-hel", "prompt_tokens": 144_203, "cached_tokens": 141_600},
+                {"ts": "2026-12-23T01:54:04Z", "model": "gemini-4-helium", "session_id": "s-hel", "prompt_tokens": 146_504, "cached_tokens": 0, "cache_drop_reason": "upstream_eviction", "wire_identical": True},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["ttl_expired_turns"], 1)
+            self.assertEqual(out_u["cache_drops"], 0)
+            self.assertEqual(out_u["upstream_cache_drops"], 0)
+
     def test_dashboard_html_renders_ttl_expired_pill(self) -> None:
         from frostbyte.dashboard import render_dashboard_html
 

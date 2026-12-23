@@ -240,7 +240,9 @@ _PURE_APPLY_RE = re.compile(
     re.IGNORECASE,
 )
 _TEST_EVIDENCE_CMD_RE = re.compile(
-    r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|go\s+test|vitest|jest|py_compile|install-plugin)\b",
+    r"\b(?:pytest|unittest|cargo\s+(?:test|build|check)|npm\s+(?:test|run\s+build)|go\s+test|"
+    r"vitest|jest|py_compile|install-plugin|dotnet\s+(?:test|build)|"
+    r"idf\.py\s+(?:build|flash|app|bootloader)|cmake\s+--build|pio\s+run|ninja|tsc|mypy|ruff\s+check)\b",
     re.IGNORECASE,
 )
 _PY_MUTATION_RE = re.compile(
@@ -3284,10 +3286,17 @@ def handle_pre_invocation(
                     str(pending_rev.get("status") or "") == "running"
                     and str(pending_rev.get("purpose") or "") == "post_fix_review"
                 )
+                test_info = board.get("last_test_summary") if isinstance(board.get("last_test_summary"), dict) else {}
+                test_in_flight = (
+                    bool(str(test_info.get("command") or "").strip())
+                    and test_info.get("exit_code") is None
+                    and (time.time() - float(test_info.get("updated_at") or board.get("updated_at") or 0.0)) < 300.0
+                )
                 if (
                     ws_path
                     and ws_path.is_dir()
                     and not rev_already_running
+                    and not test_in_flight
                     and int(board.get("review_round") or 0) < 2
                     and (time.time() - float(board.get("last_review_at") or 0.0)) >= 90.0
                 ):

@@ -4380,6 +4380,7 @@ def record_test_evidence(
         entry: dict[str, Any] = {
             "command": str(command or "").strip()[:200],
             "summary": str(summary or "").strip()[:300],
+            "updated_at": now,
             "updated_at_iso": _utc_now_iso(),
         }
         if exit_code is not None:

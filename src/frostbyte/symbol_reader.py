@@ -1353,7 +1353,7 @@ def extract_symbol(
                 f'fb_read_slices(requests=[{{"path": {json.dumps(label_path)}, '
                 f'"start_line": {n_start}, "end_line": {n_end}}}])'
             )
-            mb_part = f" or `max_bytes={full_b}`" if full_b <= 8800 else ""
+            mb_part = f" or `max_bytes={full_b}`" if full_b <= 32768 else ""
             return f"\n… [truncated {sym_bytes}→{kept_b} bytes; next: `{next_call}`{mb_part}]{child_note}"
         return (
             f'\n… [truncated {sym_bytes}→{kept_b} bytes; next: `frostbyte read "{path}" --start {n_start} --end {n_end}` or `--max-bytes {full_b}`]'

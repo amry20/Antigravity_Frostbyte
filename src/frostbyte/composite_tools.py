@@ -112,7 +112,7 @@ def read_slices(
     if not requests:
         return "[frostbyte: no slices requested]"
 
-    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(8000)))
+    max_bytes = max(256, int(max_bytes if max_bytes is not None else _env_max_bytes(24000)))
     parts: list[str] = []
     used_bytes = 0
     resolved_store = context_store
@@ -260,7 +260,8 @@ def read_slices(
                 elif rsid is not None:
                     omitted_labels.append(f"source_id={rsid}")
             omitted_tail = f": {', '.join(omitted_labels[:8])}" + (" ..." if len(omitted_labels) > 8 else "") if omitted_labels else ""
-            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{omitted_tail}]")
+            cap_hint = " — pass max_bytes up to 32768" if max_bytes < 32768 else ""
+            parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
             break
         parts.append(block)
         used_bytes += b_len
@@ -1231,9 +1232,9 @@ def batch_search(
     max_results_per_query = max(1, min(100, int(max_results_per_query or 20)))
     ctx = max(0, min(12, int(context_lines or 0)))
     if max_bytes is None:
-        base_cap = _env_max_bytes(8000)
+        base_cap = _env_max_bytes(12000)
         if ctx > 0:
-            max_bytes = min(max(base_cap, 8800), base_cap + ctx * 300)
+            max_bytes = min(max(base_cap, 16000), base_cap + ctx * 1000)
         else:
             max_bytes = base_cap
     max_bytes = max(256, int(max_bytes))

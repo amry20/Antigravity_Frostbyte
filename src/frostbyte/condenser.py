@@ -393,6 +393,12 @@ def _condense_cpp_build_output(lines: list[str]) -> list[str] | None:
     return out
 
 
+_SIZE_TABLE_REPORT_RE = re.compile(
+    r"(?:Total sizes:|Used static DRAM|Per-archive contributions|Archive File\s+\||Component Name\s+\|)",
+    re.IGNORECASE,
+)
+
+
 def _try_condense_toolchain_output(
     lines: list[str],
     *,
@@ -408,7 +414,7 @@ def _try_condense_toolchain_output(
         res = _condense_pytest_output(lines)
         if res:
             return res, "pytest_traceback"
-    if _CPP_BUILD_DETECT_RE.search(sample):
+    if _CPP_BUILD_DETECT_RE.search(sample) and not _SIZE_TABLE_REPORT_RE.search(sample):
         res = _condense_cpp_build_output(lines)
         if res:
             return res, "cpp_cmake"

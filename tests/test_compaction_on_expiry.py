@@ -338,3 +338,10 @@ def test_custom_idle_threshold_env_respected(tmp_path: Path, monkeypatch: Any) -
         )
     )
     assert out_exp.metadata["frostbyte_req"]["expiry_compacted"] is True
+
+
+def test_helium_default_ttl_is_105s(tmp_path: Path) -> None:
+    pipe = MitmPipeline(tmp_path / "mitm")
+    ttl, src = pipe._resolve_model_cache_ttl_sec("gemini-4-helium")
+    assert ttl == 105.0
+    assert "helium" in src

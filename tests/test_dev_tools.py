@@ -1743,8 +1743,25 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn('"start_line":', out)
             self.assertIn('"end_line":', out)
             self.assertNotIn("frostbyte read", out)
-            # Full symbol > 8800 B, so MCP hint must NOT suggest an invalid max_bytes > 8800
-            self.assertNotIn("max_bytes=", out)
+            # Full symbol (~12.8 KB) <= 32768 B MCP cap, so MCP hint may suggest max_bytes=<full>
+            self.assertIn("max_bytes=", out)
+
+            # Huge symbol (> 32768 B) must NOT suggest an invalid max_bytes > 32768
+            huge_lines = [f'        Console.WriteLine("huge {i:03d} " + new string(\'y\', 80));' for i in range(600)]
+            huge_cs = root / "HugeConfig.cs"
+            huge_cs.write_text(
+                "public class HugeApp\n{\n    public void RunHuge()\n    {\n"
+                + "\n".join(huge_lines)
+                + "\n    }\n}\n",
+                encoding="utf-8",
+            )
+            out_huge = read_slices(
+                [{"path": "HugeConfig.cs", "symbol": "HugeApp.RunHuge"}],
+                root=root,
+                max_bytes=2048,
+            )
+            self.assertIn("fb_read_slices(requests=[", out_huge)
+            self.assertNotIn("max_bytes=", out_huge)
 
             # CLI extract_symbol default hint_style="cli" remains backward compatible
             code, cli_out, _, _, _ = extract_symbol(
@@ -2079,6 +2096,176 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("app.c", txt_code)
             self.assertNotIn("memory.md", txt_code)
             self.assertNotIn("docs]", txt_code)
+
+    def test_read_slices_default_24kb_and_mcp_32kb_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(data_dir=root / "data")
+            store = ContextStore(cfg.context_db_path)
+            reqs = []
+            # 4 files x ~4 KB each = ~16 KB (> old 8 KB cap, < new 24 KB default)
+            for idx in range(4):
+                p = root / f"mod_{idx}.c"
+                lines = [f"int mod_{idx}_line_{i:03d} = {i}; // " + ("a" * 35) for i in range(60)]
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                reqs.append({"path": str(p), "start_line": 1, "end_line": 60})
+
+            out = read_slices(reqs)
+            self.assertNotIn("remaining slices omitted", out)
+            for idx in range(4):
+                self.assertIn(f"mod_{idx}_line_059", out)
+
+            # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "fb_read_slices", "arguments": {"requests": reqs}},
+                },
+                cfg,
+                store=store,
+            )
+            mcp_txt = resp["result"]["content"][0]["text"]
+            self.assertGreater(len(mcp_txt.encode("utf-8")), 12000)
+            self.assertNotIn("output capped at 8,800 B", mcp_txt)
+            self.assertIn("mod_3_line_059", mcp_txt)
+
+    def test_runner_table_output_cap_and_box_drawing_ascii(self) -> None:
+        from unittest.mock import patch
+
+        from frostbyte.condenser import _try_condense_toolchain_output
+        from frostbyte.runner import (
+            _looks_like_tabular_output,
+            _normalize_box_drawing_ascii,
+            run_wrapped_command,
+        )
+
+        # Box-drawing normalization eliminates CP437 Γöé mojibake
+        box_tbl = "┌──────────────┬────────┐\n│ web_assets.bin │ 123456 │\n└──────────────┴────────┘\n"
+        norm = _normalize_box_drawing_ascii(box_tbl)
+        self.assertNotIn("│", norm)
+        self.assertIn("| web_assets.bin | 123456 |", norm)
+        self.assertTrue(norm.isascii())
+
+        # idf.py size-components table (~14 KB) is recognized as tabular and NOT misrouted to cpp_cmake
+        rows = [
+            "Total sizes:",
+            "Used static DRAM: 120000 bytes",
+            "Archive File | DRAM .data | DRAM .bss | IRAM | Flash code | Flash rodata | Total",
+            "warning: idf.py size-components sample note",
+        ]
+        for i in range(140):
+            rows.append(
+                f"libcomponent_{i:03d}_web_assets.a | {100 + i:6d} | {200 + i:6d} | {300 + i:6d} | {4000 + i:7d} | {500 + i:6d} | {5100 + i:7d}"
+            )
+        tbl_text = "\n".join(rows) + "\n"
+        self.assertGreater(len(tbl_text.encode("utf-8")), 12000)
+        self.assertTrue(_looks_like_tabular_output(tbl_text))
+        self.assertIsNone(_try_condense_toolchain_output(rows))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp) / "data", max_bytes=8192)
+            with patch("frostbyte.runner.execute_raw_command", return_value=(0, tbl_text)):
+                rc, out = run_wrapped_command("idf.py size-components", config=cfg, cwd=tmp)
+            self.assertEqual(rc, 0)
+            self.assertIn("libcomponent_000_web_assets.a", out)
+            self.assertIn("libcomponent_139_web_assets.a", out)
+            self.assertNotIn("lines omitted", out)
+
+    def test_post_fix_review_defers_while_build_in_flight(self) -> None:
+        import os
+        import subprocess
+        from unittest.mock import patch
+
+        from frostbyte import collab_blackboard
+        from frostbyte.hook import _looks_like_test_evidence_command, handle_pre_invocation
+        from frostbyte.runner import _TEST_RUNNER_CMD_RE
+
+        self.assertTrue(_looks_like_test_evidence_command("idf.py build"))
+        self.assertIsNotNone(_TEST_RUNNER_CMD_RE.search("idf.py build"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            repo = tp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+            (repo / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            (repo / "main.c").write_text("int main(void) { return 1; }\n", encoding="utf-8")
+
+            cdir = tp / "collab"
+            sid = "sess-idf-inflight"
+            collab_blackboard.update_blackboard(
+                sid,
+                {
+                    "last_route": "tools",
+                    "requires_post_review": True,
+                    "workspace_cwd": str(repo),
+                    "goal_summary": "fix main.c",
+                    "modified_files": ["main.c"],
+                    "baseline_diff_hash": "oldhash",
+                },
+                base_dir=cdir,
+            )
+            # Simulate idf.py build currently running in background (exit_code=None)
+            collab_blackboard.record_test_evidence(
+                sid,
+                command="idf.py build",
+                summary="invoked (exit status unverified)",
+                base_dir=cdir,
+            )
+
+            cfg = Config(data_dir=tp / "data")
+            dispatched: list[dict] = []
+
+            def fake_disp(job: dict, timeout_sec: float = 0.35) -> dict:
+                dispatched.append(job)
+                return {"task_id": f"t-{len(dispatched)}"}
+
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "", "FROSTBYTE_COLLAB_DIR": str(cdir)}),
+                patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
+            ):
+                handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": sid,
+                        "invocationNum": 1,
+                        "workspacePath": str(repo),
+                        "lastUserInput": "fix main.c",
+                    },
+                    config=cfg,
+                )
+            self.assertEqual(dispatched, [], "post_fix_review must defer while idf.py build is in-flight")
+
+            # Once idf.py build completes with exit_code=0, post_fix_review dispatches normally
+            collab_blackboard.record_test_evidence(
+                sid,
+                command="idf.py build",
+                summary="exit_code=0",
+                exit_code=0,
+                base_dir=cdir,
+            )
+            with (
+                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "", "FROSTBYTE_COLLAB_DIR": str(cdir)}),
+                patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
+            ):
+                handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": sid,
+                        "invocationNum": 2,
+                        "workspacePath": str(repo),
+                        "lastUserInput": "fix main.c",
+                    },
+                    config=cfg,
+                )
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0]["purpose"], "post_fix_review")
 
 
 if __name__ == "__main__":

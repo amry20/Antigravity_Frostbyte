@@ -147,14 +147,15 @@ from frostbyte.state_store import (
 
 
 
-# Empirical cache-survival TTL table (seconds) derived from 12,002 clean
-# same-session same-model pairs in usage.jsonl (2026-12-21):
-#   - gemini-4-helium (n=885): 0-180s survived 870/870 (100.0%), 180-600s 0/11 (0.0%).
+# Empirical cache-survival TTL table (seconds) derived from clean
+# same-session same-model pairs in usage.jsonl (2026-12-21..2026-12-23):
+#   - gemini-4-helium: <=88s survived 11/11 (100.0%), >=105s 0/9 (0.0%, all upstream_eviction
+#     with conn_changed=True, e.g. 2026-12-23T01:54:04Z idle=141.8s pt=146504 -> ct=0).
 #   - gemini-4-hydrogen (n=11,081): 180-300s 81%, 300-600s 62%, 600-1800s 87%, >1800s 13%.
 #   - unknown models: conservative 1800s default so we never prune a live server cache.
 # Can be refreshed via <mitm_dir>/model_cache_ttl.json without code changes.
 DEFAULT_MODEL_CACHE_TTL_SEC: dict[str, float] = {
-    "helium": 180.0,
+    "helium": 105.0,
     "hydrogen": 1800.0,
 }
 DEFAULT_UNKNOWN_MODEL_CACHE_TTL_SEC = 1800.0

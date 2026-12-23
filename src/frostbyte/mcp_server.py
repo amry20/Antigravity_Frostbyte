@@ -104,7 +104,7 @@ _TOOLS = [
     },
     {
         "name": "fb_read_slices",
-        "description": "Read multiple line ranges, symbols, file outlines, or ContextStore source_id slices in one call (<= 8.8 KB cap).",
+        "description": "Read multiple line ranges, symbols, file outlines, or ContextStore source_id slices in one call (default 24 KB, max 32 KB cap).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -125,7 +125,7 @@ _TOOLS = [
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Max response bytes (default 8000)"},
+                "max_bytes": {"type": "integer", "description": "Max response bytes (default 24000, max 32768)"},
             },
             "required": ["requests"],
         },
@@ -188,7 +188,7 @@ _TOOLS = [
                 "cwd": {"type": "string", "description": "Optional working directory"},
                 "context_lines": {"type": "integer", "default": 8},
                 "timeout_ms": {"type": "integer", "default": 60000},
-                "max_bytes": {"type": "integer", "default": 8400},
+                "max_bytes": {"type": "integer", "default": 12000},
             },
             "required": ["command"],
         },
@@ -206,7 +206,7 @@ _TOOLS = [
                 "symbols": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit symbols instead of git diff"},
                 "include_tests": {"type": "boolean", "default": True},
                 "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 3, "description": "Transitive caller hop depth (1=direct, 2=callers-of-callers, max 3)"},
-                "max_bytes": {"type": "integer", "default": 8400},
+                "max_bytes": {"type": "integer", "default": 12000},
             },
         },
     },
@@ -222,7 +222,7 @@ _TOOLS = [
             "properties": {
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
                 "include_vendored": {"type": "boolean", "default": False, "description": "Include vendored/third-party subdirectories in drift scan"},
-                "max_bytes": {"type": "integer", "default": 8000},
+                "max_bytes": {"type": "integer", "default": 12000},
             },
         },
     },
@@ -385,8 +385,8 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 raise ValueError(f"queries[{idx}] for {tool_name} must be a string or object. {item_hint}")
 
 
-def _tool_text(text: str) -> dict[str, Any]:
-    return {"content": [{"type": "text", "text": cap_utf8_bytes(text, max_bytes=8800)}]}
+def _tool_text(text: str, *, max_bytes: int = 8800) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": cap_utf8_bytes(text, max_bytes=max_bytes)}]}
 
 
 def _opt_int(args: dict[str, Any], key: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -589,13 +589,14 @@ def handle_mcp_request(
                     isinstance(r, dict) and r.get("source_id") is not None
                     for r in (raw_reqs or [])
                 )
+                req_max_bytes = _opt_int(args, "max_bytes", 24000, minimum=256, maximum=32768)
                 text = read_slices(
                     list(raw_reqs or []),
-                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=256, maximum=8800),
+                    max_bytes=req_max_bytes,
                     context_store=_get_store() if needs_store else None,
                     index_dir=cfg.data_dir / "symbol_index",
                 )
-                result = _tool_text(text)
+                result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_apply_edits":
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):
@@ -622,68 +623,74 @@ def handle_mcp_request(
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
-                default_search_bytes = 8800 if ctx_lines > 0 else 8000
+                default_search_bytes = 16000 if ctx_lines > 0 else 12000
+                req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 text = batch_search(
                     list(raw_qs or []),
                     max_results_per_query=_opt_int(args, "max_results_per_query", 20, minimum=1, maximum=100),
                     context_lines=ctx_lines,
                     strict_context=bool(args.get("strict_context", False)),
-                    max_bytes=_opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=8800),
+                    max_bytes=req_max_bytes,
                 )
-                result = _tool_text(text)
+                result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_diagnose":
+                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
                 text = diagnose_command(
                     str(args["command"]),
                     cwd=str(args["cwd"]) if args.get("cwd") else None,
                     context_lines=_opt_int(args, "context_lines", 8, minimum=1, maximum=20),
                     timeout_ms=_opt_int(args, "timeout_ms", 60_000, minimum=1000, maximum=300_000),
-                    max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
+                    max_bytes=req_max_bytes,
                     store=_get_store(),
                 )
-                result = _tool_text(text)
+                result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
+                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
                 text = analyze_impact(
                     root=str(args.get("root") or "."),
                     symbols=[str(s) for s in raw_syms] if isinstance(raw_syms, list) else None,
                     include_tests=bool(args.get("include_tests", True)),
                     depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
-                    max_bytes=_opt_int(args, "max_bytes", 8400, minimum=512, maximum=8800),
+                    max_bytes=req_max_bytes,
                     index_dir=cfg.symbol_index_dir,
                 )
-                result = _tool_text(text)
+                result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_doc_drift":
+                req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
                 rep = detect_doc_drift(
                     root=str(args.get("root") or "."),
                     include_vendored=bool(args.get("include_vendored", False)),
-                    max_bytes=_opt_int(args, "max_bytes", 8000, minimum=512, maximum=8800),
+                    max_bytes=req_max_bytes,
                 )
-                result = _tool_text(str(rep["rendered"]))
+                result = _tool_text(str(rep["rendered"]), max_bytes=req_max_bytes)
             elif name == "fb_refs":
                 root_p = Path(str(args.get("root") or ".")).resolve()
+                req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
                 _, ref_out, _, _, _ = find_references(
                     str(args["symbol"]),
                     root_p,
                     limit=_opt_int(args, "limit", 20, minimum=1, maximum=100),
-                    max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
+                    max_bytes=req_max_bytes,
                     index_dir=cfg.symbol_index_dir,
                     code_only=bool(args.get("code_only", False)),
                     truncation_hint="use fb_refs(symbol=..., limit=..., code_only=true) for full list",
                 )
-                result = _tool_text(ref_out)
+                result = _tool_text(ref_out, max_bytes=req_max_bytes)
             elif name == "fb_map":
                 root_p = Path(str(args.get("root") or ".")).resolve()
                 map_p = default_map_path(cfg.data_dir / "repo_maps", root_p)
+                req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
                 _, map_out, _, _, _ = build_repo_map(
                     root_p,
                     map_path=map_p,
                     index_dir=cfg.symbol_index_dir,
                     query=str(args["query"]) if args.get("query") else None,
                     limit=_opt_int(args, "limit", 40, minimum=1, maximum=120),
-                    max_bytes=_opt_int(args, "max_bytes", 4096, minimum=512, maximum=8800),
+                    max_bytes=req_max_bytes,
                     hint_style="mcp",
                 )
-                result = _tool_text(map_out)
+                result = _tool_text(map_out, max_bytes=req_max_bytes)
             else:
                 return {
                     "jsonrpc": "2.0",

@@ -41,7 +41,18 @@ from .quota_tracker import (
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 CACHE_TTL_IDLE_SECONDS = 240.0
+_MODEL_DASHBOARD_TTL_SECONDS: dict[str, float] = {
+    "helium": 105.0,
+}
 _SERVER_STARTED_AT = time.time()
+
+
+def _effective_dashboard_ttl_seconds(model: str) -> float:
+    m = str(model or "").strip().lower()
+    for key, ttl in _MODEL_DASHBOARD_TTL_SECONDS.items():
+        if key in m:
+            return ttl
+    return CACHE_TTL_IDLE_SECONDS
 
 
 def _parse_iso_ts(raw_ts: Any) -> float | None:
@@ -628,11 +639,12 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
             and ct < int(effective_prev_cached * 0.7)
         )
         drop_reason = str(ev.get("cache_drop_reason") or "").strip()
+        model_ttl_sec = _effective_dashboard_ttl_seconds(ev_model)
         ttl_expired = (
             raw_cache_drop
             and drop_reason in ("", "upstream_eviction")
             and idle_sec is not None
-            and idle_sec >= CACHE_TTL_IDLE_SECONDS
+            and idle_sec >= model_ttl_sec
         )
         cache_drop = raw_cache_drop and (not ttl_expired)
         high_thoughts = th > max(300, cand * 2)

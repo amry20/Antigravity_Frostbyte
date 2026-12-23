@@ -28,6 +28,94 @@ _DIFF_CMD_RE = re.compile(
     r"^\s*git\s+(?:diff|show|log\s+(?:-\S+\s+)*(?:-p|--patch|--stat)|whatchanged)\b",
     re.IGNORECASE,
 )
+_TABLE_REPORT_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:"
+    r"idf\.py\s+size(?:-(?:components|files))?\b"
+    r"|esptool(?:\.py)?\b"
+    r"|(?:arm-none-eabi|xtensa-\S+|riscv\d+-\S+)-(?:size|objdump|readelf|nm)\b"
+    r"|(?:size|objdump|readelf|nm|df|du)\b"
+    r"|(?:Get-Item|gi|Measure-Object|Format-Table|ft)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_BOX_DRAWING_TABLE = str.maketrans(
+    {
+        "\u2500": "-",  # ─
+        "\u2501": "-",  # ━
+        "\u2550": "=",  # ═
+        "\u2504": "-",  # ┄
+        "\u2505": "-",  # ┅
+        "\u2508": "-",  # ┈
+        "\u2509": "-",  # ┉
+        "\u2502": "|",  # │
+        "\u2503": "|",  # ┃
+        "\u2551": "|",  # ║
+        "\u2506": "|",  # ┆
+        "\u2507": "|",  # ┇
+        "\u250a": "|",  # ┊
+        "\u250b": "|",  # ┋
+        "\u250c": "+",  # ┌
+        "\u2510": "+",  # ┐
+        "\u2514": "+",  # └
+        "\u2518": "+",  # ┘
+        "\u251c": "+",  # ├
+        "\u2524": "+",  # ┤
+        "\u252c": "+",  # ┬
+        "\u2534": "+",  # ┴
+        "\u253c": "+",  # ┼
+        "\u2554": "+",  # ╔
+        "\u2557": "+",  # ╗
+        "\u255a": "+",  # ╚
+        "\u255d": "+",  # ╝
+        "\u2560": "+",  # ╠
+        "\u2563": "+",  # ╣
+        "\u2566": "+",  # ╦
+        "\u2569": "+",  # ╩
+        "\u256c": "+",  # ╬
+        "\u255e": "+",  # ╞
+        "\u2561": "+",  # ╡
+        "\u2564": "+",  # ╤
+        "\u2567": "+",  # ╧
+        "\u256a": "+",  # ╪
+        "\u255f": "+",  # ╟
+        "\u2562": "+",  # ╢
+        "\u2565": "+",  # ╥
+        "\u2568": "+",  # ╨
+        "\u256b": "+",  # ╫
+        "\u256d": "+",  # ╭
+        "\u256e": "+",  # ╮
+        "\u256f": "+",  # ╯
+        "\u2570": "+",  # ╰
+    }
+)
+_BOX_DRAWING_RE = re.compile(r"[\u2500-\u257f]")
+_TABULAR_HEADER_RE = re.compile(
+    r"(?:Total sizes:|Used static DRAM|Per-archive contributions|Archive File\s+\||Component Name\s+\|)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_box_drawing_ascii(text: str) -> str:
+    """Translate Unicode box-drawing chars to ASCII so Windows CP437 shells never emit mojibake (e.g. Γöé)."""
+    if not text or not _BOX_DRAWING_RE.search(text):
+        return text
+    return text.translate(_BOX_DRAWING_TABLE)
+
+
+def _looks_like_tabular_output(text: str) -> bool:
+    """Detect structured CLI tables (e.g. idf.py size-components, Format-Table) that need a larger cap."""
+    if not text:
+        return False
+    if _TABULAR_HEADER_RE.search(text[:2000]):
+        return True
+    pipe_rows = 0
+    for ln in text.splitlines()[:80]:
+        if ln.count("|") >= 2:
+            pipe_rows += 1
+            if pipe_rows >= 5:
+                return True
+    return False
 
 
 def encode_command_b64(cmd: str) -> str:
@@ -51,6 +139,11 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
             "$global:LASTEXITCODE = 0\n"
             "$global:__fb_ok = $true\n"
             "$ProgressPreference = 'SilentlyContinue'\n"
+            "$FormatEnumerationLimit = -1\n"
+            "$env:PYTHONUTF8 = '1'\n"
+            "$env:PYTHONIOENCODING = 'utf-8'\n"
+            "if (-not $env:COLUMNS) { $env:COLUMNS = '200' }\n"
+            "try { $raw = $Host.UI.RawUI; if ($raw -and $raw.BufferSize.Width -lt 200) { $b = $raw.BufferSize; $b.Width = 200; $raw.BufferSize = $b } } catch {}\n"
             "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
             "& {\n"
             f"{cmd}\n"
@@ -69,7 +162,9 @@ def _build_shell_argv(cmd: str, shell_mode: str = "auto") -> list[str]:
 
 
 _TEST_RUNNER_CMD_RE = re.compile(
-    r"\b(?:pytest|py\.test|unittest|npm\s+test|pnpm\s+test|yarn\s+test|vitest|jest|cargo\s+test|go\s+test|ctest)\b",
+    r"\b(?:pytest|py\.test|unittest|npm\s+test|npm\s+run\s+build|pnpm\s+test|yarn\s+test|vitest|jest|"
+    r"cargo\s+(?:test|build|check)|go\s+test|ctest|dotnet\s+(?:test|build)|"
+    r"idf\.py\s+(?:build|flash|app|bootloader)|cmake\s+--build|pio\s+run|ninja|tsc|mypy|ruff\s+check)\b",
     re.IGNORECASE,
 )
 
@@ -175,13 +270,15 @@ def execute_raw_command(
             timeout=timeout,
         )
         out = proc.stdout or ""
-        if os.name == "nt" and (
-            "#< CLIXML" in out
-            or "#<CLIXML" in out
-            or 'xmlns="http://schemas.microsoft.com/powershell/' in out
-            or '<Objs Version="' in out
-        ):
-            out = strip_clixml(out)
+        if os.name == "nt":
+            if (
+                "#< CLIXML" in out
+                or "#<CLIXML" in out
+                or 'xmlns="http://schemas.microsoft.com/powershell/' in out
+                or '<Objs Version="' in out
+            ):
+                out = strip_clixml(out)
+            out = _normalize_box_drawing_ascii(out)
         return proc.returncode, out
     except subprocess.TimeoutExpired as exc:
         if isinstance(exc.stdout, bytes):
@@ -277,9 +374,11 @@ def run_wrapped_command(
     is_precision_cmd = bool(
         _LISTING_CMD_RE.match(cmd)
         or _DIFF_CMD_RE.match(cmd)
+        or _TABLE_REPORT_CMD_RE.search(cmd)
+        or _looks_like_tabular_output(raw_output)
     )
     effective_max_bytes = (
-        max(config.max_bytes, 16384)
+        max(config.max_bytes, 24576)
         if (is_precision_cmd and config.max_bytes >= 8192)
         else config.max_bytes
     )
