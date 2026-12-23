@@ -642,7 +642,10 @@ def _collect_usage_agg(usage_path: Path) -> dict[str, Any]:
         model_ttl_sec = _effective_dashboard_ttl_seconds(ev_model)
         ttl_expired = (
             raw_cache_drop
-            and drop_reason in ("", "upstream_eviction")
+            and (
+                drop_reason in ("", "upstream_eviction")
+                or drop_reason.endswith("_expiry_compact")
+            )
             and idle_sec is not None
             and idle_sec >= model_ttl_sec
         )

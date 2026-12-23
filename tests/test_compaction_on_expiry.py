@@ -345,3 +345,139 @@ def test_helium_default_ttl_is_105s(tmp_path: Path) -> None:
     ttl, src = pipe._resolve_model_cache_ttl_sec("gemini-4-helium")
     assert ttl == 105.0
     assert "helium" in src
+
+
+def test_helium_idle_expiry_compact_not_flagged_as_msg_changed(tmp_path: Path) -> None:
+    """Idle >=105s on helium triggers expiry compaction and must NOT log msg[N]_changed."""
+    pipe = MitmPipeline(tmp_path / "mitm")
+    pipe.compaction_on_expiry_enabled = True
+    pipe.compaction_on_expiry_min_chars = 1000
+    pipe.compaction_on_expiry_keep_tail_msgs = 4
+    pipe.rewriter.presend_condense_min_chars = 0
+    pipe.rewriter.min_messages = 10_000
+    pipe.rewriter.min_chars = 10_000_000
+
+    contents = _build_realistic_session(num_old_tool_turns=5, tool_output_chars=7_000)
+    raw_body = {"model": "gemini-4-helium", "request": {"contents": copy.deepcopy(contents)}}
+    raw_text = json.dumps(raw_body, ensure_ascii=False, separators=(",", ":"))
+
+    # Turn 1 (warm): establish baseline cached_tokens in session_cache_tracks
+    out1 = asyncio.run(
+        pipe.process_request(
+            host="cloudcode-pa.googleapis.com",
+            path="/v1internal:generateContent",
+            method="POST",
+            headers={"content-type": "application/json"},
+            raw_text=raw_text,
+        )
+    )
+    resp1 = json.dumps(
+        {"response": {"usageMetadata": {"promptTokenCount": 31_040, "cachedContentTokenCount": 28_676, "candidatesTokenCount": 500}}}
+    )
+    pipe.process_response(
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:generateContent",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=resp1.encode("utf-8"),
+        metadata=out1.metadata,
+    )
+
+    # Simulate 110.2s idle (>= 105s helium TTL, < 300s default idle_compact_ttl_sec)
+    _seed_session_idle(pipe, raw_text, idle_sec=110.2)
+
+    out2 = asyncio.run(
+        pipe.process_request(
+            host="cloudcode-pa.googleapis.com",
+            path="/v1internal:generateContent",
+            method="POST",
+            headers={"content-type": "application/json"},
+            raw_text=raw_text,
+        )
+    )
+    assert out2.metadata["frostbyte_req"]["expiry_compacted"] is True
+    assert out2.metadata["frostbyte_req"]["expiry_stub_indices"]
+
+    resp2 = json.dumps(
+        {"response": {"usageMetadata": {"promptTokenCount": 26_909, "cachedContentTokenCount": 0, "candidatesTokenCount": 110}}}
+    )
+    pipe.process_response(
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:generateContent",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=resp2.encode("utf-8"),
+        metadata=out2.metadata,
+    )
+    usage_lines = [json.loads(l) for l in (tmp_path / "mitm" / "usage.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert usage_lines[0]["cached_tokens"] == 28_676
+    assert usage_lines[-1]["cache_drop_reason"] is None
+
+
+def test_expiry_compact_within_ttl_classified_as_expiry_compact_not_changed(tmp_path: Path) -> None:
+    """When expiry_stub_indices mutates a message within TTL, classifier labels msg[idx]_expiry_compact."""
+    pipe = MitmPipeline(tmp_path / "mitm")
+    pipe.compaction_on_expiry_enabled = True
+    pipe.compaction_on_expiry_min_chars = 1000
+    pipe.compaction_on_expiry_keep_tail_msgs = 4
+    pipe.rewriter.presend_condense_min_chars = 0
+    pipe.rewriter.min_messages = 10_000
+    pipe.rewriter.min_chars = 10_000_000
+
+    contents = _build_realistic_session(num_old_tool_turns=5, tool_output_chars=7_000)
+    raw_body = {"model": "gemini-4-helium", "request": {"contents": copy.deepcopy(contents)}}
+    raw_text = json.dumps(raw_body, ensure_ascii=False, separators=(",", ":"))
+
+    out1 = asyncio.run(
+        pipe.process_request(
+            host="cloudcode-pa.googleapis.com",
+            path="/v1internal:generateContent",
+            method="POST",
+            headers={"content-type": "application/json"},
+            raw_text=raw_text,
+        )
+    )
+    resp1 = json.dumps(
+        {"response": {"usageMetadata": {"promptTokenCount": 31_040, "cachedContentTokenCount": 28_676, "candidatesTokenCount": 500}}}
+    )
+    pipe.process_response(
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:generateContent",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=resp1.encode("utf-8"),
+        metadata=out1.metadata,
+    )
+
+    # Trigger expiry compaction via idle, then force idle_seconds < TTL in req_meta to simulate reactive within-TTL compaction
+    _seed_session_idle(pipe, raw_text, idle_sec=110.2)
+    out2 = asyncio.run(
+        pipe.process_request(
+            host="cloudcode-pa.googleapis.com",
+            path="/v1internal:generateContent",
+            method="POST",
+            headers={"content-type": "application/json"},
+            raw_text=raw_text,
+        )
+    )
+    out2.metadata["frostbyte_req"]["idle_seconds"] = 30.0
+    first_stub_idx = out2.metadata["frostbyte_req"]["expiry_stub_indices"][0]
+
+    resp2 = json.dumps(
+        {"response": {"usageMetadata": {"promptTokenCount": 26_909, "cachedContentTokenCount": 0, "candidatesTokenCount": 110}}}
+    )
+    pipe.process_response(
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:generateContent",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=resp2.encode("utf-8"),
+        metadata=out2.metadata,
+    )
+    usage_lines = [json.loads(l) for l in (tmp_path / "mitm" / "usage.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert usage_lines[0]["cached_tokens"] == 28_676
+    assert usage_lines[-1]["cache_drop_reason"] == f"msg[{first_stub_idx}]_expiry_compact"

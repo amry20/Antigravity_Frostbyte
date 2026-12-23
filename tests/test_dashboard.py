@@ -648,6 +648,22 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(out_u["cache_drops"], 0)
             self.assertEqual(out_u["upstream_cache_drops"], 0)
 
+    def test_helium_idle_expiry_compact_classified_as_ttl_expired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg = Config(data_dir=tmp / "data")
+            mitm_dir = tmp / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"ts": "2026-12-23T09:29:04Z", "model": "gemini-4-helium", "session_id": "s-exp", "prompt_tokens": 31_040, "cached_tokens": 28_676},
+                {"ts": "2026-12-23T09:31:02Z", "model": "gemini-4-helium", "session_id": "s-exp", "prompt_tokens": 26_909, "cached_tokens": 0, "cache_drop_reason": "msg[5]_expiry_compact"},
+            ]
+            (mitm_dir / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            metrics = collect_metrics(cfg, mitm_dir=mitm_dir, mitm_port=59999)
+            out_u = metrics["mitm"]["output_usage"]
+            self.assertEqual(out_u["ttl_expired_turns"], 1)
+            self.assertEqual(out_u["cache_drops"], 0)
+
     def test_dashboard_html_renders_ttl_expired_pill(self) -> None:
         from frostbyte.dashboard import render_dashboard_html
 

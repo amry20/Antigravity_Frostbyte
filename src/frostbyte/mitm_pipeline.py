@@ -4376,7 +4376,9 @@ class MitmPipeline:
             tracks = self._session_cache_tracks.setdefault(skey, OrderedDict())
             prev_snap = tracks.get(lane_root)
             idle_sec = req_meta.get("idle_seconds")
-            cache_ttl_sec = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
+            _base_cache_ttl = float(self.idle_compact_ttl_sec) if float(self.idle_compact_ttl_sec or 0) > 0 else 300.0
+            _model_ttl_sec, _ = self._resolve_model_cache_ttl_sec(req_meta.get("model"))
+            cache_ttl_sec = min(_base_cache_ttl, float(_model_ttl_sec))
             lane_rewritten = bool(
                 req_meta.get("prefix_advanced")
                 or req_meta.get("prefix_fresh")
@@ -4561,7 +4563,11 @@ class MitmPipeline:
                         _restart_idxs = set(req_meta.get("restart_prune_stub_indices") or []) | set(
                             req_meta.get("restart_prune_model_summary_indices") or []
                         )
-                        _expiry_idxs = set(req_meta.get("expiry_prune_stub_indices") or [])
+                        _expiry_idxs = set(
+                            req_meta.get("expiry_prune_stub_indices")
+                            or req_meta.get("expiry_stub_indices")
+                            or []
+                        )
                         _prev_th = list(prev_snap.get("msg_thought_hashes") or [])
                         _curr_th = list(req_meta.get("msg_thought_hashes") or [])
 
