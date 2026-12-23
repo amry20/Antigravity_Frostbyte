@@ -1221,7 +1221,14 @@ def guard_native_checkpoint_request(
     is_25 = "2.5" in final_model or "2-5" in final_model
     if isinstance(wrapper, dict):
         gc = wrapper.get("generationConfig")
-        if is_25 or mode == "off":
+        if is_25:
+            # Gemini 2.5 rejects thinkingLevel with HTTP 400, and popping thinkingConfig
+            # re-enables dynamic thinking (-1). Force thinkingBudget=0 instead.
+            if isinstance(gc, dict) and ("thinkingConfig" in gc or mode == "off"):
+                gc_dict = dict(gc)
+                gc_dict["thinkingConfig"] = {"thinkingBudget": 0}
+                wrapper["generationConfig"] = gc_dict
+        elif mode == "off":
             if isinstance(gc, dict) and "thinkingConfig" in gc:
                 gc_dict = dict(gc)
                 gc_dict.pop("thinkingConfig", None)
@@ -1446,6 +1453,14 @@ def slim_checkpoint_contents(
                             new_parts.append({"text": _trim_model_text_preserving_sections(p["text"], 3600)})
                         else:
                             new_parts.append({"text": _trim_text_head_tail(p["text"], 2000)})
+                        continue
+                    if isinstance(p.get("inlineData"), dict):
+                        mime = str(p["inlineData"].get("mimeType") or p["inlineData"].get("mime_type") or "binary")
+                        new_parts.append({"text": f"[attachment omitted: {mime}]"})
+                        continue
+                    clean_old = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}
+                    if clean_old:
+                        new_parts.append(clean_old)
                         continue
                 else:
                     clean_p = {k: v for k, v in p.items() if k not in {"thoughtSignature", "thought_signature"}}

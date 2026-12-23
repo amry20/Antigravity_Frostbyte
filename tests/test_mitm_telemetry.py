@@ -693,6 +693,22 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             },
         )
 
+        # Gemini 2.5 with thinkingLevel -> forced to thinkingBudget=0 (not popped to dynamic -1)
+        body_25 = {"model": "gemini-3-pro"}
+        wrapper_25 = {
+            "model": "gemini-3-pro",
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+        }
+        res_25 = guard_native_checkpoint_request(
+            body_25,
+            wrapper_25,
+            checkpoint_contents,
+            target_model="MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+            thinking_mode="off",
+        )
+        self.assertTrue(res_25["is_checkpoint"])
+        self.assertEqual(wrapper_25["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+
         # Non-checkpoint request -> untouched
         body_norm = {"model": "claude-opus-4-6-thinking"}
         res_norm = guard_native_checkpoint_request(

@@ -723,6 +723,162 @@ class TestFrostShield(unittest.TestCase):
             t3_msg0 = json.loads(t3_res.rewritten_text)["request"]["contents"][0]["parts"][0]["text"]
             self.assertEqual(t1_msg0, t3_msg0)
 
+    def test_slim_checkpoint_preserves_old_non_text_parts(self) -> None:
+        from frostbyte.generation_shaper import slim_checkpoint_contents
+
+        contents: list[dict] = [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "Inspect this diagram and PDF"},
+                    {"inlineData": {"mimeType": "image/png", "data": "A" * 40_000}},
+                    {
+                        "fileData": {"mimeType": "application/pdf", "fileUri": "gs://bucket/spec.pdf"},
+                        "thoughtSignature": "sig-old",
+                    },
+                ],
+            },
+            {"role": "model", "parts": [{"text": "Noted. " + ("x" * 6_000)}]},
+        ]
+        for idx in range(18):
+            contents.append({"role": "user", "parts": [{"text": f"Turn {idx} " + ("u" * 1_500)}]})
+            contents.append({"role": "model", "parts": [{"text": f"Reply {idx} " + ("m" * 1_500)}]})
+        contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "You have been working on the task described above.\n"
+                            "Write a continuation summary.\n"
+                            "Wrap your response in <summary></summary> tags."
+                        )
+                    }
+                ],
+            }
+        )
+        res = slim_checkpoint_contents(
+            contents,
+            preslim_enabled=True,
+            keep_tail_msgs=6,
+            min_chars=20_000,
+        )
+        self.assertTrue(res["slimmed"])
+        first_parts = res["contents"][0]["parts"]
+        self.assertTrue(any(p.get("text") == "[attachment omitted: image/png]" for p in first_parts))
+        file_parts = [p for p in first_parts if isinstance(p.get("fileData"), dict)]
+        self.assertEqual(len(file_parts), 1)
+        self.assertEqual(file_parts[0]["fileData"]["fileUri"], "gs://bucket/spec.pdf")
+        self.assertNotIn("thoughtSignature", file_parts[0])
+
+    def test_native_compact_epoch_memory_blocks_cross_workspace_leak_and_defers_epoch(self) -> None:
+        import asyncio
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp) / "mitm"
+            epoch_file = Path(tmp) / "cache" / "read_sessions" / "_compact_epoch.json"
+            pipe = MitmPipeline(mitm_dir=mitm_dir)
+            pipe.auto_compact = False
+            pipe.frostshield_enabled = True
+            sys_a = {"parts": [{"text": "Command Working Directory: d:/repo-alpha\nYou are an engineer."}]}
+            sys_b = {"parts": [{"text": "Command Working Directory: d:/repo-beta\nYou are an engineer."}]}
+            pre_contents = [
+                {
+                    "role": "user",
+                    "parts": [{"text": "Jangan sentuh secrets.json. Perbaiki parser alpha."}],
+                },
+                {
+                    "role": "model",
+                    "parts": [{"text": "Keputusan: gunakan parser alpha di src/alpha.py."}],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "You have been working on the task described above.\n"
+                                "Write a continuation summary.\n"
+                                "Wrap your response in <summary></summary> tags."
+                            )
+                        }
+                    ],
+                },
+            ]
+            cp_raw = json.dumps(
+                {
+                    "model": "gemini-3.5-flash-lite",
+                    "request": {"systemInstruction": sys_a, "contents": pre_contents},
+                }
+            )
+            cp_outcome = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=cp_raw,
+                )
+            )
+            # Epoch must NOT be recorded before upstream responds 200
+            self.assertFalse(epoch_file.exists())
+
+            # HTTP 500 -> still must NOT record compaction epoch
+            pipe.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent",
+                status_code=500,
+                raw_content=b"{}",
+                metadata=cp_outcome.metadata,
+            )
+            self.assertFalse(epoch_file.exists())
+
+            # HTTP 200 -> records compaction epoch
+            pipe.process_response(
+                host="daily-cloudcode-pa.googleapis.com",
+                path="/v1internal:streamGenerateContent",
+                status_code=200,
+                raw_content=b"{}",
+                metadata=cp_outcome.metadata,
+            )
+            self.assertTrue(epoch_file.exists())
+
+            # Post-compact Turn 1 in DIFFERENT workspace (repo-beta) must NOT receive repo-alpha's memory
+            summary_msg0 = {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "# Resuming from a compaction\n"
+                            "This summary was generated at 2026-12-23T11:25:00+07:00.\n"
+                            "Working on repo-beta."
+                        )
+                    }
+                ],
+            }
+            beta_raw = json.dumps(
+                {
+                    "model": "gemini-4-neon-medium",
+                    "request": {
+                        "systemInstruction": sys_b,
+                        "contents": [
+                            summary_msg0,
+                            {"role": "model", "parts": [{"text": "Ready."}]},
+                            {"role": "user", "parts": [{"text": "Lanjutkan beta"}]},
+                        ],
+                    },
+                }
+            )
+            beta_res = asyncio.run(
+                pipe.process_request(
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:streamGenerateContent",
+                    raw_text=beta_raw,
+                )
+            )
+            beta_out = json.loads(beta_res.rewritten_text) if beta_res.rewritten_text else json.loads(beta_raw)
+            beta_msg0 = beta_out["request"]["contents"][0]["parts"][0]["text"]
+            self.assertNotIn("[FROSTBYTE_EPOCH_MEMORY", beta_msg0)
+            self.assertNotIn("src/alpha.py", beta_msg0)
+
 
 if __name__ == "__main__":
     unittest.main()

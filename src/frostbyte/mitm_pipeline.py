@@ -313,7 +313,7 @@ class MitmPipeline:
         # so post-compact prefix stays cacheable across turns and restarts.
         self._native_cp_pins_path = d / "native_cp_pins.json"
         self._native_cp_pins: dict[str, str] = self._load_native_cp_pins()
-        self._last_native_cp_mem_key: tuple[str, float] | None = None
+        self._last_native_cp_mem_key: tuple[str, float, str] | None = None
         # Optional per-model empirical TTL override table (model_cache_ttl.json).
         self._model_ttl_path = d / "model_cache_ttl.json"
         self._model_ttl_overrides: dict[str, float] = self._load_model_cache_ttls()
@@ -550,6 +550,7 @@ class MitmPipeline:
         *,
         fb_sid: str,
         truth_key: str,
+        request_cwd: str = "",
         method: str,
         host: str,
         path: str,
@@ -582,7 +583,8 @@ class MitmPipeline:
             rec: dict[str, Any] | None = None
             for k in keys:
                 rec = store.update_epoch_memory(k, extracted)
-            self._last_native_cp_mem_key = (keys[0], time.time())
+            cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+            self._last_native_cp_mem_key = (keys[0], time.time(), cwd_norm)
             if rec is not None:
                 preview = render_epoch_memory_block(
                     rec["memory"],
@@ -605,6 +607,7 @@ class MitmPipeline:
         *,
         fb_sid: str,
         truth_key: str,
+        request_cwd: str = "",
         method: str,
         host: str,
         path: str,
@@ -649,10 +652,18 @@ class MitmPipeline:
                 tk = f"native_cp:{truth_key}"
                 if tk not in candidates:
                     candidates.append(tk)
+            fallback_key = ""
             if self._last_native_cp_mem_key is not None:
-                lk, lts = self._last_native_cp_mem_key
-                if (time.time() - lts) <= 300.0 and lk not in candidates:
+                if len(self._last_native_cp_mem_key) >= 3:
+                    lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], self._last_native_cp_mem_key[2]
+                else:
+                    lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], ""
+                cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+                cwd_compatible = not (lcwd and cur_cwd and lcwd != cur_cwd)
+                sid_compatible = (not fb_sid) or (lk == f"native_cp:{fb_sid}")
+                if cwd_compatible and sid_compatible and (time.time() - lts) <= 300.0 and lk not in candidates:
                     candidates.append(lk)
+                    fallback_key = lk
 
             rec: dict[str, Any] | None = None
             matched_key = ""
@@ -691,6 +702,8 @@ class MitmPipeline:
 
             self._native_cp_pins[pin_id] = block
             self._save_native_cp_pins()
+            if fallback_key and matched_key == fallback_key:
+                self._last_native_cp_mem_key = None
             target_part["text"] = f"{orig_text.rstrip()}\n\n{block}"
             self._debug_req(
                 method,
@@ -2887,12 +2900,13 @@ class MitmPipeline:
         truth_key = session_id or (":".join(session_key) if session_key else "default")
         if is_checkpoint:
             rewritten_applied = False
-            record_compaction_epoch(self._mitm_dir.parent / "cache")
             if self.frostshield_enabled:
+                cp_request_cwd = extract_request_workspace_cwd(wrapper, contents)
                 self._capture_native_checkpoint_epoch_memory(
                     contents,
                     fb_sid=fb_sid,
                     truth_key=truth_key,
+                    request_cwd=cp_request_cwd,
                     method=method,
                     host=host,
                     path=path,
@@ -3101,6 +3115,7 @@ class MitmPipeline:
                     contents,
                     fb_sid=fb_sid,
                     truth_key=truth_key,
+                    request_cwd=raw_request_cwd,
                     method=method,
                     host=host,
                     path=path,
@@ -4258,6 +4273,8 @@ class MitmPipeline:
                         is_prewarm=bool(req_meta.get("is_prewarm")),
                     )
         if status_code == 200:
+            if req_meta.get("is_checkpoint"):
+                record_compaction_epoch(self._mitm_dir.parent / "cache")
             if req_meta["budget_shaped"]:
                 if req_meta.get("is_helper") or req_meta.get("is_checkpoint"):
                     self._helper_shaping_succeeded_count += 1
