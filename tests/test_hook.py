@@ -367,7 +367,7 @@ class TestHookContract(unittest.TestCase):
                 guard_read_max_bytes=4096,
             )
             # Few lines (100 <= 200) and 4096 < size <= 8192 bytes (~7 KB):
-            # with auto_slice_read=True (default), auto-slices transparently to avoid a wasted retry turn;
+            # with auto_slice_read=True (default), entire file fits in slice_cap (8192) -> allow cleanly without no-op overwrite;
             # with auto_slice_read=False, unbounded read is denied.
             wide_md = Path(tmp) / "wide.md"
             wide_md.write_text("\n".join(f"line {i}: " + ("a" * 65) for i in range(100)), encoding="utf-8")
@@ -376,8 +376,18 @@ class TestHookContract(unittest.TestCase):
                 config=cfg,
             )
             self.assertEqual(res_wide_auto["decision"], "allow")
-            self.assertEqual(res_wide_auto["overwrite"]["StartLine"], 1)
-            self.assertLessEqual(res_wide_auto["overwrite"]["EndLine"], 200)
+            self.assertNotIn("overwrite", res_wide_auto)
+
+            # File larger than slice_cap (8192 B) -> actually truncated with overwrite
+            very_wide_md = Path(tmp) / "very_wide.md"
+            very_wide_md.write_text("\n".join(f"line {i}: " + ("a" * 110) for i in range(100)), encoding="utf-8")
+            res_very_wide = process_hook_payload(
+                {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(very_wide_md)}}},
+                config=cfg,
+            )
+            self.assertEqual(res_very_wide["decision"], "allow")
+            self.assertEqual(res_very_wide["overwrite"]["StartLine"], 1)
+            self.assertLess(res_very_wide["overwrite"]["EndLine"], 100)
 
             cfg_no_auto = Config(
                 data_dir=Path(tmp) / "no_auto",

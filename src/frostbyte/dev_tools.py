@@ -17,9 +17,10 @@ from .composite_tools import (
     cap_utf8_bytes,
     is_vendored_or_backup_dir,
 )
-from .condenser import condense, strip_ansi
+from .condenser import condense, strip_ansi, strip_clixml
 from .context_store import ContextStore
 from .refs import _iter_source_files, find_references
+from .runner import _build_shell_argv, _normalize_box_drawing_ascii
 from .symbol_reader import get_or_build_index
 
 # Error location extractors ordered from most specific to general
@@ -330,6 +331,85 @@ def _render_error_slice(path: Path, lineno: int, *, context_lines: int, base_dir
     return "\n".join(rendered)
 
 
+_DIAG_PWSH_WRAP_RE = re.compile(
+    r"^\s*(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+"
+    r"(?:-(?:NoProfile|NonInteractive|NoLogo|Sta|Mta|ExecutionPolicy\s+\S+|OutputFormat\s+\S+|WindowStyle\s+\S+)\s+)*"
+    r"(?:-Command|-c)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DIAG_CMD_WRAP_RE = re.compile(
+    r"^\s*cmd(?:\.exe)?\s+(?:/[a-z]+\s+)*/c\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_DIAG_LEADING_QUOTED_EXE_RE = re.compile(r'^\s*"[^"]+"(?:\s|$)')
+_DIAG_PS_SYNTAX_RE = re.compile(
+    r"(?:^\s*\.\s+[\"']|\$env:|\$LASTEXITCODE|\$ErrorActionPreference|\b(?:Get|Set|Select|Where|Format|ForEach|Out|Write|Test|Resolve|Join|Split|Invoke|Import|Export|New|Remove|Copy|Move|Start|Stop)-[A-Z])",
+    re.IGNORECASE,
+)
+_UNREPORTED_BUILD_FAILURE_RE = re.compile(
+    r"(?m)(?:^|\r?\n)\s*(?:"
+    r"ninja:\s+build\s+stopped:\s+subcommand\s+failed\b"
+    r"|ninja\s+failed\s+with\s+exit\s+code\s+[1-9]\d*\b"
+    r"|Build\s+FAILED\.\s*$"
+    r"|make(?:\[\d+\])?:\s+\*\*\*[^\r\n]*\bError\s+[1-9]\d*\b"
+    r"|CMake\s+Error\s+at\s+"
+    r"|error:\s+could\s+not\s+compile\s+"
+    r"|fatal\s+error:\s+[^\r\n]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_outer_quotes_if_balanced(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        if s[0] == "'" and "'" not in inner:
+            return inner.strip()
+        if s[0] == '"' and '"' not in inner:
+            return inner.strip()
+    return s
+
+
+def _prepare_diagnose_command(raw_cmd: str) -> tuple[list[str] | str, bool]:
+    """Prepare command for subprocess execution.
+
+    On Windows, executes via PowerShell 5.1 (``_build_shell_argv``) so dot-sourced
+    profiles (e.g. ESP-IDF ``. "C:\\Espressif\\..."``), ``;`` chaining, and
+    ``$LASTEXITCODE`` propagation work reliably without false PASS exit codes.
+    Explicit ``cmd /c`` or cmd-style ``&&``/``||`` commands without PowerShell
+    syntax are routed to ``cmd.exe /c``.
+    """
+    if os.name != "nt":
+        return raw_cmd, True
+
+    m_cmd = _DIAG_CMD_WRAP_RE.match(raw_cmd)
+    if m_cmd:
+        inner_cmd = _strip_outer_quotes_if_balanced(m_cmd.group(1))
+        return _build_shell_argv(inner_cmd, shell_mode="cmd"), False
+
+    m_ps = _DIAG_PWSH_WRAP_RE.match(raw_cmd)
+    if m_ps:
+        eff_ps = _strip_outer_quotes_if_balanced(m_ps.group(1))
+        if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_ps):
+            eff_ps = f"& {eff_ps}"
+        return _build_shell_argv(eff_ps, shell_mode="auto"), False
+
+    # Preserve cmd.exe compatibility for explicit && / || chaining without PS syntax.
+    if (" && " in raw_cmd or " || " in raw_cmd) and not _DIAG_PS_SYNTAX_RE.search(raw_cmd):
+        return _build_shell_argv(raw_cmd, shell_mode="cmd"), False
+
+    eff_cmd = unwrap_windows_shell_wrapper(raw_cmd)
+    if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_cmd):
+        eff_cmd = f"& {eff_cmd}"
+    return _build_shell_argv(eff_cmd, shell_mode="auto"), False
+
+
+def _detect_unreported_failure(output: str) -> bool:
+    """Return True if output contains an unmistakable fatal build-tool failure line."""
+    return bool(output and _UNREPORTED_BUILD_FAILURE_RE.search(output))
+
+
 def diagnose_command(
     command: str,
     *,
@@ -350,13 +430,13 @@ def diagnose_command(
 
     ctx = max(1, min(20, int(context_lines)))
     timeout_s = max(1.0, min(300.0, float(timeout_ms) / 1000.0))
-    eff_cmd = unwrap_windows_shell_wrapper(raw_cmd) if os.name == "nt" else raw_cmd
+    run_arg, use_shell = _prepare_diagnose_command(raw_cmd)
 
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
-            eff_cmd,
-            shell=True,
+            run_arg,
+            shell=use_shell,
             cwd=str(base_dir),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -366,12 +446,15 @@ def diagnose_command(
             timeout=timeout_s,
         )
         rc = proc.returncode
-        combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        raw_combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        combined = _normalize_box_drawing_ascii(strip_clixml(strip_ansi(raw_combined))).strip()
     except subprocess.TimeoutExpired as exc:
         rc = 124
         p_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         p_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        partial = strip_ansi(p_out + ("\n" + p_err if p_err else "")).strip()
+        partial = _normalize_box_drawing_ascii(
+            strip_clixml(strip_ansi(p_out + ("\n" + p_err if p_err else "")))
+        ).strip()
         head = f"TIMEOUT after {timeout_s:.1f}s (pass timeout_ms up to 300000 for longer builds/tests)"
         combined = f"{head}\n{partial}" if partial else head
     except Exception as exc:
@@ -392,10 +475,17 @@ def diagnose_command(
             source_note = ""
 
     raw_bytes = len(combined.encode("utf-8", errors="replace"))
-    status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+    detected_failure = rc == 0 and _detect_unreported_failure(combined)
+    passed = rc == 0 and not detected_failure
+    if passed:
+        status = "PASS"
+    elif detected_failure:
+        status = "FAIL(rc=0, detected-error)"
+    else:
+        status = f"FAIL(rc={rc})"
     header = f"[fb_diagnose {status} | {elapsed_ms}ms | raw={raw_bytes:,} B{source_note}]\ncmd: {raw_cmd}"
 
-    if rc == 0:
+    if passed:
         tail_lines = combined.splitlines()[-12:] if combined else ["(no output)"]
         return cap_utf8_bytes(f"{header}\n\n" + "\n".join(tail_lines), max_bytes=max_bytes)
 

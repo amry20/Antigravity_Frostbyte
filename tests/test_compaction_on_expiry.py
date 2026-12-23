@@ -311,7 +311,7 @@ def test_custom_idle_threshold_env_respected(tmp_path: Path, monkeypatch: Any) -
     pipe.rewriter.min_messages = 10_000
     pipe.rewriter.min_chars = 10_000_000
 
-    contents = _build_realistic_session(num_old_tool_turns=5, tool_output_chars=4_000)
+    contents = _build_realistic_session(num_old_tool_turns=5, tool_output_chars=7_000)
     raw_body = {"model": "gemini-4-helium", "request": {"contents": copy.deepcopy(contents)}}
     raw_text = json.dumps(raw_body, ensure_ascii=False, separators=(",", ":"))
     skey = _seed_session_idle(pipe, raw_text, idle_sec=170.0)

@@ -2673,12 +2673,17 @@ def process_hook_payload(
                                 file_path, slice_start_target, slice_end_target, slice_cap
                             )
                             if fitted_end is not None:
+                                is_noop_overwrite = (
+                                    slice_start_target == 1
+                                    and line_count is not None
+                                    and fitted_end >= line_count
+                                )
                                 overwrite_args: dict[str, Any] = (
                                     {"offset": slice_start_target, "limit": fitted_end - slice_start_target + 1}
                                     if tool_name == "sqz_read_file"
                                     else {"StartLine": slice_start_target, "EndLine": fitted_end}
                                 )
-                                eff_args = {**args, **overwrite_args}
+                                eff_args = args if is_noop_overwrite else {**args, **overwrite_args}
                                 dedup_decision = _check_and_record_session_read(
                                     cfg,
                                     sid=sid,
@@ -2690,6 +2695,8 @@ def process_hook_payload(
                                 if dedup_decision is not None:
                                     return dedup_decision
                                 _reset_discovery_streak(cfg, sid)
+                                if is_noop_overwrite:
+                                    return {"decision": "allow"}
                                 return {
                                     "decision": "allow",
                                     "overwrite": overwrite_args,
@@ -2734,8 +2741,9 @@ def process_hook_payload(
                                         file_path, slice_start, slice_end, bounded_byte_cap
                                     )
                                     if fitted_end is not None:
+                                        is_noop_bounded = fitted_end >= slice_end
                                         overwrite_args = {"StartLine": slice_start, "EndLine": fitted_end}
-                                        eff_args = {**args, **overwrite_args}
+                                        eff_args = args if is_noop_bounded else {**args, **overwrite_args}
                                         dedup_decision = _check_and_record_session_read(
                                             cfg,
                                             sid=sid,
@@ -2747,6 +2755,8 @@ def process_hook_payload(
                                         if dedup_decision is not None:
                                             return dedup_decision
                                         _reset_discovery_streak(cfg, sid)
+                                        if is_noop_bounded:
+                                            return {"decision": "allow"}
                                         return {
                                             "decision": "allow",
                                             "overwrite": overwrite_args,

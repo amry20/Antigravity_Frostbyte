@@ -966,7 +966,7 @@ class MitmPipeline:
             0, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "6"))
         )
         self.compaction_on_expiry_min_chars = max(
-            120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "2000"))
+            120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "6144"))
         )
         self.restart_deep_prune_enabled = (
             os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE", "1").strip().lower()
@@ -976,7 +976,7 @@ class MitmPipeline:
             0, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_KEEP_TAIL_MSGS", "6"))
         )
         self.restart_deep_prune_min_tool_chars = max(
-            120, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_TOOL_CHARS", "2000"))
+            120, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_TOOL_CHARS", "6144"))
         )
         self.restart_deep_prune_min_model_chars = max(
             400, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_MODEL_CHARS", "1200"))

@@ -1333,6 +1333,8 @@ _PROTECTED_TEST_ACCEPT_RE = re.compile(
 
 
 _UNSET: Any = object()
+_READ_FILE_TOOL_NAMES = frozenset({"read_file", "view_file", "sqz_read_file"})
+_HEADER_INTERFACE_SUFFIXES = frozenset({".h", ".hpp", ".hxx", ".hh", ".d.ts", ".pyi", ".idl", ".proto"})
 
 
 def prune_expired_tool_outputs(
@@ -1340,7 +1342,7 @@ def prune_expired_tool_outputs(
     store: ContextStore,
     *,
     keep_tail_msgs: int = 6,
-    min_chars: int = 2000,
+    min_chars: int = 6144,
     preserve_last_test_result: bool = True,
     pinned_preserved_test_idx: Any = _UNSET,
 ) -> dict[str, Any]:
@@ -1368,8 +1370,9 @@ def prune_expired_tool_outputs(
     cutoff = len(contents) - max(0, int(keep_tail_msgs))
     eff_min_chars = max(120, int(min_chars))
 
-    # Build call_id -> inner tool name mapping for MCP wrappers.
+    # Build call_id -> inner tool name & file path mapping for MCP wrappers and header protection.
     call_inner_by_id: dict[str, str] = {}
+    call_path_by_id: dict[str, str] = {}
     for msg in contents:
         if not isinstance(msg, dict) or not isinstance(msg.get("parts"), list):
             continue
@@ -1384,6 +1387,9 @@ def prune_expired_tool_outputs(
             inner_tool = str(fc_args.get("ToolName") or fc_args.get("tool_name") or "").strip().lower()
             if fc_id and inner_tool:
                 call_inner_by_id[fc_id] = inner_tool
+            fc_path = str(fc_args.get("Path") or fc_args.get("AbsolutePath") or fc_args.get("path") or "").strip()
+            if fc_id and fc_path:
+                call_path_by_id[fc_id] = fc_path
 
     # Identify the latest message index containing a test/accept functionResponse so it stays intact.
     # When re-applying a persisted prune epoch, callers pass ``pinned_preserved_test_idx``
@@ -1417,10 +1423,17 @@ def prune_expired_tool_outputs(
                 preserved_last_test_idx = msg_idx
                 break
 
-    def _archive_and_stub(raw_text: str, *, turn_idx: int, tool_name: str, label: str) -> tuple[str, int, int, int] | None:
+    def _archive_and_stub(
+        raw_text: str,
+        *,
+        turn_idx: int,
+        tool_name: str,
+        label: str,
+        min_chars_limit: int = eff_min_chars,
+    ) -> tuple[str, int, int, int] | None:
         if not isinstance(raw_text, str):
             return None
-        if len(raw_text) < eff_min_chars:
+        if len(raw_text) < min_chars_limit:
             return None
         if _EXPIRY_PRUNED_MARKER in raw_text or _ARCHIVED_MARKER in raw_text:
             return None
@@ -1465,6 +1478,11 @@ def prune_expired_tool_outputs(
             inner_name = call_inner_by_id.get(fr_id, "")
             if short_name in _SKIP_EXTERNALIZE_TOOLS or inner_name in _SKIP_EXTERNALIZE_TOOLS:
                 continue
+            item_min_chars = eff_min_chars
+            if eff_min_chars >= 2000 and short_name in _READ_FILE_TOOL_NAMES:
+                call_path = call_path_by_id.get(fr_id, "").lower()
+                if any(call_path.endswith(suf) for suf in _HEADER_INTERFACE_SUFFIXES):
+                    item_min_chars = max(eff_min_chars, 8192)
             resp = fr.get("response")
             part_pruned = False
 
@@ -1476,7 +1494,13 @@ def prune_expired_tool_outputs(
                         child_suffix = f"{path_suffix}.{k}" if path_suffix else str(k)
                         if isinstance(val, str):
                             lbl = f"expiry:turn{turn_num}:{tool_name}" if not path_suffix else f"expiry:turn{turn_num}:{tool_name}:{child_suffix}"
-                            pruned = _archive_and_stub(val, turn_idx=turn_num, tool_name=tool_name, label=lbl)
+                            pruned = _archive_and_stub(
+                                val,
+                                turn_idx=turn_num,
+                                tool_name=tool_name,
+                                label=lbl,
+                                min_chars_limit=item_min_chars,
+                            )
                             if pruned is not None:
                                 stub, r_len, o_len, sid = pruned
                                 node[k] = stub
@@ -1498,6 +1522,7 @@ def prune_expired_tool_outputs(
                                 turn_idx=turn_num,
                                 tool_name=tool_name,
                                 label=f"expiry:turn{turn_num}:{tool_name}:{child_suffix}",
+                                min_chars_limit=item_min_chars,
                             )
                             if pruned is not None:
                                 stub, r_len, o_len, sid = pruned
@@ -1518,6 +1543,7 @@ def prune_expired_tool_outputs(
                     turn_idx=turn_num,
                     tool_name=tool_name,
                     label=f"expiry:turn{turn_num}:{tool_name}",
+                    min_chars_limit=item_min_chars,
                 )
                 if pruned is not None:
                     stub, r_len, o_len, sid = pruned
@@ -1532,13 +1558,14 @@ def prune_expired_tool_outputs(
                 _walk_prune(resp, "")
                 if not part_pruned and not _contains_archived_marker(resp):
                     compact = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-                    if len(compact) >= eff_min_chars and _EXPIRY_PRUNED_MARKER not in compact:
+                    if len(compact) >= item_min_chars and _EXPIRY_PRUNED_MARKER not in compact:
                         pretty = json.dumps(resp, indent=2, ensure_ascii=False)
                         pruned = _archive_and_stub(
                             pretty,
                             turn_idx=turn_num,
                             tool_name=tool_name,
                             label=f"expiry:turn{turn_num}:{tool_name}",
+                            min_chars_limit=item_min_chars,
                         )
                         if pruned is not None:
                             stub, _, _, sid = pruned
@@ -1664,7 +1691,7 @@ def prune_restart_context(
     store: ContextStore,
     *,
     keep_tail_msgs: int = 6,
-    min_tool_chars: int = 2000,
+    min_tool_chars: int = 6144,
     min_model_chars: int = 1200,
     preserve_last_test_result: bool = True,
     pinned_preserved_test_idx: Any = _UNSET,

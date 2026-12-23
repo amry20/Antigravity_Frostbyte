@@ -1947,7 +1947,10 @@ def pack_tools_gather_brief(
                 max_total_bytes=max(800, max_total_bytes - 400),
             )
             if ctx_txt:
-                lines.append(f"Helper pre-packed ({', '.join(included)}):\n{ctx_txt}")
+                lines.append(
+                    f"Helper pre-packed orientation snippet (PARTIAL ~40L — read full target section before auditing/editing) "
+                    f"({', '.join(included)}):\n{ctx_txt}"
+                )
     return "\n".join(lines)[:max_total_bytes]
 
 

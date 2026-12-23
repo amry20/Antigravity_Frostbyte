@@ -239,16 +239,31 @@ class TestAIFeedbackFixes(unittest.TestCase):
         self.assertFalse(should_skip_command("Get-CimInstance Win32_PnPEntity", {}))
         self.assertFalse(should_skip_command("Get-CimInstance Win32_SerialPort > out.txt", {}))
 
-    def test_prune_thresholds_preserve_small_payloads_under_2000_chars(self) -> None:
+    def test_prune_thresholds_preserve_small_files_and_headers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = ContextStore(Path(tmp) / "ctx.db")
-            small_payload = "x" * 1200  # 1.2 KB: should NOT be pruned by default
-            large_payload = "y" * 2600  # 2.6 KB: SHOULD be pruned by default
+            small_c_slice = "x" * 3800  # 3.8 KB: must NOT be pruned (< 6144)
+            header_payload = "typedef struct { int server_port; } cfg_t;\n" + ("h" * 7000)  # ~7 KB .h: must NOT be pruned (< 8192)
+            large_log = "y" * 7200  # 7.2 KB non-header: SHOULD be pruned (>= 6144)
 
             def _make_contents() -> list[dict]:
                 msgs = [
-                    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": small_payload}}}]},
-                    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": large_payload}}}]},
+                    {
+                        "role": "model",
+                        "parts": [
+                            {"functionCall": {"id": "c1", "name": "read_file", "args": {"Path": "components/earthworm_export/include/earthworm_export.h"}}},
+                            {"functionCall": {"id": "c2", "name": "read_file", "args": {"Path": "main/nsi_ctrl_handler.c"}}},
+                            {"functionCall": {"id": "c3", "name": "run_command", "args": {"CommandLine": "idf.py build"}}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": header_payload}}},
+                            {"functionResponse": {"id": "c2", "name": "read_file", "response": {"output": small_c_slice}}},
+                            {"functionResponse": {"id": "c3", "name": "run_command", "response": {"output": large_log}}},
+                        ],
+                    },
                 ]
                 for i in range(6):
                     msgs.append({"role": "user", "parts": [{"text": f"tail {i}"}]})
@@ -257,14 +272,16 @@ class TestAIFeedbackFixes(unittest.TestCase):
             c1 = _make_contents()
             r1 = prune_expired_tool_outputs(c1, store)
             self.assertEqual(r1["stubs_count"], 1)
-            self.assertEqual(c1[0]["parts"][0]["functionResponse"]["response"]["output"], small_payload)
-            self.assertIn("source_id=", c1[1]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertEqual(c1[1]["parts"][0]["functionResponse"]["response"]["output"], header_payload)
+            self.assertEqual(c1[1]["parts"][1]["functionResponse"]["response"]["output"], small_c_slice)
+            self.assertIn("source_id=", c1[1]["parts"][2]["functionResponse"]["response"]["output"])
 
             c2 = _make_contents()
             r2 = prune_restart_context(c2, store)
             self.assertEqual(r2["tool_stubs_count"], 1)
-            self.assertEqual(c2[0]["parts"][0]["functionResponse"]["response"]["output"], small_payload)
-            self.assertIn("source_id=", c2[1]["parts"][0]["functionResponse"]["response"]["output"])
+            self.assertEqual(c2[1]["parts"][0]["functionResponse"]["response"]["output"], header_payload)
+            self.assertEqual(c2[1]["parts"][1]["functionResponse"]["response"]["output"], small_c_slice)
+            self.assertIn("source_id=", c2[1]["parts"][2]["functionResponse"]["response"]["output"])
 
     def test_batch_search_literal_fallback_on_unclosed_regex(self) -> None:
         from frostbyte.composite_tools import batch_search
@@ -297,6 +314,59 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertIn("TIMEOUT after 1.0s", out)
             self.assertIn("timeout_ms up to 300000", out)
             self.assertIn("PARTIAL_MARKER_42", out)
+
+    def test_diagnose_command_powershell_dot_source_and_no_false_pass(self) -> None:
+        import os
+        import sys
+        from frostbyte.dev_tools import diagnose_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Unreported build failure (script prints ninja failure but exits 0) -> MUST NOT report PASS
+            fake_build = root / "fake_build.py"
+            fake_build.write_text(
+                "import sys\n"
+                "print('components/earthworm_export/src/earthworm_export.c:42:12: error: no member named port')\n"
+                "print('ninja: build stopped: subcommand failed.')\n"
+                "print('ninja failed with exit code 1')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            out_fake = diagnose_command(f'"{sys.executable}" "{fake_build}"', cwd=str(root))
+            self.assertNotIn("[fb_diagnose PASS", out_fake)
+            self.assertIn("FAIL(rc=0, detected-error)", out_fake)
+            self.assertIn("## Diagnostics", out_fake)
+
+            if os.name == "nt":
+                # 2) Native PowerShell dot-sourcing works directly without cmd.exe error
+                env_ps1 = root / "export.ps1"
+                env_ps1.write_text("$env:FB_DOT_TEST = 'IDF_READY'\n", encoding="utf-8")
+                out_ps = diagnose_command('. ".\\export.ps1"; Write-Output $env:FB_DOT_TEST', cwd=str(root))
+                self.assertIn("[fb_diagnose PASS", out_ps)
+                self.assertIn("IDF_READY", out_ps)
+
+                # 3) Wrapped `powershell -Command '...'` with failing native command MUST propagate rc != 0
+                fail_py = root / "fail_exit.py"
+                fail_py.write_text("import sys; print('BOOM_EXIT_1'); sys.exit(1)\n", encoding="utf-8")
+                wrapped = f"powershell -Command '. \".\\export.ps1\"; & \"{sys.executable}\" \"{fail_py}\"'"
+                out_wrapped = diagnose_command(wrapped, cwd=str(root))
+                self.assertNotIn("[fb_diagnose PASS", out_wrapped)
+                self.assertIn("FAIL(rc=1)", out_wrapped)
+                self.assertIn("BOOM_EXIT_1", out_wrapped)
+
+    def test_pack_tools_gather_brief_marks_snippet_partial(self) -> None:
+        from frostbyte import smart_router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "foo.h").write_text("typedef struct { int server_port; } foo_t;\n", encoding="utf-8")
+            brief = smart_router.pack_tools_gather_brief(
+                "audit foo.h struct fields",
+                decision={"target_hints": ["foo.h"]},
+                cwd=ws,
+            )
+            self.assertIn("PARTIAL", brief)
+            self.assertIn("read full target section", brief)
 
 
 if __name__ == "__main__":
