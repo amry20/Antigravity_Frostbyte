@@ -130,7 +130,7 @@ def read_slices(
 
     reqs = requests[:25]
     if max_bytes is None:
-        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(24000)
+        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(16000)
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))

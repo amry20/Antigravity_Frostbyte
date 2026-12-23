@@ -521,6 +521,86 @@ class TestAIFeedbackFixes(unittest.TestCase):
             out_explicit = read_slices([{"path": str(big_py), "outline": True}], max_bytes=20000)
             self.assertGreater(len(out_explicit.encode("utf-8")), SAFE_INLINE_OUTLINE_MAX_BYTES)
 
+    def test_read_slices_sweet_spot_default_cap_16kb(self) -> None:
+        from frostbyte.composite_tools import read_slices
+        from frostbyte.mcp_server import handle_mcp_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big_txt = root / "big.txt"
+            big_txt.write_text("\n".join(f"line_{i:04d} " + ("x" * 70) for i in range(450)), encoding="utf-8")
+
+            out_default = read_slices([{"path": str(big_txt), "start_line": 1, "end_line": 450}])
+            self.assertLessEqual(len(out_default.encode("utf-8")), 16000 + 256)
+            self.assertGreater(len(out_default.encode("utf-8")), 10000)
+
+            cfg = Config(data_dir=root / "data")
+            resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fb_read_slices",
+                        "arguments": {"requests": [{"path": str(big_txt), "start_line": 1, "end_line": 450}]},
+                    },
+                },
+                cfg,
+            )
+            mcp_text = resp["result"]["content"][0]["text"]
+            self.assertLessEqual(len(mcp_text.encode("utf-8")), 16000 + 256)
+
+            # Explicit max_bytes override up to 32768 still works
+            out_explicit = read_slices([{"path": str(big_txt), "start_line": 1, "end_line": 450}], max_bytes=28000)
+            self.assertGreater(len(out_explicit.encode("utf-8")), 18000)
+
+    def test_doctor_efficiency_warnings_guardrail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            mitm_dir = data_dir / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            shaping_path = mitm_dir / "shaping_config.json"
+
+            # Bloated shaping config triggers efficiency_warnings
+            shaping_path.write_text(
+                json.dumps(
+                    {
+                        "tool_desc_max_chars": 640,
+                        "native_checkpoint_max_tokens": 256000,
+                        "externalize_min_bytes": 32768,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with patch.dict(os.environ, {"FROSTBYTE_DATA_DIR": str(data_dir)}), redirect_stdout(buf):
+                rc = cli_main(["doctor"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            warns = rep.get("efficiency_warnings", [])
+            self.assertEqual(len(warns), 3)
+            self.assertTrue(any("tool_desc_max_chars" in w for w in warns))
+            self.assertTrue(any("native_checkpoint_max_tokens" in w for w in warns))
+            self.assertTrue(any("externalize_min_bytes" in w for w in warns))
+
+            # Sweet-spot shaping config produces no efficiency_warnings
+            shaping_path.write_text(
+                json.dumps(
+                    {
+                        "tool_desc_max_chars": 280,
+                        "native_checkpoint_max_tokens": 140000,
+                        "externalize_min_bytes": 20480,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf2 = io.StringIO()
+            with patch.dict(os.environ, {"FROSTBYTE_DATA_DIR": str(data_dir)}), redirect_stdout(buf2):
+                rc2 = cli_main(["doctor"])
+            self.assertEqual(rc2, 0)
+            rep2 = json.loads(buf2.getvalue())
+            self.assertNotIn("efficiency_warnings", rep2)
+
 
 if __name__ == "__main__":
     unittest.main()

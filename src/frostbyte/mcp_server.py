@@ -132,7 +132,7 @@ _TOOLS = [
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Max response bytes (default 24000, max 32768)"},
+                "max_bytes": {"type": "integer", "description": "Max response bytes (default 16000, max 32768)"},
             },
             "required": ["requests"],
         },
@@ -599,7 +599,7 @@ def handle_mcp_request(
                 default_slice_bytes = (
                     SAFE_INLINE_OUTLINE_MAX_BYTES
                     if _is_outline_only_requests(raw_reqs or [])
-                    else 24000
+                    else 16000
                 )
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
                 text = read_slices(

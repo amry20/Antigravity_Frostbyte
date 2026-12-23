@@ -731,6 +731,36 @@ def _maybe_redispatch_after_agree(
     return (dispatched, gate, next_actor)
 
 
+def _audit_shaping_efficiency(data_dir: Path) -> list[str]:
+    """Return non-blocking warnings when shaping_config.json drifts above token-saving ceilings."""
+    shaping_path = data_dir / "mitm" / "shaping_config.json"
+    if not shaping_path.is_file():
+        return []
+    try:
+        raw = json.loads(shaping_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, dict):
+        return []
+    warnings: list[str] = []
+    tool_desc = raw.get("tool_desc_max_chars")
+    if isinstance(tool_desc, (int, float)) and int(tool_desc) > 320:
+        warnings.append(
+            f"tool_desc_max_chars={int(tool_desc)} (>320); lower to 240-280 to keep tool-schema prefix lean"
+        )
+    cp_max = raw.get("native_checkpoint_max_tokens")
+    if isinstance(cp_max, (int, float)) and int(cp_max) > 180000:
+        warnings.append(
+            f"native_checkpoint_max_tokens={int(cp_max)} (>180000); lower to ~140000 to bound context bloat and TTL drop risk"
+        )
+    ext_min = raw.get("externalize_min_bytes")
+    if isinstance(ext_min, (int, float)) and int(ext_min) > 24576:
+        warnings.append(
+            f"externalize_min_bytes={int(ext_min)} (>24576); lower to ~20480 (latest output stays preserved when externalize_preserve_latest=true)"
+        )
+    return warnings
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = _build_parser()
@@ -1681,6 +1711,9 @@ def main(argv: list[str] | None = None) -> int:
             report["context_db_warning"] = (
                 f"context.db is {ctx_db_bytes / (1024 * 1024):.1f} MB; run 'frostbyte ctx-prune' to reclaim space"
             )
+        eff_warnings = _audit_shaping_efficiency(cfg.data_dir)
+        if eff_warnings:
+            report["efficiency_warnings"] = eff_warnings
         if getattr(args, "doc_drift", False):
             from .dev_tools import detect_doc_drift
 
