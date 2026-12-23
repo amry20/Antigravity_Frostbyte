@@ -2139,6 +2139,7 @@ def build_post_fix_review_prompt(
         f"{err_line}"
         f"{contract_line}"
         "Check delta for bugs, regressions, edge cases, or missing tests. Be factual and terse (no normative intro/speech).\n"
+        "- Never assert type widths, config macros, or cross-file behavior from memory; if a header/struct/config definition is not in the diff, reply ONLY `NEEDS_CONTEXT: path/file:start-end` instead of `FIX_NEEDED:`.\n"
         "- Unread slice needed: reply ONLY `NEEDS_CONTEXT: path/file.py:start-end`\n"
         "- Sound: start with `LGTM:` + max 2 short evidence bullets (`file:line` / `cmd exit_code`).\n"
         "- Issue found: start with `FIX_NEEDED:` + `FIX_PLAN:` (`File | Issue | Fix | Verify`).\n\n"

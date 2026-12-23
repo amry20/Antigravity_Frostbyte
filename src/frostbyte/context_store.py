@@ -882,6 +882,70 @@ class ContextStore:
             cur = conn.execute("DELETE FROM sources")
             return cur.rowcount
 
+    def prune_db(
+        self,
+        *,
+        older_than_days: float = 14.0,
+        max_sources: int = 2000,
+        vacuum: bool = True,
+        force_vacuum: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Prune stale ContextStore sources/caches and reclaim disk space via VACUUM."""
+        db_before = self.db_path.stat().st_size if self.db_path.exists() else 0
+        ts = float(time.time() if now is None else now)
+        sources_deleted = 0
+        epoch_deleted = 0
+        with self._connect() as conn:
+            if older_than_days is not None and float(older_than_days) > 0:
+                cutoff = ts - (float(older_than_days) * 86400.0)
+                cur = conn.execute("DELETE FROM sources WHERE last_accessed < ?", (cutoff,))
+                sources_deleted += int(cur.rowcount or 0)
+            if max_sources is not None and int(max_sources) > 0:
+                cur = conn.execute(
+                    "DELETE FROM sources WHERE id IN ("
+                    "SELECT id FROM sources ORDER BY last_accessed DESC, id DESC LIMIT -1 OFFSET ?"
+                    ")",
+                    (int(max_sources),),
+                )
+                sources_deleted += int(cur.rowcount or 0)
+            epoch_ttl_days = max(float(older_than_days or 0.0), 30.0)
+            cur_ep = conn.execute(
+                "DELETE FROM epoch_memory WHERE updated_at < ?",
+                (ts - epoch_ttl_days * 86400.0,),
+            )
+            epoch_deleted = int(cur_ep.rowcount or 0)
+            rem_row = conn.execute("SELECT COUNT(*) AS cnt FROM sources").fetchone()
+            sources_remaining = int(rem_row["cnt"]) if rem_row else 0
+
+        slot_deleted = self.prune_slot_fill_cache(
+            ttl_sec=max(float(older_than_days or 0.0), 30.0) * 86400.0,
+            now=ts,
+        )
+        total_deleted = sources_deleted + epoch_deleted + slot_deleted
+        vacuumed = False
+        if vacuum and (total_deleted > 0 or force_vacuum):
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA busy_timeout=15000")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                vacuumed = True
+            finally:
+                conn.close()
+        db_after = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return {
+            "sources_deleted": sources_deleted,
+            "slot_cache_deleted": slot_deleted,
+            "epoch_memory_deleted": epoch_deleted,
+            "sources_remaining": sources_remaining,
+            "db_bytes_before": db_before,
+            "db_bytes_after": db_after,
+            "bytes_reclaimed": max(0, db_before - db_after),
+            "vacuumed": vacuumed,
+        }
+
     def stats(self) -> dict[str, Any]:
         if not self.db_path.exists():
             return {
@@ -1276,7 +1340,7 @@ def prune_expired_tool_outputs(
     store: ContextStore,
     *,
     keep_tail_msgs: int = 6,
-    min_chars: int = 500,
+    min_chars: int = 2000,
     preserve_last_test_result: bool = True,
     pinned_preserved_test_idx: Any = _UNSET,
 ) -> dict[str, Any]:
@@ -1600,7 +1664,7 @@ def prune_restart_context(
     store: ContextStore,
     *,
     keep_tail_msgs: int = 6,
-    min_tool_chars: int = 400,
+    min_tool_chars: int = 2000,
     min_model_chars: int = 1200,
     preserve_last_test_result: bool = True,
     pinned_preserved_test_idx: Any = _UNSET,

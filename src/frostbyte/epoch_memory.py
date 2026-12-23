@@ -465,6 +465,9 @@ def merge_epoch_memory(
         resolved_ideas = resolved_ideas[-eff_res_cap:] if eff_res_cap > 0 else []
 
     out["ideas"] = open_ideas + resolved_ideas
+    ws_cwd = str(new.get("workspace_cwd") or base.get("workspace_cwd") or "").strip()
+    if ws_cwd:
+        out["workspace_cwd"] = ws_cwd
     return out
 
 

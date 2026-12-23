@@ -570,6 +570,9 @@ class MitmPipeline:
             extracted = extract_memory_from_contents(source_slice, expansion_proposals=proposals)
             if not has_meaningful_memory(extracted):
                 return
+            cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+            if cwd_norm:
+                extracted["workspace_cwd"] = cwd_norm
             store = self._get_context_store()
             keys: list[str] = []
             if fb_sid:
@@ -579,11 +582,14 @@ class MitmPipeline:
                 if tk not in keys:
                     keys.append(tk)
             if not keys:
-                keys.append("native_cp:default")
+                if cwd_norm:
+                    ws_hash = hashlib.sha256(cwd_norm.encode("utf-8", errors="replace")).hexdigest()[:12]
+                    keys.append(f"native_cp:ws:{ws_hash}")
+                else:
+                    return
             rec: dict[str, Any] | None = None
             for k in keys:
                 rec = store.update_epoch_memory(k, extracted)
-            cwd_norm = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
             self._last_native_cp_mem_key = (keys[0], time.time(), cwd_norm)
             if rec is not None:
                 preview = render_epoch_memory_block(
@@ -637,8 +643,14 @@ class MitmPipeline:
                 return False
 
             orig_text = target_part["text"]
-            scope = fb_sid or truth_key or "default"
-            pin_id = hashlib.sha256(f"{scope}|{orig_text}".encode("utf-8", errors="replace")).hexdigest()[:24]
+            cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
+            scope = fb_sid or truth_key or (
+                f"ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+                if cur_cwd
+                else "default"
+            )
+            pin_seed = f"{scope}|{cur_cwd}|{orig_text}" if cur_cwd else f"{scope}|{orig_text}"
+            pin_id = hashlib.sha256(pin_seed.encode("utf-8", errors="replace")).hexdigest()[:24]
             pinned = self._native_cp_pins.get(pin_id)
             if pinned:
                 target_part["text"] = f"{orig_text.rstrip()}\n\n{pinned}"
@@ -652,15 +664,25 @@ class MitmPipeline:
                 tk = f"native_cp:{truth_key}"
                 if tk not in candidates:
                     candidates.append(tk)
+            if cur_cwd:
+                ws_k = f"native_cp:ws:{hashlib.sha256(cur_cwd.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+                if ws_k not in candidates:
+                    candidates.append(ws_k)
             fallback_key = ""
+            sid_exact_fallback = False
             if self._last_native_cp_mem_key is not None:
                 if len(self._last_native_cp_mem_key) >= 3:
                     lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], self._last_native_cp_mem_key[2]
                 else:
                     lk, lts, lcwd = self._last_native_cp_mem_key[0], self._last_native_cp_mem_key[1], ""
-                cur_cwd = str(request_cwd or "").strip().lower().replace("\\", "/").rstrip("/")
-                cwd_compatible = not (lcwd and cur_cwd and lcwd != cur_cwd)
-                sid_compatible = (not fb_sid) or (lk == f"native_cp:{fb_sid}")
+                sid_exact_fallback = bool(fb_sid) and (lk == f"native_cp:{fb_sid}")
+                if lcwd and cur_cwd:
+                    cwd_compatible = lcwd == cur_cwd
+                elif lcwd or cur_cwd:
+                    cwd_compatible = sid_exact_fallback
+                else:
+                    cwd_compatible = True
+                sid_compatible = (not fb_sid) or sid_exact_fallback
                 if cwd_compatible and sid_compatible and (time.time() - lts) <= 300.0 and lk not in candidates:
                     candidates.append(lk)
                     fallback_key = lk
@@ -669,10 +691,16 @@ class MitmPipeline:
             matched_key = ""
             for cand in candidates:
                 loaded = store.load_epoch_memory(cand)
-                if loaded is not None and has_meaningful_memory(loaded.get("memory")):
-                    rec = loaded
-                    matched_key = cand
-                    break
+                if loaded is None or not has_meaningful_memory(loaded.get("memory")):
+                    continue
+                rec_cwd = str((loaded.get("memory") or {}).get("workspace_cwd") or "").strip().lower().replace("\\", "/").rstrip("/")
+                if rec_cwd and cur_cwd and rec_cwd != cur_cwd:
+                    continue
+                if cand == fallback_key and (rec_cwd or cur_cwd) and rec_cwd != cur_cwd and not sid_exact_fallback:
+                    continue
+                rec = loaded
+                matched_key = cand
+                break
             if rec is None:
                 return False
 
@@ -938,7 +966,7 @@ class MitmPipeline:
             0, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "6"))
         )
         self.compaction_on_expiry_min_chars = max(
-            120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "500"))
+            120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "2000"))
         )
         self.restart_deep_prune_enabled = (
             os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE", "1").strip().lower()
@@ -948,7 +976,7 @@ class MitmPipeline:
             0, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_KEEP_TAIL_MSGS", "6"))
         )
         self.restart_deep_prune_min_tool_chars = max(
-            120, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_TOOL_CHARS", "400"))
+            120, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_TOOL_CHARS", "2000"))
         )
         self.restart_deep_prune_min_model_chars = max(
             400, int(os.environ.get("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_MODEL_CHARS", "1200"))

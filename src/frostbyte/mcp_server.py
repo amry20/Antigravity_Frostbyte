@@ -187,7 +187,7 @@ _TOOLS = [
                 "command": {"type": "string", "description": "Build/test/lint command to execute"},
                 "cwd": {"type": "string", "description": "Optional working directory"},
                 "context_lines": {"type": "integer", "default": 8},
-                "timeout_ms": {"type": "integer", "default": 60000},
+                "timeout_ms": {"type": "integer", "default": 120000, "description": "Timeout in ms (default 120000, max 300000)"},
                 "max_bytes": {"type": "integer", "default": 12000},
             },
             "required": ["command"],
@@ -639,7 +639,7 @@ def handle_mcp_request(
                     str(args["command"]),
                     cwd=str(args["cwd"]) if args.get("cwd") else None,
                     context_lines=_opt_int(args, "context_lines", 8, minimum=1, maximum=20),
-                    timeout_ms=_opt_int(args, "timeout_ms", 60_000, minimum=1000, maximum=300_000),
+                    timeout_ms=_opt_int(args, "timeout_ms", 120_000, minimum=1000, maximum=300_000),
                     max_bytes=req_max_bytes,
                     store=_get_store(),
                 )

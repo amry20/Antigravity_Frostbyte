@@ -335,7 +335,7 @@ def diagnose_command(
     *,
     cwd: str | None = None,
     context_lines: int = 8,
-    timeout_ms: int = 60_000,
+    timeout_ms: int = 120_000,
     max_bytes: int = 8400,
     store: ContextStore | None = None,
 ) -> str:
@@ -367,9 +367,13 @@ def diagnose_command(
         )
         rc = proc.returncode
         combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         rc = 124
-        combined = f"TIMEOUT after {timeout_s:.1f}s"
+        p_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        p_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        partial = strip_ansi(p_out + ("\n" + p_err if p_err else "")).strip()
+        head = f"TIMEOUT after {timeout_s:.1f}s (pass timeout_ms up to 300000 for longer builds/tests)"
+        combined = f"{head}\n{partial}" if partial else head
     except Exception as exc:
         rc = 1
         combined = f"ERROR: {exc}"

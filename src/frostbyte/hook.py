@@ -1729,16 +1729,91 @@ _LIGHTWEIGHT_PASSTHROUGH_CMD_RE = re.compile(
     r"(?:pwd|Get-Location|gl|hostname|whoami|Get-Date)\s*$"
     r"|(?:cd|Set-Location|sl)(?:\s+(?:/d|-Path|-LiteralPath))?(?:\s+(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+))?\s*$"
     r"|Test-Path\s+(?:-(?:Path|LiteralPath|PathType)\s+\S+\s*)*(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+)\s*$"
-    r"|git(?:\.exe)?\s+(?:"
+    r"|git(?:\.exe)?(?:\s+-C\s+(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$]+))?\s+(?:"
     r"rev-parse\s+(?:--short\s+)?(?:HEAD|--abbrev-ref\s+HEAD|--show-toplevel)"
     r"|branch(?:\s+(?:--show-current|-a|--all|-v|-vv|--list))?"
     r"|remote\s+-v"
-    r"|status(?:\s+(?:-s|--short|-b|--branch|-sb|-bs|--porcelain(?:=v[12])?|-u(?:no|normal)?|--untracked-files=(?:no|normal)))*"
+    r"|status(?:\s+(?:-s|--short|-b|--branch|-sb|-bs|--porcelain(?:=v[12])?|-u(?:no|normal|all)?|--untracked-files(?:=(?:no|normal|all))?|--ignored|--|(?:\"[^\"]+\"|'[^']+'|[^\s|;&<>`$-][^\s|;&<>`$]*)))*"
     r")\s*$"
     r"|(?:python(?:\d+(?:\.\d+)?)?|py|node|npm|dotnet|git|rustc|cargo|go|cmake)(?:\.exe)?\s+(?:--version|-V)\s*$"
     r")",
     re.IGNORECASE,
 )
+
+_BOUNDED_CIM_HEAD_RE = re.compile(
+    r"^\s*(?:Get-CimInstance|gcim)\b",
+    re.IGNORECASE,
+)
+_BOUNDED_CIM_CLASS_RE = re.compile(
+    r"\b(?:Win32_SerialPort|Win32_OperatingSystem|Win32_ComputerSystem|Win32_Processor|Win32_LogicalDisk|Win32_Battery|Win32_BIOS)\b",
+    re.IGNORECASE,
+)
+_BOUNDED_CIM_FILTER_RE = re.compile(
+    r"(?:^|\s)(?:-Filter|-Query)\s+",
+    re.IGNORECASE,
+)
+_SAFE_PS_PIPE_STAGE_RE = re.compile(
+    r"^\s*(?:Where-Object|where|\?|Select-Object|select|Format-Table|ft|Format-List|fl|Sort-Object|sort)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_unquoted_pipes(cmd: str) -> list[str] | None:
+    """Split cmd on unquoted `|`, returning None if unsafe shell metacharacters are present."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "`":
+            return None
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch in {">", "<", ";", "&"}:
+                return None
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return None
+            if ch == "|":
+                if i + 1 < n and cmd[i + 1] == "|":
+                    return None
+                parts.append("".join(buf).strip())
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    if in_single or in_double:
+        return None
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _is_lightweight_cim_pipeline(cmd: str) -> bool:
+    """Return True for bounded Get-CimInstance queries with optional safe PS filter/select pipes."""
+    stages = _split_unquoted_pipes(cmd)
+    if not stages or len(stages) > 4:
+        return False
+    head = stages[0]
+    if not _BOUNDED_CIM_HEAD_RE.match(head):
+        return False
+    has_filter = bool(_BOUNDED_CIM_FILTER_RE.search(head))
+    has_small_class = bool(_BOUNDED_CIM_CLASS_RE.search(head))
+    has_where_stage = any(
+        re.match(r"^\s*(?:Where-Object|where|\?)\b", st, re.IGNORECASE) for st in stages[1:]
+    )
+    if not (has_filter or has_small_class or has_where_stage):
+        return False
+    return all(bool(_SAFE_PS_PIPE_STAGE_RE.match(st)) for st in stages[1:])
 
 _BOUNDED_GIT_LOG_RE = re.compile(
     r"^\s*git(?:\.exe)?\s+log\b",
@@ -1811,6 +1886,8 @@ def should_skip_command(cmd: str, args: dict[str, Any]) -> bool:
     if _SKIP_CMD_RE.match(stripped) or _INTERACTIVE_FLAG_RE.search(stripped):
         return True
     if not _has_unquoted_shell_meta(stripped) and _is_lightweight_passthrough_statement(stripped):
+        return True
+    if _is_lightweight_cim_pipeline(stripped):
         return True
     if not _has_unsafe_chain_meta(stripped):
         stmts = _split_shell_statements(stripped)
@@ -2465,8 +2542,6 @@ def process_hook_payload(
             shell_read_decision = _check_shell_read_bypass(cfg, cmd, cwd=cwd_arg)
             if shell_read_decision is not None:
                 return shell_read_decision
-        if should_skip_command(cmd, args):
-            return {"decision": "allow"}
         if cfg.guard_tool_loops and sid:
             guard_state = _load_session_guard(_session_guard_cache_path(cfg, sid))
             compact_ts = _get_compaction_epoch_ts(cfg)
@@ -2506,6 +2581,8 @@ def process_hook_payload(
                         "Do not repeat the exact same call back-to-back; reuse prior output, change arguments, or pivot."
                     ),
                 }
+        if should_skip_command(cmd, args):
+            return {"decision": "allow"}
         prefix = resolve_runner_prefix(runner_prefix)
         b64 = encode_command_b64(cmd)
         if _is_bounded_shell_file_slice(cmd, cfg.guard_read_max_lines):
@@ -3263,17 +3340,24 @@ def handle_pre_invocation(
                 note = cand_note
                 break
             if note:
+                note_purpose = str(note.get("purpose") or "consult")
+                warn_tag = (
+                    " (warn-only, non-blocking — verify types/config locally before applying)"
+                    if (note_purpose == "post_fix_review" and not _is_collab_arch)
+                    else ""
+                )
                 adv_msg = (
-                    f"[FrostByte Smart Collab Advisory | purpose={note.get('purpose') or 'consult'} "
+                    f"[FrostByte Smart Collab Advisory{warn_tag} | purpose={note_purpose} "
                     f"| source={note.get('source') or 'reviewer'} | model={note.get('model') or 'gemini-3-flash'} | fb_sid={rid}]\n"
                     f"{note.get('text') or ''}"
                 )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
-            # Mid-loop Stage-2 trigger: if Main IDE Model edited code mid-turn, start post_fix_review
-            # in background while verification/tests continue so review arrives before final summary.
+            # Mid-loop Stage-2 trigger: only when post_fix_review is enabled
+            # (opt-in via FROSTBYTE_POST_FIX_REVIEW=1 or FROSTBYTE_ARCHITECTURE=collaboration).
             if (
                 allow_bg
                 and auto_enabled
+                and collab_blackboard.post_fix_review_enabled()
                 and policy in ("smart", "aggressive")
                 and (str(board.get("last_route") or "") == "tools" or bool(board.get("requires_post_review")))
                 and bool(board.get("requires_post_review"))

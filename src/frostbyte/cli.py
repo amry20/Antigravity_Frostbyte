@@ -255,6 +255,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cstats = sub.add_parser("ctx-stats", help="Show SQLite FTS5 ContextStore statistics")
     p_cstats.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON stats")
 
+    p_cprune = sub.add_parser(
+        "ctx-prune",
+        aliases=["prune-db"],
+        help="Prune stale SQLite FTS5 ContextStore sources and VACUUM disk space",
+    )
+    p_cprune.add_argument("--days", type=float, default=14.0, help="Delete sources unaccessed for N days (default: 14)")
+    p_cprune.add_argument("--max-sources", type=int, default=2000, help="Keep at most N most-recent sources (default: 2000)")
+    p_cprune.add_argument("--no-vacuum", action="store_true", help="Skip SQLite VACUUM after pruning")
+    p_cprune.add_argument("--force-vacuum", action="store_true", help="Run SQLite VACUUM even if 0 rows were deleted")
+    p_cprune.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary")
+
     p_mem = sub.add_parser("memory", help="Inspect and update structured epoch memory (ideas, decisions, hashes)")
     mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
     p_mem_list = mem_sub.add_parser("list", help="List persisted epoch memory sessions")
@@ -1624,12 +1635,14 @@ def main(argv: list[str] | None = None) -> int:
         codex_dir = default_codex_home()
         codex_installed = (codex_dir / "plugins" / "frostbyte").is_dir()
         codex_issues = validate_codex_integration(codex_dir) if codex_installed else ["Codex integration not yet installed"]
+        ctx_db_bytes = cfg.context_db_path.stat().st_size if cfg.context_db_path.is_file() else 0
         report = {
             "version": __version__,
             "python": sys.version.split()[0],
             "frostbyte_on_path": bool(shutil.which("frostbyte")),
             "data_dir": str(cfg.data_dir),
             "ledger_exists": cfg.ledger_path.is_file(),
+            "context_db_bytes": ctx_db_bytes,
             "plugin_target": str(target),
             "plugin_installed": installed,
             "plugin_issues": issues,
@@ -1638,6 +1651,10 @@ def main(argv: list[str] | None = None) -> int:
             "codex_issues": codex_issues,
             "hygiene": audit_gemini_hygiene(),
         }
+        if ctx_db_bytes >= 50 * 1024 * 1024:
+            report["context_db_warning"] = (
+                f"context.db is {ctx_db_bytes / (1024 * 1024):.1f} MB; run 'frostbyte ctx-prune' to reclaim space"
+            )
         if getattr(args, "doc_drift", False):
             from .dev_tools import detect_doc_drift
 
@@ -1664,6 +1681,30 @@ def main(argv: list[str] | None = None) -> int:
             launch_ide=args.launch_ide,
             kill_ide_on_exit=args.kill_ide_on_exit,
         )
+
+    if args.subcommand in ("ctx-prune", "prune-db"):
+        from .context_store import ContextStore
+
+        store = ContextStore(cfg.context_db_path)
+        res = store.prune_db(
+            older_than_days=args.days,
+            max_sources=args.max_sources,
+            vacuum=not args.no_vacuum,
+            force_vacuum=args.force_vacuum,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        else:
+            mb_before = res["db_bytes_before"] / (1024 * 1024)
+            mb_after = res["db_bytes_after"] / (1024 * 1024)
+            mb_saved = res["bytes_reclaimed"] / (1024 * 1024)
+            sys.stdout.write(
+                f"frostbyte ctx-prune: deleted {res['sources_deleted']} sources "
+                f"({res['sources_remaining']} remaining), {res['slot_cache_deleted']} slot_cache, "
+                f"{res['epoch_memory_deleted']} epoch_memory; "
+                f"db {mb_before:.1f} MB -> {mb_after:.1f} MB (reclaimed {mb_saved:.1f} MB, vacuumed={res['vacuumed']})\n"
+            )
+        return 0
 
     if args.subcommand == "ctx-index":
         from .context_store import ContextStore

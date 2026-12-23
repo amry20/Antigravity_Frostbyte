@@ -2227,7 +2227,14 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 return {"task_id": f"t-{len(dispatched)}"}
 
             with (
-                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "", "FROSTBYTE_COLLAB_DIR": str(cdir)}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PYTEST_CURRENT_TEST": "",
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_POST_FIX_REVIEW": "1",
+                    },
+                ),
                 patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
             ):
                 handle_pre_invocation(
@@ -2242,7 +2249,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 )
             self.assertEqual(dispatched, [], "post_fix_review must defer while idf.py build is in-flight")
 
-            # Once idf.py build completes with exit_code=0, post_fix_review dispatches normally
+            # Once idf.py build completes with exit_code=0, post_fix_review dispatches normally (when opted-in)
             collab_blackboard.record_test_evidence(
                 sid,
                 command="idf.py build",
@@ -2251,7 +2258,14 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 base_dir=cdir,
             )
             with (
-                patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "", "FROSTBYTE_COLLAB_DIR": str(cdir)}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PYTEST_CURRENT_TEST": "",
+                        "FROSTBYTE_COLLAB_DIR": str(cdir),
+                        "FROSTBYTE_POST_FIX_REVIEW": "1",
+                    },
+                ),
                 patch("frostbyte.hook._try_dashboard_collab_dispatch", side_effect=fake_disp),
             ):
                 handle_pre_invocation(

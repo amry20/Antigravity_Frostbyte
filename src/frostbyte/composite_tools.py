@@ -1255,9 +1255,11 @@ def batch_search(
             pattern = item
             sub_path = None
             is_regex = True
+            regex_explicit = False
         elif isinstance(item, dict):
             pattern = str(item.get("pattern") or item.get("query") or "")
             sub_path = item.get("path")
+            regex_explicit = "regex" in item
             is_regex = bool(item.get("regex", True))
         else:
             continue
@@ -1269,31 +1271,43 @@ def batch_search(
             section_specs.append((f"## `{pattern}`", [f"[path not found: {sub_path}]"]))
             continue
 
-        hits = (
-            _search_with_rg(
-                rg_bin,
-                pattern,
-                target_root,
-                is_regex=is_regex,
-                limit=max_results_per_query,
-                context_lines=ctx,
-                timeout_s=min(10.0, rem),
-                base_root=base_root,
+        def _run_one(use_regex: bool) -> list[str]:
+            rem_local = max(0.2, deadline - time.monotonic())
+            res_rg = (
+                _search_with_rg(
+                    rg_bin,
+                    pattern,
+                    target_root,
+                    is_regex=use_regex,
+                    limit=max_results_per_query,
+                    context_lines=ctx,
+                    timeout_s=min(10.0, rem_local),
+                    base_root=base_root,
+                )
+                if rg_bin
+                else None
             )
-            if rg_bin
-            else None
-        )
-        if hits is None:
+            if res_rg is not None:
+                return res_rg
             rem_fb = max(0.2, deadline - time.monotonic())
-            hits = _search_python_fallback(
+            return _search_python_fallback(
                 pattern,
                 target_root,
-                is_regex=is_regex,
+                is_regex=use_regex,
                 limit=max_results_per_query,
                 context_lines=ctx,
                 timeout_s=min(5.0, rem_fb),
                 base_root=base_root,
             )
+
+        hits = _run_one(is_regex)
+        if (
+            is_regex
+            and not regex_explicit
+            and len(hits) == 1
+            and hits[0].startswith("[invalid regex:")
+        ):
+            hits = _run_one(False)
 
         if hits:
             hit_truncated = any(h.startswith("[TRUNCATED:") for h in hits)

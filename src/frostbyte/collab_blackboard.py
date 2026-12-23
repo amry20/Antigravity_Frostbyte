@@ -240,6 +240,19 @@ def collaboration_enabled() -> bool:
     return architecture_mode() == "collaboration"
 
 
+def post_fix_review_enabled() -> bool:
+    """Return True if automatic background post_fix_review is enabled.
+
+    Disabled by default in verifier architecture to avoid false-positive
+    FIX_NEEDED advisories when type/config definitions are outside the diff.
+    Opt in via FROSTBYTE_POST_FIX_REVIEW=1 or FROSTBYTE_ARCHITECTURE=collaboration.
+    """
+    raw = os.environ.get("FROSTBYTE_POST_FIX_REVIEW")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return architecture_mode() == "collaboration"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
