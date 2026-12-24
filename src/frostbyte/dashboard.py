@@ -1867,26 +1867,52 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     load_byom_config,
                     save_byom_config,
                 )
-                from .byom.gateway import probe_model
+                from .byom.gateway import fetch_provider_models, probe_model
                 from .byom.ide_sync import apply_sync, remove_sync
 
                 cfg_byom = load_byom_config(m_dir)
                 try:
+                    if path == "/api/byom/fetch-models":
+                        base_url = str(body.get("base_url") or "").strip()
+                        dialect = str(body.get("dialect") or "openai-compatible").strip().lower()
+                        api_key = str(body.get("api_key") or "").strip()
+                        api_key_env = str(body.get("api_key_env") or "").strip()
+                        pid = str(body.get("provider_id") or "").strip()
+                        is_masked_or_empty = (not api_key) or (api_key == MASKED_SECRET) or (set(api_key) == {"•"})
+                        if is_masked_or_empty and not api_key_env:
+                            existing = next(
+                                (
+                                    p for p in cfg_byom.providers
+                                    if (pid and p.id.lower() == pid.lower())
+                                    or (base_url and p.base_url.rstrip("/").lower() == base_url.rstrip("/").lower())
+                                ),
+                                None,
+                            )
+                            if existing is not None:
+                                api_key = existing.resolved_api_key()
+                        res = fetch_provider_models(
+                            base_url=base_url,
+                            dialect=dialect,
+                            api_key=api_key,
+                            api_key_env=api_key_env,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
                     if path == "/api/byom/provider":
                         raw_p = body.get("provider") if isinstance(body.get("provider"), dict) else body
                         pid = str(raw_p.get("id") or "").strip()
                         if not pid:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "provider id is required"})
                             return
-                        existing = next((p for p in cfg_byom.providers if p.id == pid), None)
+                        existing = next((p for p in cfg_byom.providers if p.id.lower() == pid.lower()), None)
                         new_p = BYOMProviderConfig.from_dict(raw_p)
                         if existing is not None:
-                            if new_p.api_key == MASKED_SECRET:
+                            if not new_p.api_key or new_p.api_key == MASKED_SECRET or set(new_p.api_key) == {"•"}:
                                 new_p.api_key = existing.api_key
                             for hk, hv in list(new_p.custom_headers.items()):
-                                if hv == MASKED_SECRET and hk in existing.custom_headers:
+                                if (hv == MASKED_SECRET or set(hv) == {"•"}) and hk in existing.custom_headers:
                                     new_p.custom_headers[hk] = existing.custom_headers[hk]
-                            cfg_byom.providers = [new_p if p.id == pid else p for p in cfg_byom.providers]
+                            cfg_byom.providers = [new_p if p.id.lower() == pid.lower() else p for p in cfg_byom.providers]
                         else:
                             cfg_byom.providers.append(new_p)
                         save_byom_config(cfg_byom, m_dir)

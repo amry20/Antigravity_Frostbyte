@@ -110,6 +110,95 @@ def detect_local_runtimes(*, timeout: float = 1.5) -> list[dict[str, Any]]:
     return found
 
 
+def fetch_provider_models(
+    *,
+    base_url: str,
+    dialect: str = "openai-compatible",
+    api_key: str = "",
+    api_key_env: str = "",
+    custom_headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Fetch available model IDs from an OpenAI-compatible or Anthropic provider."""
+    import os
+
+    t0 = time.monotonic()
+    try:
+        base = validate_provider_base_url(base_url)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "models": [], "elapsed_ms": 0}
+
+    key = (api_key or "").strip()
+    if not key and api_key_env:
+        key = os.environ.get(api_key_env.strip(), "").strip()
+
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "AntigravityFrostByte-BYOM/1.0"}
+    if custom_headers:
+        headers.update(custom_headers)
+
+    if dialect == "anthropic-messages":
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        if key:
+            headers.setdefault("x-api-key", key)
+        headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
+    else:
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        if key:
+            headers.setdefault("Authorization", f"Bearer {key}")
+
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            data = json.loads(raw)
+        models: list[str] = []
+        if isinstance(data, dict):
+            items = data.get("data") or data.get("models") or []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str) and item.strip():
+                        models.append(item.strip())
+                    elif isinstance(item, dict):
+                        mid = str(item.get("id") or item.get("name") or "").strip()
+                        if mid:
+                            models.append(mid)
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, str) and item.strip():
+                    models.append(item.strip())
+                elif isinstance(item, dict) and item.get("id"):
+                    models.append(str(item["id"]).strip())
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        unique_models = []
+        for m in models:
+            if m not in seen:
+                seen.add(m)
+                unique_models.append(m)
+        return {
+            "ok": True,
+            "url": url,
+            "models": unique_models,
+            "count": len(unique_models),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    except urllib.error.HTTPError as exc:
+        return {
+            "ok": False,
+            "status": int(exc.code),
+            "error": f"HTTP {exc.code} from {url}",
+            "models": [],
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc)[:200],
+            "models": [],
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+
 def _build_upstream_request(
     target: ResolvedTarget,
     gemini_req: dict[str, Any],

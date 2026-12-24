@@ -615,3 +615,45 @@ def test_dashboard_byom_api_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtur
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["ok"] is True
 
+
+def test_fetch_provider_models_endpoint(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from frostbyte.config import Config
+    from frostbyte.dashboard import make_handler
+
+    class _MockModelsHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            assert self.path == "/v1/models"
+            assert self.headers.get("Authorization") == "Bearer test_key_123"
+            body = json.dumps({"data": [{"id": "gpt-4o-mini"}, {"id": "claude-sonnet-4-5"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock_srv, mock_url = _start_mock_server(_MockModelsHandler)
+    cfg_fb = replace(Config.from_env(), data_dir=tmp_path)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    dash_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg_fb, mitm_dir=mitm_dir))
+    threading.Thread(target=dash_srv.serve_forever, daemon=True).start()
+    dash_base = f"http://127.0.0.1:{dash_srv.server_port}"
+    try:
+        st, out = _http_json(f"{dash_base}/api/byom/fetch-models", {
+            "base_url": f"{mock_url}/v1",
+            "dialect": "openai-compatible",
+            "api_key": "test_key_123",
+        })
+        assert st == 200
+        assert out["ok"] is True
+        assert out["models"] == ["gpt-4o-mini", "claude-sonnet-4-5"]
+    finally:
+        dash_srv.shutdown()
+        dash_srv.server_close()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
