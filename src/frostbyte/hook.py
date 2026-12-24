@@ -12,6 +12,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from .config import Config
@@ -398,20 +399,28 @@ def _check_and_record_session_read(
     file_path = Path(abs_path)
     if file_path.suffix.lower() in _NON_TEXT_SUFFIXES:
         return None
+    fingerprint_limit = 1024 * 1024
     try:
         st = file_path.stat()
+        if not S_ISREG(st.st_mode) or st.st_size > fingerprint_limit:
+            return None
+        with file_path.open("rb") as handle:
+            content = handle.read(fingerprint_limit + 1)
+        if len(content) != st.st_size or file_path.stat().st_mtime_ns != st.st_mtime_ns:
+            return None
+        fingerprint = hashlib.sha256(content).hexdigest()
     except OSError:
         return None
 
     norm_path = _normalize_path(abs_path)
     rng_key = _read_range_key(tool_name, args)
     key = f"{norm_path}|{rng_key}"
-    full_key = f"{norm_path}|None:None:None"
     cache_path = _session_read_cache_path(cfg, sid)
     entries = _load_session_reads(cache_path)
     now = time.time()
     compact_ts = _get_compaction_epoch_ts(cfg)
-    prev = entries.get(key) or (entries.get(full_key) if key != full_key else None)
+    # A prior full read may have been condensed. Dedup only the exact range.
+    prev = entries.get(key)
     retry_allows = 0
     warned_once = False
     if isinstance(prev, dict):
@@ -430,6 +439,7 @@ def _check_and_record_session_read(
             and step_ok
             and prev.get("mtime_ns") == st.st_mtime_ns
             and prev.get("size") == st.st_size
+            and prev.get("fingerprint") == fingerprint
         ):
             if not prev.get("warned_once"):
                 prev["warned_once"] = True
@@ -457,6 +467,7 @@ def _check_and_record_session_read(
         "path": norm_path,
         "mtime_ns": st.st_mtime_ns,
         "size": st.st_size,
+        "fingerprint": fingerprint,
         "ts": now,
         "step_idx": step_idx,
         "compact_epoch": compact_ts,

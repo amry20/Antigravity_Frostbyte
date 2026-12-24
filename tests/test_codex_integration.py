@@ -107,7 +107,7 @@ def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_pat
     assert collector is not None
     sse_chunk = (
         'data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}\n\n'
-        'data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.4",'
+        'data: {"type":"response.completed","response":{"id":"resp_http","status":"completed","model":"gpt-5.4",'
         '"usage":{"input_tokens":4000,"input_tokens_details":{"cached_tokens":3200},'
         '"output_tokens":250,"output_tokens_details":{"reasoning_tokens":80},"total_tokens":4250}}}\n\n'
     ).encode("utf-8")
@@ -123,6 +123,7 @@ def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_pat
     assert resp_outcome.usage_entry is not None
     assert resp_outcome.usage_entry["prompt_tokens"] == 4000
     assert resp_outcome.usage_entry["cached_tokens"] == 3200
+    assert resp_outcome.usage_entry["codex_response_id"] == "resp_http"
     assert resp_outcome.usage_entry["transport"] == "http"
     assert resp_outcome.usage_entry["wire_rewritten"] is True
     assert resp_outcome.usage_entry["wire_req_bytes"] < resp_outcome.usage_entry["req_bytes"]
@@ -163,6 +164,7 @@ def test_codex_websocket_interception_rewrites_and_records_usage(tmp_path: Path)
     ws_done = {
         "type": "response.completed",
         "response": {
+            "id": "resp_websocket",
             "status": "completed",
             "model": "gpt-5.4",
             "usage": {
@@ -186,6 +188,7 @@ def test_codex_websocket_interception_rewrites_and_records_usage(tmp_path: Path)
     assert len(usage_lines) == 1
     row = json.loads(usage_lines[0])
     assert row["cached_tokens"] == 900
+    assert row["codex_response_id"] == "resp_websocket"
     assert row["model"] == "gpt-5.4"
     assert row["transport"] == "websocket"
     assert row["wire_rewritten"] is True

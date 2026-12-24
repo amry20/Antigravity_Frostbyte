@@ -298,7 +298,7 @@ class TestHookContract(unittest.TestCase):
             }
             self.assertEqual(process_hook_payload(read_1, config=cfg), {"decision": "allow"})
 
-            # Exact same range + unchanged mtime/size -> 1st duplicate denies once, immediate retry recovers
+            # An unchanged exact range denies once, then an immediate retry recovers.
             read_2 = {
                 "conversationId": "sess-dedup-1",
                 "stepIdx": 2,
@@ -357,6 +357,30 @@ class TestHookContract(unittest.TestCase):
             # Large step gap (e.g. post-compaction) allows re-read
             far_step = {**read_2, "stepIdx": 40}
             self.assertEqual(process_hook_payload(far_step, config=cfg), {"decision": "allow"})
+
+    def test_session_read_dedup_allows_new_slice_and_same_timestamp_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=Path(tmp), guard_reads=True, guard_read_dedup=True)
+            path = Path(tmp) / "small.py"
+            path.write_bytes(b"a = 1\nb = 2\n")
+            payload = {
+                "conversationId": "sess-exact-slice",
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "read_file", "args": {"Path": str(path)}},
+            }
+            self.assertEqual(process_hook_payload(payload, config=cfg), {"decision": "allow"})
+
+            payload["toolCall"]["args"].update(StartLine=2, EndLine=2)
+            self.assertEqual(process_hook_payload(payload, config=cfg), {"decision": "allow"})
+            self.assertEqual(process_hook_payload(payload, config=cfg)["decision"], "deny")
+
+            before = path.stat()
+            path.write_bytes(b"a = 1\nb = 3\n")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(path.stat().st_size, before.st_size)
+            self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(process_hook_payload(payload, config=cfg), {"decision": "allow"})
+            self.assertEqual(process_hook_payload(payload, config=cfg)["decision"], "deny")
 
     def test_read_guard_enforces_byte_limit_on_short_wide_and_minified_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

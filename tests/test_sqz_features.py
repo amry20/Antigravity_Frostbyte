@@ -150,6 +150,33 @@ def test_runner_reads_current_file_after_edit_move_and_delete(tmp_path: Path) ->
     assert read(destination)[0] != 0
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows shell")
+def test_runner_searches_current_file_after_edit_move_and_delete(tmp_path: Path) -> None:
+    config = Config(data_dir=tmp_path / "frostbyte", llm_enabled=False)
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+
+    def search(path: Path) -> tuple[int, str]:
+        return run_wrapped_command(
+            f"Select-String -LiteralPath {path.name} -Pattern marker",
+            config=config,
+            cwd=str(tmp_path),
+            shell_mode="powershell",
+        )
+
+    source.write_text("marker before\n", encoding="utf-8")
+    assert "marker before" in search(source)[1]
+    source.write_text("marker edited\n", encoding="utf-8")
+    assert "marker edited" in search(source)[1]
+    assert "marker before" not in search(source)[1]
+
+    source.rename(destination)
+    assert "marker edited" in search(destination)[1]
+    assert search(source)[0] != 0
+    destination.unlink()
+    assert search(destination)[0] != 0
+
+
 def test_sandbox_skips_indexing_secrets(tmp_path: Path) -> None:
     store = ContextStore(tmp_path / "ctx.db")
     res = execute_code(

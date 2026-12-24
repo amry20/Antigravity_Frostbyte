@@ -117,7 +117,7 @@ class SensitiveOutlineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._ws(root)
-            out = debate_engine._outline_single_file(root, "src/frostbyte/state_store.py:1-20")
+            out = debate_engine._outline_single_file(root / "src" / "..", "src/frostbyte/state_store.py:1-20")
             self.assertIn("outline only - sensitive module", out)
             self.assertIn("load_cookie@L4", out)
             self.assertNotIn("raw-cookie-value", out)

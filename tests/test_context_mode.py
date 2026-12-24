@@ -172,6 +172,48 @@ class ContextStoreTests(unittest.TestCase):
         self.assertTrue(head_part.splitlines()[-1].endswith("delta"))
         self.assertTrue(tail_part.splitlines()[0].startswith("LINE_"))
 
+    def test_archive_hints_locate_omitted_root_cause(self) -> None:
+        from subprocess import CompletedProcess
+
+        from frostbyte.dev_tools import diagnose_command
+        from frostbyte.runner import run_wrapped_command
+
+        evidence = "ROOT_CAUSE RETRY_ZERO_REJECTED"
+        lines = [f"INFO pipeline sample {i:04d} completed successfully" for i in range(360)]
+        lines[159:161] = ["", evidence]
+        raw = "\r\n".join(lines)
+        cfg = Config(data_dir=self.db_path.parent, max_bytes=2048)
+        for pathway in ("diagnose", "runner", "externalize"):
+            with self.subTest(pathway=pathway):
+                if pathway == "diagnose":
+                    completed = CompletedProcess("diagnose_fixture", returncode=1, stdout=raw, stderr="")
+                    with patch("frostbyte.dev_tools.subprocess.run", return_value=completed):
+                        preview = diagnose_command("diagnose_fixture", store=self.store, max_bytes=2048)
+                elif pathway == "runner":
+                    with patch("frostbyte.runner.execute_raw_command", return_value=(1, raw)):
+                        code, preview = run_wrapped_command("python diagnose_fixture.py", config=cfg)
+                    self.assertEqual(code, 1)
+                else:
+                    payload = {"output": raw}
+                    contents = [{"parts": [{"functionResponse": {"name": "diagnose", "response": payload}}]}]
+                    result = externalize_large_function_responses(contents, self.store, min_bytes=4096)
+                    self.assertEqual(result["externalized"], 1)
+                    preview = payload["output"]
+
+                self.assertNotIn(evidence, preview)
+                self.assertIn("Read lines 158-164 via fb_read_slices", preview)
+                source_id = self.store.list_sources()[0]["id"]
+                self.assertRegex(preview, rf"source(?:_id=| #){source_id}\b")
+                recovered = self.store.read_lines(source_id, start_line=158, end_line=164)
+                self.assertIsNotNone(recovered)
+                self.assertIn(f"161: {evidence}", recovered["lines"])
+                self.assertIn(f'ctx-search --source {source_id} --limit 1 "root cause"', preview)
+                hits = self.store.search("root cause", source_id=source_id, limit=1)
+                self.assertTrue(any(evidence in hit.body for hit in hits))
+                self.assertIn(f'frostbyte ctx-search --source {source_id} "root cause"', preview)
+                hits = self.store.search("root cause", source_id=source_id)
+                self.assertTrue(any(evidence in hit.body for hit in hits))
+
     def test_context_store_read_lines(self) -> None:
         raw = "\n".join(f"row_{i}" for i in range(1, 15))
         res = self.store.index_text("cmd:rows", raw)

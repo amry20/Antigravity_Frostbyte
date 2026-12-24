@@ -38,7 +38,7 @@ class ReexportSliceTests(unittest.TestCase):
     def test_relative_import_follow(self) -> None:
         api = _mk(self.ws / "pkg" / "api.py", "from .impl import FrozenPrefixStore\n\n__all__ = ['FrozenPrefixStore']\n")
         label, snippet = smart_router._slice_file_by_spec(
-            api, "pkg/api.py", "FrozenPrefixStore", 8192, root=self.ws
+            api, "pkg/api.py", "FrozenPrefixStore", 8192, root=self.ws / "pkg" / ".."
         )
         self.assertIn("pkg/impl.py", label)
         self.assertIn("class FrozenPrefixStore", snippet)

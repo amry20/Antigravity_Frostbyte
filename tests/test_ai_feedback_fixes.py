@@ -345,6 +345,9 @@ class TestAIFeedbackFixes(unittest.TestCase):
                 self.assertIn("[fb_diagnose PASS", out_ps)
                 self.assertIn("IDF_READY", out_ps)
 
+                out_missing = diagnose_command('. ".\\missing.ps1"; Write-Output CONTINUED', cwd=str(root))
+                self.assertIn("[fb_diagnose FAIL", out_missing)
+
                 # 3) Wrapped `powershell -Command '...'` with failing native command MUST propagate rc != 0
                 fail_py = root / "fail_exit.py"
                 fail_py.write_text("import sys; print('BOOM_EXIT_1'); sys.exit(1)\n", encoding="utf-8")

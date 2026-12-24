@@ -24,7 +24,6 @@ _IDEMPOTENT_RE = re.compile(
     r"|rg(?:\s|$)"
     r"|grep(?:\s|$)"
     r"|findstr(?:\s|$)"
-    r"|Select-String(?:\s|$)"
     r"|cat(?:\s|$)"
     r"|head(?:\s|$)"
     r"|tail(?:\s|$)"
@@ -42,9 +41,10 @@ _NON_IDEMPOTENT_FLAG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Strictly read-only PowerShell projection pipelines (e.g. Get-ChildItem ... | Select-Object ...)
+# Select-String can read mutable paths/globs. The TTL cache has no file dependency tracking.
+# Allow only these PowerShell heads for read-only projection pipelines.
 _READONLY_PS_HEAD_RE = re.compile(
-    r"^\s*(?:Get-ChildItem|gci|Get-Content|Select-String)(?:\s|$)",
+    r"^\s*(?:Get-ChildItem|gci|Get-Content)(?:\s|$)",
     re.IGNORECASE,
 )
 _READONLY_PS_STAGE_RE = re.compile(

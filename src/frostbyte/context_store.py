@@ -1106,6 +1106,39 @@ def _extract_semantic_pins(
     return joined
 
 
+_ROOT_CAUSE_RE = re.compile(r"\broot[ _-]+cause(?:[:=\s]|$)", re.IGNORECASE)
+
+
+def archive_recovery_hint(index: IndexResult, raw_text: str, *, preview: str = "") -> str:
+    """Point to an omitted diagnostic in a line-preserving archive."""
+    cli_search = f"frostbyte ctx-search --source {index.source_id} --limit 1"
+    fallback = f'{cli_search} "<error or symbol>".'
+    # Transformed formats can have different line numbers from the original.
+    if index.source_type not in {"text", "log"} or (
+        raw_text.lstrip().startswith("<") and _detect_source_type(raw_text) == "html"
+    ):
+        return fallback
+
+    error_line = None
+    query = "error"
+    lines = raw_text.splitlines()
+    for number, line in enumerate(lines, 1):
+        if _ROOT_CAUSE_RE.search(line) and line not in preview:
+            error_line = number
+            query = "root cause"
+            break
+        clean_line = line.strip()
+        if _PIN_ERR_LINE_RE.fullmatch(clean_line) and line not in preview:
+            error_line = number
+            query = clean_line.split(maxsplit=1)[0].split(":", 1)[0][:64]
+
+    if error_line is None:
+        return fallback
+    start = max(1, error_line - 3)
+    end = min(len(lines), error_line + 3)
+    return f'Read lines {start}-{end} via fb_read_slices or {cli_search} "{query}".'
+
+
 def externalize_large_function_responses(
     contents: list[Any],
     store: ContextStore,
@@ -1156,12 +1189,11 @@ def externalize_large_function_responses(
         nl_tail = tail_cut.find("\n", 0, min(len(tail_cut), 240))
         if nl_tail != -1 and nl_tail + 1 < len(tail_cut):
             tail_cut = tail_cut[nl_tail + 1 :]
+        hint = archive_recovery_hint(res, raw_text, preview=f"{head_cut}\n{tail_cut}")
         stub = (
             f"{head_cut}\n\n"
             f"[frostbyte: archived in ContextStore source #{res.source_id} "
-            f"({raw_bytes:,} B, {res.chunks} chunks).{pin_clause} "
-            f"Read lines via fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
-            f"or query via fb_search(source_id={res.source_id}, queries=[...])]\n\n"
+            f"({raw_bytes:,} B, {res.chunks} chunks).{pin_clause} {hint}]\n\n"
             f"{tail_cut}"
         )
         if len(stub) >= len(basis):
@@ -1441,9 +1473,8 @@ def prune_expired_tool_outputs(
         res = store.index_text(label, raw_text, source_type=ctype)
         stub = (
             f"[pruned {len(raw_text):,} chars from turn #{turn_idx} ({tool_name}); "
-            f"archived in ContextStore source #{res.source_id}; re-read via "
-            f"fb_read_slices(requests=[{{'source_id': {res.source_id}, 'start_line': 1, 'end_line': 200}}]) "
-            f"or fb_search(source_id={res.source_id}, queries=[...]) if needed]"
+            f"archived in ContextStore source #{res.source_id} (source_id={res.source_id}). "
+            f"{archive_recovery_hint(res, raw_text)}]"
         )
         if len(stub) >= len(raw_text):
             return None

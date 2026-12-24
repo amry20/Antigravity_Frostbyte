@@ -18,7 +18,7 @@ from .composite_tools import (
     is_vendored_or_backup_dir,
 )
 from .condenser import condense, strip_ansi, strip_clixml
-from .context_store import ContextStore
+from .context_store import ContextStore, archive_recovery_hint
 from .refs import _iter_source_files, find_references
 from .runner import (
     _TEST_RUNNER_CMD_RE,
@@ -97,7 +97,11 @@ def _resolve_error_path(
         return None
     p = Path(cleaned)
     if p.is_absolute():
-        return p if p.is_file() else None
+        try:
+            resolved = p.resolve()
+            return resolved if resolved.is_file() else None
+        except OSError:
+            return None
     for root_cand in (base_dir, *(extra_base_dirs or ())):
         try:
             cand = (root_cand / p).resolve()
@@ -399,22 +403,19 @@ def _prepare_diagnose_command(raw_cmd: str) -> tuple[list[str] | str, bool, Path
         return argv, False, tmp_script
 
     m_ps = _DIAG_PWSH_WRAP_RE.match(raw_cmd)
-    if m_ps:
-        eff_ps = _strip_outer_quotes_if_balanced(m_ps.group(1))
-        if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_ps):
-            eff_ps = f"& {eff_ps}"
-        argv, tmp_script = _prepare_shell_argv(eff_ps, shell_mode="auto")
-        return argv, False, tmp_script
-
-    # Preserve cmd.exe compatibility for explicit && / || chaining without PS syntax.
-    if (" && " in raw_cmd or " || " in raw_cmd) and not _DIAG_PS_SYNTAX_RE.search(raw_cmd):
+    # Preserve cmd.exe compatibility for && / || chaining outside explicit PowerShell.
+    if not m_ps and (" && " in raw_cmd or " || " in raw_cmd) and not _DIAG_PS_SYNTAX_RE.search(raw_cmd):
         argv, tmp_script = _prepare_shell_argv(raw_cmd, shell_mode="cmd")
         return argv, False, tmp_script
 
-    eff_cmd = unwrap_windows_shell_wrapper(raw_cmd)
+    eff_cmd = (
+        _strip_outer_quotes_if_balanced(m_ps.group(1))
+        if m_ps
+        else unwrap_windows_shell_wrapper(raw_cmd)
+    )
     if _DIAG_LEADING_QUOTED_EXE_RE.match(eff_cmd):
         eff_cmd = f"& {eff_cmd}"
-    argv, tmp_script = _prepare_shell_argv(eff_cmd, shell_mode="auto")
+    argv, tmp_script = _prepare_shell_argv(f"$ErrorActionPreference = 'Stop'\n{eff_cmd}", shell_mode="auto")
     return argv, False, tmp_script
 
 
@@ -479,6 +480,7 @@ def diagnose_command(
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     source_note = ""
+    idx = None
     if store is not None and combined:
         try:
             idx = store.index_text(
@@ -536,7 +538,10 @@ def diagnose_command(
         max_projects=3,
     )
 
-    parts = [header, "\n## Diagnostics\n" + cond.text]
+    parts = [header]
+    if idx is not None and cond.condensed:
+        parts.append(archive_recovery_hint(idx, combined, preview=cond.text))
+    parts.append("\n## Diagnostics\n" + cond.text)
     if locs or proj_contexts:
         if locs and proj_contexts:
             parts.append(

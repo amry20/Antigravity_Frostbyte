@@ -4268,8 +4268,16 @@ class MitmPipeline:
             usage = collector.summary()
         else:
             cenc = _header_get(resp_headers, "content-encoding")
-            usage = SSEUsageCollector(content_encoding=cenc).feed_json_bytes(raw_content or b"")
+            collector = SSEUsageCollector(content_encoding=cenc)
+            usage = collector.feed_json_bytes(
+                raw_content or (raw_text or "").encode("utf-8", errors="replace")
+            )
 
+        codex_response_id = ""
+        if req_meta.get("is_codex"):
+            codex_response_id = collector.response_id or self._extract_response_id(
+                raw_text=raw_text, raw_content=raw_content
+            )
         elapsed_ms = max(0, int((time.monotonic() - req_meta["start_mono"]) * 1000))
         status_code = int(status_code)
         if status_code == 200 and req_meta.get("session_key") is not None:
@@ -4279,14 +4287,11 @@ class MitmPipeline:
                 self._last_session_response_wall[skey] = time.time()
                 self._save_session_activity()
             if req_meta.get("is_codex"):
-                resp_id = collector.response_id if isinstance(collector, SSEUsageCollector) else ""
-                if not resp_id:
-                    resp_id = self._extract_response_id(raw_text=raw_text, raw_content=raw_content)
-                if resp_id:
+                if codex_response_id:
                     if req_meta.get("is_prewarm"):
-                        self._record_codex_prewarm_resp(resp_id)
+                        self._record_codex_prewarm_resp(codex_response_id)
                     if req_meta.get("session_pin_key"):
-                        self._record_codex_resp_session(resp_id, str(req_meta["session_pin_key"]))
+                        self._record_codex_resp_session(codex_response_id, str(req_meta["session_pin_key"]))
                 if req_meta.get("session_pin_key"):
                     output_items = collector.output_items if isinstance(collector, SSEUsageCollector) else []
                     if not output_items and (raw_text or raw_content):
@@ -4302,7 +4307,7 @@ class MitmPipeline:
                             pass
                     self.codex_chain_manager.observe_response(
                         session_pin_key=str(req_meta["session_pin_key"]),
-                        response_id=resp_id,
+                        response_id=codex_response_id,
                         prompt_tokens=int(usage.get("prompt_tokens") or 0),
                         output_items=output_items,
                         is_prewarm=bool(req_meta.get("is_prewarm")),
@@ -4747,6 +4752,9 @@ class MitmPipeline:
             "has_thought_parts": usage["has_thought_parts"],
             "response_bytes": usage["response_bytes"],
         }
+        if re.fullmatch(r"resp_[A-Za-z0-9_-]{1,128}", codex_response_id):
+            # Codex rollout token_usage_record carries the same provider response ID.
+            entry["codex_response_id"] = codex_response_id
         conn_meta = meta.get("frostbyte_conn") if isinstance(meta.get("frostbyte_conn"), dict) else {}
         alpn_val = str(conn_meta.get("server_alpn") or "")
         if not alpn_val and conn_meta.get("server_conn_id") and "curr_server_alpn" in locals():

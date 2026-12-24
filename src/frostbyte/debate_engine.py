@@ -1597,8 +1597,9 @@ def _outline_single_file(workspace: Path, target: str) -> str:
     if not base:
         return f"{target}: (empty target)"
     try:
-        p = (workspace / base.replace("\\", "/")).resolve()
-        p.relative_to(workspace)
+        root = workspace.resolve()
+        p = (root / base.replace("\\", "/")).resolve()
+        p.relative_to(root)
     except (ValueError, OSError):
         return f"{base}: (path outside workspace)"
     if not p.is_file():

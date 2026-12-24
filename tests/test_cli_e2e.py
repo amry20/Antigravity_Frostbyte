@@ -171,7 +171,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                 "hookEventName": "PreToolUse",
                 "toolCall": {
                     "name": "run_command",
-                    "args": {"CommandLine": "git status"},
+                    "args": {"CommandLine": "python -m pytest -q"},
                 },
             }
             proc = subprocess.run(

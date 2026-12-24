@@ -1923,10 +1923,11 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 "</Project>\n",
                 encoding="utf-8",
             )
+            reported_path = proj_dir / ".." / proj_dir.name / csproj.name
             script = root / "fake_msbuild.py"
             script.write_text(
                 "import sys\n"
-                f"print(r\"CSC : error CS0006: Metadata file 'D:\\build\\NSIDigitizerCore.dll' could not be found [{csproj}]\")\n"
+                f"print(r\"CSC : error CS0006: Metadata file 'D:\\build\\NSIDigitizerCore.dll' could not be found [{reported_path}]\")\n"
                 "sys.exit(1)\n",
                 encoding="utf-8",
             )
@@ -2097,13 +2098,13 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("memory.md", txt_code)
             self.assertNotIn("docs]", txt_code)
 
-    def test_read_slices_default_24kb_and_mcp_32kb_cap(self) -> None:
+    def test_read_slices_default_16kb_and_mcp_32kb_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = Config(data_dir=root / "data")
             store = ContextStore(cfg.context_db_path)
             reqs = []
-            # 4 files x ~4 KB each = ~16 KB (> old 8 KB cap, < new 24 KB default)
+            # Four slices exceed the 16 KB default and fit in the explicit 32 KB budget.
             for idx in range(4):
                 p = root / f"mod_{idx}.c"
                 lines = [f"int mod_{idx}_line_{i:03d} = {i}; // " + ("a" * 35) for i in range(60)]
@@ -2111,9 +2112,9 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                 reqs.append({"path": str(p), "start_line": 1, "end_line": 60})
 
             out = read_slices(reqs)
-            self.assertNotIn("remaining slices omitted", out)
-            for idx in range(4):
-                self.assertIn(f"mod_{idx}_line_059", out)
+            self.assertIn("remaining slices omitted", out)
+            self.assertIn("mod_2_line_059", out)
+            self.assertNotIn("mod_3_line_059", out)
 
             # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
             resp = handle_mcp_request(
@@ -2121,7 +2122,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 10,
                     "method": "tools/call",
-                    "params": {"name": "fb_read_slices", "arguments": {"requests": reqs}},
+                    "params": {"name": "fb_read_slices", "arguments": {"requests": reqs, "max_bytes": 32768}},
                 },
                 cfg,
                 store=store,

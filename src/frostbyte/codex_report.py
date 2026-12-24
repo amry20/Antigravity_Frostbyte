@@ -493,12 +493,174 @@ def build_codex_report(
     }
 
 
+def build_codex_rollout_report(
+    rollout: Path, usage_path: Path, *, limit: int = DEFAULT_LIMIT
+) -> dict[str, Any]:
+    """Attribute proxy telemetry to Codex turns by provider response ID."""
+    by_response: dict[str, tuple[dict[str, Any], tuple[int, int]]] = {}
+    turns: dict[tuple[str, str], dict[str, Any]] = {}
+    ambiguous_rollout: set[str] = set()
+    invalid_rollout_rows = 0
+    errors: list[str] = []
+
+    try:
+        with rollout.open(encoding="utf-8") as source:
+            for line in source:
+                try:
+                    record = json.loads(line, parse_constant=_reject_non_finite)
+                except ValueError:
+                    invalid_rollout_rows += 1
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "token_usage_record":
+                    continue
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    invalid_rollout_rows += 1
+                    continue
+                thread_id, turn_id, response_id = (
+                    payload.get(key) for key in ("thread_id", "turn_id", "response_id")
+                )
+                usage = payload.get("usage")
+                if not all(isinstance(key, str) and key for key in (thread_id, turn_id, response_id)) or not isinstance(usage, dict):
+                    invalid_rollout_rows += 1
+                    continue
+                input_tokens, _ = _safe_nonneg_int(usage.get("input_tokens"))
+                cached_tokens, _ = _safe_nonneg_int(usage.get("cached_input_tokens"))
+                if input_tokens is None or cached_tokens is None or cached_tokens > input_tokens:
+                    invalid_rollout_rows += 1
+                    continue
+                scope = (thread_id, turn_id)
+                counts = (input_tokens, cached_tokens)
+                if response_id in by_response:
+                    previous_turn, previous_counts = by_response[response_id]
+                    if previous_turn is not turns.get(scope) or previous_counts != counts:
+                        ambiguous_rollout.add(response_id)
+                    continue
+                turn = turns.setdefault(scope, {
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "responses": 0,
+                    "input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "matched_responses": 0,
+                    "ambiguous_responses": 0,
+                    "matched_input_tokens": 0,
+                    "matched_cached_input_tokens": 0,
+                    "token_count_mismatches": 0,
+                    "wire_rewritten_responses": 0,
+                    "matched_byte_pairs": 0,
+                    "matched_request_bytes": 0,
+                    "matched_wire_request_bytes": 0,
+                })
+                by_response[response_id] = (turn, counts)
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"Rollout unreadable ({type(exc).__name__})")
+
+    proxy_rows: dict[str, dict[str, Any]] = {}
+    ambiguous_proxy: set[str] = set()
+    invalid_proxy_rows = 0
+    try:
+        with usage_path.open(encoding="utf-8") as source:
+            for line in source:
+                try:
+                    row = json.loads(line, parse_constant=_reject_non_finite)
+                except ValueError:
+                    invalid_proxy_rows += 1
+                    continue
+                response_id = row.get("codex_response_id") if isinstance(row, dict) else None
+                if not isinstance(response_id, str) or response_id not in by_response:
+                    continue
+                if response_id in proxy_rows:
+                    ambiguous_proxy.add(response_id)
+                else:
+                    proxy_rows[response_id] = row
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"Proxy usage unreadable ({type(exc).__name__})")
+
+    for response_id, (turn, (input_tokens, cached_tokens)) in by_response.items():
+        if response_id in ambiguous_rollout:
+            turn["ambiguous_responses"] += 1
+            continue
+        turn["responses"] += 1
+        turn["input_tokens"] += input_tokens
+        turn["cached_input_tokens"] += cached_tokens
+        if response_id in ambiguous_proxy:
+            turn["ambiguous_responses"] += 1
+            continue
+        proxy = proxy_rows.get(response_id)
+        if proxy is None:
+            continue
+        turn["matched_responses"] += 1
+        turn["matched_input_tokens"] += input_tokens
+        turn["matched_cached_input_tokens"] += cached_tokens
+        if proxy.get("wire_rewritten") is True:
+            turn["wire_rewritten_responses"] += 1
+        req_bytes, _ = _safe_nonneg_int(proxy.get("req_bytes"))
+        wire_req_bytes, _ = _safe_nonneg_int(proxy.get("wire_req_bytes"))
+        if req_bytes is not None and wire_req_bytes is not None:
+            turn["matched_byte_pairs"] += 1
+            turn["matched_request_bytes"] += req_bytes
+            turn["matched_wire_request_bytes"] += wire_req_bytes
+        proxy_counts = tuple(_safe_nonneg_int(proxy.get(key))[0] for key in ("prompt_tokens", "cached_tokens"))
+        if proxy_counts != (input_tokens, cached_tokens):
+            turn["token_count_mismatches"] += 1
+
+    totals = {
+        key: sum(turn[key] for turn in turns.values())
+        for key in (
+            "responses", "input_tokens", "cached_input_tokens", "matched_responses",
+            "ambiguous_responses", "matched_input_tokens", "matched_cached_input_tokens",
+            "token_count_mismatches", "wire_rewritten_responses", "matched_byte_pairs",
+            "matched_request_bytes", "matched_wire_request_bytes",
+        )
+    }
+    return {
+        "mode": "rollout",
+        "totals": totals,
+        "turn_count": len(turns),
+        "turns": list(turns.values())[-limit:],
+        "invalid_rollout_rows": invalid_rollout_rows,
+        "invalid_proxy_rows": invalid_proxy_rows,
+        "errors": errors,
+        "exit_code": int(bool(errors)),
+    }
+
+
 def _fmt_val(val: Any) -> str:
     return "unknown" if val is None else str(val)
 
 
 def format_codex_report(report: dict[str, Any]) -> str:
-    """Format Codex chain state report into concise human-readable text."""
+    """Format a Codex chain state or rollout report into concise text."""
+    if report.get("mode") == "rollout":
+        totals = report["totals"]
+        lines = [
+            "FrostByte Codex Rollout Usage",
+            f"Model-reported tokens: input={totals['input_tokens']} cached={totals['cached_input_tokens']}",
+            (
+                f"Proxy matches by response ID: {totals['matched_responses']}/{totals['responses']} "
+                f"(ambiguous={totals['ambiguous_responses']}, "
+                f"wire_rewrites={totals['wire_rewritten_responses']}, "
+                f"token_count_mismatches={totals['token_count_mismatches']})"
+            ),
+        ]
+        if totals["matched_byte_pairs"]:
+            lines.append(
+                f"Proxy request bytes ({totals['matched_byte_pairs']} pairs): "
+                f"original={totals['matched_request_bytes']} wire={totals['matched_wire_request_bytes']}"
+            )
+        for turn in report["turns"]:
+            lines.append(
+                f"- Turn {turn['turn_id']}: input={turn['input_tokens']} "
+                f"cached={turn['cached_input_tokens']} "
+                f"proxy_matches={turn['matched_responses']}/{turn['responses']}"
+            )
+        if report["invalid_rollout_rows"] or report["invalid_proxy_rows"]:
+            lines.append(
+                f"Invalid rows: rollout={report['invalid_rollout_rows']} proxy={report['invalid_proxy_rows']}"
+            )
+        return "\n".join([*lines, *report["errors"]])
+
     disk = report.get("disk_usage") or {}
     summary = report.get("summary") or {}
     status = str(report.get("status") or "unknown")

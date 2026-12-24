@@ -509,10 +509,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Inspect a single Codex conversation/chain ID (default: summarize all chains)",
     )
     p_crep.add_argument(
+        "--rollout",
+        type=Path,
+        help="Attribute model usage in a Codex rollout JSONL file to proxy telemetry by response ID",
+    )
+    p_crep.add_argument(
         "--limit",
         type=int,
         default=20,
-        help="Maximum chains to display in summary mode (default: 20)",
+        help="Maximum chains or rollout turns to display (default: 20)",
     )
     p_crep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
@@ -2261,7 +2266,12 @@ def main(argv: list[str] | None = None) -> int:
         return int(report.get("exit_code", 0))
 
     if args.subcommand == "codex-report":
-        from .codex_report import build_codex_report, format_codex_report
+        from .codex_report import (
+            build_codex_report,
+            build_codex_rollout_report,
+            format_codex_report,
+            resolve_mitm_dir_readonly,
+        )
 
         if int(args.limit) <= 0:
             sys.stderr.write("error: --limit must be >= 1\n")
@@ -2271,12 +2281,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         mdir_override: Path | None = Path(args.mitm_dir).expanduser() if args.mitm_dir else None
         ddir_override: Path | None = Path(args.data_dir).expanduser() if args.data_dir else None
-        report = build_codex_report(
-            mdir_override,
-            data_dir=ddir_override,
-            conversation=args.conversation,
-            limit=int(args.limit),
-        )
+        if args.rollout is not None:
+            if args.conversation is not None:
+                sys.stderr.write("error: --rollout and --conversation are mutually exclusive\n")
+                return 2
+            usage_path = resolve_mitm_dir_readonly(mdir_override, data_dir=ddir_override) / "usage.jsonl"
+            report = build_codex_rollout_report(
+                args.rollout.expanduser(), usage_path, limit=int(args.limit)
+            )
+        else:
+            report = build_codex_report(
+                mdir_override,
+                data_dir=ddir_override,
+                conversation=args.conversation,
+                limit=int(args.limit),
+            )
         if args.as_json:
             sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:

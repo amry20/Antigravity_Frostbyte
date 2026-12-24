@@ -580,6 +580,7 @@ def _inspect_usage_jsonl(path: Path, issues: list[str]) -> dict[str, Any]:
             shaping_reason = str(row.get("shaping_reason") or "").strip()
             tail_rw = row.get("tail_rewritten") is True
             mitm_rw = row.get("mitm_rewritten") is True
+            wire_rw = row.get("wire_rewritten") is True
             compacted = row.get("compacted") is True
             cb_val, cb_ok = _safe_nonneg_int(row.get("compact_boundary"))
             msgs_val, msgs_ok = _safe_nonneg_int(row.get("messages"))
@@ -588,6 +589,7 @@ def _inspect_usage_jsonl(path: Path, issues: list[str]) -> dict[str, Any]:
                 or bool(shaping_reason)
                 or tail_rw
                 or mitm_rw
+                or wire_rw
                 or compacted
                 or (cb_ok and cb_val is not None and cb_val > 0)
                 or bool(drop_reason)
@@ -601,6 +603,7 @@ def _inspect_usage_jsonl(path: Path, issues: list[str]) -> dict[str, Any]:
                     "budget_shaped_turns": 0,
                     "tail_rewritten_turns": 0,
                     "mitm_rewritten_turns": 0,
+                    "wire_rewritten_turns": 0,
                     "compacted_turns": 0,
                     "cache_drop_events": 0,
                     "eviction_events": 0,
@@ -625,6 +628,8 @@ def _inspect_usage_jsonl(path: Path, issues: list[str]) -> dict[str, Any]:
                 rec["tail_rewritten_turns"] += 1
             if mitm_rw:
                 rec["mitm_rewritten_turns"] += 1
+            if wire_rw:
+                rec["wire_rewritten_turns"] += 1
             if compacted:
                 rec["compacted_turns"] += 1
             if shaping_reason:
@@ -792,6 +797,7 @@ def build_shaper_report(
                 "tail_rewritten_bytes": tail_rewritten_bytes,
                 "budget_shaped_turns": u_rec["budget_shaped_turns"] if u_rec else 0,
                 "tail_rewritten_turns": u_rec["tail_rewritten_turns"] if u_rec else 0,
+                "wire_rewritten_turns": u_rec["wire_rewritten_turns"] if u_rec else 0,
                 "compacted_turns": u_rec["compacted_turns"] if u_rec else 0,
                 "cache_drop_events": u_rec["cache_drop_events"] if u_rec else 0,
                 "eviction_events": u_rec["eviction_events"] if u_rec else 0,
@@ -992,6 +998,7 @@ def format_shaper_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"  - {_short_id(c['conversation_id'])}: frozen_prefix={fp_str} "
                 f"tail_entries={c['tail_entries']} last_tail={lt_str} "
+                f"wire_rewrites={c.get('wire_rewritten_turns', 0)} "
                 f"drops={c['cache_drop_events']} evictions={c['eviction_events']} "
                 f"age={c['oldest_state_age']}..{c['newest_state_age']}"
             )

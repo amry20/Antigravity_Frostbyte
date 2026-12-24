@@ -227,3 +227,58 @@ def test_codex_report_cli_arg_validation(tmp_path: Path, capsys) -> None:
     err_conv = capsys.readouterr().err
     assert rc_conv == 2
     assert "--conversation" in err_conv
+
+
+def test_codex_rollout_attributes_proxy_usage_by_response_id(tmp_path: Path, capsys) -> None:
+    rollout = tmp_path / "rollout.jsonl"
+    proxy = tmp_path / "usage.jsonl"
+    records = [
+        {
+            "type": "token_usage_record",
+            "payload": {
+                "thread_id": "thread_fixture",
+                "turn_id": turn,
+                "response_id": response,
+                "usage": {"input_tokens": 200, "cached_input_tokens": 120},
+            },
+        }
+        for turn, response in (
+            ("turn_one", "resp_matched"),
+            ("turn_one", "resp_unmatched"),
+            ("turn_two", "resp_ambiguous"),
+        )
+    ]
+    rollout.write_text("\n".join(map(json.dumps, [*records, records[0]])), encoding="utf-8")
+    proxy_rows = [
+        {
+            "codex_response_id": response,
+            "prompt_tokens": 200,
+            "cached_tokens": 120,
+            "wire_rewritten": True,
+            "req_bytes": 1000,
+            "wire_req_bytes": 400,
+        }
+        for response in ("resp_wrong", "resp_matched", "resp_ambiguous", "resp_ambiguous")
+    ]
+    proxy.write_text("\n".join(map(json.dumps, proxy_rows)), encoding="utf-8")
+
+    assert cli.main(["codex-report", "--rollout", str(rollout), "--mitm-dir", str(tmp_path), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["totals"] == {
+        "responses": 3,
+        "input_tokens": 600,
+        "cached_input_tokens": 360,
+        "matched_responses": 1,
+        "ambiguous_responses": 1,
+        "matched_input_tokens": 200,
+        "matched_cached_input_tokens": 120,
+        "token_count_mismatches": 0,
+        "wire_rewritten_responses": 1,
+        "matched_byte_pairs": 1,
+        "matched_request_bytes": 1000,
+        "matched_wire_request_bytes": 400,
+    }
+    assert [(turn["turn_id"], turn["matched_responses"]) for turn in report["turns"]] == [
+        ("turn_one", 1),
+        ("turn_two", 0),
+    ]

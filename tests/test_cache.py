@@ -22,6 +22,8 @@ class TestCache(unittest.TestCase):
         self.assertTrue(is_idempotent_command('findstr /s "foo" src\\*'))
         self.assertTrue(is_idempotent_command("cat pyproject.toml"))
         self.assertTrue(is_idempotent_command("Get-Content README.md"))
+        self.assertFalse(is_idempotent_command("Select-String -Path README.md -Pattern hello"))
+        self.assertFalse(is_idempotent_command("Select-String hello *.md | Select-Object -First 1"))
         self.assertFalse(is_idempotent_command("git commit -m test"))
         self.assertFalse(is_idempotent_command("git status && rm -rf tmp"))
         self.assertFalse(is_idempotent_command("rg foo src/ | head -n 5"))

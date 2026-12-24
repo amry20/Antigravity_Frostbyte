@@ -746,6 +746,8 @@ def _slice_file_by_spec(
             # BFS through re-export chains (star imports included): a module may
             # re-export the symbol from several files; the definition can be in
             # any of them. Bounded to 3 levels, workspace-scoped, cycle-safe.
+            # Compare canonical paths so Windows short-path aliases still stay in scope.
+            root = root.resolve() if root is not None else None
             visited = {target.resolve()}
             frontier: list[tuple[Path, str]] = [(target, full_text)]
             last_cands: list[str] = []

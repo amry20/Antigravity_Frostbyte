@@ -15,7 +15,7 @@ from pathlib import Path
 from .cache import CommandCache
 from .condenser import strip_clixml
 from .config import Config
-from .context_store import ContextStore
+from .context_store import ContextStore, archive_recovery_hint
 from .ledger import SavingsLedger
 from .llm_condenser import condense_with_optional_llm
 from .safe_mode import detect_safe_mode
@@ -184,6 +184,11 @@ def _prepare_shell_argv(cmd: str, shell_mode: str = "auto") -> tuple[list[str], 
         ps_exe = (
             shutil.which("pwsh") if shell_mode == "pwsh" else None
         ) or shutil.which("powershell.exe") or "powershell.exe"
+        # Keep the process policy identical for inline and file-backed commands.
+        ps_args = [
+            ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text",
+            "-ExecutionPolicy", "RemoteSigned",
+        ]
         script = _build_ps_script(cmd)
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         if len(encoded) > _WIN_ENCODED_CMD_MAX_CHARS:
@@ -197,18 +202,8 @@ def _prepare_shell_argv(cmd: str, shell_mode: str = "auto") -> tuple[list[str], 
             ) as fh:
                 fh.write(script)
                 tmp_path = Path(fh.name)
-            return [
-                ps_exe,
-                "-NoProfile",
-                "-NonInteractive",
-                "-OutputFormat",
-                "Text",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(tmp_path),
-            ], tmp_path
-        return [ps_exe, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded], None
+            return [*ps_args, "-File", str(tmp_path)], tmp_path
+        return [*ps_args, "-EncodedCommand", encoded], None
 
     sh_exe = shutil.which("bash") or "/bin/sh"
     if shell_mode not in {"auto", "sh", "bash"} and shutil.which(shell_mode):
@@ -480,8 +475,8 @@ def run_wrapped_command(
                 label = f"cmd:{cmd.strip()[:60]}"
                 idx_res = ContextStore(config.context_db_path).index_text(label, raw_output)
                 hint = (
-                    f"\n[frostbyte: PARTIAL VIEW. Full output archived in ContextStore source_id={idx_res.source_id}. "
-                    "Use fb_search or fb_read_slices to inspect omitted lines.]"
+                    f"\n[frostbyte: PARTIAL VIEW (archived in ContextStore source_id={idx_res.source_id}). "
+                    f"{archive_recovery_hint(idx_res, raw_output, preview=out_text)}]"
                 )
                 hint_bytes = len(hint.encode("utf-8"))
                 if out_bytes + hint_bytes < result.raw_bytes:
