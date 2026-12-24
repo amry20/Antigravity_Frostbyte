@@ -74,7 +74,38 @@ def _sanitize_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, 
                 cleaned.append(new_msg)
                 continue
         cleaned.append(msg)
-    return cleaned
+
+    # Merge consecutive assistant messages (strict OpenAI-compatible / DeepSeek / vLLM gateways
+    # reject adjacent assistant turns) and ensure the conversation never ends on an assistant turn.
+    merged: list[dict[str, Any]] = []
+    for msg in cleaned:
+        if (
+            merged
+            and msg.get("role") == "assistant"
+            and merged[-1].get("role") == "assistant"
+            and not merged[-1].get("tool_calls")
+        ):
+            prev = dict(merged[-1])
+            prev_txt = str(prev.get("content") or "")
+            cur_txt = str(msg.get("content") or "")
+            combined_txt = "\n".join(x for x in (prev_txt, cur_txt) if x).strip()
+            if msg.get("tool_calls"):
+                prev["tool_calls"] = msg["tool_calls"]
+                prev["content"] = combined_txt or None
+            else:
+                prev["content"] = combined_txt
+            prev_r = str(prev.get("reasoning_content") or "")
+            cur_r = str(msg.get("reasoning_content") or "")
+            if cur_r:
+                prev["reasoning_content"] = "\n".join(x for x in (prev_r, cur_r) if x)
+            merged[-1] = prev
+            continue
+        merged.append(msg)
+
+    if merged and merged[-1].get("role") == "assistant":
+        merged.append({"role": "user", "content": "Continue."})
+
+    return merged
 
 
 def gemini_to_openai_chat(

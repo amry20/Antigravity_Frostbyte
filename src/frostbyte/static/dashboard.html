@@ -1960,7 +1960,32 @@
     color: var(--accent);
     font-weight: 600;
   }
+  .byom-providers-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: 440px;
+    overflow-y: auto;
+    padding-right: 6px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .byom-providers-scroll::-webkit-scrollbar,
+  .byom-model-list::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .byom-providers-scroll::-webkit-scrollbar-track,
+  .byom-model-list::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .byom-providers-scroll::-webkit-scrollbar-thumb,
+  .byom-model-list::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
   .byom-provider-card {
+    flex-shrink: 0;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface-inset);
@@ -1990,8 +2015,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .byom-model-list { display: grid; }
+  .byom-model-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 132px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
   .byom-model-row {
+    flex-shrink: 0;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -2780,7 +2813,7 @@
         </div>
       </div>
       <div class="byom-panel-body">
-        <div id="byom-providers-list" style="display:grid;gap:12px">Loading...</div>
+        <div id="byom-providers-list" class="byom-providers-scroll">Loading...</div>
 
         <div class="byom-routing-box">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">

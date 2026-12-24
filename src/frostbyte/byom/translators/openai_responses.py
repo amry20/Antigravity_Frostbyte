@@ -119,11 +119,49 @@ def gemini_to_openai_responses(
                     "content": user_parts,
                 })
 
+    # Sanitize orphaned function_call / function_call_output pairs so Responses API
+    # never rejects with HTTP 400 "No tool output found for function call".
+    call_ids = {
+        str(it.get("call_id"))
+        for it in input_items
+        if it.get("type") == "function_call" and it.get("call_id")
+    }
+    output_ids = {
+        str(it.get("call_id"))
+        for it in input_items
+        if it.get("type") == "function_call_output" and it.get("call_id")
+    }
+    sanitized_items: list[dict[str, Any]] = []
+    for it in input_items:
+        itype = it.get("type")
+        if itype == "function_call" and str(it.get("call_id") or "") not in output_ids:
+            sanitized_items.append({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": f"[Previous tool call: {it.get('name')}]"}],
+            })
+            continue
+        if itype == "function_call_output" and str(it.get("call_id") or "") not in call_ids:
+            sanitized_items.append({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"[Tool output]: {it.get('output', '')}"}],
+            })
+            continue
+        sanitized_items.append(it)
+    input_items = sanitized_items
+
     if not input_items:
         input_items.append({
             "type": "message",
             "role": "user",
             "content": [{"type": "input_text", "text": ""}],
+        })
+    elif input_items[-1].get("type") == "message" and input_items[-1].get("role") == "assistant":
+        input_items.append({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Continue."}],
         })
 
     payload: dict[str, Any] = {

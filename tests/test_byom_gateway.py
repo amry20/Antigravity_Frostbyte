@@ -283,10 +283,14 @@ def test_openai_gateway_unary_sse_tools_and_429_fallback(tmp_path: Path) -> None
         assert fc_parts[0]["functionCall"] == {"id": "call_abc", "name": "read_file", "args": {"path": "x.py"}}
         assert fc_parts[0]["thoughtSignature"] == PLACEHOLDER_THOUGHT_SIGNATURE
 
-        # 5. Telemetry written to usage.jsonl
+        # 5. Telemetry written to usage.jsonl (1 primary 429 + 1 fallback 200 + 1 SSE 200)
         usage_lines = (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(usage_lines) == 2
+        assert len(usage_lines) == 3
+        assert json.loads(usage_lines[0])["status_code"] == 429
         assert json.loads(usage_lines[-1])["cached_tokens"] == 80
+        err_lines = (tmp_path / "byom_errors.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(err_lines) == 1
+        assert json.loads(err_lines[0])["status_code"] == 429
     finally:
         gw.shutdown()
         gw.server_close()
@@ -833,5 +837,280 @@ def test_openai_responses_gateway_with_chatgpt_codex_auth(tmp_path: Path) -> Non
         gw.server_close()
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_byom_optimizer_applies_frostbyte_savings_to_chatgpt_and_all_providers(tmp_path: Path) -> None:
+    from frostbyte.byom.optimizer import BYOMRequestOptimizer
+    from frostbyte.byom.router import ResolvedTarget
+
+    # Enable adaptive thinking & low externalization threshold in shaping_config.json
+    (tmp_path / "shaping_config.json").write_text(
+        json.dumps({
+            "adaptive_thinking": True,
+            "routine_thinking_level": "LOW",
+            "minify_tool_schemas": True,
+            "tool_desc_max_chars": 80,
+            "relocate_dynamic_sys_tags": True,
+            "externalize_large_responses": True,
+            "externalize_min_bytes": 4096,
+            "externalize_preserve_latest": False,
+        }),
+        encoding="utf-8",
+    )
+
+    provider = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT (Codex OAuth)",
+        dialect="openai-responses",
+        base_url="https://chatgpt.com/backend-api/codex",
+        auth_mode="chatgpt-codex",
+        models=[BYOMModelConfig(id="gpt-5.3-codex", reasoning=True, default_thinking_level="high")],
+    )
+    target = ResolvedTarget(provider=provider, model=provider.models[0], effort="high", reason="explicit")
+
+    huge_output = "\n".join(f"line {i}: verbose build output payload with lots of repeated details" for i in range(400))
+    long_tool_desc = "Reads a file from disk with full metadata and detailed documentation. " * 8
+    req = {
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": (
+                        "You are a coding assistant.\n"
+                        "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-24T23:59:00+07:00.\n</ADDITIONAL_METADATA>\n"
+                    )
+                }
+            ]
+        },
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "read_file",
+                        "description": long_tool_desc,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string", "description": "Path " * 40}},
+                        },
+                    }
+                ]
+            }
+        ],
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Check the build log"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "run_cmd", "args": {"cmd": "pytest"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "run_cmd", "response": {"output": huge_output}}}]},
+        ],
+    }
+
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=target)
+    assert opt.mitm_rewritten is True
+    assert opt.stripped_chars > 0
+    assert opt.relocated_chars > 0
+    assert opt.externalized_count >= 1
+    assert opt.externalized_saved_chars > 0
+    assert opt.wire_bytes < opt.raw_bytes
+    assert opt.budget_shaped is True
+    assert opt.effective_effort == "low"
+
+    # Dynamic metadata removed from systemInstruction
+    sys_txt = opt.request["systemInstruction"]["parts"][0]["text"]
+    assert "<ADDITIONAL_METADATA>" not in sys_txt
+
+    # Ledger entry written for unified Dashboard savings tracking
+    ledger_lines = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(ledger_lines) == 1
+    rec = json.loads(ledger_lines[0])
+    assert rec["host"] == "byom:chatgpt"
+    assert rec["model"] == "byom/chatgpt/gpt-5.3-codex"
+    assert rec["raw_chars"] > rec["out_chars"]
+
+
+def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: Path) -> None:
+    import time
+    from frostbyte.byom.chatgpt_auth import ChatGPTAccount, ChatGPTAuthManager
+
+    captured: dict[str, Any] = {}
+
+    class _MockCodexHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            captured["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+            sse = (
+                'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Done"}\n\n'
+                'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"output_tokens":5}}}\n\n'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    mock_srv, mock_url = _start_mock_server(_MockCodexHandler)
+    ChatGPTAuthManager(mitm_dir=tmp_path).save_account(
+        ChatGPTAccount(
+            id="cgpt-opt",
+            email="dev@example.com",
+            chatgpt_account_id="acct_opt",
+            plan_type="plus",
+            access_token="tok_opt",
+            expires_at_ms=int((time.time() + 3600) * 1000),
+        )
+    )
+    save_byom_config(
+        BYOMConfig(
+            enabled=True,
+            providers=[
+                BYOMProviderConfig(
+                    id="chatgpt",
+                    name="ChatGPT",
+                    dialect="openai-responses",
+                    base_url=mock_url,
+                    auth_mode="chatgpt-codex",
+                    models=[BYOMModelConfig(id="gpt-5.3-codex", reasoning=True, default_thinking_level="high")],
+                )
+            ],
+        ),
+        tmp_path,
+    )
+    (tmp_path / "shaping_config.json").write_text(
+        json.dumps({"minify_tool_schemas": True, "tool_desc_max_chars": 60, "relocate_dynamic_sys_tags": True}),
+        encoding="utf-8",
+    )
+
+    gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    gw_base = f"http://127.0.0.1:{gw.server_port}"
+    try:
+        st, _ = _http_json(
+            f"{gw_base}/v1beta/models/chatgpt/gpt-5.3-codex:generateContent",
+            {
+                "systemInstruction": {
+                    "parts": [{"text": "Be concise.\n<ADDITIONAL_METADATA>time=now</ADDITIONAL_METADATA>"}]
+                },
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "search_repo",
+                                "description": "Very verbose description of search_repo tool. " * 10,
+                                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                            }
+                        ]
+                    }
+                ],
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            },
+        )
+        assert st == 200
+        assert "<ADDITIONAL_METADATA>" not in captured["body"]["instructions"]
+        assert len(captured["body"]["tools"][0]["description"]) < 120
+
+        usage_lines = (tmp_path / "usage.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        assert len(usage_lines) == 1
+        u = json.loads(usage_lines[0])
+        assert u["mitm_rewritten"] is True
+        assert u["stripped_chars"] > 0
+        assert u["wire_req_bytes"] < u["req_bytes"]
+        assert u["transport"] == "byom"
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_byom_gateway_retries_transient_400_and_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import frostbyte.byom.gateway as gw_mod
+
+    monkeypatch.setattr(gw_mod.time, "sleep", lambda _s: None)
+    attempts = {"n": 0}
+
+    class _FlakyBariskaHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                body = b'{"error":{"message":"BARISKA GATEWAY: Upstream node busy or temporarily unavailable","type":"bariska_gateway_error","code":400}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            ok = json.dumps({
+                "id": "chatcmpl-ok",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Recovered!"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ok)))
+            self.end_headers()
+            self.wfile.write(ok)
+
+    mock_srv, mock_url = _start_mock_server(_FlakyBariskaHandler)
+    save_byom_config(
+        BYOMConfig(
+            enabled=True,
+            providers=[
+                BYOMProviderConfig(
+                    id="Bariska",
+                    name="Bariska",
+                    dialect="openai-compatible",
+                    base_url=mock_url,
+                    api_key="test-key",
+                    models=[BYOMModelConfig(id="deepseek-v4-1-flash-uncensored")],
+                )
+            ],
+        ),
+        tmp_path,
+    )
+    gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    gw_base = f"http://127.0.0.1:{gw.server_port}"
+    try:
+        st, out = _http_json(
+            f"{gw_base}/v1beta/models/Bariska/deepseek-v4-1-flash-uncensored:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]},
+        )
+        assert st == 200
+        assert attempts["n"] == 2
+        assert out["candidates"][0]["content"]["parts"][0]["text"] == "Recovered!"
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_openai_chat_sanitizes_double_and_trailing_assistant_messages() -> None:
+    from frostbyte.byom.translators.openai_chat import gemini_to_openai_chat
+
+    prov = BYOMProviderConfig(id="Bariska", name="Bariska", dialect="openai-compatible", base_url="https://api.bariska.cloud/v1")
+    mod = BYOMModelConfig(id="deepseek-v4-1-flash-uncensored")
+    req = {
+        "systemInstruction": {"parts": [{"text": "Be concise."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Explore project"}]},
+            {"role": "model", "parts": [{"text": "Saya akan mulai orientasi."}]},
+            {"role": "model", "parts": [{"text": "Langkah berikutnya..."}]},
+        ],
+    }
+    out = gemini_to_openai_chat(req, provider=prov, model=mod, stream=True)
+    roles = [m["role"] for m in out["messages"]]
+    assert roles == ["system", "user", "assistant", "user"]
+    assert "Saya akan mulai orientasi." in out["messages"][2]["content"]
+    assert "Langkah berikutnya..." in out["messages"][2]["content"]
+    assert out["messages"][3]["content"] == "Continue."
+
+
+
 
 

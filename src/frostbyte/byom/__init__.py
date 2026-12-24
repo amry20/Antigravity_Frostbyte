@@ -26,6 +26,7 @@ from .config import (
     load_byom_config,
     save_byom_config,
 )
+from .optimizer import BYOMOptimizationResult, BYOMRequestOptimizer
 from .replay_cache import ReplayCache, default_replay_cache
 
 __all__ = [
@@ -35,7 +36,9 @@ __all__ = [
     "PLACEHOLDER_THOUGHT_SIGNATURE",
     "BYOMConfig",
     "BYOMModelConfig",
+    "BYOMOptimizationResult",
     "BYOMProviderConfig",
+    "BYOMRequestOptimizer",
     "BYOMRoutingConfig",
     "PROVIDER_PRESETS",
     "ReplayCache",

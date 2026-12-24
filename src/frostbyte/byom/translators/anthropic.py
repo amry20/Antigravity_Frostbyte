@@ -230,6 +230,8 @@ def gemini_to_anthropic_messages(
     messages = _sanitize_anthropic_tool_pairs(_merge_adjacent_messages(messages))
     if not messages or messages[0]["role"] != "user":
         messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "(continue)"}]})
+    if messages[-1]["role"] == "assistant":
+        messages.append({"role": "user", "content": [{"type": "text", "text": "Continue."}]})
 
     gen_cfg = gemini_req.get("generationConfig") or gemini_req.get("generation_config") or {}
     req_max = gen_cfg.get("maxOutputTokens") or gen_cfg.get("max_output_tokens") or model.max_tokens
