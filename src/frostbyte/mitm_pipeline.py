@@ -4305,7 +4305,22 @@ class MitmPipeline:
                             ep_low = path.lower()
                             byom_changed = False
                             if "fetchavailablemodels" in ep_low:
-                                injected = inject_byom_models_into_catalog(data, byom_cfg)
+                                cgpt_quota = None
+                                try:
+                                    from frostbyte.byom.chatgpt_auth import ChatGPTAuthManager
+
+                                    cgpt_mgr = ChatGPTAuthManager(self._mitm_dir)
+                                    cgpt_quota = cgpt_mgr.load_cached_quota()
+                                    if cgpt_quota is None and cgpt_mgr.load_account() is not None:
+                                        threading.Thread(
+                                            target=lambda: cgpt_mgr.fetch_quota(force=True, timeout=8.0),
+                                            daemon=True,
+                                        ).start()
+                                except Exception:
+                                    cgpt_quota = None
+                                injected = inject_byom_models_into_catalog(
+                                    data, byom_cfg, chatgpt_quota=cgpt_quota
+                                )
                                 if injected > 0:
                                     byom_changed = True
                                     self._debug_req(method, host, path, f"BYOM-CATALOG injected={injected}")

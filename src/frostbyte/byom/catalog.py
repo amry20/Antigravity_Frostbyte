@@ -89,6 +89,7 @@ def _build_catalog_entry(
     cfg: BYOMConfig,
     display_name: str,
     thinking_level: int,
+    quota_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     supports_img = model.supports_images or cfg.routing.multimodal_auto_route
     supports_vid = model.supports_video or cfg.routing.multimodal_auto_route
@@ -124,7 +125,7 @@ def _build_catalog_entry(
         "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
         "modelProvider": "MODEL_PROVIDER_GOOGLE",
         "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
-        "quotaInfo": {"remainingFraction": 1.0},
+        "quotaInfo": dict(quota_info) if quota_info else {"remainingFraction": 1.0},
     }
     if model.reasoning:
         entry["thinkingLevel"] = thinking_level
@@ -158,7 +159,30 @@ def _append_to_agent_model_sorts(doc: dict[str, Any], added_keys: list[str]) -> 
         break
 
 
-def inject_byom_models_into_catalog(doc: dict[str, Any], cfg: BYOMConfig) -> int:
+def _quota_info_from_chatgpt_quota(chatgpt_quota: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Convert normalized ChatGPT quota dict into Antigravity ``quotaInfo``."""
+    if not isinstance(chatgpt_quota, dict):
+        return None
+    primary = chatgpt_quota.get("primary") if isinstance(chatgpt_quota.get("primary"), dict) else None
+    secondary = chatgpt_quota.get("secondary") if isinstance(chatgpt_quota.get("secondary"), dict) else None
+    windows = [w for w in (primary, secondary) if w is not None and w.get("remaining_fraction") is not None]
+    if not windows:
+        return None
+    tightest = min(windows, key=lambda w: float(w.get("remaining_fraction", 1.0)))
+    rem_frac = 0.0 if chatgpt_quota.get("limit_reached") else float(tightest.get("remaining_fraction", 1.0))
+    info: dict[str, Any] = {"remainingFraction": round(max(0.0, min(1.0, rem_frac)), 4)}
+    reset_iso = str(tightest.get("reset_time_iso") or "").strip()
+    if reset_iso:
+        info["resetTime"] = reset_iso
+    return info
+
+
+def inject_byom_models_into_catalog(
+    doc: dict[str, Any],
+    cfg: BYOMConfig,
+    *,
+    chatgpt_quota: dict[str, Any] | None = None,
+) -> int:
     """Inject enabled, non-hidden BYOM models into ``fetchAvailableModels`` JSON in place.
 
     Returns the number of catalog entries injected.
@@ -186,9 +210,16 @@ def inject_byom_models_into_catalog(doc: dict[str, Any], cfg: BYOMConfig) -> int
     added_keys: list[str] = []
     first_orch_plan: tuple[BYOMProviderConfig, BYOMModelConfig] | None = None
 
+    chatgpt_quota_info = _quota_info_from_chatgpt_quota(chatgpt_quota)
+
     for provider in cfg.providers:
         if not provider.enabled:
             continue
+        is_cgpt_provider = (
+            (provider.auth_mode or "").strip().lower() == "chatgpt-codex"
+            or (provider.id or "").strip().lower() == "chatgpt"
+        )
+        prov_quota_info = chatgpt_quota_info if is_cgpt_provider else None
         for model in provider.models:
             if not model.enabled or model.hidden:
                 continue
@@ -224,6 +255,7 @@ def inject_byom_models_into_catalog(doc: dict[str, Any], cfg: BYOMConfig) -> int
                         cfg=cfg,
                         display_name=f"{display_name} ({lvl_display})",
                         thinking_level=lvl_num,
+                        quota_info=prov_quota_info,
                     )
                     if suffix == want_default:
                         default_idx = len(variant_keys)
@@ -255,6 +287,7 @@ def inject_byom_models_into_catalog(doc: dict[str, Any], cfg: BYOMConfig) -> int
                     cfg=cfg,
                     display_name=display_name,
                     thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
+                    quota_info=prov_quota_info,
                 )
                 added_keys.append(base_key)
 

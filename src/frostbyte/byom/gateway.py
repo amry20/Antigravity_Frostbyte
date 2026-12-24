@@ -663,6 +663,11 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 raise
 
                         with resp_ctx as resp:
+                            if is_codex:
+                                try:
+                                    ChatGPTAuthManager(state.mitm_dir).update_quota_from_headers(resp.headers)
+                                except Exception:
+                                    pass
                             if stream:
                                 self.send_response(200)
                                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")

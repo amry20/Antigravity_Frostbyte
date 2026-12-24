@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from .config import (
 )
 
 CHATGPT_AUTH_FILENAME = "byom_chatgpt_auth.json"
+CHATGPT_QUOTA_FILENAME = "byom_chatgpt_quota.json"
 
 CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CALLBACK_HOST = "127.0.0.1"
@@ -44,6 +46,7 @@ CODEX_CALLBACK_PORT = 1455
 CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
 DEFAULT_OPENAI_ISSUER = "https://auth.openai.com"
 DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_CLI_VERSION = "0.177.3"
 CODEX_ORIGINATOR = "codex_cli_rs"
 CLOCK_SKEW_MS = 5 * 60 * 1000  # refresh 5 minutes before expiry
@@ -100,6 +103,175 @@ def apply_codex_headers(headers: dict[str, str], account_id: str = "", session_i
     if account_id:
         headers["ChatGPT-Account-ID"] = account_id
     return headers
+
+
+def _epoch_to_iso_utc(ts: int | float) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return ""
+
+
+def _build_quota_window(
+    raw: dict[str, Any] | None,
+    *,
+    default_label: str,
+    now_ts: int,
+) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    used_raw = raw.get("used_percent")
+    if used_raw is None:
+        return None
+    try:
+        used_pct = max(0.0, min(100.0, float(used_raw)))
+    except (TypeError, ValueError):
+        return None
+    rem_pct = round(max(0.0, 100.0 - used_pct), 2)
+    rem_frac = round(rem_pct / 100.0, 4)
+    win_sec = int(raw.get("limit_window_seconds") or 0)
+    reset_at = int(raw.get("reset_at") or 0)
+    reset_after = int(raw.get("reset_after_seconds") or 0)
+    if reset_at > 0 and reset_after <= 0:
+        reset_after = max(0, reset_at - now_ts)
+    elif reset_after > 0 and reset_at <= 0:
+        reset_at = now_ts + reset_after
+    label = default_label
+    if win_sec >= 86400 * 5:
+        label = "Weekly"
+    elif win_sec > 0 and win_sec <= 86400:
+        hrs = max(1, round(win_sec / 3600))
+        label = f"{hrs}-Hour"
+    return {
+        "label": label,
+        "used_percent": round(used_pct, 2),
+        "remaining_percent": rem_pct,
+        "remaining_fraction": rem_frac,
+        "limit_window_seconds": win_sec,
+        "reset_after_seconds": max(0, reset_after),
+        "reset_at": reset_at,
+        "reset_time_iso": _epoch_to_iso_utc(reset_at),
+    }
+
+
+def parse_chatgpt_quota(doc: Any, *, now_ts: int | None = None) -> dict[str, Any]:
+    """Normalize ``chatgpt.com/backend-api/wham/usage`` payload into 5-hour & weekly quota."""
+    now = int(now_ts if now_ts is not None else time.time())
+    if not isinstance(doc, dict):
+        doc = {}
+    rl = doc.get("rate_limit") if isinstance(doc.get("rate_limit"), dict) else {}
+    primary = _build_quota_window(rl.get("primary_window"), default_label="5-Hour", now_ts=now)
+    secondary = _build_quota_window(rl.get("secondary_window"), default_label="Weekly", now_ts=now)
+    credits_raw = doc.get("credits") if isinstance(doc.get("credits"), dict) else {}
+    return {
+        "fetched_at": now,
+        "source": "wham/usage",
+        "email": str(doc.get("email") or ""),
+        "plan_type": str(doc.get("plan_type") or ""),
+        "allowed": bool(rl.get("allowed", True)),
+        "limit_reached": bool(rl.get("limit_reached", False)),
+        "primary": primary,
+        "secondary": secondary,
+        "credits": {
+            "has_credits": bool(credits_raw.get("has_credits", False)),
+            "unlimited": bool(credits_raw.get("unlimited", False)),
+            "balance": credits_raw.get("balance"),
+        },
+    }
+
+
+def parse_codex_quota_headers(
+    headers: Any,
+    existing: dict[str, Any] | None = None,
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any] | None:
+    """Extract live ``x-codex-primary-*`` / ``x-codex-secondary-*`` headers if present."""
+    if headers is None:
+        return None
+    hmap: dict[str, str] = {}
+    try:
+        items = headers.items() if hasattr(headers, "items") else []
+        for k, v in items:
+            kl = str(k).strip().lower()
+            if kl.startswith("x-codex-"):
+                hmap[kl] = str(v).strip()
+    except Exception:
+        return None
+    if not hmap:
+        return None
+
+    now = int(now_ts if now_ts is not None else time.time())
+
+    def _from_prefix(prefix: str, default_label: str) -> dict[str, Any] | None:
+        used_s = hmap.get(f"x-codex-{prefix}-used-percent")
+        if used_s is None:
+            return None
+        raw_w: dict[str, Any] = {"used_percent": used_s}
+        win_min = hmap.get(f"x-codex-{prefix}-window-minutes")
+        if win_min:
+            try:
+                raw_w["limit_window_seconds"] = int(float(win_min) * 60)
+            except ValueError:
+                pass
+        reset_after = hmap.get(f"x-codex-{prefix}-reset-after-seconds")
+        if reset_after:
+            try:
+                raw_w["reset_after_seconds"] = int(float(reset_after))
+            except ValueError:
+                pass
+        reset_at = hmap.get(f"x-codex-{prefix}-reset-at")
+        if reset_at:
+            try:
+                raw_w["reset_at"] = int(float(reset_at))
+            except ValueError:
+                pass
+        return _build_quota_window(raw_w, default_label=default_label, now_ts=now)
+
+    prim = _from_prefix("primary", "5-Hour")
+    sec = _from_prefix("secondary", "Weekly")
+    if prim is None and sec is None:
+        return None
+
+    base = dict(existing) if isinstance(existing, dict) else {
+        "email": "",
+        "plan_type": "",
+        "allowed": True,
+        "limit_reached": False,
+        "primary": None,
+        "secondary": None,
+        "credits": {"has_credits": False, "unlimited": False, "balance": None},
+    }
+    if prim is not None:
+        base["primary"] = prim
+    if sec is not None:
+        base["secondary"] = sec
+    p_rem = (base.get("primary") or {}).get("remaining_percent", 100.0)
+    s_rem = (base.get("secondary") or {}).get("remaining_percent", 100.0)
+    base["limit_reached"] = bool(p_rem <= 0 or s_rem <= 0)
+    base["allowed"] = not base["limit_reached"]
+    base["fetched_at"] = now
+    base["source"] = "codex-headers"
+    return base
+
+
+def _refresh_window_countdowns(quota: dict[str, Any], *, now_ts: int | None = None) -> dict[str, Any]:
+    """Recompute ``reset_after_seconds`` against current wall clock."""
+    now = int(now_ts if now_ts is not None else time.time())
+    out = dict(quota)
+    for key in ("primary", "secondary"):
+        win = out.get(key)
+        if isinstance(win, dict):
+            wcopy = dict(win)
+            reset_at = int(wcopy.get("reset_at") or 0)
+            if reset_at > 0:
+                wcopy["reset_after_seconds"] = max(0, reset_at - now)
+                if not wcopy.get("reset_time_iso"):
+                    wcopy["reset_time_iso"] = _epoch_to_iso_utc(reset_at)
+            out[key] = wcopy
+    return out
 
 
 def _parse_reasoning_efforts(raw: Any) -> list[str]:
@@ -338,18 +510,62 @@ class ChatGPTAuthManager:
     def logout(self) -> None:
         with self._lock:
             self._last_error = ""
+            for p in (self.store_path, self.quota_cache_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+
+    @property
+    def quota_cache_path(self) -> Path:
+        return self.mitm_dir / CHATGPT_QUOTA_FILENAME
+
+    def load_cached_quota(self) -> dict[str, Any] | None:
+        path = self.quota_cache_path
+        if not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return _refresh_window_countdowns(raw)
+
+    def save_cached_quota(self, quota: dict[str, Any]) -> None:
+        self.mitm_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(quota, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp = tempfile.mkstemp(prefix=".byom_cgpt_quota_", suffix=".tmp", dir=str(self.mitm_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp, self.quota_cache_path)
+        except Exception:
             try:
-                if self.store_path.exists():
-                    self.store_path.unlink()
+                os.unlink(tmp)
             except OSError:
                 pass
+            raise
+
+    def update_quota_from_headers(self, headers: Any) -> dict[str, Any] | None:
+        existing = self.load_cached_quota()
+        updated = parse_codex_quota_headers(headers, existing=existing)
+        if updated is not None:
+            try:
+                self.save_cached_quota(updated)
+            except Exception:
+                pass
+        return updated
 
     def status(self) -> dict[str, Any]:
         acc = self.load_account()
+        quota = self.load_cached_quota() if acc is not None else None
         with self._lock:
             return {
                 "connected": acc is not None,
                 "account": acc.summary() if acc else None,
+                "quota": quota,
                 "login_in_progress": self._login_in_progress,
                 "login_url": self._login_url if self._login_in_progress else "",
                 "last_error": self._last_error,
@@ -645,6 +861,52 @@ class ChatGPTAuthManager:
             raise RuntimeError(f"ChatGPT models HTTP {status}: {snippet}")
         doc = json.loads(body.decode("utf-8", errors="replace"))
         return parse_chatgpt_models(doc)
+
+    def fetch_quota(
+        self,
+        *,
+        force: bool = False,
+        max_age_sec: float = 60.0,
+        timeout: float = 12.0,
+        usage_url: str = DEFAULT_CHATGPT_USAGE_URL,
+    ) -> dict[str, Any]:
+        """Fetch live 5-hour & weekly quota from ``chatgpt.com/backend-api/wham/usage``."""
+        if not force:
+            cached = self.load_cached_quota()
+            if cached is not None:
+                age = time.time() - float(cached.get("fetched_at") or 0)
+                if 0 <= age < max_age_sec:
+                    return cached
+
+        access_token, account_id = self.get_valid_token(force_refresh=False)
+
+        def _do(tok: str, acc_id: str) -> tuple[int, bytes]:
+            headers: dict[str, str] = {
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+            }
+            apply_codex_headers(headers, acc_id)
+            req = urllib.request.Request(usage_url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return int(resp.status), resp.read(512 * 1024)
+            except urllib.error.HTTPError as exc:
+                return int(exc.code), exc.read(4096)
+
+        status, body = _do(access_token, account_id)
+        if status == 401:
+            access_token, account_id = self.get_valid_token(force_refresh=True)
+            status, body = _do(access_token, account_id)
+        if status >= 400:
+            snippet = body.decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"ChatGPT quota HTTP {status}: {snippet}")
+        doc = json.loads(body.decode("utf-8", errors="replace"))
+        quota = parse_chatgpt_quota(doc)
+        try:
+            self.save_cached_quota(quota)
+        except Exception:
+            pass
+        return quota
 
 
 def sync_chatgpt_provider_models(mitm_dir: Path, models: list[dict[str, Any]]) -> BYOMProviderConfig:

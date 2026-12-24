@@ -1844,6 +1844,33 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
                 self._send_json(HTTPStatus.OK, {"ok": True, **cgpt.status()})
                 return
+            if path == "/api/byom/chatgpt/quota":
+                from urllib.parse import parse_qs
+
+                cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                force = False
+                if "?" in self.path:
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    raw_f = (qs.get("force") or [""])[0].strip().lower()
+                    force = raw_f in {"1", "true", "yes"}
+                if cgpt.load_account() is None:
+                    self._send_json(HTTPStatus.OK, {"ok": True, "connected": False, "quota": None})
+                    return
+                try:
+                    quota = cgpt.fetch_quota(force=force, max_age_sec=30.0)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "connected": True, "quota": quota})
+                except Exception as exc_q:
+                    cached = cgpt.load_cached_quota()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": cached is not None,
+                            "connected": True,
+                            "quota": cached,
+                            "error": str(exc_q),
+                        },
+                    )
+                return
             if path == "/api/byom/detect-local":
                 from .byom.gateway import detect_local_runtimes
 

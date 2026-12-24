@@ -1820,6 +1820,41 @@
     word-break: break-all;
   }
   .byom-chatgpt-msg:empty { display: none; }
+  .byom-chatgpt-quota {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+  }
+  @media (max-width: 720px) {
+    .byom-chatgpt-quota { grid-template-columns: 1fr; }
+  }
+  .byom-cgpt-qbox {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .byom-cgpt-qhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .byom-cgpt-qpct {
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .byom-cgpt-qmeta {
+    font-size: 11px;
+    color: var(--muted);
+  }
   .byom-toggle-chip {
     display: inline-flex;
     align-items: center;
@@ -2224,13 +2259,9 @@
     <div class="section-frame-head">
       <div class="section-frame-title">
         <span class="section-frame-dot" aria-hidden="true"></span>
-        <span id="quota-section-title">Antigravity / Gemini Quota</span>
+        <span id="quota-section-title">Account Quotas</span>
       </div>
       <div class="toolbar" style="gap:8px;">
-        <div class="chip-group" role="group" aria-label="Quota provider">
-          <button type="button" class="chip active" data-qprov="antigravity" aria-pressed="true" onclick="setQuotaProvider('antigravity', this)">Antigravity</button>
-          <button type="button" class="chip" data-qprov="codex" aria-pressed="false" onclick="setQuotaProvider('codex', this)">Codex</button>
-        </div>
         <span class="pill purple">Account Limits &amp; Burn Rate</span>
       </div>
     </div>
@@ -2271,6 +2302,46 @@
       </div>
       <div class="quota-meta-row">
         <span id="quota-1w-sub">Waiting for weekly bucket / loadCodeAssist via MITM</span>
+      </div>
+    </article>
+
+    <article id="cgpt-quota-5h-card" class="kpi-card span-6 is-hidden">
+      <div class="kpi-head">
+        <span class="kpi-label">ChatGPT 5-Hour Quota</span>
+        <div class="quota-head-right">
+          <button id="btn-cgpt-quota-refresh" type="button" class="btn" style="padding:2px 8px;font-size:11px;" onclick="refreshChatGPTQuota(true)" title="Fetch latest ChatGPT Codex quota from chatgpt.com/backend-api/wham/usage">Refresh</button>
+          <span id="cgpt-quota-5h-badge" class="kpi-badge accent">Codex</span>
+        </div>
+      </div>
+      <div class="kpi-body">
+        <div id="cgpt-quota-5h-val" class="kpi-val">—</div>
+        <span id="cgpt-quota-5h-reset" class="panel-meta mono">-</span>
+      </div>
+      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgpt-quota-5h-track">
+        <div id="cgpt-quota-5h-fill" class="quota-meter-fill empty"></div>
+      </div>
+      <div class="quota-meta-row">
+        <span id="cgpt-quota-5h-sub">ChatGPT OAuth (wham/usage)</span>
+      </div>
+    </article>
+
+    <article id="cgpt-quota-1w-card" class="kpi-card span-6 is-hidden">
+      <div class="kpi-head">
+        <span class="kpi-label">ChatGPT Weekly Quota</span>
+        <div class="quota-head-right">
+          <span id="cgpt-quota-plan-badge" class="pill blue is-hidden">Plan: -</span>
+          <span id="cgpt-quota-1w-badge" class="kpi-badge purple">Codex</span>
+        </div>
+      </div>
+      <div class="kpi-body">
+        <div id="cgpt-quota-1w-val" class="kpi-val">—</div>
+        <span id="cgpt-quota-1w-reset" class="panel-meta mono">-</span>
+      </div>
+      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgpt-quota-1w-track">
+        <div id="cgpt-quota-1w-fill" class="quota-meter-fill empty"></div>
+      </div>
+      <div class="quota-meta-row">
+        <span id="cgpt-quota-1w-sub">ChatGPT OAuth (wham/usage)</span>
       </div>
     </article>
 
@@ -2710,8 +2781,27 @@
           <div class="byom-chatgpt-actions">
             <button type="button" class="btn byom-btn-primary" style="padding:5px 12px;font-size:12px" onclick="byomChatGPTLogin()">Sign in with ChatGPT</button>
             <button type="button" class="btn" style="padding:5px 11px;font-size:12px" onclick="byomChatGPTImportCodex()">Import Codex CLI</button>
+            <button type="button" id="byom-cgpt-quota-btn" class="btn is-hidden" style="padding:5px 11px;font-size:12px" onclick="refreshChatGPTQuota(true)">Refresh Quota</button>
             <button type="button" id="byom-cgpt-fetch-btn" class="btn is-hidden" style="padding:5px 11px;font-size:12px" onclick="byomChatGPTFetchModels()">Fetch Models</button>
             <button type="button" id="byom-cgpt-logout-btn" class="btn byom-btn-danger is-hidden" style="padding:5px 10px;font-size:12px" onclick="byomChatGPTLogout()">Sign Out</button>
+          </div>
+          <div id="byom-cgpt-quota" class="byom-chatgpt-quota is-hidden">
+            <div class="byom-cgpt-qbox">
+              <div class="byom-cgpt-qhead">
+                <span style="font-weight:600">5-Hour Quota</span>
+                <span id="byom-cgpt-5h-pct" class="byom-cgpt-qpct mono">—</span>
+              </div>
+              <div class="quota-meter-track"><div id="byom-cgpt-5h-fill" class="quota-meter-fill empty"></div></div>
+              <div id="byom-cgpt-5h-meta" class="byom-cgpt-qmeta mono">-</div>
+            </div>
+            <div class="byom-cgpt-qbox">
+              <div class="byom-cgpt-qhead">
+                <span style="font-weight:600">Weekly Quota</span>
+                <span id="byom-cgpt-1w-pct" class="byom-cgpt-qpct mono">—</span>
+              </div>
+              <div class="quota-meter-track"><div id="byom-cgpt-1w-fill" class="quota-meter-fill empty"></div></div>
+              <div id="byom-cgpt-1w-meta" class="byom-cgpt-qmeta mono">-</div>
+            </div>
           </div>
           <div id="byom-cgpt-msg" class="byom-chatgpt-msg"></div>
         </div>
@@ -4143,10 +4233,6 @@ function _hasQuotaData(q, refreshAvail) {
 }
 
 function _resolveQuotaProvider(mitm) {
-  if (quotaProviderFilter !== 'auto') return quotaProviderFilter;
-  const hasAg = _hasQuotaData(mitm.quota, mitm.quota_refresh_available);
-  const hasCx = _hasQuotaData(mitm.codex_quota, mitm.codex_quota_refresh_available);
-  if (!hasAg && hasCx) return 'codex';
   return 'antigravity';
 }
 
@@ -5462,7 +5548,7 @@ function renderQuotaMeters(d) {
     c.setAttribute('aria-pressed', String(active));
   });
   const titleEl = document.getElementById('quota-section-title');
-  if (titleEl) titleEl.textContent = isCodex ? 'OpenAI / Codex Quota' : 'Antigravity / Gemini Quota';
+  if (titleEl) titleEl.textContent = 'Account Quotas';
   const lbl5h = document.getElementById('quota-5h-label');
   if (lbl5h) lbl5h.textContent = isCodex ? 'Codex 5-Hour Quota' : 'Antigravity 5-Hour Quota';
   const lbl1w = document.getElementById('quota-1w-label');
@@ -7317,9 +7403,163 @@ async function loadByomState() {
 
 let _byomCgptPollTimer = null;
 
+function _fmtCgptReset(win) {
+  if (!win) return 'No window data';
+  const sec = Number(win.reset_after_seconds || 0);
+  const resetAt = Number(win.reset_at || 0);
+  let rel = '';
+  if (sec > 0) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) rel = `${d}d ${h}h`;
+    else if (h > 0) rel = `${h}h ${m}m`;
+    else rel = `${Math.max(1, m)}m`;
+  } else {
+    rel = 'soon';
+  }
+  let clock = '';
+  if (resetAt > 0) {
+    try {
+      const dt = new Date(resetAt * 1000);
+      const hm = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+      if (sec >= 86400) {
+        const day = dt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+        clock = ` · ${day} ${hm}`;
+      } else {
+        clock = ` · ${hm}`;
+      }
+    } catch (_) {}
+  }
+  return `Resets in ${rel}${clock}`;
+}
+
+function _applyCgptMeter(fillEl, remPct) {
+  if (!fillEl) return;
+  const pct = Math.max(0, Math.min(100, Number(remPct || 0)));
+  fillEl.style.width = pct.toFixed(1) + '%';
+  fillEl.classList.remove('empty', 'ok', 'warn', 'danger');
+  if (pct <= 10) fillEl.classList.add('danger');
+  else if (pct <= 30) fillEl.classList.add('warn');
+  else fillEl.classList.add('ok');
+}
+
+function renderChatGPTQuota(quota, connected) {
+  const byomBox = document.getElementById('byom-cgpt-quota');
+  const card5h = document.getElementById('cgpt-quota-5h-card');
+  const card1w = document.getElementById('cgpt-quota-1w-card');
+  if (!connected) {
+    if (byomBox) byomBox.classList.add('is-hidden');
+    if (card5h) card5h.classList.add('is-hidden');
+    if (card1w) card1w.classList.add('is-hidden');
+    return;
+  }
+  if (byomBox) byomBox.classList.remove('is-hidden');
+  if (card5h) card5h.classList.remove('is-hidden');
+  if (card1w) card1w.classList.remove('is-hidden');
+
+  const p = quota && quota.primary ? quota.primary : null;
+  const s = quota && quota.secondary ? quota.secondary : null;
+  const plan = quota && quota.plan_type ? String(quota.plan_type) : '';
+  const srcLabel = quota && quota.source ? String(quota.source) : 'wham/usage';
+
+  const planBadge = document.getElementById('cgpt-quota-plan-badge');
+  if (planBadge) {
+    if (plan) {
+      planBadge.textContent = 'Plan: ' + plan;
+      planBadge.classList.remove('is-hidden');
+    } else {
+      planBadge.classList.add('is-hidden');
+    }
+  }
+
+  // Primary (5-hour)
+  const pPctEl = document.getElementById('byom-cgpt-5h-pct');
+  const pFillEl = document.getElementById('byom-cgpt-5h-fill');
+  const pMetaEl = document.getElementById('byom-cgpt-5h-meta');
+  const ov5Val = document.getElementById('cgpt-quota-5h-val');
+  const ov5Res = document.getElementById('cgpt-quota-5h-reset');
+  const ov5Fill = document.getElementById('cgpt-quota-5h-fill');
+  const ov5Sub = document.getElementById('cgpt-quota-5h-sub');
+  const ov5Badge = document.getElementById('cgpt-quota-5h-badge');
+  if (p) {
+    const rem = Number(p.remaining_percent ?? (100 - Number(p.used_percent || 0)));
+    const used = Number(p.used_percent ?? (100 - rem));
+    const resetTxt = _fmtCgptReset(p);
+    if (pPctEl) pPctEl.textContent = rem.toFixed(0) + '% left';
+    _applyCgptMeter(pFillEl, rem);
+    if (pMetaEl) pMetaEl.textContent = `${used.toFixed(0)}% used · ${resetTxt}`;
+    if (ov5Val) ov5Val.textContent = rem.toFixed(0) + '%';
+    if (ov5Res) ov5Res.textContent = resetTxt;
+    _applyCgptMeter(ov5Fill, rem);
+    if (ov5Sub) ov5Sub.textContent = `${used.toFixed(0)}% used · source: ${srcLabel}`;
+    if (ov5Badge) ov5Badge.textContent = rem <= 0 ? 'Limit' : 'Live';
+  } else {
+    if (pPctEl) pPctEl.textContent = '—';
+    if (pMetaEl) pMetaEl.textContent = 'Click Refresh Quota to load';
+    if (ov5Val) ov5Val.textContent = '—';
+    if (ov5Res) ov5Res.textContent = 'Loading...';
+  }
+
+  // Secondary (Weekly)
+  const sPctEl = document.getElementById('byom-cgpt-1w-pct');
+  const sFillEl = document.getElementById('byom-cgpt-1w-fill');
+  const sMetaEl = document.getElementById('byom-cgpt-1w-meta');
+  const ov1Val = document.getElementById('cgpt-quota-1w-val');
+  const ov1Res = document.getElementById('cgpt-quota-1w-reset');
+  const ov1Fill = document.getElementById('cgpt-quota-1w-fill');
+  const ov1Sub = document.getElementById('cgpt-quota-1w-sub');
+  const ov1Badge = document.getElementById('cgpt-quota-1w-badge');
+  if (s) {
+    const rem = Number(s.remaining_percent ?? (100 - Number(s.used_percent || 0)));
+    const used = Number(s.used_percent ?? (100 - rem));
+    const resetTxt = _fmtCgptReset(s);
+    if (sPctEl) sPctEl.textContent = rem.toFixed(0) + '% left';
+    _applyCgptMeter(sFillEl, rem);
+    if (sMetaEl) sMetaEl.textContent = `${used.toFixed(0)}% used · ${resetTxt}`;
+    if (ov1Val) ov1Val.textContent = rem.toFixed(0) + '%';
+    if (ov1Res) ov1Res.textContent = resetTxt;
+    _applyCgptMeter(ov1Fill, rem);
+    if (ov1Sub) ov1Sub.textContent = `${used.toFixed(0)}% used · source: ${srcLabel}`;
+    if (ov1Badge) ov1Badge.textContent = rem <= 0 ? 'Limit' : 'Live';
+  } else {
+    if (sPctEl) sPctEl.textContent = '—';
+    if (sMetaEl) sMetaEl.textContent = 'Click Refresh Quota to load';
+    if (ov1Val) ov1Val.textContent = '—';
+    if (ov1Res) ov1Res.textContent = 'Loading...';
+  }
+}
+
+async function refreshChatGPTQuota(force) {
+  const btn1 = document.getElementById('byom-cgpt-quota-btn');
+  const btn2 = document.getElementById('btn-cgpt-quota-refresh');
+  if (force) {
+    if (btn1) { btn1.disabled = true; btn1.textContent = 'Refreshing...'; }
+    if (btn2) { btn2.disabled = true; btn2.textContent = '...'; }
+  }
+  try {
+    const res = await fetch('/api/byom/chatgpt/quota' + (force ? '?force=1' : ''), { cache: 'no-store' });
+    const data = await res.json();
+    renderChatGPTQuota(data.quota || null, !!data.connected);
+    if (force && data.error) {
+      const msgEl = document.getElementById('byom-cgpt-msg');
+      if (msgEl) msgEl.textContent = 'Refresh quota error: ' + data.error;
+    }
+  } catch (e) {
+    if (force) {
+      const msgEl = document.getElementById('byom-cgpt-msg');
+      if (msgEl) msgEl.textContent = 'Refresh quota error: ' + e;
+    }
+  } finally {
+    if (btn1) { btn1.disabled = false; btn1.textContent = 'Refresh Quota'; }
+    if (btn2) { btn2.disabled = false; btn2.textContent = 'Refresh'; }
+  }
+}
+
 function renderByomChatGPT(auth) {
   const badge = document.getElementById('byom-cgpt-badge');
   const msgEl = document.getElementById('byom-cgpt-msg');
+  const quotaBtn = document.getElementById('byom-cgpt-quota-btn');
   const fetchBtn = document.getElementById('byom-cgpt-fetch-btn');
   const logoutBtn = document.getElementById('byom-cgpt-logout-btn');
   if (!badge) return;
@@ -7329,27 +7569,41 @@ function renderByomChatGPT(auth) {
     const plan = acc.plan_type ? ' (' + acc.plan_type + ')' : '';
     badge.className = 'byom-pill ok';
     badge.innerHTML = '<span class="byom-dot"></span>' + esc(label + plan);
+    if (quotaBtn) quotaBtn.classList.remove('is-hidden');
     if (fetchBtn) fetchBtn.classList.remove('is-hidden');
     if (logoutBtn) logoutBtn.classList.remove('is-hidden');
+    renderChatGPTQuota(auth.quota || null, true);
+    if (!auth.quota) {
+      refreshChatGPTQuota(false);
+    }
     if (_byomCgptPollTimer) { clearInterval(_byomCgptPollTimer); _byomCgptPollTimer = null; }
   } else if (auth && auth.login_in_progress) {
     badge.className = 'byom-pill info';
     badge.innerHTML = '<span class="byom-dot"></span>Menunggu login browser...';
+    if (quotaBtn) quotaBtn.classList.add('is-hidden');
     if (fetchBtn) fetchBtn.classList.add('is-hidden');
     if (logoutBtn) logoutBtn.classList.add('is-hidden');
+    renderChatGPTQuota(null, false);
     if (msgEl && auth.login_url) {
       msgEl.innerHTML = 'Selesaikan login di browser, atau buka manual: <a href="' + esc(auth.login_url) + '" target="_blank" rel="noopener" style="color:var(--accent)">Buka Halaman Login ChatGPT</a>';
     }
   } else {
     badge.className = 'byom-pill';
     badge.innerHTML = '<span class="byom-dot"></span>Not connected';
+    if (quotaBtn) quotaBtn.classList.add('is-hidden');
     if (fetchBtn) fetchBtn.classList.add('is-hidden');
     if (logoutBtn) logoutBtn.classList.add('is-hidden');
+    renderChatGPTQuota(null, false);
     if (msgEl && auth && auth.last_error) {
       msgEl.textContent = auth.last_error;
     }
   }
 }
+
+setTimeout(() => { refreshChatGPTQuota(false); }, 500);
+setInterval(() => {
+  if (!document.hidden) refreshChatGPTQuota(false);
+}, 60000);
 
 async function byomChatGPTLogin() {
   const msgEl = document.getElementById('byom-cgpt-msg');

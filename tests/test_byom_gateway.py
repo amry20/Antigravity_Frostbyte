@@ -1309,6 +1309,95 @@ def test_all_dialects_handle_function_response_with_role_model() -> None:
     assert "Hasil pencarian web lengkap 5KB." in a_results[0]["content"]
 
 
+def test_chatgpt_quota_parsing_headers_and_catalog_injection(tmp_path: Path) -> None:
+    from frostbyte.byom.chatgpt_auth import (
+        ChatGPTAuthManager,
+        parse_chatgpt_quota,
+        parse_codex_quota_headers,
+    )
+
+    sample = {
+        "email": "user@example.com",
+        "plan_type": "team",
+        "rate_limit": {
+            "allowed": True,
+            "limit_reached": False,
+            "primary_window": {
+                "used_percent": 4,
+                "limit_window_seconds": 18000,
+                "reset_after_seconds": 12789,
+                "reset_at": 1798149152,
+            },
+            "secondary_window": {
+                "used_percent": 33,
+                "limit_window_seconds": 604800,
+                "reset_after_seconds": 290833,
+                "reset_at": 1798427195,
+            },
+        },
+        "credits": {"has_credits": False, "unlimited": False, "balance": None},
+    }
+    q = parse_chatgpt_quota(sample, now_ts=1798136363)
+    assert q["plan_type"] == "team"
+    assert q["primary"]["label"] == "5-Hour"
+    assert q["primary"]["remaining_percent"] == 96.0
+    assert q["primary"]["remaining_fraction"] == 0.96
+    assert q["primary"]["reset_time_iso"].endswith("Z")
+    assert q["secondary"]["label"] == "Weekly"
+    assert q["secondary"]["remaining_percent"] == 67.0
+    assert q["secondary"]["remaining_fraction"] == 0.67
+
+    # Header-based live update merges cleanly
+    hdrs = {
+        "X-Codex-Primary-Used-Percent": "12",
+        "X-Codex-Primary-Window-Minutes": "300",
+        "X-Codex-Primary-Reset-After-Seconds": "10000",
+    }
+    merged = parse_codex_quota_headers(hdrs, existing=q, now_ts=1798137000)
+    assert merged is not None
+    assert merged["source"] == "codex-headers"
+    assert merged["primary"]["remaining_percent"] == 88.0
+    assert merged["secondary"]["remaining_percent"] == 67.0
+
+    # Cache roundtrip
+    mgr = ChatGPTAuthManager(tmp_path)
+    mgr.save_cached_quota(merged)
+    loaded = mgr.load_cached_quota()
+    assert loaded is not None
+    assert loaded["primary"]["remaining_percent"] == 88.0
+
+    # Catalog injects tightest remainingFraction + resetTime only for ChatGPT provider
+    cfg = BYOMConfig(
+        enabled=True,
+        providers=[
+            BYOMProviderConfig(
+                id="chatgpt",
+                name="ChatGPT",
+                dialect="openai-responses",
+                auth_mode="chatgpt-codex",
+                base_url="https://chatgpt.com/backend-api/codex",
+                models=[BYOMModelConfig(id="gpt-6-luna", reasoning=False)],
+            ),
+            BYOMProviderConfig(
+                id="bariska",
+                name="Bariska",
+                dialect="openai-compatible",
+                base_url="https://api.bariska.cloud/v1",
+                models=[BYOMModelConfig(id="deepseek-v4", reasoning=False)],
+            ),
+        ],
+    )
+    doc: dict = {"models": {}}
+    n = inject_byom_models_into_catalog(doc, cfg, chatgpt_quota=merged)
+    assert n == 2
+    cgpt_entry = doc["models"]["byom/gpt-6-luna"]
+    bariska_entry = doc["models"]["byom/deepseek-v4"]
+    assert cgpt_entry["quotaInfo"]["remainingFraction"] == 0.67
+    assert cgpt_entry["quotaInfo"]["resetTime"] == merged["secondary"]["reset_time_iso"]
+    assert bariska_entry["quotaInfo"] == {"remainingFraction": 1.0}
+
+
+
 
 
 
