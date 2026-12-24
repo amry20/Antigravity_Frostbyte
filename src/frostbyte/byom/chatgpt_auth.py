@@ -1,0 +1,690 @@
+"""ChatGPT Codex OAuth ("Sign in with ChatGPT") & ~/.codex/auth.json importer.
+
+Mirrors agy-byom's Codex OAuth flow:
+  - Browser PKCE OAuth on 127.0.0.1:1455/auth/callback (works on Free/Plus/Pro)
+  - 1-click import of existing Codex CLI login (~/.codex/auth.json)
+  - Automatic access-token refresh before expiry / on upstream 401
+  - Model catalog discovery via https://chatgpt.com/backend-api/codex/models
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import os
+import secrets
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from frostbyte.state_store import resolve_mitm_dir
+
+from .config import (
+    BYOMModelConfig,
+    BYOMProviderConfig,
+    load_byom_config,
+    save_byom_config,
+)
+
+CHATGPT_AUTH_FILENAME = "byom_chatgpt_auth.json"
+
+CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_CALLBACK_HOST = "127.0.0.1"
+CODEX_CALLBACK_PORT = 1455
+CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
+DEFAULT_OPENAI_ISSUER = "https://auth.openai.com"
+DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+CODEX_CLI_VERSION = "0.177.3"
+CODEX_ORIGINATOR = "codex_cli_rs"
+CLOCK_SKEW_MS = 5 * 60 * 1000  # refresh 5 minutes before expiry
+
+
+def _b64url_no_pad(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def make_pkce_pair() -> tuple[str, str]:
+    """Generate ``(verifier, s256_challenge)`` for OAuth 2.0 PKCE."""
+    verifier = _b64url_no_pad(secrets.token_bytes(32))
+    challenge = _b64url_no_pad(hashlib.sha256(verifier.encode("ascii")).digest())
+    return verifier, challenge
+
+
+def extract_openai_jwt_claims(token: str) -> dict[str, Any]:
+    """Decode JWT payload for metadata only (email, plan, chatgpt_account_id, exp)."""
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3:
+        return {}
+    payload_b64 = parts[1]
+    pad = "=" * ((4 - len(payload_b64) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload_b64 + pad)
+        doc = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    auth_ns = doc.get("https://api.openai.com/auth") or {}
+    profile_ns = doc.get("https://api.openai.com/profile") or {}
+    if not isinstance(auth_ns, dict):
+        auth_ns = {}
+    if not isinstance(profile_ns, dict):
+        profile_ns = {}
+    return {
+        "sub": str(doc.get("sub") or ""),
+        "email": str(doc.get("email") or profile_ns.get("email") or ""),
+        "name": str(doc.get("name") or profile_ns.get("name") or ""),
+        "chatgpt_account_id": str(auth_ns.get("chatgpt_account_id") or ""),
+        "plan_type": str(auth_ns.get("chatgpt_plan_type") or ""),
+        "exp": int(doc.get("exp") or 0),
+    }
+
+
+def apply_codex_headers(headers: dict[str, str], account_id: str = "", session_id: str = "") -> dict[str, str]:
+    """Stamp headers expected by the ChatGPT Codex backend."""
+    headers["originator"] = CODEX_ORIGINATOR
+    headers["User-Agent"] = f"{CODEX_ORIGINATOR}/{CODEX_CLI_VERSION}"
+    headers["version"] = CODEX_CLI_VERSION
+    if session_id:
+        headers["session_id"] = session_id
+    if account_id:
+        headers["ChatGPT-Account-ID"] = account_id
+    return headers
+
+
+def _parse_reasoning_efforts(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        val = ""
+        if isinstance(item, str):
+            val = item.strip().lower()
+        elif isinstance(item, dict):
+            val = str(item.get("effort") or "").strip().lower()
+        if val and val not in out:
+            out.append(val)
+    return out
+
+
+def parse_chatgpt_models(doc: Any) -> list[dict[str, Any]]:
+    """Normalize ChatGPT Codex ``/models`` or OpenAI ``/v1/models`` response."""
+    if not isinstance(doc, dict):
+        return []
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+
+    for m in doc.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        vis = str(m.get("visibility") or "").strip().lower()
+        if vis in {"hide", "hidden"}:
+            continue
+        mid = str(m.get("slug") or m.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        name = str(m.get("display_name") or m.get("name") or mid).strip()
+        ctx = int(m.get("context_window") or 200000)
+        max_out = int(m.get("max_output_tokens") or m.get("max_tokens") or 65536)
+        efforts = _parse_reasoning_efforts(m.get("supported_reasoning_efforts"))
+        if not efforts:
+            efforts = _parse_reasoning_efforts(m.get("supported_reasoning_levels"))
+        default_effort = str(m.get("default_reasoning_level") or "").strip().lower()
+        reasoning = bool(efforts or default_effort)
+        if not default_effort and efforts:
+            default_effort = efforts[-1]
+        modalities = [str(x).strip().lower() for x in (m.get("input_modalities") or [])]
+        supports_images = ("image" in modalities) if modalities else True
+        out.append({
+            "id": mid,
+            "name": name,
+            "context_window": max(1024, ctx),
+            "max_tokens": max(256, max_out),
+            "reasoning": reasoning,
+            "thinking_efforts": efforts,
+            "default_thinking_level": default_effort or "high",
+            "supports_images": supports_images,
+        })
+
+    for m in doc.get("data") or []:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        low = mid.lower()
+        if not mid or mid in seen:
+            continue
+        if not (low.startswith("gpt-") or low.startswith("o3") or low.startswith("o4") or "codex" in low):
+            continue
+        seen.add(mid)
+        name = str(m.get("display_name") or m.get("name") or mid).strip()
+        out.append({
+            "id": mid,
+            "name": name,
+            "context_window": 200000,
+            "max_tokens": 65536,
+            "reasoning": True,
+            "thinking_efforts": ["low", "medium", "high"],
+            "default_thinking_level": "high",
+            "supports_images": True,
+        })
+
+    return out
+
+
+@dataclass
+class ChatGPTAccount:
+    id: str
+    email: str = ""
+    name: str = ""
+    subject: str = ""
+    chatgpt_account_id: str = ""
+    plan_type: str = ""
+    access_token: str = ""
+    refresh_token: str = ""
+    expires_at_ms: int = 0
+    updated_at: float = field(default_factory=time.time)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "email": self.email,
+            "name": self.name,
+            "chatgpt_account_id": self.chatgpt_account_id,
+            "plan_type": self.plan_type or "chatgpt",
+            "expires_at_ms": self.expires_at_ms,
+            "has_refresh_token": bool(self.refresh_token),
+            "updated_at": self.updated_at,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "email": self.email,
+            "name": self.name,
+            "subject": self.subject,
+            "chatgpt_account_id": self.chatgpt_account_id,
+            "plan_type": self.plan_type,
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at_ms": self.expires_at_ms,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "ChatGPTAccount":
+        return cls(
+            id=str(raw.get("id") or "chatgpt-codex"),
+            email=str(raw.get("email") or ""),
+            name=str(raw.get("name") or ""),
+            subject=str(raw.get("subject") or ""),
+            chatgpt_account_id=str(raw.get("chatgpt_account_id") or ""),
+            plan_type=str(raw.get("plan_type") or ""),
+            access_token=str(raw.get("access_token") or ""),
+            refresh_token=str(raw.get("refresh_token") or ""),
+            expires_at_ms=int(raw.get("expires_at_ms") or 0),
+            updated_at=float(raw.get("updated_at") or 0.0),
+        )
+
+
+def _discover_oidc_endpoints(issuer: str = DEFAULT_OPENAI_ISSUER, timeout: float = 8.0) -> tuple[str, str]:
+    base = issuer.rstrip("/")
+    default_auth = f"{base}/oauth/authorize"
+    default_token = f"{base}/oauth/token"
+    try:
+        req = urllib.request.Request(
+            f"{base}/.well-known/openid-configuration",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            doc = json.loads(resp.read(256 * 1024).decode("utf-8", errors="replace"))
+        auth_ep = str(doc.get("authorization_endpoint") or default_auth).strip()
+        tok_ep = str(doc.get("token_endpoint") or default_token).strip()
+        return auth_ep, tok_ep
+    except Exception:
+        return default_auth, default_token
+
+
+def _post_form_json(url: str, form: dict[str, str], timeout: float = 15.0) -> dict[str, Any]:
+    encoded = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=encoded,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read(1024).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"OAuth token exchange HTTP {exc.code}: {body[:200]}") from exc
+
+
+class ChatGPTAuthManager:
+    """Manages ChatGPT Codex OAuth login, token persistence, refresh, and model discovery."""
+
+    def __init__(
+        self,
+        mitm_dir: Path | None = None,
+        *,
+        issuer: str = DEFAULT_OPENAI_ISSUER,
+        codex_base_url: str = DEFAULT_CODEX_BASE_URL,
+    ) -> None:
+        self.mitm_dir = Path(mitm_dir) if mitm_dir is not None else resolve_mitm_dir()
+        self.issuer = issuer.rstrip("/")
+        self.codex_base_url = codex_base_url.rstrip("/")
+        self._lock = threading.Lock()
+        self._login_in_progress = False
+        self._login_url = ""
+        self._last_error = ""
+        self._callback_server: ThreadingHTTPServer | None = None
+
+    @property
+    def store_path(self) -> Path:
+        return self.mitm_dir / CHATGPT_AUTH_FILENAME
+
+    def load_account(self) -> ChatGPTAccount | None:
+        path = self.store_path
+        if not path.is_file():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("access_token"):
+                return ChatGPTAccount.from_dict(doc)
+        except Exception:
+            return None
+        return None
+
+    def save_account(self, account: ChatGPTAccount) -> None:
+        self.mitm_dir.mkdir(parents=True, exist_ok=True)
+        path = self.store_path
+        payload = json.dumps(account.to_dict(), indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=".byom_cgpt_", suffix=".tmp", dir=str(self.mitm_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def logout(self) -> None:
+        with self._lock:
+            self._last_error = ""
+            try:
+                if self.store_path.exists():
+                    self.store_path.unlink()
+            except OSError:
+                pass
+
+    def status(self) -> dict[str, Any]:
+        acc = self.load_account()
+        with self._lock:
+            return {
+                "connected": acc is not None,
+                "account": acc.summary() if acc else None,
+                "login_in_progress": self._login_in_progress,
+                "login_url": self._login_url if self._login_in_progress else "",
+                "last_error": self._last_error,
+            }
+
+    def _build_account_from_tokens(
+        self,
+        *,
+        access_token: str,
+        refresh_token: str = "",
+        id_token: str = "",
+        account_id: str = "",
+        expires_in: int = 0,
+    ) -> ChatGPTAccount:
+        claims = extract_openai_jwt_claims(access_token)
+        id_claims = extract_openai_jwt_claims(id_token)
+        subject = claims.get("sub") or id_claims.get("sub") or ""
+        email = claims.get("email") or id_claims.get("email") or ""
+        name = claims.get("name") or id_claims.get("name") or ""
+        cgpt_acc = account_id or claims.get("chatgpt_account_id") or id_claims.get("chatgpt_account_id") or ""
+        plan = claims.get("plan_type") or id_claims.get("plan_type") or ""
+        now_ms = int(time.time() * 1000)
+        exp_unix = claims.get("exp") or id_claims.get("exp") or 0
+        if exp_unix > 0:
+            expires_at_ms = int(exp_unix) * 1000
+        elif expires_in > 0:
+            expires_at_ms = now_ms + int(expires_in) * 1000
+        else:
+            expires_at_ms = now_ms + 55 * 60 * 1000
+        hash_key = subject or cgpt_acc or email or access_token
+        short_id = hashlib.sha256(hash_key.encode("utf-8")).hexdigest()[:10]
+        return ChatGPTAccount(
+            id=f"chatgpt-codex-{short_id}",
+            email=email,
+            name=name,
+            subject=subject,
+            chatgpt_account_id=cgpt_acc,
+            plan_type=plan,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_at_ms=expires_at_ms,
+            updated_at=time.time(),
+        )
+
+    def import_codex_auth_file(self, path: Path | None = None) -> ChatGPTAccount:
+        """Import an existing Codex CLI login from ``~/.codex/auth.json``."""
+        target = path if path is not None else (Path.home() / ".codex" / "auth.json")
+        if not target.exists():
+            raise FileNotFoundError(
+                f"Tidak ditemukan login Codex CLI di {target}. Jalankan `codex login` atau klik Sign in with ChatGPT."
+            )
+        if target.is_symlink():
+            raise ValueError(f"Refusing symlink Codex auth file: {target}")
+        if not target.is_file() or target.stat().st_size > 1024 * 1024:
+            raise ValueError(f"Unexpected Codex auth file: {target}")
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("Invalid JSON in ~/.codex/auth.json")
+        tokens = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
+        access_token = str(tokens.get("access_token") or doc.get("access_token") or "").strip()
+        refresh_token = str(tokens.get("refresh_token") or doc.get("refresh_token") or "").strip()
+        id_token = str(tokens.get("id_token") or doc.get("id_token") or "").strip()
+        account_id = str(tokens.get("account_id") or doc.get("account_id") or "").strip()
+        if not access_token:
+            if str(doc.get("OPENAI_API_KEY") or "").strip():
+                raise ValueError(
+                    "File ~/.codex/auth.json memakai mode OPENAI_API_KEY (bukan ChatGPT OAuth). Klik Sign in with ChatGPT."
+                )
+            raise ValueError("Tidak ada ChatGPT OAuth access_token di ~/.codex/auth.json.")
+        acc = self._build_account_from_tokens(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            id_token=id_token,
+            account_id=account_id,
+        )
+        self.save_account(acc)
+        with self._lock:
+            self._last_error = ""
+        return acc
+
+    def get_valid_token(self, *, force_refresh: bool = False) -> tuple[str, str]:
+        """Return ``(access_token, chatgpt_account_id)``, refreshing if near expiry."""
+        with self._lock:
+            acc = self.load_account()
+            if acc is None or not acc.access_token:
+                raise RuntimeError("ChatGPT account not connected. Sign in with ChatGPT in BYOM Studio.")
+            now_ms = int(time.time() * 1000)
+            needs_refresh = force_refresh or (acc.expires_at_ms > 0 and now_ms + CLOCK_SKEW_MS >= acc.expires_at_ms)
+            if not needs_refresh:
+                return acc.access_token, acc.chatgpt_account_id
+            if not acc.refresh_token:
+                if force_refresh:
+                    raise RuntimeError("ChatGPT token expired and no refresh_token available. Please sign in again.")
+                return acc.access_token, acc.chatgpt_account_id
+            _, token_ep = _discover_oidc_endpoints(self.issuer)
+            tok = _post_form_json(
+                token_ep,
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": CODEX_OAUTH_CLIENT_ID,
+                    "refresh_token": acc.refresh_token,
+                },
+            )
+            new_access = str(tok.get("access_token") or "").strip()
+            if not new_access:
+                raise RuntimeError("ChatGPT refresh response missing access_token")
+            new_refresh = str(tok.get("refresh_token") or acc.refresh_token).strip()
+            new_id = str(tok.get("id_token") or "").strip()
+            expires_in = int(tok.get("expires_in") or 0)
+            updated = self._build_account_from_tokens(
+                access_token=new_access,
+                refresh_token=new_refresh,
+                id_token=new_id,
+                account_id=acc.chatgpt_account_id,
+                expires_in=expires_in,
+            )
+            self.save_account(updated)
+            return updated.access_token, updated.chatgpt_account_id
+
+    def start_browser_login(self, *, open_browser: bool = True, timeout_sec: float = 300.0) -> dict[str, Any]:
+        """Start browser PKCE OAuth flow on ``127.0.0.1:1455/auth/callback``."""
+        with self._lock:
+            if self._login_in_progress and self._login_url:
+                return {"ok": True, "login_url": self._login_url, "already_in_progress": True}
+
+        auth_ep, token_ep = _discover_oidc_endpoints(self.issuer)
+        verifier, challenge = make_pkce_pair()
+        state = _b64url_no_pad(secrets.token_bytes(24))
+        params = {
+            "client_id": CODEX_OAUTH_CLIENT_ID,
+            "response_type": "code",
+            "redirect_uri": CODEX_REDIRECT_URI,
+            "scope": "openid profile email offline_access",
+            "state": state,
+            "code_challenge_method": "S256",
+            "code_challenge": challenge,
+            "id_token_add_organizations": "true",
+            "codex_cli_simplified_flow": "true",
+            "originator": CODEX_ORIGINATOR,
+        }
+        login_url = f"{auth_ep}?{urllib.parse.urlencode(params)}"
+        done_evt = threading.Event()
+        manager = self
+
+        class _CallbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_html(self, status: int, title: str, message: str) -> None:
+                body = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    f"<title>{html.escape(title)}</title>"
+                    "<style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;"
+                    "display:grid;place-items:center;min-height:100vh;margin:0}"
+                    ".box{max-width:460px;padding:28px;border-radius:12px;background:#111a2e;"
+                    "border:1px solid #24324d;text-align:center}h2{margin:0 0 10px}p{color:#94a3b8;line-height:1.5}</style>"
+                    f"</head><body><div class='box'><h2>{html.escape(title)}</h2>"
+                    f"<p>{html.escape(message)}</p></div></body></html>"
+                ).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/auth/callback":
+                    self._send_html(404, "Not Found", "Invalid OAuth callback path.")
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                err = (qs.get("error") or [""])[0]
+                if err:
+                    desc = (qs.get("error_description") or [err])[0]
+                    with manager._lock:
+                        manager._last_error = f"ChatGPT OAuth error: {desc}"
+                    self._send_html(400, "Sign-in Failed", desc)
+                    done_evt.set()
+                    return
+                cb_state = (qs.get("state") or [""])[0]
+                code = (qs.get("code") or [""])[0]
+                if not code or not secrets.compare_digest(cb_state, state):
+                    with manager._lock:
+                        manager._last_error = "Invalid OAuth state or missing code."
+                    self._send_html(400, "Invalid Callback", "State mismatch or missing authorization code.")
+                    done_evt.set()
+                    return
+                try:
+                    tok = _post_form_json(
+                        token_ep,
+                        {
+                            "grant_type": "authorization_code",
+                            "code": code,
+                            "client_id": CODEX_OAUTH_CLIENT_ID,
+                            "code_verifier": verifier,
+                            "redirect_uri": CODEX_REDIRECT_URI,
+                        },
+                    )
+                    access_token = str(tok.get("access_token") or "").strip()
+                    if not access_token:
+                        raise RuntimeError("Missing access_token in OAuth token response")
+                    acc = manager._build_account_from_tokens(
+                        access_token=access_token,
+                        refresh_token=str(tok.get("refresh_token") or "").strip(),
+                        id_token=str(tok.get("id_token") or "").strip(),
+                        expires_in=int(tok.get("expires_in") or 0),
+                    )
+                    manager.save_account(acc)
+                    # Best-effort auto-fetch & register ChatGPT models right after sign-in
+                    try:
+                        models = manager.fetch_models()
+                        if models:
+                            sync_chatgpt_provider_models(manager.mitm_dir, models)
+                    except Exception:
+                        pass
+                    with manager._lock:
+                        manager._last_error = ""
+                    label = acc.email or acc.id
+                    self._send_html(
+                        200,
+                        "ChatGPT Connected!",
+                        f"Signed in as {label}. You can close this tab and return to FrostByte BYOM Studio.",
+                    )
+                except Exception as exc:
+                    with manager._lock:
+                        manager._last_error = str(exc)
+                    self._send_html(500, "Token Exchange Failed", str(exc))
+                finally:
+                    done_evt.set()
+
+        try:
+            srv = ThreadingHTTPServer((CODEX_CALLBACK_HOST, CODEX_CALLBACK_PORT), _CallbackHandler)
+            srv.timeout = 1.0
+        except OSError as exc:
+            raise RuntimeError(
+                f"Port {CODEX_CALLBACK_PORT} sedang dipakai proses lain ({exc}). Tutup `codex login` yang masih berjalan lalu coba lagi."
+            ) from exc
+
+        with self._lock:
+            self._login_in_progress = True
+            self._login_url = login_url
+            self._last_error = ""
+            self._callback_server = srv
+
+        def _serve_until_done() -> None:
+            deadline = time.monotonic() + timeout_sec
+            try:
+                while not done_evt.is_set() and time.monotonic() < deadline:
+                    srv.handle_request()
+            finally:
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+                with manager._lock:
+                    manager._login_in_progress = False
+                    manager._callback_server = None
+
+        threading.Thread(target=_serve_until_done, name="byom-chatgpt-oauth", daemon=True).start()
+
+        if open_browser:
+            try:
+                webbrowser.open(login_url)
+            except Exception:
+                pass
+
+        return {"ok": True, "login_url": login_url}
+
+    def fetch_models(self, *, timeout: float = 15.0) -> list[dict[str, Any]]:
+        """Fetch available models from ``chatgpt.com/backend-api/codex/models``."""
+        access_token, account_id = self.get_valid_token(force_refresh=False)
+        endpoint = f"{self.codex_base_url}/models?client_version={CODEX_CLI_VERSION}"
+
+        def _do(tok: str, acc_id: str) -> tuple[int, bytes]:
+            headers: dict[str, str] = {
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+            }
+            apply_codex_headers(headers, acc_id)
+            req = urllib.request.Request(endpoint, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return int(resp.status), resp.read(2 * 1024 * 1024)
+            except urllib.error.HTTPError as exc:
+                return int(exc.code), exc.read(4096)
+
+        status, body = _do(access_token, account_id)
+        if status == 401:
+            access_token, account_id = self.get_valid_token(force_refresh=True)
+            status, body = _do(access_token, account_id)
+        if status >= 400:
+            snippet = body.decode("utf-8", errors="replace")[:200]
+            raise RuntimeError(f"ChatGPT models HTTP {status}: {snippet}")
+        doc = json.loads(body.decode("utf-8", errors="replace"))
+        return parse_chatgpt_models(doc)
+
+
+def sync_chatgpt_provider_models(mitm_dir: Path, models: list[dict[str, Any]]) -> BYOMProviderConfig:
+    """Upsert the ``chatgpt`` provider in ``byom_config.json`` with fetched Codex models."""
+    cfg = load_byom_config(mitm_dir)
+    existing = next((p for p in cfg.providers if p.id.lower() == "chatgpt"), None)
+    existing_by_id = {m.id: m for m in (existing.models if existing else [])}
+
+    new_models: list[BYOMModelConfig] = []
+    for item in models:
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        prev = existing_by_id.get(mid)
+        new_models.append(
+            BYOMModelConfig(
+                id=mid,
+                name=str(item.get("name") or mid),
+                alias=prev.alias if prev else mid,
+                enabled=prev.enabled if prev is not None else True,
+                hidden=prev.hidden if prev is not None else False,
+                reasoning=bool(item.get("reasoning", True)),
+                thinking_efforts=list(item.get("thinking_efforts") or []),
+                default_thinking_level=str(item.get("default_thinking_level") or "high"),
+                context_window=int(item.get("context_window") or 200000),
+                max_tokens=int(item.get("max_tokens") or 65536),
+                supports_images=bool(item.get("supports_images", True)),
+            )
+        )
+
+    provider = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT (Codex OAuth)",
+        dialect="openai-responses",
+        base_url=DEFAULT_CODEX_BASE_URL,
+        auth_mode="chatgpt-codex",
+        enabled=True,
+        models=new_models,
+    )
+    cfg.providers = [p for p in cfg.providers if p.id.lower() != "chatgpt"]
+    cfg.providers.insert(0, provider)
+    save_byom_config(cfg, mitm_dir)
+    return provider

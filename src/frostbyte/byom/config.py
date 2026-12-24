@@ -90,6 +90,17 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_context_window": 200000,
         "default_max_tokens": 64000,
     },
+    "chatgpt": {
+        "id": "chatgpt",
+        "name": "ChatGPT (Codex OAuth)",
+        "dialect": "openai-responses",
+        "base_url": "https://chatgpt.com/backend-api/codex",
+        "auth_mode": "chatgpt-codex",
+        "api_key_optional": True,
+        "local": False,
+        "default_context_window": 200000,
+        "default_max_tokens": 65536,
+    },
 }
 
 
@@ -208,10 +219,11 @@ class BYOMModelConfig:
 class BYOMProviderConfig:
     id: str
     name: str
-    dialect: str  # "openai-compatible" | "anthropic-messages"
+    dialect: str  # "openai-compatible" | "anthropic-messages" | "openai-responses"
     base_url: str
     api_key: str = ""
     api_key_env: str = ""
+    auth_mode: str = ""  # "" | "chatgpt-codex"
     enabled: bool = True
     custom_headers: dict[str, str] = field(default_factory=dict)
     models: list[BYOMModelConfig] = field(default_factory=list)
@@ -237,6 +249,7 @@ class BYOMProviderConfig:
             "base_url": self.base_url,
             "api_key": api_key_out,
             "api_key_env": self.api_key_env,
+            "auth_mode": self.auth_mode,
             "enabled": self.enabled,
             "custom_headers": headers_out,
             "models": [m.to_dict() for m in self.models],
@@ -245,8 +258,11 @@ class BYOMProviderConfig:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "BYOMProviderConfig":
         dialect = str(raw.get("dialect") or "openai-compatible").strip().lower()
-        if dialect not in {"openai-compatible", "anthropic-messages"}:
+        if dialect not in {"openai-compatible", "anthropic-messages", "openai-responses"}:
             dialect = "openai-compatible"
+        auth_mode = str(raw.get("auth_mode") or "").strip().lower()
+        if auth_mode not in {"", "chatgpt-codex"}:
+            auth_mode = ""
         models = [
             BYOMModelConfig.from_dict(m)
             for m in (raw.get("models") or [])
@@ -261,6 +277,7 @@ class BYOMProviderConfig:
             base_url=str(raw.get("base_url") or "").strip().rstrip("/"),
             api_key=str(raw.get("api_key") or "").strip(),
             api_key_env=str(raw.get("api_key_env") or "").strip(),
+            auth_mode=auth_mode,
             enabled=bool(raw.get("enabled", True)),
             custom_headers=headers,
             models=models,

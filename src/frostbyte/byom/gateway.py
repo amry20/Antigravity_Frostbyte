@@ -16,6 +16,7 @@ from urllib.parse import unquote
 from frostbyte.state_store import resolve_mitm_dir
 
 from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT
+from .chatgpt_auth import ChatGPTAuthManager, apply_codex_headers
 from .config import (
     BYOMConfig,
     BYOMModelConfig,
@@ -37,6 +38,11 @@ from .translators.openai_chat import (
     gemini_to_openai_chat,
     iter_openai_sse_to_gemini,
     openai_chat_to_gemini_unary,
+)
+from .translators.openai_responses import (
+    gemini_to_openai_responses,
+    iter_openai_responses_sse_to_gemini,
+    openai_responses_sse_to_gemini_unary,
 )
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB
@@ -199,6 +205,10 @@ def fetch_provider_models(
         }
 
 
+def _is_chatgpt_codex_provider(provider: BYOMProviderConfig) -> bool:
+    return provider.auth_mode == "chatgpt-codex" or "chatgpt.com/backend-api/codex" in (provider.base_url or "")
+
+
 def _build_upstream_request(
     target: ResolvedTarget,
     gemini_req: dict[str, Any],
@@ -206,11 +216,17 @@ def _build_upstream_request(
     stream: bool,
     cfg: BYOMConfig,
     replay_cache: ReplayCache,
+    mitm_dir: Path | None = None,
+    force_refresh_auth: bool = False,
 ) -> tuple[str, dict[str, str], bytes]:
     provider = target.provider
     base = validate_provider_base_url(provider.base_url)
     api_key = provider.resolved_api_key()
-    headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
+    is_codex = _is_chatgpt_codex_provider(provider)
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if (stream or is_codex) else "application/json",
+    }
     headers.update(provider.custom_headers)
 
     if provider.dialect == "anthropic-messages":
@@ -227,6 +243,25 @@ def _build_upstream_request(
             prompt_cache_control=cfg.routing.prompt_cache_control,
             skip_cache=target.skip_cache,
             replay_cache=replay_cache,
+        )
+    elif provider.dialect == "openai-responses":
+        if is_codex:
+            url = f"{base}/responses"
+            tok, acc_id = ChatGPTAuthManager(mitm_dir).get_valid_token(force_refresh=force_refresh_auth)
+            headers["Authorization"] = f"Bearer {tok}"
+            apply_codex_headers(headers, acc_id)
+        else:
+            url = f"{base}/responses" if base.endswith("/v1") else f"{base}/v1/responses"
+            if api_key:
+                headers.setdefault("Authorization", f"Bearer {api_key}")
+        payload = gemini_to_openai_responses(
+            gemini_req,
+            provider=provider,
+            model=target.model,
+            stream=True if is_codex else stream,
+            effort=target.effort,
+            replay_cache=replay_cache,
+            codex_backend=is_codex,
         )
     else:
         url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
@@ -249,6 +284,7 @@ def probe_model(
     model: BYOMModelConfig,
     *,
     timeout: float = 15.0,
+    mitm_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run a tiny live probe against a configured BYOM provider/model."""
     t0 = time.monotonic()
@@ -260,7 +296,7 @@ def probe_model(
     }
     try:
         url, headers, data = _build_upstream_request(
-            target, probe_req, stream=False, cfg=cfg, replay_cache=default_replay_cache
+            target, probe_req, stream=False, cfg=cfg, replay_cache=default_replay_cache, mitm_dir=mitm_dir
         )
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -434,16 +470,30 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     if not allowed and len(targets) > 1:
                         continue
                     t0 = time.monotonic()
+                    is_codex = _is_chatgpt_codex_provider(target.provider)
                     try:
-                        url, headers, payload_bytes = _build_upstream_request(
-                            target,
-                            gemini_req,
-                            stream=stream,
-                            cfg=cfg,
-                            replay_cache=state.replay_cache,
-                        )
-                        req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
-                        with urllib.request.urlopen(req, timeout=180.0) as resp:
+                        def _open_upstream(*, force_refresh: bool = False):
+                            url, headers, payload_bytes = _build_upstream_request(
+                                target,
+                                gemini_req,
+                                stream=stream,
+                                cfg=cfg,
+                                replay_cache=state.replay_cache,
+                                mitm_dir=state.mitm_dir,
+                                force_refresh_auth=force_refresh,
+                            )
+                            req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
+                            return urllib.request.urlopen(req, timeout=180.0)
+
+                        try:
+                            resp_ctx = _open_upstream(force_refresh=False)
+                        except urllib.error.HTTPError as exc_first:
+                            if exc_first.code == 401 and is_codex:
+                                resp_ctx = _open_upstream(force_refresh=True)
+                            else:
+                                raise
+
+                        with resp_ctx as resp:
                             if stream:
                                 self.send_response(200)
                                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -451,11 +501,18 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 self.send_header("Connection", "close")
                                 self.end_headers()
                                 final_usage: dict[str, int] = {}
-                                iterator = (
-                                    iter_anthropic_sse_to_gemini(resp, model_version=target.ref, replay_cache=state.replay_cache)
-                                    if target.provider.dialect == "anthropic-messages"
-                                    else iter_openai_sse_to_gemini(resp, model_version=target.ref, replay_cache=state.replay_cache)
-                                )
+                                if target.provider.dialect == "anthropic-messages":
+                                    iterator = iter_anthropic_sse_to_gemini(
+                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                    )
+                                elif target.provider.dialect == "openai-responses":
+                                    iterator = iter_openai_responses_sse_to_gemini(
+                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                    )
+                                else:
+                                    iterator = iter_openai_sse_to_gemini(
+                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                    )
                                 for chunk, usage in iterator:
                                     self.wfile.write(format_sse_data(chunk))
                                     self.wfile.flush()
@@ -471,15 +528,20 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 )
                                 return
                             else:
-                                resp_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-                                if target.provider.dialect == "anthropic-messages":
-                                    gem_resp, final_usage = anthropic_to_gemini_unary(
-                                        resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                if target.provider.dialect == "openai-responses":
+                                    gem_resp, final_usage = openai_responses_sse_to_gemini_unary(
+                                        resp, model_version=target.ref, replay_cache=state.replay_cache
                                     )
                                 else:
-                                    gem_resp, final_usage = openai_chat_to_gemini_unary(
-                                        resp_obj, model_version=target.ref, replay_cache=state.replay_cache
-                                    )
+                                    resp_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+                                    if target.provider.dialect == "anthropic-messages":
+                                        gem_resp, final_usage = anthropic_to_gemini_unary(
+                                            resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                        )
+                                    else:
+                                        gem_resp, final_usage = openai_chat_to_gemini_unary(
+                                            resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                        )
                                 state.breaker.record_success(target.ref)
                                 _append_byom_usage(
                                     state.mitm_dir,

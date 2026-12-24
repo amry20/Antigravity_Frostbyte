@@ -1650,6 +1650,22 @@ def _collect_office_state(
     }
 
 
+_CHATGPT_AUTH_MGRS: dict[str, Any] = {}
+_CHATGPT_AUTH_LOCK = threading.Lock()
+
+
+def _get_chatgpt_auth_mgr(mitm_dir: Path):
+    from .byom.chatgpt_auth import ChatGPTAuthManager
+
+    key = str(Path(mitm_dir).resolve())
+    with _CHATGPT_AUTH_LOCK:
+        mgr = _CHATGPT_AUTH_MGRS.get(key)
+        if mgr is None:
+            mgr = ChatGPTAuthManager(mitm_dir=Path(mitm_dir))
+            _CHATGPT_AUTH_MGRS[key] = mgr
+        return mgr
+
+
 def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int = 8082):
     """Create a request handler bound to the given Config."""
     m_dir = mitm_dir or (config.data_dir / "mitm")
@@ -1804,11 +1820,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions, "slot_fill_stats": sf_stats})
                 return
             if path == "/api/byom/state":
+                from .byom.chatgpt_auth import ChatGPTAuthManager
                 from .byom.config import PROVIDER_PRESETS, load_byom_config
                 from .byom.ide_sync import get_sync_status
 
                 cfg_byom = load_byom_config(m_dir)
                 gw_running = _is_port_open(cfg_byom.host, cfg_byom.port, timeout=0.2)
+                cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1818,8 +1836,13 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         "gateway_running": gw_running,
                         "gateway_url": f"http://{cfg_byom.host}:{cfg_byom.port}",
                         "sync_status": get_sync_status(cfg_byom, mitm_dir=Path(m_dir)),
+                        "chatgpt_auth": cgpt.status(),
                     },
                 )
+                return
+            if path == "/api/byom/chatgpt/status":
+                cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                self._send_json(HTTPStatus.OK, {"ok": True, **cgpt.status()})
                 return
             if path == "/api/byom/detect-local":
                 from .byom.gateway import detect_local_runtimes
@@ -1961,8 +1984,59 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "provider_not_found"})
                             return
                         mod = next((m for m in prov.models if m.id == mid), None) or BYOMModelConfig(id=mid)
-                        res = probe_model(prov, mod)
+                        res = probe_model(prov, mod, mitm_dir=Path(m_dir))
                         self._send_json(HTTPStatus.OK, {"ok": True, "probe": res})
+                        return
+                    if path == "/api/byom/chatgpt/login":
+                        cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                        open_browser = bool(body.get("open_browser", True))
+                        res = cgpt.start_browser_login(open_browser=open_browser)
+                        self._send_json(HTTPStatus.OK, {**res, "chatgpt_auth": cgpt.status()})
+                        return
+                    if path == "/api/byom/chatgpt/import-codex":
+                        from .byom.chatgpt_auth import sync_chatgpt_provider_models
+
+                        cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                        acc = cgpt.import_codex_auth_file()
+                        models_list: list[dict[str, Any]] = []
+                        fetch_err = ""
+                        try:
+                            models_list = cgpt.fetch_models()
+                            if models_list:
+                                sync_chatgpt_provider_models(Path(m_dir), models_list)
+                        except Exception as exc_fetch:
+                            fetch_err = str(exc_fetch)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "account": acc.summary(),
+                                "models_count": len(models_list),
+                                "fetch_error": fetch_err,
+                                "chatgpt_auth": cgpt.status(),
+                            },
+                        )
+                        return
+                    if path == "/api/byom/chatgpt/fetch-models":
+                        from .byom.chatgpt_auth import sync_chatgpt_provider_models
+
+                        cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                        models_list = cgpt.fetch_models()
+                        sync_chatgpt_provider_models(Path(m_dir), models_list)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "models": [m["id"] for m in models_list],
+                                "count": len(models_list),
+                                "chatgpt_auth": cgpt.status(),
+                            },
+                        )
+                        return
+                    if path == "/api/byom/chatgpt/logout":
+                        cgpt = _get_chatgpt_auth_mgr(Path(m_dir))
+                        cgpt.logout()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "chatgpt_auth": cgpt.status()})
                         return
                     if path == "/api/byom/sync":
                         res = apply_sync(cfg_byom, mitm_dir=Path(m_dir))
@@ -1972,7 +2046,7 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         res = remove_sync(cfg_byom, mitm_dir=Path(m_dir))
                         self._send_json(HTTPStatus.OK, res)
                         return
-                except ValueError as exc:
+                except (ValueError, FileNotFoundError, RuntimeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown BYOM endpoint: {path}"})

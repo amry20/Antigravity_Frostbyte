@@ -1722,14 +1722,36 @@
     }
   }
   /* BYOM Studio */
+  .byom-panel-body {
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
   .byom-hero {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding-bottom: 12px;
+    gap: 14px;
+    padding-bottom: 14px;
     border-bottom: 1px solid var(--border);
+  }
+  .byom-hero-title {
+    min-width: 240px;
+    flex: 1 1 300px;
+  }
+  .byom-hero-title h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .byom-hero-title p {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.45;
   }
   .byom-pills {
     display: flex;
@@ -1741,7 +1763,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 10px;
+    padding: 5px 11px;
     border-radius: 999px;
     font-size: 11.5px;
     font-weight: 500;
@@ -1757,14 +1779,52 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
-    padding-top: 12px;
     align-items: center;
   }
+  .byom-local-results {
+    font-size: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+  }
+  .byom-local-results:empty { display: none; }
+  .byom-chatgpt-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+  }
+  .byom-chatgpt-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .byom-chatgpt-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .byom-chatgpt-msg {
+    width: 100%;
+    font-size: 12px;
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .byom-chatgpt-msg:empty { display: none; }
   .byom-toggle-chip {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 6px 11px;
+    gap: 8px;
+    padding: 7px 12px;
     border-radius: var(--radius-sm);
     background: var(--surface-inset);
     border: 1px solid var(--border);
@@ -1796,11 +1856,10 @@
   .byom-presets {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-    margin-bottom: 12px;
+    gap: 8px;
   }
   .byom-preset-btn {
-    padding: 6px 8px;
+    padding: 7px 10px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     background: var(--surface-inset);
@@ -1818,21 +1877,24 @@
     color: var(--accent);
     font-weight: 600;
   }
-  .byom-form { display: grid; gap: 11px; }
-  .byom-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .byom-field { display: grid; gap: 5px; }
+  .byom-form { display: grid; gap: 14px; }
+  .byom-row-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  .byom-field { display: grid; gap: 6px; min-width: 0; }
   .byom-field label {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-2);
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    padding-left: 1px;
   }
   .byom-field .hint { font-weight: 400; color: var(--muted); font-size: 11px; }
   .byom-input, .byom-select {
     width: 100%;
-    padding: 8px 10px;
+    box-sizing: border-box;
+    padding: 9px 12px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     background: var(--surface-inset);
@@ -1843,23 +1905,32 @@
   }
   .byom-input.mono { font-family: var(--mono); font-size: 12px; }
   .byom-input:focus, .byom-select:focus { border-color: var(--accent); outline: none; }
-  .byom-key-wrap { display: flex; gap: 6px; }
-  .byom-key-wrap .byom-input { flex: 1; }
+  .byom-key-wrap { display: flex; gap: 8px; }
+  .byom-key-wrap .byom-input { flex: 1; min-width: 0; }
+  .byom-advanced {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-inset);
+  }
+  .byom-advanced summary { cursor: pointer; font-weight: 500; color: var(--text-2); }
   .byom-picker-box {
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--surface-inset);
-    padding: 8px;
+    padding: 10px 12px;
     display: grid;
-    gap: 8px;
+    gap: 10px;
   }
   .byom-picker-bar {
     display: flex;
-    gap: 6px;
+    gap: 8px;
     align-items: center;
     flex-wrap: wrap;
   }
-  .byom-picker-bar .byom-input { flex: 1; min-width: 120px; padding: 5px 8px; font-size: 12px; }
+  .byom-picker-bar .byom-input { flex: 1; min-width: 120px; padding: 6px 10px; font-size: 12px; }
   .byom-picker-grid {
     max-height: 210px;
     overflow-y: auto;
@@ -1872,7 +1943,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
+    padding: 5px 10px;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--surface);
@@ -1900,8 +1971,8 @@
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 10px;
+    padding: 12px 16px;
     background: var(--surface-2);
     border-bottom: 1px solid var(--border);
   }
@@ -1925,30 +1996,38 @@
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: 10px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--border);
   }
   .byom-model-row:last-child { border-bottom: none; }
   .byom-model-row.is-off { opacity: 0.55; }
+  .byom-model-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+  }
   .byom-model-id { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--text); }
   .byom-model-alias { font-family: var(--mono); font-size: 11px; color: var(--muted); }
-  .byom-model-actions { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--text-2); }
-  .byom-model-actions label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .byom-model-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-2); }
+  .byom-model-actions label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
   .byom-empty {
-    padding: 28px 16px;
+    padding: 32px 20px;
     text-align: center;
     color: var(--muted);
     border: 1px dashed var(--border-strong);
     border-radius: var(--radius);
     font-size: 12.5px;
+    line-height: 1.6;
   }
   .byom-routing-box {
-    margin-top: 14px;
-    padding-top: 14px;
+    margin-top: 2px;
+    padding-top: 16px;
     border-top: 1px solid var(--border);
     display: grid;
-    gap: 10px;
+    gap: 12px;
   }
   @media (max-width: 900px) {
     .byom-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2558,142 +2637,165 @@
   <!-- BYOM Studio Tab Section -->
   <section id="sec-byom" class="grid-12 is-hidden" aria-label="BYOM Provider Gateway Studio">
     <article class="panel span-12">
-      <div class="byom-hero">
-        <div>
-          <h2 style="margin:0;font-size:16px;font-weight:700">BYOM Studio</h2>
-          <p style="margin:2px 0 0;font-size:12px;color:var(--muted)">Hubungkan Ollama, LM Studio, OpenRouter, DeepSeek, Anthropic, atau endpoint OpenAI-compatible ke Model Picker Antigravity.</p>
+      <div class="byom-panel-body">
+        <div class="byom-hero">
+          <div class="byom-hero-title">
+            <h2>BYOM Studio</h2>
+            <p>Hubungkan Ollama, LM Studio, OpenRouter, DeepSeek, Anthropic, atau endpoint OpenAI-compatible ke Model Picker Antigravity.</p>
+          </div>
+          <div class="byom-pills">
+            <span id="byom-gw-badge" class="byom-pill"><span class="byom-dot"></span>Gateway: ...</span>
+            <span id="byom-sync-badge" class="byom-pill">Sync: ...</span>
+            <span id="byom-count-badge" class="byom-pill info">0 model aktif</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn byom-btn-primary" onclick="byomSync(true)">Sync IDE &amp; CLI</button>
+            <button type="button" class="btn" onclick="byomDetectLocal()">Detect Local</button>
+            <button type="button" class="btn" onclick="byomSync(false)">Unsync</button>
+          </div>
         </div>
-        <div class="byom-pills">
-          <span id="byom-gw-badge" class="byom-pill"><span class="byom-dot"></span>Gateway: ...</span>
-          <span id="byom-sync-badge" class="byom-pill">Sync: ...</span>
-          <span id="byom-count-badge" class="byom-pill info">0 model aktif</span>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn byom-btn-primary" onclick="byomSync(true)">Sync IDE &amp; CLI</button>
-          <button type="button" class="btn" onclick="byomDetectLocal()">Detect Local</button>
-          <button type="button" class="btn" onclick="byomSync(false)">Unsync</button>
-        </div>
-      </div>
 
-      <div class="byom-toggles">
-        <label class="byom-toggle-chip">
-          <input type="checkbox" id="byom-enabled" onchange="byomSaveSettings()"> BYOM Gateway &amp; Picker Aktif
-        </label>
-        <label class="byom-toggle-chip">
-          <input type="checkbox" id="byom-unlock-orch" onchange="byomSaveSettings()"> Unlock Orchestrator &amp; /swarm
-        </label>
-        <label class="byom-toggle-chip">
-          <input type="checkbox" id="byom-cache-ctrl" onchange="byomSaveSettings()"> Anthropic 4x Prompt Cache
-        </label>
-        <span id="byom-status-msg" style="margin-left:auto;font-size:12px;color:var(--muted)"></span>
+        <div class="byom-toggles">
+          <label class="byom-toggle-chip">
+            <input type="checkbox" id="byom-enabled" onchange="byomSaveSettings()"> BYOM Gateway &amp; Picker Aktif
+          </label>
+          <label class="byom-toggle-chip">
+            <input type="checkbox" id="byom-unlock-orch" onchange="byomSaveSettings()"> Unlock Orchestrator &amp; /swarm
+          </label>
+          <label class="byom-toggle-chip">
+            <input type="checkbox" id="byom-cache-ctrl" onchange="byomSaveSettings()"> Anthropic 4x Prompt Cache
+          </label>
+          <span id="byom-status-msg" style="margin-left:auto;font-size:12px;color:var(--muted)"></span>
+        </div>
+
+        <div class="byom-chatgpt-bar">
+          <div class="byom-chatgpt-info">
+            <strong style="font-size:13px">ChatGPT Auth (Codex OAuth)</strong>
+            <span id="byom-cgpt-badge" class="byom-pill"><span class="byom-dot"></span>Not connected</span>
+            <span style="font-size:11.5px;color:var(--muted)">Pakai akun ChatGPT Free / Plus / Pro tanpa API key berbayar</span>
+          </div>
+          <div class="byom-chatgpt-actions">
+            <button type="button" class="btn byom-btn-primary" style="padding:5px 12px;font-size:12px" onclick="byomChatGPTLogin()">Sign in with ChatGPT</button>
+            <button type="button" class="btn" style="padding:5px 11px;font-size:12px" onclick="byomChatGPTImportCodex()">Import Codex CLI</button>
+            <button type="button" id="byom-cgpt-fetch-btn" class="btn is-hidden" style="padding:5px 11px;font-size:12px" onclick="byomChatGPTFetchModels()">Fetch Models</button>
+            <button type="button" id="byom-cgpt-logout-btn" class="btn byom-btn-danger is-hidden" style="padding:5px 10px;font-size:12px" onclick="byomChatGPTLogout()">Sign Out</button>
+          </div>
+          <div id="byom-cgpt-msg" class="byom-chatgpt-msg"></div>
+        </div>
+
+        <div id="byom-local-results" class="byom-local-results"></div>
       </div>
-      <div id="byom-local-results" style="margin-top:8px;font-size:12px"></div>
     </article>
 
     <article class="panel span-5">
       <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h3 id="byom-form-title" style="margin:0;font-size:14px">Connect Provider</h3>
-          <span class="panel-meta">Pilih preset atau isi endpoint custom</span>
+        <div class="panel-title-wrap" style="flex-wrap:wrap">
+          <h2 id="byom-form-title">Connect Provider</h2>
+          <span class="panel-meta">Pilih preset atau isi custom</span>
         </div>
         <button type="button" id="byom-cancel-edit" class="btn is-hidden" style="padding:3px 9px;font-size:11px" onclick="byomResetForm()">Reset</button>
       </div>
 
-      <div class="byom-presets" id="byom-preset-grid">
-        <button type="button" class="byom-preset-btn active" data-preset="custom" onclick="byomSelectPreset('custom')">Custom</button>
-        <button type="button" class="byom-preset-btn" data-preset="ollama" onclick="byomSelectPreset('ollama')">Ollama</button>
-        <button type="button" class="byom-preset-btn" data-preset="lmstudio" onclick="byomSelectPreset('lmstudio')">LM Studio</button>
-        <button type="button" class="byom-preset-btn" data-preset="openrouter" onclick="byomSelectPreset('openrouter')">OpenRouter</button>
-        <button type="button" class="byom-preset-btn" data-preset="deepseek" onclick="byomSelectPreset('deepseek')">DeepSeek</button>
-        <button type="button" class="byom-preset-btn" data-preset="groq" onclick="byomSelectPreset('groq')">Groq</button>
-        <button type="button" class="byom-preset-btn" data-preset="openai" onclick="byomSelectPreset('openai')">OpenAI</button>
-        <button type="button" class="byom-preset-btn" data-preset="anthropic" onclick="byomSelectPreset('anthropic')">Anthropic</button>
-      </div>
-      <input type="hidden" id="byom-preset" value="custom">
-
-      <div class="byom-form">
-        <div class="byom-row-2">
-          <div class="byom-field">
-            <label for="byom-pid">Provider ID <span class="hint">nama pendek</span></label>
-            <input id="byom-pid" class="byom-input mono" type="text" placeholder="bariska">
-          </div>
-          <div class="byom-field">
-            <label for="byom-dialect">Protocol</label>
-            <select id="byom-dialect" class="byom-select">
-              <option value="openai-compatible">OpenAI-Compatible</option>
-              <option value="anthropic-messages">Anthropic Messages</option>
-            </select>
-          </div>
+      <div class="byom-panel-body">
+        <div class="byom-presets" id="byom-preset-grid">
+          <button type="button" class="byom-preset-btn active" data-preset="custom" onclick="byomSelectPreset('custom')">Custom</button>
+          <button type="button" class="byom-preset-btn" data-preset="ollama" onclick="byomSelectPreset('ollama')">Ollama</button>
+          <button type="button" class="byom-preset-btn" data-preset="lmstudio" onclick="byomSelectPreset('lmstudio')">LM Studio</button>
+          <button type="button" class="byom-preset-btn" data-preset="openrouter" onclick="byomSelectPreset('openrouter')">OpenRouter</button>
+          <button type="button" class="byom-preset-btn" data-preset="deepseek" onclick="byomSelectPreset('deepseek')">DeepSeek</button>
+          <button type="button" class="byom-preset-btn" data-preset="groq" onclick="byomSelectPreset('groq')">Groq</button>
+          <button type="button" class="byom-preset-btn" data-preset="openai" onclick="byomSelectPreset('openai')">OpenAI</button>
+          <button type="button" class="byom-preset-btn" data-preset="anthropic" onclick="byomSelectPreset('anthropic')">Anthropic</button>
         </div>
+        <input type="hidden" id="byom-preset" value="custom">
 
-        <div class="byom-field">
-          <label for="byom-url">Base URL</label>
-          <input id="byom-url" class="byom-input mono" type="text" placeholder="https://api.bariska.cloud/v1">
-        </div>
-
-        <div class="byom-field">
-          <label for="byom-key">API Key <span class="hint">kosongkan untuk lokal Ollama</span></label>
-          <div class="byom-key-wrap">
-            <input id="byom-key" class="byom-input mono" type="password" placeholder="sk-... / bariska_...">
-            <button type="button" class="btn" style="padding:0 10px;font-size:11.5px" onclick="byomToggleKeyVis(this)">Show</button>
-          </div>
-        </div>
-
-        <details style="font-size:12px;color:var(--muted)">
-          <summary style="cursor:pointer">Advanced: pakai Environment Variable</summary>
-          <div class="byom-field" style="margin-top:8px">
-            <label for="byom-key-env">Env Var Name <span class="hint">opsional</span></label>
-            <input id="byom-key-env" class="byom-input mono" type="text" placeholder="OPENROUTER_API_KEY">
-          </div>
-        </details>
-
-        <div class="byom-field">
-          <label for="byom-models">
-            <span>Models <span id="byom-selected-count" class="hint">(0 dipilih)</span></span>
-            <button type="button" class="btn byom-btn-primary" style="padding:3px 10px;font-size:11px" onclick="byomFetchModels()">Fetch Models</button>
-          </label>
-          <input id="byom-models" class="byom-input mono" type="text" placeholder="Klik Fetch Models untuk ambil semua model, atau ketik manual..." oninput="byomSyncChipsFromInput()">
-          <div id="byom-picker-wrap" class="byom-picker-box is-hidden">
-            <div class="byom-picker-bar">
-              <input id="byom-model-search" class="byom-input" type="text" placeholder="Cari model..." oninput="byomRenderFetchedChips()">
-              <button type="button" class="btn" style="padding:4px 8px;font-size:11px" onclick="byomSelectAllFetched(true)">Select All</button>
-              <button type="button" class="btn" style="padding:4px 8px;font-size:11px" onclick="byomSelectAllFetched(false)">Clear</button>
+        <div class="byom-form">
+          <div class="byom-row-2">
+            <div class="byom-field">
+              <label for="byom-pid">Provider ID <span class="hint">nama pendek</span></label>
+              <input id="byom-pid" class="byom-input mono" type="text" placeholder="bariska">
             </div>
-            <div id="byom-picker-status" style="font-size:11px;color:var(--muted)"></div>
-            <div id="byom-fetched-models" class="byom-picker-grid"></div>
+            <div class="byom-field">
+              <label for="byom-dialect">Protocol</label>
+              <select id="byom-dialect" class="byom-select">
+                <option value="openai-compatible">OpenAI-Compatible</option>
+                <option value="openai-responses">OpenAI Responses (/responses)</option>
+                <option value="anthropic-messages">Anthropic Messages</option>
+              </select>
+            </div>
           </div>
+
+          <div class="byom-field">
+            <label for="byom-url">Base URL</label>
+            <input id="byom-url" class="byom-input mono" type="text" placeholder="https://api.bariska.cloud/v1">
+          </div>
+
+          <div class="byom-field">
+            <label for="byom-key">API Key <span class="hint">kosongkan untuk lokal Ollama</span></label>
+            <div class="byom-key-wrap">
+              <input id="byom-key" class="byom-input mono" type="password" placeholder="sk-... / bariska_...">
+              <button type="button" class="btn" style="padding:0 12px;font-size:11.5px" onclick="byomToggleKeyVis(this)">Show</button>
+            </div>
+          </div>
+
+          <details class="byom-advanced">
+            <summary>Advanced: pakai Environment Variable</summary>
+            <div class="byom-field" style="margin-top:10px">
+              <label for="byom-key-env">Env Var Name <span class="hint">opsional</span></label>
+              <input id="byom-key-env" class="byom-input mono" type="text" placeholder="OPENROUTER_API_KEY">
+            </div>
+          </details>
+
+          <div class="byom-field">
+            <label for="byom-models">
+              <span>Models <span id="byom-selected-count" class="hint">(0 dipilih)</span></span>
+              <button type="button" class="btn byom-btn-primary" style="padding:4px 11px;font-size:11px" onclick="byomFetchModels()">Fetch Models</button>
+            </label>
+            <input id="byom-models" class="byom-input mono" type="text" placeholder="Klik Fetch Models untuk ambil semua model, atau ketik manual..." oninput="byomSyncChipsFromInput()">
+            <div id="byom-picker-wrap" class="byom-picker-box is-hidden">
+              <div class="byom-picker-bar">
+                <input id="byom-model-search" class="byom-input" type="text" placeholder="Cari model..." oninput="byomRenderFetchedChips()">
+                <button type="button" class="btn" style="padding:4px 9px;font-size:11px" onclick="byomSelectAllFetched(true)">Select All</button>
+                <button type="button" class="btn" style="padding:4px 9px;font-size:11px" onclick="byomSelectAllFetched(false)">Clear</button>
+              </div>
+              <div id="byom-picker-status" style="font-size:11px;color:var(--muted)"></div>
+              <div id="byom-fetched-models" class="byom-picker-grid"></div>
+            </div>
+          </div>
+
+          <label class="byom-toggle-chip" style="justify-self:start">
+            <input type="checkbox" id="byom-reasoning"> Aktifkan Reasoning / Thinking Effort
+          </label>
+
+          <button type="button" class="btn byom-btn-primary" style="padding:10px 16px;width:100%" onclick="byomSaveProvider()">Save Provider &amp; Models</button>
         </div>
-
-        <label class="byom-toggle-chip" style="justify-self:start">
-          <input type="checkbox" id="byom-reasoning"> Aktifkan Reasoning / Thinking Effort
-        </label>
-
-        <button type="button" class="btn byom-btn-primary" style="padding:9px 14px;width:100%" onclick="byomSaveProvider()">Save Provider &amp; Models</button>
       </div>
     </article>
 
     <article class="panel span-7">
       <div class="panel-head">
-        <div class="panel-title-wrap">
-          <h3 style="margin:0;font-size:14px">Configured Providers &amp; Models</h3>
-          <span class="panel-meta">Model aktif muncul di Model Picker Antigravity sebagai <code>byom/...</code></span>
+        <div class="panel-title-wrap" style="flex-wrap:wrap">
+          <h2>Configured Providers &amp; Models</h2>
+          <span class="panel-meta">Picker: <code>byom/...</code></span>
         </div>
       </div>
-      <div id="byom-providers-list" style="display:grid;gap:12px">Loading...</div>
+      <div class="byom-panel-body">
+        <div id="byom-providers-list" style="display:grid;gap:12px">Loading...</div>
 
-      <div class="byom-routing-box">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <strong style="font-size:13px">Routing &amp; Auto-Fallback</strong>
-          <button type="button" class="btn" style="padding:4px 10px;font-size:11.5px" onclick="byomSaveSettings()">Save Routing</button>
-        </div>
-        <div class="byom-row-2">
-          <div class="byom-field">
-            <label for="byom-fallback">Fallback Order <span class="hint">jika kena 429/5xx</span></label>
-            <input id="byom-fallback" class="byom-input mono" type="text" placeholder="Bariska/gpt-6.1-sol, ollama/qwen3:32b">
+        <div class="byom-routing-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+            <strong style="font-size:13px">Routing &amp; Auto-Fallback</strong>
+            <button type="button" class="btn" style="padding:5px 12px;font-size:11.5px" onclick="byomSaveSettings()">Save Routing</button>
           </div>
-          <div class="byom-field">
-            <label for="byom-bg-model">Background Guard <span class="hint">untuk title/utility</span></label>
-            <input id="byom-bg-model" class="byom-input mono" type="text" placeholder="Bariska/deepseek-v4.1-flash">
+          <div class="byom-row-2">
+            <div class="byom-field">
+              <label for="byom-fallback">Fallback Order <span class="hint">jika kena 429/5xx</span></label>
+              <input id="byom-fallback" class="byom-input mono" type="text" placeholder="Bariska/gpt-6.1-sol, ollama/qwen3:32b">
+            </div>
+            <div class="byom-field">
+              <label for="byom-bg-model">Background Guard <span class="hint">untuk title/utility</span></label>
+              <input id="byom-bg-model" class="byom-input mono" type="text" placeholder="Bariska/deepseek-v4.1-flash">
+            </div>
           </div>
         </div>
       </div>
@@ -7173,10 +7275,136 @@ async function loadByomState() {
     if (elFb) elFb.value = ((cfg.routing && cfg.routing.fallback_order) || []).join(', ');
     if (elBg) elBg.value = (cfg.routing && cfg.routing.background_model) || '';
     renderByomProviders(_byomProviders);
+    renderByomChatGPT(data.chatgpt_auth || null);
     _byomUpdateCount();
   } catch (e) {
     if (msg) msg.textContent = 'Error loading BYOM state: ' + e;
   }
+}
+
+let _byomCgptPollTimer = null;
+
+function renderByomChatGPT(auth) {
+  const badge = document.getElementById('byom-cgpt-badge');
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  const fetchBtn = document.getElementById('byom-cgpt-fetch-btn');
+  const logoutBtn = document.getElementById('byom-cgpt-logout-btn');
+  if (!badge) return;
+  if (auth && auth.connected && auth.account) {
+    const acc = auth.account;
+    const label = acc.email || acc.name || acc.id || 'Connected';
+    const plan = acc.plan_type ? ' (' + acc.plan_type + ')' : '';
+    badge.className = 'byom-pill ok';
+    badge.innerHTML = '<span class="byom-dot"></span>' + esc(label + plan);
+    if (fetchBtn) fetchBtn.classList.remove('is-hidden');
+    if (logoutBtn) logoutBtn.classList.remove('is-hidden');
+    if (_byomCgptPollTimer) { clearInterval(_byomCgptPollTimer); _byomCgptPollTimer = null; }
+  } else if (auth && auth.login_in_progress) {
+    badge.className = 'byom-pill info';
+    badge.innerHTML = '<span class="byom-dot"></span>Menunggu login browser...';
+    if (fetchBtn) fetchBtn.classList.add('is-hidden');
+    if (logoutBtn) logoutBtn.classList.add('is-hidden');
+    if (msgEl && auth.login_url) {
+      msgEl.innerHTML = 'Selesaikan login di browser, atau buka manual: <a href="' + esc(auth.login_url) + '" target="_blank" rel="noopener" style="color:var(--accent)">Buka Halaman Login ChatGPT</a>';
+    }
+  } else {
+    badge.className = 'byom-pill';
+    badge.innerHTML = '<span class="byom-dot"></span>Not connected';
+    if (fetchBtn) fetchBtn.classList.add('is-hidden');
+    if (logoutBtn) logoutBtn.classList.add('is-hidden');
+    if (msgEl && auth && auth.last_error) {
+      msgEl.textContent = auth.last_error;
+    }
+  }
+}
+
+async function byomChatGPTLogin() {
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  if (msgEl) msgEl.textContent = 'Membuka halaman Sign in with ChatGPT (callback 127.0.0.1:1455)...';
+  try {
+    const res = await fetch('/api/byom/chatgpt/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ open_browser: true })
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (msgEl) msgEl.textContent = 'Login gagal: ' + (data.error || 'unknown');
+      return;
+    }
+    renderByomChatGPT(data.chatgpt_auth || { login_in_progress: true, login_url: data.login_url });
+    if (_byomCgptPollTimer) clearInterval(_byomCgptPollTimer);
+    _byomCgptPollTimer = setInterval(async () => {
+      try {
+        const sres = await fetch('/api/byom/chatgpt/status', { cache: 'no-store' });
+        const sdata = await sres.json();
+        if (sdata.connected) {
+          clearInterval(_byomCgptPollTimer);
+          _byomCgptPollTimer = null;
+          if (msgEl) msgEl.textContent = 'ChatGPT berhasil terhubung! Memuat daftar model...';
+          await loadByomState();
+        } else if (!sdata.login_in_progress) {
+          clearInterval(_byomCgptPollTimer);
+          _byomCgptPollTimer = null;
+          renderByomChatGPT(sdata);
+        }
+      } catch (_) {}
+    }, 2000);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e;
+  }
+}
+
+async function byomChatGPTImportCodex() {
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  if (msgEl) msgEl.textContent = 'Mengimpor login dari ~/.codex/auth.json...';
+  try {
+    const res = await fetch('/api/byom/chatgpt/import-codex', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (msgEl) msgEl.textContent = 'Import gagal: ' + (data.error || 'unknown');
+      return;
+    }
+    const extra = data.models_count
+      ? ' · ' + data.models_count + ' model ditambahkan ke provider chatgpt.'
+      : (data.fetch_error ? ' · Fetch model gagal: ' + data.fetch_error : '');
+    if (msgEl) msgEl.textContent = 'Codex CLI berhasil diimpor' + extra;
+    await loadByomState();
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e;
+  }
+}
+
+async function byomChatGPTFetchModels() {
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  if (msgEl) msgEl.textContent = 'Mengambil daftar model dari ChatGPT Codex backend...';
+  try {
+    const res = await fetch('/api/byom/chatgpt/fetch-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (msgEl) msgEl.textContent = 'Fetch model ChatGPT gagal: ' + (data.error || 'unknown');
+      return;
+    }
+    if (msgEl) msgEl.textContent = 'Berhasil memuat ' + (data.count || 0) + ' model ChatGPT. Klik Sync IDE & CLI lalu restart Antigravity.';
+    await loadByomState();
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e;
+  }
+}
+
+async function byomChatGPTLogout() {
+  const msgEl = document.getElementById('byom-cgpt-msg');
+  await fetch('/api/byom/chatgpt/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (msgEl) msgEl.textContent = 'Akun ChatGPT telah diputus.';
+  await loadByomState();
 }
 
 function byomSelectPreset(presetId) {
@@ -7335,10 +7563,10 @@ function renderByomProviders(providers) {
     const models = p.models || [];
     const modelsHtml = models.map(m => `
       <div class="byom-model-row ${m.enabled ? '' : 'is-off'}">
-        <div>
+        <div class="byom-model-info">
           <span class="byom-model-id">${esc(m.name || m.id)}</span>
-          <span class="byom-model-alias"> → byom/${esc(m.alias || m.id)}</span>
-          <span id="probe-${esc(p.id)}-${esc(m.id)}" style="margin-left:8px;font-size:11px"></span>
+          <span class="byom-model-alias">→ byom/${esc(m.alias || m.id)}</span>
+          <span id="probe-${esc(p.id)}-${esc(m.id)}" style="font-size:11px"></span>
         </div>
         <div class="byom-model-actions">
           <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked})"> Active</label>
