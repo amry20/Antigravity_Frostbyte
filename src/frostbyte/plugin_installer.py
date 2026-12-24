@@ -375,6 +375,11 @@ def _quote_cmd_arg(val: str) -> str:
     return '"' + val.replace("\\", "/") + '"'
 
 
+def _quote_powershell_arg(value: str) -> str:
+    escaped = value.replace("\\", "/").replace("'", "''")
+    return f"'{escaped}'"
+
+
 def _toml_str(val: str) -> str:
     escaped = val.replace("\\", "/").replace('"', '\\"')
     return f'"{escaped}"'
@@ -458,37 +463,53 @@ def _merge_codex_hooks_json(
     data: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
     hooks_obj = data.get("hooks")
     hooks: dict[str, Any] = dict(hooks_obj) if isinstance(hooks_obj, dict) else {}
+    legacy_entry = _quote_cmd_arg(str(hook_entry))
+    if sys.platform == "win32":
+        entry_arg = _quote_powershell_arg(str(hook_entry))
+        command = f"& {_quote_powershell_arg(python_exe)} -X utf8 {entry_arg}"
+    else:
+        entry_arg = legacy_entry
+        command = f"{_quote_cmd_arg(python_exe)} {entry_arg}"
 
-    def _is_frostbyte_group(group: Any) -> bool:
-        if not isinstance(group, dict):
-            return False
-        for item in group.get("hooks") or []:
-            if isinstance(item, dict) and "hook_entry.py" in str(item.get("command") or ""):
-                return True
-        return False
+    def user_groups(event: str) -> list[Any]:
+        groups = []
+        for group in hooks.get(event) or []:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                groups.append(group)
+                continue
+            retained = [
+                item for item in group["hooks"]
+                if not (
+                    isinstance(item, dict)
+                    and any(
+                        entry in str(item.get("command") or "")
+                        for entry in (legacy_entry, entry_arg)
+                    )
+                )
+            ]
+            if retained or not group["hooks"]:
+                groups.append({**group, "hooks": retained})
+        return groups
 
-    py_q = _quote_cmd_arg(python_exe)
-    entry_q = _quote_cmd_arg(str(hook_entry))
-
-    ss_list = [g for g in (hooks.get("SessionStart") or []) if not _is_frostbyte_group(g)]
+    ss_list = user_groups("SessionStart")
     ss_list.append({
         "hooks": [
             {
                 "type": "command",
-                "command": f"{py_q} {entry_q} --session-start",
+                "command": f"{command} --session-start",
                 "timeout": 5,
             }
         ]
     })
     hooks["SessionStart"] = ss_list
 
-    pre_list = [g for g in (hooks.get("PreToolUse") or []) if not _is_frostbyte_group(g)]
+    pre_list = user_groups("PreToolUse")
     pre_list.append({
-        "matcher": "Bash",
+        "matcher": "^(Bash|exec_command|shell_command|shell|apply_patch|mcp__frostbyte__.*)$",
         "hooks": [
             {
                 "type": "command",
-                "command": f"{py_q} {entry_q}",
+                "command": command,
                 "timeout": 5,
             }
         ],
@@ -610,7 +631,7 @@ def install_codex_integration(
     rules_md = (repo_root / "plugin" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     agents_md_path.write_text(_merge_codex_agents_md(existing_agents, rules_md), encoding="utf-8")
 
-    # 3. ~/.codex/config.toml (MCP server + codex_hooks feature + plugin enable)
+    # 3. ~/.codex/config.toml (MCP server + hooks feature + plugin enable)
     config_path = codex_dir / "config.toml"
     toml_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     if enable_mcp:
@@ -628,7 +649,7 @@ def install_codex_integration(
         toml_text,
         ("features",),
         "features",
-        {"codex_hooks": "true"},
+        {"hooks": "true"},
         replace_section=False,
     )
     if enable_plugin:
@@ -694,8 +715,8 @@ def validate_codex_integration(
             if require_mcp and (not isinstance(mcp, dict) or "frostbyte" not in mcp):
                 errors.append("Codex config.toml missing [mcp_servers.frostbyte]")
             features = cfg.get("features")
-            if not isinstance(features, dict) or features.get("codex_hooks") is not True:
-                errors.append("Codex config.toml missing features.codex_hooks = true")
+            if not isinstance(features, dict) or features.get("hooks") is not True:
+                errors.append("Codex config.toml missing features.hooks = true")
         except Exception as exc:
             errors.append(f"Invalid Codex config.toml: {exc}")
 

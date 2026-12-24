@@ -16,6 +16,7 @@ WRITE_TOOLS = frozenset(
         "multi_replace_file_content",
         "write_to_file",
         "fb_apply_edits",
+        "apply_patch",
     }
 )
 DISCOVERY_TOOLS = frozenset(

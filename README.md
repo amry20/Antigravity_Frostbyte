@@ -118,6 +118,12 @@ frostbyte doctor
 
 > **Note:** Reload Antigravity IDE / Gemini CLI once after running `frostbyte install-plugin` to activate the `PreToolUse` hook.
 
+### OpenAI Codex
+
+Run `frostbyte install-plugin --codex` after installing the package, or use `--all` to install both integrations. Start a new Codex session and review the FrostByte hooks in `/hooks`. The installer registers the MCP server, workspace snapshot, and tool policy. Shell commands use the condenser, FrostByte MCP calls use the shared tool guards, and native patch edits invalidate cached reads.
+
+Optional request compression requires Codex traffic to pass through the FrostByte MITM proxy. The adapter handles Responses, Chat Completions, and Responses WebSocket frames. Use `frostbyte codex-report` to inspect observed traffic.
+
 ### 2. Launch All-in-One Monitor & MITM Proxy (Optional Layer 2)
 
 For MITM history summarization, install [`mitmproxy`](https://mitmproxy.org/) (`mitmdump` on `PATH`) and run:

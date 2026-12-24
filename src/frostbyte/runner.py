@@ -423,8 +423,11 @@ def run_wrapped_command(
         )
         return exit_code, raw_output
 
-    cache = CommandCache(config.cache_dir, ttl_seconds=config.cache_ttl_seconds)
-    cached = None if fresh else cache.get(cmd, effective_cwd)
+    # Direct reads must see edits and renames made outside the shell runner.
+    cache = None
+    if not re.match(r"^\s*(?:Get-Content|cat|head|tail)(?:\s|$)", cmd, re.IGNORECASE):
+        cache = CommandCache(config.cache_dir, ttl_seconds=config.cache_ttl_seconds)
+    cached = cache.get(cmd, effective_cwd) if cache is not None and not fresh else None
     if cached is not None:
         est_saved = max(0, (cached.raw_bytes - cached.out_bytes) // 4)
         SavingsLedger(config.ledger_path).record(
@@ -476,12 +479,9 @@ def run_wrapped_command(
             try:
                 label = f"cmd:{cmd.strip()[:60]}"
                 idx_res = ContextStore(config.context_db_path).index_text(label, raw_output)
-                omit_note = f"{result.omitted_lines} lines omitted; " if result.omitted_lines > 0 else ""
                 hint = (
-                    f"\n[frostbyte: PARTIAL VIEW — {omit_note}full output ({result.raw_bytes} B) archived in ContextStore "
-                    f"source_id={idx_res.source_id}; do NOT claim 100% completeness without reading "
-                    f"fb_read_slices(requests=[{{'source_id': {idx_res.source_id}, 'start_line': 1, 'end_line': 200}}]), "
-                    f"fb_search(source_id={idx_res.source_id}, queries=[...]), or `frostbyte bypass -- <cmd>`]"
+                    f"\n[frostbyte: PARTIAL VIEW. Full output archived in ContextStore source_id={idx_res.source_id}. "
+                    "Use fb_search or fb_read_slices to inspect omitted lines.]"
                 )
                 hint_bytes = len(hint.encode("utf-8"))
                 if out_bytes + hint_bytes < result.raw_bytes:
@@ -491,7 +491,7 @@ def run_wrapped_command(
             except (OSError, sqlite3.Error, ValueError):
                 pass
 
-    if not result.strategy.startswith("safe_mode"):
+    if cache is not None and not result.strategy.startswith("safe_mode"):
         cache.put(
             cmd,
             effective_cwd,

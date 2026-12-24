@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 from frostbyte.cache import CommandCache
 from frostbyte.condenser import condense, strip_json_bookkeeping
@@ -117,6 +120,34 @@ def test_runner_skips_cache_for_safe_mode(tmp_path: Path, monkeypatch) -> None:
     assert code == 0
     assert "super_secret_token_987654321" in out
     assert CommandCache(cfg.cache_dir).get("env", str(tmp_path.resolve())) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows shell")
+def test_runner_reads_current_file_after_edit_move_and_delete(tmp_path: Path) -> None:
+    config = Config(data_dir=tmp_path / "frostbyte", llm_enabled=False)
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+
+    def read(path: Path) -> tuple[int, str]:
+        code, output = run_wrapped_command(
+            f"Get-Content {path.name}", config=config, cwd=str(tmp_path), shell_mode="powershell"
+        )
+        return code, output.strip()
+
+    source.write_text("before", encoding="utf-8")
+    destination.write_text("existing", encoding="utf-8")
+    assert read(source) == (0, "before")
+    assert read(destination) == (0, "existing")
+
+    source.write_text("edited", encoding="utf-8")
+    assert read(source) == (0, "edited")
+
+    source.replace(destination)
+    assert read(destination) == (0, "edited")
+    assert read(source)[0] != 0
+
+    destination.unlink()
+    assert read(destination)[0] != 0
 
 
 def test_sandbox_skips_indexing_secrets(tmp_path: Path) -> None:

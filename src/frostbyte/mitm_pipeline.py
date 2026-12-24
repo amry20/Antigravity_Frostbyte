@@ -4061,6 +4061,11 @@ class MitmPipeline:
             else ""
         )
         wire_rewritten = outcome.rewritten_text is not None
+        wire_req_bytes = (
+            len(outcome.rewritten_text.encode("utf-8"))
+            if outcome.rewritten_text is not None
+            else req_bytes
+        )
 
         rewrite_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
         outcome.metadata["frostbyte_req"] = {
@@ -4069,10 +4074,12 @@ class MitmPipeline:
             "path": path.split("?")[0],
             "model": model_name,
             "codex_protocol": codex_protocol,
+            "transport": "websocket" if method == "WS" else "http",
             "is_helper": is_helper,
             "is_checkpoint": is_checkpoint,
             "messages": len(contents),
             "req_bytes": req_bytes,
+            "wire_req_bytes": wire_req_bytes,
             "turn_kind": shaping["turn_kind"],
             "budget_shaped": shaping["shaped"],
             "shaping_reason": shaping["reason"],
@@ -4709,6 +4716,10 @@ class MitmPipeline:
             "thinking_level_req": req_meta["thinking_level_req"],
             "max_output_tokens_req": req_meta["max_output_tokens_req"],
             "mitm_rewritten": req_meta["mitm_rewritten"],
+            "wire_rewritten": req_meta.get("wire_rewritten"),
+            "req_bytes": req_meta.get("req_bytes"),
+            "wire_req_bytes": req_meta.get("wire_req_bytes"),
+            "transport": req_meta.get("transport"),
             "compacted": bool(req_meta.get("compacted")),
             "compact_boundary": int(req_meta.get("compact_boundary", 0)),
             "stripped_count": int(req_meta.get("stripped_count", 0)),
@@ -4839,6 +4850,9 @@ class MitmPipeline:
             "elapsed_ms": elapsed_ms,
             "messages": req_meta["messages"],
             "req_bytes": req_meta["req_bytes"],
+            "wire_req_bytes": req_meta.get("wire_req_bytes"),
+            "wire_rewritten": req_meta.get("wire_rewritten"),
+            "transport": req_meta.get("transport"),
             "turn_kind": req_meta["turn_kind"],
             "budget_shaped": req_meta["budget_shaped"],
             "shaping_reason": req_meta["shaping_reason"],

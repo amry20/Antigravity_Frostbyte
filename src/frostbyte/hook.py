@@ -2391,6 +2391,9 @@ def _process_codex_pre_tool_use(
         mapped_args: dict[str, Any] = {"CommandLine": cmd_val}
         if cwd_val:
             mapped_args["Cwd"] = cwd_val
+    elif raw_tool_name.startswith("mcp__frostbyte__"):
+        mapped_name = "call_mcp_tool"
+        mapped_args = {"ToolName": raw_tool_name.removeprefix("mcp__frostbyte__"), "Arguments": tool_input}
     else:
         mapped_name = raw_tool_name
         mapped_args = dict(tool_input)
@@ -2398,6 +2401,7 @@ def _process_codex_pre_tool_use(
     inner_payload: dict[str, Any] = {
         "hookEventName": "PreToolUse",
         "conversationId": str(payload.get("session_id") or ""),
+        "cwd": cwd_val if is_shell else payload.get("cwd"),
         "toolCall": {"name": mapped_name, "args": mapped_args},
     }
     res = process_hook_payload(inner_payload, config=config, runner_prefix=runner_prefix)
@@ -2837,6 +2841,19 @@ def process_hook_payload(
         target_path = str(
             args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("path") or ""
         ).strip()
+        if tool_name == "apply_patch":
+            paths = [
+                str(Path(payload.get("cwd") or ".") / path)
+                for path in re.findall(
+                    r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
+                    str(args.get("command") or "").replace("\r\n", "\n"),
+                    re.MULTILINE,
+                )
+            ]
+            for path in paths:
+                _invalidate_session_reads(cfg, sid, path)
+            _record_session_edit_guard(cfg, sid, file_paths=paths)
+            return {"decision": "allow"}
         if tool_name == "write_file" and cfg.guard_writes:
             if args.get("Overwrite") and not args.get("Append") and not args.get("ArtifactMetadata"):
                 if target_path:
@@ -2915,7 +2932,7 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         f"[FrostByte Tool Policy] Default workflow — Orient/Audit: {discover}; "
         "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
         "search: fb_batch_search(context_lines=3). "
-        "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: native read_file/edit_file; "
+        "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
         "multi-file: fb_apply_edits / frostbyte edit. "
         "Build/Test/Lint: fb_diagnose default (one-shot). "
         "Advisories: frostbyte advisory --sid <sid>."

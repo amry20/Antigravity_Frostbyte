@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -117,6 +123,9 @@ def test_codex_mitm_pipeline_externalizes_large_output_and_streams_usage(tmp_pat
     assert resp_outcome.usage_entry is not None
     assert resp_outcome.usage_entry["prompt_tokens"] == 4000
     assert resp_outcome.usage_entry["cached_tokens"] == 3200
+    assert resp_outcome.usage_entry["transport"] == "http"
+    assert resp_outcome.usage_entry["wire_rewritten"] is True
+    assert resp_outcome.usage_entry["wire_req_bytes"] < resp_outcome.usage_entry["req_bytes"]
     assert resp_outcome.usage_entry["thoughts_tokens"] == 80
     assert resp_outcome.usage_entry["candidates_tokens"] == 170
     assert resp_outcome.usage_entry["has_function_call"] is True
@@ -178,6 +187,9 @@ def test_codex_websocket_interception_rewrites_and_records_usage(tmp_path: Path)
     row = json.loads(usage_lines[0])
     assert row["cached_tokens"] == 900
     assert row["model"] == "gpt-5.4"
+    assert row["transport"] == "websocket"
+    assert row["wire_rewritten"] is True
+    assert row["wire_req_bytes"] < row["req_bytes"]
 
 
 def test_codex_chat_completions_usage_and_roundtrip() -> None:
@@ -260,6 +272,36 @@ def test_codex_hooks_session_start_and_pre_tool_use(tmp_path: Path) -> None:
     assert "exec" in hso["updatedInput"]["command"]
     assert hso["updatedInput"]["timeout"] == 1000
 
+    mcp_result = process_hook_payload(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex_sess_01",
+            "cwd": str(ROOT),
+            "tool_name": "mcp__frostbyte__fb_execute",
+            "tool_input": {"language": "shell", "code": "rm -rf /"},
+        },
+        config=cfg,
+    )
+    assert mcp_result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_codex_patch_invalidates_changed_paths(tmp_path, monkeypatch) -> None:
+    invalidated = []
+    monkeypatch.setattr("frostbyte.hook._invalidate_session_reads", lambda cfg, sid, path: invalidated.append(path))
+    patch = "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-old\n+new\n*** End Patch"
+    result = process_hook_payload(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex_patch",
+            "cwd": str(tmp_path),
+            "tool_name": "apply_patch",
+            "tool_input": {"command": patch},
+        },
+        config=Config(data_dir=tmp_path / "data"),
+    )
+    assert result == {}
+    assert invalidated == [str(tmp_path / "old.txt"), str(tmp_path / "new.txt")]
+
 
 def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path) -> None:
     codex_home = tmp_path / ".codex"
@@ -283,7 +325,17 @@ def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path)
         agents_home=agents_home,
         python_executable="C:/Python311/python.exe",
     )
-    # Run twice to verify idempotency
+    hooks_path = codex_home / "hooks.json"
+    previous = json.loads(hooks_path.read_text(encoding="utf-8"))
+    previous_group = previous["hooks"]["PreToolUse"][-1]
+    previous_group["matcher"] = "Bash"
+    legacy_entry = (codex_home / "plugins/frostbyte/scripts/hook_entry.py").as_posix()
+    previous_group["hooks"][0]["command"] = f'"C:/Python311/python.exe" "{legacy_entry}"'
+    user_hook = {"type": "command", "command": "python custom/hook_entry.py"}
+    previous_group["hooks"].append(user_hook)
+    hooks_path.write_text(json.dumps(previous), encoding="utf-8")
+
+    # Upgrade a Bash-only install that shares a matcher with a user hook.
     install_codex_integration(
         source_root=ROOT,
         codex_home=codex_home,
@@ -297,7 +349,7 @@ def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path)
     assert parsed_toml["model"] == "gpt-5.4"
     assert parsed_toml["windows"]["sandbox"] == "elevated"
     assert parsed_toml["features"]["fast_mode"] is True
-    assert parsed_toml["features"]["codex_hooks"] is True
+    assert parsed_toml["features"]["hooks"] is True
     assert parsed_toml["mcp_servers"]["frostbyte"]["args"][1] == "mcp"
     assert parsed_toml["plugins"]["frostbyte@local"]["enabled"] is True
 
@@ -306,5 +358,43 @@ def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path)
     assert agents_txt.count("<!-- FROSTBYTE:BEGIN -->") == 1
 
     hooks_data = json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))
-    assert len(hooks_data["hooks"]["PreToolUse"]) == 2
+    groups = hooks_data["hooks"]["PreToolUse"]
+    assert len(groups) == 3
+    assert groups[1] == {"matcher": "Bash", "hooks": [user_hook]}
+    matcher = groups[2]["matcher"]
+    assert all(re.fullmatch(matcher, name) for name in ("Bash", "apply_patch", "mcp__frostbyte__fb_map"))
+    assert not re.fullmatch(matcher, "mcp__other__fb_map")
     assert len(hooks_data["hooks"]["SessionStart"]) == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows hook shell")
+def test_codex_installed_hooks_run_in_powershell(tmp_path: Path) -> None:
+    powershell = shutil.which("powershell.exe")
+    assert powershell is not None
+    paths = install_codex_integration(
+        source_root=ROOT,
+        codex_home=tmp_path / "Codex's hooks",
+        agents_home=tmp_path / ".agents",
+    )
+    hooks = json.loads(paths["hooks_path"].read_text(encoding="utf-8"))["hooks"]
+    for event, fields in (
+        ("SessionStart", {"source": "startup"}),
+        ("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "python -m pytest -q"}}),
+    ):
+        command = hooks[event][-1]["hooks"][0]["command"]
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+            input=json.dumps({
+                "hook_event_name": event,
+                "session_id": "test-installed-codex-hook",
+                "cwd": str(tmp_path),
+                **fields,
+            }),
+            capture_output=True,
+            encoding="utf-8",
+            env={**os.environ, "FROSTBYTE_DATA_DIR": str(tmp_path / "data")},
+            check=True,
+            timeout=15,
+        )
+        payload = json.loads(result.stdout)
+        assert payload["hookSpecificOutput"]["hookEventName"] == event

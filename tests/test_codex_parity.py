@@ -992,17 +992,23 @@ def test_codex_true_incremental_delta_skips_prefix_rewrite_but_externalizes(tmp_
         ],
     }
     flow_meta: dict = {}
+    raw_delta = json.dumps(delta_req)
     rewritten = asyncio.run(
         pipe.process_websocket_message(
             host="chatgpt.com",
             path="/backend-api/codex/responses",
-            message_text=json.dumps(delta_req),
+            message_text=raw_delta,
             from_client=True,
             flow_metadata=flow_meta,
         )
     )
     assert rewritten is not None
-    assert flow_meta["frostbyte_ws_req"]["mitm_rewritten"] is False
+    req_meta = flow_meta["frostbyte_ws_req"]
+    assert req_meta["mitm_rewritten"] is False
+    assert req_meta["wire_rewritten"] is True
+    assert req_meta["req_bytes"] == len(raw_delta.encode("utf-8"))
+    assert req_meta["wire_req_bytes"] == len(rewritten.encode("utf-8"))
+    assert req_meta["wire_req_bytes"] < req_meta["req_bytes"]
     parsed = json.loads(rewritten)
     assert len(parsed["input"]) == 4
     assert len(parsed["input"][2]["output"]) < len(large_out)
