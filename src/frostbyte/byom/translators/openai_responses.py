@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import uuid
 from typing import Any, Iterator
@@ -9,14 +11,36 @@ from typing import Any, Iterator
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache
-from . import extract_gemini_tools, extract_system_text
+from . import extract_function_response_text, extract_gemini_tools, extract_system_text
 
 
-def _make_call_id(raw_id: str | None) -> str:
+def _make_call_id(raw_id: str | None, *, seed: str = "") -> str:
     clean = (raw_id or "").strip()
     if clean:
         return clean
+    if seed:
+        digest = hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return f"call_{digest}"
     return f"call_{uuid.uuid4().hex[:16]}"
+
+
+def _derive_prompt_cache_key(model_id: str, instructions: str, gemini_req: dict[str, Any]) -> str:
+    """Derive a stable UUID5 ``prompt_cache_key`` for the conversation so OpenAI/Codex
+    routes every turn to the same KV-cache shard."""
+    first_user = ""
+    for content in gemini_req.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        role_raw = str(content.get("role") or "user").strip().lower()
+        if role_raw not in {"model", "assistant"}:
+            for p in content.get("parts") or []:
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip():
+                    first_user = p["text"].strip()[:512]
+                    break
+            if first_user:
+                break
+    seed = f"fb-byom|{model_id}|{instructions[:512]}|{first_user}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
 
 
 def gemini_to_openai_responses(
@@ -35,10 +59,11 @@ def gemini_to_openai_responses(
         instructions = "You are a helpful coding assistant."
 
     input_items: list[dict[str, Any]] = []
-    # Track pending call IDs by function name so functionResponse without id can match.
+    # Track pending call IDs by function name so functionResponse without matching id can pair.
     pending_calls: dict[str, list[str]] = {}
+    emitted_call_ids: set[str] = set()
 
-    for content in gemini_req.get("contents") or []:
+    for turn_idx, content in enumerate(gemini_req.get("contents") or []):
         if not isinstance(content, dict):
             continue
         role_raw = str(content.get("role") or "user").strip().lower()
@@ -49,19 +74,18 @@ def gemini_to_openai_responses(
         if role_raw in {"model", "assistant"}:
             out_parts: list[dict[str, Any]] = []
             func_calls: list[dict[str, Any]] = []
-            for p in parts:
+            for part_idx, p in enumerate(parts):
                 if not isinstance(p, dict):
                     continue
                 if p.get("thought") is True:
                     continue
-                if isinstance(p.get("text"), str) and p["text"]:
-                    out_parts.append({"type": "output_text", "text": p["text"]})
-                elif isinstance(p.get("functionCall"), dict):
-                    fc = p["functionCall"]
+                fc = p.get("functionCall") or p.get("function_call")
+                if isinstance(fc, dict):
                     fname = str(fc.get("name") or "").strip()
-                    call_id = _make_call_id(fc.get("id"))
                     args = fc.get("args")
                     args_str = json.dumps(args if isinstance(args, dict) else {}, ensure_ascii=False, separators=(",", ":"))
+                    call_id = _make_call_id(fc.get("id"), seed=f"{turn_idx}:{part_idx}:{fname}:{args_str}")
+                    emitted_call_ids.add(call_id)
                     if fname:
                         pending_calls.setdefault(fname, []).append(call_id)
                     func_calls.append({
@@ -70,6 +94,8 @@ def gemini_to_openai_responses(
                         "name": fname,
                         "arguments": args_str,
                     })
+                elif isinstance(p.get("text"), str) and p["text"]:
+                    out_parts.append({"type": "output_text", "text": p["text"]})
             if out_parts:
                 input_items.append({
                     "type": "message",
@@ -80,37 +106,49 @@ def gemini_to_openai_responses(
         else:
             user_parts: list[dict[str, Any]] = []
             tool_outputs: list[dict[str, Any]] = []
-            for p in parts:
+            for part_idx, p in enumerate(parts):
                 if not isinstance(p, dict):
                     continue
-                if isinstance(p.get("text"), str) and p["text"]:
-                    user_parts.append({"type": "input_text", "text": p["text"]})
-                elif isinstance(p.get("inlineData"), dict):
-                    inline = p["inlineData"]
-                    mime = str(inline.get("mimeType") or "image/png")
-                    b64 = str(inline.get("data") or "")
-                    if b64 and mime.startswith("image/"):
-                        user_parts.append({
-                            "type": "input_image",
-                            "image_url": f"data:{mime};base64,{b64}",
-                        })
-                elif isinstance(p.get("functionResponse"), dict):
-                    fr = p["functionResponse"]
+                fr = p.get("functionResponse") or p.get("function_response")
+                if isinstance(fr, dict):
                     fname = str(fr.get("name") or "").strip()
-                    call_id = str(fr.get("id") or "").strip()
-                    if not call_id and fname and pending_calls.get(fname):
+                    raw_cid = str(fr.get("id") or "").strip()
+                    if raw_cid and raw_cid in emitted_call_ids:
+                        call_id = raw_cid
+                        # Remove from pending queue if present so FIFO stays aligned
+                        q = pending_calls.get(fname)
+                        if q and call_id in q:
+                            q.remove(call_id)
+                    elif fname and pending_calls.get(fname):
                         call_id = pending_calls[fname].pop(0)
-                    call_id = _make_call_id(call_id)
-                    resp_val = fr.get("response")
-                    if isinstance(resp_val, str):
-                        out_str = resp_val
+                    elif raw_cid:
+                        call_id = raw_cid
                     else:
-                        out_str = json.dumps(resp_val if resp_val is not None else {}, ensure_ascii=False, separators=(",", ":"))
+                        call_id = _make_call_id("", seed=f"resp:{turn_idx}:{part_idx}:{fname}")
+                    out_str = extract_function_response_text(fr)
                     tool_outputs.append({
                         "type": "function_call_output",
                         "call_id": call_id,
                         "output": out_str,
                     })
+                elif isinstance(p.get("text"), str) and p["text"]:
+                    user_parts.append({"type": "input_text", "text": p["text"]})
+                elif isinstance(p.get("inlineData") or p.get("inline_data"), dict):
+                    inline = p.get("inlineData") or p.get("inline_data")
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png")
+                    b64 = str(inline.get("data") or "")
+                    if b64 and mime.lower().startswith("image/"):
+                        user_parts.append({
+                            "type": "input_image",
+                            "image_url": f"data:{mime};base64,{b64}",
+                        })
+                    elif b64 and (mime.lower().startswith("text/") or "json" in mime.lower()):
+                        try:
+                            decoded = base64.b64decode(b64).decode("utf-8", errors="replace")
+                            if decoded:
+                                user_parts.append({"type": "input_text", "text": decoded})
+                        except Exception:
+                            pass
             input_items.extend(tool_outputs)
             if user_parts:
                 input_items.append({
@@ -169,6 +207,7 @@ def gemini_to_openai_responses(
         "input": input_items,
         "stream": True if codex_backend else bool(stream),
         "store": False,
+        "prompt_cache_key": _derive_prompt_cache_key(model.id, instructions, gemini_req),
     }
     if instructions:
         payload["instructions"] = instructions

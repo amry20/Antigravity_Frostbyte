@@ -266,6 +266,8 @@ def _build_upstream_request(
             replay_cache=replay_cache,
             codex_backend=is_codex,
         )
+        if is_codex and payload.get("prompt_cache_key"):
+            headers.setdefault("session_id", str(payload["prompt_cache_key"]))
     else:
         url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
         if api_key:
@@ -608,6 +610,32 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 effort_override=opt.effective_effort,
                             )
                             last_payload_bytes = payload_bytes
+                            if opt.messages >= 4 and opt.wire_bytes > 10000 and len(payload_bytes) < opt.wire_bytes * 0.45:
+                                try:
+                                    c_list = opt.request.get("contents") or []
+                                    tail_shape = []
+                                    for c_item in c_list[-4:]:
+                                        if not isinstance(c_item, dict):
+                                            continue
+                                        p_shapes = []
+                                        for p_item in (c_item.get("parts") or [])[:4]:
+                                            if isinstance(p_item, dict):
+                                                pk = sorted(p_item.keys())
+                                                fr_obj = p_item.get("functionResponse") or p_item.get("function_response")
+                                                if isinstance(fr_obj, dict):
+                                                    p_shapes.append({"keys": pk, "fr_keys": sorted(fr_obj.keys())})
+                                                else:
+                                                    p_shapes.append({"keys": pk})
+                                        tail_shape.append({"role": c_item.get("role"), "parts": p_shapes})
+                                    ts_s = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                                    with (state.mitm_dir / "debug.jsonl").open("a", encoding="utf-8") as dfh:
+                                        dfh.write(
+                                            f"{ts_s} BYOM-SHRINK model={target.ref} msgs={opt.messages} "
+                                            f"wire={opt.wire_bytes} upstream={len(payload_bytes)} "
+                                            f"tail={json.dumps(tail_shape, ensure_ascii=False)}\n"
+                                        )
+                                except Exception:
+                                    pass
                             req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
                             return urllib.request.urlopen(req, timeout=180.0)
 

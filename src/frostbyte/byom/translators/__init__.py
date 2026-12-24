@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from typing import Any
@@ -36,7 +37,7 @@ def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict
             return node
         out: dict[str, Any] = {}
         for k, v in node.items():
-            if k == "$schema" or k == "$id":
+            if k in {"$schema", "$id", "nullable"}:
                 continue
             if drop_additional and k == "additionalProperties":
                 continue
@@ -46,6 +47,10 @@ def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict
                 out[k] = int(v)
             else:
                 out[k] = _walk(v)
+        if out.get("type") == "array" and "items" not in out:
+            out["items"] = {"type": "string"}
+        if out.get("type") == "object" and "properties" not in out:
+            out["properties"] = {}
         return out
 
     result = _walk(schema)
@@ -73,7 +78,12 @@ def extract_gemini_tools(gemini_req: dict[str, Any]) -> list[dict[str, Any]]:
             name = str(fn.get("name") or "").strip()
             if not name:
                 continue
-            raw_params = fn.get("parameters") or fn.get("parametersJsonSchema") or {}
+            raw_params = (
+                fn.get("parameters")
+                or fn.get("parametersJsonSchema")
+                or fn.get("parameters_json_schema")
+                or {}
+            )
             decls.append({
                 "name": name,
                 "description": str(fn.get("description") or ""),
@@ -151,3 +161,52 @@ def parse_json_args(raw: Any) -> dict[str, Any]:
         except Exception:
             return {"_raw": s}
     return {}
+
+
+def extract_function_response_text(fr: dict[str, Any]) -> str:
+    """Extract serialized text payload from a Gemini ``functionResponse`` object.
+
+    Supports both classic ``fr["response"]`` (str/dict/list) and Gemini v1beta
+    multimodal ``fr["parts"]`` (text or text/json ``inlineData``), combining both
+    when present so tool outputs are never silently dropped as ``{}``.
+    """
+    chunks: list[str] = []
+    resp_val = fr.get("response")
+    if isinstance(resp_val, str):
+        if resp_val:
+            chunks.append(resp_val)
+    elif isinstance(resp_val, dict):
+        if resp_val:
+            chunks.append(json.dumps(resp_val, ensure_ascii=False, separators=(",", ":")))
+    elif resp_val is not None:
+        chunks.append(json.dumps(resp_val, ensure_ascii=False, separators=(",", ":")))
+
+    fr_parts = fr.get("parts")
+    if isinstance(fr_parts, list):
+        for sub in fr_parts:
+            if not isinstance(sub, dict):
+                if isinstance(sub, str) and sub:
+                    chunks.append(sub)
+                continue
+            if isinstance(sub.get("text"), str) and sub["text"]:
+                chunks.append(sub["text"])
+                continue
+            inline = sub.get("inlineData") or sub.get("inline_data")
+            if isinstance(inline, dict):
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+                b64 = str(inline.get("data") or "")
+                if b64 and (mime.startswith("text/") or "json" in mime or "xml" in mime or "csv" in mime):
+                    try:
+                        decoded = base64.b64decode(b64).decode("utf-8", errors="replace")
+                        if decoded:
+                            chunks.append(decoded)
+                            continue
+                    except Exception:
+                        pass
+                chunks.append(f"[inlineData:{mime or 'binary'} {len(b64)} b64 chars]")
+                continue
+            chunks.append(json.dumps(sub, ensure_ascii=False, separators=(",", ":")))
+
+    if chunks:
+        return "\n".join(chunks)
+    return "{}"

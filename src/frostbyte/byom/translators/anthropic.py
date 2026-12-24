@@ -3,12 +3,15 @@ and the Official Anthropic vs non-Claude unsigned thinking boundary."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig, is_official_anthropic_url
 from ..replay_cache import ReplayCache, default_replay_cache
 from . import (
+    extract_function_response_text,
     extract_gemini_tools,
     extract_system_text,
     make_gemini_chunk,
@@ -134,8 +137,9 @@ def gemini_to_anthropic_messages(
 
     messages: list[dict[str, Any]] = []
     pending_use_ids: list[tuple[str, str]] = []
+    emitted_use_ids: set[str] = set()
 
-    for msg in gemini_req.get("contents") or []:
+    for turn_idx, msg in enumerate(gemini_req.get("contents") or []):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").lower()
@@ -148,7 +152,7 @@ def gemini_to_anthropic_messages(
             text_blocks: list[dict[str, Any]] = []
             tool_blocks: list[dict[str, Any]] = []
 
-            for part in parts:
+            for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
                 if part.get("thought") and isinstance(part.get("text"), str) and part["text"]:
@@ -156,13 +160,16 @@ def gemini_to_anthropic_messages(
                     # official api.anthropic.com requires a verified signature (from ReplayCache).
                     if not official:
                         thinking_blocks.append({"type": "thinking", "thinking": part["text"]})
-                elif isinstance(part.get("text"), str) and part["text"]:
-                    text_blocks.append({"type": "text", "text": part["text"]})
                 elif isinstance(part.get("functionCall") or part.get("function_call"), dict):
                     fc = part.get("functionCall") or part.get("function_call")
                     fn_name = str(fc.get("name") or "")
                     fn_args = fc.get("args") or {}
-                    call_id = str(fc.get("id") or new_call_id("toolu"))
+                    args_str = json.dumps(fn_args if isinstance(fn_args, dict) else {}, ensure_ascii=False, separators=(",", ":"))
+                    raw_id = str(fc.get("id") or "").strip()
+                    call_id = raw_id or (
+                        "toolu_" + hashlib.sha256(f"{turn_idx}:{part_idx}:{fn_name}:{args_str}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                    )
+                    emitted_use_ids.add(call_id)
                     pending_use_ids.append((fn_name, call_id))
                     if official and not thinking_blocks:
                         cached = cache.lookup_anthropic_thinking(call_id, fn_name, fn_args)
@@ -178,6 +185,8 @@ def gemini_to_anthropic_messages(
                         "name": fn_name,
                         "input": fn_args if isinstance(fn_args, dict) else {},
                     })
+                elif isinstance(part.get("text"), str) and part["text"]:
+                    text_blocks.append({"type": "text", "text": part["text"]})
 
             # Anthropic requires thinking blocks BEFORE text/tool_use blocks.
             blocks = thinking_blocks + text_blocks + tool_blocks
@@ -185,13 +194,20 @@ def gemini_to_anthropic_messages(
                 messages.append({"role": "assistant", "content": blocks})
         else:
             blocks = []
-            for part in parts:
+            for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
                 if isinstance(part.get("functionResponse") or part.get("function_response"), dict):
                     fr = part.get("functionResponse") or part.get("function_response")
                     fn_name = str(fr.get("name") or "")
-                    call_id = str(fr.get("id") or "")
+                    raw_cid = str(fr.get("id") or "").strip()
+                    call_id = ""
+                    if raw_cid and raw_cid in emitted_use_ids:
+                        call_id = raw_cid
+                        for idx, (_, pid) in enumerate(pending_use_ids):
+                            if pid == call_id:
+                                pending_use_ids.pop(idx)
+                                break
                     if not call_id:
                         for idx, (pname, pid) in enumerate(pending_use_ids):
                             if pname == fn_name:
@@ -199,13 +215,10 @@ def gemini_to_anthropic_messages(
                                 pending_use_ids.pop(idx)
                                 break
                     if not call_id:
-                        call_id = new_call_id("toolu")
-                    resp_obj = fr.get("response")
-                    content_str = (
-                        resp_obj
-                        if isinstance(resp_obj, str)
-                        else json.dumps(resp_obj if resp_obj is not None else {}, ensure_ascii=False)
-                    )
+                        call_id = raw_cid or (
+                            "toolu_" + hashlib.sha256(f"resp:{turn_idx}:{part_idx}:{fn_name}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                        )
+                    content_str = extract_function_response_text(fr)
                     blocks.append({
                         "type": "tool_result",
                         "tool_use_id": call_id,
@@ -217,11 +230,18 @@ def gemini_to_anthropic_messages(
                     blob = part.get("inlineData") or part.get("inline_data")
                     mime = str(blob.get("mimeType") or blob.get("mime_type") or "")
                     data_b64 = str(blob.get("data") or "")
-                    if mime.startswith("image/") and data_b64:
+                    if mime.lower().startswith("image/") and data_b64:
                         blocks.append({
                             "type": "image",
                             "source": {"type": "base64", "media_type": mime, "data": data_b64},
                         })
+                    elif data_b64 and (mime.lower().startswith("text/") or "json" in mime.lower()):
+                        try:
+                            decoded = base64.b64decode(data_b64).decode("utf-8", errors="replace")
+                            if decoded:
+                                blocks.append({"type": "text", "text": decoded})
+                        except Exception:
+                            blocks.append({"type": "text", "text": f"[Attached non-image media: {mime}]"})
                     else:
                         blocks.append({"type": "text", "text": f"[Attached non-image media: {mime}]"})
             if blocks:

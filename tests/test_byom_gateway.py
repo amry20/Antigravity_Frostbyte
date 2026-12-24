@@ -1111,6 +1111,149 @@ def test_openai_chat_sanitizes_double_and_trailing_assistant_messages() -> None:
     assert out["messages"][3]["content"] == "Continue."
 
 
+def test_openai_responses_preserves_multimodal_function_response_parts_and_snake_case() -> None:
+    from frostbyte.byom.translators.openai_responses import gemini_to_openai_responses
+
+    prov = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT",
+        dialect="openai-responses",
+        auth_mode="chatgpt-codex",
+        base_url="https://chatgpt.com/backend-api/codex",
+    )
+    mod = BYOMModelConfig(id="gpt-6-luna", reasoning=True)
+
+    req = {
+        "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Cari info Python 3.13"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"function_call": {"id": "call_abc123", "name": "search_web", "args": {"query": "Python 3.13"}}}
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "function_response": {
+                            "id": "wrong_or_rewritten_id",
+                            "name": "search_web",
+                            "response": {},
+                            "parts": [{"text": "Python 3.13 released with free-threaded mode and JIT."}],
+                        }
+                    }
+                ],
+            },
+        ],
+    }
+    payload = gemini_to_openai_responses(req, provider=prov, model=mod, stream=True, codex_backend=True)
+    items = payload["input"]
+    fc_items = [it for it in items if it.get("type") == "function_call"]
+    fco_items = [it for it in items if it.get("type") == "function_call_output"]
+    assert len(fc_items) == 1
+    assert len(fco_items) == 1
+    assert fc_items[0]["call_id"] == fco_items[0]["call_id"] == "call_abc123"
+    assert "free-threaded mode" in fco_items[0]["output"]
+
+
+def test_all_dialects_preserve_diverse_tool_calls_and_schemas() -> None:
+    import base64
+    from frostbyte.byom.translators.anthropic import gemini_to_anthropic_messages
+    from frostbyte.byom.translators.openai_chat import gemini_to_openai_chat
+    from frostbyte.byom.translators.openai_responses import gemini_to_openai_responses
+
+    b64_txt = base64.b64encode(b"line1: hello\nline2: world").decode("ascii")
+    req = {
+        "systemInstruction": {"parts": [{"text": "System prompt."}]},
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "call_mcp_tool",
+                        "description": "Invoke MCP",
+                        "parameters_json_schema": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "tags": {"type": "ARRAY", "nullable": True},
+                                "Arguments": {"type": "OBJECT"},
+                            },
+                        },
+                    }
+                ]
+            }
+        ],
+        "contents": [
+            {"role": "user", "parts": [{"text": "Inspect repo and search"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "", "functionCall": {"name": "read_file", "args": {"Path": "a.py"}}},
+                    {"functionCall": {"name": "search_web", "args": {"query": "frostbyte"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "rewritten_1",
+                            "name": "read_file",
+                            "response": {},
+                            "parts": [{"inlineData": {"mimeType": "text/plain", "data": b64_txt}}],
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "name": "search_web",
+                            "response": {"summary": "FrostByte optimizes tokens."},
+                        }
+                    },
+                ],
+            },
+        ],
+    }
+
+    # 1. OpenAI Responses (ChatGPT Codex)
+    p_resp = BYOMProviderConfig(id="chatgpt", name="ChatGPT", dialect="openai-responses", auth_mode="chatgpt-codex", base_url="https://chatgpt.com/backend-api/codex")
+    m_resp = BYOMModelConfig(id="gpt-6-luna", reasoning=True)
+    r1 = gemini_to_openai_responses(req, provider=p_resp, model=m_resp, stream=True, codex_backend=True)
+    r2 = gemini_to_openai_responses(req, provider=p_resp, model=m_resp, stream=True, codex_backend=True)
+    assert r1 == r2  # Deterministic IDs for KV-cache stability
+    r_fco = [it for it in r1["input"] if it.get("type") == "function_call_output"]
+    assert len(r_fco) == 2
+    assert "line1: hello" in r_fco[0]["output"]
+    assert "FrostByte optimizes tokens." in r_fco[1]["output"]
+    assert r1["tools"][0]["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
+    assert "nullable" not in r1["tools"][0]["parameters"]["properties"]["tags"]
+    assert r1["tools"][0]["parameters"]["properties"]["Arguments"]["properties"] == {}
+
+    # 2. OpenAI Chat Completions (DeepSeek / OpenRouter / Ollama)
+    p_chat = BYOMProviderConfig(id="bariska", name="Bariska", dialect="openai-compatible", base_url="https://api.bariska.cloud/v1")
+    m_chat = BYOMModelConfig(id="deepseek-v4")
+    c1 = gemini_to_openai_chat(req, provider=p_chat, model=m_chat, stream=True)
+    c2 = gemini_to_openai_chat(req, provider=p_chat, model=m_chat, stream=True)
+    assert c1 == c2
+    c_tools = [m for m in c1["messages"] if m.get("role") == "tool"]
+    assert len(c_tools) == 2
+    assert "line1: hello" in c_tools[0]["content"]
+    assert "FrostByte optimizes tokens." in c_tools[1]["content"]
+
+    # 3. Anthropic Messages
+    p_anth = BYOMProviderConfig(id="anthropic", name="Anthropic", dialect="anthropic-messages", base_url="https://api.anthropic.com")
+    m_anth = BYOMModelConfig(id="claude-sonnet-4")
+    a1 = gemini_to_anthropic_messages(req, provider=p_anth, model=m_anth, stream=True)
+    a2 = gemini_to_anthropic_messages(req, provider=p_anth, model=m_anth, stream=True)
+    assert a1 == a2
+    a_results = [b for m in a1["messages"] if m["role"] == "user" for b in m["content"] if b.get("type") == "tool_result"]
+    assert len(a_results) == 2
+    assert "line1: hello" in a_results[0]["content"]
+    assert "FrostByte optimizes tokens." in a_results[1]["content"]
+
+
+
+
 
 
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache, default_replay_cache
 from . import (
+    extract_function_response_text,
     extract_gemini_tools,
     extract_system_text,
     make_gemini_chunk,
@@ -125,10 +128,11 @@ def gemini_to_openai_chat(
     if sys_text:
         messages.append({"role": "system", "content": sys_text})
 
-    # Track call_ids by function name for Gemini responses that omit `id`.
+    # Track call_ids by function name for Gemini responses that omit or rewrite `id`.
     pending_call_ids: list[tuple[str, str]] = []
+    emitted_call_ids: set[str] = set()
 
-    for msg in gemini_req.get("contents") or []:
+    for turn_idx, msg in enumerate(gemini_req.get("contents") or []):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").lower()
@@ -140,27 +144,32 @@ def gemini_to_openai_chat(
             text_chunks: list[str] = []
             thought_chunks: list[str] = []
             tool_calls: list[dict[str, Any]] = []
-            for part in parts:
+            for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
                 if part.get("thought") and isinstance(part.get("text"), str):
                     thought_chunks.append(part["text"])
-                elif isinstance(part.get("text"), str):
-                    text_chunks.append(part["text"])
                 elif isinstance(part.get("functionCall") or part.get("function_call"), dict):
                     fc = part.get("functionCall") or part.get("function_call")
                     fn_name = str(fc.get("name") or "")
                     fn_args = fc.get("args") or {}
-                    call_id = str(fc.get("id") or new_call_id("call"))
+                    args_str = json.dumps(fn_args, ensure_ascii=False, separators=(",", ":"))
+                    raw_id = str(fc.get("id") or "").strip()
+                    call_id = raw_id or (
+                        "call_" + hashlib.sha256(f"{turn_idx}:{part_idx}:{fn_name}:{args_str}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                    )
+                    emitted_call_ids.add(call_id)
                     pending_call_ids.append((fn_name, call_id))
                     tool_calls.append({
                         "id": call_id,
                         "type": "function",
                         "function": {
                             "name": fn_name,
-                            "arguments": json.dumps(fn_args, ensure_ascii=False, separators=(",", ":")),
+                            "arguments": args_str,
                         },
                     })
+                elif isinstance(part.get("text"), str) and part["text"]:
+                    text_chunks.append(part["text"])
             asst: dict[str, Any] = {"role": "assistant"}
             asst["content"] = "\n".join(text_chunks) if text_chunks else (None if tool_calls else "")
             if tool_calls:
@@ -181,13 +190,20 @@ def gemini_to_openai_chat(
         else:
             user_blocks: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []
-            for part in parts:
+            for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
                 if isinstance(part.get("functionResponse") or part.get("function_response"), dict):
                     fr = part.get("functionResponse") or part.get("function_response")
                     fn_name = str(fr.get("name") or "")
-                    call_id = str(fr.get("id") or "")
+                    raw_cid = str(fr.get("id") or "").strip()
+                    call_id = ""
+                    if raw_cid and raw_cid in emitted_call_ids:
+                        call_id = raw_cid
+                        for idx, (_, pid) in enumerate(pending_call_ids):
+                            if pid == call_id:
+                                pending_call_ids.pop(idx)
+                                break
                     if not call_id:
                         for idx, (pname, pid) in enumerate(pending_call_ids):
                             if pname == fn_name:
@@ -195,29 +211,33 @@ def gemini_to_openai_chat(
                                 pending_call_ids.pop(idx)
                                 break
                     if not call_id:
-                        call_id = new_call_id("call")
-                    resp_obj = fr.get("response")
-                    content_str = (
-                        resp_obj
-                        if isinstance(resp_obj, str)
-                        else json.dumps(resp_obj if resp_obj is not None else {}, ensure_ascii=False)
-                    )
+                        call_id = raw_cid or (
+                            "call_" + hashlib.sha256(f"resp:{turn_idx}:{part_idx}:{fn_name}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                        )
+                    content_str = extract_function_response_text(fr)
                     tool_results.append({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": content_str,
                     })
-                elif isinstance(part.get("text"), str):
+                elif isinstance(part.get("text"), str) and part["text"]:
                     user_blocks.append({"type": "text", "text": part["text"]})
                 elif isinstance(part.get("inlineData") or part.get("inline_data"), dict):
                     blob = part.get("inlineData") or part.get("inline_data")
                     mime = str(blob.get("mimeType") or blob.get("mime_type") or "application/octet-stream")
                     data_b64 = str(blob.get("data") or "")
-                    if mime.startswith("image/") and data_b64:
+                    if mime.lower().startswith("image/") and data_b64:
                         user_blocks.append({
                             "type": "image_url",
                             "image_url": {"url": f"data:{mime};base64,{data_b64}"},
                         })
+                    elif data_b64 and (mime.lower().startswith("text/") or "json" in mime.lower()):
+                        try:
+                            decoded = base64.b64decode(data_b64).decode("utf-8", errors="replace")
+                            if decoded:
+                                user_blocks.append({"type": "text", "text": decoded})
+                        except Exception:
+                            user_blocks.append({"type": "text", "text": f"[Attached non-image media: {mime}]"})
                     else:
                         user_blocks.append({"type": "text", "text": f"[Attached non-image media: {mime}]"})
 
