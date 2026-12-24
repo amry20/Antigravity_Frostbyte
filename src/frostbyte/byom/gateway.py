@@ -1,0 +1,438 @@
+"""Loopback-only Gemini-wire HTTP Gateway for FrostByte BYOM providers."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from frostbyte.state_store import resolve_mitm_dir
+
+from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT
+from .config import (
+    BYOMConfig,
+    BYOMModelConfig,
+    BYOMProviderConfig,
+    load_byom_config,
+    validate_bind_host,
+    validate_provider_base_url,
+)
+from .replay_cache import ReplayCache, default_replay_cache
+from .router import CircuitBreaker, ModelRouter, ResolvedTarget, SlidingRateLimiter, should_fallback_status
+from .translators import format_sse_data
+from .translators.anthropic import (
+    ANTHROPIC_VERSION,
+    anthropic_to_gemini_unary,
+    gemini_to_anthropic_messages,
+    iter_anthropic_sse_to_gemini,
+)
+from .translators.openai_chat import (
+    gemini_to_openai_chat,
+    iter_openai_sse_to_gemini,
+    openai_chat_to_gemini_unary,
+)
+
+MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB
+_ACTION_RE = re.compile(r"^/(?:v1beta|v1)?/?models/(.+?):(generateContent|streamGenerateContent|countTokens)$")
+
+
+def parse_gemini_action_path(raw_path: str) -> tuple[str, str] | None:
+    """Extract ``(model_ref, action)`` from a Gemini wire path."""
+    clean = raw_path.split("?", 1)[0]
+    m = _ACTION_RE.match(clean)
+    if not m:
+        return None
+    return unquote(m.group(1)), m.group(2)
+
+
+def estimate_gemini_tokens(body: dict[str, Any]) -> int:
+    """Fast local token estimate for ``:countTokens`` without hitting upstream."""
+    try:
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return 0
+    return max(1, len(raw) // 4)
+
+
+def detect_local_runtimes(*, timeout: float = 1.5) -> list[dict[str, Any]]:
+    """Probe local Ollama (11434) and LM Studio (1234) endpoints."""
+    found: list[dict[str, Any]] = []
+
+    # 1. Ollama (/api/tags)
+    try:
+        req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                models = [
+                    str(m.get("name") or "").strip()
+                    for m in (data.get("models") or [])
+                    if isinstance(m, dict) and m.get("name")
+                ]
+                found.append({
+                    "id": "ollama",
+                    "name": "Ollama (Local)",
+                    "dialect": "openai-compatible",
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "models": models,
+                })
+    except Exception:
+        pass
+
+    # 2. LM Studio (/v1/models)
+    try:
+        req = urllib.request.Request("http://127.0.0.1:1234/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                models = [
+                    str(m.get("id") or "").strip()
+                    for m in (data.get("data") or [])
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                found.append({
+                    "id": "lmstudio",
+                    "name": "LM Studio (Local)",
+                    "dialect": "openai-compatible",
+                    "base_url": "http://127.0.0.1:1234/v1",
+                    "models": models,
+                })
+    except Exception:
+        pass
+
+    return found
+
+
+def _build_upstream_request(
+    target: ResolvedTarget,
+    gemini_req: dict[str, Any],
+    *,
+    stream: bool,
+    cfg: BYOMConfig,
+    replay_cache: ReplayCache,
+) -> tuple[str, dict[str, str], bytes]:
+    provider = target.provider
+    base = validate_provider_base_url(provider.base_url)
+    api_key = provider.resolved_api_key()
+    headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
+    headers.update(provider.custom_headers)
+
+    if provider.dialect == "anthropic-messages":
+        url = f"{base}/v1/messages" if not base.endswith("/v1") else f"{base}/messages"
+        if api_key:
+            headers.setdefault("x-api-key", api_key)
+        headers.setdefault("anthropic-version", ANTHROPIC_VERSION)
+        payload = gemini_to_anthropic_messages(
+            gemini_req,
+            provider=provider,
+            model=target.model,
+            stream=stream,
+            effort=target.effort,
+            prompt_cache_control=cfg.routing.prompt_cache_control,
+            skip_cache=target.skip_cache,
+            replay_cache=replay_cache,
+        )
+    else:
+        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        if api_key:
+            headers.setdefault("Authorization", f"Bearer {api_key}")
+        payload = gemini_to_openai_chat(
+            gemini_req,
+            provider=provider,
+            model=target.model,
+            stream=stream,
+            effort=target.effort,
+            replay_cache=replay_cache,
+        )
+
+    return url, headers, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def probe_model(
+    provider: BYOMProviderConfig,
+    model: BYOMModelConfig,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Run a tiny live probe against a configured BYOM provider/model."""
+    t0 = time.monotonic()
+    cfg = BYOMConfig(providers=[provider])
+    target = ResolvedTarget(provider=provider, model=model, skip_cache=True, reason="probe")
+    probe_req = {
+        "contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}],
+        "generationConfig": {"maxOutputTokens": 16},
+    }
+    try:
+        url, headers, data = _build_upstream_request(
+            target, probe_req, stream=False, cfg=cfg, replay_cache=default_replay_cache
+        )
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _ = resp.read(4096)
+            return {"ok": True, "status": int(resp.status), "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+    except urllib.error.HTTPError as exc:
+        return {
+            "ok": False,
+            "status": int(exc.code),
+            "error": f"HTTP {exc.code}",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "error": str(exc)[:200],
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+
+def _append_byom_usage(
+    mitm_dir: Path,
+    *,
+    target: ResolvedTarget,
+    usage: dict[str, int],
+    elapsed_ms: int,
+    status_code: int,
+) -> None:
+    try:
+        mitm_dir.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": f"byom:{target.provider.id}",
+            "path": f"/v1beta/models/{target.ref}",
+            "model": f"byom/{target.ref}",
+            "status_code": status_code,
+            "elapsed_ms": elapsed_ms,
+            "turn_kind": "byom",
+            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+            "cached_tokens": int(usage.get("cached_tokens", 0)),
+            "candidates_tokens": int(usage.get("candidates_tokens", 0)),
+            "thoughts_tokens": int(usage.get("thoughts_tokens", 0)),
+            "output_tokens": int(usage.get("candidates_tokens", 0)),
+            "total_tokens": int(usage.get("prompt_tokens", 0)) + int(usage.get("candidates_tokens", 0)),
+            "routing_reason": target.reason,
+        }
+        with (mitm_dir / "usage.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
+class BYOMGatewayState:
+    """Shared mutable state for the BYOM HTTP Gateway."""
+
+    def __init__(self, *, mitm_dir: Path | None = None, replay_cache: ReplayCache | None = None) -> None:
+        self.mitm_dir = Path(mitm_dir) if mitm_dir is not None else resolve_mitm_dir()
+        self.replay_cache = replay_cache or default_replay_cache
+        self.breaker = CircuitBreaker()
+        self.started_at = time.time()
+        self._limiter = SlidingRateLimiter()
+
+    def current_config(self) -> BYOMConfig:
+        cfg = load_byom_config(self.mitm_dir)
+        self._limiter._max_rpm = cfg.routing.max_requests_per_minute
+        self._limiter._max_concurrent = cfg.routing.max_concurrent
+        return cfg
+
+
+def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
+    class _BYOMHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/healthz":
+                cfg = state.current_config()
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "frostbyte-byom",
+                    "enabled": cfg.enabled,
+                    "providers": len(cfg.providers),
+                    "in_flight": state._limiter.in_flight(),
+                    "uptime_sec": int(time.time() - state.started_at),
+                })
+                return
+
+            if path in {"/models", "/v1beta/models", "/v1/models"}:
+                cfg = state.current_config()
+                models_out = []
+                for p in cfg.providers:
+                    if not p.enabled:
+                        continue
+                    for m in p.models:
+                        if not m.enabled or m.hidden:
+                            continue
+                        models_out.append({
+                            "name": f"models/{p.id}/{m.id}",
+                            "displayName": m.display_name(),
+                            "inputTokenLimit": m.context_window,
+                            "outputTokenLimit": m.max_tokens,
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+                        })
+                self._send_json(200, {"models": models_out})
+                return
+
+            self._send_json(404, {"error": {"code": 404, "message": f"Not found: {path}"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = parse_gemini_action_path(self.path)
+            if parsed is None:
+                self._send_json(404, {"error": {"code": 404, "message": f"Unsupported path: {self.path}"}})
+                return
+
+            model_ref, action = parsed
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length > MAX_REQUEST_BYTES:
+                self._send_json(413, {"error": {"code": 413, "message": "Request body exceeds 32 MiB limit"}})
+                return
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                gemini_req = json.loads(raw_body.decode("utf-8", errors="replace"))
+                if not isinstance(gemini_req, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._send_json(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
+                return
+
+            if action == "countTokens":
+                self._send_json(200, {"totalTokens": estimate_gemini_tokens(gemini_req)})
+                return
+
+            cfg = state.current_config()
+            if not cfg.enabled:
+                self._send_json(503, {"error": {"code": 503, "message": "FrostByte BYOM gateway is disabled"}})
+                return
+
+            ok_rate, rate_reason = state._limiter.acquire()
+            if not ok_rate:
+                self._send_json(429, {"error": {"code": 429, "message": f"BYOM rate limit: {rate_reason}"}})
+                return
+
+            try:
+                router = ModelRouter(cfg, breaker=state.breaker)
+                targets = router.plan_targets(model_ref, gemini_req)
+                if not targets:
+                    self._send_json(404, {"error": {"code": 404, "message": f"BYOM model not found: {model_ref}"}})
+                    return
+
+                stream = action == "streamGenerateContent"
+                last_err_status = 502
+                last_err_msg = "No BYOM upstream succeeded"
+
+                for target in targets:
+                    allowed, _ = state.breaker.allow(target.ref)
+                    if not allowed and len(targets) > 1:
+                        continue
+                    t0 = time.monotonic()
+                    try:
+                        url, headers, payload_bytes = _build_upstream_request(
+                            target,
+                            gemini_req,
+                            stream=stream,
+                            cfg=cfg,
+                            replay_cache=state.replay_cache,
+                        )
+                        req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
+                        with urllib.request.urlopen(req, timeout=180.0) as resp:
+                            if stream:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                                self.send_header("Cache-Control", "no-cache")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                final_usage: dict[str, int] = {}
+                                iterator = (
+                                    iter_anthropic_sse_to_gemini(resp, model_version=target.ref, replay_cache=state.replay_cache)
+                                    if target.provider.dialect == "anthropic-messages"
+                                    else iter_openai_sse_to_gemini(resp, model_version=target.ref, replay_cache=state.replay_cache)
+                                )
+                                for chunk, usage in iterator:
+                                    self.wfile.write(format_sse_data(chunk))
+                                    self.wfile.flush()
+                                    if usage:
+                                        final_usage = usage
+                                state.breaker.record_success(target.ref)
+                                _append_byom_usage(
+                                    state.mitm_dir,
+                                    target=target,
+                                    usage=final_usage,
+                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                    status_code=200,
+                                )
+                                return
+                            else:
+                                resp_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+                                if target.provider.dialect == "anthropic-messages":
+                                    gem_resp, final_usage = anthropic_to_gemini_unary(
+                                        resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                    )
+                                else:
+                                    gem_resp, final_usage = openai_chat_to_gemini_unary(
+                                        resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                    )
+                                state.breaker.record_success(target.ref)
+                                _append_byom_usage(
+                                    state.mitm_dir,
+                                    target=target,
+                                    usage=final_usage,
+                                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                    status_code=200,
+                                )
+                                self._send_json(200, gem_resp)
+                                return
+                    except urllib.error.HTTPError as exc:
+                        last_err_status = int(exc.code)
+                        try:
+                            err_body = exc.read(512).decode("utf-8", errors="replace")
+                        except Exception:
+                            err_body = ""
+                        last_err_msg = f"Upstream {target.ref} HTTP {exc.code}: {err_body[:200]}"
+                        if should_fallback_status(last_err_status, cfg.routing.fallback_on_statuses):
+                            state.breaker.record_failure(target.ref)
+                            continue
+                        self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
+                        return
+                    except Exception as exc:
+                        last_err_status = 502
+                        last_err_msg = f"Upstream {target.ref} error: {exc}"
+                        state.breaker.record_failure(target.ref)
+                        continue
+
+                self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
+            finally:
+                state._limiter.release()
+
+    return _BYOMHandler
+
+
+def create_byom_server(
+    *,
+    host: str = BYOM_DEFAULT_HOST,
+    port: int = BYOM_DEFAULT_PORT,
+    mitm_dir: Path | None = None,
+) -> ThreadingHTTPServer:
+    """Create a loopback-only ``ThreadingHTTPServer`` for the FrostByte BYOM gateway."""
+    safe_host = validate_bind_host(host)
+    state = BYOMGatewayState(mitm_dir=mitm_dir)
+    return ThreadingHTTPServer((safe_host, int(port)), make_byom_handler(state))

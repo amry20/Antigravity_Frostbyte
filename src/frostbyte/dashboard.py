@@ -1803,6 +1803,30 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 sessions = store.list_epoch_memories(limit=limit)
                 self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions, "slot_fill_stats": sf_stats})
                 return
+            if path == "/api/byom/state":
+                from .byom.config import PROVIDER_PRESETS, load_byom_config
+                from .byom.ide_sync import get_sync_status
+
+                cfg_byom = load_byom_config(m_dir)
+                gw_running = _is_port_open(cfg_byom.host, cfg_byom.port, timeout=0.2)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "config": cfg_byom.to_dict(mask_secrets=True),
+                        "presets": PROVIDER_PRESETS,
+                        "gateway_running": gw_running,
+                        "gateway_url": f"http://{cfg_byom.host}:{cfg_byom.port}",
+                        "sync_status": get_sync_status(cfg_byom, mitm_dir=Path(m_dir)),
+                    },
+                )
+                return
+            if path == "/api/byom/detect-local":
+                from .byom.gateway import detect_local_runtimes
+
+                found = detect_local_runtimes()
+                self._send_json(HTTPStatus.OK, {"ok": True, "runtimes": found})
+                return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
         def _read_json_body(self, *, max_bytes: int = 65536) -> dict[str, Any] | None:
@@ -1827,6 +1851,106 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path.startswith("/api/byom/"):
+                sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_site == "cross-site":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cross_site_blocked"})
+                    return
+                body = self._read_json_body(max_bytes=131072)
+                if body is None:
+                    return
+                from .byom.config import (
+                    MASKED_SECRET,
+                    BYOMModelConfig,
+                    BYOMProviderConfig,
+                    BYOMRoutingConfig,
+                    load_byom_config,
+                    save_byom_config,
+                )
+                from .byom.gateway import probe_model
+                from .byom.ide_sync import apply_sync, remove_sync
+
+                cfg_byom = load_byom_config(m_dir)
+                try:
+                    if path == "/api/byom/provider":
+                        raw_p = body.get("provider") if isinstance(body.get("provider"), dict) else body
+                        pid = str(raw_p.get("id") or "").strip()
+                        if not pid:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "provider id is required"})
+                            return
+                        existing = next((p for p in cfg_byom.providers if p.id == pid), None)
+                        new_p = BYOMProviderConfig.from_dict(raw_p)
+                        if existing is not None:
+                            if new_p.api_key == MASKED_SECRET:
+                                new_p.api_key = existing.api_key
+                            for hk, hv in list(new_p.custom_headers.items()):
+                                if hv == MASKED_SECRET and hk in existing.custom_headers:
+                                    new_p.custom_headers[hk] = existing.custom_headers[hk]
+                            cfg_byom.providers = [new_p if p.id == pid else p for p in cfg_byom.providers]
+                        else:
+                            cfg_byom.providers.append(new_p)
+                        save_byom_config(cfg_byom, m_dir)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg_byom.to_dict(mask_secrets=True)})
+                        return
+                    if path == "/api/byom/provider/delete":
+                        pid = str(body.get("id") or "").strip()
+                        cfg_byom.providers = [p for p in cfg_byom.providers if p.id != pid]
+                        save_byom_config(cfg_byom, m_dir)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg_byom.to_dict(mask_secrets=True)})
+                        return
+                    if path == "/api/byom/model/toggle":
+                        pid = str(body.get("provider_id") or "").strip()
+                        mid = str(body.get("model_id") or "").strip()
+                        for p in cfg_byom.providers:
+                            if p.id == pid:
+                                for m in p.models:
+                                    if m.id == mid:
+                                        if "enabled" in body:
+                                            m.enabled = bool(body["enabled"])
+                                        if "hidden" in body:
+                                            m.hidden = bool(body["hidden"])
+                                        if "reasoning" in body:
+                                            m.reasoning = bool(body["reasoning"])
+                        save_byom_config(cfg_byom, m_dir)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg_byom.to_dict(mask_secrets=True)})
+                        return
+                    if path == "/api/byom/settings":
+                        if "enabled" in body:
+                            cfg_byom.enabled = bool(body["enabled"])
+                        if "unlock_orchestrator" in body:
+                            cfg_byom.unlock_orchestrator = bool(body["unlock_orchestrator"])
+                        if "port" in body and isinstance(body["port"], int) and 1024 <= body["port"] <= 65535:
+                            cfg_byom.port = int(body["port"])
+                        if isinstance(body.get("routing"), dict):
+                            merged_r = {**cfg_byom.routing.to_dict(), **body["routing"]}
+                            cfg_byom.routing = BYOMRoutingConfig.from_dict(merged_r)
+                        save_byom_config(cfg_byom, m_dir)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg_byom.to_dict(mask_secrets=True)})
+                        return
+                    if path == "/api/byom/probe":
+                        pid = str(body.get("provider_id") or "").strip()
+                        mid = str(body.get("model_id") or "").strip()
+                        prov = next((p for p in cfg_byom.providers if p.id == pid), None)
+                        if prov is None:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "provider_not_found"})
+                            return
+                        mod = next((m for m in prov.models if m.id == mid), None) or BYOMModelConfig(id=mid)
+                        res = probe_model(prov, mod)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "probe": res})
+                        return
+                    if path == "/api/byom/sync":
+                        res = apply_sync(cfg_byom, mitm_dir=Path(m_dir))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/byom/unsync":
+                        res = remove_sync(cfg_byom, mitm_dir=Path(m_dir))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown BYOM endpoint: {path}"})
+                return
             if path == "/api/epoch-memory/idea-status":
                 from .context_store import ContextStore
 

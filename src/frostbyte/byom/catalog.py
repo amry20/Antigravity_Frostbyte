@@ -1,0 +1,380 @@
+"""Antigravity CloudCode catalog & Orchestrator role injection (no binary patching).
+
+Mirrors agy-byom's ``internal/server/cloudcode.go`` wire schema:
+- Injects enabled, non-hidden BYOM models into ``POST /v1internal:fetchAvailableModels``
+  using placeholder slots ``MODEL_PLACEHOLDER_M334..M399`` and ``M738..M1650``.
+- Optionally injects ``groupedModels`` thinking-effort variants and
+  ``gemini-pro-orchestrator`` when ``unlock_orchestrator`` is enabled.
+- Injects BYOM model keys into ``orchestrator-model-roles`` for
+  ``POST /v1internal:listExperiments`` and ``GET /v1alpha:fetchConfig``.
+- Provides fail-open ``sanitize_cloudcode_doc()`` to strip any legacy synthetic
+  thought signatures on native CloudCode requests.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from urllib.parse import quote
+
+from . import PLACEHOLDER_THOUGHT_SIGNATURE
+from .config import BYOMConfig, BYOMModelConfig, BYOMProviderConfig
+from .replay_cache import is_synthetic_thought_signature
+
+BYOM_SLOT_LOW_START = 334
+BYOM_SLOT_LOW_END = 399
+BYOM_SLOT_HIGH_START = 738
+BYOM_SLOT_HIGH_END = 1650
+HOST_OUTPUT_RESERVE = 40000
+
+_THINKING_SPECS: list[tuple[str, str, int]] = [
+    ("low", "Low", 1),
+    ("medium", "Medium", 2),
+    ("high", "High", 3),
+    ("xhigh", "Extra", 4),
+    ("max", "Max", 4),
+    ("ultra", "Ultra", 4),
+]
+
+_LEVEL_NUM_BY_SUFFIX: dict[str, int] = {
+    "off": 0,
+    "minimal": 1,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
+    "max": 4,
+    "ultra": 4,
+}
+
+
+def _pick_thinking_levels(model: BYOMModelConfig) -> list[tuple[str, str, int]]:
+    if not model.reasoning:
+        return []
+    if not model.thinking_efforts:
+        return [("low", "Low", 1), ("high", "High", 3)]
+    wanted = {e.strip().lower() for e in model.thinking_efforts if e.strip()}
+    out = [spec for spec in _THINKING_SPECS if spec[0] in wanted]
+    return out or [("high", "High", 3)]
+
+
+def _alloc_slot(used_slots: set[str]) -> str:
+    for n in range(BYOM_SLOT_LOW_START, BYOM_SLOT_LOW_END + 1):
+        slot = f"MODEL_PLACEHOLDER_M{n}"
+        if slot not in used_slots:
+            used_slots.add(slot)
+            return slot
+    for n in range(BYOM_SLOT_HIGH_START, BYOM_SLOT_HIGH_END + 1):
+        slot = f"MODEL_PLACEHOLDER_M{n}"
+        if slot not in used_slots:
+            used_slots.add(slot)
+            return slot
+    return ""
+
+
+def _safe_wire_ref(provider: BYOMProviderConfig, model: BYOMModelConfig, effort: str = "") -> str:
+    seg_p = quote(provider.id, safe="-_.~")
+    seg_m = "/".join(quote(s, safe="-_.~") for s in model.id.split("/") if s)
+    ref = f"{seg_p}/{seg_m}" if seg_m else seg_p
+    if effort:
+        ref = f"{ref}@{effort}"
+    return f"gemini-api://{ref}"
+
+
+def _build_catalog_entry(
+    *,
+    slot: str,
+    model_url: str,
+    model: BYOMModelConfig,
+    cfg: BYOMConfig,
+    display_name: str,
+    thinking_level: int,
+) -> dict[str, Any]:
+    supports_img = model.supports_images or cfg.routing.multimodal_auto_route
+    supports_vid = model.supports_video or cfg.routing.multimodal_auto_route
+    mime_types: dict[str, bool] = {"text/plain": True}
+    if supports_img:
+        mime_types.update({
+            "image/png": True,
+            "image/jpeg": True,
+            "image/webp": True,
+            "image/gif": True,
+        })
+    if supports_vid:
+        mime_types["video/mp4"] = True
+
+    ctx = model.context_window if model.context_window > 0 else 200000
+    max_out = model.max_tokens if model.max_tokens > 0 else 65536
+    # Pad maxTokens by host output reserve so Antigravity does not compact prematurely.
+    catalog_max_tok = ctx + max(max_out, HOST_OUTPUT_RESERVE)
+
+    entry: dict[str, Any] = {
+        "model": slot,
+        "displayName": display_name,
+        "modelUrl": model_url,
+        "maxTokens": catalog_max_tok,
+        "maxOutputTokens": max_out,
+        "recommended": True,
+        "supportsThinking": model.reasoning,
+        "supportsThoughtCirculation": model.reasoning,
+        "supportsImages": supports_img,
+        "supportsVideo": supports_vid,
+        "supportsPdf": False,
+        "supportedMimeTypes": mime_types,
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "modelProvider": "MODEL_PROVIDER_GOOGLE",
+        "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+        "quotaInfo": {"remainingFraction": 1.0},
+    }
+    if model.reasoning:
+        entry["thinkingLevel"] = thinking_level
+    return entry
+
+
+def _append_to_agent_model_sorts(doc: dict[str, Any], added_keys: list[str]) -> None:
+    if not added_keys:
+        return
+    sorts = doc.get("agentModelSorts")
+    if not isinstance(sorts, list) or not sorts:
+        return
+    for sort_entry in sorts:
+        if not isinstance(sort_entry, dict):
+            continue
+        groups = sort_entry.get("groups")
+        if not isinstance(groups, list) or not groups:
+            continue
+        first_group = groups[0]
+        if not isinstance(first_group, dict):
+            continue
+        model_ids = first_group.get("modelIds")
+        if not isinstance(model_ids, list):
+            model_ids = []
+            first_group["modelIds"] = model_ids
+        existing = set(model_ids)
+        for key in added_keys:
+            if key not in existing:
+                model_ids.append(key)
+                existing.add(key)
+        break
+
+
+def inject_byom_models_into_catalog(doc: dict[str, Any], cfg: BYOMConfig) -> int:
+    """Inject enabled, non-hidden BYOM models into ``fetchAvailableModels`` JSON in place.
+
+    Returns the number of catalog entries injected.
+    """
+    if not cfg.enabled or not isinstance(doc, dict):
+        return 0
+
+    models_map = doc.get("models")
+    if not isinstance(models_map, dict):
+        models_map = {}
+        doc["models"] = models_map
+
+    grouped_map = doc.get("groupedModels")
+    use_grouped = isinstance(grouped_map, dict) and len(grouped_map) > 0
+
+    used_slots: set[str] = {
+        str(entry.get("model"))
+        for entry in models_map.values()
+        if isinstance(entry, dict) and entry.get("model")
+    }
+    occupied_keys: set[str] = set(models_map.keys())
+    if isinstance(grouped_map, dict):
+        occupied_keys.update(grouped_map.keys())
+
+    added_keys: list[str] = []
+    first_orch_plan: tuple[BYOMProviderConfig, BYOMModelConfig] | None = None
+
+    for provider in cfg.providers:
+        if not provider.enabled:
+            continue
+        for model in provider.models:
+            if not model.enabled or model.hidden:
+                continue
+
+            base_key = f"byom/{model.effective_alias()}"
+            if base_key in occupied_keys:
+                base_key = f"byom/{provider.id}/{model.id.lower()}"
+                while base_key in occupied_keys:
+                    base_key += "-"
+            occupied_keys.add(base_key)
+
+            if first_orch_plan is None and (not model.roles or "orchestrator" in model.roles):
+                first_orch_plan = (provider, model)
+
+            levels = _pick_thinking_levels(model)
+            display_name = model.display_name()
+
+            if use_grouped and model.reasoning and len(levels) > 1:
+                want_default = (model.default_thinking_level or "high").lower()
+                group_levels: list[dict[str, str]] = []
+                variant_keys: list[str] = []
+                default_idx = -1
+                for suffix, lvl_display, lvl_num in levels:
+                    slot = _alloc_slot(used_slots)
+                    if not slot:
+                        break
+                    vkey = f"{base_key}-{suffix}"
+                    occupied_keys.add(vkey)
+                    models_map[vkey] = _build_catalog_entry(
+                        slot=slot,
+                        model_url=_safe_wire_ref(provider, model, suffix),
+                        model=model,
+                        cfg=cfg,
+                        display_name=f"{display_name} ({lvl_display})",
+                        thinking_level=lvl_num,
+                    )
+                    if suffix == want_default:
+                        default_idx = len(variant_keys)
+                    variant_keys.append(vkey)
+                    group_levels.append({"thinkingSuffix": suffix, "thinkingDisplayName": lvl_display})
+
+                if variant_keys:
+                    if default_idx < 0:
+                        default_idx = 0
+                    default_suffix = group_levels[default_idx]["thinkingSuffix"]
+                    added_keys.append(variant_keys[default_idx])
+                    for idx, vk in enumerate(variant_keys):
+                        if idx != default_idx:
+                            added_keys.append(vk)
+                    grouped_map[base_key] = {
+                        "displayName": display_name,
+                        "defaultThinkingSuffix": default_suffix,
+                        "supportedThinkingLevels": group_levels,
+                    }
+            else:
+                slot = _alloc_slot(used_slots)
+                if not slot:
+                    continue
+                def_suffix = (model.default_thinking_level or "high").lower() if model.reasoning else ""
+                models_map[base_key] = _build_catalog_entry(
+                    slot=slot,
+                    model_url=_safe_wire_ref(provider, model, def_suffix),
+                    model=model,
+                    cfg=cfg,
+                    display_name=display_name,
+                    thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
+                )
+                added_keys.append(base_key)
+
+    if added_keys and cfg.unlock_orchestrator and "gemini-pro-orchestrator" not in models_map and first_orch_plan:
+        orch_p, orch_m = first_orch_plan
+        slot = _alloc_slot(used_slots)
+        if slot:
+            def_suffix = (orch_m.default_thinking_level or "high").lower() if orch_m.reasoning else ""
+            entry = _build_catalog_entry(
+                slot=slot,
+                model_url=_safe_wire_ref(orch_p, orch_m, def_suffix),
+                model=orch_m,
+                cfg=cfg,
+                display_name="Orchestrator",
+                thinking_level=_LEVEL_NUM_BY_SUFFIX.get(def_suffix, 3),
+            )
+            entry["recommended"] = False
+            models_map["gemini-pro-orchestrator"] = entry
+            added_keys.append("gemini-pro-orchestrator")
+
+    _append_to_agent_model_sorts(doc, added_keys)
+    return len(added_keys)
+
+
+def _append_unique(first: list[str], second: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in list(first) + list(second):
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def inject_orchestrator_roles(doc: dict[str, Any], cfg: BYOMConfig) -> bool:
+    """Inject BYOM model keys into ``orchestrator-model-roles`` experiment flag."""
+    if not cfg.enabled or not isinstance(doc, dict):
+        return False
+
+    orch_keys: list[str] = []
+    exec_keys: list[str] = []
+    for p in cfg.providers:
+        if not p.enabled:
+            continue
+        for m in p.models:
+            if not m.enabled or m.hidden:
+                continue
+            key = f"byom/{m.effective_alias()}"
+            if not m.roles or "orchestrator" in m.roles:
+                orch_keys.append(key)
+            if not m.roles or "executor" in m.roles:
+                exec_keys.append(key)
+
+    if not orch_keys and not exec_keys:
+        return False
+
+    # Support both listExperiments (`flags`) and fetchConfig (`experimentFlags` / `flags`).
+    flags = doc.get("flags")
+    container_key = "flags"
+    if not isinstance(flags, list):
+        flags = doc.get("experimentFlags")
+        container_key = "experimentFlags"
+    if not isinstance(flags, list):
+        return False
+
+    target_flag: dict[str, Any] | None = None
+    for item in flags:
+        if isinstance(item, dict) and item.get("name") == "orchestrator-model-roles":
+            target_flag = item
+            break
+
+    roles = {
+        "orchestrators": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"],
+        "executors": ["gemini-4-hydrogen", "claude-sonnet-5-5"],
+    }
+    if target_flag and isinstance(target_flag.get("stringValue"), str) and target_flag["stringValue"].strip():
+        try:
+            parsed = json.loads(target_flag["stringValue"])
+            if isinstance(parsed, dict):
+                roles["orchestrators"] = list(parsed.get("orchestrators") or roles["orchestrators"])
+                roles["executors"] = list(parsed.get("executors") or roles["executors"])
+        except Exception:
+            pass
+
+    if cfg.unlock_orchestrator:
+        roles["orchestrators"] = _append_unique(orch_keys, roles["orchestrators"])
+        roles["executors"] = _append_unique(exec_keys, roles["executors"])
+    else:
+        roles["orchestrators"] = _append_unique(roles["orchestrators"], orch_keys)
+        roles["executors"] = _append_unique(roles["executors"], exec_keys)
+
+    encoded = json.dumps(roles, ensure_ascii=False, separators=(",", ":"))
+    if target_flag is not None:
+        target_flag["stringValue"] = encoded
+    else:
+        flags.append({"name": "orchestrator-model-roles", "stringValue": encoded})
+        doc[container_key] = flags
+    return True
+
+
+def sanitize_cloudcode_doc(doc: Any) -> bool:
+    """Strip any legacy BYOM-synthetic thought signatures in place (fail-open).
+
+    Genuine native Google signatures are never touched.
+    """
+    modified = False
+    if isinstance(doc, dict):
+        for v in doc.values():
+            if sanitize_cloudcode_doc(v):
+                modified = True
+        for key in ("thoughtSignature", "thought_signature"):
+            sig = doc.get(key)
+            if isinstance(sig, str) and is_synthetic_thought_signature(sig):
+                if "functionCall" in doc or "function_call" in doc:
+                    doc[key] = PLACEHOLDER_THOUGHT_SIGNATURE
+                else:
+                    del doc[key]
+                modified = True
+    elif isinstance(doc, list):
+        for item in doc:
+            if sanitize_cloudcode_doc(item):
+                modified = True
+    return modified

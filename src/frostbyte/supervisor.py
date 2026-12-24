@@ -230,6 +230,7 @@ def apply_mitm_proxy_env(
     host: str,
     mitm_port: int,
     mitm_dir: Path,
+    byom_port: int | None = None,
 ) -> dict[str, str]:
     """Populate proxy and CA trust environment variables for IDE and Codex child processes."""
     env["HTTPS_PROXY"] = f"http://{host}:{mitm_port}"
@@ -250,6 +251,11 @@ def apply_mitm_proxy_env(
     env["CODEX_CA_CERTIFICATE"] = str(ca_bundle)
     env["SSL_CERT_FILE"] = str(ca_bundle)
     env["REQUESTS_CA_BUNDLE"] = str(ca_bundle)
+    if byom_port:
+        from .byom import BYOM_LOCAL_API_KEY
+        env.setdefault("GOOGLE_GEMINI_BASE_URL", f"http://{host}:{byom_port}")
+        env.setdefault("GEMINI_API_BASE_URL", f"http://{host}:{byom_port}")
+        env.setdefault("GEMINI_API_KEY", BYOM_LOCAL_API_KEY)
     return env
 
 
@@ -272,13 +278,14 @@ def run_supervisor(
     host: str = "127.0.0.1",
     ui_port: int = 8787,
     mitm_port: int = 8082,
+    byom_port: int = 8788,
     confdir: Path | None = None,
     addon_path: Path | None = None,
     open_browser: bool = True,
     launch_ide: bool = False,
     kill_ide_on_exit: bool = False,
 ) -> int:
-    """Run MITM proxy + Web UI in a single foreground console window."""
+    """Run MITM proxy + BYOM Gateway + Web UI in a single foreground console window."""
     stop_event = Event()
     mitm_dir = confdir or _default_mitm_confdir()
     addon = addon_path or _default_mitm_addon()
@@ -288,6 +295,8 @@ def run_supervisor(
     ide_proc: subprocess.Popen[bytes] | None = None
     ui_server: ThreadingHTTPServer | None = None
     ui_thread: Thread | None = None
+    byom_server: ThreadingHTTPServer | None = None
+    byom_thread: Thread | None = None
     ctrl_handler_ref = None
 
     def _request_stop(*_args: object) -> None:
@@ -333,6 +342,12 @@ def run_supervisor(
             try:
                 ui_server.shutdown()
                 ui_server.server_close()
+            except Exception:
+                pass
+        if byom_server is not None:
+            try:
+                byom_server.shutdown()
+                byom_server.server_close()
             except Exception:
                 pass
         close_job_handle(job_handle)
@@ -414,6 +429,28 @@ def run_supervisor(
             url = f"http://{host}:{ui_server.server_port}/"
             print(f"[ok] Web Monitor UI running at {url}", flush=True)
 
+        # 2a. Start BYOM Provider Gateway in-process (loopback-only)
+        byom_listening = False
+        eff_byom_port = byom_port
+        try:
+            from .byom.config import load_byom_config
+            from .byom.gateway import create_byom_server
+
+            byom_cfg = load_byom_config(mitm_dir)
+            eff_byom_port = byom_cfg.port or byom_port
+            if byom_cfg.enabled:
+                if _is_port_open(host, eff_byom_port):
+                    byom_listening = True
+                    print(f"[ok] BYOM Gateway already listening on http://{host}:{eff_byom_port}", flush=True)
+                else:
+                    byom_server = create_byom_server(host=host, port=eff_byom_port, mitm_dir=mitm_dir)
+                    byom_thread = Thread(target=byom_server.serve_forever, name="frostbyte-byom-gw", daemon=True)
+                    byom_thread.start()
+                    byom_listening = True
+                    print(f"[ok] BYOM Gateway running at http://{host}:{byom_server.server_port}", flush=True)
+        except Exception as exc:
+            print(f"[warn] BYOM Gateway failed to start: {exc}", flush=True)
+
         if open_browser:
             try:
                 webbrowser.open(url)
@@ -441,7 +478,13 @@ def run_supervisor(
                     env = os.environ.copy()
                     mitm_listening = _is_port_open(host, mitm_port)
                     if mitm_listening:
-                        apply_mitm_proxy_env(env, host=host, mitm_port=mitm_port, mitm_dir=mitm_dir)
+                        apply_mitm_proxy_env(
+                            env,
+                            host=host,
+                            mitm_port=mitm_port,
+                            mitm_dir=mitm_dir,
+                            byom_port=(byom_server.server_port if byom_server is not None else (eff_byom_port if byom_listening else None)),
+                        )
                     ide_kwargs: dict[str, object] = {
                         "env": env,
                         "stdin": subprocess.DEVNULL,

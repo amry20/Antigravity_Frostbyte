@@ -1,0 +1,617 @@
+"""Comprehensive tests for FrostByte BYOM Provider Gateway (Phase 1 + Phase 2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from frostbyte.byom import (
+    BYOM_LOCAL_API_KEY,
+    PLACEHOLDER_THOUGHT_SIGNATURE,
+    BYOMConfig,
+    BYOMModelConfig,
+    BYOMProviderConfig,
+    BYOMRoutingConfig,
+    ReplayCache,
+    load_byom_config,
+    save_byom_config,
+)
+from frostbyte.byom.catalog import (
+    inject_byom_models_into_catalog,
+    inject_orchestrator_roles,
+    sanitize_cloudcode_doc,
+)
+from frostbyte.byom.config import (
+    MASKED_SECRET,
+    validate_bind_host,
+    validate_provider_base_url,
+)
+from frostbyte.byom.gateway import create_byom_server
+from frostbyte.byom.router import ModelRouter
+from frostbyte.byom.translators.anthropic import gemini_to_anthropic_messages
+from frostbyte.byom.translators.openai_chat import gemini_to_openai_chat
+from frostbyte.mitm_pipeline import MitmPipeline
+from frostbyte.supervisor import apply_mitm_proxy_env
+
+
+def _start_mock_server(handler_cls: type[BaseHTTPRequestHandler]) -> tuple[ThreadingHTTPServer, str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+def _http_json(url: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def test_config_vault_security_and_masking(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        validate_bind_host("0.0.0.0")
+    with pytest.raises(ValueError):
+        validate_provider_base_url("http://api.openai.com/v1")
+    with pytest.raises(ValueError):
+        validate_provider_base_url("http://169.254.169.254/latest/meta-data")
+    assert validate_provider_base_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1"
+    assert validate_provider_base_url("https://api.anthropic.com/") == "https://api.anthropic.com"
+
+    cfg = BYOMConfig(
+        providers=[
+            BYOMProviderConfig(
+                id="anthropic",
+                name="Anthropic",
+                dialect="anthropic-messages",
+                base_url="https://api.anthropic.com",
+                api_key="sk-ant-secret-123",
+                custom_headers={"X-Custom": "top-secret"},
+                models=[BYOMModelConfig(id="claude-sonnet-4-5", name="Claude Sonnet 4.5", reasoning=True)],
+            )
+        ]
+    )
+    save_byom_config(cfg, tmp_path)
+    loaded = load_byom_config(tmp_path)
+    assert loaded.providers[0].api_key == "sk-ant-secret-123"
+    masked = loaded.to_dict(mask_secrets=True)
+    assert masked["providers"][0]["api_key"] == MASKED_SECRET
+    assert masked["providers"][0]["custom_headers"]["X-Custom"] == MASKED_SECRET
+
+
+def test_replay_cache_and_synthetic_signature_sanitizer() -> None:
+    cache = ReplayCache(max_entries=8, max_bytes=16384, ttl_seconds=60.0)
+    cache.store_anthropic_thinking("toolu_1", "read_file", {"path": "a.py"}, "deep thought", "sig_verified_abc")
+    hit = cache.lookup_anthropic_thinking("toolu_1", "read_file", {"path": "a.py"})
+    assert hit == {"thinking": "deep thought", "signature": "sig_verified_abc"}
+
+    cache.store_openai_reasoning("call_1", "search", {"q": "x"}, "openai reasoning trace")
+    assert cache.lookup_openai_reasoning("call_1", "search", {"q": "x"}) == "openai reasoning trace"
+
+    doc = {
+        "contents": [
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "thinking", "thought": True, "thoughtSignature": "agy-openai-reasoning-v1:opaque"},
+                    {"functionCall": {"name": "read_file", "args": {}}, "thoughtSignature": "agy-anthropic-sig-v1:opaque"},
+                    {"functionCall": {"name": "other", "args": {}}, "thoughtSignature": "Z2VudWluZS1nb29nbGUtc2ln"},
+                ],
+            }
+        ]
+    }
+    assert sanitize_cloudcode_doc(doc) is True
+    parts = doc["contents"][0]["parts"]
+    assert "thoughtSignature" not in parts[0]
+    assert parts[1]["thoughtSignature"] == PLACEHOLDER_THOUGHT_SIGNATURE
+    assert parts[2]["thoughtSignature"] == "Z2VudWluZS1nb29nbGUtc2ln"
+
+
+def test_anthropic_translator_breakpoints_and_thinking_boundary() -> None:
+    cache = ReplayCache()
+    cache.store_anthropic_thinking("toolu_9", "run_cmd", {"cmd": "ls"}, "cached thought", "sig_xyz")
+
+    official_p = BYOMProviderConfig(
+        id="anthropic", name="Anthropic", dialect="anthropic-messages", base_url="https://api.anthropic.com"
+    )
+    proxy_p = BYOMProviderConfig(
+        id="minimax", name="MiniMax", dialect="anthropic-messages", base_url="https://api.minimax.io/anthropic"
+    )
+    model = BYOMModelConfig(id="claude-sonnet-4-5", reasoning=True, max_tokens=16384)
+    gemini_req = {
+        "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "run_cmd",
+                "description": "Run a shell command",
+                "parameters": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "OBJECT", "properties": {"items": {"type": "ARRAY", "minItems": "2"}}},
+            }]
+        }],
+        "contents": [
+            {"role": "user", "parts": [{"text": "check repo"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "unsigned thought", "thought": True},
+                    {"functionCall": {"id": "toolu_9", "name": "run_cmd", "args": {"cmd": "ls"}}},
+                ],
+            },
+            {"role": "user", "parts": [{"functionResponse": {"id": "toolu_9", "name": "run_cmd", "response": {"out": "ok"}}}]},
+        ],
+    }
+
+    # Official Anthropic: strips unsigned thinking, replays signed thinking from ReplayCache, adds 4 ephemeral breakpoints.
+    out_official = gemini_to_anthropic_messages(
+        gemini_req, provider=official_p, model=model, stream=False, effort="high", replay_cache=cache
+    )
+    assert out_official["system"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert out_official["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "$schema" not in out_official["tools"][0]["input_schema"]
+    assert out_official["tools"][0]["input_schema"]["properties"]["items"]["minItems"] == 2
+    asst_blocks = out_official["messages"][1]["content"]
+    assert asst_blocks[0]["type"] == "thinking"
+    assert asst_blocks[0]["signature"] == "sig_xyz"
+    assert asst_blocks[1]["type"] == "tool_use"
+    assert out_official["thinking"]["budget_tokens"] < out_official["max_tokens"]
+
+    # Non-Claude Anthropic-compatible backend keeps unsigned thinking block.
+    out_proxy = gemini_to_anthropic_messages(
+        gemini_req, provider=proxy_p, model=model, stream=False, effort="high", skip_cache=True, replay_cache=cache
+    )
+    assert "cache_control" not in out_proxy["system"][-1]
+    assert out_proxy["messages"][1]["content"][0] == {"type": "thinking", "thinking": "unsigned thought"}
+
+
+def test_openai_gateway_unary_sse_tools_and_429_fallback(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _RateLimitedHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            calls.append({"server": "primary_429"})
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"quota exhausted"}')
+
+    class _MockOpenAIHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            req = json.loads(raw.decode("utf-8"))
+            calls.append({"server": "fallback_ollama", "stream": req.get("stream"), "model": req.get("model")})
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"reasoning_content": "step1 "}}]},
+                    {"choices": [{"index": 0, "delta": {"content": "Hello "}}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_abc", "function": {"name": "read_file", "arguments": '{"path":'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"x.py"}'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 100, "completion_tokens": 25, "prompt_cache_hit_tokens": 80}},
+                ]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                body = {
+                    "model": req.get("model"),
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Pong"}}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 30}},
+                }
+                enc = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(enc)))
+                self.end_headers()
+                self.wfile.write(enc)
+
+    srv_429, url_429 = _start_mock_server(_RateLimitedHandler)
+    srv_ok, url_ok = _start_mock_server(_MockOpenAIHandler)
+    gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
+    gw_th = threading.Thread(target=gw.serve_forever, daemon=True)
+    gw_th.start()
+    gw_url = f"http://127.0.0.1:{gw.server_port}"
+
+    try:
+        cfg = BYOMConfig(
+            providers=[
+                BYOMProviderConfig(
+                    id="primary", name="Primary", dialect="openai-compatible", base_url=f"{url_429}/v1",
+                    models=[BYOMModelConfig(id="gpt-big", alias="big")],
+                ),
+                BYOMProviderConfig(
+                    id="ollama", name="Ollama", dialect="openai-compatible", base_url=f"{url_ok}/v1",
+                    models=[BYOMModelConfig(id="qwen3:32b", alias="qwen3", hidden=True)],
+                ),
+            ],
+            routing=BYOMRoutingConfig(fallback_order=["ollama/qwen3:32b"]),
+        )
+        save_byom_config(cfg, tmp_path)
+
+        # 1. Health & models discovery (hidden model omitted from /v1beta/models)
+        st, health = _http_json(f"{gw_url}/healthz")
+        assert st == 200 and health["ok"] is True
+        st, models_list = _http_json(f"{gw_url}/v1beta/models")
+        assert st == 200 and [m["name"] for m in models_list["models"]] == ["models/primary/gpt-big"]
+
+        # 2. Local countTokens
+        st, tok = _http_json(f"{gw_url}/v1beta/models/primary/gpt-big:countTokens", {"contents": [{"role": "user", "parts": [{"text": "hello world"}]}]})
+        assert st == 200 and tok["totalTokens"] >= 1
+
+        # 3. Unary generateContent -> primary hits 429 -> automatic fallback to hidden ollama/qwen3:32b
+        st, resp = _http_json(
+            f"{gw_url}/v1beta/models/primary/gpt-big:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "Ping"}]}]},
+        )
+        assert st == 200
+        assert resp["candidates"][0]["content"]["parts"][0]["text"] == "Pong"
+        assert resp["usageMetadata"]["cachedContentTokenCount"] == 30
+        assert calls[0]["server"] == "primary_429"
+        assert calls[1]["server"] == "fallback_ollama"
+
+        # 4. Streaming SSE with reasoning + tool call -> emits valid base64 PlaceholderThoughtSignature
+        req = urllib.request.Request(
+            f"{gw_url}/v1beta/models/ollama/qwen3:32b:streamGenerateContent?alt=sse",
+            data=json.dumps({"contents": [{"role": "user", "parts": [{"text": "Read x.py"}]}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as sresp:
+            raw_sse = sresp.read().decode("utf-8")
+        events = [json.loads(line[5:].strip()) for line in raw_sse.splitlines() if line.startswith("data:")]
+        fc_parts = [
+            p for ev in events
+            for p in ev["candidates"][0]["content"]["parts"]
+            if "functionCall" in p
+        ]
+        assert len(fc_parts) == 1
+        assert fc_parts[0]["functionCall"] == {"id": "call_abc", "name": "read_file", "args": {"path": "x.py"}}
+        assert fc_parts[0]["thoughtSignature"] == PLACEHOLDER_THOUGHT_SIGNATURE
+
+        # 5. Telemetry written to usage.jsonl
+        usage_lines = (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(usage_lines) == 2
+        assert json.loads(usage_lines[-1])["cached_tokens"] == 80
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        srv_429.shutdown()
+        srv_429.server_close()
+        srv_ok.shutdown()
+        srv_ok.server_close()
+
+
+def test_catalog_injection_and_mitm_pipeline_integration(tmp_path: Path) -> None:
+    cfg = BYOMConfig(
+        unlock_orchestrator=True,
+        providers=[
+            BYOMProviderConfig(
+                id="ollama",
+                name="Ollama",
+                dialect="openai-compatible",
+                base_url="http://127.0.0.1:11434/v1",
+                models=[
+                    BYOMModelConfig(
+                        id="qwen3:32b",
+                        name="Qwen 3 32B",
+                        alias="qwen3",
+                        reasoning=True,
+                        thinking_efforts=["low", "high"],
+                        default_thinking_level="high",
+                        context_window=131072,
+                        max_tokens=16384,
+                    ),
+                    BYOMModelConfig(id="hidden-helper", alias="helper", hidden=True),
+                ],
+            )
+        ],
+    )
+    save_byom_config(cfg, tmp_path)
+
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+    req_out = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:fetchAvailableModels",
+            method="POST",
+            raw_text="{}",
+        )
+    )
+    upstream_catalog = {
+        "models": {"gemini-3-flash": {"model": "MODEL_PLACEHOLDER_M1", "displayName": "Gemini 3 Flash"}},
+        "groupedModels": {"gemini-3-pro": {"displayName": "Gemini 3 Pro"}},
+        "agentModelSorts": [{"groups": [{"modelIds": ["gemini-3-flash"]}]}],
+    }
+    resp_out = pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:fetchAvailableModels",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_text=json.dumps(upstream_catalog),
+        metadata=req_out.metadata,
+    )
+    assert resp_out.rewritten_text is not None
+    mutated = json.loads(resp_out.rewritten_text)
+    assert "byom/qwen3-low" in mutated["models"]
+    assert "byom/qwen3-high" in mutated["models"]
+    assert "byom/helper" not in mutated["models"]
+    assert "gemini-pro-orchestrator" in mutated["models"]
+    assert mutated["models"]["byom/qwen3-high"]["model"] in {"MODEL_PLACEHOLDER_M334", "MODEL_PLACEHOLDER_M335"}
+    assert mutated["models"]["byom/qwen3-high"]["modelUrl"] == "gemini-api://ollama/qwen3%3A32b@high"
+    assert mutated["models"]["byom/qwen3-high"]["maxTokens"] == 131072 + 40000
+    assert mutated["groupedModels"]["byom/qwen3"]["defaultThinkingSuffix"] == "high"
+    assert "byom/qwen3-high" in mutated["agentModelSorts"][0]["groups"][0]["modelIds"]
+
+    # listExperiments -> orchestrator-model-roles leads with BYOM model when unlock_orchestrator=True
+    exp_req = asyncio.run(
+        pipe.process_request(
+            host="daily-cloudcode-pa.googleapis.com",
+            path="/v1internal:listExperiments",
+            method="POST",
+            raw_text="{}",
+        )
+    )
+    exp_resp = pipe.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:listExperiments",
+        method="POST",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_text=json.dumps({"flags": []}),
+        metadata=exp_req.metadata,
+    )
+    assert exp_resp.rewritten_text is not None
+    flags = json.loads(exp_resp.rewritten_text)["flags"]
+    roles = json.loads(flags[0]["stringValue"])
+    assert roles["orchestrators"][0] == "byom/qwen3"
+    assert roles["executors"][0] == "byom/qwen3"
+
+
+def test_supervisor_env_sets_byom_without_overriding_user_key(tmp_path: Path) -> None:
+    env: dict[str, str] = {}
+    apply_mitm_proxy_env(env, host="127.0.0.1", mitm_port=8082, mitm_dir=tmp_path, byom_port=8788)
+    assert env["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:8788"
+    assert env["GEMINI_API_KEY"] == BYOM_LOCAL_API_KEY
+
+    user_env = {"GEMINI_API_KEY": "real-user-key"}
+    apply_mitm_proxy_env(user_env, host="127.0.0.1", mitm_port=8082, mitm_dir=tmp_path, byom_port=8788)
+    assert user_env["GEMINI_API_KEY"] == "real-user-key"
+
+
+def test_anthropic_gateway_live_streaming_and_replay_cache(tmp_path: Path) -> None:
+    class _MockAnthropicHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            req = json.loads(raw.decode("utf-8"))
+            assert self.headers.get("x-api-key") == "sk-ant-test"
+            assert self.headers.get("anthropic-version") == "2023-06-01"
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [
+                    {"type": "message_start", "message": {"usage": {"input_tokens": 50, "cache_read_input_tokens": 200}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "plan"}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig_live_999"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_live", "name": "fb_map"}},
+                    {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"root":"."}'}},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+                ]
+                for ev in events:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            else:
+                out = {
+                    "model": req.get("model"),
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "Anthropic OK"}],
+                    "usage": {"input_tokens": 10, "cache_read_input_tokens": 40, "output_tokens": 5},
+                }
+                enc = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(enc)))
+                self.end_headers()
+                self.wfile.write(enc)
+
+    srv_ant, url_ant = _start_mock_server(_MockAnthropicHandler)
+    gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    gw_url = f"http://127.0.0.1:{gw.server_port}"
+
+    try:
+        cfg = BYOMConfig(
+            providers=[
+                BYOMProviderConfig(
+                    id="anthropic",
+                    name="Anthropic",
+                    dialect="anthropic-messages",
+                    base_url=url_ant,
+                    api_key="sk-ant-test",
+                    models=[BYOMModelConfig(id="claude-sonnet-4-5", reasoning=True)],
+                )
+            ]
+        )
+        save_byom_config(cfg, tmp_path)
+
+        st, unary = _http_json(
+            f"{gw_url}/v1beta/models/anthropic/claude-sonnet-4-5:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
+        )
+        assert st == 200
+        assert unary["candidates"][0]["content"]["parts"][0]["text"] == "Anthropic OK"
+        assert unary["usageMetadata"]["cachedContentTokenCount"] == 40
+
+        req = urllib.request.Request(
+            f"{gw_url}/v1beta/models/anthropic/claude-sonnet-4-5:streamGenerateContent?alt=sse",
+            data=json.dumps({"contents": [{"role": "user", "parts": [{"text": "Map repo"}]}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as sresp:
+            raw_sse = sresp.read().decode("utf-8")
+        events = [json.loads(line[5:].strip()) for line in raw_sse.splitlines() if line.startswith("data:")]
+        fc_parts = [p for ev in events for p in ev["candidates"][0]["content"]["parts"] if "functionCall" in p]
+        assert len(fc_parts) == 1
+        assert fc_parts[0]["functionCall"] == {"id": "toolu_live", "name": "fb_map", "args": {"root": "."}}
+        assert fc_parts[0]["thoughtSignature"] == PLACEHOLDER_THOUGHT_SIGNATURE
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        srv_ant.shutdown()
+        srv_ant.server_close()
+
+
+def test_ide_and_cli_sync_jsonc_and_rollback(tmp_path: Path) -> None:
+    from frostbyte.byom.ide_sync import apply_sync, get_sync_status, remove_sync
+
+    ide_settings = tmp_path / "Antigravity IDE" / "User" / "settings.json"
+    ide_settings.parent.mkdir(parents=True)
+    # JSONC with comments + trailing comma + user-owned GEMINI_API_KEY
+    ide_settings.write_text(
+        '{\n  // user comment\n  "editor.fontSize": 14,\n  "codeiumDev.languageServerEnv": {\n    "GEMINI_API_KEY": "user-real-key",\n  },\n}\n',
+        encoding="utf-8",
+    )
+    cli_settings = tmp_path / "antigravity-cli" / "settings.json"
+    cli_settings.parent.mkdir(parents=True)
+    cli_settings.write_text('{"customModelsConfig": {"customModels": {"existing": {"model": "native"}}}}', encoding="utf-8")
+
+    cfg = BYOMConfig(
+        port=8788,
+        providers=[
+            BYOMProviderConfig(
+                id="ollama", name="Ollama", dialect="openai-compatible", base_url="http://127.0.0.1:11434/v1",
+                models=[BYOMModelConfig(id="qwen3:32b", alias="qwen3")],
+            )
+        ],
+    )
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    res = apply_sync(cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings, cli_settings_path=cli_settings)
+    assert res["ok"] is True
+    assert Path(str(ide_settings) + ".frostbyte-byom.bak").is_file()
+    ide_doc = json.loads(ide_settings.read_text(encoding="utf-8"))
+    # User-owned GEMINI_API_KEY is preserved!
+    assert ide_doc["codeiumDev.languageServerEnv"]["GEMINI_API_KEY"] == "user-real-key"
+    assert ide_doc["codeiumDev.languageServerEnv"]["GOOGLE_GEMINI_BASE_URL"] == "http://127.0.0.1:8788"
+    assert ide_doc["codeiumDev.disableOneLS"] is True
+    cli_doc = json.loads(cli_settings.read_text(encoding="utf-8"))
+    assert "byom/qwen3" in cli_doc["customModelsConfig"]["customModels"]
+    assert "existing" in cli_doc["customModelsConfig"]["customModels"]
+
+    st = get_sync_status(cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings, cli_settings_path=cli_settings)
+    assert st["ide"]["in_sync"] is True
+    assert st["cli"]["synced_models"] == 1
+
+    # Rollback removes only owned keys and preserves user-owned key & unrelated settings
+    remove_sync(cfg, mitm_dir=mitm_dir, ide_settings_path=ide_settings, cli_settings_path=cli_settings)
+    ide_after = json.loads(ide_settings.read_text(encoding="utf-8"))
+    assert ide_after["editor.fontSize"] == 14
+    assert ide_after["codeiumDev.languageServerEnv"]["GEMINI_API_KEY"] == "user-real-key"
+    assert "GOOGLE_GEMINI_BASE_URL" not in ide_after["codeiumDev.languageServerEnv"]
+    assert "codeiumDev.disableOneLS" not in ide_after
+    cli_after = json.loads(cli_settings.read_text(encoding="utf-8"))
+    assert "byom/qwen3" not in cli_after["customModelsConfig"]["customModels"]
+    assert "existing" in cli_after["customModelsConfig"]["customModels"]
+
+
+def test_dashboard_byom_api_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import urllib.error
+    from dataclasses import replace
+    from frostbyte.cli import main as cli_main
+    from frostbyte.config import Config
+    from frostbyte.dashboard import make_handler, render_dashboard_html
+
+    html = render_dashboard_html()
+    assert 'data-tab="byom"' in html
+    assert 'id="sec-byom"' in html
+
+    cfg_fb = replace(Config.from_env(), data_dir=tmp_path)
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg_fb, mitm_dir=mitm_dir))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    try:
+        # Cross-site POST blocked
+        bad_req = urllib.request.Request(
+            f"{base}/api/byom/settings",
+            data=b'{"enabled":false}',
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=5.0)
+        assert exc_info.value.code == 403
+
+        # Add provider with secret -> returned masked -> re-saving with masked secret preserves real key
+        st, out = _http_json(f"{base}/api/byom/provider", {
+            "id": "openrouter",
+            "name": "OpenRouter",
+            "dialect": "openai-compatible",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-or-secret-999",
+            "models": [{"id": "deepseek/deepseek-r1", "reasoning": True}],
+        })
+        assert st == 200 and out["config"]["providers"][0]["api_key"] == MASKED_SECRET
+
+        st, _ = _http_json(f"{base}/api/byom/provider", {
+            "id": "openrouter",
+            "name": "OpenRouter Updated",
+            "dialect": "openai-compatible",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": MASKED_SECRET,
+            "models": [{"id": "deepseek/deepseek-r1", "reasoning": True}],
+        })
+        assert st == 200
+        assert load_byom_config(mitm_dir).providers[0].api_key == "sk-or-secret-999"
+
+        # Toggle model & settings
+        st, _ = _http_json(f"{base}/api/byom/model/toggle", {"provider_id": "openrouter", "model_id": "deepseek/deepseek-r1", "hidden": True})
+        assert st == 200 and load_byom_config(mitm_dir).providers[0].models[0].hidden is True
+
+        st, state_resp = _http_json(f"{base}/api/byom/state")
+        assert st == 200 and "presets" in state_resp and "ollama" in state_resp["presets"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # CLI tests
+    assert cli_main(["byom", "presets", "--json"]) == 0
+    presets_out = json.loads(capsys.readouterr().out)
+    assert presets_out["ok"] is True and "anthropic" in presets_out["presets"]
+
+    assert cli_main([
+        "byom", "add-provider", "--preset", "ollama", "--model", "qwen3:32b", "--reasoning",
+        "--mitm-dir", str(mitm_dir), "--json",
+    ]) == 0
+    add_out = json.loads(capsys.readouterr().out)
+    assert add_out["ok"] is True and any(p["id"] == "ollama" for p in add_out["config"]["providers"])
+
+    assert cli_main(["byom", "status", "--mitm-dir", str(mitm_dir), "--json"]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["ok"] is True
+

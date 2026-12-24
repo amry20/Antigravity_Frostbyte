@@ -615,6 +615,50 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_snaprep.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
+    # BYOM Provider Gateway subcommands
+    p_byom = sub.add_parser("byom", help="Manage FrostByte BYOM provider gateway (Ollama, OpenAI-compatible, Anthropic)")
+    byom_sub = p_byom.add_subparsers(dest="byom_cmd", required=True)
+
+    pb_status = byom_sub.add_parser("status", help="Show BYOM gateway & sync status")
+    pb_status.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_status.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_presets = byom_sub.add_parser("presets", help="List built-in provider presets")
+    pb_presets.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_detect = byom_sub.add_parser("detect-local", help="Detect local Ollama and LM Studio runtimes")
+    pb_detect.add_argument("--add", action="store_true", help="Add detected runtimes/models to BYOM config")
+    pb_detect.add_argument("--sync", action="store_true", help="Also sync Antigravity IDE/CLI settings")
+    pb_detect.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_detect.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_add = byom_sub.add_parser("add-provider", help="Add or update a BYOM provider")
+    pb_add.add_argument("--preset", default="", help="Preset ID (ollama, lmstudio, openrouter, deepseek, groq, openai, anthropic)")
+    pb_add.add_argument("--id", default="", help="Provider ID (defaults to preset)")
+    pb_add.add_argument("--dialect", default="", choices=["", "openai-compatible", "anthropic-messages"], help="API dialect")
+    pb_add.add_argument("--base-url", default="", help="Upstream base URL")
+    pb_add.add_argument("--api-key-env", default="", help="Environment variable holding the API key")
+    pb_add.add_argument("--model", action="append", default=[], help="Model ID to register (repeatable)")
+    pb_add.add_argument("--reasoning", action="store_true", help="Enable reasoning / thinking effort variants")
+    pb_add.add_argument("--sync", action="store_true", help="Also sync Antigravity IDE/CLI settings")
+    pb_add.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_add.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_probe = byom_sub.add_parser("probe", help="Run a live probe against a configured BYOM model")
+    pb_probe.add_argument("--provider", required=True, help="Provider ID")
+    pb_probe.add_argument("--model", required=True, help="Model ID")
+    pb_probe.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_probe.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_sync = byom_sub.add_parser("sync", help="Sync BYOM gateway settings to Antigravity IDE & CLI")
+    pb_sync.add_argument("--unlock-orchestrator", action="store_true", default=None, help="Enable Orchestrator & /swarm unlock")
+    pb_sync.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_sync.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    pb_unsync = byom_sub.add_parser("unsync", help="Remove FrostByte BYOM entries from Antigravity IDE & CLI")
+    pb_unsync.add_argument("--mitm-dir", default=None, help="Override MITM data directory")
+    pb_unsync.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
     return parser
 
 
@@ -2378,6 +2422,137 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_snapshot_report(report) + "\n")
         return int(report.get("exit_code", 0))
+
+    if args.subcommand == "byom":
+        from .byom.config import (
+            PROVIDER_PRESETS,
+            BYOMModelConfig,
+            BYOMProviderConfig,
+            load_byom_config,
+            save_byom_config,
+        )
+        from .byom.gateway import detect_local_runtimes, probe_model
+        from .byom.ide_sync import apply_sync, get_sync_status, remove_sync
+        from .dashboard import _is_port_open
+        from .state_store import resolve_mitm_dir
+
+        m_dir = Path(getattr(args, "mitm_dir", None)).expanduser() if getattr(args, "mitm_dir", None) else resolve_mitm_dir()
+        bcmd = args.byom_cmd
+        as_json = bool(getattr(args, "as_json", False))
+
+        if bcmd == "presets":
+            if as_json:
+                sys.stdout.write(json.dumps({"ok": True, "presets": PROVIDER_PRESETS}, indent=2) + "\n")
+            else:
+                for pid, pinfo in PROVIDER_PRESETS.items():
+                    sys.stdout.write(f"{pid:12s}  {pinfo['dialect']:18s}  {pinfo['base_url']}\n")
+            return 0
+
+        cfg_b = load_byom_config(m_dir)
+        if bcmd == "status":
+            running = _is_port_open(cfg_b.host, cfg_b.port, timeout=0.2)
+            st = get_sync_status(cfg_b, mitm_dir=m_dir)
+            out = {
+                "ok": True,
+                "gateway_running": running,
+                "gateway_url": f"http://{cfg_b.host}:{cfg_b.port}",
+                "config": cfg_b.to_dict(mask_secrets=True),
+                "sync": st,
+            }
+            if as_json:
+                sys.stdout.write(json.dumps(out, indent=2) + "\n")
+            else:
+                sys.stdout.write(
+                    f"[BYOM Gateway] {'Running' if running else 'Stopped'} at {out['gateway_url']} "
+                    f"(enabled={cfg_b.enabled}, providers={len(cfg_b.providers)}, unlock_orchestrator={cfg_b.unlock_orchestrator})\n"
+                )
+                sys.stdout.write(
+                    f"[Sync] IDE in_sync={st['ide']['in_sync']} | CLI synced_models={st['cli']['synced_models']}\n"
+                )
+            return 0
+
+        if bcmd == "detect-local":
+            runtimes = detect_local_runtimes()
+            if args.add and runtimes:
+                for rt in runtimes:
+                    models = [BYOMModelConfig(id=m, name=m, alias=m) for m in (rt.get("models") or [])]
+                    prov = BYOMProviderConfig(
+                        id=rt["id"], name=rt["name"], dialect=rt["dialect"], base_url=rt["base_url"], models=models
+                    )
+                    cfg_b.providers = [p for p in cfg_b.providers if p.id != prov.id] + [prov]
+                save_byom_config(cfg_b, m_dir)
+                if args.sync:
+                    apply_sync(cfg_b, mitm_dir=m_dir)
+            if as_json:
+                sys.stdout.write(json.dumps({"ok": True, "runtimes": runtimes}, indent=2) + "\n")
+            else:
+                if not runtimes:
+                    sys.stdout.write("No local Ollama or LM Studio detected.\n")
+                for rt in runtimes:
+                    sys.stdout.write(f"{rt['name']} ({rt['base_url']}): {', '.join(rt.get('models') or []) or '(no models)'}\n")
+            return 0
+
+        if bcmd == "add-provider":
+            preset = PROVIDER_PRESETS.get((args.preset or "").strip().lower(), {})
+            pid = (args.id or preset.get("id") or "").strip()
+            dialect = (args.dialect or preset.get("dialect") or "openai-compatible").strip()
+            base_url = (args.base_url or preset.get("base_url") or "").strip()
+            if not pid or not base_url:
+                sys.stderr.write("error: --preset or both --id and --base-url are required\n")
+                return 2
+            models = [
+                BYOMModelConfig(id=m.strip(), name=m.strip(), alias=m.strip(), reasoning=bool(args.reasoning))
+                for m in (args.model or [])
+                if m.strip()
+            ]
+            prov = BYOMProviderConfig(
+                id=pid,
+                name=preset.get("name") or pid,
+                dialect=dialect,
+                base_url=base_url,
+                api_key_env=(args.api_key_env or "").strip(),
+                models=models,
+            )
+            cfg_b.providers = [p for p in cfg_b.providers if p.id != pid] + [prov]
+            save_byom_config(cfg_b, m_dir)
+            sync_res = apply_sync(cfg_b, mitm_dir=m_dir) if args.sync else None
+            if as_json:
+                sys.stdout.write(json.dumps({"ok": True, "config": cfg_b.to_dict(mask_secrets=True), "sync": sync_res}, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"Saved BYOM provider '{pid}' ({len(models)} model(s)) at {base_url}\n")
+            return 0
+
+        if bcmd == "probe":
+            prov = next((p for p in cfg_b.providers if p.id == args.provider), None)
+            if prov is None:
+                sys.stderr.write(f"error: provider '{args.provider}' not found\n")
+                return 1
+            mod = next((m for m in prov.models if m.id == args.model), None) or BYOMModelConfig(id=args.model)
+            res = probe_model(prov, mod)
+            if as_json:
+                sys.stdout.write(json.dumps({"ok": bool(res.get("ok")), "probe": res}, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"Probe {prov.id}/{mod.id}: {'OK' if res.get('ok') else 'FAIL'} ({res.get('elapsed_ms')}ms)\n")
+            return 0 if res.get("ok") else 1
+
+        if bcmd == "sync":
+            if args.unlock_orchestrator:
+                cfg_b.unlock_orchestrator = True
+                save_byom_config(cfg_b, m_dir)
+            res = apply_sync(cfg_b, mitm_dir=m_dir)
+            if as_json:
+                sys.stdout.write(json.dumps(res, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"Synced BYOM settings ({len(res['changed_files'])} file(s)). Restart Antigravity to apply.\n")
+            return 0
+
+        if bcmd == "unsync":
+            res = remove_sync(cfg_b, mitm_dir=m_dir)
+            if as_json:
+                sys.stdout.write(json.dumps(res, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"Removed FrostByte BYOM entries from {len(res['changed_files'])} file(s).\n")
+            return 0
 
     if args.subcommand == "versions":
         from . import plan_versions

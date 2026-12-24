@@ -4290,6 +4290,33 @@ class MitmPipeline:
                     if not cp_res.get("rewritten") and not fc_res.get("rewritten"):
                         keys_preview = list(data.keys())[:10] if isinstance(data, dict) else type(data).__name__
                         self._debug_req(method, host, path, f"NATIVE-CHECKPOINT no match keys={keys_preview}")
+
+                # FrostByte BYOM catalog & Orchestrator role injection (no binary patching).
+                if isinstance(data, dict):
+                    try:
+                        from frostbyte.byom.catalog import (
+                            inject_byom_models_into_catalog,
+                            inject_orchestrator_roles,
+                        )
+                        from frostbyte.byom.config import load_byom_config
+
+                        byom_cfg = load_byom_config(self._mitm_dir)
+                        if byom_cfg.has_active_models():
+                            ep_low = path.lower()
+                            byom_changed = False
+                            if "fetchavailablemodels" in ep_low:
+                                injected = inject_byom_models_into_catalog(data, byom_cfg)
+                                if injected > 0:
+                                    byom_changed = True
+                                    self._debug_req(method, host, path, f"BYOM-CATALOG injected={injected}")
+                            elif "listexperiments" in ep_low or "fetchconfig" in ep_low:
+                                if inject_orchestrator_roles(data, byom_cfg):
+                                    byom_changed = True
+                                    self._debug_req(method, host, path, "BYOM-ORCHESTRATOR roles injected")
+                            if byom_changed:
+                                outcome.rewritten_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    except Exception as exc:
+                        self._debug_req(method, host, path, f"BYOM-CATALOG err={exc}")
             return outcome
 
         req_meta = meta.get("frostbyte_req")

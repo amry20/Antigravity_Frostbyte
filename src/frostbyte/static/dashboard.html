@@ -1749,6 +1749,7 @@
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="prompt" onclick="setTab('prompt', this)">Prompt Inspector</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="composer" onclick="setTab('composer', this)">Composer</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="office3d" onclick="setTab('office3d', this)">3D Office</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="byom" onclick="setTab('byom', this)">BYOM Studio</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="config" onclick="setTab('config', this)">Config</button>
     </nav>
   </div>
@@ -2321,6 +2322,104 @@
     </article>
   </section>
 
+  <!-- BYOM Studio Tab Section -->
+  <section id="sec-byom" class="grid-12 is-hidden" aria-label="BYOM Provider Gateway Studio">
+    <article class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 class="panel-title">BYOM Studio — Bring Your Own Model</h2>
+          <p class="panel-sub">Connect Ollama, LM Studio, OpenRouter, DeepSeek, Groq, OpenAI, or Anthropic directly into Antigravity's Model Picker</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span id="byom-gw-badge" class="status-pill">Gateway: ...</span>
+          <button type="button" class="btn" onclick="byomDetectLocal()">Detect Local (Ollama/LM Studio)</button>
+          <button type="button" class="btn" onclick="byomSync(true)">Sync IDE &amp; CLI</button>
+          <button type="button" class="btn" onclick="byomSync(false)">Unsync</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:6px 0">
+        <label style="display:flex;gap:6px;align-items:center;cursor:pointer">
+          <input type="checkbox" id="byom-enabled" onchange="byomSaveSettings()"> Enable BYOM Gateway &amp; Picker Injection
+        </label>
+        <label style="display:flex;gap:6px;align-items:center;cursor:pointer">
+          <input type="checkbox" id="byom-unlock-orch" onchange="byomSaveSettings()"> Unlock Orchestrator &amp; /swarm (free tiers)
+        </label>
+        <label style="display:flex;gap:6px;align-items:center;cursor:pointer">
+          <input type="checkbox" id="byom-cache-ctrl" onchange="byomSaveSettings()"> Anthropic 4x Prompt Cache Breakpoints
+        </label>
+        <span id="byom-status-msg" style="color:var(--muted,#94a3b8);font-size:12px"></span>
+      </div>
+      <div id="byom-local-results" style="margin-top:8px;font-size:12px"></div>
+    </article>
+
+    <article class="panel span-5">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h3 class="panel-title">Connect Provider</h3>
+          <p class="panel-sub">Pick a preset or enter any OpenAI/Anthropic-compatible endpoint</p>
+        </div>
+      </div>
+      <div style="display:grid;gap:10px;font-size:13px">
+        <label>Preset
+          <select id="byom-preset" onchange="byomApplyPreset()" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+            <option value="ollama">Ollama (Local)</option>
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="groq">Groq</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+        </label>
+        <label>Provider ID
+          <input id="byom-pid" type="text" value="ollama" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label>Dialect
+          <select id="byom-dialect" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+            <option value="openai-compatible">openai-compatible</option>
+            <option value="anthropic-messages">anthropic-messages</option>
+          </select>
+        </label>
+        <label>Base URL
+          <input id="byom-url" type="text" value="http://127.0.0.1:11434/v1" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label>API Key (optional for local; or use Env Var below)
+          <input id="byom-key" type="password" placeholder="sk-..." style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label>API Key Env Var (e.g. OPENROUTER_API_KEY)
+          <input id="byom-key-env" type="text" placeholder="OPENROUTER_API_KEY" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label>Model IDs (comma-separated, e.g. qwen3:32b, llama3.3)
+          <input id="byom-models" type="text" placeholder="qwen3:32b" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label style="display:flex;gap:6px;align-items:center;cursor:pointer">
+          <input type="checkbox" id="byom-reasoning"> Enable Reasoning / Thinking Effort Variants
+        </label>
+        <button type="button" class="btn" onclick="byomSaveProvider()">Save Provider &amp; Models</button>
+      </div>
+    </article>
+
+    <article class="panel span-7">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h3 class="panel-title">Configured Providers &amp; Models</h3>
+          <p class="panel-sub">Enabled non-hidden models appear in Antigravity's Model Picker as <code>byom/...</code></p>
+        </div>
+      </div>
+      <div id="byom-providers-list" style="display:grid;gap:10px;font-size:13px">Loading...</div>
+      <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border,#334155);display:grid;gap:8px;font-size:13px">
+        <strong>Routing &amp; Fallback</strong>
+        <label>Fallback Order (comma-separated <code>provider/model</code>)
+          <input id="byom-fallback" type="text" placeholder="ollama/qwen3:32b, openrouter/anthropic/claude-sonnet-4.5" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <label>Background Guard Model (for utility/title calls)
+          <input id="byom-bg-model" type="text" placeholder="ollama/qwen3:8b" style="width:100%;padding:6px;margin-top:4px;background:var(--bg-elev,#111827);color:inherit;border:1px solid var(--border,#334155);border-radius:6px">
+        </label>
+        <button type="button" class="btn" style="justify-self:start" onclick="byomSaveSettings()">Save Routing</button>
+      </div>
+    </article>
+  </section>
+
   <!-- Config Tab Section -->
   <section id="sec-config" class="grid-12 is-hidden" aria-label="Runtime configuration">
     <article class="panel span-6">
@@ -2865,6 +2964,7 @@ function setTab(tab, el) {
   const secOffice3d = document.getElementById('sec-office3d');
   const secPrompt = document.getElementById('sec-prompt');
   const secComposer = document.getElementById('sec-composer');
+  const secByom = document.getElementById('sec-byom');
   const pCliRec = document.getElementById('panel-cli-recent');
   const pCliTop = document.getElementById('panel-cli-top');
   const pMitmRec = document.getElementById('panel-mitm-recent');
@@ -2878,6 +2978,7 @@ function setTab(tab, el) {
   if (secOffice3d) secOffice3d.classList.add('is-hidden');
   if (secPrompt) secPrompt.classList.add('is-hidden');
   if (secComposer) secComposer.classList.add('is-hidden');
+  if (secByom) secByom.classList.add('is-hidden');
 
   if (tab === 'overview') {
     ws.classList.remove('focused');
@@ -2927,6 +3028,14 @@ function setTab(tab, el) {
     if (secOffice3d) secOffice3d.classList.remove('is-hidden');
     _unlockOffice3dAudio(false);
     initOffice3d().then(() => refreshOffice3d());
+  } else if (tab === 'byom') {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    if (secQuota) secQuota.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => p.classList.add('is-hidden'));
+    if (secByom) secByom.classList.remove('is-hidden');
+    loadByomState();
   } else if (tab === 'config') {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
@@ -6729,6 +6838,195 @@ async function refreshOffice3d() {
     const data = await res.json();
     if (res.ok && data.ok) _applyOffice3dState(data);
   } catch (_) {}
+}
+
+let _byomPresets = {};
+async function loadByomState() {
+  const msg = document.getElementById('byom-status-msg');
+  try {
+    const res = await fetch('/api/byom/state', { cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) return;
+    _byomPresets = data.presets || {};
+    const cfg = data.config || {};
+    const badge = document.getElementById('byom-gw-badge');
+    if (badge) {
+      badge.textContent = (data.gateway_running ? 'Gateway: Running ' : 'Gateway: Stopped ') + (data.gateway_url || '');
+    }
+    const elEn = document.getElementById('byom-enabled');
+    const elOrch = document.getElementById('byom-unlock-orch');
+    const elCache = document.getElementById('byom-cache-ctrl');
+    const elFb = document.getElementById('byom-fallback');
+    const elBg = document.getElementById('byom-bg-model');
+    if (elEn) elEn.checked = !!cfg.enabled;
+    if (elOrch) elOrch.checked = !!cfg.unlock_orchestrator;
+    if (elCache) elCache.checked = !!(cfg.routing && cfg.routing.prompt_cache_control !== false);
+    if (elFb) elFb.value = ((cfg.routing && cfg.routing.fallback_order) || []).join(', ');
+    if (elBg) elBg.value = (cfg.routing && cfg.routing.background_model) || '';
+    renderByomProviders(cfg.providers || []);
+    if (msg && data.sync_status) {
+      const ideSync = data.sync_status.ide && data.sync_status.ide.in_sync ? 'IDE synced' : 'IDE not synced';
+      const cliSync = data.sync_status.cli ? ('CLI models: ' + (data.sync_status.cli.synced_models || 0)) : '';
+      msg.textContent = ideSync + (cliSync ? ' · ' + cliSync : '');
+    }
+  } catch (e) {
+    if (msg) msg.textContent = 'Error loading BYOM state: ' + e;
+  }
+}
+
+function byomApplyPreset() {
+  const sel = document.getElementById('byom-preset');
+  const p = sel && _byomPresets[sel.value];
+  if (!p) return;
+  document.getElementById('byom-pid').value = p.id || sel.value;
+  document.getElementById('byom-dialect').value = p.dialect || 'openai-compatible';
+  document.getElementById('byom-url').value = p.base_url || '';
+}
+
+function renderByomProviders(providers) {
+  const host = document.getElementById('byom-providers-list');
+  if (!host) return;
+  if (!providers.length) {
+    host.innerHTML = '<div style="color:var(--muted,#94a3b8)">No BYOM providers configured yet. Click <b>Detect Local</b> or add a provider on the left.</div>';
+    return;
+  }
+  host.innerHTML = providers.map(p => {
+    const modelsHtml = (p.models || []).map(m => `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border,#334155);border-radius:6px;margin-top:6px">
+        <div>
+          <strong>${escapeHtml(m.name || m.id)}</strong>
+          <span style="color:var(--muted,#94a3b8);font-size:11px"> (byom/${escapeHtml(m.alias || m.id)})</span>
+          <span id="probe-${escapeHtml(p.id)}-${escapeHtml(m.id)}" style="margin-left:8px;font-size:11px"></span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;font-size:12px">
+          <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}',{enabled:this.checked})"> On</label>
+          <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}',{hidden:this.checked})"> Hidden</label>
+          <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomProbeModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}')">Probe</button>
+        </div>
+      </div>`).join('');
+    return `
+      <div style="padding:10px;border:1px solid var(--border,#334155);border-radius:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div><strong>${escapeHtml(p.name || p.id)}</strong> <code style="font-size:11px">${escapeHtml(p.dialect)}</code> · <span style="color:var(--muted,#94a3b8);font-size:11px">${escapeHtml(p.base_url)}</span></div>
+          <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomDeleteProvider('${escapeHtml(p.id)}')">Delete</button>
+        </div>
+        ${modelsHtml}
+      </div>`;
+  }).join('');
+}
+
+async function byomSaveProvider() {
+  const pid = document.getElementById('byom-pid').value.trim();
+  const dialect = document.getElementById('byom-dialect').value;
+  const base_url = document.getElementById('byom-url').value.trim();
+  const api_key = document.getElementById('byom-key').value.trim();
+  const api_key_env = document.getElementById('byom-key-env').value.trim();
+  const reasoning = document.getElementById('byom-reasoning').checked;
+  const rawModels = document.getElementById('byom-models').value.split(',').map(s => s.trim()).filter(Boolean);
+  const msg = document.getElementById('byom-status-msg');
+  if (!pid || !base_url || !rawModels.length) {
+    if (msg) msg.textContent = 'Provider ID, Base URL, and at least one Model ID are required.';
+    return;
+  }
+  const models = rawModels.map(id => ({ id, name: id, alias: id, enabled: true, reasoning }));
+  const res = await fetch('/api/byom/provider', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: pid, name: pid, dialect, base_url, api_key, api_key_env, enabled: true, models })
+  });
+  const data = await res.json();
+  if (!data.ok && msg) { msg.textContent = 'Save failed: ' + (data.error || 'error'); return; }
+  if (msg) msg.textContent = 'Provider saved. Restart Antigravity or click Sync IDE & CLI.';
+  loadByomState();
+}
+
+async function byomDeleteProvider(id) {
+  await fetch('/api/byom/provider/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id })
+  });
+  loadByomState();
+}
+
+async function byomToggleModel(provider_id, model_id, patch) {
+  await fetch('/api/byom/model/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_id, model_id, ...patch })
+  });
+  loadByomState();
+}
+
+async function byomProbeModel(provider_id, model_id) {
+  const el = document.getElementById('probe-' + provider_id + '-' + model_id);
+  if (el) el.textContent = 'probing...';
+  const res = await fetch('/api/byom/probe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_id, model_id })
+  });
+  const data = await res.json();
+  if (el && data.probe) {
+    el.textContent = data.probe.ok ? ('OK ' + data.probe.elapsed_ms + 'ms') : ('FAIL: ' + (data.probe.error || data.probe.status));
+  }
+}
+
+async function byomSaveSettings() {
+  const enabled = document.getElementById('byom-enabled').checked;
+  const unlock_orchestrator = document.getElementById('byom-unlock-orch').checked;
+  const prompt_cache_control = document.getElementById('byom-cache-ctrl').checked;
+  const fallback_order = document.getElementById('byom-fallback').value.split(',').map(s => s.trim()).filter(Boolean);
+  const background_model = document.getElementById('byom-bg-model').value.trim();
+  const res = await fetch('/api/byom/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled, unlock_orchestrator, routing: { prompt_cache_control, fallback_order, background_model } })
+  });
+  const data = await res.json();
+  const msg = document.getElementById('byom-status-msg');
+  if (msg) msg.textContent = data.ok ? 'BYOM settings saved.' : ('Error: ' + (data.error || 'failed'));
+}
+
+async function byomDetectLocal() {
+  const box = document.getElementById('byom-local-results');
+  if (box) box.textContent = 'Scanning local Ollama (11434) & LM Studio (1234)...';
+  const res = await fetch('/api/byom/detect-local', { cache: 'no-store' });
+  const data = await res.json();
+  const list = (data && data.runtimes) || [];
+  if (!list.length) {
+    if (box) box.textContent = 'No local Ollama or LM Studio detected on 127.0.0.1.';
+    return;
+  }
+  if (box) {
+    box.innerHTML = list.map(rt => {
+      const mList = (rt.models || []).join(', ');
+      return `<div style="margin-top:4px">Detected <b>${escapeHtml(rt.name)}</b> (${(rt.models || []).length} models): <code>${escapeHtml(mList || '(none)')}</code> ` +
+        `<button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomImportLocal('${escapeHtml(rt.id)}','${escapeHtml(rt.base_url)}',${escapeHtml(JSON.stringify(rt.models || []))})">Import</button></div>`;
+    }).join('');
+  }
+}
+
+async function byomImportLocal(id, base_url, models) {
+  const payloadModels = (models || []).map(m => ({ id: m, name: m, alias: m, enabled: true, reasoning: false }));
+  await fetch('/api/byom/provider', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, name: id, dialect: 'openai-compatible', base_url, enabled: true, models: payloadModels })
+  });
+  loadByomState();
+}
+
+async function byomSync(apply) {
+  const msg = document.getElementById('byom-status-msg');
+  const res = await fetch(apply ? '/api/byom/sync' : '/api/byom/unsync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  const data = await res.json();
+  if (msg) msg.textContent = data.ok ? ((apply ? 'Synced: ' : 'Unsynced: ') + (data.changed_files || []).length + ' file(s). Restart Antigravity to apply.') : ('Error: ' + (data.error || 'failed'));
+  loadByomState();
 }
 </script>
 </body>
