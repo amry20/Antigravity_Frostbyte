@@ -2389,11 +2389,30 @@ def _process_codex_pre_tool_use(
     if event_name and event_name != "PreToolUse":
         return {}
     raw_tool_name = str(payload.get("tool_name") or "").strip()
-    tool_input = payload.get("tool_input")
-    if not raw_tool_name or not isinstance(tool_input, dict):
+    if not raw_tool_name:
         return {}
+    from .codex_strip import MCP_TOOL_DENIED, codex_tool_rule
+    from .generation_shaper import load_shaping_config
+    from .state_store import append_jsonl
 
+    mitm_dir = config.data_dir / "mitm"
+    disabled = set(load_shaping_config(mitm_dir)["disabled_prompt_components"])
+    if codex_tool_rule(raw_tool_name, disabled):
+        append_jsonl(mitm_dir / "strip_audit.jsonl", {"event": MCP_TOOL_DENIED, "surface": "codex_hook"})
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": MCP_TOOL_DENIED,
+            }
+        }
+
+    tool_input = payload.get("tool_input")
+    if config.bypass or not isinstance(tool_input, dict):
+        return {}
     is_shell = raw_tool_name.lower() in _CODEX_SHELL_TOOL_NAMES
+    if not (is_shell or raw_tool_name == "apply_patch" or raw_tool_name.startswith("mcp__frostbyte__")):
+        return {}
     cmd_key = "command" if "command" in tool_input else ("cmd" if "cmd" in tool_input else "command")
     if is_shell:
         cmd_val = str(tool_input.get(cmd_key) or "")
@@ -2448,8 +2467,6 @@ def process_hook_payload(
     """Evaluate a PreToolUse JSON payload and return a compliant hook decision."""
     cfg = config or Config.from_env()
     if _is_codex_hook_payload(payload):
-        if cfg.bypass:
-            return {}
         return _process_codex_pre_tool_use(payload, config=cfg, runner_prefix=runner_prefix)
     if cfg.bypass:
         return {"decision": "allow"}

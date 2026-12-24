@@ -366,7 +366,7 @@ def test_codex_installer_preserves_existing_config_and_validates(tmp_path: Path)
     assert groups[1] == {"matcher": "Bash", "hooks": [user_hook]}
     matcher = groups[2]["matcher"]
     assert all(re.fullmatch(matcher, name) for name in ("Bash", "apply_patch", "mcp__frostbyte__fb_map"))
-    assert not re.fullmatch(matcher, "mcp__other__fb_map")
+    assert re.fullmatch(matcher, "mcp__other__fb_map")
     assert len(hooks_data["hooks"]["SessionStart"]) == 1
 
 

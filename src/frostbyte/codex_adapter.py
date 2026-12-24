@@ -40,7 +40,7 @@ def detect_codex_protocol(host: str, path: str, body: dict[str, Any]) -> str | N
             return "chat_completions"
         return None
     if "/responses" in clean_path or isinstance(body.get("input"), list) or isinstance(body.get("input"), str):
-        if "input" in body or "instructions" in body:
+        if any(key in body for key in ("input", "instructions", "tools", "previous_response_id")):
             return "responses"
     return None
 
@@ -135,10 +135,12 @@ def _extract_tool_decls(raw_tools: Any, *, namespace: str = "") -> list[dict[str
             base_name = str(t.get("name") or "")
             desc = str(t.get("description") or "")
             params = copy.deepcopy(t.get("parameters") or t.get("format") or {})
+        elif ttype and ttype not in {"custom", "function"}:
+            base_name, desc, params = ttype, "", {}
         else:
             continue
-        if namespace and namespace != "functions" and not base_name.startswith(namespace):
-            sep = "__" if namespace.lower().startswith("mcp") else "."
+        sep = "__" if namespace.lower().startswith("mcp") else "."
+        if namespace and namespace != "functions" and not base_name.startswith(f"{namespace}{sep}"):
             full_name = f"{namespace}{sep}{base_name}"
         else:
             full_name = base_name
@@ -506,7 +508,7 @@ def parse_codex_request(body: dict[str, Any], protocol: str) -> tuple[dict[str, 
     for container in (src_obj, body):
         if not isinstance(container, dict):
             continue
-        for field in ("prompt_cache_key", "conversation_id", "thread_id", "session_id"):
+        for field in ("conversation_id", "thread_id", "session_id"):
             val = container.get(field)
             if isinstance(val, str) and val.strip():
                 thread_key = val.strip()
@@ -519,6 +521,10 @@ def parse_codex_request(body: dict[str, Any], protocol: str) -> tuple[dict[str, 
                 thread_key = conv["id"].strip()
         if thread_key:
             break
+
+    prompt_cache_key = src_obj.get("prompt_cache_key") or body.get("prompt_cache_key")
+    if not thread_key and isinstance(prompt_cache_key, str):
+        thread_key = prompt_cache_key.strip()
 
     is_prewarm = bool(protocol == "responses" and src_obj.get("generate") is False and len(contents) == 0)
     is_full_history = False

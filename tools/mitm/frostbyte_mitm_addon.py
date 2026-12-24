@@ -7,9 +7,10 @@ Point Antigravity at the proxy via HTTPS_PROXY / HTTP_PROXY env vars.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from mitmproxy import http
+from mitmproxy import ctx, http
 
 from frostbyte.mitm_pipeline import MitmPipeline
 from frostbyte.state_store import resolve_mitm_dir as _data_dir
@@ -156,6 +157,12 @@ class FrostByteMitmAddon:
             flow_metadata=flow.metadata,
             headers=dict(flow.request.headers),
         )
+        block = flow.metadata.pop("frostbyte_ws_strip_block", None)
+        if block:
+            msg.drop()
+            error = {"type": "error", "code": block, "message": "FrostByte requires verified Codex Strip enforcement."}
+            ctx.master.commands.call("inject.websocket", flow, True, json.dumps(error).encode(), True)
+            return
         if rewritten is not None:
             msg.content = rewritten.encode("utf-8") if isinstance(msg.content, (bytes, bytearray)) else rewritten
 

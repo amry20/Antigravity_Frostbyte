@@ -2,12 +2,36 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 import tests._path  # noqa: F401
-from frostbyte.symbol_reader import extract_symbol, format_outline
+from frostbyte.symbol_reader import extract_symbol, format_outline, get_or_build_index
+
+
+def test_powershell_outline_cache_tracks_content(tmp_path: Path) -> None:
+    source = tmp_path / "fixture.ps1"
+    index_dir = tmp_path / "index"
+    source.write_bytes(b"# function Get-Decoy {}\nfunction Get-First {}\n")
+    original_stat = source.stat()
+    first = get_or_build_index(source, index_dir=index_dir)
+    assert [symbol.name for symbol in first.symbols] == ["Get-First"]
+
+    os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns + 2_000_000_000))
+    touched = get_or_build_index(source, index_dir=index_dir)
+    assert touched.cache_hit
+    assert touched.sha256 == first.sha256
+
+    source.write_bytes(b"# function Get-Decoy {}\nfunction Get-Other {}\n")
+    os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    assert source.stat().st_size == original_stat.st_size
+    assert source.stat().st_mtime_ns == original_stat.st_mtime_ns
+    edited = get_or_build_index(source, index_dir=index_dir)
+    assert not edited.cache_hit
+    assert edited.sha256 != first.sha256
+    assert [symbol.name for symbol in edited.symbols] == ["Get-Other"]
 
 
 class TestSymbolReader(unittest.TestCase):

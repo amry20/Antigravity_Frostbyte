@@ -532,6 +532,7 @@ def default_shaping_config() -> dict[str, Any]:
             lambda v: 0 if v == 0 else max(40, v)
         )(max(0, int(os.environ.get("FROSTBYTE_MITM_AMBIENT_SKILL_DESC_MAX_CHARS", "160")))),
         "disabled_prompt_components": _normalize_disabled_components(env_disabled),
+        "codex_strict_strip": False,
         "minify_tool_schemas": os.environ.get("FROSTBYTE_MITM_MINIFY_TOOL_SCHEMAS", "1").strip().lower()
         in {"1", "true", "yes", "on"},
         "compact_manifests": os.environ.get("FROSTBYTE_MITM_COMPACT_MANIFESTS", "1").strip().lower()
@@ -725,6 +726,8 @@ def _merge_shaping_overrides(base: dict[str, Any], raw: dict[str, Any]) -> dict[
         cfg["native_checkpoint_strip_snapshots"] = raw["native_checkpoint_strip_snapshots"]
     if "disabled_prompt_components" in raw and isinstance(raw.get("disabled_prompt_components"), list):
         cfg["disabled_prompt_components"] = _normalize_disabled_components(raw["disabled_prompt_components"])
+    if isinstance(raw.get("codex_strict_strip"), bool):
+        cfg["codex_strict_strip"] = raw["codex_strict_strip"]
     if isinstance(raw.get("minify_tool_schemas"), bool):
         cfg["minify_tool_schemas"] = raw["minify_tool_schemas"]
     if isinstance(raw.get("compact_manifests"), bool):

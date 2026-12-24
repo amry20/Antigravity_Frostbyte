@@ -505,7 +505,7 @@ def _merge_codex_hooks_json(
 
     pre_list = user_groups("PreToolUse")
     pre_list.append({
-        "matcher": "^(Bash|exec_command|shell_command|shell|apply_patch|mcp__frostbyte__.*)$",
+        "matcher": ".*",
         "hooks": [
             {
                 "type": "command",

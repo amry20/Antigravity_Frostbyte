@@ -496,7 +496,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_crep.add_argument(
         "--mitm-dir",
         default=None,
-        help="Override MITM persistence directory (default: %LOCALAPPDATA%\\frostbyte\\mitm)",
+        help="Override MITM persistence directory (default: %%LOCALAPPDATA%%\\frostbyte\\mitm)",
     )
     p_crep.add_argument(
         "--data-dir",

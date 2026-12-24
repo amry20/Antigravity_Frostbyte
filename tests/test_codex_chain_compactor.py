@@ -7,6 +7,8 @@ import json
 import uuid
 from pathlib import Path
 
+import pytest
+
 from frostbyte.codex_chain_compactor import (
     CHAIN_COMPACT_MARKER,
     CodexChainManager,
@@ -200,7 +202,8 @@ def test_codex_chain_manager_prewarm_and_reset_deterministic_and_llm(tmp_path: P
     assert any(it.get("type") == "function_call_output" and it.get("call_id") == "c2" for it in delta_body["input"])
 
 
-def test_mitm_pipeline_ws_codex_chain_reset_and_rollback(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("rejection", [None, "http", "websocket"])
+def test_mitm_pipeline_ws_codex_chain_reset_and_rollback(tmp_path: Path, monkeypatch, rejection) -> None:
     monkeypatch.setenv("FROSTBYTE_CODEX_CHAIN_RESET", "1")
     monkeypatch.setenv("FROSTBYTE_CODEX_CHAIN_RESET_TOKENS", "40000")
     monkeypatch.setenv("FROSTBYTE_CODEX_CHAIN_RESET_KEEP_RECENT", "1")
@@ -287,6 +290,30 @@ def test_mitm_pipeline_ws_codex_chain_reset_and_rollback(tmp_path: Path, monkeyp
         assert any(it.get("call_id") == "call_2" and it.get("type") == "function_call" for it in out_obj["input"])
         assert any(it.get("call_id") == "call_2" and it.get("type") == "function_call_output" for it in out_obj["input"])
 
+        if rejection is not None:
+            failure = {"type": "response.failed", "response": {"error": {"code": "invalid_request_error"}}}
+            if rejection == "http":
+                pipe.process_response(
+                    host="chatgpt.com",
+                    path="/backend-api/codex/responses",
+                    status_code=400,
+                    raw_text=json.dumps(failure),
+                    metadata={"frostbyte_req": flow_meta["frostbyte_ws_req"]},
+                )
+            else:
+                await pipe.process_websocket_message(
+                    host="chatgpt.com",
+                    path="/backend-api/codex/responses",
+                    message_text=json.dumps(failure),
+                    from_client=False,
+                    flow_metadata=flow_meta,
+                )
+                assert "frostbyte_ws_req" not in flow_meta
+            assert pipe._codex_chain_reset_disabled_reason
+            assert pipe.codex_chain_manager.stats_snapshot()["max_epoch"] == 0
+            assert MitmPipeline(mitm_dir).codex_chain_manager.stats_snapshot()["max_epoch"] == 0
+            return
+
         # Simulate Turn 2 succeeding with compact prompt_tokens
         resp2 = {
             "type": "response.completed",
@@ -329,17 +356,14 @@ def test_mitm_pipeline_ws_codex_chain_reset_and_rollback(tmp_path: Path, monkeyp
     asyncio.run(_run())
     assert pipe.stats["codex_chain_resets"] == 1
     assert pipe.stats["compactions"] == 1
+    if rejection is not None:
+        return
 
     dash = collect_metrics(Config(data_dir=tmp_path), mitm_dir=mitm_dir)
     assert dash["mitm"]["codex_chain_resets"] == 1
     assert dash["mitm"]["compactions"] == 1
     assert dash["mitm"]["codex_chains"]["total_resets"] == 1
     assert dash["mitm"]["codex_chains"]["max_epoch"] == 1
-
-    # Verify HTTP 400 / response.failed auto-disable & epoch rollback safety
-    pipe.codex_chain_manager.rollback_failed_reset(f"codex:{cache_key}")
-    assert pipe.codex_chain_manager.stats_snapshot()["max_epoch"] == 0
-
 
 def test_codex_delta_turn_with_small_developer_tag_is_incremental_and_preserves_transcript(tmp_path):
     """Mid-conversation delta turns with small developer tags must stay incremental and accumulate transcript."""

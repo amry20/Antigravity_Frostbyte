@@ -10,6 +10,9 @@ from typing import Any
 
 from frostbyte import __version__
 from frostbyte.config import Config
+from frostbyte.codex_strip import MCP_TOOL_DENIED, mcp_tool_rule
+from frostbyte.generation_shaper import load_shaping_config
+from frostbyte.state_store import append_jsonl
 from frostbyte.composite_tools import (
     SAFE_INLINE_OUTLINE_MAX_BYTES,
     _is_outline_only_requests,
@@ -466,14 +469,27 @@ def handle_mcp_request(
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-    if method == "tools/list":
+    if method in {"tools/list", "tools/call"}:
+        mitm_dir = cfg.data_dir / "mitm"
+        disabled = set(load_shaping_config(mitm_dir)["disabled_prompt_components"])
         raw_excl = os.environ.get("FROSTBYTE_MCP_EXCLUDE_TOOLS", "")
         excluded = {t.strip() for t in raw_excl.split(",") if t.strip()}
-        tools = [t for t in _TOOLS if t["name"] not in excluded] if excluded else _TOOLS
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+        if method == "tools/list":
+            tools = [
+                t for t in _TOOLS
+                if t["name"] not in excluded and not mcp_tool_rule(t["name"], "frostbyte", disabled)
+            ]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
     if method == "tools/call":
         name = params.get("name", "")
+        if isinstance(name, str):
+            name = name.removeprefix("mcp__frostbyte__")
+            if name in _TOOL_BY_NAME and (name in excluded or mcp_tool_rule(name, "frostbyte", disabled)):
+                reason = "mcp_tool_excluded" if name in excluded else MCP_TOOL_DENIED
+                append_jsonl(mitm_dir / "strip_audit.jsonl", {"event": reason, "surface": "frostbyte_mcp"})
+                result = _tool_text(reason)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {**result, "isError": True}}
         raw_args = params.get("arguments")
         if raw_args is not None and not isinstance(raw_args, dict):
             return {

@@ -2688,6 +2688,7 @@
           <button id="btn-prompt-revert" type="button" class="btn is-hidden" onclick="revertPromptDraft()">Revert</button>
           <button id="btn-prompt-disable-all" type="button" class="btn" onclick="disableVisiblePromptComponents()" title="Stage disabling all visible components">Disable All</button>
           <button id="btn-prompt-enable-vis" type="button" class="btn is-hidden" onclick="enableVisiblePromptComponents()" title="Stage re-enabling visible components">Enable Filtered</button>
+          <button id="btn-prompt-codex-strict" type="button" class="btn" aria-pressed="false" onclick="toggleCodexStrictStrip()">Strict Codex Strip: OFF</button>
           <button id="btn-prompt-reset" type="button" class="btn" onclick="resetPromptDisabled()" title="Re-enable all stripped components">Enable All</button>
           <button id="btn-prompt-apply" type="button" class="btn" onclick="applyPromptDisabled()" disabled>Apply Strip Rules</button>
         </div>
@@ -2713,7 +2714,8 @@
         </div>
 
         <div class="cfg-callout">
-          Inspects persistent built-in tools, MCP tools/servers, skills, rules, and system blocks captured by MITM. Toggling <strong>STRIP</strong> removes those components before upstream forwarding to reduce token overhead and freeze shifting prefixes. Changing strip rules re-seeds the server prompt cache on the very next turn, then keeps subsequent turns cached.
+          Codex Strip applies current rules to editable payloads, FrostByte MCP calls, and tool events delivered to the installed FrostByte hook. Host tools without a hook, upstream-retained context, and traffic outside this proxy are outside these controls.
+          <div id="prompt-codex-strip-status" role="status"></div>
         </div>
 
         <div class="toolbar" style="justify-content:space-between;">
@@ -3730,6 +3732,17 @@ function revertPromptDraft() {
   if (latestData) renderPromptInspector(latestData);
 }
 
+async function toggleCodexStrictStrip() {
+  const btn = document.getElementById('btn-prompt-codex-strict');
+  btn.disabled = true;
+  try {
+    const enabled = btn.getAttribute('aria-pressed') !== 'true';
+    await saveShapingPatch({ codex_strict_strip: enabled }, 'Strict Codex Strip updated');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function applyPromptDisabled() {
   if (promptSaveBusy) return;
   promptSaveBusy = true;
@@ -4181,6 +4194,15 @@ function renderPromptInspector(d) {
   });
   const cat = pProv === 'codex' ? (mitm.codex_prompt_catalog || {}) : (mitm.prompt_catalog || {});
   const savedList = Array.isArray(sc.disabled_prompt_components) ? sc.disabled_prompt_components : [];
+  const strict = sc.codex_strict_strip === true;
+  const strictBtn = document.getElementById('btn-prompt-codex-strict');
+  strictBtn.setAttribute('aria-pressed', String(strict));
+  strictBtn.textContent = 'Strict Codex Strip: ' + (strict ? 'ON' : 'OFF');
+  document.getElementById('prompt-codex-strip-status').textContent = strict
+    ? (savedList.length
+      ? 'Managed Codex requests are blocked while Strip rules are active because the proxy cannot verify full host enforcement.'
+      : 'Strict mode is armed. Managed Codex requests are allowed while the Strip list is empty.')
+    : 'Managed Codex requests continue with payload and local execution coverage.';
   promptSavedDisabled = new Set(savedList);
   if (!promptDraftDirty) {
     promptDraftDisabled = new Set(promptSavedDisabled);

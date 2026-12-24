@@ -92,6 +92,7 @@ from frostbyte.codex_adapter import (
     serialize_codex_request,
 )
 from frostbyte.codex_chain_compactor import CodexChainManager
+from frostbyte.codex_strip import STRICT_BLOCK, strip_codex_payload
 from frostbyte.quota_tracker import (
     extract_codex_quota,
     load_codex_quota_state,
@@ -2407,6 +2408,21 @@ class MitmPipeline:
             return outcome
         if not any(hint in path_lower for hint in CONTENT_PATH_HINTS):
             return outcome
+        codex_rules: set[str] = set()
+        if host in CODEX_TARGET_HOSTS:
+            strip_cfg = load_shaping_config(self._mitm_dir, defaults=self._shaping_defaults)
+            codex_rules = set(strip_cfg["disabled_prompt_components"])
+            if codex_rules and strip_cfg["codex_strict_strip"]:
+                self._append_jsonl(self._mitm_dir / "strip_audit.jsonl", {
+                    "event": STRICT_BLOCK, "surface": "websocket" if method == "WS" else "http",
+                })
+                outcome.short_circuit_response = {
+                    "status": 403,
+                    "headers": {"content-type": "application/json"},
+                    "body": json.dumps({"error": {"code": STRICT_BLOCK, "message":
+                        "FrostByte cannot verify enforcement across Codex host tools and retained context."}}).encode(),
+                }
+                return outcome
         ctype = _header_get(req_headers, "content-type")
         raw_len = raw_bytes_len if raw_bytes_len is not None else len(raw_text.encode("utf-8", errors="replace"))
         self._debug_req(method, host, path, f"matched host+path ctype={ctype!r} len={raw_len}")
@@ -2441,6 +2457,8 @@ class MitmPipeline:
             f"contents={type(contents).__name__} n={len(contents) if isinstance(contents, list) else '-'} bytes={req_bytes}",
         )
         if not isinstance(contents, list) or not contents:
+            if codex_meta is not None and codex_rules and strip_codex_payload(body, codex_rules):
+                outcome.rewritten_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
             return outcome
 
         self._refresh_shaping_config()
@@ -2695,7 +2713,7 @@ class MitmPipeline:
                 strip_res = strip_prompt_components(
                     wrapper,
                     contents,
-                    disabled_ids=eff_disabled,
+                    disabled_ids=eff_disabled if codex_meta is None else (),
                     minify_tool_schemas=eff_minify,
                     tool_desc_max_chars=eff_td_max,
                     compact_manifests=eff_compact_manifests,
@@ -2818,72 +2836,38 @@ class MitmPipeline:
             if session_key is not None
             else (model_name, context_config_hash, ctx_msg0_tag)
         )
-        if not is_helper and not is_checkpoint and raw_catalog is not None:
+        if codex_meta is None and not is_helper and not is_checkpoint and raw_catalog is not None:
             eff_catalog = (
                 inspect_prompt_components(wrapper, contents)
                 if (strip_res["stripped"] or reloc_res["relocated"] or system_pinned_restored)
                 else raw_catalog
             )
-            if codex_meta is not None:
-                skip_codex_catalog = (
-                    (is_prewarm_req and bool(self.codex_prompt_catalog._prev_hashes))
-                    or (codex_incremental and not raw_catalog.get("components"))
-                    or (not raw_catalog.get("components") and bool(self.codex_prompt_catalog._prev_hashes))
-                )
-                if not skip_codex_catalog:
-                    prev_codex_snap = self._session_codex_ctx_snap.get(ctx_snap_key)
-                    next_codex_snap, diff_event = compute_context_diff(
-                        prev_codex_snap,
-                        wrapper,
-                        eff_catalog,
-                        eff_sys_hash=context_parts["sys_hash"],
-                        eff_tools_hash=context_parts["tools_hash"],
-                        model=model_name,
-                    )
-                    self._session_codex_ctx_snap[ctx_snap_key] = next_codex_snap
-                    self._session_codex_ctx_snap.move_to_end(ctx_snap_key)
-                    while len(self._session_codex_ctx_snap) > 64:
-                        self._session_codex_ctx_snap.popitem(last=False)
-                    if diff_event:
-                        self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
-                    self.codex_prompt_catalog.observe(
-                        raw_catalog,
-                        model=model_name,
-                        raw_sys_hash=raw_parts["sys_hash"],
-                        raw_tools_hash=raw_parts["tools_hash"],
-                        eff_sys_hash=context_parts["sys_hash"],
-                        eff_tools_hash=context_parts["tools_hash"],
-                        chars_removed=int(strip_res["chars_removed"]),
-                        disabled_ids=self.disabled_prompt_components,
-                        cache_diff=diff_event,
-                    )
-            else:
-                prev_ctx_snap = self._session_ctx_snap.get(ctx_snap_key)
-                next_ctx_snap, diff_event = compute_context_diff(
-                    prev_ctx_snap,
-                    wrapper,
-                    eff_catalog,
-                    eff_sys_hash=context_parts["sys_hash"],
-                    eff_tools_hash=context_parts["tools_hash"],
-                    model=model_name,
-                )
-                self._session_ctx_snap[ctx_snap_key] = next_ctx_snap
-                self._session_ctx_snap.move_to_end(ctx_snap_key)
-                while len(self._session_ctx_snap) > 64:
-                    self._session_ctx_snap.popitem(last=False)
-                if diff_event:
-                    self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
-                self.prompt_catalog.observe(
-                    raw_catalog,
-                    model=model_name,
-                    raw_sys_hash=raw_parts["sys_hash"],
-                    raw_tools_hash=raw_parts["tools_hash"],
-                    eff_sys_hash=context_parts["sys_hash"],
-                    eff_tools_hash=context_parts["tools_hash"],
-                    chars_removed=int(strip_res["chars_removed"]),
-                    disabled_ids=self.disabled_prompt_components,
-                    cache_diff=diff_event,
-                )
+            prev_ctx_snap = self._session_ctx_snap.get(ctx_snap_key)
+            next_ctx_snap, diff_event = compute_context_diff(
+                prev_ctx_snap,
+                wrapper,
+                eff_catalog,
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                model=model_name,
+            )
+            self._session_ctx_snap[ctx_snap_key] = next_ctx_snap
+            self._session_ctx_snap.move_to_end(ctx_snap_key)
+            while len(self._session_ctx_snap) > 64:
+                self._session_ctx_snap.popitem(last=False)
+            if diff_event:
+                self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
+            self.prompt_catalog.observe(
+                raw_catalog,
+                model=model_name,
+                raw_sys_hash=raw_parts["sys_hash"],
+                raw_tools_hash=raw_parts["tools_hash"],
+                eff_sys_hash=context_parts["sys_hash"],
+                eff_tools_hash=context_parts["tools_hash"],
+                chars_removed=int(strip_res["chars_removed"]),
+                disabled_ids=self.disabled_prompt_components,
+                cache_diff=diff_event,
+            )
         cache_events = {
             "prefix_advanced": False,
             "prefix_fresh": False,
@@ -3987,6 +3971,53 @@ class MitmPipeline:
                 out_body = serialize_codex_request(wrapper, codex_meta) if codex_meta is not None else body
             outcome.rewritten_text = json.dumps(out_body, ensure_ascii=False, separators=(",", ":"))
 
+        if codex_meta is not None and codex_rules:
+            wire = json.loads(outcome.rewritten_text) if outcome.rewritten_text is not None else body
+            before_size = len(json.dumps(wire, ensure_ascii=False, separators=(",", ":")))
+            matched = strip_codex_payload(wire, codex_rules)
+            if matched:
+                outcome.rewritten_text = json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
+                strip_res["stripped_count_live"] = len(matched)
+                strip_res["chars_removed"] += max(0, before_size - len(outcome.rewritten_text))
+
+        if codex_meta is not None and raw_catalog is not None:
+            skip_codex_catalog = (
+                (is_prewarm_req and bool(self.codex_prompt_catalog._prev_hashes))
+                or (codex_incremental and not raw_catalog.get("components"))
+                or (not raw_catalog.get("components") and bool(self.codex_prompt_catalog._prev_hashes))
+            )
+            if not skip_codex_catalog:
+                effective_wire = json.loads(outcome.rewritten_text) if outcome.rewritten_text is not None else body
+                effective_wrapper, _ = parse_codex_request(effective_wire, codex_protocol)
+                eff_catalog = inspect_prompt_components(effective_wrapper, effective_wrapper["contents"])
+                effective_parts = hash_context_parts(effective_wrapper)
+                prev_codex_snap = self._session_codex_ctx_snap.get(ctx_snap_key)
+                next_codex_snap, diff_event = compute_context_diff(
+                    prev_codex_snap,
+                    effective_wrapper,
+                    eff_catalog,
+                    eff_sys_hash=effective_parts["sys_hash"],
+                    eff_tools_hash=effective_parts["tools_hash"],
+                    model=model_name,
+                )
+                self._session_codex_ctx_snap[ctx_snap_key] = next_codex_snap
+                self._session_codex_ctx_snap.move_to_end(ctx_snap_key)
+                while len(self._session_codex_ctx_snap) > 64:
+                    self._session_codex_ctx_snap.popitem(last=False)
+                if diff_event:
+                    self._debug_req(method, host, path, f"CACHE-DIFF {diff_event['summary']}")
+                self.codex_prompt_catalog.observe(
+                    raw_catalog,
+                    model=model_name,
+                    raw_sys_hash=raw_parts["sys_hash"],
+                    raw_tools_hash=raw_parts["tools_hash"],
+                    eff_sys_hash=effective_parts["sys_hash"],
+                    eff_tools_hash=effective_parts["tools_hash"],
+                    chars_removed=int(strip_res["chars_removed"]),
+                    disabled_ids=sorted(codex_rules),
+                    cache_diff=diff_event,
+                )
+
         msg_hashes: list[str] = []
         wire_msg_hashes: list[str] = []
         msg_thought_hashes: list[str] = []
@@ -4103,6 +4134,7 @@ class MitmPipeline:
             "codex_chain_summary_mode": str(codex_chain_res.get("summary_mode") or "") if codex_chain_res else "",
             "stripped_count": (
                 len(strip_res["stripped_ids"])
+                + int(strip_res.get("stripped_count_live", 0))
                 + int(strip_res.get("minified_tools", 0))
                 + int(strip_res.get("compacted_manifests", 0))
             ),
@@ -4946,6 +4978,9 @@ class MitmPipeline:
                 raw_text=message_text,
                 raw_bytes_len=len(message_text.encode("utf-8", errors="replace")),
             )
+            if outcome.short_circuit_response is not None:
+                flow_metadata["frostbyte_ws_strip_block"] = STRICT_BLOCK
+                return None
             if "frostbyte_req" in outcome.metadata:
                 flow_metadata["frostbyte_ws_req"] = outcome.metadata["frostbyte_req"]
                 flow_metadata["frostbyte_ws_sse"] = SSEUsageCollector()
