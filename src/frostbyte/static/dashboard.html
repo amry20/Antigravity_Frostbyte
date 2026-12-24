@@ -3222,6 +3222,7 @@ function fmtNum(n) { return Number(n || 0).toLocaleString(); }
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function escapeHtml(s) { return esc(s); }
 function shortTime(ts) {
   if (!ts) return '-';
   const t = ts.indexOf('T');
@@ -7147,7 +7148,7 @@ async function loadByomState() {
     const badge = document.getElementById('byom-gw-badge');
     if (badge) {
       badge.className = 'byom-pill ' + (data.gateway_running ? 'ok' : 'err');
-      badge.innerHTML = '<span class="byom-dot"></span>' + (data.gateway_running ? 'Gateway Running ' : 'Gateway Stopped ') + escapeHtml(data.gateway_url || '');
+      badge.innerHTML = '<span class="byom-dot"></span>' + (data.gateway_running ? 'Gateway Running ' : 'Gateway Stopped ') + esc(data.gateway_url || '');
     }
     const syncBadge = document.getElementById('byom-sync-badge');
     if (syncBadge && data.sync_status) {
@@ -7291,7 +7292,7 @@ function byomRenderFetchedChips() {
   }
   box.innerHTML = filtered.map(m => {
     const isSel = selected.has(m);
-    return `<button type="button" class="byom-model-chip ${isSel ? 'selected' : ''}" onclick="byomToggleFetchedModel('${escapeHtml(m)}')">${isSel ? '✓ ' : '+ '}${escapeHtml(m)}</button>`;
+    return `<button type="button" class="byom-model-chip ${isSel ? 'selected' : ''}" onclick="byomToggleFetchedModel('${esc(m)}')">${isSel ? '✓ ' : '+ '}${esc(m)}</button>`;
   }).join('');
 }
 
@@ -7335,30 +7336,30 @@ function renderByomProviders(providers) {
     const modelsHtml = models.map(m => `
       <div class="byom-model-row ${m.enabled ? '' : 'is-off'}">
         <div>
-          <span class="byom-model-id">${escapeHtml(m.name || m.id)}</span>
-          <span class="byom-model-alias"> → byom/${escapeHtml(m.alias || m.id)}</span>
-          <span id="probe-${escapeHtml(p.id)}-${escapeHtml(m.id)}" style="margin-left:8px;font-size:11px"></span>
+          <span class="byom-model-id">${esc(m.name || m.id)}</span>
+          <span class="byom-model-alias"> → byom/${esc(m.alias || m.id)}</span>
+          <span id="probe-${esc(p.id)}-${esc(m.id)}" style="margin-left:8px;font-size:11px"></span>
         </div>
         <div class="byom-model-actions">
-          <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}',{enabled:this.checked})"> Active</label>
-          <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}',{hidden:this.checked})"> Hidden</label>
-          <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}',{reasoning:this.checked})"> Thinking</label>
-          <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomProbeModel('${escapeHtml(p.id)}','${escapeHtml(m.id)}')">Test</button>
+          <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked})"> Active</label>
+          <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{hidden:this.checked})"> Hidden</label>
+          <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{reasoning:this.checked})"> Thinking</label>
+          <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomProbeModel('${esc(p.id)}','${esc(m.id)}')">Test</button>
         </div>
       </div>`).join('');
     return `
       <div class="byom-provider-card">
         <div class="byom-provider-head">
           <div class="byom-provider-meta">
-            <strong style="font-size:13px">${escapeHtml(p.name || p.id)}</strong>
+            <strong style="font-size:13px">${esc(p.name || p.id)}</strong>
             <span class="byom-pill info">${models.length} model</span>
-            <span class="byom-pill">${escapeHtml(p.dialect)}</span>
-            <span class="byom-provider-url">${escapeHtml(p.base_url)}</span>
+            <span class="byom-pill">${esc(p.dialect)}</span>
+            <span class="byom-provider-url">${esc(p.base_url)}</span>
           </div>
           <div style="display:flex;gap:6px">
-            <button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="byomEditProvider('${escapeHtml(p.id)}', true)">Fetch All</button>
-            <button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="byomEditProvider('${escapeHtml(p.id)}', false)">Edit</button>
-            <button type="button" class="btn byom-btn-danger" style="padding:3px 9px;font-size:11px" onclick="byomDeleteProvider('${escapeHtml(p.id)}')">Delete</button>
+            <button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="byomEditProvider('${esc(p.id)}', true)">Fetch All</button>
+            <button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="byomEditProvider('${esc(p.id)}', false)">Edit</button>
+            <button type="button" class="btn byom-btn-danger" style="padding:3px 9px;font-size:11px" onclick="byomDeleteProvider('${esc(p.id)}')">Delete</button>
           </div>
         </div>
         <div class="byom-model-list">${modelsHtml || '<div class="byom-model-row" style="color:var(--muted)">Belum ada model. Klik Fetch All.</div>'}</div>
@@ -7453,8 +7454,8 @@ async function byomDetectLocal() {
   if (box) {
     box.innerHTML = list.map(rt => {
       const mList = (rt.models || []).join(', ');
-      return `<div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="byom-pill ok">${escapeHtml(rt.name)} (${(rt.models || []).length} model)</span><code style="font-size:11px">${escapeHtml(mList || '(none)')}</code>` +
-        `<button type="button" class="btn byom-btn-primary" style="padding:2px 9px;font-size:11px" onclick="byomImportLocal('${escapeHtml(rt.id)}','${escapeHtml(rt.base_url)}',${escapeHtml(JSON.stringify(rt.models || []))})">Import Semua</button></div>`;
+      return `<div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="byom-pill ok">${esc(rt.name)} (${(rt.models || []).length} model)</span><code style="font-size:11px">${esc(mList || '(none)')}</code>` +
+        `<button type="button" class="btn byom-btn-primary" style="padding:2px 9px;font-size:11px" onclick="byomImportLocal('${esc(rt.id)}','${esc(rt.base_url)}',${esc(JSON.stringify(rt.models || []))})">Import Semua</button></div>`;
     }).join('');
   }
 }
