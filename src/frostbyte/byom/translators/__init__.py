@@ -30,9 +30,9 @@ def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
 
-    def _walk(node: Any) -> Any:
+    def _walk(node: Any, depth: int = 0) -> Any:
         if isinstance(node, list):
-            return [_walk(x) for x in node]
+            return [_walk(x, depth + 1) for x in node]
         if not isinstance(node, dict):
             return node
         out: dict[str, Any] = {}
@@ -46,11 +46,19 @@ def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict
             elif k in _INT_SCHEMA_KEYS and isinstance(v, str) and v.isdigit():
                 out[k] = int(v)
             else:
-                out[k] = _walk(v)
+                out[k] = _walk(v, depth + 1)
         if out.get("type") == "array" and "items" not in out:
             out["items"] = {"type": "string"}
-        if out.get("type") == "object" and "properties" not in out:
-            out["properties"] = {}
+        if out.get("type") == "object":
+            if depth == 0:
+                if "properties" not in out:
+                    out["properties"] = {}
+            else:
+                props = out.get("properties")
+                if props is None or (isinstance(props, dict) and len(props) == 0):
+                    out.pop("properties", None)
+                    if not drop_additional and "additionalProperties" not in out:
+                        out["additionalProperties"] = True
         return out
 
     result = _walk(schema)

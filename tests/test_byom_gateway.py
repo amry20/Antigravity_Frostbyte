@@ -1227,7 +1227,8 @@ def test_all_dialects_preserve_diverse_tool_calls_and_schemas() -> None:
     assert "FrostByte optimizes tokens." in r_fco[1]["output"]
     assert r1["tools"][0]["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
     assert "nullable" not in r1["tools"][0]["parameters"]["properties"]["tags"]
-    assert r1["tools"][0]["parameters"]["properties"]["Arguments"]["properties"] == {}
+    assert r1["tools"][0]["parameters"]["properties"]["Arguments"]["additionalProperties"] is True
+    assert "properties" not in r1["tools"][0]["parameters"]["properties"]["Arguments"]
 
     # 2. OpenAI Chat Completions (DeepSeek / OpenRouter / Ollama)
     p_chat = BYOMProviderConfig(id="bariska", name="Bariska", dialect="openai-compatible", base_url="https://api.bariska.cloud/v1")
@@ -1395,6 +1396,59 @@ def test_chatgpt_quota_parsing_headers_and_catalog_injection(tmp_path: Path) -> 
     assert cgpt_entry["quotaInfo"]["remainingFraction"] == 0.67
     assert cgpt_entry["quotaInfo"]["resetTime"] == merged["secondary"]["reset_time_iso"]
     assert bariska_entry["quotaInfo"] == {"remainingFraction": 1.0}
+
+
+def test_nested_freeform_object_schema_preserves_additional_properties() -> None:
+    """Free-form nested objects like call_mcp_tool.Arguments must allow arbitrary keys, not properties:{}."""
+    from frostbyte.byom.translators import normalize_json_schema
+    from frostbyte.byom.translators.openai_responses import gemini_to_openai_responses
+
+    raw_mcp_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "Arguments": {"type": "OBJECT", "description": "Arguments to pass to the tool."},
+            "ServerName": {"type": "STRING"},
+            "ToolName": {"type": "STRING"},
+            "NestedEmpty": {"type": "OBJECT", "properties": {}},
+        },
+        "required": ["ServerName", "ToolName", "Arguments"],
+    }
+    norm = normalize_json_schema(raw_mcp_schema)
+    assert norm["type"] == "object"
+    assert "properties" in norm
+    # Nested free-form objects must NOT get locked to empty properties:{}
+    assert "properties" not in norm["properties"]["Arguments"]
+    assert norm["properties"]["Arguments"]["additionalProperties"] is True
+    assert "properties" not in norm["properties"]["NestedEmpty"]
+    assert norm["properties"]["NestedEmpty"]["additionalProperties"] is True
+
+    # Top-level empty object (zero-arg tool) still keeps properties:{}
+    zero_arg = normalize_json_schema({"type": "OBJECT"})
+    assert zero_arg == {"type": "object", "properties": {}}
+
+    # OpenAI Responses tool declarations must set strict=False so free-form objects work
+    provider = BYOMProviderConfig(
+        id="chatgpt",
+        name="ChatGPT",
+        dialect="openai-responses",
+        auth_mode="chatgpt-codex",
+        base_url="https://chatgpt.com/backend-api/codex",
+    )
+    model = BYOMModelConfig(id="gpt-6.1-sol", reasoning=True)
+    req = gemini_to_openai_responses(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "call_mcp_tool", "description": "mcp", "parameters": raw_mcp_schema}]}],
+        },
+        provider=provider,
+        model=model,
+        stream=True,
+        codex_backend=True,
+    )
+    assert req["tools"][0]["strict"] is False
+    assert req["tools"][0]["parameters"]["properties"]["Arguments"]["additionalProperties"] is True
+    assert "properties" not in req["tools"][0]["parameters"]["properties"]["Arguments"]
+
 
 
 

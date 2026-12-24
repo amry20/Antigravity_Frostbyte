@@ -242,6 +242,7 @@ def gemini_to_openai_responses(
             "name": td["name"],
             "description": td["description"],
             "parameters": td["parameters"],
+            "strict": False,
         }
         for td in extract_gemini_tools(gemini_req)
     ]
