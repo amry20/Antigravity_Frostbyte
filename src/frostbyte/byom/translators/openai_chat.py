@@ -144,11 +144,38 @@ def gemini_to_openai_chat(
             text_chunks: list[str] = []
             thought_chunks: list[str] = []
             tool_calls: list[dict[str, Any]] = []
+            model_tool_results: list[dict[str, Any]] = []
             for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
                     continue
                 if part.get("thought") and isinstance(part.get("text"), str):
                     thought_chunks.append(part["text"])
+                elif isinstance(part.get("functionResponse") or part.get("function_response"), dict):
+                    fr = part.get("functionResponse") or part.get("function_response")
+                    fn_name = str(fr.get("name") or "")
+                    raw_cid = str(fr.get("id") or "").strip()
+                    call_id = ""
+                    if raw_cid and raw_cid in emitted_call_ids:
+                        call_id = raw_cid
+                        for idx, (_, pid) in enumerate(pending_call_ids):
+                            if pid == call_id:
+                                pending_call_ids.pop(idx)
+                                break
+                    if not call_id:
+                        for idx, (pname, pid) in enumerate(pending_call_ids):
+                            if pname == fn_name:
+                                call_id = pid
+                                pending_call_ids.pop(idx)
+                                break
+                    if not call_id:
+                        call_id = raw_cid or (
+                            "call_" + hashlib.sha256(f"resp:{turn_idx}:{part_idx}:{fn_name}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                        )
+                    model_tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": extract_function_response_text(fr),
+                    })
                 elif isinstance(part.get("functionCall") or part.get("function_call"), dict):
                     fc = part.get("functionCall") or part.get("function_call")
                     fn_name = str(fc.get("name") or "")
@@ -170,23 +197,25 @@ def gemini_to_openai_chat(
                     })
                 elif isinstance(part.get("text"), str) and part["text"]:
                     text_chunks.append(part["text"])
-            asst: dict[str, Any] = {"role": "assistant"}
-            asst["content"] = "\n".join(text_chunks) if text_chunks else (None if tool_calls else "")
-            if tool_calls:
-                asst["tool_calls"] = tool_calls
-            if model.preserve_reasoning:
-                reasoning = "\n".join(thought_chunks).strip()
-                if not reasoning and tool_calls:
-                    first_tc = tool_calls[0]
-                    fn = first_tc["function"]
-                    cached = cache.lookup_openai_reasoning(
-                        first_tc["id"], fn["name"], parse_json_args(fn["arguments"])
-                    )
-                    if cached:
-                        reasoning = cached
-                if reasoning:
-                    asst["reasoning_content"] = reasoning
-            messages.append(asst)
+            if text_chunks or tool_calls or thought_chunks or not model_tool_results:
+                asst: dict[str, Any] = {"role": "assistant"}
+                asst["content"] = "\n".join(text_chunks) if text_chunks else (None if tool_calls else "")
+                if tool_calls:
+                    asst["tool_calls"] = tool_calls
+                if model.preserve_reasoning:
+                    reasoning = "\n".join(thought_chunks).strip()
+                    if not reasoning and tool_calls:
+                        first_tc = tool_calls[0]
+                        fn = first_tc["function"]
+                        cached = cache.lookup_openai_reasoning(
+                            first_tc["id"], fn["name"], parse_json_args(fn["arguments"])
+                        )
+                        if cached:
+                            reasoning = cached
+                    if reasoning:
+                        asst["reasoning_content"] = reasoning
+                messages.append(asst)
+            messages.extend(model_tool_results)
         else:
             user_blocks: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []

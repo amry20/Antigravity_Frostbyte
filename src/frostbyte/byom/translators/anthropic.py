@@ -151,6 +151,7 @@ def gemini_to_anthropic_messages(
             thinking_blocks: list[dict[str, Any]] = []
             text_blocks: list[dict[str, Any]] = []
             tool_blocks: list[dict[str, Any]] = []
+            model_tool_results: list[dict[str, Any]] = []
 
             for part_idx, part in enumerate(parts):
                 if not isinstance(part, dict):
@@ -160,6 +161,32 @@ def gemini_to_anthropic_messages(
                     # official api.anthropic.com requires a verified signature (from ReplayCache).
                     if not official:
                         thinking_blocks.append({"type": "thinking", "thinking": part["text"]})
+                elif isinstance(part.get("functionResponse") or part.get("function_response"), dict):
+                    fr = part.get("functionResponse") or part.get("function_response")
+                    fn_name = str(fr.get("name") or "")
+                    raw_cid = str(fr.get("id") or "").strip()
+                    call_id = ""
+                    if raw_cid and raw_cid in emitted_use_ids:
+                        call_id = raw_cid
+                        for idx, (_, pid) in enumerate(pending_use_ids):
+                            if pid == call_id:
+                                pending_use_ids.pop(idx)
+                                break
+                    if not call_id:
+                        for idx, (pname, pid) in enumerate(pending_use_ids):
+                            if pname == fn_name:
+                                call_id = pid
+                                pending_use_ids.pop(idx)
+                                break
+                    if not call_id:
+                        call_id = raw_cid or (
+                            "toolu_" + hashlib.sha256(f"resp:{turn_idx}:{part_idx}:{fn_name}".encode("utf-8", errors="replace")).hexdigest()[:16]
+                        )
+                    model_tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": extract_function_response_text(fr),
+                    })
                 elif isinstance(part.get("functionCall") or part.get("function_call"), dict):
                     fc = part.get("functionCall") or part.get("function_call")
                     fn_name = str(fc.get("name") or "")
@@ -192,6 +219,8 @@ def gemini_to_anthropic_messages(
             blocks = thinking_blocks + text_blocks + tool_blocks
             if blocks:
                 messages.append({"role": "assistant", "content": blocks})
+            if model_tool_results:
+                messages.append({"role": "user", "content": model_tool_results})
         else:
             blocks = []
             for part_idx, part in enumerate(parts):

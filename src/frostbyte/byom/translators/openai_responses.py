@@ -74,10 +74,32 @@ def gemini_to_openai_responses(
         if role_raw in {"model", "assistant"}:
             out_parts: list[dict[str, Any]] = []
             func_calls: list[dict[str, Any]] = []
+            model_tool_outputs: list[dict[str, Any]] = []
             for part_idx, p in enumerate(parts):
                 if not isinstance(p, dict):
                     continue
                 if p.get("thought") is True:
+                    continue
+                fr = p.get("functionResponse") or p.get("function_response")
+                if isinstance(fr, dict):
+                    fname = str(fr.get("name") or "").strip()
+                    raw_cid = str(fr.get("id") or "").strip()
+                    if raw_cid and raw_cid in emitted_call_ids:
+                        call_id = raw_cid
+                        q = pending_calls.get(fname)
+                        if q and call_id in q:
+                            q.remove(call_id)
+                    elif fname and pending_calls.get(fname):
+                        call_id = pending_calls[fname].pop(0)
+                    elif raw_cid:
+                        call_id = raw_cid
+                    else:
+                        call_id = _make_call_id("", seed=f"resp:{turn_idx}:{part_idx}:{fname}")
+                    model_tool_outputs.append({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": extract_function_response_text(fr),
+                    })
                     continue
                 fc = p.get("functionCall") or p.get("function_call")
                 if isinstance(fc, dict):
@@ -103,6 +125,7 @@ def gemini_to_openai_responses(
                     "content": out_parts,
                 })
             input_items.extend(func_calls)
+            input_items.extend(model_tool_outputs)
         else:
             user_parts: list[dict[str, Any]] = []
             tool_outputs: list[dict[str, Any]] = []

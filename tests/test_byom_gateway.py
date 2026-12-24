@@ -1252,6 +1252,64 @@ def test_all_dialects_preserve_diverse_tool_calls_and_schemas() -> None:
     assert "FrostByte optimizes tokens." in a_results[1]["content"]
 
 
+def test_all_dialects_handle_function_response_with_role_model() -> None:
+    """Antigravity sometimes sends functionResponse parts inside role='model' turns (e.g. search_web)."""
+    from frostbyte.byom.translators.anthropic import gemini_to_anthropic_messages
+    from frostbyte.byom.translators.openai_chat import gemini_to_openai_chat
+    from frostbyte.byom.translators.openai_responses import gemini_to_openai_responses
+
+    req = {
+        "systemInstruction": {"parts": [{"text": "Be concise."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Cari berita terbaru"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"id": "call_web_1", "name": "search_web", "args": {"query": "berita terbaru"}}}
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_web_1",
+                            "name": "search_web",
+                            "response": {"summary": "Hasil pencarian web lengkap 5KB."},
+                        }
+                    }
+                ],
+            },
+        ],
+    }
+
+    p_resp = BYOMProviderConfig(id="chatgpt", name="ChatGPT", dialect="openai-responses", auth_mode="chatgpt-codex", base_url="https://chatgpt.com/backend-api/codex")
+    m_resp = BYOMModelConfig(id="gpt-6-luna", reasoning=True)
+    r = gemini_to_openai_responses(req, provider=p_resp, model=m_resp, stream=True, codex_backend=True)
+    r_fc = [it for it in r["input"] if it.get("type") == "function_call"]
+    r_fco = [it for it in r["input"] if it.get("type") == "function_call_output"]
+    assert len(r_fc) == 1 and len(r_fco) == 1
+    assert r_fc[0]["call_id"] == r_fco[0]["call_id"] == "call_web_1"
+    assert "Hasil pencarian web lengkap 5KB." in r_fco[0]["output"]
+
+    p_chat = BYOMProviderConfig(id="bariska", name="Bariska", dialect="openai-compatible", base_url="https://api.bariska.cloud/v1")
+    m_chat = BYOMModelConfig(id="deepseek-v4")
+    c = gemini_to_openai_chat(req, provider=p_chat, model=m_chat, stream=True)
+    c_tools = [m for m in c["messages"] if m.get("role") == "tool"]
+    assert len(c_tools) == 1
+    assert c_tools[0]["tool_call_id"] == "call_web_1"
+    assert "Hasil pencarian web lengkap 5KB." in c_tools[0]["content"]
+
+    p_anth = BYOMProviderConfig(id="anthropic", name="Anthropic", dialect="anthropic-messages", base_url="https://api.anthropic.com")
+    m_anth = BYOMModelConfig(id="claude-sonnet-4")
+    a = gemini_to_anthropic_messages(req, provider=p_anth, model=m_anth, stream=True)
+    a_results = [b for m in a["messages"] if m["role"] == "user" for b in m["content"] if b.get("type") == "tool_result"]
+    assert len(a_results) == 1
+    assert a_results[0]["tool_use_id"] == "call_web_1"
+    assert "Hasil pencarian web lengkap 5KB." in a_results[0]["content"]
+
+
+
 
 
 
