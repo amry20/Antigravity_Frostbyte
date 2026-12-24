@@ -3292,7 +3292,6 @@
           <button id="btn-prompt-revert" type="button" class="btn is-hidden" onclick="revertPromptDraft()">Revert</button>
           <button id="btn-prompt-disable-all" type="button" class="btn" onclick="disableVisiblePromptComponents()" title="Stage disabling all visible components">Disable All</button>
           <button id="btn-prompt-enable-vis" type="button" class="btn is-hidden" onclick="enableVisiblePromptComponents()" title="Stage re-enabling visible components">Enable Filtered</button>
-          <button id="btn-prompt-codex-strict" type="button" class="btn" aria-pressed="false" onclick="toggleCodexStrictStrip()">Strict Codex Strip: OFF</button>
           <button id="btn-prompt-reset" type="button" class="btn" onclick="resetPromptDisabled()" title="Re-enable all stripped components">Enable All</button>
           <button id="btn-prompt-apply" type="button" class="btn" onclick="applyPromptDisabled()" disabled>Apply Strip Rules</button>
         </div>
@@ -3317,17 +3316,8 @@
           </div>
         </div>
 
-        <div class="cfg-callout">
-          Codex Strip applies current rules to editable payloads, FrostByte MCP calls, and tool events delivered to the installed FrostByte hook. Host tools without a hook, upstream-retained context, and traffic outside this proxy are outside these controls.
-          <div id="prompt-codex-strip-status" role="status"></div>
-        </div>
-
         <div class="toolbar" style="justify-content:space-between;">
           <div class="toolbar">
-            <div class="chip-group" role="group" aria-label="Prompt catalog provider">
-              <button type="button" class="chip active" data-pprov="gemini" aria-pressed="true" onclick="setPromptProvider('gemini', this)">Gemini</button>
-              <button type="button" class="chip" data-pprov="codex" aria-pressed="false" onclick="setPromptProvider('codex', this)">Codex</button>
-            </div>
             <input id="prompt-filter" class="search-input" type="search" placeholder="Filter tool, skill, tag..." aria-label="Filter prompt components" oninput="renderPromptInspector(latestData)" />
             <div class="chip-group" role="group" aria-label="Filter prompt component category">
               <button type="button" class="chip active" data-pcat="all" aria-pressed="true" onclick="setPromptCat('all', this)">All</button>
@@ -4247,10 +4237,6 @@ function setQuotaProvider(provider, el) {
 }
 
 function _resolvePromptProvider(mitm) {
-  if (promptProviderFilter !== 'auto') return promptProviderFilter;
-  const gComps = (((mitm || {}).prompt_catalog || {}).components) || [];
-  const cComps = (((mitm || {}).codex_prompt_catalog || {}).components) || [];
-  if (!gComps.length && cComps.length) return 'codex';
   return 'gemini';
 }
 
@@ -4807,13 +4793,18 @@ function renderPromptInspector(d) {
   const savedList = Array.isArray(sc.disabled_prompt_components) ? sc.disabled_prompt_components : [];
   const strict = sc.codex_strict_strip === true;
   const strictBtn = document.getElementById('btn-prompt-codex-strict');
-  strictBtn.setAttribute('aria-pressed', String(strict));
-  strictBtn.textContent = 'Strict Codex Strip: ' + (strict ? 'ON' : 'OFF');
-  document.getElementById('prompt-codex-strip-status').textContent = strict
-    ? (savedList.length
-      ? 'Managed Codex requests are blocked while Strip rules are active because the proxy cannot verify full host enforcement.'
-      : 'Strict mode is armed. Managed Codex requests are allowed while the Strip list is empty.')
-    : 'Managed Codex requests continue with payload and local execution coverage.';
+  if (strictBtn) {
+    strictBtn.setAttribute('aria-pressed', String(strict));
+    strictBtn.textContent = 'Strict Codex Strip: ' + (strict ? 'ON' : 'OFF');
+  }
+  const strictStatusEl = document.getElementById('prompt-codex-strip-status');
+  if (strictStatusEl) {
+    strictStatusEl.textContent = strict
+      ? (savedList.length
+        ? 'Managed Codex requests are blocked while Strip rules are active because the proxy cannot verify full host enforcement.'
+        : 'Strict mode is armed. Managed Codex requests are allowed while the Strip list is empty.')
+      : 'Managed Codex requests continue with payload and local execution coverage.';
+  }
   promptSavedDisabled = new Set(savedList);
   if (!promptDraftDirty) {
     promptDraftDisabled = new Set(promptSavedDisabled);

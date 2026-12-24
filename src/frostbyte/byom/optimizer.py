@@ -59,11 +59,15 @@ from ..mitm_telemetry import (
     shape_generation_config,
 )
 from ..prompt_inspector import (
+    PROMPT_CATALOG_FILENAME,
     TOOL_DESC_CACHE_FILENAME,
+    PromptCatalogStore,
     ToolDescCache,
+    inspect_prompt_components,
     relocate_dynamic_system_blocks,
     strip_prompt_components,
 )
+from ..usage_collector import hash_context_parts
 from .router import ResolvedTarget
 
 _EFFORT_RANK = {
@@ -171,6 +175,7 @@ class BYOMRequestOptimizer:
         self.model_summary_store = ModelSummaryStore(
             self.mitm_dir / "byom_model_summaries.json", max_entries=1024
         )
+        self.prompt_catalog = PromptCatalogStore(self.mitm_dir / PROMPT_CATALOG_FILENAME)
         self.tool_desc_cache = ToolDescCache(
             self.mitm_dir / TOOL_DESC_CACHE_FILENAME, max_entries=2048
         )
@@ -303,7 +308,17 @@ class BYOMRequestOptimizer:
             except Exception:
                 pass
 
-            # 2. Prompt component stripping & tool schema minification
+            # 2. Prompt component inspection, stripping & tool schema minification
+            raw_catalog: dict[str, Any] | None = None
+            raw_parts: dict[str, str] | None = None
+            disabled_ids: list[str] = []
+            try:
+                raw_catalog = inspect_prompt_components(wrapper, contents)
+                raw_parts = hash_context_parts(wrapper)
+            except Exception:
+                raw_catalog = None
+                raw_parts = None
+
             try:
                 disabled_ids = list(cfg.get("disabled_prompt_components") or [])
                 minify_tools = bool(cfg.get("minify_tool_schemas", True))
@@ -337,6 +352,23 @@ class BYOMRequestOptimizer:
                     if reloc_res.get("relocated"):
                         res.relocated_chars = int(reloc_res.get("removed_chars") or 0)
                         res.mitm_rewritten = True
+            except Exception:
+                pass
+
+            # 3b. Persist prompt catalog so Dashboard Prompt Inspector stays fresh on BYOM traffic
+            try:
+                if raw_catalog is not None and raw_catalog.get("components"):
+                    eff_parts = hash_context_parts(wrapper)
+                    self.prompt_catalog.observe(
+                        raw_catalog,
+                        model=model_name,
+                        raw_sys_hash=(raw_parts or {}).get("sys_hash", ""),
+                        raw_tools_hash=(raw_parts or {}).get("tools_hash", ""),
+                        eff_sys_hash=eff_parts.get("sys_hash", ""),
+                        eff_tools_hash=eff_parts.get("tools_hash", ""),
+                        chars_removed=int(res.stripped_chars),
+                        disabled_ids=disabled_ids,
+                    )
             except Exception:
                 pass
 
