@@ -10,7 +10,10 @@ from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig, is_official_anthropic_url
 from ..replay_cache import ReplayCache, default_replay_cache
+from ._request import prepare_media, tool_controls, structured_output
 from . import (
+    UpstreamProtocolError,
+    iter_sse_events,
     extract_function_response_text,
     extract_gemini_tools,
     extract_system_text,
@@ -132,6 +135,7 @@ def gemini_to_anthropic_messages(
     replay_cache: ReplayCache | None = None,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request into Anthropic ``/v1/messages``."""
+    gemini_req = prepare_media(gemini_req, model=model, dialect="anthropic")
     cache = replay_cache or default_replay_cache
     official = is_official_anthropic_url(provider.base_url)
 
@@ -255,6 +259,8 @@ def gemini_to_anthropic_messages(
                     })
                 elif isinstance(part.get("text"), str) and part["text"]:
                     blocks.append({"type": "text", "text": part["text"]})
+                elif "_image_url" in part:
+                    blocks.append({"type": "image", "source": {"type": "url", "url": part["_image_url"]}})
                 elif isinstance(part.get("inlineData") or part.get("inline_data"), dict):
                     blob = part.get("inlineData") or part.get("inline_data")
                     mime = str(blob.get("mimeType") or blob.get("mime_type") or "")
@@ -311,7 +317,11 @@ def gemini_to_anthropic_messages(
     if isinstance(gen_cfg.get("stopSequences"), list) and gen_cfg["stopSequences"]:
         payload["stop_sequences"] = [str(s) for s in gen_cfg["stopSequences"]]
 
-    tools = extract_gemini_tools(gemini_req)
+    tools, choice = tool_controls(gemini_req, extract_gemini_tools(gemini_req), dialect="anthropic")
+    if choice is not None:
+        if thinking_enabled and choice["type"] == "any":
+            raise ValueError("Anthropic forced tool calling is incompatible with thinking")
+        payload["tool_choice"] = choice
     if tools:
         payload["tools"] = [
             {
@@ -325,6 +335,7 @@ def gemini_to_anthropic_messages(
     if prompt_cache_control and not skip_cache:
         _apply_ephemeral_cache_breakpoints(payload)
 
+    structured_output(gemini_req, payload, dialect="anthropic")
     return payload
 
 
@@ -339,6 +350,7 @@ def _extract_anthropic_usage(usage_obj: Any) -> dict[str, int]:
         "prompt_tokens": inp + cache_read + cache_create,
         "candidates_tokens": out,
         "cached_tokens": cache_read,
+        "cache_creation_tokens": cache_create,
         "thoughts_tokens": 0,
     }
 
@@ -351,6 +363,8 @@ def anthropic_to_gemini_unary(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Translate a unary Anthropic ``message`` JSON object into Gemini format."""
     cache = replay_cache or default_replay_cache
+    if not isinstance(resp_obj, dict) or resp_obj.get("error") or not resp_obj.get("stop_reason") or not isinstance(resp_obj.get("content"), list):
+        raise UpstreamProtocolError("Invalid or incomplete Anthropic response")
     parts: list[dict[str, Any]] = []
     last_thinking = ""
     last_sig = ""
@@ -402,20 +416,17 @@ def iter_anthropic_sse_to_gemini(
     last_thinking = ""
     last_sig = ""
 
-    for raw_line in lines:
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line or not line.startswith("data:"):
-            continue
-        data_str = line[5:].strip()
-        try:
-            ev = json.loads(data_str)
-        except Exception:
-            continue
-        if not isinstance(ev, dict):
-            continue
+    started = False
+    stopped = False
+    terminal = False
+    pending_tools: list[dict[str, Any]] = []
+    for _, ev in iter_sse_events(lines):
+        if ev == "[DONE]":
+            break
         etype = ev.get("type")
 
         if etype == "message_start":
+            started = True
             msg = ev.get("message") or {}
             u = _extract_anthropic_usage(msg.get("usage"))
             if u:
@@ -458,20 +469,25 @@ def iter_anthropic_sse_to_gemini(
                     fn_args = parse_json_args(blk["input_json"])
                     if last_sig:
                         cache.store_anthropic_thinking(call_id, blk["name"], fn_args, last_thinking, last_sig)
-                    yield make_gemini_chunk(
-                        parts=[make_gemini_function_call_part(blk["name"], fn_args, call_id)],
-                        model_version=model_version,
-                    ), {}
+                    pending_tools.append(make_gemini_function_call_part(blk["name"], fn_args, call_id))
         elif etype == "message_delta":
             delta = ev.get("delta") or {}
             if delta.get("stop_reason"):
+                stopped = True
                 finish_reason = _map_anthropic_stop(delta["stop_reason"]) or "STOP"
             u = ev.get("usage")
             if isinstance(u, dict) and u.get("output_tokens") is not None:
                 usage["candidates_tokens"] = int(u["output_tokens"])
+        elif etype == "message_stop":
+            terminal = True
+            break
 
+    if not started or not stopped or not terminal:
+        raise UpstreamProtocolError("Anthropic stream ended without complete terminal events")
+    if pending_tools and finish_reason != "STOP":
+        raise UpstreamProtocolError("Anthropic tool call response incomplete")
     yield make_gemini_chunk(
-        parts=[{"text": ""}],
+        parts=pending_tools or [{"text": ""}],
         finish_reason=finish_reason,
         usage=usage,
         model_version=model_version,

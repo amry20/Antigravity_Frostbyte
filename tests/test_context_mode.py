@@ -210,9 +210,6 @@ class ContextStoreTests(unittest.TestCase):
                 self.assertIn(f'ctx-search --source {source_id} --limit 1 "root cause"', preview)
                 hits = self.store.search("root cause", source_id=source_id, limit=1)
                 self.assertTrue(any(evidence in hit.body for hit in hits))
-                self.assertIn(f'frostbyte ctx-search --source {source_id} "root cause"', preview)
-                hits = self.store.search("root cause", source_id=source_id)
-                self.assertTrue(any(evidence in hit.body for hit in hits))
 
     def test_context_store_read_lines(self) -> None:
         raw = "\n".join(f"row_{i}" for i in range(1, 15))

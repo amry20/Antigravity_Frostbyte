@@ -11,7 +11,10 @@ from typing import Any, Iterator
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache
-from . import extract_function_response_text, extract_gemini_tools, extract_system_text
+from ._request import prepare_media, tool_controls, structured_output
+from . import (extract_function_response_text, extract_gemini_tools, extract_system_text,
+               UpstreamProtocolError, iter_sse_events, parse_json_args, make_gemini_chunk,
+               make_gemini_function_call_part, make_gemini_thought_part)
 
 
 def _make_call_id(raw_id: str | None, *, seed: str = "") -> str:
@@ -54,6 +57,7 @@ def gemini_to_openai_responses(
     codex_backend: bool = False,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request to OpenAI Responses API payload."""
+    gemini_req = prepare_media(gemini_req, model=model, dialect="responses")
     instructions = extract_system_text(gemini_req)
     if codex_backend and not instructions:
         instructions = "You are a helpful coding assistant."
@@ -156,6 +160,8 @@ def gemini_to_openai_responses(
                     })
                 elif isinstance(p.get("text"), str) and p["text"]:
                     user_parts.append({"type": "input_text", "text": p["text"]})
+                elif "_image_url" in p:
+                    user_parts.append({"type": "input_image", "image_url": p["_image_url"]})
                 elif isinstance(p.get("inlineData") or p.get("inline_data"), dict):
                     inline = p.get("inlineData") or p.get("inline_data")
                     mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png")
@@ -236,6 +242,7 @@ def gemini_to_openai_responses(
         payload["instructions"] = instructions
 
     # Tools
+    tools, choice = tool_controls(gemini_req, extract_gemini_tools(gemini_req), dialect="responses")
     tools_out: list[dict[str, Any]] = [
         {
             "type": "function",
@@ -244,11 +251,11 @@ def gemini_to_openai_responses(
             "parameters": td["parameters"],
             "strict": False,
         }
-        for td in extract_gemini_tools(gemini_req)
+        for td in tools
     ]
     if tools_out:
         payload["tools"] = tools_out
-        payload["tool_choice"] = "auto"
+        payload["tool_choice"] = choice
 
     # Reasoning effort
     eff = (effort or (model.default_thinking_level if model.reasoning else "")).strip().lower()
@@ -264,6 +271,7 @@ def gemini_to_openai_responses(
         if gen_cfg.get("temperature") is not None and not model.reasoning:
             payload["temperature"] = float(gen_cfg["temperature"])
 
+    structured_output(gemini_req, payload, dialect="responses", codex=codex_backend)
     return payload
 
 
@@ -299,134 +307,99 @@ def _gemini_usage_metadata(usage: dict[str, int]) -> dict[str, int]:
     return meta
 
 
-def iter_openai_responses_sse_to_gemini(
-    resp: Any,
-    *,
-    model_version: str,
-    replay_cache: ReplayCache | None = None,
-) -> Iterator[tuple[dict[str, Any], dict[str, int]]]:
-    """Stream OpenAI Responses SSE events as ``(gemini_chunk, usage_dict)``."""
-    usage: dict[str, int] = {}
-    emitted_calls: set[str] = set()
-    event_name = ""
-
-    for raw_line in resp:
-        if isinstance(raw_line, bytes):
-            line = raw_line.decode("utf-8", errors="replace").strip()
-        else:
-            line = str(raw_line).strip()
-        if not line:
-            event_name = ""
-            continue
-        if line.startswith("event:"):
-            event_name = line[6:].strip()
-            continue
-        if not line.startswith("data:"):
-            continue
-        data_str = line[5:].strip()
-        if not data_str or data_str == "[DONE]":
-            continue
-        try:
-            evt = json.loads(data_str)
-        except Exception:
-            continue
-        if not isinstance(evt, dict):
-            continue
-
-        etype = str(evt.get("type") or event_name or "")
-
+def iter_openai_responses_sse_to_gemini(resp: Any, *, model_version: str, replay_cache: ReplayCache | None = None) -> Iterator[tuple[dict[str, Any], dict[str, int]]]:
+    """Translate streams, requiring a valid terminal event before releasing tools."""
+    pending: dict[str, dict[str, Any]] = {}
+    saw_text = False
+    saw_thought = False
+    for event_name, evt in iter_sse_events(resp):
+        if evt == "[DONE]":
+            break
+        etype = evt.get("type") or event_name
+        if etype in {"response.failed", "error"}:
+            raise UpstreamProtocolError("Responses upstream failed")
         if etype == "response.output_text.delta":
-            delta = evt.get("delta")
-            if isinstance(delta, str) and delta:
-                yield (
-                    {
-                        "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": delta}]}}],
-                        "modelVersion": model_version,
-                    },
-                    {},
-                )
-
+            text = evt.get("delta")
+            if not isinstance(text, str):
+                raise UpstreamProtocolError("Invalid text delta")
+            saw_text = True
+            yield make_gemini_chunk(parts=[{"text": text}], model_version=model_version), {}
         elif etype in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
-            delta = evt.get("delta")
-            if isinstance(delta, str) and delta:
-                yield (
-                    {
-                        "candidates": [
-                            {"index": 0, "content": {"role": "model", "parts": [{"text": delta, "thought": True}]}}
-                        ],
-                        "modelVersion": model_version,
-                    },
-                    {},
-                )
-
+            text = evt.get("delta")
+            if not isinstance(text, str):
+                raise UpstreamProtocolError("Invalid reasoning delta")
+            saw_thought = True
+            yield make_gemini_chunk(parts=[make_gemini_thought_part(text)], model_version=model_version), {}
         elif etype == "response.output_item.done":
             item = evt.get("item")
             if isinstance(item, dict) and item.get("type") == "function_call":
-                call_id = str(item.get("call_id") or item.get("id") or _make_call_id(None))
-                if call_id in emitted_calls:
-                    continue
-                emitted_calls.add(call_id)
-                fname = str(item.get("name") or "")
-                raw_args = item.get("arguments") or "{}"
-                try:
-                    args_obj = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    if not isinstance(args_obj, dict):
-                        args_obj = {"input": args_obj}
-                except Exception:
-                    args_obj = {"raw": str(raw_args)}
-                part: dict[str, Any] = {
-                    "functionCall": {"id": call_id, "name": fname, "args": args_obj},
-                    "thoughtSignature": PLACEHOLDER_THOUGHT_SIGNATURE,
-                }
-                yield (
-                    {
-                        "candidates": [{"index": 0, "content": {"role": "model", "parts": [part]}}],
-                        "modelVersion": model_version,
-                    },
-                    {},
-                )
+                cid = item.get("call_id") or item.get("id")
+                if not isinstance(cid, str) or not cid or not item.get("name"):
+                    raise UpstreamProtocolError("Invalid function call identity")
+                parse_json_args(item.get("arguments"))
+                if cid in pending and pending[cid] != item:
+                    raise UpstreamProtocolError("Conflicting function call")
+                pending[cid] = item
+        elif etype in {"response.completed", "response.done", "response.incomplete"}:
+            obj = evt.get("response")
+            converted, usage = openai_responses_to_gemini_unary(obj, model_version=model_version, replay_cache=replay_cache)
+            candidate = converted["candidates"][0]
+            parts = candidate["content"]["parts"]
+            parts = [p for p in parts if not (saw_text and "text" in p and not p.get("thought")) and not (saw_thought and p.get("thought"))]
+            calls = {p["functionCall"]["id"]: p for p in parts if "functionCall" in p}
+            if candidate["finishReason"] == "STOP":
+                for cid, item in pending.items():
+                    part = make_gemini_function_call_part(item["name"], parse_json_args(item["arguments"]), cid)
+                    if cid in calls and calls[cid] != part:
+                        raise UpstreamProtocolError("Conflicting completed function call")
+                    if cid not in calls:
+                        parts.append(part)
+            yield make_gemini_chunk(parts=parts, finish_reason=candidate["finishReason"], usage=usage or None, model_version=model_version), usage
+            return
+    raise UpstreamProtocolError("Responses stream ended without a terminal response")
 
-        elif etype in {"response.completed", "response.done"}:
-            resp_obj = evt.get("response")
-            if isinstance(resp_obj, dict):
-                usage = _extract_responses_usage(resp_obj.get("usage"))
-                # Emit any function calls not already emitted by output_item.done
-                extra_parts: list[dict[str, Any]] = []
-                for item in resp_obj.get("output") or []:
-                    if not isinstance(item, dict) or item.get("type") != "function_call":
-                        continue
-                    call_id = str(item.get("call_id") or item.get("id") or _make_call_id(None))
-                    if call_id in emitted_calls:
-                        continue
-                    emitted_calls.add(call_id)
-                    fname = str(item.get("name") or "")
-                    raw_args = item.get("arguments") or "{}"
-                    try:
-                        args_obj = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                        if not isinstance(args_obj, dict):
-                            args_obj = {"input": args_obj}
-                    except Exception:
-                        args_obj = {"raw": str(raw_args)}
-                    part = {
-                        "functionCall": {"id": call_id, "name": fname, "args": args_obj},
-                        "thoughtSignature": PLACEHOLDER_THOUGHT_SIGNATURE,
-                    }
-                    extra_parts.append(part)
-                status = str(resp_obj.get("status") or "completed")
-                finish = "MAX_TOKENS" if status == "incomplete" else "STOP"
-                chunk: dict[str, Any] = {
-                    "candidates": [
-                        {
-                            "index": 0,
-                            "content": {"role": "model", "parts": extra_parts},
-                            "finishReason": finish,
-                        }
-                    ],
-                    "modelVersion": model_version,
-                }
-                if usage:
-                    chunk["usageMetadata"] = _gemini_usage_metadata(usage)
-                yield chunk, usage
+
+def openai_responses_to_gemini_unary(resp_obj: dict[str, Any], *, model_version: str = "", replay_cache: ReplayCache | None = None) -> tuple[dict[str, Any], dict[str, int]]:
+    """Convert a native JSON response, rejecting errors and nonterminal objects."""
+    if not isinstance(resp_obj, dict) or resp_obj.get("error"):
+        raise UpstreamProtocolError("Invalid or failed Responses response")
+    status = resp_obj.get("status")
+    if status not in {"completed", "incomplete"}:
+        raise UpstreamProtocolError("Responses response did not complete")
+    reason = (resp_obj.get("incomplete_details") or {}).get("reason")
+    if status == "incomplete" and reason not in {"max_output_tokens", "content_filter"}:
+        raise UpstreamProtocolError("Unknown incomplete response reason")
+    finish = "STOP" if status == "completed" else ("MAX_TOKENS" if reason == "max_output_tokens" else "SAFETY")
+    output = resp_obj.get("output")
+    if not isinstance(output, list):
+        raise UpstreamProtocolError("Responses output must be a list")
+    parts: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    for item in output:
+        if not isinstance(item, dict):
+            raise UpstreamProtocolError("Invalid Responses output item")
+        kind = item.get("type")
+        if kind == "message":
+            for block in item.get("content") or []:
+                if not isinstance(block, dict):
+                    raise UpstreamProtocolError("Invalid message content")
+                if block.get("type") == "output_text" and isinstance(block.get("text"), str):
+                    parts.append({"text": block["text"]})
+                elif block.get("type") == "refusal":
+                    parts.append({"text": str(block.get("refusal") or "")})
+                    finish = "SAFETY"
+        elif kind == "function_call" and status == "completed":
+            cid = item.get("call_id") or item.get("id")
+            if not isinstance(cid, str) or not cid or cid in ids or not item.get("name"):
+                raise UpstreamProtocolError("Invalid or duplicate tool call identity")
+            ids.add(cid)
+            parts.append(make_gemini_function_call_part(item["name"], parse_json_args(item.get("arguments")), cid))
+        elif kind == "reasoning":
+            for block in item.get("summary") or []:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    parts.append(make_gemini_thought_part(block["text"]))
+    usage = _extract_responses_usage(resp_obj.get("usage"))
+    return make_gemini_chunk(parts=parts, finish_reason=finish, usage=usage or None, model_version=model_version), usage
 
 
 def openai_responses_sse_to_gemini_unary(

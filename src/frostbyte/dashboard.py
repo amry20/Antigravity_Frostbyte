@@ -1916,6 +1916,8 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                     BYOMRoutingConfig,
                     load_byom_config,
                     save_byom_config,
+                    provider_url_origin,
+                    validate_provider_base_url,
                 )
                 from .byom.gateway import fetch_provider_models, probe_model
                 from .byom.ide_sync import apply_sync, remove_sync
@@ -1923,22 +1925,25 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                 cfg_byom = load_byom_config(m_dir)
                 try:
                     if path == "/api/byom/fetch-models":
-                        base_url = str(body.get("base_url") or "").strip()
+                        base_url = validate_provider_base_url(str(body.get("base_url") or "").strip())
                         dialect = str(body.get("dialect") or "openai-compatible").strip().lower()
                         api_key = str(body.get("api_key") or "").strip()
                         api_key_env = str(body.get("api_key_env") or "").strip()
                         pid = str(body.get("provider_id") or "").strip()
                         is_masked_or_empty = (not api_key) or (api_key == MASKED_SECRET) or (set(api_key) == {"•"})
-                        if is_masked_or_empty and not api_key_env:
-                            existing = next(
-                                (
-                                    p for p in cfg_byom.providers
-                                    if (pid and p.id.lower() == pid.lower())
-                                    or (base_url and p.base_url.rstrip("/").lower() == base_url.rstrip("/").lower())
-                                ),
-                                None,
-                            )
-                            if existing is not None:
+                        existing = next(
+                            (p for p in cfg_byom.providers if pid and p.id.lower() == pid.lower()),
+                            None,
+                        )
+                        if existing is not None and provider_url_origin(existing.base_url) != provider_url_origin(base_url):
+                            if (api_key and is_masked_or_empty) or (
+                                not api_key_env and is_masked_or_empty and (existing.api_key or existing.api_key_env)
+                            ) or (api_key_env and api_key_env == existing.api_key_env):
+                                raise ValueError("Provider destination changed; re-enter credentials for the new origin")
+                            existing = None
+                        if is_masked_or_empty:
+                            api_key = ""
+                            if not api_key_env and existing is not None:
                                 api_key = existing.resolved_api_key()
                         res = fetch_provider_models(
                             base_url=base_url,
@@ -1957,10 +1962,21 @@ def make_handler(config: Config, *, mitm_dir: Path | None = None, mitm_port: int
                         existing = next((p for p in cfg_byom.providers if p.id.lower() == pid.lower()), None)
                         new_p = BYOMProviderConfig.from_dict(raw_p)
                         if existing is not None:
-                            if not new_p.api_key or new_p.api_key == MASKED_SECRET or set(new_p.api_key) == {"•"}:
+                            same_origin = provider_url_origin(existing.base_url) == provider_url_origin(new_p.base_url)
+                            masked_key = new_p.api_key == MASKED_SECRET or set(new_p.api_key) == {"•"}
+                            masked_headers = any(v == MASKED_SECRET or set(v) == {"•"} for v in new_p.custom_headers.values())
+                            if not same_origin and (
+                                masked_key or masked_headers
+                                or (existing.api_key and not new_p.api_key)
+                                or (existing.api_key_env and new_p.api_key_env == existing.api_key_env)
+                            ):
+                                raise ValueError("Provider destination changed; clear or re-enter credentials for the new origin")
+                            if same_origin and (not new_p.api_key or masked_key):
                                 new_p.api_key = existing.api_key
                             for hk, hv in list(new_p.custom_headers.items()):
-                                if (hv == MASKED_SECRET or set(hv) == {"•"}) and hk in existing.custom_headers:
+                                if hv == MASKED_SECRET or set(hv) == {"•"}:
+                                    if not same_origin or hk not in existing.custom_headers:
+                                        raise ValueError("Masked header has no matching credential at this origin")
                                     new_p.custom_headers[hk] = existing.custom_headers[hk]
                             cfg_byom.providers = [new_p if p.id.lower() == pid.lower() else p for p in cfg_byom.providers]
                         else:

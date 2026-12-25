@@ -119,8 +119,15 @@ def validate_provider_base_url(url: str, *, allow_http_local: bool = True) -> st
     local vLLM/llama.cpp, unit-test servers) may use ``http://``. Cloud
     metadata / link-local IP ranges (e.g. 169.254.169.254) are always rejected.
     """
-    clean = (url or "").strip().rstrip("/")
-    parsed = urlparse(clean)
+    raw = (url or "").strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        raise ValueError("Invalid control character or backslash in provider base_url")
+    parsed = urlparse(raw)
+    if parsed.username is not None or parsed.password is not None or "?" in raw or "#" in raw or parsed.params:
+        raise ValueError("Provider base_url must not contain userinfo, query, fragment, or parameters")
+    # Accessing port also validates malformed/non-numeric ports.
+    _ = parsed.port
+    clean = raw.rstrip("/")
     scheme = (parsed.scheme or "").lower()
     hostname = (parsed.hostname or "").strip().lower()
     if not hostname:
@@ -145,6 +152,25 @@ def validate_provider_base_url(url: str, *, allow_http_local: bool = True) -> st
     if scheme == "http" and not (allow_http_local and is_loopback):
         raise ValueError(f"Remote provider base_url must use https:// (got {url!r})")
     return clean
+
+
+def provider_url_origin(url: str) -> tuple[str, str, int]:
+    """Return a validated URL origin, normalizing only scheme/host/default port."""
+    parsed = urlparse(validate_provider_base_url(url))
+    return parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+
+
+def validate_codex_base_url(url: str) -> str:
+    """Bind locally managed ChatGPT credentials to the exact approved API base."""
+    parsed = urlparse(validate_provider_base_url(url, allow_http_local=False))
+    if provider_url_origin(url) != ("https", "chatgpt.com", 443) or parsed.path.rstrip("/") != "/backend-api/codex":
+        raise ValueError("ChatGPT credentials require https://chatgpt.com/backend-api/codex")
+    return "https://chatgpt.com/backend-api/codex"
+
+
+def is_chatgpt_codex_provider(provider: BYOMProviderConfig) -> bool:
+    """Use explicit authentication mode only; URLs and IDs never select OAuth."""
+    return provider.auth_mode == "chatgpt-codex"
 
 
 def is_official_anthropic_url(base_url: str) -> bool:
@@ -403,7 +429,9 @@ def load_byom_config(mitm_dir: Path | None = None) -> BYOMConfig:
 def save_byom_config(cfg: BYOMConfig, mitm_dir: Path | None = None) -> Path:
     validate_bind_host(cfg.host)
     for provider in cfg.providers:
-        if provider.base_url:
+        if is_chatgpt_codex_provider(provider):
+            validate_codex_base_url(provider.base_url)
+        elif provider.base_url:
             validate_provider_base_url(provider.base_url)
 
     path = byom_config_path(mitm_dir)

@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +36,10 @@ from .config import (
     BYOMProviderConfig,
     load_byom_config,
     save_byom_config,
+    validate_codex_base_url,
+    validate_provider_base_url,
 )
+from .transport import open_provider_request
 
 CHATGPT_AUTH_FILENAME = "byom_chatgpt_auth.json"
 CHATGPT_QUOTA_FILENAME = "byom_chatgpt_quota.json"
@@ -50,6 +54,56 @@ DEFAULT_CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_CLI_VERSION = "0.177.3"
 CODEX_ORIGINATOR = "codex_cli_rs"
 CLOCK_SKEW_MS = 5 * 60 * 1000  # refresh 5 minutes before expiry
+
+
+_STORE_LOCKS: dict[str, Any] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _account_store_lock(path: Path):
+    """Serialize account writes/refresh/logout across instances and processes.
+
+    The persistent sidecar uses documented stdlib advisory locks: flock on
+    POSIX and a one-byte msvcrt.locking lock on Windows. Never unlink the lock
+    file (waiters must keep sharing the same inode). Unsupported platforms
+    retain in-process synchronization; lock acquisition errors fail closed.
+    """
+    key = os.path.normcase(str(path.resolve()))
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.setdefault(key, threading.RLock())
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        if lock_path.is_symlink():
+            raise ValueError("Refusing symlink account lock")
+        with lock_path.open("a+b") as fh:
+            if os.name == "nt":
+                import msvcrt
+                if fh.seek(0, os.SEEK_END) == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            elif os.name == "posix":
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                elif os.name == "posix":
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _approved_endpoint(url: str, expected: str) -> str:
+    clean = validate_provider_base_url(url, allow_http_local=False)
+    parsed, approved = urllib.parse.urlparse(clean), urllib.parse.urlparse(expected)
+    if (parsed.scheme.lower(), parsed.hostname, parsed.port or 443, parsed.path) != ("https", approved.hostname, 443, approved.path):
+        raise ValueError(f"ChatGPT credentials require {expected}")
+    return expected
 
 
 def _b64url_no_pad(data: bytes) -> str:
@@ -410,7 +464,7 @@ class ChatGPTAccount:
 
 
 def _discover_oidc_endpoints(issuer: str = DEFAULT_OPENAI_ISSUER, timeout: float = 8.0) -> tuple[str, str]:
-    base = issuer.rstrip("/")
+    base = _approved_endpoint(issuer, DEFAULT_OPENAI_ISSUER)
     default_auth = f"{base}/oauth/authorize"
     default_token = f"{base}/oauth/token"
     try:
@@ -419,16 +473,20 @@ def _discover_oidc_endpoints(issuer: str = DEFAULT_OPENAI_ISSUER, timeout: float
             headers={"Accept": "application/json"},
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             doc = json.loads(resp.read(256 * 1024).decode("utf-8", errors="replace"))
         auth_ep = str(doc.get("authorization_endpoint") or default_auth).strip()
         tok_ep = str(doc.get("token_endpoint") or default_token).strip()
-        return auth_ep, tok_ep
+        return (
+            _approved_endpoint(auth_ep, default_auth),
+            _approved_endpoint(tok_ep, default_token),
+        )
     except Exception:
         return default_auth, default_token
 
 
 def _post_form_json(url: str, form: dict[str, str], timeout: float = 15.0) -> dict[str, Any]:
+    url = _approved_endpoint(url, f"{DEFAULT_OPENAI_ISSUER}/oauth/token")
     encoded = urllib.parse.urlencode(form).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -440,7 +498,7 @@ def _post_form_json(url: str, form: dict[str, str], timeout: float = 15.0) -> di
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
@@ -463,8 +521,8 @@ class ChatGPTAuthManager:
         codex_base_url: str = DEFAULT_CODEX_BASE_URL,
     ) -> None:
         self.mitm_dir = Path(mitm_dir) if mitm_dir is not None else resolve_mitm_dir()
-        self.issuer = issuer.rstrip("/")
-        self.codex_base_url = codex_base_url.rstrip("/")
+        self.issuer = _approved_endpoint(issuer, DEFAULT_OPENAI_ISSUER)
+        self.codex_base_url = validate_codex_base_url(codex_base_url)
         self._lock = threading.Lock()
         self._login_in_progress = False
         self._login_url = ""
@@ -488,7 +546,13 @@ class ChatGPTAuthManager:
         return None
 
     def save_account(self, account: ChatGPTAccount) -> None:
+        with _account_store_lock(self.store_path):
+            self._save_account_unlocked(account)
+
+    def _save_account_unlocked(self, account: ChatGPTAccount) -> None:
         self.mitm_dir.mkdir(parents=True, exist_ok=True)
+        if self.store_path.is_symlink():
+            raise ValueError("Refusing symlink ChatGPT account store")
         path = self.store_path
         payload = json.dumps(account.to_dict(), indent=2, ensure_ascii=False)
         fd, tmp_name = tempfile.mkstemp(prefix=".byom_cgpt_", suffix=".tmp", dir=str(self.mitm_dir))
@@ -508,7 +572,7 @@ class ChatGPTAuthManager:
             raise
 
     def logout(self) -> None:
-        with self._lock:
+        with _account_store_lock(self.store_path), self._lock:
             self._last_error = ""
             for p in (self.store_path, self.quota_cache_path):
                 try:
@@ -648,8 +712,12 @@ class ChatGPTAuthManager:
 
     def get_valid_token(self, *, force_refresh: bool = False) -> tuple[str, str]:
         """Return ``(access_token, chatgpt_account_id)``, refreshing if near expiry."""
-        with self._lock:
+        observed = self.load_account()
+        with _account_store_lock(self.store_path):
+            # Another instance/process may already have rotated this token.
             acc = self.load_account()
+            if force_refresh and observed is not None and acc is not None and acc.to_dict() != observed.to_dict():
+                force_refresh = False
             if acc is None or not acc.access_token:
                 raise RuntimeError("ChatGPT account not connected. Sign in with ChatGPT in BYOM Studio.")
             now_ms = int(time.time() * 1000)
@@ -682,7 +750,7 @@ class ChatGPTAuthManager:
                 account_id=acc.chatgpt_account_id,
                 expires_in=expires_in,
             )
-            self.save_account(updated)
+            self._save_account_unlocked(updated)
             return updated.access_token, updated.chatgpt_account_id
 
     def start_browser_login(self, *, open_browser: bool = True, timeout_sec: float = 300.0) -> dict[str, Any]:
@@ -836,8 +904,9 @@ class ChatGPTAuthManager:
 
     def fetch_models(self, *, timeout: float = 15.0) -> list[dict[str, Any]]:
         """Fetch available models from ``chatgpt.com/backend-api/codex/models``."""
+        base = validate_codex_base_url(self.codex_base_url)
         access_token, account_id = self.get_valid_token(force_refresh=False)
-        endpoint = f"{self.codex_base_url}/models?client_version={CODEX_CLI_VERSION}"
+        endpoint = f"{base}/models?client_version={CODEX_CLI_VERSION}"
 
         def _do(tok: str, acc_id: str) -> tuple[int, bytes]:
             headers: dict[str, str] = {
@@ -847,7 +916,7 @@ class ChatGPTAuthManager:
             apply_codex_headers(headers, acc_id)
             req = urllib.request.Request(endpoint, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with open_provider_request(req, timeout=timeout) as resp:
                     return int(resp.status), resp.read(2 * 1024 * 1024)
             except urllib.error.HTTPError as exc:
                 return int(exc.code), exc.read(4096)
@@ -871,6 +940,7 @@ class ChatGPTAuthManager:
         usage_url: str = DEFAULT_CHATGPT_USAGE_URL,
     ) -> dict[str, Any]:
         """Fetch live 5-hour & weekly quota from ``chatgpt.com/backend-api/wham/usage``."""
+        usage_url = _approved_endpoint(usage_url, DEFAULT_CHATGPT_USAGE_URL)
         if not force:
             cached = self.load_cached_quota()
             if cached is not None:
@@ -888,7 +958,7 @@ class ChatGPTAuthManager:
             apply_codex_headers(headers, acc_id)
             req = urllib.request.Request(usage_url, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with open_provider_request(req, timeout=timeout) as resp:
                     return int(resp.status), resp.read(512 * 1024)
             except urllib.error.HTTPError as exc:
                 return int(exc.code), exc.read(4096)

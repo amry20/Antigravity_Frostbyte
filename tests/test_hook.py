@@ -894,7 +894,7 @@ class TestHookContract(unittest.TestCase):
             self.assertEqual(r_dup["decision"], "deny")
             self.assertIn("Duplicate get_code_snippet", r_dup["reason"])
 
-    def test_session_read_dedup_covers_full_to_slice_and_blocks_third_attempt(self) -> None:
+    def test_session_read_dedup_tracks_full_and_slice_retries_independently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = Config(
@@ -923,14 +923,19 @@ class TestHookContract(unittest.TestCase):
 
             # Full read -> allow
             self.assertEqual(process_hook_payload(full_payload, config=cfg)["decision"], "allow")
-            # Slice of same already-read unchanged file -> denied (sets warned_once)
-            self.assertEqual(process_hook_payload(slice_payload, config=cfg)["decision"], "deny")
-            # 1st explicit retry after warning -> allow (1 grace retry)
-            self.assertEqual(process_hook_payload({**full_payload, "stepIdx": 3}, config=cfg)["decision"], "allow")
-            # 2nd retry without edit/compaction -> hard-denied (prevents allow/deny oscillation)
-            hard = process_hook_payload({**full_payload, "stepIdx": 4}, config=cfg)
-            self.assertEqual(hard["decision"], "deny")
-            self.assertIn("already retried", hard["reason"])
+            # Full output may have been condensed: a new slice must remain readable.
+            self.assertEqual(process_hook_payload(slice_payload, config=cfg)["decision"], "allow")
+            # Each exact range has its own warning, one recovery retry, then hard cap.
+            for payload in (full_payload, slice_payload):
+                with self.subTest(args=payload["toolCall"]["args"]):
+                    warning = process_hook_payload({**payload, "stepIdx": 3}, config=cfg)
+                    self.assertEqual(warning["decision"], "deny")
+                    self.assertIn("Unchanged since earlier read", warning["reason"])
+                    self.assertEqual(process_hook_payload({**payload, "stepIdx": 4}, config=cfg)["decision"], "allow")
+                    for step in (5, 6):
+                        hard = process_hook_payload({**payload, "stepIdx": step}, config=cfg)
+                        self.assertEqual(hard["decision"], "deny")
+                        self.assertIn("already retried", hard["reason"])
 
     def test_discovery_burst_stays_blocked_until_edit_or_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

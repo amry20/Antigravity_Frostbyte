@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 import time
 import urllib.error
 import urllib.request
@@ -22,13 +23,16 @@ from .config import (
     BYOMModelConfig,
     BYOMProviderConfig,
     load_byom_config,
+    is_chatgpt_codex_provider,
+    validate_codex_base_url,
     validate_bind_host,
     validate_provider_base_url,
 )
 from .optimizer import BYOMOptimizationResult, BYOMRequestOptimizer
+from .transport import open_provider_request
 from .replay_cache import ReplayCache, default_replay_cache
 from .router import CircuitBreaker, ModelRouter, ResolvedTarget, SlidingRateLimiter, should_fallback_status
-from .translators import format_sse_data
+from .translators import UpstreamProtocolError, format_sse_data
 from .translators.anthropic import (
     ANTHROPIC_VERSION,
     anthropic_to_gemini_unary,
@@ -44,6 +48,7 @@ from .translators.openai_responses import (
     gemini_to_openai_responses,
     iter_openai_responses_sse_to_gemini,
     openai_responses_sse_to_gemini_unary,
+    openai_responses_to_gemini_unary,
 )
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB
@@ -75,7 +80,7 @@ def detect_local_runtimes(*, timeout: float = 1.5) -> list[dict[str, Any]]:
     # 1. Ollama (/api/tags)
     try:
         req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 models = [
@@ -96,7 +101,7 @@ def detect_local_runtimes(*, timeout: float = 1.5) -> list[dict[str, Any]]:
     # 2. LM Studio (/v1/models)
     try:
         req = urllib.request.Request("http://127.0.0.1:1234/v1/models", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 models = [
@@ -155,7 +160,7 @@ def fetch_provider_models(
 
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
             data = json.loads(raw)
         models: list[str] = []
@@ -207,7 +212,7 @@ def fetch_provider_models(
 
 
 def _is_chatgpt_codex_provider(provider: BYOMProviderConfig) -> bool:
-    return provider.auth_mode == "chatgpt-codex" or "chatgpt.com/backend-api/codex" in (provider.base_url or "")
+    return is_chatgpt_codex_provider(provider)
 
 
 def _build_upstream_request(
@@ -249,6 +254,7 @@ def _build_upstream_request(
         )
     elif provider.dialect == "openai-responses":
         if is_codex:
+            base = validate_codex_base_url(base)
             url = f"{base}/responses"
             tok, acc_id = ChatGPTAuthManager(mitm_dir).get_valid_token(force_refresh=force_refresh_auth)
             headers["Authorization"] = f"Bearer {tok}"
@@ -304,7 +310,7 @@ def probe_model(
             target, probe_req, stream=False, cfg=cfg, replay_cache=default_replay_cache, mitm_dir=mitm_dir
         )
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_provider_request(req, timeout=timeout) as resp:
             _ = resp.read(4096)
             return {"ok": True, "status": int(resp.status), "elapsed_ms": int((time.monotonic() - t0) * 1000)}
     except urllib.error.HTTPError as exc:
@@ -323,6 +329,23 @@ def probe_model(
         }
 
 
+def _append_byom_attempt(mitm_dir: Path, *, request_id: str, attempt_id: str,
+                         target: ResolvedTarget, upstream_bytes: int,
+                         status_code: int, elapsed_ms: int) -> None:
+    """Account for every actual POST, including retry attempts with unknown billing."""
+    try:
+        mitm_dir.mkdir(parents=True, exist_ok=True)
+        record = {"ts": datetime.now(timezone.utc).isoformat(), "request_id": request_id,
+                  "attempt_id": attempt_id, "model": target.ref,
+                  "measurement_kind": "upstream_attempt", "usage_source": "unavailable",
+                  "upstream_req_bytes": upstream_bytes, "status_code": status_code,
+                  "elapsed_ms": elapsed_ms, "billing_known": False}
+        with (mitm_dir / "byom_attempts.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
 def _append_byom_usage(
     mitm_dir: Path,
     *,
@@ -332,6 +355,10 @@ def _append_byom_usage(
     status_code: int,
     opt: BYOMOptimizationResult | None = None,
     error: str = "",
+    request_id: str = "",
+    attempt_id: str = "",
+    upstream_bytes: int = 0,
+    output_chars: int = 0,
 ) -> None:
     try:
         mitm_dir.mkdir(parents=True, exist_ok=True)
@@ -359,6 +386,14 @@ def _append_byom_usage(
             "rewrite_ms": opt.rewrite_ms if opt is not None else None,
             "context_config_hash": opt.context_config_hash if opt is not None else "",
             "transport": "byom",
+            "request_id": request_id,
+            "attempt_id": attempt_id,
+            "measurement_kind": "upstream_result",
+            "usage_source": "provider_reported" if usage else "unavailable",
+            "upstream_req_bytes": upstream_bytes,
+            "estimated_prompt_tokens": max(1, upstream_bytes // 4) if upstream_bytes and not usage else None,
+            "estimated_output_tokens": max(1, output_chars // 4) if output_chars and not usage else None,
+            "cache_creation_tokens": int(usage.get("cache_creation_tokens", 0)),
             "prompt_tokens": int(usage.get("prompt_tokens", 0)),
             "cached_tokens": int(usage.get("cached_tokens", 0)),
             "candidates_tokens": int(usage.get("candidates_tokens", 0)),
@@ -427,11 +462,18 @@ def _append_byom_error(
     elapsed_ms: int,
     opt: BYOMOptimizationResult | None = None,
     payload_shape: dict[str, Any] | None = None,
+    request_id: str = "",
+    attempt_id: str = "",
+    upstream_bytes: int = 0,
+    usage: dict[str, int] | None = None,
 ) -> None:
     _append_byom_usage(
         mitm_dir,
         target=target,
-        usage={},
+        usage=usage or {},
+        request_id=request_id,
+        attempt_id=attempt_id,
+        upstream_bytes=upstream_bytes,
         elapsed_ms=elapsed_ms,
         status_code=status_code,
         opt=opt,
@@ -504,6 +546,13 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_stream_error(self, code: int, message: str) -> None:
+            try:
+                self.wfile.write(format_sse_data({"error": {"code": code, "message": message}}))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/healthz":
@@ -549,7 +598,11 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
             try:
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:
-                length = 0
+                self._send_json(400, {"error": {"code": 400, "message": "Invalid Content-Length"}})
+                return
+            if length < 0 or self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"error": {"code": 400, "message": "Unsupported request framing"}})
+                return
             if length > MAX_REQUEST_BYTES:
                 self._send_json(413, {"error": {"code": 413, "message": "Request body exceeds 32 MiB limit"}})
                 return
@@ -558,6 +611,19 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                 gemini_req = json.loads(raw_body.decode("utf-8", errors="replace"))
                 if not isinstance(gemini_req, dict):
                     raise ValueError("JSON body must be an object")
+                contents = gemini_req.get("contents")
+                if not isinstance(contents, list) or not contents:
+                    raise ValueError("contents must be a non-empty list")
+                for message in contents:
+                    if not isinstance(message, dict) or not isinstance(message.get("parts"), list):
+                        raise ValueError("Each content must be an object with a parts list")
+                    if not all(isinstance(part, dict) for part in message["parts"]):
+                        raise ValueError("Each part must be an object")
+                for field in ("generationConfig", "generation_config", "toolConfig", "tool_config"):
+                    if field in gemini_req and not isinstance(gemini_req[field], dict):
+                        raise ValueError(f"{field} must be an object")
+                if "tools" in gemini_req and not isinstance(gemini_req["tools"], list):
+                    raise ValueError("tools must be a list")
             except Exception as exc:
                 self._send_json(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
                 return
@@ -584,27 +650,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 stream = action == "streamGenerateContent"
-                last_err_status = 502
-                last_err_msg = "No BYOM upstream succeeded"
+                last_err_status = 503
+                last_err_msg = "No BYOM upstream available (circuit open or no successful target)"
+                request_id = uuid.uuid4().hex
 
                 for target in targets:
                     allowed, _ = state.breaker.allow(target.ref)
-                    if not allowed and len(targets) > 1:
+                    if not allowed:
                         continue
                     t0 = time.monotonic()
                     is_codex = _is_chatgpt_codex_provider(target.provider)
-                    opt = state.optimizer.optimize(gemini_req, target=target)
+                    opt = None
                     headers_sent = False
                     last_payload_bytes = b""
+                    final_usage: dict[str, int] = {}
+                    attempt_id = ""
                     try:
+                        opt = state.optimizer.optimize(gemini_req, target=target)
+                        # Retain baseline replay policy; no session/cache migration.
+                        replay_cache = state.replay_cache
                         def _open_upstream(*, force_refresh: bool = False):
-                            nonlocal last_payload_bytes
+                            nonlocal last_payload_bytes, attempt_id
                             url, headers, payload_bytes = _build_upstream_request(
                                 target,
                                 opt.request,
                                 stream=stream,
                                 cfg=cfg,
-                                replay_cache=state.replay_cache,
+                                replay_cache=replay_cache,
                                 mitm_dir=state.mitm_dir,
                                 force_refresh_auth=force_refresh,
                                 effort_override=opt.effective_effort,
@@ -637,7 +709,20 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 except Exception:
                                     pass
                             req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
-                            return urllib.request.urlopen(req, timeout=180.0)
+                            attempt_id = uuid.uuid4().hex
+                            attempt_t0 = time.monotonic()
+                            try:
+                                response = open_provider_request(req, timeout=180.0)
+                            except Exception as open_error:
+                                _append_byom_attempt(state.mitm_dir, request_id=request_id, attempt_id=attempt_id,
+                                    target=target, upstream_bytes=len(payload_bytes),
+                                    status_code=int(getattr(open_error, "code", 502)),
+                                    elapsed_ms=int((time.monotonic() - attempt_t0) * 1000))
+                                raise
+                            _append_byom_attempt(state.mitm_dir, request_id=request_id, attempt_id=attempt_id,
+                                target=target, upstream_bytes=len(payload_bytes), status_code=200,
+                                elapsed_ms=int((time.monotonic() - attempt_t0) * 1000))
+                            return response
 
                         resp_ctx = None
                         retry_delays = (1.2, 2.5)
@@ -669,39 +754,33 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 except Exception:
                                     pass
                             if stream:
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                                self.send_header("Cache-Control", "no-cache")
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                headers_sent = True
-                                final_usage: dict[str, int] = {}
+                                final_usage = {}
                                 streamed_chars = 0
                                 if target.provider.dialect == "anthropic-messages":
                                     iterator = iter_anthropic_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache
                                     )
                                 elif target.provider.dialect == "openai-responses":
                                     iterator = iter_openai_responses_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache
                                     )
                                 else:
                                     iterator = iter_openai_sse_to_gemini(
-                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache
                                     )
                                 for chunk, usage in iterator:
+                                    if not headers_sent:
+                                        self.send_response(200)
+                                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                                        self.send_header("Cache-Control", "no-cache")
+                                        self.send_header("Connection", "close")
+                                        self.end_headers()
+                                        headers_sent = True
                                     streamed_chars += _chunk_output_chars(chunk)
                                     self.wfile.write(format_sse_data(chunk))
                                     self.wfile.flush()
                                     if usage:
                                         final_usage = usage
-                                if not final_usage.get("prompt_tokens") and opt.wire_bytes > 0:
-                                    final_usage = {
-                                        **final_usage,
-                                        "prompt_tokens": max(1, opt.wire_bytes // 4),
-                                        "candidates_tokens": int(final_usage.get("candidates_tokens") or 0)
-                                        or max(1, streamed_chars // 4),
-                                    }
                                 state.breaker.record_success(target.ref)
                                 _append_byom_usage(
                                     state.mitm_dir,
@@ -710,31 +789,37 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                                     status_code=200,
                                     opt=opt,
+                                    request_id=request_id,
+                                    attempt_id=attempt_id,
+                                    upstream_bytes=len(last_payload_bytes),
+                                    output_chars=streamed_chars,
                                 )
                                 return
                             else:
-                                if target.provider.dialect == "openai-responses":
+                                content_type = str(resp.headers.get("Content-Type", "")).lower()
+                                if target.provider.dialect == "openai-responses" and (is_codex or "text/event-stream" in content_type):
                                     gem_resp, final_usage = openai_responses_sse_to_gemini_unary(
-                                        resp, model_version=target.ref, replay_cache=state.replay_cache
+                                        resp, model_version=target.ref, replay_cache=replay_cache
                                     )
                                 else:
-                                    resp_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-                                    if target.provider.dialect == "anthropic-messages":
+                                    try:
+                                        resp_obj = json.loads(resp.read().decode("utf-8"))
+                                    except (ValueError, UnicodeError) as exc:
+                                        raise UpstreamProtocolError("Invalid upstream JSON response") from exc
+                                    if not isinstance(resp_obj, dict):
+                                        raise UpstreamProtocolError("Upstream JSON response must be an object")
+                                    if target.provider.dialect == "openai-responses":
+                                        gem_resp, final_usage = openai_responses_to_gemini_unary(
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
+                                        )
+                                    elif target.provider.dialect == "anthropic-messages":
                                         gem_resp, final_usage = anthropic_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
                                         )
                                     else:
                                         gem_resp, final_usage = openai_chat_to_gemini_unary(
-                                            resp_obj, model_version=target.ref, replay_cache=state.replay_cache
+                                            resp_obj, model_version=target.ref, replay_cache=replay_cache
                                         )
-                                if not final_usage.get("prompt_tokens") and opt.wire_bytes > 0:
-                                    out_chars = _chunk_output_chars(gem_resp)
-                                    final_usage = {
-                                        **final_usage,
-                                        "prompt_tokens": max(1, opt.wire_bytes // 4),
-                                        "candidates_tokens": int(final_usage.get("candidates_tokens") or 0)
-                                        or max(1, out_chars // 4),
-                                    }
                                 state.breaker.record_success(target.ref)
                                 _append_byom_usage(
                                     state.mitm_dir,
@@ -743,6 +828,10 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                                     status_code=200,
                                     opt=opt,
+                                    request_id=request_id,
+                                    attempt_id=attempt_id,
+                                    upstream_bytes=len(last_payload_bytes),
+                                    output_chars=_chunk_output_chars(gem_resp),
                                 )
                                 self._send_json(200, gem_resp)
                                 return
@@ -756,7 +845,7 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                                 err_body = ""
                         transient_400 = raw_code == 400 and _is_transient_http_error(raw_code, err_body)
                         last_err_status = 503 if transient_400 else raw_code
-                        last_err_msg = f"Upstream {target.ref} HTTP {raw_code}: {err_body[:240]}"
+                        last_err_msg = f"Upstream {target.ref} HTTP {raw_code}"
                         _append_byom_error(
                             state.mitm_dir,
                             target=target,
@@ -765,17 +854,40 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             elapsed_ms=int((time.monotonic() - t0) * 1000),
                             opt=opt,
                             payload_shape=_summarize_payload_shape(last_payload_bytes) if raw_code == 400 else None,
+                            request_id=request_id, attempt_id=attempt_id, upstream_bytes=len(last_payload_bytes),
                         )
                         if headers_sent:
+                            state.breaker.record_failure(target.ref)
+                            self._send_stream_error(last_err_status, "Upstream HTTP error")
                             return
                         if transient_400 or should_fallback_status(last_err_status, cfg.routing.fallback_on_statuses):
                             state.breaker.record_failure(target.ref)
                             continue
+                        # Clear a possible half-open probe even for non-retryable errors.
+                        state.breaker.record_success(target.ref)
                         self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})
+                        return
+                    except (BrokenPipeError, ConnectionResetError):
+                        state.breaker.record_success(target.ref)
+                        return
+                    except ValueError as exc:
+                        if attempt_id:
+                            state.breaker.record_failure(target.ref)
+                            _append_byom_error(state.mitm_dir, target=target, status_code=502,
+                                message="Invalid upstream data", elapsed_ms=int((time.monotonic() - t0) * 1000),
+                                opt=opt, request_id=request_id, attempt_id=attempt_id,
+                                upstream_bytes=len(last_payload_bytes), usage=final_usage)
+                            if headers_sent:
+                                self._send_stream_error(502, "Invalid upstream data")
+                                return
+                            last_err_status, last_err_msg = 502, "Invalid upstream data"
+                            continue
+                        state.breaker.record_success(target.ref)
+                        self._send_json(400, {"error": {"code": 400, "message": str(exc)}})
                         return
                     except Exception as exc:
                         last_err_status = 502
-                        last_err_msg = f"Upstream {target.ref} error: {type(exc).__name__}: {exc}"
+                        last_err_msg = f"Upstream {target.ref} error: {type(exc).__name__}"
                         _append_byom_error(
                             state.mitm_dir,
                             target=target,
@@ -783,10 +895,13 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                             message=last_err_msg,
                             elapsed_ms=int((time.monotonic() - t0) * 1000),
                             opt=opt,
+                            request_id=request_id, attempt_id=attempt_id, upstream_bytes=len(last_payload_bytes),
+                            usage=final_usage,
                         )
-                        if headers_sent:
-                            return
                         state.breaker.record_failure(target.ref)
+                        if headers_sent:
+                            self._send_stream_error(last_err_status, "Upstream stream failed or was incomplete")
+                            return
                         continue
 
                 self._send_json(last_err_status, {"error": {"code": last_err_status, "message": last_err_msg}})

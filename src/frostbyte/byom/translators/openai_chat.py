@@ -9,7 +9,10 @@ from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache, default_replay_cache
+from ._request import prepare_media, tool_controls, structured_output
 from . import (
+    UpstreamProtocolError,
+    iter_sse_events,
     extract_function_response_text,
     extract_gemini_tools,
     extract_system_text,
@@ -121,6 +124,7 @@ def gemini_to_openai_chat(
     replay_cache: ReplayCache | None = None,
 ) -> dict[str, Any]:
     """Translate a Gemini ``generateContent`` request into OpenAI ``/v1/chat/completions``."""
+    gemini_req = prepare_media(gemini_req, model=model, dialect="chat")
     cache = replay_cache or default_replay_cache
     messages: list[dict[str, Any]] = []
 
@@ -251,6 +255,8 @@ def gemini_to_openai_chat(
                     })
                 elif isinstance(part.get("text"), str) and part["text"]:
                     user_blocks.append({"type": "text", "text": part["text"]})
+                elif "_image_url" in part:
+                    user_blocks.append({"type": "image_url", "image_url": {"url": part["_image_url"]}})
                 elif isinstance(part.get("inlineData") or part.get("inline_data"), dict):
                     blob = part.get("inlineData") or part.get("inline_data")
                     mime = str(blob.get("mimeType") or blob.get("mime_type") or "application/octet-stream")
@@ -304,7 +310,9 @@ def gemini_to_openai_chat(
         mapped = "high" if eff in {"xhigh", "max", "ultra"} else ("low" if eff == "minimal" else eff)
         payload["reasoning_effort"] = mapped
 
-    tools = extract_gemini_tools(gemini_req)
+    tools, choice = tool_controls(gemini_req, extract_gemini_tools(gemini_req), dialect="chat")
+    if choice is not None:
+        payload["tool_choice"] = choice
     if tools:
         payload["tools"] = [
             {
@@ -317,6 +325,7 @@ def gemini_to_openai_chat(
             }
             for t in tools
         ]
+    structured_output(gemini_req, payload, dialect="chat")
     return payload
 
 
@@ -352,7 +361,11 @@ def openai_chat_to_gemini_unary(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Translate a unary OpenAI ``chat.completion`` JSON object into Gemini format."""
     cache = replay_cache or default_replay_cache
+    if not isinstance(resp_obj, dict) or resp_obj.get("error"):
+        raise UpstreamProtocolError("Invalid or failed Chat response")
     choices = resp_obj.get("choices") or []
+    if not choices or not isinstance(choices[0], dict) or not choices[0].get("finish_reason"):
+        raise UpstreamProtocolError("Chat response lacks a completed choice")
     parts: list[dict[str, Any]] = []
     finish_reason = "STOP"
 
@@ -399,19 +412,9 @@ def iter_openai_sse_to_gemini(
     last_usage: dict[str, int] = {}
     last_finish: str | None = None
 
-    for raw_line in lines:
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line or not line.startswith("data:"):
-            continue
-        data_str = line[5:].strip()
-        if data_str == "[DONE]":
+    for _, chunk in iter_sse_events(lines):
+        if chunk == "[DONE]":
             break
-        try:
-            chunk = json.loads(data_str)
-        except Exception:
-            continue
-        if not isinstance(chunk, dict):
-            continue
 
         if chunk.get("usage"):
             last_usage = _extract_openai_usage(chunk["usage"])
@@ -450,6 +453,11 @@ def iter_openai_sse_to_gemini(
         if out_parts:
             yield make_gemini_chunk(parts=out_parts, model_version=model_version), {}
 
+    if last_finish is None:
+        raise UpstreamProtocolError("Chat stream ended without a finish reason")
+    # Emit tools only on a successful completed tool turn.
+    if tool_accum and last_finish != "STOP":
+        raise UpstreamProtocolError("Tool call stream was incomplete")
     # Emit accumulated tool calls sorted by index + final finishReason/usage.
     final_parts: list[dict[str, Any]] = []
     full_reasoning = "".join(reasoning_buf)

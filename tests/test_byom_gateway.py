@@ -422,6 +422,7 @@ def test_anthropic_gateway_live_streaming_and_replay_cache(tmp_path: Path) -> No
                     {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"root":"."}'}},
                     {"type": "content_block_stop", "index": 1},
                     {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+                    {"type": "message_stop"},
                 ]
                 for ev in events:
                     self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
@@ -747,96 +748,59 @@ def test_chatgpt_auth_import_and_models_parse(tmp_path: Path) -> None:
     assert mgr.status()["connected"] is False
 
 
-def test_openai_responses_gateway_with_chatgpt_codex_auth(tmp_path: Path) -> None:
+def test_openai_responses_gateway_with_chatgpt_codex_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
     import time
     from frostbyte.byom.chatgpt_auth import ChatGPTAccount, ChatGPTAuthManager
 
     captured: dict[str, Any] = {}
+    events = [
+        {"type": "response.reasoning_summary_text.delta", "delta": "Thinking..."},
+        {"type": "response.output_text.delta", "delta": "Hello from Codex!"},
+        {"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "call_42", "name": "read_file", "arguments": '{"path":"a.py"}'}},
+        {"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 25, "input_tokens_details": {"cached_tokens": 40}, "output_tokens_details": {"reasoning_tokens": 10}}}},
+    ]
+    class FakeResponse(io.BytesIO):
+        headers = {"Content-Type": "text/event-stream"}
 
-    class _MockCodexResponsesHandler(BaseHTTPRequestHandler):
-        def log_message(self, *args: Any) -> None:
-            return
+    def fake_open(req, *, timeout):
+        # Test the real destination binding; do not configure OAuth for a local/custom origin.
+        assert req.full_url == "https://chatgpt.com/backend-api/codex/responses"
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data)
+        return FakeResponse(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events))
 
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            captured["path"] = self.path
-            captured["headers"] = {k.lower(): v for k, v in self.headers.items()}
-            captured["body"] = body
-
-            sse_events = [
-                'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"Thinking..."}\n\n',
-                'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hello from Codex!"}\n\n',
-                'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_42","name":"read_file","arguments":"{\\"path\\":\\"a.py\\"}"}}\n\n',
-                'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":25,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":10}}}}\n\n',
-            ]
-            raw = "".join(sse_events).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-    mock_srv, mock_url = _start_mock_server(_MockCodexResponsesHandler)
+    monkeypatch.setattr("frostbyte.byom.gateway.open_provider_request", fake_open)
     mgr = ChatGPTAuthManager(mitm_dir=tmp_path)
-    mgr.save_account(
-        ChatGPTAccount(
-            id="chatgpt-codex-test",
-            email="dev@example.com",
-            chatgpt_account_id="acct_codex_99",
-            plan_type="plus",
-            access_token="tok_live_99",
-            expires_at_ms=int((time.time() + 3600) * 1000),
-        )
-    )
-    cfg = BYOMConfig(
-        enabled=True,
-        providers=[
-            BYOMProviderConfig(
-                id="chatgpt",
-                name="ChatGPT (Codex OAuth)",
-                dialect="openai-responses",
-                base_url=mock_url,
-                auth_mode="chatgpt-codex",
-                models=[BYOMModelConfig(id="gpt-5.3-codex", reasoning=True, thinking_efforts=["low", "high"])],
-            )
-        ],
-    )
+    mgr.save_account(ChatGPTAccount(id="chatgpt-codex-test", email="dev@example.com",
+        chatgpt_account_id="acct_codex_99", plan_type="plus", access_token="dummy_token_99",
+        expires_at_ms=int((time.time() + 3600) * 1000)))
+    cfg = BYOMConfig(enabled=True, providers=[BYOMProviderConfig(id="chatgpt",
+        name="ChatGPT (Codex OAuth)", dialect="openai-responses",
+        base_url="https://chatgpt.com/backend-api/codex", auth_mode="chatgpt-codex",
+        models=[BYOMModelConfig(id="gpt-5.3-codex", reasoning=True, thinking_efforts=["low", "high"])])])
     save_byom_config(cfg, tmp_path)
-
     gw = create_byom_server(host="127.0.0.1", port=0, mitm_dir=tmp_path)
     threading.Thread(target=gw.serve_forever, daemon=True).start()
-    gw_base = f"http://127.0.0.1:{gw.server_port}"
     try:
-        st, out = _http_json(
-            f"{gw_base}/v1beta/models/chatgpt/gpt-5.3-codex:generateContent",
-            {
-                "systemInstruction": {"parts": [{"text": "Be concise."}]},
-                "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
-            },
-        )
+        st, out = _http_json(f"http://127.0.0.1:{gw.server_port}/v1beta/models/chatgpt/gpt-5.3-codex:generateContent",
+            {"systemInstruction": {"parts": [{"text": "Be concise."}]}, "contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})
         assert st == 200
-        assert captured["path"] == "/responses"
-        assert captured["headers"]["authorization"] == "Bearer tok_live_99"
+        assert captured["headers"]["authorization"] == "Bearer dummy_token_99"
         assert captured["headers"]["originator"] == "codex_cli_rs"
         assert captured["headers"]["chatgpt-account-id"] == "acct_codex_99"
-        assert captured["body"]["stream"] is True
-        assert captured["body"]["store"] is False
+        assert captured["body"]["stream"] is True and captured["body"]["store"] is False
         assert captured["body"]["instructions"] == "Be concise."
-
         parts = out["candidates"][0]["content"]["parts"]
         assert any(p.get("thought") is True and p.get("text") == "Thinking..." for p in parts)
         assert any(p.get("text") == "Hello from Codex!" and not p.get("thought") for p in parts)
         fc_parts = [p for p in parts if "functionCall" in p]
-        assert len(fc_parts) == 1
-        assert fc_parts[0]["functionCall"]["name"] == "read_file"
+        assert len(fc_parts) == 1 and fc_parts[0]["functionCall"]["name"] == "read_file"
         assert fc_parts[0]["functionCall"]["args"] == {"path": "a.py"}
         assert out["usageMetadata"]["cachedContentTokenCount"] == 40
     finally:
         gw.shutdown()
         gw.server_close()
-        mock_srv.shutdown()
-        mock_srv.server_close()
 
 
 def test_byom_optimizer_applies_frostbyte_savings_to_chatgpt_and_all_providers(tmp_path: Path) -> None:
@@ -926,8 +890,9 @@ def test_byom_optimizer_applies_frostbyte_savings_to_chatgpt_and_all_providers(t
     assert rec["raw_chars"] > rec["out_chars"]
 
 
-def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: Path) -> None:
+def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
+    import io
     from frostbyte.byom.chatgpt_auth import ChatGPTAccount, ChatGPTAuthManager
 
     captured: dict[str, Any] = {}
@@ -950,6 +915,13 @@ def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: 
             self.wfile.write(sse)
 
     mock_srv, mock_url = _start_mock_server(_MockCodexHandler)
+    class FakeResponse(io.BytesIO):
+        headers = {"Content-Type": "text/event-stream"}
+    def fake_open(req, *, timeout):
+        assert req.full_url == "https://chatgpt.com/backend-api/codex/responses"
+        captured["body"] = json.loads(req.data)
+        return FakeResponse(b'data: {"type":"response.output_text.delta","delta":"Done"}\n\ndata: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"output_tokens":5}}}\n\n')
+    monkeypatch.setattr("frostbyte.byom.gateway.open_provider_request", fake_open)
     ChatGPTAuthManager(mitm_dir=tmp_path).save_account(
         ChatGPTAccount(
             id="cgpt-opt",
@@ -968,7 +940,7 @@ def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: 
                     id="chatgpt",
                     name="ChatGPT",
                     dialect="openai-responses",
-                    base_url=mock_url,
+                    base_url="https://chatgpt.com/backend-api/codex",
                     auth_mode="chatgpt-codex",
                     models=[BYOMModelConfig(id="gpt-5.3-codex", reasoning=True, default_thinking_level="high")],
                 )
@@ -1225,8 +1197,9 @@ def test_all_dialects_preserve_diverse_tool_calls_and_schemas() -> None:
     assert len(r_fco) == 2
     assert "line1: hello" in r_fco[0]["output"]
     assert "FrostByte optimizes tokens." in r_fco[1]["output"]
-    assert r1["tools"][0]["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
-    assert "nullable" not in r1["tools"][0]["parameters"]["properties"]["tags"]
+    tags = r1["tools"][0]["parameters"]["properties"]["tags"]
+    assert tags["anyOf"][0]["items"] == {"type": "string"}
+    assert tags["anyOf"][1] == {"type": "null"}
     assert r1["tools"][0]["parameters"]["properties"]["Arguments"]["additionalProperties"] is True
     assert "properties" not in r1["tools"][0]["parameters"]["properties"]["Arguments"]
 

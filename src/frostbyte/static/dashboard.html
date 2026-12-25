@@ -2262,6 +2262,8 @@
         <span id="quota-section-title">Account Quotas</span>
       </div>
       <div class="toolbar" style="gap:8px;">
+        <button type="button" class="chip" data-qprov="antigravity" aria-pressed="false" onclick="setQuotaProvider('antigravity', this)">Antigravity</button>
+        <button type="button" class="chip" data-qprov="codex" aria-pressed="false" onclick="setQuotaProvider('codex', this)">Codex</button>
         <span class="pill purple">Account Limits &amp; Burn Rate</span>
       </div>
     </div>
@@ -3286,6 +3288,8 @@
           <span id="prompt-meta" class="panel-meta">Waiting for main MITM request</span>
         </div>
         <div class="toolbar">
+          <button type="button" class="chip" data-pprov="gemini" aria-pressed="false" onclick="setPromptProvider('gemini', this)">Gemini</button>
+          <button type="button" class="chip" data-pprov="codex" aria-pressed="false" onclick="setPromptProvider('codex', this)">Codex</button>
           <span id="prompt-pending-badge" class="pill amber is-hidden">0 pending</span>
           <button id="btn-prompt-compact-manifests" type="button" class="btn" aria-pressed="false" onclick="toggleCompactManifests()" title="Compress &lt;skills&gt; and &lt;mcp_servers&gt; into compact 1-line manifests">Compact Manifests: OFF</button>
           <button id="btn-prompt-minify" type="button" class="btn" aria-pressed="false" onclick="toggleMinifySchemas()" title="Minify active tool &amp; JSON parameter descriptions (cache-stable)">Minify Schemas: OFF</button>
@@ -4223,7 +4227,11 @@ function _hasQuotaData(q, refreshAvail) {
 }
 
 function _resolveQuotaProvider(mitm) {
-  return 'antigravity';
+  if (quotaProviderFilter === 'antigravity' || quotaProviderFilter === 'codex') return quotaProviderFilter;
+  mitm = mitm || {};
+  const hasAg = _hasQuotaData(mitm.quota, mitm.quota_refresh_available);
+  const hasCx = _hasQuotaData(mitm.codex_quota, mitm.codex_quota_refresh_available);
+  return !hasAg && hasCx ? 'codex' : 'antigravity';
 }
 
 function setQuotaProvider(provider, el) {
@@ -4237,7 +4245,11 @@ function setQuotaProvider(provider, el) {
 }
 
 function _resolvePromptProvider(mitm) {
-  return 'gemini';
+  if (promptProviderFilter === 'gemini' || promptProviderFilter === 'codex') return promptProviderFilter;
+  mitm = mitm || {};
+  const gComps = (mitm.prompt_catalog || {}).components;
+  const cComps = (mitm.codex_prompt_catalog || {}).components;
+  return !(Array.isArray(gComps) && gComps.length) && Array.isArray(cComps) && cComps.length ? 'codex' : 'gemini';
 }
 
 function setPromptProvider(provider, el) {

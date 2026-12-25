@@ -126,6 +126,22 @@ def _sync_pkg_tree(pkg_src: Path, bundled_pkg: Path) -> None:
                 pass
 
 
+def _remove_stale_agents_dir(agents_dst: Path) -> None:
+    """Remove leftover installed agents/ tree when repo plugin/agents/ no longer exists."""
+    for existing in sorted(agents_dst.rglob("*"), reverse=True):
+        try:
+            if existing.is_file() or existing.is_symlink():
+                existing.unlink()
+            elif existing.is_dir():
+                existing.rmdir()
+        except OSError:
+            pass
+    try:
+        agents_dst.rmdir()
+    except OSError:
+        pass
+
+
 def install_plugin(
     *,
     source_root: Path | None = None,
@@ -149,8 +165,11 @@ def install_plugin(
     shutil.copy2(plugin_src / "rules" / "AGENTS.md", rules_dest / "AGENTS.md")
 
     agents_src = plugin_src / "agents"
+    agents_dst = dest / "agents"
     if agents_src.is_dir():
-        _sync_pkg_tree(agents_src, dest / "agents")
+        _sync_pkg_tree(agents_src, agents_dst)
+    elif agents_dst.is_dir():
+        _remove_stale_agents_dir(agents_dst)
 
     scripts_dest = dest / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)
@@ -186,15 +205,24 @@ def check_plugin_sync(plugin_dir: Path, source_root: Path | None = None) -> list
             drifted.append(f"plugin/{rel}")
 
     agents_src = plugin_src / "agents"
+    agents_dst = plugin_dir / "agents"
+    expected_agents: set[Path] = set()
     if agents_src.is_dir():
-        agents_dst = plugin_dir / "agents"
         for src_file in sorted(agents_src.rglob("*")):
             if not src_file.is_file():
                 continue
             rel_agent = src_file.relative_to(agents_src)
+            expected_agents.add(rel_agent)
             dst_file = agents_dst / rel_agent
             if not dst_file.is_file() or _file_sha256(src_file) != _file_sha256(dst_file):
                 drifted.append(f"plugin/agents/{rel_agent.as_posix()}")
+    if agents_dst.is_dir():
+        for dst_file in sorted(agents_dst.rglob("*")):
+            if not dst_file.is_file():
+                continue
+            rel_agent = dst_file.relative_to(agents_dst)
+            if rel_agent not in expected_agents:
+                drifted.append(f"plugin/agents/{rel_agent.as_posix()} (stale)")
 
     pkg_src = repo_root / "src" / "frostbyte"
     bundled_pkg = plugin_dir / "scripts" / "_pkg" / "frostbyte"
@@ -553,8 +581,11 @@ def _install_codex_local_plugin(
     shutil.copy2(plugin_src / "rules" / "AGENTS.md", rules_dest / "AGENTS.md")
 
     agents_src = plugin_src / "agents"
+    agents_dst = dest / "agents"
     if agents_src.is_dir():
-        _sync_pkg_tree(agents_src, dest / "agents")
+        _sync_pkg_tree(agents_src, agents_dst)
+    elif agents_dst.is_dir():
+        _remove_stale_agents_dir(agents_dst)
 
     scripts_dest = dest / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)

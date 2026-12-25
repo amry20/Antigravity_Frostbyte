@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import json
 import uuid
 from typing import Any
 
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
+from ._protocol import UpstreamProtocolError, iter_sse_events
 
 _INT_SCHEMA_KEYS = frozenset({"minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"})
 _DROP_SCHEMA_KEYS = frozenset({"$schema", "$id", "additionalProperties"})
@@ -26,49 +28,57 @@ def extract_system_text(gemini_req: dict[str, Any]) -> str:
 
 
 def normalize_json_schema(schema: Any, *, drop_additional: bool = False) -> dict[str, Any]:
-    """Normalize Gemini function parameter schemas for OpenAI / Anthropic."""
+    """Normalize schema nodes, never property names or literal JSON data.
+
+    Definitions are deliberately opaque: refs and their targets must stay intact.
+    """
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
 
-    def _walk(node: Any, depth: int = 0) -> Any:
-        if isinstance(node, list):
-            return [_walk(x, depth + 1) for x in node]
+    maps = {"properties", "patternProperties", "dependentSchemas"}
+    singles = {"items", "additionalProperties", "additionalItems", "contains", "not",
+               "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
+    arrays = {"anyOf", "oneOf", "allOf", "prefixItems"}
+
+    def walk(node: Any, *, root: bool = False) -> Any:
         if not isinstance(node, dict):
-            return node
+            return deepcopy(node)
         out: dict[str, Any] = {}
-        for k, v in node.items():
-            if k in {"$schema", "$id", "nullable"}:
+        for key, value in node.items():
+            if key in {"$schema", "$id", "nullable"}:
                 continue
-            if drop_additional and k == "additionalProperties":
+            if drop_additional and key == "additionalProperties":
                 continue
-            if k == "type" and isinstance(v, str):
-                out[k] = v.lower()
-            elif k in _INT_SCHEMA_KEYS and isinstance(v, str) and v.isdigit():
-                out[k] = int(v)
+            if key == "type":
+                out[key] = value.lower() if isinstance(value, str) else [
+                    t.lower() if isinstance(t, str) else t for t in value
+                ] if isinstance(value, list) else deepcopy(value)
+            elif key in _INT_SCHEMA_KEYS and isinstance(value, str) and value.isdigit():
+                out[key] = int(value)
+            elif key in maps and isinstance(value, dict):
+                out[key] = {name: walk(child) for name, child in value.items()}
+            elif key in singles:
+                out[key] = [walk(child) for child in value] if isinstance(value, list) else walk(value)
+            elif key in arrays and isinstance(value, list):
+                out[key] = [walk(child) for child in value]
             else:
-                out[k] = _walk(v, depth + 1)
+                out[key] = deepcopy(value)
         if out.get("type") == "array" and "items" not in out:
             out["items"] = {"type": "string"}
         if out.get("type") == "object":
-            if depth == 0:
-                if "properties" not in out:
-                    out["properties"] = {}
-            else:
-                props = out.get("properties")
-                if props is None or (isinstance(props, dict) and len(props) == 0):
-                    out.pop("properties", None)
-                    if not drop_additional and "additionalProperties" not in out:
-                        out["additionalProperties"] = True
+            if root:
+                out.setdefault("properties", {})
+            elif not out.get("properties"):
+                out.pop("properties", None)
+                if not drop_additional:
+                    out.setdefault("additionalProperties", True)
+        if node.get("nullable") is True:
+            # Wrapping also handles enum/const/$ref: a type union alone does not
+            # permit null when another constraint excludes it.
+            out = {"anyOf": [out, {"type": "null"}]}
         return out
 
-    result = _walk(schema)
-    if not isinstance(result, dict):
-        return {"type": "object", "properties": {}}
-    if result.get("type") != "object":
-        result.setdefault("type", "object")
-    if result.get("type") == "object" and "properties" not in result:
-        result["properties"] = {}
-    return result
+    return walk(schema, root=True)
 
 
 def extract_gemini_tools(gemini_req: dict[str, Any]) -> list[dict[str, Any]]:
@@ -155,20 +165,21 @@ def format_sse_data(obj: dict[str, Any]) -> bytes:
 
 
 def parse_json_args(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
+    """Parse a complete JSON object; never fabricate arguments from bad JSON."""
+    from ._protocol import UpstreamProtocolError
+
     if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return {}
         try:
-            val = json.loads(s)
-            if isinstance(val, dict):
-                return val
-            return {"value": val}
-        except Exception:
-            return {"_raw": s}
-    return {}
+            raw = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        except (ValueError, TypeError) as exc:
+            raise UpstreamProtocolError("Tool arguments are not valid complete JSON") from exc
+    if not isinstance(raw, dict):
+        raise UpstreamProtocolError("Tool arguments must be a JSON object")
+    try:
+        json.dumps(raw, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise UpstreamProtocolError("Tool arguments contain invalid JSON values") from exc
+    return raw
 
 
 def extract_function_response_text(fr: dict[str, Any]) -> str:

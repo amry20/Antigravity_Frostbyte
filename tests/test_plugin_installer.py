@@ -113,3 +113,21 @@ def test_install_antigravity_pre_invocation_hook_merges_existing(tmp_path: Path)
     cmd = parsed["frostbyte-pre-invocation"]["PreInvocation"][0]["command"]
     assert "--pre-invocation" in cmd
     assert "hook_entry.py" in cmd
+
+
+def test_removes_stale_agents_when_repo_agents_dir_deleted(tmp_path: Path) -> None:
+    import shutil
+
+    repo = _make_fake_repo(tmp_path / "repo")
+    target = tmp_path / "installed"
+    install_plugin(source_root=repo, target_dir=target)
+    assert (target / "agents" / "fb-challenger.md").is_file()
+
+    shutil.rmtree(repo / "plugin" / "agents")
+    drifted = check_plugin_sync(target, source_root=repo)
+    assert len(drifted) == 1
+    assert "plugin/agents/fb-challenger.md (stale)" in drifted[0]
+
+    install_plugin(source_root=repo, target_dir=target)
+    assert not (target / "agents").exists()
+    assert check_plugin_sync(target, source_root=repo) == []
