@@ -29,6 +29,30 @@ class CompositeToolsTests(unittest.TestCase):
         self.assertLessEqual(len(capped.encode("utf-8")), 8800)
         self.assertIn("capped at 8,800 B", capped)
 
+    def test_evidence_budget_preserves_exact_lines_and_continuation(self) -> None:
+        import re
+        f = self.root / "evidence.txt"
+        lines = [f"evidence_{i:04d} " + "é" * 45 for i in range(300)]
+        f.write_text("\n".join(lines), encoding="utf-8")
+        out = read_slices([{"path": str(f), "start_line": 1, "end_line": 300}])
+        self.assertLessEqual(len(out.encode("utf-8")), 7500)
+        self.assertIn("PARTIAL", out)
+        numbered = re.findall(r"(?m)^(\d+): (.*)$", out)
+        self.assertTrue(numbered)
+        for n, text in numbered:
+            self.assertEqual(text, lines[int(n) - 1])
+        next_line = int(re.search(r"start_line=(\d+)", out).group(1))
+        self.assertEqual(next_line, int(numbered[-1][0]) + 1)
+        resumed = read_slices([{"path": str(f), "start_line": next_line, "end_line": next_line + 2}])
+        self.assertIn(lines[next_line - 1], resumed)
+
+    def test_search_default_budget_does_not_expand_with_context(self) -> None:
+        f = self.root / "matches.py"
+        f.write_text("\n".join(f"needle_{i} = '" + "x" * 180 + "'" for i in range(200)), encoding="utf-8")
+        out = batch_search([{"path": str(f), "pattern": "needle"}], max_results_per_query=100, context_lines=3)
+        self.assertLessEqual(len(out.encode("utf-8")), 7500)
+        self.assertTrue("TRUNCATED" in out or "capped" in out or "omitted" in out)
+
     def test_read_slices_multiple_files(self) -> None:
         f1 = self.root / "a.py"
         f2 = self.root / "b.py"

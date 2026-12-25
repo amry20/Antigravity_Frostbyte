@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from frostbyte.condenser import condense
 from frostbyte.safe_mode import detect_safe_mode
+from .turn_budget import budget_new_tool_batch
 
 from .checkpoint_compactor import *  # noqa: F401, F403
 from .epoch_compactor import *  # noqa: F401, F403
@@ -1096,13 +1097,17 @@ class PrefixRewriter:
                 pruned_tail, pruned_skills = prune_idle_skill_messages(cur[safe_tail_start:])
                 if pruned_skills:
                     cur = list(cur[:safe_tail_start]) + list(pruned_tail)
-            tail_rewritten = eager_rw or pre_rw or th_rewritten or pruned_skills
-            tail_raw = eager_raw + pre_raw + th_raw
-            tail_out_chars = eager_out + pre_out + th_out
+            cur, budget_rw, budget_raw, budget_out = budget_new_tool_batch(
+                cur, start=safe_tail_start, store=self.context_store,
+            )
+            tail_rewritten = eager_rw or pre_rw or th_rewritten or pruned_skills or budget_rw
+            tail_raw = eager_raw + pre_raw + th_raw + budget_raw
+            tail_out_chars = eager_out + pre_out + th_out + budget_out
 
             freeze_end = -1
             if not pruned_skills and len(cur) == n:
-                freeze_end = max(first_unfrozen, n - 1) if self.tail_eager_min_chars > 0 else n
+                # Budget decisions must include the latest message in persisted replay.
+                freeze_end = n if budget_rw else (max(first_unfrozen, n - 1) if self.tail_eager_min_chars > 0 else n)
             elif pruned_skills and safe_tail_start > first_unfrozen:
                 # Even when idle skills were pruned in the active tail, freeze untouched
                 # historical messages before safe_tail_start so the next turn does not rescan them.

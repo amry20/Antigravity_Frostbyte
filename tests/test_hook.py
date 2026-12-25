@@ -23,6 +23,27 @@ from frostbyte.runner import decode_command_b64
 
 
 class TestHookContract(unittest.TestCase):
+    def test_tool_spill_read_budget_and_explicit_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / ".system_generated" / "steps" / "119" / "output.txt"
+            f.parent.mkdir(parents=True)
+            f.write_text("\n".join(f"{i}: " + "x" * 100 for i in range(411)), encoding="utf-8")
+            cfg = Config(data_dir=Path(tmp) / "data", guard_read_dedup=False)
+            payload = {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(f), "StartLine": 1, "EndLine": 800}}}
+            result = process_hook_payload(payload, config=cfg)
+            self.assertEqual(result["decision"], "allow")
+            end = result["overwrite"]["EndLine"]
+            self.assertLess(end, 80)
+            self.assertIn("PARTIAL", result["reason"])
+            self.assertLessEqual(sum(len(x.encode("utf-8")) + 1 for x in f.read_text().splitlines()[:end]), 7500)
+            payload["toolCall"]["args"].update(StartLine=end + 1, EndLine=end + 5)
+            self.assertEqual(process_hook_payload(payload, config=cfg), {"decision": "allow"})
+            f.write_text("x" * 50000, encoding="utf-8")
+            payload["toolCall"]["args"].update(StartLine=1, EndLine=1)
+            self.assertEqual(process_hook_payload(payload, config=cfg)["decision"], "deny")
+            payload["toolCall"]["args"]["ByteOffset"] = 0
+            self.assertEqual(process_hook_payload(payload, config=cfg), {"decision": "allow"})
+
     def test_test_evidence_command_ignores_quoted_reason_and_plan_vote(self) -> None:
         self.assertFalse(
             _looks_like_test_evidence_command(

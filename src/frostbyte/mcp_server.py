@@ -135,7 +135,7 @@ _TOOLS = [
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Max response bytes (default 16000, max 32768)"},
+                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 7500, max 32768). Prefer targeted ranges/symbols; large overrides may spill to disk."},
             },
             "required": ["requests"],
         },
@@ -615,7 +615,7 @@ def handle_mcp_request(
                 default_slice_bytes = (
                     SAFE_INLINE_OUTLINE_MAX_BYTES
                     if _is_outline_only_requests(raw_reqs or [])
-                    else 16000
+                    else 7500
                 )
                 req_max_bytes = _opt_int(args, "max_bytes", default_slice_bytes, minimum=256, maximum=32768)
                 text = read_slices(
@@ -651,7 +651,7 @@ def handle_mcp_request(
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
-                default_search_bytes = 16000 if ctx_lines > 0 else 12000
+                default_search_bytes = 7500
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 text = batch_search(
                     list(raw_qs or []),

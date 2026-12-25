@@ -2721,6 +2721,25 @@ def process_hook_payload(
                 if suffix in _NON_TEXT_SUFFIXES:
                     return {"decision": "allow"}
                 hint = _build_read_guard_hint(cfg, abs_path, suffix)
+                # Spill files are tool results, not an invitation to reload a full dump.
+                # Bound the actual bytes even when a broad range passes the line guard.
+                normalized_path = abs_path.replace("\\", "/").lower()
+                is_tool_spill = "/.system_generated/steps/" in normalized_path and normalized_path.endswith("/output.txt")
+                spill_offset = args.get("ByteOffset", args.get("byte_offset"))
+                if is_tool_spill and tool_name in {"read_file", "view_file"} and not is_mcp and spill_offset is None:
+                    spill_cap = min(cfg.guard_read_max_bytes, 7500)
+                    spill_start = start_line if isinstance(start_line, int) and not isinstance(start_line, bool) and start_line >= 1 else 1
+                    spill_end = end_line if isinstance(end_line, int) and not isinstance(end_line, bool) and end_line >= spill_start else spill_start + 79
+                    requested_size = _slice_byte_size_up_to(file_path, spill_start, spill_end, spill_cap)
+                    if requested_size is not None and requested_size > spill_cap:
+                        fitted = _fit_slice_end_to_bytes(file_path, spill_start, spill_end, spill_cap)
+                        if fitted is None:
+                            return {"decision": "deny", "reason": "Tool output line exceeds evidence budget. Search for the needed evidence or use explicit ByteOffset pagination; do not infer omitted content."}
+                        return {
+                            "decision": "allow",
+                            "overwrite": {"StartLine": spill_start, "EndLine": fitted},
+                            "reason": f"PARTIAL tool output: limited to lines {spill_start}-{fitted}. Search or read needed lines starting at {fitted + 1}; do not infer omitted evidence.",
+                        }
                 if not bounded:
                     grace_lines = min(40, max(0, cfg.guard_read_max_lines // 5)) if suffix not in _DATA_LOG_SUFFIXES else 0
                     line_count = _count_file_lines_up_to(file_path, cfg.guard_read_max_lines + grace_lines)

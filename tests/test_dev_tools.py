@@ -2098,13 +2098,13 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertNotIn("memory.md", txt_code)
             self.assertNotIn("docs]", txt_code)
 
-    def test_read_slices_default_16kb_and_mcp_32kb_cap(self) -> None:
+    def test_read_slices_default_7500_and_mcp_32kb_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = Config(data_dir=root / "data")
             store = ContextStore(cfg.context_db_path)
             reqs = []
-            # Four slices exceed the 16 KB default and fit in the explicit 32 KB budget.
+            # Four slices exceed the 7.5 KB default and fit in the explicit 32 KB budget.
             for idx in range(4):
                 p = root / f"mod_{idx}.c"
                 lines = [f"int mod_{idx}_line_{i:03d} = {i}; // " + ("a" * 35) for i in range(60)]
@@ -2113,8 +2113,10 @@ class TestDevToolsAndToolchains(unittest.TestCase):
 
             out = read_slices(reqs)
             self.assertIn("remaining slices omitted", out)
-            self.assertIn("mod_2_line_059", out)
-            self.assertNotIn("mod_3_line_059", out)
+            self.assertLessEqual(len(out.encode("utf-8")), 7500)
+            self.assertIn("mod_0_line_059", out)
+            self.assertNotIn("mod_1_line_059", out)
+            self.assertIn("mod_1.c", out)  # omitted evidence remains discoverable
 
             # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
             resp = handle_mcp_request(

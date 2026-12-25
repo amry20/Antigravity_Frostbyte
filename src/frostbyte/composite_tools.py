@@ -130,7 +130,7 @@ def read_slices(
 
     reqs = requests[:25]
     if max_bytes is None:
-        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(16000)
+        default_cap = SAFE_INLINE_OUTLINE_MAX_BYTES if _is_outline_only_requests(reqs) else _env_max_bytes(7500)
         max_bytes = max(256, int(default_cap))
     else:
         max_bytes = max(256, int(max_bytes))
@@ -280,8 +280,32 @@ def read_slices(
                 elif rsid is not None:
                     omitted_labels.append(f"source_id={rsid}")
             omitted_tail = f": {', '.join(omitted_labels[:8])}" + (" ..." if len(omitted_labels) > 8 else "") if omitted_labels else ""
-            cap_hint = " — pass max_bytes up to 32768" if max_bytes < 32768 else ""
+            cap_hint = " — read only the needed range/symbol; increase max_bytes explicitly only when necessary"
             parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
+            break
+        if used_bytes + b_len > max_bytes:
+            # Keep exact complete source lines, never an unmarked partial code line.
+            remaining = max_bytes - used_bytes
+            kept: list[str] = []
+            kept_bytes = 0
+            for line in block.splitlines(keepends=True):
+                line_bytes = len(line.encode("utf-8", errors="replace"))
+                if kept_bytes + line_bytes > max(0, remaining - 650):
+                    break
+                kept.append(line)
+                kept_bytes += line_bytes
+            shown = "".join(kept)
+            numbered = re.findall(r"(?m)^(\d+):", shown)
+            next_line = int(numbered[-1]) + 1 if numbered else start_line
+            source = f"source_id={raw_sid}" if raw_sid is not None else raw_path
+            notice = (
+                f"\n[PARTIAL: capped at {max_bytes:,} B; not the full requested evidence. "
+                f"Continue {source} start_line={next_line}, end_line={next_line + 40}; "
+                "or request a narrower symbol/outline page. For an oversized single line use "
+                "targeted search or native ByteOffset pagination. "
+                "Read omitted evidence before editing or exhaustive claims.]"
+            )
+            parts.append(shown + notice)
             break
         parts.append(block)
         used_bytes += b_len
@@ -1252,11 +1276,7 @@ def batch_search(
     max_results_per_query = max(1, min(100, int(max_results_per_query or 20)))
     ctx = max(0, min(12, int(context_lines or 0)))
     if max_bytes is None:
-        base_cap = _env_max_bytes(12000)
-        if ctx > 0:
-            max_bytes = min(max(base_cap, 16000), base_cap + ctx * 1000)
-        else:
-            max_bytes = base_cap
+        max_bytes = _env_max_bytes(7500)
     max_bytes = max(256, int(max_bytes))
     base_root = (root or Path.cwd()).resolve()
     rg_bin = shutil.which("rg")
