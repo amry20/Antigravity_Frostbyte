@@ -1999,7 +1999,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    max-height: 440px;
+    max-height: clamp(520px, 70vh, 920px);
     overflow-y: auto;
     padding-right: 6px;
     scrollbar-width: thin;
@@ -2053,7 +2053,7 @@
   .byom-model-list {
     display: flex;
     flex-direction: column;
-    max-height: 132px;
+    max-height: 360px;
     overflow-y: auto;
     scrollbar-width: thin;
     scrollbar-color: var(--border-strong) transparent;
@@ -7354,10 +7354,7 @@ async function loadByomState() {
       syncBadge.className = 'byom-pill ' + (ideOk ? 'ok' : '');
       syncBadge.textContent = (ideOk ? 'IDE Synced' : 'IDE Not Synced') + (cliCount ? ' · CLI ' + cliCount : '');
     }
-    let activeModels = 0;
-    _byomProviders.forEach(p => { if (p.enabled) (p.models || []).forEach(m => { if (m.enabled && !m.hidden) activeModels++; }); });
-    const cntBadge = document.getElementById('byom-count-badge');
-    if (cntBadge) cntBadge.textContent = activeModels + ' model aktif di picker';
+    _byomRefreshActiveCount();
 
     const elEn = document.getElementById('byom-enabled');
     const elOrch = document.getElementById('byom-unlock-orch');
@@ -7750,9 +7747,23 @@ function byomToggleFetchedModel(modelId) {
   byomSyncChipsFromInput();
 }
 
+function _byomRefreshActiveCount() {
+  let activeModels = 0;
+  _byomProviders.forEach(p => {
+    if (p.enabled) (p.models || []).forEach(m => { if (m.enabled && !m.hidden) activeModels++; });
+  });
+  const cntBadge = document.getElementById('byom-count-badge');
+  if (cntBadge) cntBadge.textContent = activeModels + ' model aktif di picker';
+}
+
 function renderByomProviders(providers) {
   const host = document.getElementById('byom-providers-list');
   if (!host) return;
+  const prevHostScroll = host.scrollTop;
+  const prevModelScrolls = new Map();
+  host.querySelectorAll('.byom-model-list[data-provider-id]').forEach(el => {
+    prevModelScrolls.set(el.dataset.providerId, el.scrollTop);
+  });
   if (!providers.length) {
     host.innerHTML = '<div class="byom-empty">Belum ada provider BYOM.<br>Pilih preset di panel kiri atau klik <b>Detect Local</b> untuk Ollama / LM Studio.</div>';
     return;
@@ -7767,9 +7778,9 @@ function renderByomProviders(providers) {
           <span id="probe-${esc(p.id)}-${esc(m.id)}" style="font-size:11px"></span>
         </div>
         <div class="byom-model-actions">
-          <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked})"> Active</label>
-          <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{hidden:this.checked})"> Hidden</label>
-          <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{reasoning:this.checked})"> Thinking</label>
+          <label><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{enabled:this.checked},this)"> Active</label>
+          <label><input type="checkbox" ${m.hidden ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{hidden:this.checked},this)"> Hidden</label>
+          <label><input type="checkbox" ${m.reasoning ? 'checked' : ''} onchange="byomToggleModel('${esc(p.id)}','${esc(m.id)}',{reasoning:this.checked},this)"> Thinking</label>
           <button type="button" class="btn" style="padding:2px 8px;font-size:11px" onclick="byomProbeModel('${esc(p.id)}','${esc(m.id)}')">Test</button>
         </div>
       </div>`).join('');
@@ -7788,9 +7799,14 @@ function renderByomProviders(providers) {
             <button type="button" class="btn byom-btn-danger" style="padding:3px 9px;font-size:11px" onclick="byomDeleteProvider('${esc(p.id)}')">Delete</button>
           </div>
         </div>
-        <div class="byom-model-list">${modelsHtml || '<div class="byom-model-row" style="color:var(--muted)">Belum ada model. Klik Fetch All.</div>'}</div>
+        <div class="byom-model-list" data-provider-id="${esc(p.id)}">${modelsHtml || '<div class="byom-model-row" style="color:var(--muted)">Belum ada model. Klik Fetch All.</div>'}</div>
       </div>`;
   }).join('');
+  host.querySelectorAll('.byom-model-list[data-provider-id]').forEach(el => {
+    const saved = prevModelScrolls.get(el.dataset.providerId);
+    if (typeof saved === 'number') el.scrollTop = saved;
+  });
+  host.scrollTop = prevHostScroll;
 }
 
 async function byomSaveProvider() {
@@ -7827,13 +7843,39 @@ async function byomDeleteProvider(id) {
   loadByomState();
 }
 
-async function byomToggleModel(provider_id, model_id, patch) {
-  await fetch('/api/byom/model/toggle', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider_id, model_id, ...patch })
-  });
-  loadByomState();
+let _byomToggleInFlight = 0;
+
+async function byomToggleModel(provider_id, model_id, patch, checkboxEl) {
+  const row = checkboxEl ? checkboxEl.closest('.byom-model-row') : null;
+  if (row && 'enabled' in patch) {
+    row.classList.toggle('is-off', !patch.enabled);
+  }
+  const prov = _byomProviders.find(p => p.id === provider_id);
+  const mod = prov && (prov.models || []).find(m => m.id === model_id);
+  if (mod) {
+    Object.assign(mod, patch);
+    _byomRefreshActiveCount();
+  }
+  _byomToggleInFlight++;
+  try {
+    const res = await fetch('/api/byom/model/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_id, model_id, ...patch })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'toggle failed');
+    if (_byomToggleInFlight === 1 && data.config && Array.isArray(data.config.providers)) {
+      _byomProviders = data.config.providers;
+      _byomRefreshActiveCount();
+    }
+  } catch (e) {
+    if (checkboxEl) checkboxEl.checked = !checkboxEl.checked;
+    loadByomState();
+  } finally {
+    _byomToggleInFlight = Math.max(0, _byomToggleInFlight - 1);
+  }
 }
 
 async function byomProbeModel(provider_id, model_id) {
