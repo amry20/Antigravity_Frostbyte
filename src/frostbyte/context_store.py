@@ -1149,6 +1149,7 @@ def externalize_large_function_responses(
     preserve_latest: bool = False,
     preserve_latest_max_bytes: int = 24576,
     skip_msg_indices: set[int] | None = None,
+    skip_part_indices: dict[int, set[int]] | None = None,
 ) -> dict[str, Any]:
     """Archive oversized ``functionResponse`` payloads into ``ContextStore`` in-place.
 
@@ -1158,7 +1159,14 @@ def externalize_large_function_responses(
     ``fb_search`` / ``frostbyte ctx-search`` instead of replaying megabytes.
     """
     if not isinstance(contents, list) or min_bytes < 4096:
-        return {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
+        return {
+            "externalized": 0,
+            "saved_chars": 0,
+            "raw_chars": 0,
+            "out_chars": 0,
+            "raw_preserved_indices": [],
+            "raw_preserved_parts": [],
+        }
 
     def _archive_text(
         raw_text: str,
@@ -1167,16 +1175,18 @@ def externalize_large_function_responses(
         source_type: str | None = None,
         preview_text: str | None = None,
         extra_meta: dict[str, Any] | None = None,
+        min_bytes_override: int | None = None,
     ) -> tuple[str, int, int] | None:
         if not isinstance(raw_text, str):
             return None
+        eff_min = min_bytes if min_bytes_override is None else max(4096, int(min_bytes_override))
         basis = preview_text if preview_text is not None else raw_text
-        if len(basis) <= head_chars + tail_chars + 256 or len(basis) * 4 < min_bytes:
+        if len(basis) <= head_chars + tail_chars + 256 or len(basis) * 4 < eff_min:
             return None
         if _ARCHIVED_MARKER in raw_text or "<SYSTEM_MESSAGE>" in raw_text:
             return None
         raw_bytes = len(basis) if basis.isascii() else len(basis.encode("utf-8", errors="replace"))
-        if raw_bytes < min_bytes:
+        if raw_bytes < eff_min:
             return None
         ctype = source_type or ("markdown" if ("\n#" in raw_text or raw_text.lstrip().startswith("#")) else "text")
         res = store.index_text(label, raw_text, source_type=ctype)
@@ -1221,19 +1231,29 @@ def externalize_large_function_responses(
             if fc_id and inner_tool:
                 call_inner_by_id[fc_id] = inner_tool
     raw_preserved_indices: list[int] = []
+    raw_preserved_parts: list[tuple[int, int]] = []
     skip_set = skip_msg_indices or set()
+    skip_part_map = skip_part_indices or {}
     preserved_last_part_indices: set[int] = set()
+    batch_capped_last = False
+    batch_part_floor = min(min_bytes, 4096)
     last_idx = (len(contents) - 1) if contents else -1
     limit_idx = last_idx if preserve_latest and contents else len(contents)
     if preserve_latest and contents:
         last_msg = contents[last_idx]
         if isinstance(last_msg, dict) and isinstance(last_msg.get("parts"), list):
-            large_last_parts: list[tuple[int, int, bool]] = []
+            candidate_last_parts: list[tuple[int, int, bool]] = []
             for p_idx, _lp in enumerate(last_msg["parts"]):
                 if not isinstance(_lp, dict):
                     continue
                 _lfr = _lp.get("functionResponse")
                 if not isinstance(_lfr, dict):
+                    continue
+                _lt = str(_lfr.get("name") or "tool").strip()
+                _lshort = _lt.rsplit("__", 1)[-1].rsplit(":", 1)[-1].lower()
+                _lid = str(_lfr.get("id") or "").strip()
+                _linner = call_inner_by_id.get(_lid, "")
+                if _lshort in _SKIP_EXTERNALIZE_TOOLS or _linner in _SKIP_EXTERNALIZE_TOOLS:
                     continue
                 try:
                     _lblob = json.dumps(_lfr.get("response"), ensure_ascii=False, separators=(",", ":"))
@@ -1241,30 +1261,36 @@ def externalize_large_function_responses(
                     _lblob = str(_lfr.get("response"))
                 _lbytes = len(_lblob.encode("utf-8", errors="replace"))
                 if (
-                    _lbytes >= min_bytes
+                    _lbytes >= batch_part_floor
                     and len(_lblob) > head_chars + tail_chars + 256
                     and _ARCHIVED_MARKER not in _lblob
                 ):
                     _low = _lblob.lower()
                     _has_err = any(tok in _low for tok in ("traceback", '"error"', "exception", "failed", "assertionerror"))
-                    large_last_parts.append((p_idx, _lbytes, _has_err))
-            if large_last_parts:
+                    candidate_last_parts.append((p_idx, _lbytes, _has_err))
+            large_last_parts = [item for item in candidate_last_parts if item[1] >= min_bytes]
+            total_cand_bytes = sum(sz for _, sz, _ in candidate_last_parts)
+            if (
+                preserve_latest_max_bytes > 0
+                and len(candidate_last_parts) >= 2
+                and total_cand_bytes > preserve_latest_max_bytes
+            ):
+                # Parallel tool responses in the latest turn exceed the batch cap
+                # (including sub-threshold siblings whose sum exceeds the cap):
+                # keep 1 highest-priority response raw (error first, else smallest) and
+                # archive the extra siblings BEFORE first send, pinning only the kept part.
+                pool = large_last_parts or candidate_last_parts
+                keep_candidate = min(
+                    pool,
+                    key=lambda item: (0 if item[2] else 1, item[1], item[0]),
+                )
+                preserved_last_part_indices.add(keep_candidate[0])
+                raw_preserved_parts.append((last_idx, keep_candidate[0]))
+                batch_capped_last = True
+                limit_idx = len(contents)
+            elif large_last_parts:
                 raw_preserved_indices.append(last_idx)
-                total_last_bytes = sum(sz for _, sz, _ in large_last_parts)
-                if (
-                    preserve_latest_max_bytes > 0
-                    and len(large_last_parts) >= 2
-                    and total_last_bytes > preserve_latest_max_bytes
-                ):
-                    # Parallel oversized tool responses in the latest turn exceed the batch cap:
-                    # keep 1 highest-priority response raw (error first, else smallest) and
-                    # archive the extra siblings BEFORE first send so the cache stays compact.
-                    keep_candidate = min(
-                        large_last_parts,
-                        key=lambda item: (0 if item[2] else 1, item[1], item[0]),
-                    )
-                    preserved_last_part_indices.add(keep_candidate[0])
-                    limit_idx = len(contents)
+                raw_preserved_parts.extend((last_idx, p_idx) for p_idx, _, _ in large_last_parts)
     for msg_idx in range(limit_idx):
         if msg_idx in skip_set:
             continue
@@ -1274,8 +1300,16 @@ def externalize_large_function_responses(
         parts = msg.get("parts")
         if not isinstance(parts, list):
             continue
+        skip_parts_for_msg = skip_part_map.get(msg_idx)
+        msg_min_bytes = (
+            batch_part_floor
+            if ((msg_idx == last_idx and batch_capped_last) or bool(skip_parts_for_msg))
+            else min_bytes
+        )
         for part_idx, part in enumerate(parts):
             if msg_idx == last_idx and preserved_last_part_indices and part_idx in preserved_last_part_indices:
+                continue
+            if skip_parts_for_msg and part_idx in skip_parts_for_msg:
                 continue
             if not isinstance(part, dict):
                 continue
@@ -1311,7 +1345,12 @@ def externalize_large_function_responses(
                         child_suffix = f"{path_suffix}.{k}" if path_suffix else str(k)
                         if isinstance(val, str):
                             lbl = f"tool:{tool_name}" if not path_suffix else f"tool:{tool_name}:{child_suffix}"
-                            archived = _archive_text(val, label=lbl, extra_meta=resp_meta)
+                            archived = _archive_text(
+                                val,
+                                label=lbl,
+                                extra_meta=resp_meta,
+                                min_bytes_override=msg_min_bytes,
+                            )
                             if archived is not None:
                                 stub, r_len, o_len = archived
                                 node[k] = stub
@@ -1324,7 +1363,12 @@ def externalize_large_function_responses(
                     for idx, item in enumerate(node):
                         child_suffix = f"{path_suffix}[{idx}]"
                         if isinstance(item, str):
-                            archived = _archive_text(item, label=f"tool:{tool_name}:{child_suffix}", extra_meta=resp_meta)
+                            archived = _archive_text(
+                                item,
+                                label=f"tool:{tool_name}:{child_suffix}",
+                                extra_meta=resp_meta,
+                                min_bytes_override=msg_min_bytes,
+                            )
                             if archived is not None:
                                 stub, r_len, o_len = archived
                                 node[idx] = stub
@@ -1335,7 +1379,7 @@ def externalize_large_function_responses(
                             _walk_and_externalize(item, child_suffix)
 
             if isinstance(resp, str):
-                archived = _archive_text(resp, label=f"tool:{tool_name}")
+                archived = _archive_text(resp, label=f"tool:{tool_name}", min_bytes_override=msg_min_bytes)
                 if archived is not None:
                     stub, r_len, o_len = archived
                     fr["response"] = stub
@@ -1347,7 +1391,7 @@ def externalize_large_function_responses(
                 if part_saved == 0 and not _contains_archived_marker(resp):
                     compact = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
                     if (
-                        len(compact.encode("utf-8", errors="replace")) >= min_bytes
+                        len(compact.encode("utf-8", errors="replace")) >= msg_min_bytes
                         and len(compact) > head_chars + tail_chars + 256
                     ):
                         pretty = json.dumps(resp, indent=2, ensure_ascii=False)
@@ -1356,6 +1400,7 @@ def externalize_large_function_responses(
                             label=f"tool:{tool_name}",
                             source_type="text",
                             preview_text=compact,
+                            min_bytes_override=msg_min_bytes,
                         )
                         if archived is not None:
                             stub, r_len, o_len = archived
@@ -1379,6 +1424,7 @@ def externalize_large_function_responses(
         "raw_chars": ext_raw_chars,
         "out_chars": ext_out_chars,
         "raw_preserved_indices": raw_preserved_indices,
+        "raw_preserved_parts": raw_preserved_parts,
     }
 
 

@@ -310,6 +310,19 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
         self.assertEqual(wrapper2["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM")
         self.assertNotIn("maxOutputTokens", wrapper2["generationConfig"])
 
+    def test_thinking_budget_cap_honored_on_reasoning_turn(self) -> None:
+        contents = [{"role": "user", "parts": [{"text": "Design the architecture and analyze trade-offs."}]}]
+        wrapper = {"generationConfig": {"thinkingConfig": {"thinkingBudget": 16384}}}
+        res = shape_generation_config(
+            wrapper,
+            contents,
+            adaptive_thinking=False,
+            thinking_budget_cap=4096,
+        )
+        self.assertTrue(res["shaped"])
+        self.assertEqual(res["turn_kind"], "reasoning")
+        self.assertEqual(wrapper["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096)
+
     def test_auto_compact_config_defaults_and_validation(self) -> None:
         import os
         import tempfile
@@ -336,7 +349,8 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(defaults["compactor_priority"], "native_only")
             self.assertEqual(defaults["compact_mode"], "llm_fallback")
             self.assertEqual(defaults["compact_llm_model"], "gemini-3-flash")
-            self.assertEqual(defaults["thinking_budget_cap"], 8192)
+            self.assertEqual(defaults["thinking_budget_cap"], 4096)
+            self.assertEqual(defaults["native_checkpoint_max_tokens"], 140_000)
             self.assertEqual(defaults["max_output_tokens_cap"], 16_384)
             self.assertEqual(defaults["compact_min_messages"], 96)
             self.assertEqual(defaults["compact_min_chars"], 420_000)

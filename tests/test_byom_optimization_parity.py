@@ -346,3 +346,59 @@ def test_externalize_preserve_latest_pins_raw_index_across_turns(tmp_path):
     assert opt2.request["contents"][2] == opt1.request["contents"][2]
     assert "large tool output turn 2 payload" in json.dumps(opt2.request["contents"][4])
 
+
+def test_byom_batch_capped_parallel_parts_stay_archived_on_next_turn(tmp_path):
+    """Part-level pinning keeps batch-capped siblings archived on Turn 2 (no cache bust / leak)."""
+    configure(
+        tmp_path,
+        externalize_large_responses=True,
+        externalize_min_bytes=20480,
+        externalize_preserve_latest=True,
+        model_condense_enabled=False,
+    )
+    p1 = "\n".join(f"alpha_{i:04d}: " + ("a" * 80) for i in range(280))  # ~26 KB
+    p2 = "\n".join(f"beta_{i:04d}: " + ("b" * 80) for i in range(280))   # ~26 KB
+    req = request("ext-part-pin")
+    req["contents"] += [
+        {"role": "model", "parts": [
+            {"functionCall": {"name": "read_file", "args": {"path": "a.py"}}},
+            {"functionCall": {"name": "read_file", "args": {"path": "b.py"}}},
+        ]},
+        {"role": "user", "parts": [
+            {"functionResponse": {"name": "read_file", "response": {"output": p1}}},
+            {"functionResponse": {"name": "read_file", "response": {"output": p2}}},
+        ]},
+    ]
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-compatible")
+
+    opt1 = optimizer.optimize(req, target=t)
+    assert opt1.externalized_count == 1
+    assert "[frostbyte: archived in ContextStore source #" in json.dumps(opt1.request["contents"][2])
+
+    req["contents"] += [
+        {"role": "model", "parts": [{"text": "Done."}]},
+        {"role": "user", "parts": [{"text": "Continue"}]},
+    ]
+    opt2 = optimizer.optimize(req, target=t)
+    assert opt2.externalized_count == 1
+    assert opt2.request["contents"][2] == opt1.request["contents"][2]
+
+
+def test_byom_native_only_falls_back_to_auto_compact_with_native_cap(tmp_path):
+    """BYOM has no native Antigravity checkpoint, so native_only falls back to auto_compact."""
+    configure(
+        tmp_path,
+        auto_compact=False,
+        compactor_priority="native_only",
+        native_checkpoint_max_tokens=80000,
+        compact_min_chars=420000,
+    )
+    req = request("byom-native-fallback")
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-compatible")
+    with patch.object(optimizer.rewriter, "apply", return_value={"skipped": True}) as rw:
+        optimizer.optimize(req, target=t)
+    assert rw.call_args.kwargs["auto_compact"] is True
+    assert rw.call_args.kwargs["compact_min_chars"] == 240000
+

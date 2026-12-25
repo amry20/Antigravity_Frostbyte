@@ -179,11 +179,7 @@ def shape_generation_config(
     # 1. Thinking budget / level shaping
     target_budget: int | None = None
     if thinking_budget_cap > 0:
-        # Preserve deeper reasoning on non-routine turns when cap is below 8192
-        if turn_kind == "reasoning" and thinking_budget_cap < 8192:
-            target_budget = 8192
-        else:
-            target_budget = thinking_budget_cap
+        target_budget = thinking_budget_cap
     if adaptive_thinking and turn_kind == "routine_tool" and routine_thinking_budget > 0:
         if has_tc or thinking_budget_cap > 0:
             target_budget = (
@@ -458,7 +454,7 @@ def default_shaping_config() -> dict[str, Any]:
         in {"1", "true", "yes", "on"},
         "routine_thinking_level": os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_LEVEL", "LOW").strip().upper(),
         "routine_thinking_budget": int(os.environ.get("FROSTBYTE_MITM_ROUTINE_THINKING_BUDGET", "1024")),
-        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "8192")),
+        "thinking_budget_cap": int(os.environ.get("FROSTBYTE_MITM_THINKING_BUDGET", "4096")),
         "max_output_tokens_cap": int(os.environ.get("FROSTBYTE_MITM_MAX_OUTPUT_TOKENS", "16384")),
         "auto_compact": os.environ.get("FROSTBYTE_MITM_AUTO_COMPACT", "0").strip().lower()
         in {"1", "true", "yes", "on"},
@@ -510,7 +506,7 @@ def default_shaping_config() -> dict[str, Any]:
         "compact_summary_budget": max(2_000, int(os.environ.get("FROSTBYTE_MITM_COMPACT_SUMMARY_BUDGET", "12000"))),
         "compact_keep_recent_turns": max(0, int(os.environ.get("FROSTBYTE_MITM_COMPACT_KEEP_RECENT_TURNS", "8"))),
         "native_checkpoint_max_tokens": max(
-            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "120000"))
+            0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_MAX_TOKENS", "140000"))
         ),
         "native_checkpoint_token_threshold": max(
             0, int(os.environ.get("FROSTBYTE_MITM_NATIVE_CHECKPOINT_TOKEN_THRESHOLD", "90000"))

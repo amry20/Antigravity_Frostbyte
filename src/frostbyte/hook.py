@@ -425,46 +425,62 @@ def _check_and_record_turn_read_budget(
         return None
 
     cache_path = _session_read_cache_path(cfg, sid)
-    entries = _load_session_reads(cache_path)
-    now = time.time()
-    tb = entries.get("__turn_budget__")
-    same_turn = False
-    if isinstance(tb, dict):
-        prev_ts = float(tb.get("ts", 0.0) or 0.0)
-        prev_step = tb.get("step_idx")
-        if step_idx is not None and isinstance(prev_step, int):
-            same_turn = (prev_step == step_idx) and (0.0 <= now - prev_ts <= 30.0)
-        else:
-            same_turn = 0.0 <= now - prev_ts <= 4.0
-    used = int(tb.get("bytes", 0) or 0) if (same_turn and isinstance(tb, dict)) else 0
+    lock_path = cache_path.with_suffix(".lock")
+    try:
+        from contextlib import nullcontext
+        from .collab_blackboard import file_flock
+        lock_cm = file_flock(lock_path, timeout_sec=2.0)
+    except Exception:
+        from contextlib import nullcontext
+        lock_cm = nullcontext()
 
-    if used == 0 or used + est_bytes <= budget:
-        entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + est_bytes}
-        _save_session_reads(cache_path, entries)
-        return None
+    def _run_budget_check() -> dict[str, Any] | None:
+        entries = _load_session_reads(cache_path)
+        now = time.time()
+        tb = entries.get("__turn_budget__")
+        same_turn = False
+        if isinstance(tb, dict):
+            prev_ts = float(tb.get("ts", 0.0) or 0.0)
+            prev_step = tb.get("step_idx")
+            if step_idx is not None and isinstance(prev_step, int):
+                same_turn = (prev_step == step_idx) and (0.0 <= now - prev_ts <= 30.0)
+            else:
+                same_turn = 0.0 <= now - prev_ts <= 4.0
+        used = int(tb.get("bytes", 0) or 0) if (same_turn and isinstance(tb, dict)) else 0
 
-    remaining = max(0, budget - used)
-    if remaining >= 2048 and _effective_auto_slice_read(cfg):
-        s_line = eff_start if isinstance(eff_start, int) and eff_start >= 1 else 1
-        e_line = eff_end if isinstance(eff_end, int) and eff_end >= s_line else (s_line + cfg.guard_read_max_lines - 1)
-        fitted = _fit_slice_end_to_bytes(file_path, s_line, e_line, remaining)
-        if fitted is not None and fitted >= s_line:
-            fitted_bytes = _slice_byte_size_up_to(file_path, s_line, fitted, remaining + 1) or remaining
-            entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + fitted_bytes}
+        if used == 0 or used + est_bytes <= budget:
+            entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + est_bytes}
             _save_session_reads(cache_path, entries)
-            return {
-                "decision": "allow",
-                "overwrite": {"StartLine": s_line, "EndLine": fitted},
-            }
+            return None
 
-    return {
-        "decision": "deny",
-        "reason": (
-            f"Per-turn read budget ({budget:,} B) reached ({used:,} B already read in this turn). "
-            "Use `fb_read_slices(requests=[{\"path\": ..., \"outline\": true}])` or `symbol=...`, "
-            "or read the remaining file in the next turn."
-        ),
-    }
+        remaining = max(0, budget - used)
+        if remaining >= 2048 and _effective_auto_slice_read(cfg):
+            s_line = eff_start if isinstance(eff_start, int) and eff_start >= 1 else 1
+            e_line = eff_end if isinstance(eff_end, int) and eff_end >= s_line else (s_line + cfg.guard_read_max_lines - 1)
+            fitted = _fit_slice_end_to_bytes(file_path, s_line, e_line, remaining)
+            if fitted is not None and fitted >= s_line:
+                fitted_bytes = _slice_byte_size_up_to(file_path, s_line, fitted, remaining + 1) or remaining
+                entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + fitted_bytes}
+                _save_session_reads(cache_path, entries)
+                return {
+                    "decision": "allow",
+                    "overwrite": {"StartLine": s_line, "EndLine": fitted},
+                }
+
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Per-turn read budget ({budget:,} B) reached ({used:,} B already read in this turn). "
+                "Use `fb_read_slices(requests=[{\"path\": ..., \"outline\": true}])` or `symbol=...`, "
+                "or read the remaining file in the next turn."
+            ),
+        }
+
+    try:
+        with lock_cm:
+            return _run_budget_check()
+    except TimeoutError:
+        return _run_budget_check()
 
 
 def _check_and_record_session_read(
@@ -2950,6 +2966,20 @@ def process_hook_payload(
                                         )
                                         if dedup_decision is not None:
                                             return dedup_decision
+                                        turn_decision = _check_and_record_turn_read_budget(
+                                            cfg,
+                                            sid=sid,
+                                            tool_name=tool_name,
+                                            is_mcp=is_mcp,
+                                            file_path=file_path,
+                                            start_line=slice_start,
+                                            end_line=fitted_end,
+                                            step_idx=step_idx,
+                                            existing_overwrite=None if is_noop_bounded else overwrite_args,
+                                        )
+                                        if turn_decision is not None:
+                                            _invalidate_session_reads(cfg, sid, abs_path)
+                                            return turn_decision
                                         _reset_discovery_streak(cfg, sid)
                                         if is_noop_bounded:
                                             return {"decision": "allow"}

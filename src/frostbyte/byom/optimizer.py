@@ -315,7 +315,16 @@ class BYOMRequestOptimizer:
             entry, idle_seconds, restarted = self.lifecycle.touch(session_key, now)
             user_boundary = is_user_boundary(contents)
             priority = str(cfg.get("compactor_priority", "native_only"))
-            auto_compact = bool(cfg.get("auto_compact", False)) and priority not in {"native_only", "off"} and user_boundary
+            native_cp_max_tokens = max(0, int(cfg.get("native_checkpoint_max_tokens", 0) or 0))
+            byom_native_fallback = (
+                priority == "native_only"
+                and native_cp_max_tokens > 0
+                and user_boundary
+            )
+            auto_compact = (
+                (bool(cfg.get("auto_compact", False)) and priority not in {"native_only", "off"} and user_boundary)
+                or byom_native_fallback
+            )
             if not identity or identity.startswith("msg0:"):
                 res.limitations.append("session_identity_uses_initial_message")
             if bool(cfg.get("model_condense_enabled", False)) and cfg.get("model_condense_mode") == "llm_fallback":
@@ -466,31 +475,57 @@ class BYOMRequestOptimizer:
                 res.stage_errors.append(f"expiry_prune:{type(exc).__name__}")
 
             # 4. Externalize oversized tool responses into FrostByte ContextStore
-            # Pin indices sent raw due to preserve_latest=True so they are never
-            # retroactively externalized inside a warm cached prefix on later turns.
+            # Pin messages/parts sent raw due to preserve_latest=True so they are never
+            # retroactively externalized inside a warm cached prefix on later turns,
+            # while batch-capped sibling parts stay archived deterministically.
             try:
                 if bool(cfg.get("externalize_large_responses", True)):
-                    ext_min = max(4096, int(cfg.get("externalize_min_bytes", 32768)))
+                    ext_min = max(4096, int(cfg.get("externalize_min_bytes", 20480)))
                     ext_preserve_latest = bool(cfg.get("externalize_preserve_latest", True))
                     raw_pinned = entry.get("ext_preserved_indices")
                     ext_pinned = {
                         int(i) for i in raw_pinned
                         if isinstance(i, int) and 0 <= i < len(contents)
                     } if isinstance(raw_pinned, list) else set()
+                    raw_pinned_parts = entry.get("ext_preserved_parts")
+                    ext_pinned_parts: dict[int, set[int]] = {}
+                    if isinstance(raw_pinned_parts, list):
+                        for pair in raw_pinned_parts:
+                            if (
+                                isinstance(pair, (list, tuple))
+                                and len(pair) == 2
+                                and isinstance(pair[0], int)
+                                and isinstance(pair[1], int)
+                                and 0 <= pair[0] < len(contents)
+                                and pair[1] >= 0
+                                and pair[0] not in ext_pinned
+                            ):
+                                ext_pinned_parts.setdefault(int(pair[0]), set()).add(int(pair[1]))
                     ext_res = externalize_large_function_responses(
                         contents,
                         self._get_context_store(),
                         min_bytes=ext_min,
                         preserve_latest=ext_preserve_latest,
                         skip_msg_indices=ext_pinned or None,
+                        skip_part_indices=ext_pinned_parts or None,
                     )
                     newly_preserved = ext_res.get("raw_preserved_indices") or []
                     if newly_preserved:
                         ext_pinned.update(int(i) for i in newly_preserved)
+                    newly_preserved_parts = ext_res.get("raw_preserved_parts") or []
+                    for _mi, _pi in newly_preserved_parts:
+                        if int(_mi) not in ext_pinned:
+                            ext_pinned_parts.setdefault(int(_mi), set()).add(int(_pi))
                     if ext_pinned:
                         entry["ext_preserved_indices"] = sorted(ext_pinned)
                     elif "ext_preserved_indices" in entry:
                         entry.pop("ext_preserved_indices", None)
+                    if ext_pinned_parts:
+                        entry["ext_preserved_parts"] = sorted(
+                            [mi, pi] for mi, pset in ext_pinned_parts.items() for pi in pset
+                        )
+                    elif "ext_preserved_parts" in entry:
+                        entry.pop("ext_preserved_parts", None)
                     if int(ext_res.get("externalized") or 0) > 0:
                         res.externalized_count = int(ext_res.get("externalized") or 0)
                         res.externalized_saved_chars = int(ext_res.get("saved_chars") or 0)
@@ -509,13 +544,19 @@ class BYOMRequestOptimizer:
 
             rw_result: dict[str, Any] = {"skipped": True, "messages": len(contents), "contents": contents}
             try:
+                cfg_compact_min_chars = int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))
+                eff_compact_min_chars = (
+                    min(cfg_compact_min_chars, native_cp_max_tokens * 3)
+                    if byom_native_fallback
+                    else max(240_000 if priority == "native_first" else 0, cfg_compact_min_chars)
+                )
                 rw_result = self.rewriter.apply(
                     contents,
                     auto_compact=auto_compact,
                     model=model_name,
                     context_config_hash=ctx_hash,
                     compact_min_messages=max(80 if priority == "native_first" else 0, int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))),
-                    compact_min_chars=max(240_000 if priority == "native_first" else 0, int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))),
+                    compact_min_chars=eff_compact_min_chars,
                     base_prefix_chars=len(json.dumps({k: v for k, v in wrapper.items() if k != "contents"}, ensure_ascii=False)),
                     idle_seconds=idle_seconds,
                     idle_compact_ttl_sec=float(cfg.get("idle_compact_ttl_sec", 0)),

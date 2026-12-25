@@ -280,15 +280,15 @@ class TestFrostShield(unittest.TestCase):
             long_md.write_text("\n".join(f"- Line {i:02d}: " + ("x" * 680) for i in range(60)), encoding="utf-8")
             cfg = Config(data_dir=Path(tmp), guard_reads=True, guard_read_max_lines=200, guard_read_max_bytes=16384)
 
-            # 1. Unbounded read_file -> auto-slices EndLine to fit <= 32768 bytes (no deny!)
+            # 1. Unbounded read_file -> auto-slices EndLine to fit <= 16384 bytes (no deny!)
             res_unbounded = process_hook_payload(
                 {"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(long_md)}}},
                 config=cfg,
             )
             self.assertEqual(res_unbounded["decision"], "allow")
             self.assertEqual(res_unbounded["overwrite"]["StartLine"], 1)
-            self.assertGreater(res_unbounded["overwrite"]["EndLine"], 30)
-            self.assertLess(res_unbounded["overwrite"]["EndLine"], 60)
+            self.assertGreater(res_unbounded["overwrite"]["EndLine"], 15)
+            self.assertLess(res_unbounded["overwrite"]["EndLine"], 30)
 
             # 2. Bounded read_file 1..60 (> 32 KB) -> shrinks EndLine to fit <= 32768 bytes
             res_bounded = process_hook_payload(
@@ -320,10 +320,10 @@ class TestFrostShield(unittest.TestCase):
             )
             self.assertEqual(res_222, {"decision": "allow"})
 
-            # 5. Default Config uses 513 lines with 32 KB slice cap
+            # 5. Default Config uses 240 lines with 16 KB byte cap
             default_cfg = Config(data_dir=Path(tmp))
-            self.assertEqual(default_cfg.guard_read_max_lines, 513)
-            self.assertEqual(default_cfg.guard_read_max_bytes * 2, 32768)
+            self.assertEqual(default_cfg.guard_read_max_lines, 240)
+            self.assertEqual(default_cfg.guard_read_max_bytes, 16384)
 
     def test_100_turn_replay_cache_integrity_checkpoint_compression_and_latency(self) -> None:
         import asyncio

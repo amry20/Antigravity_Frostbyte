@@ -176,10 +176,78 @@ class ContextStoreTests(unittest.TestCase):
         )
         # Error sibling stays raw; the 2 non-error oversized siblings are archived before first send.
         self.assertEqual(res["externalized"], 2)
-        self.assertEqual(res["raw_preserved_indices"], [0])
+        self.assertEqual(res["raw_preserved_indices"], [])
+        self.assertEqual(res["raw_preserved_parts"], [(0, 1)])
         self.assertIn("[frostbyte: archived in ContextStore source #", latest_msg["parts"][0]["functionResponse"]["response"]["output"])
         self.assertEqual(latest_msg["parts"][1]["functionResponse"]["response"]["output"], big_err)
         self.assertIn("[frostbyte: archived in ContextStore source #", latest_msg["parts"][2]["functionResponse"]["response"]["output"])
+
+        # Turn 2 replay: raw IDE history with skip_part_indices={0: {1}} must stay byte-identical
+        # (siblings stay archived; no un-externalization leak or prefix cache bust).
+        turn2_msg0 = {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": big_ok_1}}},
+                {"functionResponse": {"name": "run_command", "response": {"output": big_err}}},
+                {"functionResponse": {"name": "read_file", "response": {"output": big_ok_2}}},
+            ],
+        }
+        turn2_contents = [turn2_msg0, {"role": "model", "parts": [{"text": "Investigating."}]}]
+        res2 = externalize_large_function_responses(
+            turn2_contents,
+            self.store,
+            min_bytes=4096,
+            preserve_latest=True,
+            preserve_latest_max_bytes=24576,
+            skip_part_indices={0: {1}},
+        )
+        self.assertEqual(res2["externalized"], 2)
+        self.assertEqual(turn2_msg0, latest_msg)
+
+    def test_preserve_latest_batch_cap_archives_sub_threshold_parallel_siblings(self) -> None:
+        # 4 parallel parts of ~10 KB each (40 KB total > 24 KB cap), each below min_bytes=20480.
+        parts_raw = [
+            ("subthreshold payload " + f"file_{i} " + ("x" * 60) + "\n") * 120
+            for i in range(4)
+        ]
+        turn1_msg = {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": txt}}}
+                for txt in parts_raw
+            ],
+        }
+        res1 = externalize_large_function_responses(
+            [turn1_msg],
+            self.store,
+            min_bytes=20480,
+            preserve_latest=True,
+            preserve_latest_max_bytes=24576,
+        )
+        self.assertEqual(res1["externalized"], 3)
+        self.assertEqual(res1["raw_preserved_indices"], [])
+        self.assertEqual(len(res1["raw_preserved_parts"]), 1)
+        kept_idx = res1["raw_preserved_parts"][0][1]
+        self.assertEqual(turn1_msg["parts"][kept_idx]["functionResponse"]["response"]["output"], parts_raw[kept_idx])
+
+        # Turn 2 replay stays byte-identical using skip_part_indices.
+        turn2_msg = {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": txt}}}
+                for txt in parts_raw
+            ],
+        }
+        res2 = externalize_large_function_responses(
+            [turn2_msg, {"role": "model", "parts": [{"text": "ok"}]}],
+            self.store,
+            min_bytes=20480,
+            preserve_latest=True,
+            preserve_latest_max_bytes=24576,
+            skip_part_indices={0: {kept_idx}},
+        )
+        self.assertEqual(res2["externalized"], 3)
+        self.assertEqual(turn2_msg, turn1_msg)
 
     def test_externalize_snaps_head_and_tail_to_line_boundaries(self) -> None:
         raw_lines = [f"LINE_{i:03d}: payload token alpha beta gamma delta" for i in range(1, 220)]

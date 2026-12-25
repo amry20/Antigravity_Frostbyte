@@ -309,6 +309,7 @@ class MitmPipeline:
         # due to preserve_latest=True so they are never retroactively externalized
         # inside a warm prefix when later messages arrive (persisted in prune_epochs.json).
         self._externalize_preserved_raw_indices: dict[tuple[str, ...], set[int]] = {}
+        self._externalize_preserved_raw_parts: dict[tuple[str, ...], dict[int, set[int]]] = {}
         self._prune_epochs_path = d / "prune_epochs.json"
         self._prune_epochs: dict[tuple[str, ...], dict[str, Any]] = self._load_prune_epochs()
         # Native /compact Epoch Memory pins: byte-stable per (scope, sha256(msg0_text))
@@ -772,6 +773,13 @@ class MitmPipeline:
             stub_idxs = [int(x) for x in (v.get("stub_indices") or []) if isinstance(x, int) and x >= 0]
             model_idxs = [int(x) for x in (v.get("model_summary_indices") or []) if isinstance(x, int) and x >= 0]
             ext_raw_idxs = [int(x) for x in (v.get("externalize_raw_indices") or []) if isinstance(x, int) and x >= 0]
+            ext_raw_parts = [
+                [int(pair[0]), int(pair[1])]
+                for pair in (v.get("externalize_raw_parts") or [])
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+                and isinstance(pair[0], int) and pair[0] >= 0
+                and isinstance(pair[1], int) and pair[1] >= 0
+            ]
             raw_sk = v.get("session_key")
             if isinstance(raw_sk, list) and all(isinstance(x, str) for x in raw_sk):
                 sk = tuple(raw_sk)
@@ -788,6 +796,7 @@ class MitmPipeline:
                         "stub_indices": sorted(set(stub_idxs)),
                         "model_summary_indices": sorted(set(model_idxs)),
                         "externalize_raw_indices": sorted(set(ext_raw_idxs)),
+                        "externalize_raw_parts": sorted({(p[0], p[1]) for p in ext_raw_parts}),
                         "memory_digest": str(v.get("memory_digest") or ""),
                         "memory_rev": int(v.get("memory_rev") or 0),
                         "memory_block": str(v.get("memory_block") or ""),
@@ -801,6 +810,11 @@ class MitmPipeline:
             out[sk] = rec
             if rec.get("externalize_raw_indices"):
                 self._externalize_preserved_raw_indices[sk] = set(rec["externalize_raw_indices"])
+            if rec.get("externalize_raw_parts"):
+                pmap: dict[int, set[int]] = {}
+                for mi, pi in rec["externalize_raw_parts"]:
+                    pmap.setdefault(int(mi), set()).add(int(pi))
+                self._externalize_preserved_raw_parts[sk] = pmap
         return out
 
     def _load_model_cache_ttls(self) -> dict[str, float]:
@@ -847,8 +861,19 @@ class MitmPipeline:
             payload: dict[str, Any] = {}
             for sk, v in trimmed.items():
                 ext_idxs = sorted(self._externalize_preserved_raw_indices.get(sk) or set(v.get("externalize_raw_indices") or []))
-                rec = {**v, "externalize_raw_indices": ext_idxs, "session_key": list(sk)}
+                part_map = self._externalize_preserved_raw_parts.get(sk)
+                if part_map:
+                    ext_parts = sorted([mi, pi] for mi, pset in part_map.items() for pi in pset)
+                else:
+                    ext_parts = [list(p) for p in (v.get("externalize_raw_parts") or [])]
+                rec = {
+                    **v,
+                    "externalize_raw_indices": ext_idxs,
+                    "externalize_raw_parts": ext_parts,
+                    "session_key": list(sk),
+                }
                 v["externalize_raw_indices"] = ext_idxs
+                v["externalize_raw_parts"] = ext_parts
                 key_h = hashlib.sha256(json.dumps(list(sk), ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
                 payload[key_h] = rec
             self._prune_epochs_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3520,21 +3545,37 @@ class MitmPipeline:
                         f"cutoff={prune_cutoff} preserved_idx={expiry_res.get('preserved_last_test_idx')} "
                         f"stub_idx={_estub_disp} reapply={not expiry_committed_new}",
                     )
-            ext_res: dict[str, Any] = {"externalized": 0, "saved_chars": 0, "raw_chars": 0, "out_chars": 0, "raw_preserved_indices": []}
+            ext_res: dict[str, Any] = {
+                "externalized": 0,
+                "saved_chars": 0,
+                "raw_chars": 0,
+                "out_chars": 0,
+                "raw_preserved_indices": [],
+                "raw_preserved_parts": [],
+            }
             if eff_ext_enabled:
                 _ext_pinned = self._externalize_preserved_raw_indices.get(session_key) if session_key is not None else None
+                _ext_pinned_parts = self._externalize_preserved_raw_parts.get(session_key) if session_key is not None else None
                 ext_res = externalize_large_function_responses(
                     contents,
                     self._get_context_store(),
                     min_bytes=eff_ext_min_bytes,
                     preserve_latest=eff_ext_preserve_latest and codex_meta is None,
                     skip_msg_indices=_ext_pinned,
+                    skip_part_indices=_ext_pinned_parts,
                 )
-                if session_key is not None and ext_res.get("raw_preserved_indices"):
+                if session_key is not None and (ext_res.get("raw_preserved_indices") or ext_res.get("raw_preserved_parts")):
                     _ext_set = self._externalize_preserved_raw_indices.setdefault(session_key, set())
+                    _ext_pmap = self._externalize_preserved_raw_parts.setdefault(session_key, {})
                     _prev_len = len(_ext_set)
-                    _ext_set.update(int(i) for i in ext_res["raw_preserved_indices"])
-                    if len(_ext_set) > _prev_len:
+                    _prev_parts = sum(len(s) for s in _ext_pmap.values())
+                    _ext_set.update(int(i) for i in (ext_res.get("raw_preserved_indices") or []))
+                    for _mi, _pi in (ext_res.get("raw_preserved_parts") or []):
+                        if int(_mi) not in _ext_set:
+                            _ext_pmap.setdefault(int(_mi), set()).add(int(_pi))
+                    _cur_parts = sum(len(s) for s in _ext_pmap.values())
+                    if len(_ext_set) > _prev_len or _cur_parts > _prev_parts:
+                        _ser_parts = sorted([mi, pi] for mi, pset in _ext_pmap.items() for pi in pset)
                         if session_key not in self._prune_epochs:
                             self._prune_epochs[session_key] = {
                                 "mode": "externalize_pin",
@@ -3543,10 +3584,12 @@ class MitmPipeline:
                                 "stub_indices": [],
                                 "model_summary_indices": [],
                                 "externalize_raw_indices": sorted(_ext_set),
+                                "externalize_raw_parts": _ser_parts,
                                 "updated_at": time.time(),
                             }
                         else:
                             self._prune_epochs[session_key]["externalize_raw_indices"] = sorted(_ext_set)
+                            self._prune_epochs[session_key]["externalize_raw_parts"] = _ser_parts
                             self._prune_epochs[session_key]["updated_at"] = time.time()
                         self._save_prune_epochs()
                 if ext_res["externalized"] > 0:

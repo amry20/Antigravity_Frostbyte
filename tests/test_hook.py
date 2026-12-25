@@ -1281,6 +1281,48 @@ class TestHookContract(unittest.TestCase):
             )
             self.assertEqual(r4["decision"], "allow")
 
+    def test_bounded_auto_slice_still_enforces_per_turn_read_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                data_dir=root / "data",
+                guard_reads=True,
+                guard_read_max_lines=240,
+                guard_read_max_bytes=16384,
+                guard_read_turn_max_bytes=24576,
+            )
+            f1 = root / "wide1.txt"
+            f2 = root / "wide2.txt"
+            # 100 lines x ~500 B = ~50 KB (> bounded_byte_cap=32768)
+            wide_body = "\n".join(f"row_{i:03d}: " + ("z" * 490) for i in range(100)) + "\n"
+            f1.write_text(wide_body, encoding="utf-8")
+            f2.write_text(wide_body, encoding="utf-8")
+
+            r1 = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "bounded-turn-sid",
+                    "stepIdx": 9,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f1), "StartLine": 1, "EndLine": 100}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(r1["decision"], "allow")
+            self.assertIn("overwrite", r1)
+
+            # Second parallel bounded auto-slice in same step must hit per-turn budget (denied, not bypassed)
+            r2 = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "bounded-turn-sid",
+                    "stepIdx": 9,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": 100}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(r2["decision"], "deny")
+            self.assertIn("Per-turn read budget", r2["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
