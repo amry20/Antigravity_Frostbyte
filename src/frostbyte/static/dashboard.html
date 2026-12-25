@@ -2254,7 +2254,7 @@
     </article>
   </section>
 
-  <!-- Antigravity Quota Meters (5-Hour & 1-Week) -->
+  <!-- Shared account quota meters (selected provider, 5-Hour & 1-Week) -->
   <section id="sec-quota" class="grid-12 section-frame quota-frame" aria-label="Account quota meters">
     <div class="section-frame-head">
       <div class="section-frame-title">
@@ -2304,46 +2304,6 @@
       </div>
       <div class="quota-meta-row">
         <span id="quota-1w-sub">Waiting for weekly bucket / loadCodeAssist via MITM</span>
-      </div>
-    </article>
-
-    <article id="cgpt-quota-5h-card" class="kpi-card span-6 is-hidden">
-      <div class="kpi-head">
-        <span class="kpi-label">ChatGPT 5-Hour Quota</span>
-        <div class="quota-head-right">
-          <button id="btn-cgpt-quota-refresh" type="button" class="btn" style="padding:2px 8px;font-size:11px;" onclick="refreshChatGPTQuota(true)" title="Fetch latest ChatGPT Codex quota from chatgpt.com/backend-api/wham/usage">Refresh</button>
-          <span id="cgpt-quota-5h-badge" class="kpi-badge accent">Codex</span>
-        </div>
-      </div>
-      <div class="kpi-body">
-        <div id="cgpt-quota-5h-val" class="kpi-val">—</div>
-        <span id="cgpt-quota-5h-reset" class="panel-meta mono">-</span>
-      </div>
-      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgpt-quota-5h-track">
-        <div id="cgpt-quota-5h-fill" class="quota-meter-fill empty"></div>
-      </div>
-      <div class="quota-meta-row">
-        <span id="cgpt-quota-5h-sub">ChatGPT OAuth (wham/usage)</span>
-      </div>
-    </article>
-
-    <article id="cgpt-quota-1w-card" class="kpi-card span-6 is-hidden">
-      <div class="kpi-head">
-        <span class="kpi-label">ChatGPT Weekly Quota</span>
-        <div class="quota-head-right">
-          <span id="cgpt-quota-plan-badge" class="pill blue is-hidden">Plan: -</span>
-          <span id="cgpt-quota-1w-badge" class="kpi-badge purple">Codex</span>
-        </div>
-      </div>
-      <div class="kpi-body">
-        <div id="cgpt-quota-1w-val" class="kpi-val">—</div>
-        <span id="cgpt-quota-1w-reset" class="panel-meta mono">-</span>
-      </div>
-      <div class="quota-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="cgpt-quota-1w-track">
-        <div id="cgpt-quota-1w-fill" class="quota-meter-fill empty"></div>
-      </div>
-      <div class="quota-meta-row">
-        <span id="cgpt-quota-1w-sub">ChatGPT OAuth (wham/usage)</span>
       </div>
     </article>
 
@@ -3288,8 +3248,6 @@
           <span id="prompt-meta" class="panel-meta">Waiting for main MITM request</span>
         </div>
         <div class="toolbar">
-          <button type="button" class="chip" data-pprov="gemini" aria-pressed="false" onclick="setPromptProvider('gemini', this)">Gemini</button>
-          <button type="button" class="chip" data-pprov="codex" aria-pressed="false" onclick="setPromptProvider('codex', this)">Codex</button>
           <span id="prompt-pending-badge" class="pill amber is-hidden">0 pending</span>
           <button id="btn-prompt-compact-manifests" type="button" class="btn" aria-pressed="false" onclick="toggleCompactManifests()" title="Compress &lt;skills&gt; and &lt;mcp_servers&gt; into compact 1-line manifests">Compact Manifests: OFF</button>
           <button id="btn-prompt-minify" type="button" class="btn" aria-pressed="false" onclick="toggleMinifySchemas()" title="Local conservative tool minify: preserve rules, literals and schema; character target is soft; no extra model requests">Minify Schemas: OFF</button>
@@ -3397,7 +3355,7 @@ let logModeFilter = 'all';
 let usageScopeFilter = 'main';
 let usageProviderFilter = 'all';
 let quotaProviderFilter = 'auto';
-let promptProviderFilter = 'auto';
+let chatGPTQuotaState = {connected: false, quota: null};
 let activeTab = 'overview';
 let latestData = null;
 let plainLogLines = [];
@@ -3843,6 +3801,10 @@ async function refreshQuotaNow() {
   }
   const prov = _resolveQuotaProvider((latestData && latestData.mitm) || {});
   try {
+    if (prov === 'codex' && chatGPTQuotaState.connected && !((latestData || {}).mitm || {}).codex_quota_refresh_available) {
+      await refreshChatGPTQuota(true);
+      return;
+    }
     const res = await fetch(`/api/quota/refresh?provider=${encodeURIComponent(prov)}`, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
@@ -4226,11 +4188,30 @@ function _hasQuotaData(q, refreshAvail) {
   );
 }
 
+function _getCodexQuota(mitm) {
+  const captured = (mitm || {}).codex_quota || {};
+  const oauth = chatGPTQuotaState.connected && chatGPTQuotaState.quota;
+  if (!oauth || (!oauth.primary && !oauth.secondary)) return captured;
+  const oauthTs = Number(oauth.fetched_at || 0) * 1000;
+  const capturedTs = Date.parse(captured.updated_at || '') || 0;
+  // Prefer a newer captured reading; do not combine windows from different accounts.
+  if (_hasQuotaData(captured, false) && capturedTs >= oauthTs) return captured;
+  const window = value => {
+    if (!value) return {available: false, remaining_pct: null};
+    const raw = value.remaining_percent ?? (value.used_percent == null ? null : 100 - Number(value.used_percent));
+    const pct = raw == null ? null : Number(raw);
+    return {available: pct !== null && Number.isFinite(pct), remaining_pct: pct,
+      reset_at: value.reset_time_iso || (value.reset_at ? new Date(value.reset_at * 1000).toISOString() : null)};
+  };
+  return {five_hour: window(oauth.primary), one_week: window(oauth.secondary),
+    tier: {name: oauth.plan_type || ''}, sources_seen: [oauth.source || 'wham/usage']};
+}
+
 function _resolveQuotaProvider(mitm) {
   if (quotaProviderFilter === 'antigravity' || quotaProviderFilter === 'codex') return quotaProviderFilter;
   mitm = mitm || {};
   const hasAg = _hasQuotaData(mitm.quota, mitm.quota_refresh_available);
-  const hasCx = _hasQuotaData(mitm.codex_quota, mitm.codex_quota_refresh_available);
+  const hasCx = _hasQuotaData(mitm.codex_quota, mitm.codex_quota_refresh_available) || chatGPTQuotaState.connected;
   return !hasAg && hasCx ? 'codex' : 'antigravity';
 }
 
@@ -4245,22 +4226,19 @@ function setQuotaProvider(provider, el) {
 }
 
 function _resolvePromptProvider(mitm) {
-  if (promptProviderFilter === 'gemini' || promptProviderFilter === 'codex') return promptProviderFilter;
   mitm = mitm || {};
-  const gComps = (mitm.prompt_catalog || {}).components;
-  const cComps = (mitm.codex_prompt_catalog || {}).components;
-  return !(Array.isArray(gComps) && gComps.length) && Array.isArray(cComps) && cComps.length ? 'codex' : 'gemini';
+  const main = mitm.prompt_catalog || {};
+  const codex = mitm.codex_prompt_catalog || {};
+  const hasMain = Array.isArray(main.components) && main.components.length > 0;
+  const hasCodex = Array.isArray(codex.components) && codex.components.length > 0;
+  if (!hasCodex) return 'gemini';
+  if (!hasMain) return 'codex';
+  // One inspector: show the latest real request, not a manually selected stale catalog.
+  const mainTs = Date.parse(main.updated_at || '') || 0;
+  const codexTs = Date.parse(codex.updated_at || '') || 0;
+  return codexTs > mainTs ? 'codex' : 'gemini';
 }
 
-function setPromptProvider(provider, el) {
-  promptProviderFilter = provider;
-  document.querySelectorAll('.chip[data-pprov]').forEach(c => {
-    const active = c === el;
-    c.classList.toggle('active', active);
-    c.setAttribute('aria-pressed', String(active));
-  });
-  if (latestData) renderPromptInspector(latestData);
-}
 
 function setPromptCat(cat, el) {
   promptCatFilter = cat;
@@ -4796,11 +4774,6 @@ function renderPromptInspector(d) {
   const outU = mitm.output_usage || {};
   const sc = outU.shaping_config || {};
   const pProv = _resolvePromptProvider(mitm);
-  document.querySelectorAll('.chip[data-pprov]').forEach(c => {
-    const active = c.getAttribute('data-pprov') === pProv;
-    c.classList.toggle('active', active);
-    c.setAttribute('aria-pressed', String(active));
-  });
   const cat = pProv === 'codex' ? (mitm.codex_prompt_catalog || {}) : (mitm.prompt_catalog || {});
   const savedList = Array.isArray(sc.disabled_prompt_components) ? sc.disabled_prompt_components : [];
   const strict = sc.codex_strict_strip === true;
@@ -4835,7 +4808,7 @@ function renderPromptInspector(d) {
   const metaEl = document.getElementById('prompt-meta');
   if (metaEl) {
     metaEl.textContent = cat.updated_at
-      ? `${comps.length} items · ${cat.model || '-'} · ${shortTime(cat.updated_at)}`
+      ? `${comps.length} items · ${pProv === 'codex' ? 'Codex' : 'Antigravity / BYOM'} · ${cat.model || '-'} · ${shortTime(cat.updated_at)}`
       : 'Waiting for main MITM request';
   }
   const rawEl = document.getElementById('prompt-raw-tok');
@@ -5557,8 +5530,8 @@ function renderQuotaMeters(d) {
   const lbl1w = document.getElementById('quota-1w-label');
   if (lbl1w) lbl1w.textContent = isCodex ? 'Codex 1-Week Quota' : 'Antigravity 1-Week Quota';
 
-  const q = (isCodex ? mitm.codex_quota : mitm.quota) || {};
-  const refreshAvail = isCodex ? mitm.codex_quota_refresh_available : mitm.quota_refresh_available;
+  const q = isCodex ? _getCodexQuota(mitm) : (mitm.quota || {});
+  const refreshAvail = isCodex ? (mitm.codex_quota_refresh_available || chatGPTQuotaState.connected) : mitm.quota_refresh_available;
   const btnQRef = document.getElementById('btn-quota-refresh');
   if (btnQRef && !btnQRef.dataset.busy) {
     const canRef = Boolean(refreshAvail);
@@ -7448,97 +7421,33 @@ function _applyCgptMeter(fillEl, remPct) {
 }
 
 function renderChatGPTQuota(quota, connected) {
+  chatGPTQuotaState = {quota: connected ? quota : null, connected: Boolean(connected)};
   const byomBox = document.getElementById('byom-cgpt-quota');
-  const card5h = document.getElementById('cgpt-quota-5h-card');
-  const card1w = document.getElementById('cgpt-quota-1w-card');
-  if (!connected) {
-    if (byomBox) byomBox.classList.add('is-hidden');
-    if (card5h) card5h.classList.add('is-hidden');
-    if (card1w) card1w.classList.add('is-hidden');
-    return;
-  }
-  if (byomBox) byomBox.classList.remove('is-hidden');
-  if (card5h) card5h.classList.remove('is-hidden');
-  if (card1w) card1w.classList.remove('is-hidden');
-
-  const p = quota && quota.primary ? quota.primary : null;
-  const s = quota && quota.secondary ? quota.secondary : null;
-  const plan = quota && quota.plan_type ? String(quota.plan_type) : '';
-  const srcLabel = quota && quota.source ? String(quota.source) : 'wham/usage';
-
-  const planBadge = document.getElementById('cgpt-quota-plan-badge');
-  if (planBadge) {
-    if (plan) {
-      planBadge.textContent = 'Plan: ' + plan;
-      planBadge.classList.remove('is-hidden');
+  if (byomBox) byomBox.classList.toggle('is-hidden', !connected);
+  for (const [key, win] of [['5h', quota && quota.primary], ['1w', quota && quota.secondary]]) {
+    const pct = document.getElementById(`byom-cgpt-${key}-pct`);
+    const fill = document.getElementById(`byom-cgpt-${key}-fill`);
+    const meta = document.getElementById(`byom-cgpt-${key}-meta`);
+    const raw = win && (win.remaining_percent ?? (win.used_percent == null ? null : 100 - Number(win.used_percent)));
+    const remaining = raw == null ? null : Number(raw);
+    if (!connected || remaining === null || !Number.isFinite(remaining)) {
+      if (pct) pct.textContent = '—';
+      if (meta) meta.textContent = 'Click Refresh Quota to load';
+      _applyCgptMeter(fill, 0);
     } else {
-      planBadge.classList.add('is-hidden');
+      if (pct) pct.textContent = remaining.toFixed(0) + '% left';
+      _applyCgptMeter(fill, remaining);
+      if (meta) meta.textContent = `${(100 - remaining).toFixed(0)}% used · ${_fmtCgptReset(win)}`;
     }
   }
-
-  // Primary (5-hour)
-  const pPctEl = document.getElementById('byom-cgpt-5h-pct');
-  const pFillEl = document.getElementById('byom-cgpt-5h-fill');
-  const pMetaEl = document.getElementById('byom-cgpt-5h-meta');
-  const ov5Val = document.getElementById('cgpt-quota-5h-val');
-  const ov5Res = document.getElementById('cgpt-quota-5h-reset');
-  const ov5Fill = document.getElementById('cgpt-quota-5h-fill');
-  const ov5Sub = document.getElementById('cgpt-quota-5h-sub');
-  const ov5Badge = document.getElementById('cgpt-quota-5h-badge');
-  if (p) {
-    const rem = Number(p.remaining_percent ?? (100 - Number(p.used_percent || 0)));
-    const used = Number(p.used_percent ?? (100 - rem));
-    const resetTxt = _fmtCgptReset(p);
-    if (pPctEl) pPctEl.textContent = rem.toFixed(0) + '% left';
-    _applyCgptMeter(pFillEl, rem);
-    if (pMetaEl) pMetaEl.textContent = `${used.toFixed(0)}% used · ${resetTxt}`;
-    if (ov5Val) ov5Val.textContent = rem.toFixed(0) + '%';
-    if (ov5Res) ov5Res.textContent = resetTxt;
-    _applyCgptMeter(ov5Fill, rem);
-    if (ov5Sub) ov5Sub.textContent = `${used.toFixed(0)}% used · source: ${srcLabel}`;
-    if (ov5Badge) ov5Badge.textContent = rem <= 0 ? 'Limit' : 'Live';
-  } else {
-    if (pPctEl) pPctEl.textContent = '—';
-    if (pMetaEl) pMetaEl.textContent = 'Click Refresh Quota to load';
-    if (ov5Val) ov5Val.textContent = '—';
-    if (ov5Res) ov5Res.textContent = 'Loading...';
-  }
-
-  // Secondary (Weekly)
-  const sPctEl = document.getElementById('byom-cgpt-1w-pct');
-  const sFillEl = document.getElementById('byom-cgpt-1w-fill');
-  const sMetaEl = document.getElementById('byom-cgpt-1w-meta');
-  const ov1Val = document.getElementById('cgpt-quota-1w-val');
-  const ov1Res = document.getElementById('cgpt-quota-1w-reset');
-  const ov1Fill = document.getElementById('cgpt-quota-1w-fill');
-  const ov1Sub = document.getElementById('cgpt-quota-1w-sub');
-  const ov1Badge = document.getElementById('cgpt-quota-1w-badge');
-  if (s) {
-    const rem = Number(s.remaining_percent ?? (100 - Number(s.used_percent || 0)));
-    const used = Number(s.used_percent ?? (100 - rem));
-    const resetTxt = _fmtCgptReset(s);
-    if (sPctEl) sPctEl.textContent = rem.toFixed(0) + '% left';
-    _applyCgptMeter(sFillEl, rem);
-    if (sMetaEl) sMetaEl.textContent = `${used.toFixed(0)}% used · ${resetTxt}`;
-    if (ov1Val) ov1Val.textContent = rem.toFixed(0) + '%';
-    if (ov1Res) ov1Res.textContent = resetTxt;
-    _applyCgptMeter(ov1Fill, rem);
-    if (ov1Sub) ov1Sub.textContent = `${used.toFixed(0)}% used · source: ${srcLabel}`;
-    if (ov1Badge) ov1Badge.textContent = rem <= 0 ? 'Limit' : 'Live';
-  } else {
-    if (sPctEl) sPctEl.textContent = '—';
-    if (sMetaEl) sMetaEl.textContent = 'Click Refresh Quota to load';
-    if (ov1Val) ov1Val.textContent = '—';
-    if (ov1Res) ov1Res.textContent = 'Loading...';
-  }
+  // OAuth quota uses the SAME overview meters as captured MITM quota.
+  renderQuotaMeters(latestData || {mitm: {}});
 }
 
 async function refreshChatGPTQuota(force) {
   const btn1 = document.getElementById('byom-cgpt-quota-btn');
-  const btn2 = document.getElementById('btn-cgpt-quota-refresh');
   if (force) {
     if (btn1) { btn1.disabled = true; btn1.textContent = 'Refreshing...'; }
-    if (btn2) { btn2.disabled = true; btn2.textContent = '...'; }
   }
   try {
     const res = await fetch('/api/byom/chatgpt/quota' + (force ? '?force=1' : ''), { cache: 'no-store' });
@@ -7555,7 +7464,6 @@ async function refreshChatGPTQuota(force) {
     }
   } finally {
     if (btn1) { btn1.disabled = false; btn1.textContent = 'Refresh Quota'; }
-    if (btn2) { btn2.disabled = false; btn2.textContent = 'Refresh'; }
   }
 }
 

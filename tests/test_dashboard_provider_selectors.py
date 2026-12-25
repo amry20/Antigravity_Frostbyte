@@ -1,4 +1,5 @@
-"""Execute dashboard provider selection logic without a browser or network."""
+"""Execute shared dashboard provider logic with Node, no browser/network."""
+import json
 from pathlib import Path
 import re
 import shutil
@@ -6,33 +7,35 @@ import subprocess
 
 import pytest
 
-
 DASHBOARD = Path(__file__).resolve().parents[1] / "src/frostbyte/static/dashboard.html"
 
 
-def test_provider_buttons_are_wired() -> None:
+def test_one_quota_meter_set_and_no_prompt_provider_buttons():
     html = DASHBOARD.read_text(encoding="utf-8")
-    for attr, provider, handler in (
-        ("qprov", "antigravity", "setQuotaProvider"),
-        ("qprov", "codex", "setQuotaProvider"),
-        ("pprov", "gemini", "setPromptProvider"),
-        ("pprov", "codex", "setPromptProvider"),
-    ):
-        button = re.search(rf'<button\b[^>]*data-{attr}="{provider}"[^>]*>', html)
+    quota = html.split('id="sec-quota"', 1)[1].split('id="panel-quota-history"', 1)[0]
+    assert quota.count('role="progressbar"') == 2  # One pair, not two provider-specific rows.
+    assert 'id="cgpt-quota-5h-card"' not in html
+    assert 'id="cgpt-quota-1w-card"' not in html
+    assert 'btn-cgpt-quota-refresh' not in html
+    assert 'data-pprov=' not in html
+    assert 'setPromptProvider' not in html
+    for provider in ('antigravity', 'codex'):
+        button = re.search(rf'<button\b[^>]*data-qprov="{provider}"[^>]*>', html)
         assert button is not None
-        assert f"{handler}('{provider}', this)" in button.group()
+        assert f"setQuotaProvider('{provider}', this)" in button.group()
         assert 'aria-pressed="false"' in button.group()
 
 
-def test_provider_selection_javascript() -> None:
+def test_shared_quota_and_automatic_prompt_selection_javascript():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required to execute dashboard JavaScript")
     html = DASHBOARD.read_text(encoding="utf-8")
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.S)
     functions = []
-    for name in ("_hasQuotaData", "_resolveQuotaProvider", "_resolvePromptProvider", "setQuotaProvider", "setPromptProvider"):
-        match = re.search(rf"^function {name}\([^\n]*\) \{{.*?^\}}", html, re.M | re.S)
+    for name in ("_hasQuotaData", "_getCodexQuota", "_resolveQuotaProvider", "_resolvePromptProvider",
+                 "setQuotaProvider", "renderQuotaMeters", "renderChatGPTQuota", "refreshQuotaNow"):
+        match = re.search(rf"^(?:async )?function {name}\([^\n]*\) \{{.*?^\}}", html, re.M | re.S)
         assert match is not None, name
         functions.append(match.group())
     program = r'''
@@ -41,53 +44,93 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 for (const script of input.scripts) new vm.Script(script);
-function chip() {
-  return {active: false, pressed: null,
-    classList: {toggle(_, active) {this.owner.active = active;}},
-    setAttribute(_, value) {this.pressed = value;}};
+function element() {
+  const classes = new Set();
+  return {textContent: '', style: {}, dataset: {}, attrs: {}, disabled: false,
+    classList: {toggle(k,v) {if(v) classes.add(k); else classes.delete(k);},
+      add(k) {classes.add(k);}, remove(k) {classes.delete(k);}},
+    setAttribute(k,v) {this.attrs[k] = v;}, getAttribute(k) {return this.attrs[k];}};
 }
-const quotaChips = [chip(), chip()];
-const promptChips = [chip(), chip()];
-for (const c of [...quotaChips, ...promptChips]) c.classList.owner = c;
-let quotaRenders = 0, promptRenders = 0;
+const elements = new Map();
+const quotaChips = [element(), element()];
+quotaChips[0].attrs['data-qprov'] = 'antigravity';
+quotaChips[1].attrs['data-qprov'] = 'codex';
+const meterCalls = [];
+let refreshOAuth = 0;
+const fetches = [];
 const ctx = {
-  quotaProviderFilter: 'auto', promptProviderFilter: 'auto', latestData: {mitm: {}},
-  document: {querySelectorAll: s => s.includes('qprov') ? quotaChips : promptChips},
-  renderQuotaMeters: () => quotaRenders++,
-  renderPromptInspector: () => promptRenders++,
+  quotaProviderFilter: 'auto', latestData: {mitm: {}},
+  chatGPTQuotaState: {connected: false, quota: null},
+  document: {
+    querySelectorAll: s => s.includes('qprov') ? quotaChips : [],
+    getElementById: id => {
+      if (['panel-quota-buckets','quota-buckets-list'].includes(id)) return null;
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+  },
+  renderSingleQuotaCard: (...args) => meterCalls.push(args),
+  renderQuotaHistory: () => {}, fmtNum: String,
+  _applyCgptMeter: (el,pct) => {if(el) el.style.width = pct + '%';},
+  _fmtCgptReset: () => 'reset time',
+  refreshChatGPTQuota: async force => {assert.equal(force, true); refreshOAuth++;},
+  refreshNow: async () => {}, showBanner: () => {},
+  fetch: async (url, options) => {fetches.push([url, options]); return {ok:true, json: async () => ({ok:true})};},
 };
 vm.createContext(ctx);
 vm.runInContext(input.functions.join('\n'), ctx);
 const quota = ctx._resolveQuotaProvider, prompt = ctx._resolvePromptProvider;
 assert.equal(quota(), 'antigravity');
+assert.equal(quota({codex_quota:{five_hour:{remaining_pct:0}}}), 'codex');
+assert.equal(quota({codex_quota_refresh_available:true}), 'codex');
+assert.equal(quota({quota_refresh_available:true,codex_quota_refresh_available:true}), 'antigravity');
 assert.equal(prompt(null), 'gemini');
-assert.equal(quota({codex_quota: {five_hour: {remaining_pct: 0}}}), 'codex');
-assert.equal(quota({codex_quota_refresh_available: true}), 'codex');
-assert.equal(quota({codex_quota: {}, quota: {}}), 'antigravity');
-assert.equal(quota({quota_refresh_available: true, codex_quota_refresh_available: true}), 'antigravity');
-assert.equal(prompt({codex_prompt_catalog: {components: [{}]}}), 'codex');
-assert.equal(prompt({prompt_catalog: {components: [{}]}, codex_prompt_catalog: {components: [{}]}}), 'gemini');
-assert.equal(prompt({prompt_catalog: {components: 'malformed'}, codex_prompt_catalog: {components: []}}), 'gemini');
-ctx.setQuotaProvider('codex', quotaChips[1]);
-assert.equal(quota({quota_refresh_available: true}), 'codex');
-assert.equal(quotaChips[0].pressed, 'false');
-assert.equal(quotaChips[1].pressed, 'true');
-assert.equal(quotaChips[1].active, true);
+assert.equal(prompt({codex_prompt_catalog:{components:[{}]}}), 'codex');
+assert.equal(prompt({prompt_catalog:{components:[{}]}, codex_prompt_catalog:{components:[{}]}}), 'gemini');
+assert.equal(prompt({prompt_catalog:{components:'bad'}, codex_prompt_catalog:{components:[]}}), 'gemini');
+const catalogs = {
+ prompt_catalog: {components:[{}],updated_at:'2026-12-25T03:00:00Z'},
+ codex_prompt_catalog: {components:[{}],updated_at:'2026-12-25T04:00:00Z'},
+};
+assert.equal(prompt(catalogs), 'codex');
+catalogs.prompt_catalog.updated_at = '2026-12-25T05:00:00Z';
+assert.equal(prompt(catalogs), 'gemini');
+const oauth = {primary:{remaining_percent:0,reset_time_iso:'2026-12-26T00:00:00Z'},
+ secondary:{remaining_percent:70}, plan_type:'plus', source:'wham/usage', fetched_at:200};
+ctx.renderChatGPTQuota(oauth, true);
+assert.equal(quota(), 'codex');
+assert.equal(elements.get('quota-5h-label').textContent, 'Codex 5-Hour Quota');
+assert.equal(meterCalls.at(-2)[1].remaining_pct, 0);
+assert.equal(meterCalls.at(-1)[1].remaining_pct, 70);
+assert.equal(elements.get('btn-quota-refresh').disabled, false);
+assert.equal(elements.get('byom-cgpt-5h-pct').textContent, '0% left');
+const captured = {updated_at:'1970-01-01T00:05:00Z',five_hour:{remaining_pct:25}};
+assert.equal(ctx._getCodexQuota({codex_quota:captured}), captured);
+captured.updated_at = '1970-01-01T00:01:00Z';
+assert.equal(ctx._getCodexQuota({codex_quota:captured}).five_hour.remaining_pct, 0);
 ctx.setQuotaProvider('antigravity', quotaChips[0]);
-assert.equal(quota({codex_quota_refresh_available: true}), 'antigravity');
-assert.equal(quotaChips[1].active, false);
-ctx.setPromptProvider('codex', promptChips[1]);
-assert.equal(prompt({prompt_catalog: {components: [{}]}}), 'codex');
-assert.equal(promptChips[1].pressed, 'true');
-ctx.setPromptProvider('gemini', promptChips[0]);
-assert.equal(prompt({codex_prompt_catalog: {components: [{}]}}), 'gemini');
-assert.equal(promptChips[1].pressed, 'false');
-assert.equal(quotaRenders, 2);
-assert.equal(promptRenders, 2);
+assert.equal(quotaChips[0].attrs['aria-pressed'], 'true');
+ctx.renderChatGPTQuota(oauth, true); // async poll must NOT override selected provider
+assert.equal(elements.get('quota-5h-label').textContent, 'Antigravity 5-Hour Quota');
+assert.equal(meterCalls.at(-2)[1], undefined);
+ctx.setQuotaProvider('codex', quotaChips[1]);
+assert.equal(quotaChips[1].attrs['aria-pressed'], 'true');
+assert.equal(meterCalls.at(-2)[1].remaining_pct, 0);
+(async () => {
+ await ctx.refreshQuotaNow();
+ assert.equal(refreshOAuth, 1);
+ assert.equal(fetches.length, 0);
+ ctx.latestData.mitm.codex_quota_refresh_available = true;
+ await ctx.refreshQuotaNow();
+ assert.equal(fetches[0][0], '/api/quota/refresh?provider=codex');
+ assert.equal(fetches[0][1].method, 'POST');
+ ctx.renderChatGPTQuota(null, false);
+ assert.equal(ctx.chatGPTQuotaState.quota, null);
+ assert.equal(meterCalls.at(-2)[1], undefined); // clear OAuth data on logout
+ assert.equal(elements.get('byom-cgpt-5h-pct').textContent, '—');
+})().catch(e => {console.error(e);process.exitCode=1;});
 '''
-    import json
-    result = subprocess.run(
-        [node, "-e", program], input=json.dumps({"scripts": scripts, "functions": functions}),
-        capture_output=True, text=True, timeout=20, check=False,
-    )
+    result = subprocess.run([node, '-e', program],
+                            input=json.dumps({'scripts': scripts, 'functions': functions}),
+                            capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

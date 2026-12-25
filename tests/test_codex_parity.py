@@ -349,7 +349,8 @@ def test_mitm_pipeline_codex_quota_and_prompt_catalog_and_ws(tmp_path: Path) -> 
     try:
         html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
         assert 'data-qprov="codex"' in html
-        assert 'data-pprov="codex"' in html
+        assert 'data-pprov=' not in html
+        assert 'function _resolvePromptProvider(mitm)' in html
     finally:
         srv.shutdown()
         srv.server_close()
