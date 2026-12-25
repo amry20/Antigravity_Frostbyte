@@ -72,6 +72,12 @@ See [Architecture.md](Architecture.md) for the full design specification, protoc
 - **Tool-aware budgets**: Preserves `functionCall` and `thought` / `thoughtSignature` parts verbatim, uses `400` chars for noisy command logs, and grants `900` chars to code-reading tools (`read_file`, `view_file`, `sqz_read_file`, `get_code_snippet`) to prevent costly re-read loops.
 - **Actual cache telemetry**: Displays prompt, cached, and uncached input tokens from `usageMetadata`; logs a short hash of request configuration without logging its content.
 
+### BYOM token-saving parity
+
+All configured BYOM targets (OpenAI Chat-compatible / Ollama, OpenAI Responses / ChatGPT Codex, and Anthropic Messages) run the shared local optimizer before protocol translation. It applies configured conservative schema minification, prompt stripping, dynamic metadata relocation, tool-output externalization, frozen-prefix/tail rewriting, read deduplication, and local history condensing. Stable conversation identity scopes lifecycle metadata and in-memory reasoning replay; expiry pruning replays a digest-validated frozen cutoff. Compaction respects `auto_compact`, `compactor_priority`, user-turn boundaries, and idle/restart settings rather than silently enabling more aggressive defaults.
+
+Generation limits are translated to each supported API without raising explicit output caps. **Provider constraints remain:** ChatGPT Codex does not accept `max_output_tokens`; OpenAI effort APIs cannot enforce an exact numeric thinking budget; BYOM history condensing remains local (no extra model/subagent request). These limitations and stage failures appear in BYOM usage telemetry as `optimization_limitations` and `optimization_errors`. An optimizer/frozen-prefix hit is not proof of a provider cache hit or a fixed percentage of token savings. `FROSTBYTE_BYOM_OPTIMIZE=0` explicitly opts out.
+
 ### Native Quality Mode & Verifier (Architecture C)
 
 On top of the condenser and MITM layers, FrostByte runs **Architecture C** by default: the Main IDE (executor) authors an evidence-first plan, a native `gemini-3-flash` **verifier** checks claims against real file slices (`debate_engine.py`), and `gemini-3.5-flash-lite` acts as a lightweight **Helper** (router, evidence packer, and fact-checker). All turns run natively without any web relay or browser transport. Multi-party collaboration/blind pre-analysis is opt-in only (`FROSTBYTE_ARCHITECTURE=collaboration`).

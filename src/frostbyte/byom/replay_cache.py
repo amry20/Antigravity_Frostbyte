@@ -117,6 +117,10 @@ class ReplayCache:
             return None
         return raw.decode("utf-8", errors="replace")
 
+    def scoped(self, scope: str) -> ReplayCache:
+        """Share one global byte/TTL budget while isolating provider/session keys."""
+        return _ScopedReplayCache(self, scope)
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -125,6 +129,31 @@ class ReplayCache:
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {"entries": len(self._entries), "bytes": self._bytes}
+
+
+class _ScopedReplayCache(ReplayCache):
+    """A non-owning namespace view; reasoning bytes remain memory-only."""
+
+    def __init__(self, parent: ReplayCache, scope: str) -> None:
+        self.parent = parent
+        self.prefix = hashlib.sha256(scope.encode("utf-8")).hexdigest() + ":"
+
+    def put(self, key: str, data: bytes) -> None:
+        self.parent.put(self.prefix + key, data)
+
+    def get(self, key: str) -> bytes | None:
+        return self.parent.get(self.prefix + key)
+
+    def clear(self) -> None:
+        with self.parent._lock:
+            for key in [k for k in self.parent._entries if k.startswith(self.prefix)]:
+                _, size, _ = self.parent._entries.pop(key)
+                self.parent._bytes -= size
+
+    def stats(self) -> dict[str, int]:
+        with self.parent._lock:
+            entries = [v for k, v in self.parent._entries.items() if k.startswith(self.prefix)]
+            return {"entries": len(entries), "bytes": sum(v[1] for v in entries)}
 
 
 default_replay_cache = ReplayCache()

@@ -1,0 +1,311 @@
+"""Offline regressions for provider-neutral optimization and cache lifecycle."""
+import copy
+import json
+from unittest.mock import patch
+
+import pytest
+
+from frostbyte.byom.config import BYOMModelConfig, BYOMProviderConfig
+from frostbyte.byom.optimizer import BYOMRequestOptimizer
+from frostbyte.byom.replay_cache import ReplayCache
+from frostbyte.byom.router import ResolvedTarget
+from frostbyte.byom.sessions import SessionLifecycle, conversation_key
+from frostbyte.byom.translators.anthropic import gemini_to_anthropic_messages
+from frostbyte.byom.translators.openai_chat import gemini_to_openai_chat
+from frostbyte.byom.translators.openai_responses import gemini_to_openai_responses
+from frostbyte.mitm_summarizer import MODEL_CONDENSE_MARKER
+
+DIALECTS = {
+    "openai-compatible": gemini_to_openai_chat,
+    "openai-responses": gemini_to_openai_responses,
+    "anthropic-messages": gemini_to_anthropic_messages,
+}
+
+
+def target(dialect="openai-compatible", *, codex=False, maximum=16384):
+    model = BYOMModelConfig(id="m", reasoning=True, default_thinking_level="high", max_tokens=maximum)
+    provider = BYOMProviderConfig(
+        id="p", name="P", dialect=dialect,
+        base_url="https://chatgpt.com/backend-api/codex" if codex else "https://provider.invalid",
+        auth_mode="chatgpt-codex" if codex else "api-key", models=[model],
+    )
+    return ResolvedTarget(provider=provider, model=model, effort="high", reason="explicit")
+
+
+def request(identity="one"):
+    return {
+        "systemInstruction": {"parts": [{"text": f"Conversation ID: {identity}\nYou are helpful."}]},
+        "contents": [{"role": "user", "parts": [{"text": "Explain this"}]}],
+    }
+
+
+def configure(path, **overrides):
+    cfg = dict(externalize_large_responses=False, relocate_dynamic_sys_tags=False,
+               minify_tool_schemas=False, compact_manifests=False)
+    cfg.update(overrides)
+    (path / "shaping_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("maximum", [32, 2048, 32000])
+def test_translators_preserve_output_caps(dialect, maximum):
+    t = target(dialect, maximum=8192)
+    req = request()
+    req["generation_config"] = {"max_output_tokens": maximum}
+    out = DIALECTS[dialect](req, provider=t.provider, model=t.model, stream=False)
+    field = "max_output_tokens" if dialect == "openai-responses" else "max_tokens"
+    assert out[field] == min(maximum, 8192)
+    if "thinking" in out:
+        assert 1024 <= out["thinking"]["budget_tokens"] < out[field]
+
+
+@pytest.mark.parametrize("budget", [0, 512, 1024, 1500])
+def test_anthropic_numeric_thinking_cap_never_rounded_up(budget):
+    t = target("anthropic-messages")
+    req = request()
+    req["generationConfig"] = {"thinkingConfig": {"thinkingBudget": budget}}
+    out = gemini_to_anthropic_messages(req, provider=t.provider, model=t.model, stream=False)
+    assert out.get("thinking", {}).get("budget_tokens", 0) <= budget
+    assert ("thinking" in out) == (budget >= 1024)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_aliases_shaping_and_effort_reach_each_provider(tmp_path, dialect):
+    configure(tmp_path, max_output_tokens_cap=256, adaptive_thinking=True)
+    t = target(dialect)
+    req = request()
+    req["generation_config"] = {"max_output_tokens": 4096, "thinking_config": {"thinking_level": "HIGH"}}
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "run", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "run", "response": {"output": "ok"}}}]},
+    ]
+    before = copy.deepcopy(req)
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=t)
+    assert req == before
+    assert opt.effective_effort == "low"
+    assert not opt.stage_errors
+    out = DIALECTS[dialect](opt.request, provider=t.provider, model=t.model, stream=False,
+                            effort=opt.effective_effort)
+    field = "max_output_tokens" if dialect == "openai-responses" else "max_tokens"
+    assert out[field] == 256
+    if dialect != "anthropic-messages":
+        assert out.get("reasoning_effort", out.get("reasoning", {}).get("effort")) == "low"
+
+
+def test_codex_limitations_are_explicit(tmp_path):
+    configure(tmp_path, max_output_tokens_cap=1024, thinking_budget_cap=16384)
+    req = request()
+    req["generationConfig"] = {"maxOutputTokens": 4096}
+    t = target("openai-responses", codex=True)
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=t)
+    assert "codex_backend_output_cap_unsupported" in opt.limitations
+    assert "numeric_thinking_budget_not_supported_by_effort_api" in opt.limitations
+    out = gemini_to_openai_responses(opt.request, provider=t.provider, model=t.model, stream=False, codex_backend=True)
+    assert "max_output_tokens" not in out
+
+
+def test_session_identity_stable_and_isolated():
+    req = request()
+    key = conversation_key(req)
+    req["contents"].append({"role": "user", "parts": [{"text": "Next"}]})
+    assert conversation_key(req) == key
+    assert conversation_key(request("two")) != key
+    anon = {"contents": [{"role": "user", "parts": [{"text": "Initial"}]}]}
+    key = conversation_key(anon)
+    anon["contents"].append({"role": "user", "parts": [{"text": "More"}]})
+    assert conversation_key(anon) == key
+    assert key.startswith("msg0:")
+
+
+def test_prompt_cache_key_uses_conversation_not_dynamic_system():
+    t = target("openai-responses")
+    def translate(req):
+        return gemini_to_openai_responses(req, provider=t.provider, model=t.model, stream=False)["prompt_cache_key"]
+    req = request()
+    key = translate(req)
+    req["systemInstruction"]["parts"].append({"text": "Current time changed"})
+    assert translate(req) == key
+    assert translate(request("two")) != key
+
+
+def test_replay_namespaces_share_global_budget_and_ttl():
+    cache = ReplayCache(max_entries=2, max_bytes=2048, ttl_seconds=10)
+    a, b = cache.scoped("provider:session-a"), cache.scoped("provider:session-b")
+    a.store_openai_reasoning("id", "run", {}, "private a")
+    assert b.lookup_openai_reasoning("id", "run", {}) is None
+    assert cache.scoped("provider:session-a").lookup_openai_reasoning("id", "run", {}) == "private a"
+    b.put("x", b"b")
+    b.put("y", b"c")
+    assert a.lookup_openai_reasoning("id", "run", {}) is None
+    assert cache.stats()["entries"] == 2
+    assert cache.stats()["bytes"] <= 2048
+    b.clear()
+    assert cache.stats() == {"entries": 0, "bytes": 0}
+    with patch("frostbyte.byom.replay_cache.time.monotonic", return_value=100):
+        a.put("ttl", b"data")
+    with patch("frostbyte.byom.replay_cache.time.monotonic", return_value=111):
+        assert a.get("ttl") is None
+
+
+def test_lifecycle_restart_and_bounded_persistence(tmp_path):
+    path = tmp_path / "sessions.json"
+    state = SessionLifecycle(path)
+    state.touch("one", 100)
+    state.save()
+    state = SessionLifecycle(path)
+    _, idle, restarted = state.touch("one", 500)
+    assert idle == 400 and restarted
+    assert not state.touch("one", 501)[2]
+    for i in range(200):
+        state.touch(f"s{i}", 600 + i)
+    state.save()
+    assert len(SessionLifecycle(path).entries) == 128
+
+
+def test_condense_model_history_without_network_or_subagent(tmp_path):
+    configure(tmp_path, model_condense_enabled=True, model_condense_min_chars=2000, model_condense_budget=700)
+    req = request()
+    req["contents"] += [
+        {"role": "model", "parts": [{"text": "\n".join(
+            f"Check {i}: file src/frostbyte/dashboard.py line {i * 10} handled metric #{i}." for i in range(90)
+        )}]},
+        {"role": "user", "parts": [{"text": "Next?"}]},
+    ]
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=target())
+    assert MODEL_CONDENSE_MARKER in json.dumps(opt.request)
+    assert opt.wire_bytes < opt.raw_bytes
+    assert not opt.stage_errors
+
+
+def test_priority_boundary_and_restart_reach_rewriter(tmp_path):
+    configure(tmp_path, auto_compact=True, compactor_priority="frostbyte_first", restart_compact=True,
+              restart_compact_min_idle_sec=240, idle_compact_ttl_sec=300)
+    req = request()
+    t = target()
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    with patch("frostbyte.byom.optimizer.time.time", return_value=100):
+        optimizer.optimize(req, target=t)
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    with patch.object(optimizer.rewriter, "apply", return_value={"skipped": True}) as rw, \
+         patch("frostbyte.byom.optimizer.time.time", return_value=500):
+        optimizer.optimize(req, target=t)
+    assert rw.call_args.kwargs["auto_compact"]
+    assert rw.call_args.kwargs["restart_compact"]
+    assert rw.call_args.kwargs["idle_seconds"] == 400
+    req["contents"].append({"role": "user", "parts": [{"functionResponse": {"name": "run", "response": {}}}]})
+    with patch.object(optimizer.rewriter, "apply", return_value={"skipped": True}) as rw:
+        optimizer.optimize(req, target=t)
+    assert not rw.call_args.kwargs["auto_compact"]
+
+
+def test_stage_failures_are_observable_not_silent(tmp_path):
+    configure(tmp_path)
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    with patch.object(optimizer.rewriter, "apply", side_effect=RuntimeError("sensitive details")):
+        opt = optimizer.optimize(request(), target=target())
+    assert "prefix_rewrite:RuntimeError" in opt.stage_errors
+    assert "sensitive details" not in json.dumps(opt.stage_errors)
+
+
+def test_expiry_prune_replays_frozen_cutoff(tmp_path, monkeypatch):
+    configure(tmp_path)
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "10")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "2")
+    req = request()
+    req["contents"] *= 8
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target()
+    with patch("frostbyte.byom.optimizer.time.time", return_value=100):
+        optimizer.optimize(req, target=t)
+    prune_result = {"saved_chars": 100, "preserved_last_test_idx": None}
+    with patch("frostbyte.byom.optimizer.prune_expired_tool_outputs", return_value=prune_result) as prune, \
+         patch("frostbyte.byom.optimizer.time.time", return_value=120):
+        assert optimizer.optimize(req, target=t).expired_saved_chars == 100
+    assert prune.call_args.kwargs["keep_tail_msgs"] == 2
+    req["contents"] += [{"role": "model", "parts": [{"text": "ok"}]}, {"role": "user", "parts": [{"text": "Next"}]}]
+    with patch("frostbyte.byom.optimizer.prune_expired_tool_outputs", return_value=prune_result) as prune, \
+         patch("frostbyte.byom.optimizer.time.time", return_value=121):
+        optimizer.optimize(req, target=t)
+    assert prune.call_args.kwargs["keep_tail_msgs"] == 4
+    assert "pinned_preserved_test_idx" in prune.call_args.kwargs
+
+
+def test_system_pin_never_restores_changed_uncatalogued_rules(tmp_path):
+    configure(tmp_path)
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    req = request()
+    first = optimizer.optimize(req, target=target())
+    req["systemInstruction"]["parts"].append({"text": "Never edit outside this workspace."})
+    changed = optimizer.optimize(req, target=target())
+    assert first.system_pin_action == "pinned"
+    assert changed.system_pin_action == "refreshed"
+    assert "Never edit outside this workspace." in json.dumps(changed.request)
+    assert optimizer.optimize(req, target=target()).system_pin_action == "hit"
+
+
+def test_disabled_optimizer_is_explicit_and_non_mutating(tmp_path, monkeypatch):
+    monkeypatch.setenv("FROSTBYTE_BYOM_OPTIMIZE", "0")
+    req = request()
+    before = copy.deepcopy(req)
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=target())
+    assert req == before == opt.request
+    assert opt.limitations == ["optimizer_disabled"]
+    assert opt.wire_bytes == opt.raw_bytes
+
+
+def test_expiry_prune_really_archives_old_output(tmp_path, monkeypatch):
+    configure(tmp_path, model_condense_enabled=False)
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", "10")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "2")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "120")
+    req = request()
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"cmd": "build"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {
+            "output": "\n".join(f"build item {i} completed with detailed diagnostic output" for i in range(300))
+        }}}]},
+        {"role": "model", "parts": [{"text": "Build inspected."}]},
+        {"role": "user", "parts": [{"text": "Now inspect the next issue"}]},
+    ]
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target()
+    with patch("frostbyte.byom.optimizer.time.time", return_value=100):
+        optimizer.optimize(req, target=t)
+    with patch("frostbyte.byom.optimizer.time.time", return_value=120):
+        cold = optimizer.optimize(req, target=t)
+    assert cold.expired_saved_chars > 0
+    assert cold.wire_bytes < cold.raw_bytes
+    assert not cold.stage_errors
+    with patch("frostbyte.byom.optimizer.time.time", return_value=121):
+        warm = optimizer.optimize(req, target=t)
+    assert warm.expired_saved_chars == cold.expired_saved_chars
+    assert warm.request == cold.request
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_minification_and_externalization_for_every_dialect(tmp_path, dialect):
+    configure(tmp_path, minify_tool_schemas=True, externalize_large_responses=True,
+              externalize_min_bytes=4096, externalize_preserve_latest=False)
+    req = request()
+    schema = {"type": "object", "required": ["path"], "properties": {
+        "path": {"type": "string", "enum": ["A  B", "C"], "description": "Path " * 40}
+    }}
+    req["tools"] = [{"functionDeclarations": [{"name": "read_file", "description": "Reads a file. " * 40,
+                                               "parameters": copy.deepcopy(schema)}]}]
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "A  B"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {
+            "output": "\n".join(f"item {i}: verbose file output for regression coverage" for i in range(300))
+        }}}]},
+    ]
+    t = target(dialect)
+    opt = BYOMRequestOptimizer(tmp_path).optimize(req, target=t)
+    assert opt.stripped_chars > 0 and opt.externalized_saved_chars > 0
+    assert opt.wire_bytes < opt.raw_bytes
+    assert not opt.stage_errors
+    params = opt.request["tools"][0]["functionDeclarations"][0]["parameters"]
+    assert params["required"] == schema["required"]
+    assert params["properties"]["path"]["enum"] == ["A  B", "C"]
+    out = DIALECTS[dialect](opt.request, provider=t.provider, model=t.model, stream=False)
+    assert "A  B" in json.dumps(out)
+    assert out["tools"]

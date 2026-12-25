@@ -1504,10 +1504,11 @@ class PinnedSystemStore:
         *,
         strip_sig: Any = None,
         defer_groups: set[str] | tuple[str, ...] | list[str] | None = None,
+        session_key: str = "",
     ) -> dict[str, Any]:
         if not isinstance(wrapper, dict) or not isinstance(wrapper.get("systemInstruction"), dict):
             return {"action": "noop", "session_key": "", "sys_hash": "", "prev_sys_hash": "", "changed_groups": []}
-        session_key = extract_session_pin_key(wrapper, contents)
+        session_key = session_key or extract_session_pin_key(wrapper, contents)
         if not session_key:
             return {"action": "noop", "session_key": "", "sys_hash": "", "prev_sys_hash": "", "changed_groups": []}
 

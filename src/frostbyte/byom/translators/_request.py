@@ -59,6 +59,27 @@ def prepare_media(req: dict[str, Any], *, model: Any, dialect: str) -> dict[str,
     return req
 
 
+def generation_limits(req: dict[str, Any], model: Any, effort: str = "") -> tuple[dict[str, Any], int | None, str, int | None]:
+    """Resolve provider-portable limits without equating effort with token counts.
+
+    Numeric thinking budgets are exact only on APIs supporting such a budget.
+    Levels can lower but never escalate an explicit configured model effort.
+    """
+    cfg = req.get("generationConfig") or req.get("generation_config") or {}
+    thinking = cfg.get("thinkingConfig") or cfg.get("thinking_config") or {}
+    maximum = cfg.get("maxOutputTokens", cfg.get("max_output_tokens"))
+    limits = [v for v in (maximum, model.max_tokens) if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+    maximum = min(limits) if limits else None
+    eff = (effort or (model.default_thinking_level if model.reasoning else "")).strip().lower()
+    level = str(thinking.get("thinkingLevel", thinking.get("thinking_level", ""))).lower()
+    rank = {"none": -1, "off": -1, "minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4, "ultra": 4}
+    if level in rank and eff not in {"none", "off"} and (not eff or eff in rank and rank[level] < rank[eff]):
+        eff = level
+    budget = thinking.get("thinkingBudget", thinking.get("thinking_budget"))
+    budget = budget if isinstance(budget, int) and not isinstance(budget, bool) and budget >= 0 else None
+    return cfg, maximum, eff, budget
+
+
 def tool_controls(req: dict[str, Any], tools: list[dict[str, Any]], *, dialect: str) -> tuple[list[dict[str, Any]], Any]:
     config = req.get("toolConfig", req.get("tool_config", {}))
     if not isinstance(config, dict):

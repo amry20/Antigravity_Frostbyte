@@ -9,7 +9,7 @@ from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache, default_replay_cache
-from ._request import prepare_media, tool_controls, structured_output
+from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (
     UpstreamProtocolError,
     iter_sse_events,
@@ -285,7 +285,7 @@ def gemini_to_openai_chat(
 
     messages = _sanitize_openai_messages(messages)
 
-    gen_cfg = gemini_req.get("generationConfig") or gemini_req.get("generation_config") or {}
+    gen_cfg, max_out, eff, _ = generation_limits(gemini_req, model, effort)
     payload: dict[str, Any] = {
         "model": model.id,
         "messages": messages,
@@ -294,9 +294,8 @@ def gemini_to_openai_chat(
     if stream:
         payload["stream_options"] = {"include_usage": True}
 
-    max_out = gen_cfg.get("maxOutputTokens") or gen_cfg.get("max_output_tokens") or model.max_tokens
-    if isinstance(max_out, int) and max_out > 0:
-        payload["max_tokens"] = min(max_out, model.max_tokens) if model.max_tokens > 0 else max_out
+    if max_out is not None:
+        payload["max_tokens"] = max_out
 
     if isinstance(gen_cfg.get("temperature"), (int, float)):
         payload["temperature"] = float(gen_cfg["temperature"])
@@ -305,8 +304,7 @@ def gemini_to_openai_chat(
     if isinstance(gen_cfg.get("stopSequences"), list) and gen_cfg["stopSequences"]:
         payload["stop"] = [str(s) for s in gen_cfg["stopSequences"]]
 
-    eff = (effort or (model.default_thinking_level if model.reasoning else "")).strip().lower()
-    if model.reasoning and eff and eff != "off":
+    if model.reasoning and eff and eff not in {"off", "none"}:
         mapped = "high" if eff in {"xhigh", "max", "ultra"} else ("low" if eff == "minimal" else eff)
         payload["reasoning_effort"] = mapped
 

@@ -56,6 +56,8 @@ def test_missing_usage_never_fabricated_as_provider_tokens(tmp_path):
     invoke(tmp_path, response=Response(json.dumps(data).encode()))
     record = json.loads((tmp_path / "usage.jsonl").read_text().splitlines()[-1])
     assert record["usage_source"] == "unavailable"
+    assert record["optimization_limitations"] == []
+    assert record["optimization_errors"] == []
     assert record["prompt_tokens"] == 0 and record["estimated_prompt_tokens"] > 0
     assert record["upstream_req_bytes"] > 0
     attempt = json.loads((tmp_path / "byom_attempts.jsonl").read_text().splitlines()[-1])

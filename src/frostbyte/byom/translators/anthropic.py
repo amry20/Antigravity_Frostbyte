@@ -10,7 +10,7 @@ from typing import Any, Iterable, Iterator
 
 from ..config import BYOMModelConfig, BYOMProviderConfig, is_official_anthropic_url
 from ..replay_cache import ReplayCache, default_replay_cache
-from ._request import prepare_media, tool_controls, structured_output
+from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (
     UpstreamProtocolError,
     iter_sse_events,
@@ -52,7 +52,7 @@ def _thinking_budget_for_effort(effort: str, max_tokens: int) -> int:
     # Anthropic requires budget_tokens < max_tokens and >= 1024.
     if max_tokens <= 1024:
         return 0
-    return max(1024, min(want, max_tokens - 512))
+    return min(want, max_tokens - 1)
 
 
 def _merge_adjacent_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -288,13 +288,12 @@ def gemini_to_anthropic_messages(
     if messages[-1]["role"] == "assistant":
         messages.append({"role": "user", "content": [{"type": "text", "text": "Continue."}]})
 
-    gen_cfg = gemini_req.get("generationConfig") or gemini_req.get("generation_config") or {}
-    req_max = gen_cfg.get("maxOutputTokens") or gen_cfg.get("max_output_tokens") or model.max_tokens
-    max_tokens = min(int(req_max), model.max_tokens) if (isinstance(req_max, int) and req_max > 0 and model.max_tokens > 0) else (model.max_tokens or 8192)
+    gen_cfg, max_tokens, eff, requested_budget = generation_limits(gemini_req, model, effort)
+    max_tokens = max_tokens or 8192
 
     payload: dict[str, Any] = {
         "model": model.id,
-        "max_tokens": max(256, max_tokens),
+        "max_tokens": max_tokens,
         "messages": messages,
         "stream": bool(stream),
     }
@@ -303,10 +302,14 @@ def gemini_to_anthropic_messages(
     if sys_text:
         payload["system"] = [{"type": "text", "text": sys_text}]
 
-    eff = (effort or (model.default_thinking_level if model.reasoning else "")).strip().lower()
     thinking_enabled = False
-    if model.reasoning and eff and eff != "off":
+    if model.reasoning and eff and eff not in {"off", "none"}:
         budget = _thinking_budget_for_effort(eff, payload["max_tokens"])
+        if requested_budget is not None:
+            # Never round a user cap upward to Anthropic's 1024 minimum.
+            budget = min(budget, requested_budget)
+            if budget < 1024:
+                budget = 0
         if budget > 0:
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
             thinking_enabled = True

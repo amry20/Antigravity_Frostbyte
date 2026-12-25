@@ -11,7 +11,7 @@ from typing import Any, Iterator
 from .. import PLACEHOLDER_THOUGHT_SIGNATURE
 from ..config import BYOMModelConfig, BYOMProviderConfig
 from ..replay_cache import ReplayCache
-from ._request import prepare_media, tool_controls, structured_output
+from ._request import prepare_media, tool_controls, structured_output, generation_limits
 from . import (extract_function_response_text, extract_gemini_tools, extract_system_text,
                UpstreamProtocolError, iter_sse_events, parse_json_args, make_gemini_chunk,
                make_gemini_function_call_part, make_gemini_thought_part)
@@ -30,19 +30,10 @@ def _make_call_id(raw_id: str | None, *, seed: str = "") -> str:
 def _derive_prompt_cache_key(model_id: str, instructions: str, gemini_req: dict[str, Any]) -> str:
     """Derive a stable UUID5 ``prompt_cache_key`` for the conversation so OpenAI/Codex
     routes every turn to the same KV-cache shard."""
-    first_user = ""
-    for content in gemini_req.get("contents") or []:
-        if not isinstance(content, dict):
-            continue
-        role_raw = str(content.get("role") or "user").strip().lower()
-        if role_raw not in {"model", "assistant"}:
-            for p in content.get("parts") or []:
-                if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip():
-                    first_user = p["text"].strip()[:512]
-                    break
-            if first_user:
-                break
-    seed = f"fb-byom|{model_id}|{instructions[:512]}|{first_user}"
+    from ..sessions import conversation_key
+
+    identity = conversation_key(gemini_req)
+    seed = f"fb-byom|{model_id}|{identity}" if identity else f"fb-byom|{model_id}|{instructions}"
     return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
 
 
@@ -258,16 +249,17 @@ def gemini_to_openai_responses(
         payload["tool_choice"] = choice
 
     # Reasoning effort
-    eff = (effort or (model.default_thinking_level if model.reasoning else "")).strip().lower()
+    gen_cfg, max_out, eff, _ = generation_limits(gemini_req, model, effort)
     if model.reasoning and eff and eff not in {"none", "off"}:
         if eff == "max":
             eff = "xhigh" if "xhigh" in model.thinking_efforts else "high"
         payload["reasoning"] = {"effort": eff, "summary": "auto"}
 
-    gen_cfg = gemini_req.get("generationConfig") or {}
-    if isinstance(gen_cfg, dict) and not codex_backend:
-        if gen_cfg.get("maxOutputTokens"):
-            payload["max_output_tokens"] = int(gen_cfg["maxOutputTokens"])
+    # The ChatGPT Codex backend rejects max_output_tokens; keep this explicit
+    # rather than pretending the cap is enforced there.
+    if not codex_backend:
+        if max_out is not None:
+            payload["max_output_tokens"] = max_out
         if gen_cfg.get("temperature") is not None and not model.reasoning:
             payload["temperature"] = float(gen_cfg["temperature"])
 

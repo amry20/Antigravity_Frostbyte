@@ -31,6 +31,7 @@ from .config import (
 from .optimizer import BYOMOptimizationResult, BYOMRequestOptimizer
 from .transport import open_provider_request
 from .replay_cache import ReplayCache, default_replay_cache
+from .sessions import conversation_key
 from .router import CircuitBreaker, ModelRouter, ResolvedTarget, SlidingRateLimiter, should_fallback_status
 from .translators import UpstreamProtocolError, format_sse_data
 from .translators.anthropic import (
@@ -386,6 +387,10 @@ def _append_byom_usage(
             "rewrite_ms": opt.rewrite_ms if opt is not None else None,
             "context_config_hash": opt.context_config_hash if opt is not None else "",
             "transport": "byom",
+            "optimization_limitations": opt.limitations if opt is not None else [],
+            "optimization_errors": opt.stage_errors if opt is not None else [],
+            "expired_saved_chars": opt.expired_saved_chars if opt is not None else 0,
+            "system_pin_action": opt.system_pin_action if opt is not None else "noop",
             "request_id": request_id,
             "attempt_id": attempt_id,
             "measurement_kind": "upstream_result",
@@ -667,8 +672,11 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
                     attempt_id = ""
                     try:
                         opt = state.optimizer.optimize(gemini_req, target=target)
-                        # Retain baseline replay policy; no session/cache migration.
-                        replay_cache = state.replay_cache
+                        # Share the bounded memory budget, never reasoning across sessions/providers.
+                        replay_scope = opt.session_key or conversation_key(gemini_req) or request_id
+                        replay_cache = state.replay_cache.scoped(
+                            f"{target.provider.base_url}|{target.ref}|{replay_scope}"
+                        )
                         def _open_upstream(*, force_refresh: bool = False):
                             nonlocal last_payload_bytes, attempt_id
                             url, headers, payload_bytes = _build_upstream_request(

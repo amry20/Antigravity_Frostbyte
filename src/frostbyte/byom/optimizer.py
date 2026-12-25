@@ -1,6 +1,6 @@
 """Unified FrostByte token-saving pipeline for ALL BYOM providers.
 
-Applies the exact same FrostByte optimization stages used by ``mitm_pipeline.py``
+Reuses FrostByte optimization primitives from ``mitm_pipeline.py``
 directly to incoming Gemini-wire requests before BYOM protocol translation
 (OpenAI Chat, OpenAI Responses / ChatGPT Auth Codex, Anthropic Messages, Ollama):
 
@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..context_store import ContextStore, externalize_large_function_responses
+from ..context_store import ContextStore, externalize_large_function_responses, prune_expired_tool_outputs
 from ..mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
     DEFAULT_CALL_ARG_TIER,
@@ -62,6 +62,7 @@ from ..prompt_inspector import (
     PROMPT_CATALOG_FILENAME,
     TOOL_DESC_CACHE_FILENAME,
     PromptCatalogStore,
+    PinnedSystemStore,
     ToolDescCache,
     inspect_prompt_components,
     relocate_dynamic_system_blocks,
@@ -69,6 +70,8 @@ from ..prompt_inspector import (
 )
 from ..usage_collector import hash_context_parts
 from .router import ResolvedTarget
+from .config import is_chatgpt_codex_provider
+from .sessions import SessionLifecycle, cache_ttl, conversation_key, is_user_boundary, prefix_digest
 
 _EFFORT_RANK = {
     "minimal": 0,
@@ -81,23 +84,9 @@ _EFFORT_RANK = {
 
 
 def _extract_session_hint(contents: list[Any], target_ref: str) -> str:
-    """Derive a stable per-conversation session key for BYOM prefix/compaction state."""
-    for msg in contents[:4]:
-        if not isinstance(msg, dict):
-            continue
-        for part in msg.get("parts") or []:
-            if not isinstance(part, dict):
-                continue
-            txt = part.get("text")
-            if isinstance(txt, str) and "fb_sid=" in txt:
-                idx = txt.find("fb_sid=") + len("fb_sid=")
-                end = idx
-                while end < len(txt) and (txt[end].isalnum() or txt[end] in "-_"):
-                    end += 1
-                sid = txt[idx:end].strip()
-                if sid:
-                    return f"byom:{sid}"
-    return f"byom:{target_ref}"
+    """Compatibility wrapper: anonymous sessions use initial-message identity."""
+    identity = conversation_key({"contents": contents})
+    return f"byom:{target_ref}:{identity}" if identity else ""
 
 
 def _lower_effort_if_shaped(base_effort: str, shaped_level: str | None) -> str:
@@ -145,6 +134,11 @@ class BYOMOptimizationResult:
     context_config_hash: str = ""
     stage: str = "passthrough"
     ledger_record: dict[str, Any] | None = field(default=None)
+    session_key: str = ""
+    system_pin_action: str = "noop"
+    expired_saved_chars: int = 0
+    limitations: list[str] = field(default_factory=list)
+    stage_errors: list[str] = field(default_factory=list)
 
     @property
     def total_saved_chars(self) -> int:
@@ -154,6 +148,7 @@ class BYOMOptimizationResult:
             self.stripped_chars
             + self.relocated_chars
             + self.externalized_saved_chars
+            + self.expired_saved_chars
             + prefix_saved
             + tail_saved
         )
@@ -171,6 +166,8 @@ class BYOMRequestOptimizer:
         self._shaping_cfg_mtime: float = -1.0
         self._cfg: dict[str, Any] = {}
         self._context_store: ContextStore | None = None
+        self.lifecycle = SessionLifecycle(self.mitm_dir / "byom_sessions.json")
+        self.pinned_system = PinnedSystemStore(self.mitm_dir / "byom_pinned_system.json", max_entries=128)
 
         self.model_summary_store = ModelSummaryStore(
             self.mitm_dir / "byom_model_summaries.json", max_entries=1024
@@ -238,6 +235,12 @@ class BYOMRequestOptimizer:
         self.rewriter.model_condense_budget = max(
             300, int(cfg.get("model_condense_budget", DEFAULT_MODEL_CONDENSE_BUDGET))
         )
+        self.rewriter.context_store = self._get_context_store()
+        self.rewriter.archive_tool_args_enabled = bool(
+            cfg.get("frostshield_enabled", True) and cfg.get("frostshield_archive_tool_args", True)
+        )
+        self.rewriter.archive_tool_args_min_chars = max(400, int(cfg.get("frostshield_archive_tool_args_min_chars", 1500)))
+        self.rewriter.archive_tool_args_keep_tail_msgs = max(8, int(cfg.get("frostshield_archive_tool_args_keep_tail_msgs", 32)))
         return cfg
 
     def optimize(
@@ -246,7 +249,7 @@ class BYOMRequestOptimizer:
         *,
         target: ResolvedTarget,
     ) -> BYOMOptimizationResult:
-        """Run FrostByte's full token-saving pipeline on ``gemini_req`` for any BYOM target."""
+        """Apply configured, local FrostByte savings before provider translation."""
         t0 = time.monotonic()
         raw_bytes = len(json.dumps(gemini_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         base_effort = target.effort or (target.model.default_thinking_level if target.model.reasoning else "")
@@ -261,10 +264,27 @@ class BYOMRequestOptimizer:
                 messages=n_msgs,
                 raw_bytes=raw_bytes,
                 wire_bytes=raw_bytes,
+                session_key=f"byom:{target.ref}:{conversation_key(gemini_req)}",
+                limitations=["optimizer_disabled"],
                 rewrite_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
 
         wrapper = copy.deepcopy(gemini_req)
+        # Normalize the accepted wire aliases before applying shared primitives.
+        if "generationConfig" not in wrapper and isinstance(wrapper.get("generation_config"), dict):
+            wrapper["generationConfig"] = wrapper.pop("generation_config")
+        if "systemInstruction" not in wrapper and isinstance(wrapper.get("system_instruction"), dict):
+            wrapper["systemInstruction"] = wrapper.pop("system_instruction")
+        gc = wrapper.get("generationConfig")
+        if isinstance(gc, dict):
+            for alias, canonical in (("max_output_tokens", "maxOutputTokens"), ("thinking_config", "thinkingConfig")):
+                if alias in gc:
+                    gc.setdefault(canonical, gc.pop(alias))
+            tc = gc.get("thinkingConfig")
+            if isinstance(tc, dict):
+                for alias, canonical in (("thinking_budget", "thinkingBudget"), ("thinking_level", "thinkingLevel")):
+                    if alias in tc:
+                        tc.setdefault(canonical, tc.pop(alias))
         contents = wrapper.get("contents")
         if not isinstance(contents, list):
             return BYOMOptimizationResult(
@@ -286,8 +306,29 @@ class BYOMRequestOptimizer:
                 raw_bytes=raw_bytes,
             )
 
+            identity = conversation_key(wrapper)
+            session_key = f"byom:{target.ref}:{identity}" if identity else ""
+            res.session_key = session_key
+            now = time.time()
+            entry, idle_seconds, restarted = self.lifecycle.touch(session_key, now)
+            user_boundary = is_user_boundary(contents)
+            priority = str(cfg.get("compactor_priority", "native_only"))
+            auto_compact = bool(cfg.get("auto_compact", False)) and priority not in {"native_only", "off"} and user_boundary
+            if not identity or identity.startswith("msg0:"):
+                res.limitations.append("session_identity_uses_initial_message")
+            if bool(cfg.get("model_condense_enabled", False)) and cfg.get("model_condense_mode") == "llm_fallback":
+                res.limitations.append("model_condense_local_only")
+
             # 1. Adaptive thinking & output budget shaping
             try:
+                gc = wrapper.setdefault("generationConfig", {})
+                if isinstance(gc, dict):
+                    if not is_chatgpt_codex_provider(target.provider) and target.model.max_tokens > 0 and not gc.get("maxOutputTokens"):
+                        cap = int(cfg.get("max_output_tokens_cap", 0))
+                        if cap > 0 and target.model.max_tokens > cap:
+                            gc["maxOutputTokens"] = cap
+                    if target.model.reasoning and base_effort and bool(cfg.get("adaptive_thinking", False)):
+                        gc.setdefault("thinkingConfig", {"thinkingLevel": base_effort.upper()})
                 shaping = shape_generation_config(
                     wrapper,
                     contents,
@@ -299,14 +340,20 @@ class BYOMRequestOptimizer:
                 )
                 res.turn_kind = str(shaping.get("turn_kind") or res.turn_kind)
                 res.budget_shaped = bool(shaping.get("shaped"))
+                if wrapper.get("generationConfig") != gemini_req.get("generationConfig", gemini_req.get("generation_config")):
+                    res.mitm_rewritten = True
+                if is_chatgpt_codex_provider(target.provider) and shaping.get("max_output_tokens"):
+                    res.limitations.append("codex_backend_output_cap_unsupported")
+                if target.provider.dialect != "anthropic-messages" and shaping.get("thinking_budget") is not None:
+                    res.limitations.append("numeric_thinking_budget_not_supported_by_effort_api")
                 res.shaping_reason = str(shaping.get("reason") or "")
                 res.thinking_budget_req = shaping.get("thinking_budget")
                 res.thinking_level_req = shaping.get("thinking_level")
                 res.max_output_tokens_req = shaping.get("max_output_tokens")
                 if res.budget_shaped and target.model.reasoning and res.thinking_level_req:
                     res.effective_effort = _lower_effort_if_shaped(base_effort, res.thinking_level_req)
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"generation_shaping:{type(exc).__name__}")
 
             # 2. Prompt component inspection, stripping & tool schema minification
             raw_catalog: dict[str, Any] | None = None
@@ -315,7 +362,8 @@ class BYOMRequestOptimizer:
             try:
                 raw_catalog = inspect_prompt_components(wrapper, contents)
                 raw_parts = hash_context_parts(wrapper)
-            except Exception:
+            except Exception as exc:
+                res.stage_errors.append(f"prompt_inspection:{type(exc).__name__}")
                 raw_catalog = None
                 raw_parts = None
 
@@ -341,8 +389,8 @@ class BYOMRequestOptimizer:
                         )
                         res.stripped_chars = int(strip_res.get("chars_removed") or 0)
                         res.mitm_rewritten = True
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"prompt_stripping:{type(exc).__name__}")
 
             # 3. Relocate dynamic system blocks so prompt cache prefix stays stable
             try:
@@ -351,8 +399,24 @@ class BYOMRequestOptimizer:
                     if reloc_res.get("relocated"):
                         res.relocated_chars = int(reloc_res.get("removed_chars") or 0)
                         res.mitm_rewritten = True
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"system_relocation:{type(exc).__name__}")
+
+            # Stabilize non-structural prompt drift, but NEVER defer changed rules/tools.
+            try:
+                if bool(cfg.get("pin_system_instruction", True)):
+                    pin = self.pinned_system.reconcile(
+                        wrapper, contents, session_key=session_key,
+                        # Uncatalogued system prose may also contain rules. After
+                        # dynamic-tag relocation, invalidate on ANY remaining change.
+                        strip_sig=[disabled_ids, minify_tools, compact_manifests, td_max,
+                                   wrapper.get("systemInstruction")],
+                    )
+                    res.system_pin_action = pin["action"]
+                    if pin["action"] == "restored":
+                        res.mitm_rewritten = True
+            except Exception as exc:
+                res.stage_errors.append(f"system_pin:{type(exc).__name__}")
 
             # 3b. Persist prompt catalog so Dashboard Prompt Inspector stays fresh on BYOM traffic
             try:
@@ -368,8 +432,33 @@ class BYOMRequestOptimizer:
                         chars_removed=int(res.stripped_chars),
                         disabled_ids=disabled_ids,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"prompt_catalog:{type(exc).__name__}")
+
+            # Cold-cache pruning: freeze a digest-validated cutoff and replay it on
+            # warm turns instead of sliding the boundary and busting cache each turn.
+            try:
+                enabled = os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY", "1").lower() not in {"0", "false", "no", "off"}
+                ttl = float(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_IDLE_SEC", cache_ttl(self.mitm_dir, model_name)))
+                cold = enabled and ttl > 0 and idle_seconds is not None and idle_seconds >= ttl and user_boundary
+                epoch = entry.get("prune")
+                valid_epoch = isinstance(epoch, dict) and 0 < epoch.get("cutoff", 0) <= len(contents) and prefix_digest(contents, epoch["cutoff"]) == epoch.get("digest")
+                if cold or (enabled and valid_epoch):
+                    cutoff = max(0, len(contents) - max(0, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_KEEP_TAIL_MSGS", "6")))) if cold else epoch["cutoff"]
+                    digest = prefix_digest(contents, cutoff)
+                    kwargs = {} if cold else {"pinned_preserved_test_idx": epoch.get("preserved_idx")}
+                    pruned = prune_expired_tool_outputs(
+                        contents, self._get_context_store(), keep_tail_msgs=len(contents) - cutoff,
+                        min_chars=max(120, int(os.environ.get("FROSTBYTE_COMPACTION_ON_EXPIRY_MIN_CHARS", "6144"))), **kwargs,
+                    )
+                    if pruned["saved_chars"] > 0:
+                        entry["prune"] = {"cutoff": cutoff, "digest": digest, "preserved_idx": pruned.get("preserved_last_test_idx")}
+                        res.expired_saved_chars = int(pruned["saved_chars"])
+                        res.mitm_rewritten = True
+                elif epoch and not valid_epoch:
+                    entry.pop("prune", None)
+            except Exception as exc:
+                res.stage_errors.append(f"expiry_prune:{type(exc).__name__}")
 
             # 4. Externalize oversized tool responses into FrostByte ContextStore
             try:
@@ -386,27 +475,32 @@ class BYOMRequestOptimizer:
                         res.externalized_count = int(ext_res.get("externalized") or 0)
                         res.externalized_saved_chars = int(ext_res.get("saved_chars") or 0)
                         res.mitm_rewritten = True
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"externalization:{type(exc).__name__}")
 
             # 5. Prefix rewriting, tail pre-send condensing, read dedup & epoch compaction
             ctx_hash = ""
             try:
                 ctx_hash = hash_context_config(wrapper)
-            except Exception:
+            except Exception as exc:
+                res.stage_errors.append(f"context_hash:{type(exc).__name__}")
                 ctx_hash = ""
             res.context_config_hash = ctx_hash
 
             rw_result: dict[str, Any] = {"skipped": True, "messages": len(contents), "contents": contents}
             try:
-                session_key = _extract_session_hint(contents, target.ref)
                 rw_result = self.rewriter.apply(
                     contents,
-                    auto_compact=bool(cfg.get("auto_compact", False)),
+                    auto_compact=auto_compact,
                     model=model_name,
                     context_config_hash=ctx_hash,
-                    compact_min_messages=int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES)),
-                    compact_min_chars=int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS)),
+                    compact_min_messages=max(80 if priority == "native_first" else 0, int(cfg.get("compact_min_messages", DEFAULT_COMPACT_MIN_MESSAGES))),
+                    compact_min_chars=max(240_000 if priority == "native_first" else 0, int(cfg.get("compact_min_chars", DEFAULT_COMPACT_MIN_CHARS))),
+                    base_prefix_chars=len(json.dumps({k: v for k, v in wrapper.items() if k != "contents"}, ensure_ascii=False)),
+                    idle_seconds=idle_seconds,
+                    idle_compact_ttl_sec=float(cfg.get("idle_compact_ttl_sec", 0)),
+                    idle_compact_min_chars=int(cfg.get("idle_compact_min_chars", 140_000)),
+                    restart_compact=bool(cfg.get("restart_compact", True)) and restarted and idle_seconds is not None and idle_seconds >= float(cfg.get("restart_compact_min_idle_sec", 240)),
                     compact_summary_budget=int(
                         cfg.get("compact_summary_budget", DEFAULT_COMPACT_SUMMARY_BUDGET)
                     ),
@@ -442,9 +536,10 @@ class BYOMRequestOptimizer:
                         res.stage = "rewritten"
                 elif res.mitm_rewritten:
                     res.stage = "byom_stripped"
-            except Exception:
-                pass
+            except Exception as exc:
+                res.stage_errors.append(f"prefix_rewrite:{type(exc).__name__}")
 
+            self.lifecycle.save()
             res.wire_bytes = len(
                 json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             )
@@ -486,6 +581,10 @@ class BYOMRequestOptimizer:
                     "tail_out_chars": res.tail_out_chars,
                     "stripped_chars": res.stripped_chars,
                     "externalized_saved_chars": res.externalized_saved_chars,
+                    "expired_saved_chars": res.expired_saved_chars,
+                    "system_pin_action": res.system_pin_action,
+                    "limitations": res.limitations,
+                    "stage_errors": res.stage_errors,
                     "thoughts_dropped_chars": int(rw_result.get("thoughts_dropped_chars") or 0),
                     "context_config_hash": res.context_config_hash,
                     "compacted": res.compacted,
