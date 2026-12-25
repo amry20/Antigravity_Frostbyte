@@ -347,6 +347,70 @@ def test_externalize_preserve_latest_pins_raw_index_across_turns(tmp_path):
     assert "large tool output turn 2 payload" in json.dumps(opt2.request["contents"][4])
 
 
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_massive_latest_response_externalized_first_send_and_stable_after_reload(tmp_path, dialect):
+    configure(tmp_path, externalize_large_responses=True, externalize_min_bytes=32768,
+              externalize_preserve_latest=True, model_condense_enabled=False)
+    huge = "\n".join(f"massive_{i:04d}: " + "M" * 90 for i in range(1200))
+    assert len(huge.encode("utf-8")) > 80 * 1024
+    req = request("massive-first-send")
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "probe"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}]},
+    ]
+    original = copy.deepcopy(req)
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target(dialect)
+    first = optimizer.optimize(req, target=t)
+    assert first.externalized_count == 1
+    assert first.externalized_saved_chars > 65536
+    assert not first.stage_errors
+    stub = first.request["contents"][2]
+    assert "[frostbyte: archived in ContextStore source #" in json.dumps(stub)
+    assert len(json.dumps(stub).encode("utf-8")) < 8192
+    assert req == original
+    entry = json.loads((tmp_path / "byom_sessions.json").read_text(encoding="utf-8"))[first.session_key]
+    assert 2 not in entry.get("ext_preserved_indices", [])
+    assert not any(pair[0] == 2 for pair in entry.get("ext_preserved_parts", []))
+
+    req["contents"] += [{"role": "model", "parts": [{"text": "Done."}]},
+                        {"role": "user", "parts": [{"text": "Continue"}]}]
+    second = BYOMRequestOptimizer(tmp_path).optimize(req, target=t)
+    assert second.externalized_count == 1
+    assert not second.stage_errors
+    assert second.request["contents"][2] == stub
+    wire = DIALECTS[dialect](second.request, provider=t.provider, model=t.model, stream=False)
+    assert huge not in json.dumps(wire)
+
+
+def test_byom_raw_pins_persist_and_refresh_after_optimizer_reload(tmp_path):
+    configure(tmp_path, externalize_large_responses=True, externalize_min_bytes=4096,
+              externalize_preserve_latest=True, model_condense_enabled=False)
+    req = request("persist-raw-pins")
+    body = "\n".join(f"raw_{i:04d}: " + "P" * 60 for i in range(150))
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.py"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": body}}}]},
+    ]
+    with patch("frostbyte.byom.optimizer.time.time", return_value=1800000000.0):
+        first = BYOMRequestOptimizer(tmp_path).optimize(req, target=target())
+    state_path = tmp_path / "byom_sessions.json"
+    entry = json.loads(state_path.read_text(encoding="utf-8"))[first.session_key]
+    assert entry["last_seen"] == 1800000000.0
+    assert entry["ext_preserved_indices"] == [2]
+    assert not entry.get("ext_preserved_parts")
+    req["contents"] += [{"role": "model", "parts": [{"text": "Done."}]},
+                        {"role": "user", "parts": [{"text": "Continue"}]}]
+    with patch("frostbyte.byom.optimizer.time.time", return_value=1800000001.0):
+        second = BYOMRequestOptimizer(tmp_path).optimize(req, target=target())
+    refreshed = json.loads(state_path.read_text(encoding="utf-8"))[first.session_key]
+    assert refreshed["last_seen"] == 1800000001.0
+    assert refreshed["ext_preserved_indices"] == entry["ext_preserved_indices"]
+    assert second.externalized_count == 0
+    assert not first.stage_errors and not second.stage_errors
+    assert second.request["contents"][2] == first.request["contents"][2]
+
+
 def test_byom_batch_capped_parallel_parts_stay_archived_on_next_turn(tmp_path):
     """Part-level pinning keeps batch-capped siblings archived on Turn 2 (no cache bust / leak)."""
     configure(

@@ -9,6 +9,46 @@ from pathlib import Path
 from frostbyte.mitm_pipeline import MitmPipeline
 
 
+def test_massive_latest_tool_response_externalized_on_first_mitm_send(tmp_path: Path) -> None:
+    (tmp_path / "shaping_config.json").write_text(json.dumps({
+        "externalize_large_responses": True, "externalize_min_bytes": 32768,
+        "externalize_preserve_latest": True, "model_condense_enabled": False,
+        "auto_compact": False,
+    }), encoding="utf-8")
+    huge = "\n".join(f"massive_{i:04d}: " + "M" * 90 for i in range(1200))
+    assert len(huge.encode("utf-8")) > 80 * 1024
+    payload = {
+        "model": "gemini-2.5-pro",
+        "systemInstruction": {"parts": [{"text": "Conversation ID: massive-mitm-first-send"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "Run the probe"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "probe"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}]},
+        ],
+    }
+    pipe = MitmPipeline(mitm_dir=tmp_path)
+
+    def send():
+        raw = json.dumps(payload)
+        result = asyncio.run(pipe.process_request(
+            host="generativelanguage.googleapis.com",
+            path="/v1beta/models/gemini-2.5-pro:generateContent",
+            headers={"Content-Type": "application/json"}, raw_text=raw,
+        ))
+        return json.loads(result.rewritten_text or raw)
+
+    first = send()
+    stub = first["contents"][2]
+    assert "[frostbyte: archived in ContextStore source #" in json.dumps(stub)
+    assert len(json.dumps(stub).encode("utf-8")) < 8192
+    assert "EXTERNALIZE-RESP count=1" in (tmp_path / "debug.jsonl").read_text(encoding="utf-8")
+    assert payload["contents"][2]["parts"][0]["functionResponse"]["response"]["output"] == huge
+    payload["contents"] += [{"role": "model", "parts": [{"text": "Done."}]},
+                            {"role": "user", "parts": [{"text": "Continue"}]}]
+    second = send()
+    assert second["contents"][2] == stub
+
+
 def test_mitm_pipeline_ignores_unrelated_host(tmp_path: Path) -> None:
     pipe = MitmPipeline(mitm_dir=tmp_path)
     out = asyncio.run(

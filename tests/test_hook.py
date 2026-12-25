@@ -1261,6 +1261,60 @@ class TestHookContract(unittest.TestCase):
             rc_err, _ = execute_raw_command('Write-Host "BEFORE_ERR"; Get-Item __definitely_missing_fb_path__')
             self.assertNotEqual(rc_err, 0)
 
+    def test_parallel_reads_at_24kib_boundary(self) -> None:
+        # 128-byte lines make both the exact boundary and one-line overflow explicit.
+        for extra_lines in (0, 1):
+            with self.subTest(extra_lines=extra_lines), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = Config(data_dir=root / "data", guard_reads=True,
+                             guard_read_dedup=False, guard_read_max_lines=240,
+                             guard_read_max_bytes=16384, guard_read_turn_max_bytes=24576)
+                results = []
+                admitted = 0
+                for idx, count in enumerate((96, 96 + extra_lines, 96)):
+                    path = root / f"read_{idx}.py"
+                    path.write_bytes((b"x" * 127 + b"\n") * count)
+                    result = process_hook_payload({
+                        "hookEventName": "PreToolUse", "conversationId": "boundary-24kib",
+                        "stepIdx": 1, "toolCall": {"name": "read_file", "args": {
+                            "Path": str(path), "StartLine": 1, "EndLine": count}},
+                    }, config=cfg)
+                    results.append(result)
+                    if result["decision"] == "allow":
+                        end = result.get("overwrite", {}).get("EndLine", count)
+                        admitted += end * 128
+                self.assertEqual([r["decision"] for r in results], ["allow", "allow", "deny"])
+                self.assertEqual(admitted, 24576)
+                self.assertIn("Per-turn read budget", results[2]["reason"])
+                if extra_lines:
+                    self.assertEqual(results[1]["overwrite"]["EndLine"], 96)
+
+    def test_spill_reads_share_24kib_budget_and_reset_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(data_dir=root / "data", guard_reads=True,
+                         guard_read_dedup=False, guard_read_max_lines=240,
+                         guard_read_max_bytes=16384, guard_read_turn_max_bytes=24576)
+            admitted = 0
+            results = []
+            for idx in range(5):
+                path = root / ".system_generated" / "steps" / str(idx) / "output.txt"
+                path.parent.mkdir(parents=True)
+                path.write_bytes((b"s" * 99 + b"\n") * 300)
+                payload = {"hookEventName": "PreToolUse", "conversationId": "spill-24kib",
+                           "stepIdx": 10, "toolCall": {"name": "read_file", "args": {"Path": str(path)}}}
+                result = process_hook_payload(payload, config=cfg)
+                results.append(result)
+                if result["decision"] == "allow":
+                    bounds = result["overwrite"]
+                    admitted += (bounds["EndLine"] - bounds.get("StartLine", 1) + 1) * 100
+            self.assertEqual([r["decision"] for r in results], ["allow"] * 4 + ["deny"])
+            self.assertEqual(admitted, 24500)
+            self.assertLessEqual(admitted, 24576)
+            self.assertIn("Per-turn read budget", results[-1]["reason"])
+            payload["stepIdx"] = 11
+            self.assertEqual(process_hook_payload(payload, config=cfg)["decision"], "allow")
+
     def test_per_turn_read_budget_caps_parallel_reads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
