@@ -18,7 +18,6 @@ def compact(description, *, schema=None, limit=80, **kwargs):
 
 @pytest.mark.parametrize("description", [
     "Read a file and return its contents with useful contextual information for repository inspection. Never read credentials or private keys.",
-    "Edit a file using exact string replacement. Examples: replace foo with bar. Never edit outside the workspace.",
     'Match the literal string "A  B" exactly; two spaces are required.',
     "Run a command. Always set WaitMsBeforeAsync 500..10000 and toolSummary. Avoid interactive commands.",
     "Use `A  B` exactly. Example:\n```python\nif x:\n    pass\n```\nNever change indentation.",
@@ -34,13 +33,23 @@ def test_unknown_or_operational_descriptions_remain_exact(description):
     assert out["description"] == description
 
 
-def test_no_lossy_cache_and_no_helper_queue():
+def test_illustrative_example_dropped_while_rules_preserved():
+    description = "Edit a file using exact string replacement. Examples: replace foo with bar. Never edit outside the workspace."
+    out, result = compact(description, limit=40)
+    assert "exact string replacement" in out["description"]
+    assert "Never edit outside the workspace." in out["description"]
+    assert "Examples:" not in out["description"]
+    assert result["chars_removed"] > 0
+
+
+def test_no_lossy_cache_and_cycle_dedup_shrinks_without_helper_queue():
     description = "Read file contents. Never expose secrets. " * 5
     key = tool_desc_cache_key("probe", description, 80)
     missing = []
-    out, _ = compact(description, tool_desc_cache={key: "Read files."}, missing_collector=missing)
-    assert "Never expose secrets." in out["description"]
+    out, result = compact(description, tool_desc_cache={key: "Read files."}, missing_collector=missing)
+    assert out["description"] == "Read file contents. Never expose secrets."
     assert missing == []
+    assert result["chars_removed"] > 100
 
 
 def test_repeated_plain_documentation_shrinks_without_hard_cut():
@@ -74,8 +83,11 @@ def test_literals_extensions_keywords_and_named_properties_survive():
         "dependentRequired": {"description": ["title"]},
     }
     original = deepcopy(schema)
+    expected = deepcopy(schema)
+    expected.pop("$schema")
+    expected["properties"]["payload"].pop("examples")
     out, _ = compact("Keep every schema constraint.", schema=schema)
-    assert out["parameters"] == original
+    assert out["parameters"] == expected
     assert schema == original
 
 
@@ -108,6 +120,24 @@ def test_distinct_titles_and_ref_targets_preserved():
               "$defs": {"S": {"title": "S", "type": "string", "pattern": "^[A-Z]+$"}}}
     out, _ = compact("A contract.", schema=schema)
     assert out["parameters"] == schema
+
+
+def test_normalized_redundant_titles_and_pattern_examples():
+    schema = {
+        "title": "ProbeTool",
+        "properties": {
+            "file_path": {"title": "File Path", "type": "string"},
+            "code": {"type": "string", "pattern": "^[A-Z]+$", "examples": ["ABC", "XYZ"]},
+            "mode": {"type": "string", "enum": ["a", "b"], "examples": ["a"]},
+        },
+        "$comment": "Generated automatically by schema exporter",
+    }
+    out, _ = compact("A contract.", schema=schema, limit=80)
+    params = out["parameters"]
+    assert "title" not in params["properties"]["file_path"]
+    assert params["properties"]["code"]["examples"] == ["ABC"]
+    assert "examples" not in params["properties"]["mode"]
+    assert "$comment" not in params
 
 
 def test_idempotence_non_growth_and_parameter_schema_alias():

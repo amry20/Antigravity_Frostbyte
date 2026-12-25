@@ -321,21 +321,24 @@ sqz_read_file
 
         decl = wrapper["tools"][0]["functionDeclarations"][0]
         self.assertEqual(decl["name"], "search_files")
-        # Documentation has a soft budget: do not delete examples or dialects.
-        self.assertIn("Examples:", decl["description"])
-        self.assertEqual(decl["description"], (
-            "Search files across the repository using ripgrep patterns and return matching lines. "
-            "Examples: search_files(query='foo') or search_files(query='bar', path='src')."
-        ))
+        # Pure illustrative prose examples are pruned while keeping the core contract.
+        self.assertNotIn("Examples:", decl["description"])
+        self.assertEqual(
+            decl["description"],
+            "Search files across the repository using ripgrep patterns and return matching lines.",
+        )
 
         params = decl["parameters"]
-        self.assertIn("$schema", params)
+        self.assertNotIn("$schema", params)
         self.assertEqual(params["required"], ["query"])
         q_prop = params["properties"]["query"]
-        self.assertEqual(q_prop["title"], "Query")
-        self.assertEqual(q_prop["examples"], ["def main"])
-        self.assertIn("For example:", q_prop["description"])
+        # Non-redundant title ("Query" for "q" vs "query"): "Query" matches "query" normalized!
+        self.assertNotIn("title", q_prop)
+        self.assertNotIn("examples", q_prop)
+        self.assertNotIn("For example:", q_prop["description"])
+        self.assertIn("Exact regex", q_prop["description"])
         # Exact property-name titles can be removed without losing documentation.
+        self.assertNotIn("title", params["properties"]["mode"])
         self.assertEqual(params["properties"]["mode"]["enum"], ["fast", "full"])
         self.assertEqual(params["properties"]["mode"]["default"], "fast")
 
@@ -639,43 +642,107 @@ sqz_read_file
             self.assertEqual(len(loaded["cache_diffs"]), 1)
             self.assertEqual(loaded["cache_diffs"][0]["new_tools_hash"], p2["tools_hash"])
 
-    def test_tool_desc_cache_cannot_replace_operational_contract(self) -> None:
-        from frostbyte.prompt_inspector import ToolDescCache, tool_desc_cache_key
+    def test_tool_desc_cache_rejects_lossy_and_accepts_safe_summary(self) -> None:
+        from frostbyte.prompt_inspector import (
+            ToolDescCache,
+            is_safe_tool_desc_summary,
+            tool_desc_cache_key,
+        )
 
         description = (
             "Search the repository graph for functions, classes, and routes. "
-            "Must use regex syntax in name_pattern and keep limit <= 50. "
+            "Must use regex syntax in `name_pattern` and keep limit <= 50. "
+            "Never query outside the active workspace. "
             "Examples: search_graph(name_pattern='.*Handler.*')."
         )
         with tempfile.TemporaryDirectory() as tmp:
             cache = ToolDescCache(Path(tmp) / "tool_desc_cache.json")
-            key = tool_desc_cache_key("search_graph", description, 90)
+            key = tool_desc_cache_key("search_graph", description, 140)
+            # Lossy summary dropping constraints MUST be rejected.
             cache.put_many({key: "Search graph."})
             wrapper = {"tools": [{"functionDeclarations": [
                 {"name": "search_graph", "description": description}
             ]}]}
             missing: list[dict] = []
-            minify_tool_declarations(wrapper, max_desc_chars=90,
-                                     tool_desc_cache=cache.snapshot(), missing_collector=missing)
-            self.assertEqual(missing, [])
-            self.assertEqual(wrapper["tools"][0]["functionDeclarations"][0]["description"], description)
+            minify_tool_declarations(
+                wrapper,
+                max_desc_chars=140,
+                tool_desc_cache=cache.snapshot(),
+                missing_collector=missing,
+            )
+            out_desc = wrapper["tools"][0]["functionDeclarations"][0]["description"]
+            self.assertIn("Must use regex syntax", out_desc)
+            self.assertIn("Never query outside", out_desc)
+            self.assertNotIn("Examples:", out_desc)
+            self.assertEqual(len(missing), 1)
 
-    def test_mitm_pipeline_tool_minify_never_requests_llm_summary(self) -> None:
+            # Safe summary preserving all constraints IS accepted.
+            safe_summary = "Search graph; must use regex in `name_pattern`, limit <= 50; never query outside workspace."
+            self.assertTrue(is_safe_tool_desc_summary(out_desc, safe_summary, 140))
+            cache.put_many({key: safe_summary})
+            wrapper2 = {"tools": [{"functionDeclarations": [
+                {"name": "search_graph", "description": description}
+            ]}]}
+            minify_tool_declarations(
+                wrapper2,
+                max_desc_chars=140,
+                tool_desc_cache=cache.snapshot(),
+            )
+            self.assertEqual(wrapper2["tools"][0]["functionDeclarations"][0]["description"], safe_summary)
+
+    def test_mitm_pipeline_tool_llm_summary_validates_constraints_before_caching(self) -> None:
+        import io
         from unittest import mock
         from frostbyte.mitm_pipeline import MitmPipeline
 
         with tempfile.TemporaryDirectory() as tmp:
             pipe = MitmPipeline(mitm_dir=Path(tmp))
             pipe.model_condense_enabled = True
-            args = dict(upstream_url="https://provider.invalid/generateContent",
-                        headers={"Authorization": "Bearer test"}, wrapper_template=None)
-            item = {"key": "key", "name": "run_command", "max_chars": 40,
-                    "description": "Run commands. Never expose credentials."}
-            with mock.patch("urllib.request.build_opener") as network:
-                self.assertIsNone(pipe._schedule_tool_desc_summarize([item], **args))
-                self.assertEqual(pipe._try_llm_summarize_tool_descs(batch=[item], **args), {})
-            network.assert_not_called()
-            self.assertIsNone(pipe.tool_desc_cache.get("key"))
+            args = dict(
+                upstream_url="https://provider.invalid/generateContent",
+                headers={"Authorization": "Bearer test"},
+                wrapper_template=None,
+            )
+            unsafe_item = {
+                "key": "unsafe",
+                "name": "run_command",
+                "max_chars": 80,
+                "description": "Run shell commands in workspace. Never expose credentials or secrets.",
+            }
+            safe_item = {
+                "key": "safe",
+                "name": "run_command",
+                "max_chars": 80,
+                "description": "Run shell commands in the active workspace cleanly. Never expose credentials or secrets.",
+            }
+            fake_payload = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "unsafe": "Run commands.",
+                                "safe": "Run shell commands; never expose credentials or secrets.",
+                            })
+                        }]
+                    }
+                }]
+            }
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = _FakeResp(json.dumps(fake_payload).encode("utf-8"))
+            with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+                saved = pipe._try_llm_summarize_tool_descs(batch=[unsafe_item, safe_item], **args)
+            self.assertNotIn("unsafe", saved)
+            self.assertIn("safe", saved)
+            self.assertIsNone(pipe.tool_desc_cache.get("unsafe"))
+            self.assertEqual(pipe.tool_desc_cache.get("safe"), saved["safe"])
 
     def test_compact_manifests_compacts_subagents_and_strips_disabled(self) -> None:
         verbose_subagents = (

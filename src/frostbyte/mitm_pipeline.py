@@ -113,6 +113,7 @@ from frostbyte.prompt_inspector import (
     extract_session_pin_key,
     extract_workspace_snapshot_name,
     inspect_prompt_components,
+    is_safe_tool_desc_summary,
     relocate_dynamic_system_blocks,
     strip_prompt_components,
 )
@@ -2703,6 +2704,13 @@ class MitmPipeline:
                 )
                 and not self._strip_disabled_reason
             ):
+                td_snap = self._session_tool_desc_snapshots.get(td_pin_key)
+                if td_snap is None:
+                    if len(self._session_tool_desc_snapshots) >= 64:
+                        self._session_tool_desc_snapshots.clear()
+                    td_snap = self.tool_desc_cache.snapshot()
+                    self._session_tool_desc_snapshots[td_pin_key] = td_snap
+                missing_tool_descs: list[dict[str, Any]] = []
                 strip_res = strip_prompt_components(
                     wrapper,
                     contents,
@@ -2710,7 +2718,16 @@ class MitmPipeline:
                     minify_tool_schemas=eff_minify,
                     tool_desc_max_chars=eff_td_max,
                     compact_manifests=eff_compact_manifests,
+                    tool_desc_cache=td_snap,
+                    missing_tool_descs=missing_tool_descs,
                 )
+                if codex_meta is None and missing_tool_descs and self.model_condense_enabled:
+                    self._schedule_tool_desc_summarize(
+                        missing_tool_descs,
+                        upstream_url=pretty_url,
+                        headers=req_headers,
+                        wrapper_template={k: v for k, v in body.items() if k != "request"} if wrapper is not body else None,
+                    )
                 if strip_res["stripped"]:
                     self.stats["prompt_strips"] += 1
                     self.stats["prompt_strip_chars_saved"] += int(strip_res["chars_removed"])
@@ -5712,8 +5729,48 @@ class MitmPipeline:
         headers: dict[str, str],
         wrapper_template: dict | None,
     ) -> None:
-        """Compatibility no-op: tool minification must not schedule model calls."""
-        return None
+        """Schedule background LLM summarization for uncached tool descriptions."""
+        if not upstream_url.startswith(("http://", "https://")):
+            return
+        batch: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        with self._tool_desc_lock:
+            for item in missing_items:
+                key = str(item.get("key") or "")
+                if not key or key in seen_keys or key in self._tool_desc_inflight:
+                    continue
+                if self.tool_desc_cache.get(key) is not None:
+                    continue
+                seen_keys.add(key)
+                self._tool_desc_inflight.add(key)
+                batch.append(item)
+                if len(batch) >= 12:
+                    break
+        if not batch:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            with self._tool_desc_lock:
+                for item in batch:
+                    self._tool_desc_inflight.discard(str(item.get("key") or ""))
+            return
+
+        async def _runner() -> None:
+            try:
+                await asyncio.to_thread(
+                    self._try_llm_summarize_tool_descs,
+                    batch=batch,
+                    upstream_url=upstream_url,
+                    headers=headers,
+                    wrapper_template=wrapper_template,
+                )
+            finally:
+                with self._tool_desc_lock:
+                    for item in batch:
+                        self._tool_desc_inflight.discard(str(item.get("key") or ""))
+
+        loop.create_task(_runner())
 
     def _try_llm_summarize_tool_descs(
         self,
@@ -5723,5 +5780,96 @@ class MitmPipeline:
         headers: dict[str, str],
         wrapper_template: dict | None,
     ) -> dict[str, str]:
-        """Compatibility no-op: legacy lossy tool summaries are no longer used."""
-        return {}
+        """Summarize a batch of tool descriptions via helper LLM with safety validation."""
+        if not batch:
+            return {}
+        lines = [
+            "Summarize each tool description concisely, preserving ALL critical constraints, negations "
+            "(never/do not/avoid/jangan), required rules, backticked names, numeric bounds/ranges, and modes. "
+            "Return ONLY a JSON object mapping each `key` to its summary string strictly <= `max_chars` characters."
+        ]
+        for item in batch:
+            lines.append(
+                json.dumps(
+                    {
+                        "key": item["key"],
+                        "tool": item["name"],
+                        "max_chars": int(item["max_chars"]),
+                        "description": item["description"][:1200],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        prompt = "\n".join(lines)
+        model = self.model_condense_llm_model or "gemini-2.5-flash-lite"
+        model_lower = model.lower()
+        gen_cfg: dict[str, Any] = (
+            {"thinkingConfig": {"thinkingBudget": 0}, "maxOutputTokens": 1024}
+            if ("2.5" in model_lower or "2-5" in model_lower)
+            else {"thinkingConfig": {"thinkingLevel": "MINIMAL"}, "maxOutputTokens": 1024}
+        )
+        inner_req = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        if wrapper_template is not None:
+            payload = dict(wrapper_template)
+            payload["model"] = model
+            payload["request"] = inner_req
+            if "requestId" in payload:
+                payload["requestId"] = f"tool-desc-{uuid.uuid4()}"
+        else:
+            payload = inner_req
+
+        url = upstream_url.replace(":streamGenerateContent", ":generateContent").split("?")[0]
+        fwd_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() not in {"content-length", "host", "accept-encoding", "connection"}
+        }
+        fwd_headers["Content-Type"] = "application/json"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=fwd_headers,
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=self.llm_model_condense_timeout) as resp:
+                resp_bytes = resp.read()
+            raw_resp = json.loads(resp_bytes.decode("utf-8"))
+            resp_obj = raw_resp.get("response") if isinstance(raw_resp.get("response"), dict) else raw_resp
+            cands = resp_obj.get("candidates") or []
+            parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+            text = "\n".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+            ).strip()
+            if text.startswith("```"):
+                text = "\n".join(text.splitlines()[1:])
+                if text.endswith("```"):
+                    text = text[:-3].strip()
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                return {}
+            items_by_key = {str(it["key"]): it for it in batch}
+            validated: dict[str, str] = {}
+            for k, v in parsed.items():
+                item = items_by_key.get(k)
+                if item is not None and isinstance(v, str):
+                    cleaned = " ".join(v.split()).strip()
+                    if is_safe_tool_desc_summary(
+                        str(item.get("description") or ""),
+                        cleaned,
+                        int(item["max_chars"]),
+                    ):
+                        validated[k] = cleaned
+            if validated:
+                self.tool_desc_cache.put_many(validated)
+                self._log_debug(f"TOOL-DESC-CACHE summarized={len(validated)}/{len(batch)} model={model}")
+            return validated
+        except Exception as exc:
+            self._log_debug(f"TOOL-DESC-CACHE err={type(exc).__name__}: {exc}")
+            return {}

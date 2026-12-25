@@ -746,8 +746,227 @@ def _strip_text_components(
 _EXAMPLE_TAIL_RE = re.compile(
     r"\s+(?:Examples?|For example|e\.g\.,)\s*:.*$", re.IGNORECASE
 )
-_DROP_SCHEMA_KEYS = frozenset({"$schema", "$comment", "examples"})
+_DROP_SCHEMA_KEYS = frozenset({"$schema"})
+_GENERIC_SCHEMA_TITLES = frozenset({"object", "arguments", "parameters", "params", "input", "args"})
 DEFAULT_TOOL_DESC_MAX_CHARS = 120
+
+_OPERATIONAL_WORD_RE = re.compile(
+    r"\b(?:never|always|must|required|require|requires|forbidden|prohibited|"
+    r"do\s+not|don't|avoid|only|cannot|can't|warning|caution|important|"
+    r"strictly|exact|exactly|verbatim|preserve|keep|unless|except|note:|"
+    r"default|defaults|fallback|timeout|limit|error|errors|exception|fail|fails|"
+    r"failure|invalid|jangan|wajib|harus|tidak\s+boleh|hanya|kecuali|"
+    r"tanpa\s+izin|penting|peringatan|catatan:|gagal|galat)\b",
+    re.IGNORECASE,
+)
+_OUTCOME_SENT_RE = re.compile(
+    r"^(?:return|returns|raise|raises|throw|throws|fail|fails|yield|yields|"
+    r"emit|emits|respond|responds|kembalikan)\b",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|cannot|can't|forbidden|prohibited|avoid|"
+    r"jangan|tidak\s+boleh|tanpa\s+izin)\b",
+    re.IGNORECASE,
+)
+_REQUIRED_RE = re.compile(
+    r"\b(?:must|always|required|strictly|exact|exactly|verbatim|wajib|harus)\b",
+    re.IGNORECASE,
+)
+_NUMERIC_BOUND_RE = re.compile(
+    r"(?:<=|>=|!=|==)\s*-?\d+(?:\.\d+)?|\b\d+\.\.\d+\b|[<>]\s*-?\d+(?:\.\d+)?"
+)
+_BACKTICK_SPAN_RE = re.compile(r"`[^`\n]+`")
+_FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_DOUBLE_QUOTE_LIT_RE = re.compile(r'"[^"\n]{1,160}"')
+_SINGLE_QUOTE_LIT_RE = re.compile(r"(?<!\w)'[^'\n]{1,120}'(?!\w)")
+_MULTI_SPACE_QUOTE_RE = re.compile(r'"[^"\n]*[ \t]{2,}[^"\n]*"|\'[^\'\n]*[ \t]{2,}[^\'\n]*\'')
+_PATH_OR_REGEX_RE = re.compile(r"\\[sdwSDWbBnt]|\\\{|[A-Za-z]:\\|\^\[|\(\?:")
+_SEQUENTIAL_RE = re.compile(
+    r"\b(?:first|then|next|after|before|step\s+\d+|finally|urutan|pertama|lalu|kemudian)\b",
+    re.IGNORECASE,
+)
+_IMPERATIVE_REPEAT_RE = re.compile(
+    r"^(?:increase|increment|decrease|decrement|call|invoke|retry|repeat|"
+    r"wait|push|pop|append|send|do\s+not|don't|never|jangan)\b",
+    re.IGNORECASE,
+)
+_PURE_EXAMPLE_SENT_RE = re.compile(
+    r"^(?:examples?|for example|e\.g\.,?)\s*:",
+    re.IGNORECASE,
+)
+_LIST_LINE_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+", re.MULTILINE)
+_ABBREV_RE = re.compile(r"\b(?:e\.g|i\.e|vs|etc|approx|min|max)\.", re.IGNORECASE)
+_REPEAT_PHRASE_RE = re.compile(
+    r"\b([A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,3})(?:\s+\1){2,}\b"
+)
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`\"'\x00])")
+_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "into", "your",
+    "only", "when", "will", "never", "always", "must", "dont", "cannot",
+    "cant", "avoid", "also", "more", "than", "each", "file", "files",
+    "yang", "dari", "atau", "untuk", "dengan", "akan", "tidak", "boleh",
+    "jangan", "tanpa", "pada", "dalam", "saat",
+})
+
+
+def _norm_ident(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+
+def _is_operational_text(text: str) -> bool:
+    if not text:
+        return False
+    return bool(
+        _OPERATIONAL_WORD_RE.search(text)
+        or _NUMERIC_BOUND_RE.search(text)
+        or _BACKTICK_SPAN_RE.search(text)
+        or _FENCED_BLOCK_RE.search(text)
+        or _PATH_OR_REGEX_RE.search(text)
+        or _MULTI_SPACE_QUOTE_RE.search(text)
+    )
+
+
+def _protect_literals(text: str) -> tuple[str, list[str]]:
+    """Replace code blocks, inline code, and quoted literals with opaque placeholders."""
+    saved: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(saved)
+        saved.append(match.group(0))
+        return f"\x00FB{idx}\x00"
+
+    out = _FENCED_BLOCK_RE.sub(_stash, text)
+    out = _BACKTICK_SPAN_RE.sub(_stash, out)
+    out = _DOUBLE_QUOTE_LIT_RE.sub(_stash, out)
+    out = _SINGLE_QUOTE_LIT_RE.sub(_stash, out)
+    return out, saved
+
+
+def _restore_literals(text: str, saved: list[str]) -> str:
+    if not saved:
+        return text
+    return re.sub(r"\x00FB(\d+)\x00", lambda m: saved[int(m.group(1))], text)
+
+
+def _normalize_prose_whitespace(text: str, *, multiline_has_structure: bool) -> str:
+    """Collapse redundant whitespace outside protected code/quotes/indentation."""
+    lines = text.split("\n")
+    out_lines: list[str] = []
+    for line in lines:
+        if "\x00FB" in line and re.fullmatch(r"\x00FB\d+\x00", line.strip()) is not None:
+            out_lines.append(line.rstrip())
+            continue
+        stripped_right = line.rstrip(" \t\r")
+        if not stripped_right:
+            out_lines.append("")
+            continue
+        lead_len = len(stripped_right) - len(stripped_right.lstrip(" \t"))
+        lead = stripped_right[:lead_len] if multiline_has_structure else ""
+        body = re.sub(r"[ \t]{2,}", " ", stripped_right[lead_len:])
+        out_lines.append(lead + body)
+    if multiline_has_structure:
+        joined = "\n".join(out_lines)
+        return re.sub(r"\n{3,}", "\n\n", joined).strip()
+    return " ".join(part for part in out_lines if part).strip()
+
+
+def _collapse_consecutive_repeats(sentences: list[str]) -> list[str]:
+    """Remove adjacent duplicate sentences and repeated multi-sentence boilerplate cycles."""
+    if len(sentences) <= 1:
+        return sentences
+    # Pass 1: collapse consecutive repeating cycles of length 2..4 (e.g. [A, B, A, B] -> [A, B])
+    cur = list(sentences)
+    for cycle_len in (4, 3, 2):
+        changed = True
+        while changed and len(cur) >= cycle_len * 2:
+            changed = False
+            rebuilt: list[str] = []
+            i = 0
+            while i < len(cur):
+                if i + cycle_len * 2 <= len(cur) and cur[i : i + cycle_len] == cur[i + cycle_len : i + cycle_len * 2]:
+                    block = cur[i : i + cycle_len]
+                    rebuilt.extend(block)
+                    i += cycle_len
+                    while i + cycle_len <= len(cur) and cur[i : i + cycle_len] == block:
+                        i += cycle_len
+                    changed = True
+                else:
+                    rebuilt.append(cur[i])
+                    i += 1
+            cur = rebuilt
+
+    # Pass 2: collapse consecutive single-sentence duplicates safely
+    out: list[str] = []
+    i = 0
+    while i < len(cur):
+        j = i + 1
+        while j < len(cur) and cur[j] == cur[i]:
+            j += 1
+        run_len = j - i
+        sent = cur[i]
+        is_imperative = bool(_IMPERATIVE_REPEAT_RE.match(sent))
+        is_sequential = bool(_SEQUENTIAL_RE.search(sent))
+        has_strong_neg = bool(_NEGATION_RE.search(sent))
+        if run_len >= 2 and not is_imperative and not is_sequential:
+            out.append(sent)
+        elif run_len >= 3 and not has_strong_neg:
+            out.append(sent)
+        else:
+            out.extend(cur[i:j])
+        i = j
+    return out
+
+
+def _norm_bound(token: str) -> str:
+    return re.sub(r"\s+", "", token)
+
+
+def _content_words(text: str) -> set[str]:
+    words = {
+        w.lower()
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", text)
+        if w.lower() not in _STOPWORDS
+    }
+    return words
+
+
+def is_safe_tool_desc_summary(original: str, summary: str, max_chars: int) -> bool:
+    """Validate that a cached/LLM tool description summary preserves operational constraints."""
+    orig = (original or "").strip()
+    cand = " ".join((summary or "").split()).strip()
+    if not orig or not cand:
+        return False
+    if len(cand) < 8 or len(cand) > max_chars or len(cand) >= len(orig):
+        return False
+    # Never let an LLM replace fenced code blocks or exact multi-space quoted literals.
+    if _FENCED_BLOCK_RE.search(orig) or _MULTI_SPACE_QUOTE_RE.search(orig):
+        return False
+    # Backticked identifiers/literals must survive verbatim.
+    for span in _BACKTICK_SPAN_RE.findall(orig):
+        if span not in cand and span.strip("`") not in cand:
+            return False
+    # Numeric bounds/ranges must survive verbatim (whitespace-insensitive).
+    cand_norm_bounds = re.sub(r"\s+", "", cand)
+    for bnd in _NUMERIC_BOUND_RE.findall(orig):
+        if _norm_bound(bnd) not in cand_norm_bounds:
+            return False
+    # Negations/prohibitions must keep a negation marker and key content words.
+    if _NEGATION_RE.search(orig):
+        if not _NEGATION_RE.search(cand):
+            return False
+        cand_words = _content_words(cand)
+        for sent in _SENT_SPLIT_RE.split(orig):
+            if _NEGATION_RE.search(sent):
+                req_words = _content_words(sent)
+                if req_words:
+                    overlap = len(req_words & cand_words) / len(req_words)
+                    if overlap < 0.5:
+                        return False
+    # Required/exact markers must survive.
+    if _REQUIRED_RE.search(orig) and not _REQUIRED_RE.search(cand):
+        return False
+    return True
 
 
 def tool_desc_cache_key(tool_name: str, description: str, max_chars: int) -> str:
@@ -813,6 +1032,14 @@ class ToolDescCache:
         return added
 
 
+def _split_sentences_safe(text: str) -> list[str]:
+    """Split prose into complete sentences without breaking abbreviations."""
+    sentinel = "\x00DOT\x00"
+    protected = _ABBREV_RE.sub(lambda m: m.group(0)[:-1] + sentinel, text)
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split(protected) if p.strip()]
+    return [p.replace(sentinel, ".") for p in parts]
+
+
 def _condense_schema_description(
     text: str,
     max_chars: int,
@@ -821,38 +1048,93 @@ def _condense_schema_description(
     tool_desc_cache: dict[str, str] | None = None,
     missing_collector: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Locally remove adjacent duplicate prose, never truncate a tool contract.
+    """Compact tool/parameter descriptions maximally while preserving operational contracts.
 
-    max_chars is a soft target. Quotes, code, numbers, lists, line breaks and
-    unknown layouts stay byte-for-byte intact. Only adjacent, identical plain
-    documentation sentences with a recognized descriptive opening qualify.
-    Legacy LLM summaries are not trusted as lossless and missing descriptions
-    never schedule helper work.
+    Protects code blocks, inline code, quoted literals, paths, regexes, bullets,
+    numeric bounds, and EN/ID safety/obligation directives. Never hard-cuts a
+    sentence mid-rule. Validated LLM cache summaries are used only when local
+    deterministic compaction still exceeds ``max_chars``.
     """
-    if len(text) <= max_chars:
+    if not text:
         return text
-    # Only complete, plain prose sentences qualify. In particular do not
-    # normalize whitespace inside literals, examples, paths or code blocks.
-    if re.fullmatch(r"(?:[A-Za-z][A-Za-z ,\-]*[.!?](?: +|$))+", text) is None:
-        return text
-    sentences = re.findall(r"[A-Za-z][A-Za-z ,\-]*[.!?](?: +|$)", text)
-    kept: list[str] = []
-    previous = ""
-    removed = False
-    for sentence in sentences:
-        value = sentence.rstrip(" ")
-        descriptive = re.match(
-            r"^(?:Reads|Returns|Searches|Provides|Lists|Retrieves)\b", value,
-        ) is not None
-        if value == previous and descriptive:
-            removed = True
+    has_code_block = bool(_FENCED_BLOCK_RE.search(text))
+    has_list = bool(_LIST_LINE_RE.search(text))
+    has_struct_newlines = has_code_block or has_list or bool(_PATH_OR_REGEX_RE.search(text) and "\n" in text)
+
+    protected, saved = _protect_literals(text)
+    normalized = _normalize_prose_whitespace(protected, multiline_has_structure=has_struct_newlines)
+    if not has_struct_newlines:
+        normalized = _REPEAT_PHRASE_RE.sub(r"\1", normalized)
+        sentences = _split_sentences_safe(normalized)
+        sentences = _collapse_consecutive_repeats(sentences)
+        # Drop pure illustrative example sentences that carry no constraints.
+        pruned_examples: list[str] = []
+        for idx, sent in enumerate(sentences):
+            restored_sent = _restore_literals(sent, saved)
+            if idx > 0 and _PURE_EXAMPLE_SENT_RE.match(restored_sent) and not _is_operational_text(restored_sent):
+                continue
+            pruned_examples.append(sent)
+        if pruned_examples:
+            sentences = pruned_examples
+        normalized = " ".join(sentences)
+    else:
+        sentences = []
+
+    if len(_restore_literals(normalized, saved)) <= max_chars:
+        restored = _restore_literals(normalized, saved)
+        return restored if len(restored) < len(text) else text
+
+    # Sentence-level selection (single-paragraph prose only).
+    candidate_str = normalized
+    if not has_struct_newlines:
+        # Still over budget: keep lead sentence + ALL operational sentences +
+        # as many optional sentences as fit within max_chars (preserving order).
+        joined_all = " ".join(sentences)
+        if len(_restore_literals(joined_all, saved)) > max_chars and len(sentences) > 1:
+            keep_flags = [False] * len(sentences)
+            keep_flags[0] = True
+            for idx in range(1, len(sentences)):
+                restored_sent = _restore_literals(sentences[idx], saved)
+                if (
+                    _is_operational_text(restored_sent)
+                    or _SEQUENTIAL_RE.search(restored_sent)
+                    or _IMPERATIVE_REPEAT_RE.match(restored_sent)
+                    or (len(restored_sent) <= 48 and _OUTCOME_SENT_RE.match(restored_sent))
+                ):
+                    keep_flags[idx] = True
+            base_len = len(_restore_literals(" ".join(s for s, k in zip(sentences, keep_flags) if k), saved))
+            for idx in range(1, len(sentences)):
+                if keep_flags[idx]:
+                    continue
+                extra = 1 + len(_restore_literals(sentences[idx], saved))
+                if base_len + extra <= max_chars:
+                    keep_flags[idx] = True
+                    base_len += extra
+            candidate_str = " ".join(s for s, k in zip(sentences, keep_flags) if k)
         else:
-            kept.append(sentence)
-        previous = value
-    if not removed:
-        return text
-    compacted = "".join(kept).rstrip(" ")
-    return compacted if len(compacted) < len(text) else text
+            candidate_str = joined_all
+
+    restored = _restore_literals(candidate_str, saved)
+    best = restored if len(restored) < len(text) else text
+
+    # If still over budget and eligible, consult validated LLM summary cache (never overwrite
+    # code blocks or exact multi-space literal contracts).
+    if len(best) > max_chars and tool_name and not has_code_block and not _MULTI_SPACE_QUOTE_RE.search(text):
+        key = tool_desc_cache_key(tool_name, text, max_chars)
+        if tool_desc_cache is not None:
+            cached = tool_desc_cache.get(key)
+            if isinstance(cached, str) and is_safe_tool_desc_summary(best, cached, max_chars):
+                return cached.strip()
+        if missing_collector is not None:
+            missing_collector.append(
+                {
+                    "key": key,
+                    "name": tool_name,
+                    "description": best,
+                    "max_chars": max_chars,
+                }
+            )
+    return best
 
 
 def _minify_json_schema(
@@ -861,11 +1143,13 @@ def _minify_json_schema(
     max_desc_chars: int,
     inside_properties: bool = False,
     property_name: str | None = None,
+    tool_name: str = "",
 ) -> Any:
-    """Walk schema positions only; preserve literal data and validation keywords.
+    """Walk schema positions only; drop safe metadata and compact descriptions conservatively.
 
-    Keep dialect/ID/ref metadata, examples, comments and unknown extensions.
-    Only an exact property-name title is redundant enough to remove locally.
+    Preserves validation keywords, literal values (default/const/enum/x-*), refs,
+    and operational $comment guidance. Drops $schema, redundant titles, non-operational
+    $comment, and redundant examples while scaling parameter descriptions safely.
     """
     if not isinstance(node, dict):
         return copy.deepcopy(node)
@@ -873,16 +1157,40 @@ def _minify_json_schema(
     singles = {"items", "additionalItems", "additionalProperties", "contains", "not",
                "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
     arrays = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    param_desc_limit = max(48, min(max_desc_chars, max(120, max_desc_chars // 2)))
+    has_closed_value = "enum" in node or "const" in node
+    has_format_hint = "pattern" in node or "format" in node
+    norm_prop = _norm_ident(property_name) if property_name is not None else ""
+    norm_tool = _norm_ident(tool_name) if tool_name else ""
     out: dict[str, Any] = {}
     for key, value in node.items():
-        if key == "title" and property_name is not None and value == property_name:
+        if key in _DROP_SCHEMA_KEYS:
+            continue
+        if key == "$comment" and isinstance(value, str) and not _is_operational_text(value):
+            continue
+        if key == "title" and isinstance(value, str):
+            norm_title = _norm_ident(value)
+            if norm_prop and norm_title == norm_prop:
+                continue
+            if norm_tool and (norm_title == norm_tool or (node.get("type") == "object" and value.strip().lower() in _GENERIC_SCHEMA_TITLES)):
+                continue
+        if key == "examples" and isinstance(value, list):
+            if has_closed_value:
+                continue
+            if has_format_hint and value:
+                out[key] = copy.deepcopy(value[:1])
+                continue
             continue
         if key == "description" and isinstance(value, str):
-            out[key] = _condense_schema_description(value, max_desc_chars)
+            condensed = _condense_schema_description(value, param_desc_limit if property_name is not None or inside_properties else max_desc_chars)
+            if condensed:
+                out[key] = condensed
         elif key in maps and isinstance(value, dict):
             out[key] = {
                 name: _minify_json_schema(
-                    child, max_desc_chars=max_desc_chars,
+                    child,
+                    max_desc_chars=max_desc_chars,
+                    inside_properties=(key == "properties"),
                     property_name=name if key == "properties" else None,
                 ) for name, child in value.items()
             }
@@ -910,10 +1218,13 @@ def minify_tool_declarations(
     tool_desc_cache: dict[str, str] | None = None,
     missing_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Conservatively compact tool documentation with a soft character target.
+    """Compact tool documentation and schema metadata while preserving operational contracts.
 
-    Preserve operational text when uncertain; no LLM calls or cached lossy
-    summaries. Only commit a declaration if its serialized payload shrinks.
+    Drops redundant schema metadata ($schema, normalized-matching titles, redundant
+    examples, non-operational $comment), deduplicates repeated prose, and uses
+    constraint-preserving sentence selection. Consults validated tool_desc_cache
+    entries only when local compaction still exceeds ``max_desc_chars``. Only
+    commits a declaration if its serialized payload shrinks.
     """
     if not isinstance(wrapper, dict):
         return {"minified": False, "tools_minified": 0, "chars_removed": 0, "est_tokens_removed": 0}
@@ -951,6 +1262,7 @@ def minify_tool_declarations(
                         decl[schema_key],
                         max_desc_chars=limit,
                         inside_properties=False,
+                        tool_name=decl_name,
                     )
             after_len = len(json.dumps(new_decl, ensure_ascii=False, separators=(",", ":")))
             if after_len < before_len:

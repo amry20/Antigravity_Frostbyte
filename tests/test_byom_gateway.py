@@ -979,8 +979,8 @@ def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: 
         )
         assert st == 200
         assert "<ADDITIONAL_METADATA>" not in captured["body"]["instructions"]
-        # Identifiers/unknown layouts are not truncated just to meet a budget.
-        assert captured["body"]["tools"][0]["description"] == "Very verbose description of search_repo tool. " * 10
+        # Repeated boilerplate description is collapsed without losing meaning.
+        assert captured["body"]["tools"][0]["description"] == "Very verbose description of search_repo tool."
         # A genuinely redundant title still shrinks the payload end to end.
         assert captured["body"]["tools"][0]["parameters"]["properties"]["q"] == {"type": "string"}
 
