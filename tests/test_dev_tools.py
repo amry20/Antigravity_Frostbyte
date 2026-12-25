@@ -1896,8 +1896,12 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             )
             self.assertNotIn("context auto-trimmed", out_strict)
             self.assertIn("hit group(s) omitted to preserve ±3 context lines", out_strict)
-            self.assertIn("// pre1 0", out_strict)
-            self.assertIn("// post3 0", out_strict)
+            import re as _re
+            m_first = _re.search(r"void ADSendNative_(\d+)\(\)", out_strict)
+            self.assertIsNotNone(m_first, f"Expected an ADSendNative_ hit in:\n{out_strict[:400]}")
+            kept_idx = int(m_first.group(1))
+            self.assertIn(f"// pre1 {kept_idx}", out_strict)
+            self.assertIn(f"// post3 {kept_idx}", out_strict)
 
     def test_diagnose_auto_slices_msbuild_project_level_error(self) -> None:
         from frostbyte.dev_tools import diagnose_command

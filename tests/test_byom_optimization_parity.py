@@ -309,3 +309,40 @@ def test_minification_and_externalization_for_every_dialect(tmp_path, dialect):
     out = DIALECTS[dialect](opt.request, provider=t.provider, model=t.model, stream=False)
     assert "A  B" in json.dumps(out)
     assert out["tools"]
+
+
+def test_externalize_preserve_latest_pins_raw_index_across_turns(tmp_path):
+    """Turn 1 preserves latest large tool response raw; Turn 2 must NOT retroactively
+    externalize Turn 1's message and bust the warm prompt cache."""
+    configure(
+        tmp_path,
+        externalize_large_responses=True,
+        externalize_min_bytes=4096,
+        externalize_preserve_latest=True,
+        model_condense_enabled=False,
+    )
+    big_payload_1 = "\n".join(f"line {i}: large tool output turn 1 payload" for i in range(250))
+    big_payload_2 = "\n".join(f"line {i}: large tool output turn 2 payload" for i in range(250))
+    req = request("ext-pin")
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.py"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_payload_1}}}]},
+    ]
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("openai-compatible")
+
+    opt1 = optimizer.optimize(req, target=t)
+    assert opt1.externalized_count == 0
+    assert "large tool output turn 1 payload" in json.dumps(opt1.request["contents"][2])
+    assert opt1.sys_hash and opt1.session_key
+
+    # Turn 2 adds a newer tool call + large response; msg[2] must remain raw (pinned)
+    req["contents"] += [
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "b.py"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_payload_2}}}]},
+    ]
+    opt2 = optimizer.optimize(req, target=t)
+    assert opt2.externalized_count == 0
+    assert opt2.request["contents"][2] == opt1.request["contents"][2]
+    assert "large tool output turn 2 payload" in json.dumps(opt2.request["contents"][4])
+

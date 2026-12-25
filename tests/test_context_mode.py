@@ -154,6 +154,33 @@ class ContextStoreTests(unittest.TestCase):
         self.assertIn("[frostbyte: archived in ContextStore source #", older_msg["parts"][0]["functionResponse"]["response"]["output"])
         self.assertEqual(latest_msg["parts"][0]["functionResponse"]["response"]["output"], big_text)
 
+    def test_preserve_latest_batch_cap_archives_extra_siblings(self) -> None:
+        big_ok_1 = ("normal payload alpha beta gamma delta\n" * 400)  # ~15.2 KB
+        big_err = ("Traceback (most recent call last):\nAssertionError: boom\n" + ("ctx line\n" * 1600))  # ~14.4 KB
+        big_ok_2 = ("another big dump epsilon zeta eta theta\n" * 450)  # ~18.0 KB
+        latest_msg = {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": big_ok_1}}},
+                {"functionResponse": {"name": "run_command", "response": {"output": big_err}}},
+                {"functionResponse": {"name": "read_file", "response": {"output": big_ok_2}}},
+            ],
+        }
+        contents = [latest_msg]
+        res = externalize_large_function_responses(
+            contents,
+            self.store,
+            min_bytes=4096,
+            preserve_latest=True,
+            preserve_latest_max_bytes=24576,
+        )
+        # Error sibling stays raw; the 2 non-error oversized siblings are archived before first send.
+        self.assertEqual(res["externalized"], 2)
+        self.assertEqual(res["raw_preserved_indices"], [0])
+        self.assertIn("[frostbyte: archived in ContextStore source #", latest_msg["parts"][0]["functionResponse"]["response"]["output"])
+        self.assertEqual(latest_msg["parts"][1]["functionResponse"]["response"]["output"], big_err)
+        self.assertIn("[frostbyte: archived in ContextStore source #", latest_msg["parts"][2]["functionResponse"]["response"]["output"])
+
     def test_externalize_snaps_head_and_tail_to_line_boundaries(self) -> None:
         raw_lines = [f"LINE_{i:03d}: payload token alpha beta gamma delta" for i in range(1, 220)]
         big_text = "\n".join(raw_lines) + "\n"

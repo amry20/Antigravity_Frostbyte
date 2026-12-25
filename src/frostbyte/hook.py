@@ -385,6 +385,88 @@ def _invalidate_session_reads(cfg: Config, sid: str, raw_path: str) -> None:
         _save_session_reads(cache_path, kept)
 
 
+def _check_and_record_turn_read_budget(
+    cfg: Config,
+    *,
+    sid: str,
+    tool_name: str,
+    is_mcp: bool,
+    file_path: Path,
+    start_line: int | None,
+    end_line: int | None,
+    step_idx: int | None,
+    existing_overwrite: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Enforce a cumulative per-turn byte budget across parallel read_file/view_file calls.
+
+    Allows the first read of a turn unconditionally (subject to per-file guards),
+    then trims or denies excess parallel reads in the same turn burst so 3x parallel
+    reads cannot smuggle 60-80 KB into the permanent prompt cache in one turn.
+    """
+    budget = int(getattr(cfg, "guard_read_turn_max_bytes", 0) or 0)
+    if budget <= 0 or not sid or is_mcp or tool_name not in {"read_file", "view_file"}:
+        return None
+    if file_path.suffix.lower() in _NON_TEXT_SUFFIXES or not file_path.is_file():
+        return None
+
+    eff_start = start_line
+    eff_end = end_line
+    if isinstance(existing_overwrite, dict):
+        if isinstance(existing_overwrite.get("StartLine"), int):
+            eff_start = existing_overwrite["StartLine"]
+        if isinstance(existing_overwrite.get("EndLine"), int):
+            eff_end = existing_overwrite["EndLine"]
+
+    if isinstance(eff_start, int) and isinstance(eff_end, int) and eff_start >= 1 and eff_end >= eff_start:
+        est_bytes = _slice_byte_size_up_to(file_path, eff_start, eff_end, budget + 1)
+    else:
+        est_bytes = _file_byte_size(file_path)
+    if est_bytes is None or est_bytes <= 0:
+        return None
+
+    cache_path = _session_read_cache_path(cfg, sid)
+    entries = _load_session_reads(cache_path)
+    now = time.time()
+    tb = entries.get("__turn_budget__")
+    same_turn = False
+    if isinstance(tb, dict):
+        prev_ts = float(tb.get("ts", 0.0) or 0.0)
+        prev_step = tb.get("step_idx")
+        if step_idx is not None and isinstance(prev_step, int):
+            same_turn = (prev_step == step_idx) and (0.0 <= now - prev_ts <= 30.0)
+        else:
+            same_turn = 0.0 <= now - prev_ts <= 4.0
+    used = int(tb.get("bytes", 0) or 0) if (same_turn and isinstance(tb, dict)) else 0
+
+    if used == 0 or used + est_bytes <= budget:
+        entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + est_bytes}
+        _save_session_reads(cache_path, entries)
+        return None
+
+    remaining = max(0, budget - used)
+    if remaining >= 2048 and _effective_auto_slice_read(cfg):
+        s_line = eff_start if isinstance(eff_start, int) and eff_start >= 1 else 1
+        e_line = eff_end if isinstance(eff_end, int) and eff_end >= s_line else (s_line + cfg.guard_read_max_lines - 1)
+        fitted = _fit_slice_end_to_bytes(file_path, s_line, e_line, remaining)
+        if fitted is not None and fitted >= s_line:
+            fitted_bytes = _slice_byte_size_up_to(file_path, s_line, fitted, remaining + 1) or remaining
+            entries["__turn_budget__"] = {"ts": now, "step_idx": step_idx, "bytes": used + fitted_bytes}
+            _save_session_reads(cache_path, entries)
+            return {
+                "decision": "allow",
+                "overwrite": {"StartLine": s_line, "EndLine": fitted},
+            }
+
+    return {
+        "decision": "deny",
+        "reason": (
+            f"Per-turn read budget ({budget:,} B) reached ({used:,} B already read in this turn). "
+            "Use `fb_read_slices(requests=[{\"path\": ..., \"outline\": true}])` or `symbol=...`, "
+            "or read the remaining file in the next turn."
+        ),
+    }
+
+
 def _check_and_record_session_read(
     cfg: Config,
     *,
@@ -2768,7 +2850,7 @@ def process_hook_payload(
                             )
                             slice_start_target = start_line if has_valid_start else 1
                             slice_end_target = slice_start_target + cfg.guard_read_max_lines - 1
-                            slice_cap = cfg.guard_read_max_bytes * 2
+                            slice_cap = min(cfg.guard_read_max_bytes * 2, max(cfg.guard_read_max_bytes, 16384))
                             fitted_end = _fit_slice_end_to_bytes(
                                 file_path, slice_start_target, slice_end_target, slice_cap
                             )
@@ -2794,6 +2876,20 @@ def process_hook_payload(
                                 )
                                 if dedup_decision is not None:
                                     return dedup_decision
+                                turn_decision = _check_and_record_turn_read_budget(
+                                    cfg,
+                                    sid=sid,
+                                    tool_name=tool_name,
+                                    is_mcp=is_mcp,
+                                    file_path=file_path,
+                                    start_line=slice_start_target,
+                                    end_line=fitted_end,
+                                    step_idx=step_idx,
+                                    existing_overwrite=None if is_noop_overwrite else overwrite_args,
+                                )
+                                if turn_decision is not None:
+                                    _invalidate_session_reads(cfg, sid, abs_path)
+                                    return turn_decision
                                 _reset_discovery_streak(cfg, sid)
                                 if is_noop_overwrite:
                                     return {"decision": "allow"}
@@ -2875,6 +2971,20 @@ def process_hook_payload(
         )
         if dedup_decision is not None:
             return dedup_decision
+        if cfg.guard_reads and abs_path:
+            turn_decision = _check_and_record_turn_read_budget(
+                cfg,
+                sid=sid,
+                tool_name=tool_name,
+                is_mcp=is_mcp,
+                file_path=Path(abs_path),
+                start_line=start_line if isinstance(start_line, int) and not isinstance(start_line, bool) else None,
+                end_line=end_line if isinstance(end_line, int) and not isinstance(end_line, bool) else None,
+                step_idx=step_idx,
+            )
+            if turn_decision is not None:
+                _invalidate_session_reads(cfg, sid, abs_path)
+                return turn_decision
         _reset_discovery_streak(cfg, sid)
         return {"decision": "allow"}
 

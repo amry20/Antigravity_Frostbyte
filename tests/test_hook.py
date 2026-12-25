@@ -1234,6 +1234,53 @@ class TestHookContract(unittest.TestCase):
             rc_err, _ = execute_raw_command('Write-Host "BEFORE_ERR"; Get-Item __definitely_missing_fb_path__')
             self.assertNotEqual(rc_err, 0)
 
+    def test_per_turn_read_budget_caps_parallel_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                data_dir=root / "data",
+                guard_reads=True,
+                guard_read_max_lines=240,
+                guard_read_max_bytes=16384,
+                guard_read_turn_max_bytes=20000,
+            )
+            f1 = root / "a.py"
+            f2 = root / "b.py"
+            f3 = root / "c.py"
+            body = "\n".join(f"line_{i:03d} = '" + ("x" * 70) + "'" for i in range(150)) + "\n"  # ~12.7 KB each
+            for fp in (f1, f2, f3):
+                fp.write_text(body, encoding="utf-8")
+
+            r1 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "turn-cap-sid", "stepIdx": 5, "toolCall": {"name": "read_file", "args": {"Path": str(f1)}}},
+                config=cfg,
+            )
+            self.assertEqual(r1["decision"], "allow")
+
+            # Second parallel read in same step exceeds remaining 20 KB budget -> auto-sliced to fit remaining ~7.3 KB
+            r2 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "turn-cap-sid", "stepIdx": 5, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
+                config=cfg,
+            )
+            self.assertEqual(r2["decision"], "allow")
+            self.assertIn("overwrite", r2)
+            self.assertLess(r2["overwrite"]["EndLine"], 150)
+
+            # Third parallel read in same step has <2 KB budget left -> denied with fb_read_slices hint
+            r3 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "turn-cap-sid", "stepIdx": 5, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                config=cfg,
+            )
+            self.assertEqual(r3["decision"], "deny")
+            self.assertIn("Per-turn read budget", r3["reason"])
+
+            # Next step resets the turn budget -> allowed
+            r4 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "turn-cap-sid", "stepIdx": 6, "toolCall": {"name": "read_file", "args": {"Path": str(f3)}}},
+                config=cfg,
+            )
+            self.assertEqual(r4["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

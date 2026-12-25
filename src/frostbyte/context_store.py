@@ -1147,6 +1147,7 @@ def externalize_large_function_responses(
     head_chars: int = 1500,
     tail_chars: int = 600,
     preserve_latest: bool = False,
+    preserve_latest_max_bytes: int = 24576,
     skip_msg_indices: set[int] | None = None,
 ) -> dict[str, Any]:
     """Archive oversized ``functionResponse`` payloads into ``ContextStore`` in-place.
@@ -1221,12 +1222,14 @@ def externalize_large_function_responses(
                 call_inner_by_id[fc_id] = inner_tool
     raw_preserved_indices: list[int] = []
     skip_set = skip_msg_indices or set()
-    limit_idx = (len(contents) - 1) if preserve_latest and contents else len(contents)
+    preserved_last_part_indices: set[int] = set()
+    last_idx = (len(contents) - 1) if contents else -1
+    limit_idx = last_idx if preserve_latest and contents else len(contents)
     if preserve_latest and contents:
-        last_idx = len(contents) - 1
         last_msg = contents[last_idx]
         if isinstance(last_msg, dict) and isinstance(last_msg.get("parts"), list):
-            for _lp in last_msg["parts"]:
+            large_last_parts: list[tuple[int, int, bool]] = []
+            for p_idx, _lp in enumerate(last_msg["parts"]):
                 if not isinstance(_lp, dict):
                     continue
                 _lfr = _lp.get("functionResponse")
@@ -1236,13 +1239,32 @@ def externalize_large_function_responses(
                     _lblob = json.dumps(_lfr.get("response"), ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     _lblob = str(_lfr.get("response"))
+                _lbytes = len(_lblob.encode("utf-8", errors="replace"))
                 if (
-                    len(_lblob.encode("utf-8", errors="replace")) >= min_bytes
+                    _lbytes >= min_bytes
                     and len(_lblob) > head_chars + tail_chars + 256
                     and _ARCHIVED_MARKER not in _lblob
                 ):
-                    raw_preserved_indices.append(last_idx)
-                    break
+                    _low = _lblob.lower()
+                    _has_err = any(tok in _low for tok in ("traceback", '"error"', "exception", "failed", "assertionerror"))
+                    large_last_parts.append((p_idx, _lbytes, _has_err))
+            if large_last_parts:
+                raw_preserved_indices.append(last_idx)
+                total_last_bytes = sum(sz for _, sz, _ in large_last_parts)
+                if (
+                    preserve_latest_max_bytes > 0
+                    and len(large_last_parts) >= 2
+                    and total_last_bytes > preserve_latest_max_bytes
+                ):
+                    # Parallel oversized tool responses in the latest turn exceed the batch cap:
+                    # keep 1 highest-priority response raw (error first, else smallest) and
+                    # archive the extra siblings BEFORE first send so the cache stays compact.
+                    keep_candidate = min(
+                        large_last_parts,
+                        key=lambda item: (0 if item[2] else 1, item[1], item[0]),
+                    )
+                    preserved_last_part_indices.add(keep_candidate[0])
+                    limit_idx = len(contents)
     for msg_idx in range(limit_idx):
         if msg_idx in skip_set:
             continue
@@ -1252,7 +1274,9 @@ def externalize_large_function_responses(
         parts = msg.get("parts")
         if not isinstance(parts, list):
             continue
-        for part in parts:
+        for part_idx, part in enumerate(parts):
+            if msg_idx == last_idx and preserved_last_part_indices and part_idx in preserved_last_part_indices:
+                continue
             if not isinstance(part, dict):
                 continue
             fr = part.get("functionResponse")

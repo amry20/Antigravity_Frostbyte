@@ -1,7 +1,7 @@
 # FrostByte Rules
 
 - **Default Auto-Workflow** (apply automatically without user trigger words):
-  - **Orient / Audit / Review**: Start in parallel with `fb_map` + `fb_doc_drift`. For large files (`>200L`), inspect via `fb_read_slices(outline: true)` or `signatures_only: true` before reading body slices. Use `fb_batch_search(context_lines: 3)` for multi-keyword search.
+  - **Orient / Audit / Review**: Start in parallel with `fb_map` + `fb_doc_drift`. For large files (`>200L`), inspect via `fb_read_slices(outline: true)` or `signatures_only: true`, then fetch only the needed `symbol` or bounded range — never dump multiple full `>200L` files via parallel `read_file`. Use `fb_batch_search(context_lines: 3)` for multi-keyword search.
   - **Trace / Refactor / Edit**: Check callers & blast radius via `fb_refs` / `fb_impact` before modifying public/shared symbols or after edits. Use a bounded read and a native targeted edit (`apply_patch` in Codex) for single small files (`<=200L`); use `fb_read_slices` / `fb_apply_edits` for multi-file or symbol-scoped work.
   - **Build / Test / Lint**: Default to `fb_diagnose` for one-shot build/test/lint commands (instead of raw `run_command`, except daemons, MCU flashing, git, or interactive shell ops).
 - **Condensed outputs & logs**: When output is condensed/truncated, read exact lines before editing or exhaustive claims (`frostbyte bypass -- <cmd>` only if strictly needed). Use `frostbyte read "<path>"` for JSON/JSONL/logs; avoid raw `Get-Content`/`cat`/`sed` dumps.

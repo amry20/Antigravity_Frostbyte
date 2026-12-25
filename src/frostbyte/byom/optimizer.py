@@ -132,6 +132,8 @@ class BYOMOptimizationResult:
     wire_bytes: int = 0
     rewrite_ms: float = 0.0
     context_config_hash: str = ""
+    sys_hash: str = ""
+    tools_hash: str = ""
     stage: str = "passthrough"
     ledger_record: dict[str, Any] | None = field(default=None)
     session_key: str = ""
@@ -421,15 +423,17 @@ class BYOMRequestOptimizer:
 
             # 3b. Persist prompt catalog so Dashboard Prompt Inspector stays fresh on BYOM traffic
             try:
+                eff_parts = hash_context_parts(wrapper)
+                res.sys_hash = str(eff_parts.get("sys_hash") or "")
+                res.tools_hash = str(eff_parts.get("tools_hash") or "")
                 if raw_catalog is not None and raw_catalog.get("components"):
-                    eff_parts = hash_context_parts(wrapper)
                     self.prompt_catalog.observe(
                         raw_catalog,
                         model=model_name,
                         raw_sys_hash=(raw_parts or {}).get("sys_hash", ""),
                         raw_tools_hash=(raw_parts or {}).get("tools_hash", ""),
-                        eff_sys_hash=eff_parts.get("sys_hash", ""),
-                        eff_tools_hash=eff_parts.get("tools_hash", ""),
+                        eff_sys_hash=res.sys_hash,
+                        eff_tools_hash=res.tools_hash,
                         chars_removed=int(res.stripped_chars),
                         disabled_ids=disabled_ids,
                     )
@@ -462,16 +466,31 @@ class BYOMRequestOptimizer:
                 res.stage_errors.append(f"expiry_prune:{type(exc).__name__}")
 
             # 4. Externalize oversized tool responses into FrostByte ContextStore
+            # Pin indices sent raw due to preserve_latest=True so they are never
+            # retroactively externalized inside a warm cached prefix on later turns.
             try:
                 if bool(cfg.get("externalize_large_responses", True)):
                     ext_min = max(4096, int(cfg.get("externalize_min_bytes", 32768)))
                     ext_preserve_latest = bool(cfg.get("externalize_preserve_latest", True))
+                    raw_pinned = entry.get("ext_preserved_indices")
+                    ext_pinned = {
+                        int(i) for i in raw_pinned
+                        if isinstance(i, int) and 0 <= i < len(contents)
+                    } if isinstance(raw_pinned, list) else set()
                     ext_res = externalize_large_function_responses(
                         contents,
                         self._get_context_store(),
                         min_bytes=ext_min,
                         preserve_latest=ext_preserve_latest,
+                        skip_msg_indices=ext_pinned or None,
                     )
+                    newly_preserved = ext_res.get("raw_preserved_indices") or []
+                    if newly_preserved:
+                        ext_pinned.update(int(i) for i in newly_preserved)
+                    if ext_pinned:
+                        entry["ext_preserved_indices"] = sorted(ext_pinned)
+                    elif "ext_preserved_indices" in entry:
+                        entry.pop("ext_preserved_indices", None)
                     if int(ext_res.get("externalized") or 0) > 0:
                         res.externalized_count = int(ext_res.get("externalized") or 0)
                         res.externalized_saved_chars = int(ext_res.get("saved_chars") or 0)
@@ -510,7 +529,7 @@ class BYOMRequestOptimizer:
                     ),
                     drop_old_thoughts=bool(cfg.get("drop_old_thoughts", True)),
                     prune_idle_skills=bool(cfg.get("prune_idle_skills", True)),
-                    verify_compact=bool(cfg.get("verify_compact", True)),
+                    verify_compact=bool(cfg.get("verify_compact", False)),
                     verify_compact_min_chars=int(cfg.get("verify_compact_min_chars", 100_000)),
                     verify_compact_min_messages=int(cfg.get("verify_compact_min_messages", 12)),
                     verify_compact_cooldown_sec=int(cfg.get("verify_compact_cooldown_sec", 180)),
