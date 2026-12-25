@@ -305,7 +305,7 @@ sqz_read_file
                                         "type": "string",
                                         "enum": ["fast", "full"],
                                         "default": "fast",
-                                        "description": "Search mode.",
+                                        "title": "mode", "description": "Search mode.",
                                     },
                                 },
                             },
@@ -317,21 +317,25 @@ sqz_read_file
         res = strip_prompt_components(wrapper, minify_tool_schemas=True, tool_desc_max_chars=80)
         self.assertTrue(res["stripped"])
         self.assertEqual(res["minified_tools"], 1)
-        self.assertGreater(res["chars_removed"], 80)
+        self.assertGreater(res["chars_removed"], 0)
 
         decl = wrapper["tools"][0]["functionDeclarations"][0]
         self.assertEqual(decl["name"], "search_files")
-        self.assertLessEqual(len(decl["description"]), 80)
-        self.assertNotIn("Examples:", decl["description"])
+        # Documentation has a soft budget: do not delete examples or dialects.
+        self.assertIn("Examples:", decl["description"])
+        self.assertEqual(decl["description"], (
+            "Search files across the repository using ripgrep patterns and return matching lines. "
+            "Examples: search_files(query='foo') or search_files(query='bar', path='src')."
+        ))
 
         params = decl["parameters"]
-        self.assertNotIn("$schema", params)
+        self.assertIn("$schema", params)
         self.assertEqual(params["required"], ["query"])
         q_prop = params["properties"]["query"]
-        self.assertNotIn("title", q_prop)
-        self.assertNotIn("examples", q_prop)
-        self.assertLessEqual(len(q_prop["description"]), 80)
-        # Enum and default must survive minification
+        self.assertEqual(q_prop["title"], "Query")
+        self.assertEqual(q_prop["examples"], ["def main"])
+        self.assertIn("For example:", q_prop["description"])
+        # Exact property-name titles can be removed without losing documentation.
         self.assertEqual(params["properties"]["mode"]["enum"], ["fast", "full"])
         self.assertEqual(params["properties"]["mode"]["default"], "fast")
 
@@ -635,105 +639,43 @@ sqz_read_file
             self.assertEqual(len(loaded["cache_diffs"]), 1)
             self.assertEqual(loaded["cache_diffs"][0]["new_tools_hash"], p2["tools_hash"])
 
-    def test_tool_desc_cache_and_llm_summary_path(self) -> None:
-        from frostbyte.prompt_inspector import (
-            TOOL_DESC_CACHE_FILENAME,
-            ToolDescCache,
-            minify_tool_declarations,
-            tool_desc_cache_key,
-        )
+    def test_tool_desc_cache_cannot_replace_operational_contract(self) -> None:
+        from frostbyte.prompt_inspector import ToolDescCache, tool_desc_cache_key
 
-        long_desc = (
+        description = (
             "Search the repository graph for functions, classes, and routes. "
             "Must use regex syntax in name_pattern and keep limit <= 50. "
             "Examples: search_graph(name_pattern='.*Handler.*')."
         )
         with tempfile.TemporaryDirectory() as tmp:
-            cache_path = Path(tmp) / TOOL_DESC_CACHE_FILENAME
-            cache = ToolDescCache(cache_path)
-            w1 = {"tools": [{"functionDeclarations": [{"name": "search_graph", "description": long_desc}]}]}
+            cache = ToolDescCache(Path(tmp) / "tool_desc_cache.json")
+            key = tool_desc_cache_key("search_graph", description, 90)
+            cache.put_many({key: "Search graph."})
+            wrapper = {"tools": [{"functionDeclarations": [
+                {"name": "search_graph", "description": description}
+            ]}]}
             missing: list[dict] = []
-            minify_tool_declarations(
-                w1,
-                max_desc_chars=90,
-                tool_desc_cache=cache.snapshot(),
-                missing_collector=missing,
-            )
-            self.assertEqual(len(missing), 1)
-            key = missing[0]["key"]
-            self.assertEqual(len(key), 24)
-            self.assertLessEqual(len(w1["tools"][0]["functionDeclarations"][0]["description"]), 90)
+            minify_tool_declarations(wrapper, max_desc_chars=90,
+                                     tool_desc_cache=cache.snapshot(), missing_collector=missing)
+            self.assertEqual(missing, [])
+            self.assertEqual(wrapper["tools"][0]["functionDeclarations"][0]["description"], description)
 
-            # Persist LLM summary and reload from disk
-            llm_summary = "Search graph for symbols; regex name_pattern, limit<=50."
-            cache.put_many({key: llm_summary})
-            cache2 = ToolDescCache(cache_path)
-            w2 = {"tools": [{"functionDeclarations": [{"name": "search_graph", "description": long_desc}]}]}
-            missing2: list[dict] = []
-            minify_tool_declarations(
-                w2,
-                max_desc_chars=90,
-                tool_desc_cache=cache2.snapshot(),
-                missing_collector=missing2,
-            )
-            self.assertEqual(missing2, [])
-            self.assertEqual(w2["tools"][0]["functionDeclarations"][0]["description"], llm_summary)
-
-    def test_mitm_pipeline_tool_desc_llm_summarize_and_session_pin(self) -> None:
-        import io
+    def test_mitm_pipeline_tool_minify_never_requests_llm_summary(self) -> None:
         from unittest import mock
-
         from frostbyte.mitm_pipeline import MitmPipeline
-        from frostbyte.prompt_inspector import tool_desc_cache_key
 
-        long_desc = (
-            "Execute a command in the workspace shell. "
-            "Always pass WaitMsBeforeAsync between 500 and 10000 and a short toolSummary. "
-            "Avoid interactive commands."
-        )
         with tempfile.TemporaryDirectory() as tmp:
             pipe = MitmPipeline(mitm_dir=Path(tmp))
-            pipe.minify_tool_schemas = True
-            pipe.tool_desc_max_chars = 95
-            key = tool_desc_cache_key("run_command", long_desc, 95)
-            llm_summary = "Run workspace command; set WaitMsBeforeAsync 500..10000 & toolSummary."
-            fake_resp_body = json.dumps(
-                {
-                    "response": {
-                        "candidates": [
-                            {
-                                "content": {
-                                    "parts": [{"text": json.dumps({key: llm_summary})}]
-                                }
-                            }
-                        ]
-                    }
-                }
-            ).encode("utf-8")
-
-            class _FakeResp:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *args):
-                    return False
-
-                def read(self):
-                    return fake_resp_body
-
-            class _FakeOpener:
-                def open(self, req, timeout=8.0):
-                    return _FakeResp()
-
-            with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
-                saved = pipe._try_llm_summarize_tool_descs(
-                    batch=[{"key": key, "name": "run_command", "max_chars": 95, "description": long_desc}],
-                    upstream_url="https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
-                    headers={"Authorization": "Bearer test"},
-                    wrapper_template={"project": "p1"},
-                )
-            self.assertEqual(saved, {key: llm_summary})
-            self.assertEqual(pipe.tool_desc_cache.get(key), llm_summary)
+            pipe.model_condense_enabled = True
+            args = dict(upstream_url="https://provider.invalid/generateContent",
+                        headers={"Authorization": "Bearer test"}, wrapper_template=None)
+            item = {"key": "key", "name": "run_command", "max_chars": 40,
+                    "description": "Run commands. Never expose credentials."}
+            with mock.patch("urllib.request.build_opener") as network:
+                self.assertIsNone(pipe._schedule_tool_desc_summarize([item], **args))
+                self.assertEqual(pipe._try_llm_summarize_tool_descs(batch=[item], **args), {})
+            network.assert_not_called()
+            self.assertIsNone(pipe.tool_desc_cache.get("key"))
 
     def test_compact_manifests_compacts_subagents_and_strips_disabled(self) -> None:
         verbose_subagents = (

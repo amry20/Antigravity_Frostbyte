@@ -969,7 +969,7 @@ def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: 
                             {
                                 "name": "search_repo",
                                 "description": "Very verbose description of search_repo tool. " * 10,
-                                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                                "parameters": {"type": "object", "properties": {"q": {"title": "q", "type": "string"}}},
                             }
                         ]
                     }
@@ -979,7 +979,10 @@ def test_byom_gateway_applies_optimizer_end_to_end_and_logs_telemetry(tmp_path: 
         )
         assert st == 200
         assert "<ADDITIONAL_METADATA>" not in captured["body"]["instructions"]
-        assert len(captured["body"]["tools"][0]["description"]) < 120
+        # Identifiers/unknown layouts are not truncated just to meet a budget.
+        assert captured["body"]["tools"][0]["description"] == "Very verbose description of search_repo tool. " * 10
+        # A genuinely redundant title still shrinks the payload end to end.
+        assert captured["body"]["tools"][0]["parameters"]["properties"]["q"] == {"type": "string"}
 
         usage_lines = (tmp_path / "usage.jsonl").read_text(encoding="utf-8").strip().splitlines()
         assert len(usage_lines) == 1

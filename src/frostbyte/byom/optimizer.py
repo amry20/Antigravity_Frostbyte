@@ -332,7 +332,6 @@ class BYOMRequestOptimizer:
                         minify_tool_schemas=minify_tools,
                         tool_desc_max_chars=td_max,
                         compact_manifests=compact_manifests,
-                        tool_desc_cache=self.tool_desc_cache.snapshot(),
                     )
                     if strip_res.get("stripped"):
                         res.stripped_count = (

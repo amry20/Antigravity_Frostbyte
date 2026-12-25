@@ -521,13 +521,24 @@ def _apply_text_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
 
 
 def _compact_first_sentence(text: str, max_chars: int = 96) -> str:
+    # Manifest presentation is intentionally separate from tool contracts.
     collapsed = " ".join((text or "").split())
     if not collapsed:
         return ""
     m = re.match(r"^(.{24,}?[.!?])(?:\s|$)", collapsed)
     if m and len(m.group(1)) <= max_chars:
         return m.group(1)
-    return _condense_schema_description(collapsed, max_chars)
+    stripped = _EXAMPLE_TAIL_RE.sub("", collapsed).strip()
+    if len(stripped) >= 24:
+        collapsed = stripped
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cut = collapsed[:max_chars - 1].rstrip()
+    if " " in cut:
+        word_cut = cut.rsplit(" ", 1)[0].rstrip(",;:-")
+        if len(word_cut) >= max_chars // 2:
+            cut = word_cut
+    return cut + "…"
 
 
 def _compact_skills_inner(
@@ -810,35 +821,38 @@ def _condense_schema_description(
     tool_desc_cache: dict[str, str] | None = None,
     missing_collector: list[dict[str, Any]] | None = None,
 ) -> str:
-    collapsed = " ".join((text or "").split())
-    if not collapsed:
-        return ""
-    stripped = _EXAMPLE_TAIL_RE.sub("", collapsed).strip()
-    if len(stripped) >= 24:
-        collapsed = stripped
-    if len(collapsed) <= max_chars:
-        return collapsed
-    if tool_name:
-        key = tool_desc_cache_key(tool_name, collapsed, max_chars)
-        if tool_desc_cache is not None:
-            cached = tool_desc_cache.get(key)
-            if isinstance(cached, str) and cached.strip() and len(cached.strip()) <= max_chars:
-                return cached.strip()
-        if missing_collector is not None:
-            missing_collector.append(
-                {
-                    "key": key,
-                    "name": tool_name,
-                    "description": collapsed,
-                    "max_chars": max_chars,
-                }
-            )
-    cut = collapsed[: max_chars - 1].rstrip()
-    if " " in cut:
-        word_cut = cut.rsplit(" ", 1)[0].rstrip(",;:-")
-        if len(word_cut) >= max_chars // 2:
-            cut = word_cut
-    return cut + "…"
+    """Locally remove adjacent duplicate prose, never truncate a tool contract.
+
+    max_chars is a soft target. Quotes, code, numbers, lists, line breaks and
+    unknown layouts stay byte-for-byte intact. Only adjacent, identical plain
+    documentation sentences with a recognized descriptive opening qualify.
+    Legacy LLM summaries are not trusted as lossless and missing descriptions
+    never schedule helper work.
+    """
+    if len(text) <= max_chars:
+        return text
+    # Only complete, plain prose sentences qualify. In particular do not
+    # normalize whitespace inside literals, examples, paths or code blocks.
+    if re.fullmatch(r"(?:[A-Za-z][A-Za-z ,\-]*[.!?](?: +|$))+", text) is None:
+        return text
+    sentences = re.findall(r"[A-Za-z][A-Za-z ,\-]*[.!?](?: +|$)", text)
+    kept: list[str] = []
+    previous = ""
+    removed = False
+    for sentence in sentences:
+        value = sentence.rstrip(" ")
+        descriptive = re.match(
+            r"^(?:Reads|Returns|Searches|Provides|Lists|Retrieves)\b", value,
+        ) is not None
+        if value == previous and descriptive:
+            removed = True
+        else:
+            kept.append(sentence)
+        previous = value
+    if not removed:
+        return text
+    compacted = "".join(kept).rstrip(" ")
+    return compacted if len(compacted) < len(text) else text
 
 
 def _minify_json_schema(
@@ -846,43 +860,46 @@ def _minify_json_schema(
     *,
     max_desc_chars: int,
     inside_properties: bool = False,
+    property_name: str | None = None,
 ) -> Any:
-    if isinstance(node, list):
-        return [
-            _minify_json_schema(item, max_desc_chars=max_desc_chars, inside_properties=False)
-            for item in node
-        ]
-    if not isinstance(node, dict):
-        return node
+    """Walk schema positions only; preserve literal data and validation keywords.
 
+    Keep dialect/ID/ref metadata, examples, comments and unknown extensions.
+    Only an exact property-name title is redundant enough to remove locally.
+    """
+    if not isinstance(node, dict):
+        return copy.deepcopy(node)
+    maps = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+    singles = {"items", "additionalItems", "additionalProperties", "contains", "not",
+               "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
+    arrays = {"allOf", "anyOf", "oneOf", "prefixItems"}
     out: dict[str, Any] = {}
-    param_desc_limit = max(40, min(max_desc_chars, max(96, max_desc_chars // 2)))
-    for k, v in node.items():
-        if k in _DROP_SCHEMA_KEYS:
+    for key, value in node.items():
+        if key == "title" and property_name is not None and value == property_name:
             continue
-        if k == "title" and inside_properties:
-            continue
-        if k == "description" and isinstance(v, str):
-            condensed = _condense_schema_description(v, param_desc_limit)
-            if condensed:
-                out[k] = condensed
-            continue
-        if k == "properties" and isinstance(v, dict):
-            out[k] = {
-                pk: _minify_json_schema(pv, max_desc_chars=max_desc_chars, inside_properties=True)
-                for pk, pv in v.items()
+        if key == "description" and isinstance(value, str):
+            out[key] = _condense_schema_description(value, max_desc_chars)
+        elif key in maps and isinstance(value, dict):
+            out[key] = {
+                name: _minify_json_schema(
+                    child, max_desc_chars=max_desc_chars,
+                    property_name=name if key == "properties" else None,
+                ) for name, child in value.items()
             }
-            continue
-        if k in {"$defs", "definitions"} and isinstance(v, dict):
-            out[k] = {
-                dk: _minify_json_schema(dv, max_desc_chars=max_desc_chars, inside_properties=False)
-                for dk, dv in v.items()
+        elif key in singles:
+            out[key] = [
+                _minify_json_schema(child, max_desc_chars=max_desc_chars) for child in value
+            ] if isinstance(value, list) else _minify_json_schema(value, max_desc_chars=max_desc_chars)
+        elif key in arrays and isinstance(value, list):
+            out[key] = [_minify_json_schema(child, max_desc_chars=max_desc_chars) for child in value]
+        elif key == "dependencies" and isinstance(value, dict):
+            out[key] = {
+                name: _minify_json_schema(child, max_desc_chars=max_desc_chars)
+                if isinstance(child, dict) else copy.deepcopy(child)
+                for name, child in value.items()
             }
-            continue
-        if k in {"items", "additionalProperties", "anyOf", "oneOf", "allOf"} and isinstance(v, (dict, list)):
-            out[k] = _minify_json_schema(v, max_desc_chars=max_desc_chars, inside_properties=False)
-            continue
-        out[k] = v
+        else:
+            out[key] = copy.deepcopy(value)
     return out
 
 
@@ -893,7 +910,11 @@ def minify_tool_declarations(
     tool_desc_cache: dict[str, str] | None = None,
     missing_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically condense tool/parameter descriptions in ``tools[].functionDeclarations[]``."""
+    """Conservatively compact tool documentation with a soft character target.
+
+    Preserve operational text when uncertain; no LLM calls or cached lossy
+    summaries. Only commit a declaration if its serialized payload shrinks.
+    """
     if not isinstance(wrapper, dict):
         return {"minified": False, "tools_minified": 0, "chars_removed": 0, "est_tokens_removed": 0}
     tools = wrapper.get("tools")
