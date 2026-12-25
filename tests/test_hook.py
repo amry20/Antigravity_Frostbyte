@@ -12,6 +12,7 @@ from unittest import mock
 import tests._path  # noqa: F401
 from frostbyte.config import Config
 from frostbyte.hook import (
+    _build_session_tool_reminder,
     _looks_like_test_evidence_command,
     handle_hook_stdin,
     handle_post_invocation,
@@ -23,6 +24,32 @@ from frostbyte.runner import decode_command_b64
 
 
 class TestHookContract(unittest.TestCase):
+    def test_session_tool_reminder_lightweight_orientation(self) -> None:
+        for prefer_memory in (False, True):
+            with self.subTest(prefer_codebase_memory=prefer_memory):
+                reminder = _build_session_tool_reminder(
+                    Config(data_dir=Path("unused-test-data"), prefer_codebase_memory=prefer_memory)
+                )
+                self.assertIn("Orient/Learn: reuse snapshot + core docs", reminder)
+                self.assertIn("3 discovery calls, 2-3 key symbols", reminder)
+                self.assertIn("concrete unanswered question", reminder)
+                self.assertIn("Stop at purpose/entry points/main flow/key modules", reminder)
+                self.assertIn("No tests/collection", reminder)
+                self.assertIn("new session is not a re-audit", reminder)
+                self.assertIn("correctness takes priority", reminder)
+                self.assertIn("Audit/Review:", reminder)
+                self.assertIn("fb_map + fb_doc_drift (parallel)", reminder)
+                self.assertEqual("codebase-memory-mcp" in reminder, prefer_memory)
+                self.assertLess(len(reminder.encode("utf-8")), 1600)
+
+    def test_plugin_rules_separate_orientation_from_audit(self) -> None:
+        rules = (Path(__file__).resolve().parents[1] / "plugin" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("**Orient / Learn (lightweight default)**", rules)
+        self.assertIn("**Audit / Review**", rules)
+        self.assertNotIn("**Orient / Audit / Review**", rules)
+        self.assertIn("3 discovery calls and 2-3 key implementation symbols", rules)
+        self.assertIn("Do not run tests/collection", rules)
+
     def test_tool_spill_read_budget_and_explicit_pagination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / ".system_generated" / "steps" / "119" / "output.txt"

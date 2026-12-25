@@ -3185,7 +3185,12 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         else "fb_map + fb_doc_drift (parallel)"
     )
     return (
-        f"[FrostByte Tool Policy] Default workflow — Orient/Audit: {discover}; "
+        "[FrostByte Tool Policy] Orient/Learn: reuse snapshot + core docs; "
+        "initial soft budget: 3 discovery calls, 2-3 key symbols (not a quota); "
+        "expand only for a concrete unanswered question. Stop at purpose/entry points/main flow/key modules; "
+        "state uncertainty, reply briefly. No tests/collection, drift audit, full inventory or long report unless "
+        "requested/necessary; new session is not a re-audit. Guidance, not a hard limit; correctness takes priority. "
+        f"Audit/Review: {discover}; "
         "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
         "search: fb_batch_search(context_lines=3). "
         "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "

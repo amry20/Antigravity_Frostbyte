@@ -2,6 +2,9 @@
 
 Diperbarui: 2026-12-25. Status: aktif & teruji (`python -m pytest -q`).
 
+## Kebijakan Orientasi Ringan (2026-12-25)
+- `plugin/rules/AGENTS.md` dan `hook.py:_build_session_tool_reminder` memisahkan Orient/Learn dari Audit/Review. Orientasi memakai snapshot/dokumen inti lebih dulu; budget awal lunak 3 discovery call dan 2–3 simbol penting (bukan kuota/hard limit). Tambahan penelusuran harus menjawab pertanyaan konkret; berhenti setelah tujuan, entry point, alur utama, dan modul kunci jelas, dengan ketidakpastian disebutkan. Tanpa test/collection, audit drift, inventaris penuh, atau laporan panjang kecuali diminta/diperlukan; kebutuhan correctness tetap diutamakan. Ini panduan perilaku agent, bukan jaminan penurunan kuota provider. Verifikasi terarah: `python -m pytest -q tests/test_hook.py tests/test_plugin_installer.py` → 39 passed, 4 subtests passed; plugin disinkronkan dengan `python -m frostbyte.cli install-plugin --no-mcp`.
+
 ## Tujuan & Prinsip Inti
 - Penerus `rtk` sebagai hook `PreToolUse` / `PreInvocation` / `PostInvocation` + MITM proxy + MCP server (`frostbyte mcp`) untuk menjaga context tetap tipis tanpa memangkas rules.
 - **Tujuan Bokir**: hemat token dan mutu diskusi dikerjakan bersamaan, bukan salah satu. Ide di luar prompt dikembangkan lewat jalur ide terpisah (CIE), bukan scope creep diam-diam. Bokir tidak mau API berbayar sebagai jalur utama.
