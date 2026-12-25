@@ -9,10 +9,10 @@ from unittest.mock import patch
 import pytest
 
 from frostbyte.byom.config import BYOMConfig, BYOMModelConfig, BYOMProviderConfig
-from frostbyte.byom.gateway import make_byom_handler
+from frostbyte.byom.gateway import BYOM_USER_AGENT, _build_upstream_request, make_byom_handler
 from frostbyte.byom.optimizer import BYOMOptimizationResult
 from frostbyte.byom.replay_cache import ReplayCache
-from frostbyte.byom.router import CircuitBreaker
+from frostbyte.byom.router import CircuitBreaker, ResolvedTarget
 
 
 class Response(io.BytesIO):
@@ -106,3 +106,25 @@ def test_stream_failure_before_output_returns_bad_gateway(tmp_path):
 def test_malformed_request_rejected_before_provider(tmp_path, req):
     results, _, _, calls, released = invoke(tmp_path, request=req)
     assert results[0][0] == 400 and calls == 0 and released == []
+
+
+def test_upstream_request_sets_default_user_agent_and_respects_override():
+    req = {"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}
+    model = BYOMModelConfig(id="deepseek/deepseek-v4.1-flash")
+    provider = BYOMProviderConfig(id="cmc", name="CMC", dialect="openai-compatible", base_url="https://api.example.com/v1", api_key="sk-test", models=[model])
+    target = ResolvedTarget(provider=provider, model=model, skip_cache=True, reason="direct")
+    _, headers, _ = _build_upstream_request(target, req, stream=False, cfg=BYOMConfig(providers=[provider]), replay_cache=ReplayCache())
+    assert headers["User-Agent"] == BYOM_USER_AGENT
+
+    custom_provider = BYOMProviderConfig(
+        id="cmc",
+        name="CMC",
+        dialect="openai-compatible",
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        custom_headers={"User-Agent": "CustomClient/2.0"},
+        models=[model],
+    )
+    custom_target = ResolvedTarget(provider=custom_provider, model=model, skip_cache=True, reason="direct")
+    _, custom_headers, _ = _build_upstream_request(custom_target, req, stream=False, cfg=BYOMConfig(providers=[custom_provider]), replay_cache=ReplayCache())
+    assert custom_headers["User-Agent"] == "CustomClient/2.0"

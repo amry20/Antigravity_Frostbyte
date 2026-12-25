@@ -54,6 +54,7 @@ from .translators.openai_responses import (
 )
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB
+BYOM_USER_AGENT = "AntigravityFrostByte-BYOM/1.0"
 _ACTION_RE = re.compile(r"^/(?:v1beta|v1)?/?models/(.+?):(generateContent|streamGenerateContent|countTokens)$")
 
 
@@ -146,7 +147,7 @@ def fetch_provider_models(
     if not key and api_key_env:
         key = os.environ.get(api_key_env.strip(), "").strip()
 
-    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "AntigravityFrostByte-BYOM/1.0"}
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": BYOM_USER_AGENT}
     if custom_headers:
         headers.update(custom_headers)
 
@@ -236,6 +237,7 @@ def _build_upstream_request(
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if (stream or is_codex) else "application/json",
+        "User-Agent": BYOM_USER_AGENT,
     }
     headers.update(provider.custom_headers)
 
