@@ -300,6 +300,46 @@ def test_quota_report_sanitizes_nan_inf_and_cli_json(
     assert "85.0% left (15.0% used)" in txt_part
 
 
+@pytest.mark.parametrize("countdown", ["5 hours", "5h", "five hours", "2 hours"])
+def test_weekly_identity_beats_countdown_and_keeps_gemini_pool(countdown: str) -> None:
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 25, 10, tzinfo=timezone.utc)
+    update = quota_tracker.extract_antigravity_quota(
+        "/v1internal:retrieveUserQuotaSummary",
+        {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                 "remainingFraction": 0.73, "resetTime": "2026-12-29T15:45:06Z",
+                 "description": f"Weekly limit will refresh in 4 days, {countdown}."},
+                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining",
+                 "remainingFraction": 0.935, "resetTime": "2026-12-25T15:00:39Z"},
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining",
+                 "remainingFraction": 0.50, "resetTime": "2026-12-28T12:51:33Z"},
+                {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining",
+                 "remainingFraction": 0.20},
+            ]},
+        ]}, now_ts=now,
+    )
+    assert update["groups"][0]["buckets"][0]["window"] == "1w"
+    state = merge_quota_state(None, update, now_ts=now)
+    assert state["five_hour"]["remaining_pct"] == 93.5
+    assert state["one_week"]["remaining_pct"] == 73.0
+    assert len(state["groups"]) == 2  # Third-party details remain visible.
+    # Repair cached misclassification on the next capture, including tier-only updates.
+    state["groups"][0]["buckets"][0]["window"] = "5h"
+    state = merge_quota_state(state, {"source": "loadCodeAssist"}, now_ts=now)
+    assert state["five_hour"]["remaining_pct"] == 93.5
+    assert state["one_week"]["remaining_pct"] == 73.0
+    # Missing Gemini quota must not silently borrow the third-party pool.
+    state["groups"][0]["buckets"] = state["groups"][0]["buckets"][:1]
+    state = merge_quota_state(state, {}, now_ts=now)
+    assert state["five_hour"]["available"] is False
+    assert state["one_week"]["remaining_pct"] == 73.0
+
+
 def test_group_quota_wins_over_newer_partial_model_quota() -> None:
     """fetchAvailableModels is partial: only Claude models carry a 5h
     bucket (100%) while Gemini models carry only weekly. Preferring the

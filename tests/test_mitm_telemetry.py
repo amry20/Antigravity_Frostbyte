@@ -1023,9 +1023,10 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             self.assertEqual(reloaded["tier"]["name"], "Google AI Pro")
             self.assertEqual(reloaded["tier"]["credits_remaining"], 1250.0)
             self.assertTrue(reloaded["five_hour"]["available"])
-            self.assertEqual(reloaded["five_hour"]["remaining_pct"], 40.0)
-            self.assertEqual(reloaded["five_hour"]["used_pct"], 60.0)
-            self.assertEqual(reloaded["five_hour"]["label"], "Claude 4.5")
+            # Overview follows Gemini, not the lower independent Claude pool.
+            self.assertEqual(reloaded["five_hour"]["remaining_pct"], 65.0)
+            self.assertEqual(reloaded["five_hour"]["used_pct"], 35.0)
+            self.assertEqual(reloaded["five_hour"]["label"], "Gemini Pro (5-Hour)")
             self.assertTrue(reloaded["one_week"]["available"])
             self.assertEqual(reloaded["one_week"]["remaining_pct"], 82.0)
             self.assertEqual(reloaded["one_week"]["used_pct"], 18.0)
@@ -1051,7 +1052,7 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
                 now_ts=later_dt,
             )
             self.assertTrue(s4["five_hour"]["available"])
-            self.assertEqual(s4["five_hour"]["remaining_pct"], 40.0)
+            self.assertEqual(s4["five_hour"]["remaining_pct"], 65.0)
             self.assertEqual(s4["five_hour"]["source"], "retrieveUserQuotaSummary")
             self.assertTrue(s4["one_week"]["available"])
             self.assertEqual(s4["one_week"]["remaining_pct"], 82.0)

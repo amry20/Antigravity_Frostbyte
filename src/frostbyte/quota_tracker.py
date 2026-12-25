@@ -220,11 +220,13 @@ def _classify_quota_window(
     reset_at: str = "",
     now_dt: datetime,
 ) -> str:
-    text = " ".join(part for part in (label, bucket_id, description) if part)
-    if _QUOTA_5H_RE.search(text):
-        return "5h"
-    if _QUOTA_1W_RE.search(text):
-        return "1w"
+    # Identity is authoritative. Descriptions include countdowns such as
+    # "weekly limit ... refresh in 4 days, 5 hours", not window durations.
+    for text in (bucket_id, label, description):
+        if _QUOTA_1W_RE.search(text):
+            return "1w"
+        if _QUOTA_5H_RE.search(text):
+            return "5h"
     reset_dt = _parse_rfc3339(reset_at)
     if reset_dt is not None:
         delta_hours = (reset_dt - now_dt).total_seconds() / 3600.0
@@ -537,9 +539,16 @@ def merge_quota_state(
         }
         model_buckets.append(m_copy)
 
-    groups_dt = _parse_rfc3339(str(state.get("groups_updated_at") or ""))
-    models_dt = _parse_rfc3339(str(state.get("models_updated_at") or ""))
-    models_is_newer = models_dt is not None and (groups_dt is None or models_dt > groups_dt)
+    # Antigravity exposes independent Gemini and third-party model pools.
+    # Keep the overview on Gemini when present; never fill a missing Gemini
+    # window with Claude/GPT quota. Retain all pools in the detail lists.
+    def is_gemini(bucket: dict[str, Any]) -> bool:
+        return any("gemini" in str(bucket.get(key) or "").lower()
+                   for key in ("group_name", "display_name", "bucket_id"))
+
+    if any(is_gemini(b) for b in group_buckets + model_buckets):
+        group_buckets = [b for b in group_buckets if is_gemini(b)]
+        model_buckets = [b for b in model_buckets if is_gemini(b)]
 
     # retrieveUserQuotaSummary groups are authoritative for the 5h/1w
     # meters. fetchAvailableModels quotaInfo is per-model and partial
