@@ -97,7 +97,3 @@ def test_refresh_single_flight_across_instances(tmp_path):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda m: m.get_valid_token(), [a, b]))
     assert post.call_count == 1 and [r[0] for r in results] == ["new", "new"]
-
-
-
-
