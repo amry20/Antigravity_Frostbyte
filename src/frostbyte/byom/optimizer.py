@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..context_store import ContextStore, externalize_large_function_responses, prune_expired_tool_outputs
+from ..generation_shaper import is_native_checkpoint_request, slim_checkpoint_contents
 from ..mitm_summarizer import (
     DEFAULT_CALL_ARG_BUDGET,
     DEFAULT_CALL_ARG_TIER,
@@ -49,6 +50,8 @@ from ..mitm_summarizer import (
     FrozenPrefixStore,
     ModelSummaryStore,
     PrefixRewriter,
+    checkpoint_max_bytes_for_model,
+    compact_checkpoint_contents,
 )
 from ..mitm_telemetry import (
     SHAPING_CONFIG_FILENAME,
@@ -311,6 +314,47 @@ class BYOMRequestOptimizer:
             identity = conversation_key(wrapper)
             session_key = f"byom:{target.ref}:{identity}" if identity else ""
             res.session_key = session_key
+
+            if is_native_checkpoint_request(contents):
+                res.turn_kind = "checkpoint"
+                try:
+                    if bool(cfg.get("frostshield_enabled", True)):
+                        fs_cp = slim_checkpoint_contents(
+                            contents,
+                            preslim_enabled=bool(cfg.get("frostshield_checkpoint_preslim", True)),
+                            keep_tail_msgs=int(cfg.get("frostshield_checkpoint_keep_tail_msgs", 16)),
+                            min_chars=int(cfg.get("frostshield_checkpoint_min_chars", 120_000)),
+                        )
+                        if fs_cp["slimmed"]:
+                            contents = fs_cp["contents"]
+                            wrapper["contents"] = contents
+                            res.mitm_rewritten = True
+                            res.stage = "checkpoint_slimmed"
+                    cp_limit = checkpoint_max_bytes_for_model(target.model.id or model_name)
+                    eff_req_bytes = len(json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    if eff_req_bytes > cp_limit:
+                        raw_contents_bytes = len(json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                        overhead_bytes = max(0, eff_req_bytes - raw_contents_bytes)
+                        cp_target = max(120_000, cp_limit - overhead_bytes)
+                        cp_res = compact_checkpoint_contents(
+                            contents,
+                            max_bytes=cp_target,
+                            strip_thought_signatures="gemini-2.5" in (target.model.id or model_name).lower(),
+                        )
+                        if cp_res["changed"]:
+                            wrapper["contents"] = cp_res["contents"]
+                            res.compacted = True
+                            res.compact_boundary = int(cp_res.get("boundary", 0))
+                            res.mitm_rewritten = True
+                            res.stage = "checkpoint_compacted"
+                except Exception as exc:
+                    res.stage_errors.append(f"checkpoint_slim:{type(exc).__name__}")
+                res.wire_bytes = len(
+                    json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                res.rewrite_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                return res
+
             now = time.time()
             entry, idle_seconds, restarted = self.lifecycle.touch(session_key, now)
             user_boundary = is_user_boundary(contents)

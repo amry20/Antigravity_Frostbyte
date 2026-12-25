@@ -249,6 +249,39 @@ class ContextStoreTests(unittest.TestCase):
         self.assertEqual(res2["externalized"], 3)
         self.assertEqual(turn2_msg, turn1_msg)
 
+    def test_preserve_latest_single_max_bytes_archives_massive_single_response(self) -> None:
+        huge = "\n".join(f"row_{i:05d}: " + ("M" * 90) for i in range(900)) + "\n"  # ~90 KB > 64 KB cap
+        turn1_msg = {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}],
+        }
+        res1 = externalize_large_function_responses(
+            [turn1_msg],
+            self.store,
+            min_bytes=32768,
+            preserve_latest=True,
+            preserve_latest_single_max_bytes=65536,
+        )
+        self.assertEqual(res1["externalized"], 1)
+        self.assertEqual(res1["raw_preserved_indices"], [])
+        self.assertEqual(res1["raw_preserved_parts"], [])
+        self.assertIn("[frostbyte: archived in ContextStore source #", turn1_msg["parts"][0]["functionResponse"]["response"]["output"])
+
+        # Turn 2 replay without pinning must reproduce the exact same stub (byte-stable KV cache).
+        turn2_msg = {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "run_command", "response": {"output": huge}}}],
+        }
+        res2 = externalize_large_function_responses(
+            [turn2_msg, {"role": "model", "parts": [{"text": "ok"}]}],
+            self.store,
+            min_bytes=32768,
+            preserve_latest=True,
+            preserve_latest_single_max_bytes=65536,
+        )
+        self.assertEqual(res2["externalized"], 1)
+        self.assertEqual(turn2_msg, turn1_msg)
+
     def test_externalize_snaps_head_and_tail_to_line_boundaries(self) -> None:
         raw_lines = [f"LINE_{i:03d}: payload token alpha beta gamma delta" for i in range(1, 220)]
         big_text = "\n".join(raw_lines) + "\n"

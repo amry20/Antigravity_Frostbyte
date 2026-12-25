@@ -1148,6 +1148,7 @@ def externalize_large_function_responses(
     tail_chars: int = 600,
     preserve_latest: bool = False,
     preserve_latest_max_bytes: int = 24576,
+    preserve_latest_single_max_bytes: int = 65536,
     skip_msg_indices: set[int] | None = None,
     skip_part_indices: dict[int, set[int]] | None = None,
 ) -> dict[str, Any]:
@@ -1270,6 +1271,11 @@ def externalize_large_function_responses(
                     candidate_last_parts.append((p_idx, _lbytes, _has_err))
             large_last_parts = [item for item in candidate_last_parts if item[1] >= min_bytes]
             total_cand_bytes = sum(sz for _, sz, _ in candidate_last_parts)
+            eff_single_cap = (
+                max(preserve_latest_single_max_bytes, min_bytes)
+                if preserve_latest_single_max_bytes > 0
+                else 0
+            )
             if (
                 preserve_latest_max_bytes > 0
                 and len(candidate_last_parts) >= 2
@@ -1287,6 +1293,14 @@ def externalize_large_function_responses(
                 preserved_last_part_indices.add(keep_candidate[0])
                 raw_preserved_parts.append((last_idx, keep_candidate[0]))
                 batch_capped_last = True
+                limit_idx = len(contents)
+            elif (
+                eff_single_cap > 0
+                and len(large_last_parts) == 1
+                and large_last_parts[0][1] > eff_single_cap
+            ):
+                # Single massive tool response in the latest turn exceeds the single-part cap:
+                # archive BEFORE first send (without pinning raw) so it cannot bloat the warm KV cache.
                 limit_idx = len(contents)
             elif large_last_parts:
                 raw_preserved_indices.append(last_idx)

@@ -483,6 +483,36 @@ def _check_and_record_turn_read_budget(
         return _run_budget_check()
 
 
+def _reconcile_turn_budget_dedup(
+    cfg: Config,
+    *,
+    sid: str,
+    tool_name: str,
+    abs_path: str,
+    args: dict[str, Any],
+    step_idx: int | None,
+    turn_decision: dict[str, Any],
+) -> dict[str, Any]:
+    """Update session read dedup after a turn-budget override or denial.
+
+    - On ``deny``: remove the stale recorded read so a future retry is allowed.
+    - On narrowed ``allow`` (``overwrite``): replace the un-narrowed entry with the
+      actual narrowed slice so an identical repeat within TTL is still deduped.
+    """
+    _invalidate_session_reads(cfg, sid, abs_path)
+    if turn_decision.get("decision") == "allow" and isinstance(turn_decision.get("overwrite"), dict):
+        narrowed_args = {**args, **turn_decision["overwrite"]}
+        _check_and_record_session_read(
+            cfg,
+            sid=sid,
+            tool_name=tool_name,
+            abs_path=abs_path,
+            args=narrowed_args,
+            step_idx=step_idx,
+        )
+    return turn_decision
+
+
 def _check_and_record_session_read(
     cfg: Config,
     *,
@@ -2833,9 +2863,27 @@ def process_hook_payload(
                         fitted = _fit_slice_end_to_bytes(file_path, spill_start, spill_end, spill_cap)
                         if fitted is None:
                             return {"decision": "deny", "reason": "Tool output line exceeds evidence budget. Search for the needed evidence or use explicit ByteOffset pagination; do not infer omitted content."}
+                        spill_overwrite = {"StartLine": spill_start, "EndLine": fitted}
+                        turn_decision = _check_and_record_turn_read_budget(
+                            cfg,
+                            sid=sid,
+                            tool_name=tool_name,
+                            is_mcp=is_mcp,
+                            file_path=file_path,
+                            start_line=spill_start,
+                            end_line=fitted,
+                            step_idx=step_idx,
+                            existing_overwrite=spill_overwrite,
+                        )
+                        if turn_decision is not None:
+                            if turn_decision.get("decision") == "deny":
+                                return turn_decision
+                            if isinstance(turn_decision.get("overwrite"), dict):
+                                spill_overwrite = turn_decision["overwrite"]
+                                fitted = int(spill_overwrite.get("EndLine", fitted))
                         return {
                             "decision": "allow",
-                            "overwrite": {"StartLine": spill_start, "EndLine": fitted},
+                            "overwrite": spill_overwrite,
                             "reason": f"PARTIAL tool output: limited to lines {spill_start}-{fitted}. Search or read needed lines starting at {fitted + 1}; do not infer omitted evidence.",
                         }
                 if not bounded:
@@ -2904,8 +2952,15 @@ def process_hook_payload(
                                     existing_overwrite=None if is_noop_overwrite else overwrite_args,
                                 )
                                 if turn_decision is not None:
-                                    _invalidate_session_reads(cfg, sid, abs_path)
-                                    return turn_decision
+                                    return _reconcile_turn_budget_dedup(
+                                        cfg,
+                                        sid=sid,
+                                        tool_name=tool_name,
+                                        abs_path=abs_path,
+                                        args=eff_args,
+                                        step_idx=step_idx,
+                                        turn_decision=turn_decision,
+                                    )
                                 _reset_discovery_streak(cfg, sid)
                                 if is_noop_overwrite:
                                     return {"decision": "allow"}
@@ -2978,8 +3033,15 @@ def process_hook_payload(
                                             existing_overwrite=None if is_noop_bounded else overwrite_args,
                                         )
                                         if turn_decision is not None:
-                                            _invalidate_session_reads(cfg, sid, abs_path)
-                                            return turn_decision
+                                            return _reconcile_turn_budget_dedup(
+                                                cfg,
+                                                sid=sid,
+                                                tool_name=tool_name,
+                                                abs_path=abs_path,
+                                                args=eff_args,
+                                                step_idx=step_idx,
+                                                turn_decision=turn_decision,
+                                            )
                                         _reset_discovery_streak(cfg, sid)
                                         if is_noop_bounded:
                                             return {"decision": "allow"}
@@ -3013,8 +3075,15 @@ def process_hook_payload(
                 step_idx=step_idx,
             )
             if turn_decision is not None:
-                _invalidate_session_reads(cfg, sid, abs_path)
-                return turn_decision
+                return _reconcile_turn_budget_dedup(
+                    cfg,
+                    sid=sid,
+                    tool_name=tool_name,
+                    abs_path=abs_path,
+                    args=args,
+                    step_idx=step_idx,
+                    turn_decision=turn_decision,
+                )
         _reset_discovery_streak(cfg, sid)
         return {"decision": "allow"}
 

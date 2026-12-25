@@ -806,7 +806,7 @@ class MitmPipeline:
                 )
             )
         items.sort(key=lambda t: t[0])
-        for _, sk, rec in items[-64:]:
+        for _, sk, rec in items[-256:]:
             out[sk] = rec
             if rec.get("externalize_raw_indices"):
                 self._externalize_preserved_raw_indices[sk] = set(rec["externalize_raw_indices"])
@@ -856,7 +856,7 @@ class MitmPipeline:
                 and (now - float(v.get("updated_at") or now)) <= ttl_sec
             ]
             live.sort(key=lambda pair: float(pair[1].get("updated_at") or 0.0))
-            trimmed = dict(live[-64:])
+            trimmed = dict(live[-256:])
             self._prune_epochs = trimmed
             payload: dict[str, Any] = {}
             for sk, v in trimmed.items():
@@ -3556,6 +3556,12 @@ class MitmPipeline:
             if eff_ext_enabled:
                 _ext_pinned = self._externalize_preserved_raw_indices.get(session_key) if session_key is not None else None
                 _ext_pinned_parts = self._externalize_preserved_raw_parts.get(session_key) if session_key is not None else None
+                if (
+                    session_key is not None
+                    and (_ext_pinned or _ext_pinned_parts)
+                    and session_key in self._prune_epochs
+                ):
+                    self._prune_epochs[session_key]["updated_at"] = time.time()
                 ext_res = externalize_large_function_responses(
                     contents,
                     self._get_context_store(),

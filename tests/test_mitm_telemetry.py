@@ -2769,6 +2769,41 @@ class TestTurnClassificationAndShaping(unittest.TestCase):
             )
             self.assertIsNone(res_no_conn.usage_entry["server_alpn"])
 
+    def test_prune_epochs_retains_up_to_256_sessions_with_lru_touch(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from frostbyte.mitm_pipeline import MitmPipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mitm_dir = Path(tmp) / "mitm"
+            mitm_dir.mkdir(parents=True, exist_ok=True)
+            pipe = MitmPipeline(mitm_dir)
+            now = time.time()
+            # Seed 270 sessions (> old 64 cap, > new 256 cap); session 0 is oldest initially
+            for i in range(270):
+                sk = (f"sess-{i:03d}", "gemini-4-hydrogen")
+                pipe._externalize_preserved_raw_indices[sk] = {2}
+                pipe._prune_epochs[sk] = {
+                    "mode": "externalize_pin",
+                    "cutoff": 0,
+                    "preserved_idx": None,
+                    "stub_indices": [],
+                    "model_summary_indices": [],
+                    "externalize_raw_indices": [2],
+                    "externalize_raw_parts": [],
+                    "updated_at": now - (300 - i),
+                }
+            # Touch oldest session (sess-000) as actively reused -> must survive 256-session cap
+            active_sk = ("sess-000", "gemini-4-hydrogen")
+            pipe._prune_epochs[active_sk]["updated_at"] = now + 10.0
+            pipe._save_prune_epochs()
+
+            pipe2 = MitmPipeline(mitm_dir)
+            self.assertEqual(len(pipe2._prune_epochs), 256)
+            self.assertIn(active_sk, pipe2._externalize_preserved_raw_indices)
+            self.assertNotIn(("sess-001", "gemini-4-hydrogen"), pipe2._externalize_preserved_raw_indices)
+
 
 if __name__ == "__main__":
     unittest.main()

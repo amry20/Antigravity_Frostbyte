@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from frostbyte.state_store import resolve_mitm_dir
+from ..generation_shaper import is_native_checkpoint_request
 
 from . import BYOM_DEFAULT_HOST, BYOM_DEFAULT_PORT
 from .chatgpt_auth import ChatGPTAuthManager, apply_codex_headers
@@ -653,7 +654,8 @@ def make_byom_handler(state: BYOMGatewayState) -> type[BaseHTTPRequestHandler]:
 
             try:
                 router = ModelRouter(cfg, breaker=state.breaker)
-                targets = router.plan_targets(model_ref, gemini_req)
+                is_compaction = is_native_checkpoint_request(gemini_req.get("contents") or [])
+                targets = router.plan_targets(model_ref, gemini_req, is_compaction=is_compaction)
                 if not targets:
                     self._send_json(404, {"error": {"code": 404, "message": f"BYOM model not found: {model_ref}"}})
                     return

@@ -402,3 +402,37 @@ def test_byom_native_only_falls_back_to_auto_compact_with_native_cap(tmp_path):
     assert rw.call_args.kwargs["auto_compact"] is True
     assert rw.call_args.kwargs["compact_min_chars"] == 240000
 
+
+def test_byom_native_checkpoint_request_is_slimmed_and_skips_cache(tmp_path):
+    """Native /compact checkpoint requests on BYOM must be slimmed and routed with skip_cache=True."""
+    from frostbyte.byom.config import BYOMConfig
+    from frostbyte.byom.router import ModelRouter
+    from frostbyte.generation_shaper import is_native_checkpoint_request
+
+    configure(tmp_path, frostshield_enabled=True, frostshield_checkpoint_preslim=True, frostshield_checkpoint_min_chars=20000)
+    big_tool = "\n".join(f"log_line_{i:04d}: " + ("D" * 120) for i in range(60))
+    contents = []
+    for i in range(22):
+        contents.append({"role": "user", "parts": [{"text": f"step {i}"}]})
+        contents.append({"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}}]})
+        contents.append({"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": big_tool}}}]})
+    contents.append({
+        "role": "user",
+        "parts": [{"text": "You have been working on the task described above. Write a continuation summary and wrap your response in <summary></summary> tags."}],
+    })
+    req = {"systemInstruction": {"parts": [{"text": "sys"}]}, "contents": contents}
+    assert is_native_checkpoint_request(req["contents"]) is True
+
+    optimizer = BYOMRequestOptimizer(tmp_path)
+    t = target("anthropic-messages")
+    opt = optimizer.optimize(req, target=t)
+    assert opt.turn_kind == "checkpoint"
+    assert opt.mitm_rewritten is True
+    assert opt.stage in {"checkpoint_slimmed", "checkpoint_compacted"}
+    assert opt.wire_bytes < opt.raw_bytes
+
+    cfg = BYOMConfig(enabled=True, providers=[t.provider])
+    router = ModelRouter(cfg)
+    planned = router.plan_targets(t.ref, req, is_compaction=True)
+    assert planned and planned[0].skip_cache is True and planned[0].reason == "compaction"
+

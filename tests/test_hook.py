@@ -1323,6 +1323,92 @@ class TestHookContract(unittest.TestCase):
             self.assertEqual(r2["decision"], "deny")
             self.assertIn("Per-turn read budget", r2["reason"])
 
+    def test_spill_reads_enforce_per_turn_read_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                data_dir=root / "data",
+                guard_reads=True,
+                guard_read_max_lines=240,
+                guard_read_max_bytes=16384,
+                guard_read_turn_max_bytes=16000,
+            )
+            spills = []
+            body = "\n".join(f"spill_line_{i:03d}: " + ("s" * 180) for i in range(120)) + "\n"  # ~23 KB each
+            for idx in range(4):
+                p = root / ".system_generated" / "steps" / str(idx + 1) / "output.txt"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+                spills.append(p)
+
+            r1 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "spill-turn-sid", "stepIdx": 11, "toolCall": {"name": "read_file", "args": {"Path": str(spills[0])}}},
+                config=cfg,
+            )
+            self.assertEqual(r1["decision"], "allow")
+            self.assertIn("overwrite", r1)
+
+            r2 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "spill-turn-sid", "stepIdx": 11, "toolCall": {"name": "read_file", "args": {"Path": str(spills[1])}}},
+                config=cfg,
+            )
+            self.assertEqual(r2["decision"], "allow")
+            self.assertIn("overwrite", r2)
+
+            # Third parallel spill read in same step exceeds 16 KB turn budget (2 x ~7.5 KB already used) -> denied
+            r3 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "spill-turn-sid", "stepIdx": 11, "toolCall": {"name": "read_file", "args": {"Path": str(spills[2])}}},
+                config=cfg,
+            )
+            self.assertEqual(r3["decision"], "deny")
+            self.assertIn("Per-turn read budget", r3["reason"])
+
+    def test_turn_budget_narrowed_read_still_records_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                data_dir=root / "data",
+                guard_reads=True,
+                guard_read_max_lines=240,
+                guard_read_max_bytes=16384,
+                guard_read_turn_max_bytes=20000,
+                guard_read_dedup=True,
+                guard_read_dedup_ttl_seconds=180,
+            )
+            f1 = root / "first.py"
+            f2 = root / "second.py"
+            body = "\n".join(f"line_{i:03d} = '" + ("x" * 70) + "'" for i in range(150)) + "\n"  # ~12.7 KB
+            f1.write_text(body, encoding="utf-8")
+            f2.write_text(body, encoding="utf-8")
+
+            r1 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "narrow-dedup-sid", "stepIdx": 1, "toolCall": {"name": "read_file", "args": {"Path": str(f1)}}},
+                config=cfg,
+            )
+            self.assertEqual(r1["decision"], "allow")
+
+            # Narrowed allow on f2 (fits remaining ~7.3 KB)
+            r2 = process_hook_payload(
+                {"hookEventName": "PreToolUse", "conversationId": "narrow-dedup-sid", "stepIdx": 1, "toolCall": {"name": "read_file", "args": {"Path": str(f2)}}},
+                config=cfg,
+            )
+            self.assertEqual(r2["decision"], "allow")
+            self.assertIn("overwrite", r2)
+            narrowed_end = r2["overwrite"]["EndLine"]
+
+            # Next step repeating the exact narrowed range of f2 within TTL must be deduped
+            r3 = process_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "narrow-dedup-sid",
+                    "stepIdx": 2,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(f2), "StartLine": 1, "EndLine": narrowed_end}},
+                },
+                config=cfg,
+            )
+            self.assertEqual(r3["decision"], "deny")
+            self.assertIn("Unchanged since earlier read", r3["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
