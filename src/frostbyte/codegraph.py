@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -26,7 +27,7 @@ from frostbyte.composite_tools import (
     is_vendored_asset_file,
     is_vendored_or_backup_dir,
 )
-from frostbyte.symbol_reader import get_or_build_index
+from frostbyte.symbol_reader import _python_header_sig, get_or_build_index
 
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
 DEFAULT_MAX_FILES = 15_000
@@ -56,10 +57,22 @@ _IDENT_KEYWORDS = frozenset({
     "if", "else", "elif", "for", "while", "switch", "case", "catch", "try", "return",
     "sizeof", "typeof", "nameof", "new", "delete", "throw", "yield", "await", "assert",
     "def", "class", "func", "function", "fn", "struct", "enum", "match", "with", "except",
+    "import", "export", "package", "module", "namespace", "using", "require",
     "print", "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple",
     "isinstance", "issubclass", "getattr", "setattr", "hasattr", "range", "enumerate",
     "sorted", "min", "max", "sum", "any", "all", "zip", "map", "filter", "super",
 })
+_STRING_LITERAL_RE = re.compile(
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
+)
+_INHERITS_PATTERNS = (
+    # JS/TS/Java/Kotlin: class Derived extends Base
+    re.compile(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:<[^>]*>\s+)?extends\s+([A-Za-z_][A-Za-z0-9_.]*)"),
+    # C++ / C#: class Derived : public Base
+    re.compile(r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:(?:public|protected|private|virtual)\s+)*([A-Za-z_][A-Za-z0-9_:]*)"),
+    # Rust: impl Trait for Type
+    re.compile(r"\bimpl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:]*)\s+for\s+([A-Za-z_][A-Za-z0-9_]*)"),
+)
 _IMPORT_PATTERNS = (
     re.compile(r'^\s*#include\s+[<"]([^>"]+)[>"]'),
     re.compile(r'^\s*(?:import|export)\s+.*?from\s+[\'"]([^\'"]+)[\'"]'),
@@ -164,17 +177,41 @@ def default_codegraph_path(codegraph_dir: Path, root: Path) -> Path:
     return codegraph_dir / f"{slug[:32]}-{digest}.db"
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
+_INITIALIZED_DBS: set[str] = set()
+
+
+def _norm_rel_path(path_str: str) -> str:
+    return re.sub(r"^(?:\./)+", "", path_str.replace("\\", "/").strip())
+
+
+def _connect(db_path: Path, *, ensure_schema: bool = False) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    db_key = str(db_path.resolve()).lower()
+    is_new = not db_path.exists()
+    need_init = ensure_schema or is_new or (db_key not in _INITIALIZED_DBS)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA wal_autocheckpoint = 200")
     conn.execute("PRAGMA temp_store = MEMORY")
-    conn.executescript(_SCHEMA_SQL)
+    if need_init:
+        if is_new:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 200")
+        conn.executescript(_SCHEMA_SQL)
+        _INITIALIZED_DBS.add(db_key)
     return conn
+
+
+def _delete_file_rows(conn: sqlite3.Connection, file_id: int) -> None:
+    """Delete FTS5 rows by primary-key rowid (O(log S)) before cascading file delete."""
+    conn.execute(
+        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?)",
+        (file_id,),
+    )
+    conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
 
 
 def _is_test_rel_path(rel_path: str) -> bool:
@@ -185,15 +222,32 @@ def _is_test_rel_path(rel_path: str) -> bool:
         return True
     return (
         fname.startswith("test_")
-        or fname.endswith(("_test.py", "_test.go", "_test.rs", ".test.ts", ".test.js", ".spec.ts", ".spec.js", "tests.cs", "test.cs"))
+        or fname.endswith((
+            "_test.py", "_spec.py", "_test.go", "_test.rs",
+            ".test.ts", ".test.tsx", ".test.js", ".test.jsx",
+            ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+            "_test.cpp", "_test.cc", "_test.c", "_tests.cpp", "_tests.cc", "_tests.c",
+            "tests.cs", "test.cs",
+        ))
     )
 
 
 def _is_probably_binary(raw: bytes) -> bool:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
     sample = raw[:2048]
     if b"\x00" in sample:
         return True
     return False
+
+
+def _decode_source_bytes(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 
 def _is_minified_text(text: str) -> bool:
@@ -340,24 +394,38 @@ def _extract_python_file(
     edges: list[dict[str, Any]] = []
 
     def _format_params(args_node: ast.arguments) -> str:
-        names: list[str] = []
-        for a in getattr(args_node, "posonlyargs", []):
-            names.append(a.arg)
-        for a in args_node.args:
-            names.append(a.arg)
-        if args_node.vararg:
-            names.append("*" + args_node.vararg.arg)
-        for a in args_node.kwonlyargs:
-            names.append(a.arg)
-        if args_node.kwarg:
-            names.append("**" + args_node.kwarg.arg)
-        return ",".join(names[:30])
+        posonly = [a.arg for a in getattr(args_node, "posonlyargs", [])][:30]
+        args = [a.arg for a in args_node.args][:30]
+        kwonly = [a.arg for a in args_node.kwonlyargs][:30]
+        vararg = args_node.vararg.arg if args_node.vararg else None
+        kwarg = args_node.kwarg.arg if args_node.kwarg else None
+        total_pos = len(posonly) + len(args)
+        num_defaults = len(getattr(args_node, "defaults", []) or [])
+        req_pos = max(0, total_pos - num_defaults)
+        kw_defaults = getattr(args_node, "kw_defaults", []) or []
+        req_kwonly = [
+            a.arg for a, d in zip(args_node.kwonlyargs, kw_defaults) if d is None
+        ][:30]
+        return json.dumps(
+            {
+                "posonly": posonly,
+                "args": args,
+                "kwonly": kwonly,
+                "vararg": vararg,
+                "kwarg": kwarg,
+                "req_pos": req_pos,
+                "req_kwonly": req_kwonly,
+            },
+            separators=(",", ":"),
+        )
 
     def _call_name(node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
             return node.id
         if isinstance(node, ast.Attribute):
             return node.attr
+        if isinstance(node, ast.Subscript):
+            return _call_name(node.value)
         return None
 
     def _add_edges_for_body(body_nodes: list[ast.AST], src_qualname: str | None) -> None:
@@ -407,7 +475,7 @@ def _extract_python_file(
                 s_ln = int(node.lineno)
                 e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
                 sb, eb = _byte_range(spans, s_ln, e_ln)
-                hdr = lines[s_ln - 1].strip()[:220] if 1 <= s_ln <= len(lines) else f"{kind} {node.name}"
+                hdr = _python_header_sig(lines, node)[:220] if 1 <= s_ln <= len(lines) else f"{kind} {node.name}"
                 params = _format_params(node.args) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
                 is_t = 1 if (is_test_file or node.name.startswith("test_")) else 0
                 symbols.append({
@@ -462,12 +530,25 @@ def _extract_generic_file(
     except Exception:
         idx = None
 
+    lines = text.splitlines()
     if idx is not None:
         for sym in idx.symbols[:max_symbols]:
             if sym.kind == "namespace":
                 continue
             leaf = sym.qualname.split(".")[-1].split("::")[-1]
-            is_t = 1 if (is_test_file or leaf.lower().startswith("test")) else 0
+            # Detect Rust #[test] / #[tokio::test] attribute on preceding lines
+            has_test_attr = False
+            if sym.start_line > 1:
+                for back in range(sym.start_line - 2, max(-1, sym.start_line - 5), -1):
+                    prev_ln = lines[back].strip()
+                    if not prev_ln:
+                        continue
+                    if prev_ln.startswith("#[") and "test" in prev_ln.lower():
+                        has_test_attr = True
+                        break
+                    if not prev_ln.startswith("#["):
+                        break
+            is_t = 1 if (is_test_file or has_test_attr or leaf.lower().startswith("test")) else 0
             symbols.append({
                 "qualname": sym.qualname,
                 "name": leaf,
@@ -481,7 +562,7 @@ def _extract_generic_file(
                 "is_test": is_t,
             })
 
-    lines = text.splitlines()
+    decl_lines = {int(s["start_line"]) for s in symbols}
     # Map line -> enclosing symbol qualname (innermost)
     sym_ranges = sorted(
         [(s["start_line"], s["end_line"], s["qualname"], s["is_test"]) for s in symbols],
@@ -521,12 +602,39 @@ def _extract_generic_file(
                     "line": lineno,
                 })
                 break
+
+        # Extract INHERITS edges for JS/TS/C++/C#/Rust
+        for idx_p, ipat in enumerate(_INHERITS_PATTERNS):
+            mi = ipat.search(line)
+            if mi:
+                if idx_p == 2:
+                    # Rust: impl Trait for Type -> Type INHERITS Trait
+                    src_cls, base_cls = mi.group(2), mi.group(1).split("::")[-1]
+                else:
+                    src_cls, base_cls = mi.group(1), mi.group(2).split(".")[-1].split("::")[-1]
+                if base_cls and base_cls not in _IDENT_KEYWORDS and len(edges) < max_edges:
+                    edges.append({
+                        "src_qualname": src_cls,
+                        "dst_name": base_cls,
+                        "kind": "INHERITS",
+                        "confidence": "heuristic",
+                        "line": lineno,
+                    })
+                break
+
         src_q, in_test = _enclosing(lineno)
-        for m in _CALL_RE.finditer(line):
+        # Strip string literals and inline // comments before scanning calls
+        code_part = _STRING_LITERAL_RE.sub('""', line)
+        if "//" in code_part:
+            code_part = code_part.split("//", 1)[0]
+        src_leaf = src_q.split(".")[-1].split("::")[-1] if src_q else ""
+        for m in _CALL_RE.finditer(code_part):
             if len(edges) >= max_edges:
                 break
             cname = m.group(1)
-            if cname in _IDENT_KEYWORDS or (src_q and cname == src_q.split(".")[-1]):
+            if cname in _IDENT_KEYWORDS or (src_leaf and cname == src_leaf):
+                continue
+            if lineno in decl_lines and m.start() < (code_part.find("{") if "{" in code_part else len(code_part)):
                 continue
             edges.append({
                 "src_qualname": src_q,
@@ -554,7 +662,7 @@ def _upsert_file(
         return False, "read_err"
     if _is_probably_binary(raw):
         return False, "binary"
-    text = raw.decode("utf-8", errors="replace")
+    text = _decode_source_bytes(raw)
     if _is_minified_text(text):
         return False, "minified"
 
@@ -562,17 +670,15 @@ def _upsert_file(
     ext = fpath.suffix.lower()
     lang = _EXT_TO_LANG.get(ext, ext.lstrip(".") or "text")
 
-    if ext == ".py":
+    if ext in {".py", ".pyi"}:
         symbols, edges = _extract_python_file(rel_path, text, raw)
     else:
         symbols, edges = _extract_generic_file(rel_path, fpath, text, index_dir=index_dir)
 
-    # Remove old FTS rows for this file if it already existed
+    # Remove old FTS + file rows by primary-key rowid (O(log S))
     existing = conn.execute("SELECT id FROM files WHERE rel_path = ?", (rel_path,)).fetchone()
     if existing:
-        old_fid = int(existing["id"])
-        conn.execute("DELETE FROM symbols_fts WHERE rel_path = ?", (rel_path,))
-        conn.execute("DELETE FROM files WHERE id = ?", (old_fid,))
+        _delete_file_rows(conn, int(existing["id"]))
 
     cur = conn.execute(
         "INSERT INTO files (rel_path, lang, mtime_ns, size_bytes, sha1, status, indexed_at) VALUES (?, ?, ?, ?, ?, 'indexed', ?)",
@@ -638,16 +744,36 @@ class CodeGraph:
         self.max_db_bytes = max_db_bytes
 
     @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        conn = _connect(self.db_path)
+    def _open(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = _connect(self.db_path, ensure_schema=write)
         try:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
+            if write and conn.in_transaction:
+                conn.execute("COMMIT")
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
+
+    def _current_git_head(self) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(self.root),
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+        except Exception:
+            return None
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip() or None
 
     def refresh(self, *, force: bool = False) -> IndexStats:
         """Incrementally index only added/modified/deleted files."""
@@ -660,8 +786,9 @@ class CodeGraph:
         cand_map = {rel: (fpath, st) for rel, fpath, st in candidates}
         reparsed = 0
         removed = 0
+        git_head = self._current_git_head()
 
-        with self._open() as conn:
+        with self._open(write=True) as conn:
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(self.root),))
             existing_rows = conn.execute("SELECT id, rel_path, mtime_ns, size_bytes FROM files").fetchall()
             existing = {str(r["rel_path"]): (int(r["id"]), int(r["mtime_ns"]), int(r["size_bytes"])) for r in existing_rows}
@@ -669,8 +796,7 @@ class CodeGraph:
             # Remove deleted or newly ignored files
             for rel, (fid, _, _) in existing.items():
                 if rel not in cand_map:
-                    conn.execute("DELETE FROM symbols_fts WHERE rel_path = ?", (rel,))
-                    conn.execute("DELETE FROM files WHERE id = ?", (fid,))
+                    _delete_file_rows(conn, fid)
                     removed += 1
 
             # Upsert changed/new files
@@ -684,13 +810,15 @@ class CodeGraph:
                 else:
                     skipped[reason] = skipped.get(reason, 0) + 1
                 if (idx_i + 1) % 200 == 0:
-                    conn.commit()
+                    conn.execute("COMMIT")
                     if self.db_path.exists() and self.db_path.stat().st_size >= self.max_db_bytes:
                         cap_hit = True
                         skipped["db_size_cap"] = skipped.get("db_size_cap", 0) + max(0, len(cand_map) - idx_i - 1)
+                        conn.execute("BEGIN IMMEDIATE")
                         break
+                    conn.execute("BEGIN IMMEDIATE")
 
-            # Save skipped metadata
+            # Save metadata (skipped, git_head, last_refresh_at)
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('skipped_total', ?)",
                 (str(sum(skipped.values())),),
@@ -703,7 +831,31 @@ class CodeGraph:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('cap_hit', ?)",
                 ("1" if cap_hit else "0",),
             )
-            conn.commit()
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_refresh_at', ?)",
+                (f"{time.time():.3f}",),
+            )
+            if git_head is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('git_head', ?)",
+                    (git_head,),
+                )
+            if force or removed > 0 or reparsed >= 50:
+                try:
+                    conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('optimize')")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute("COMMIT")
+
+            # Reclaim dead pages & truncate WAL after heavy rebuilds/deletes
+            try:
+                pc = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+                fc = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                if force or (pc > 0 and fc > max(50, int(pc * 0.15))):
+                    conn.execute("PRAGMA incremental_vacuum(400)")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
 
             total_files = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
             total_syms = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
@@ -733,18 +885,27 @@ class CodeGraph:
         )
 
     def ensure_indexed(self) -> tuple[bool, IndexStats | None]:
-        """Ensure DB exists and has at least one index pass; refresh git-dirty files fast."""
+        """Ensure DB exists and has at least one index pass; refresh git-dirty / branch-switch / non-git changes."""
         if not self.db_path.exists():
             return True, self.refresh()
         with self._open() as conn:
             cnt = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+            last_ref_row = conn.execute("SELECT value FROM meta WHERE key = 'last_refresh_at'").fetchone()
+            last_ref = float(last_ref_row["value"]) if last_ref_row else 0.0
         if cnt == 0:
             return True, self.refresh()
-        self.refresh_git_dirty()
+        git_res = self.refresh_git_dirty()
+        if git_res == -1:
+            # Non-git repo: run fast incremental stat-based refresh (mtime+size delta)
+            if (time.time() - last_ref) >= 1.0 or last_ref == 0.0:
+                return False, self.refresh(force=False)
         return False, None
 
     def refresh_git_dirty(self) -> int:
-        """Fast-path: reparse only git-modified/untracked files (<10ms) if inside a git repo."""
+        """Fast-path: reparse git-modified/untracked/renamed files & detect HEAD switches (<10ms).
+
+        Returns >=0 reparsed count inside a git repo, or -1 if not a git repository.
+        """
         try:
             proc = subprocess.run(
                 ["git", "status", "--porcelain", "-uall"],
@@ -755,19 +916,62 @@ class CodeGraph:
                 check=False,
             )
         except Exception:
-            return 0
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return 0
+            return -1
+        if proc.returncode != 0:
+            return -1
 
         dirty_rels: list[str] = []
         for line in proc.stdout.splitlines():
             if len(line) < 4:
                 continue
-            rel = line[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip()
-            if Path(rel).suffix.lower() in _CODE_EXTS:
-                dirty_rels.append(rel)
+            raw_path = line[3:].strip()
+            if " -> " in raw_path:
+                old_p, new_p = raw_path.split(" -> ", 1)
+                for part in (old_p.strip().strip('"'), new_p.strip().strip('"')):
+                    norm = part.replace("\\", "/")
+                    if Path(norm).suffix.lower() in _CODE_EXTS:
+                        dirty_rels.append(norm)
+            else:
+                rel = raw_path.strip('"').replace("\\", "/")
+                if Path(rel).suffix.lower() in _CODE_EXTS:
+                    dirty_rels.append(rel)
+
+        # Detect git HEAD change (branch checkout / pull / commit)
+        cur_head = self._current_git_head()
+        if cur_head:
+            stored_head = ""
+            with self._open() as conn:
+                hrow = conn.execute("SELECT value FROM meta WHERE key = 'git_head'").fetchone()
+                stored_head = str(hrow["value"]) if hrow else ""
+            if stored_head and stored_head != cur_head:
+                try:
+                    diff_p = subprocess.run(
+                        ["git", "diff", "--name-only", stored_head, cur_head],
+                        cwd=str(self.root),
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if diff_p.returncode == 0:
+                        for dline in diff_p.stdout.splitlines():
+                            rel = dline.strip().strip('"').replace("\\", "/")
+                            if rel and Path(rel).suffix.lower() in _CODE_EXTS:
+                                dirty_rels.append(rel)
+                except Exception:
+                    pass
+                with self._open(write=True) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('git_head', ?)",
+                        (cur_head,),
+                    )
+            elif not stored_head:
+                with self._open(write=True) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('git_head', ?)",
+                        (cur_head,),
+                    )
+
         if not dirty_rels:
             return 0
         return self.check_and_reparse_files(dirty_rels)
@@ -776,16 +980,18 @@ class CodeGraph:
         """Live staleness guard: verify mtime+size on disk and reparse stale files immediately."""
         if not rel_paths:
             return 0
-        reparsed = 0
-        with self._open() as conn:
-            for rel in dict.fromkeys(p.replace("\\", "/") for p in rel_paths if p):
+        unique_rels = list(dict.fromkeys(_norm_rel_path(p) for p in rel_paths if p))
+        if not unique_rels:
+            return 0
+        # Fast read-only pre-check to avoid taking a write lock when nothing changed
+        stale: list[tuple[str, Path, os.stat_result | None, int | None]] = []
+        with self._open(write=False) as conn:
+            for rel in unique_rels:
                 fpath = self.root / rel
                 row = conn.execute("SELECT id, mtime_ns, size_bytes FROM files WHERE rel_path = ?", (rel,)).fetchone()
                 if not fpath.is_file():
                     if row is not None:
-                        conn.execute("DELETE FROM symbols_fts WHERE rel_path = ?", (rel,))
-                        conn.execute("DELETE FROM files WHERE id = ?", (int(row["id"]),))
-                        reparsed += 1
+                        stale.append((rel, fpath, None, int(row["id"])))
                     continue
                 try:
                     st = fpath.stat()
@@ -795,11 +1001,22 @@ class CodeGraph:
                     continue
                 if row is not None and int(row["mtime_ns"]) == int(st.st_mtime_ns) and int(row["size_bytes"]) == int(st.st_size):
                     continue
+                stale.append((rel, fpath, st, int(row["id"]) if row is not None else None))
+
+        if not stale:
+            return 0
+
+        reparsed = 0
+        with self._open(write=True) as conn:
+            for rel, fpath, st, old_fid in stale:
+                if st is None:
+                    if old_fid is not None:
+                        _delete_file_rows(conn, old_fid)
+                        reparsed += 1
+                    continue
                 ok, _ = _upsert_file(conn, rel, fpath, st, index_dir=self.index_dir)
                 if ok:
                     reparsed += 1
-            if reparsed:
-                conn.commit()
         return reparsed
 
     def status(self) -> dict[str, Any]:
@@ -816,6 +1033,8 @@ class CodeGraph:
             syms = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
             edges = int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
             pins = int(conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0])
+            last_ts_row = conn.execute("SELECT MAX(indexed_at) FROM files").fetchone()
+            last_indexed_at = float(last_ts_row[0]) if (last_ts_row and last_ts_row[0] is not None) else 0.0
             meta = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key, value FROM meta").fetchall()}
         db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
         skipped_detail = meta.get("skipped_detail", "")
@@ -845,6 +1064,7 @@ class CodeGraph:
             "skipped_non_ignored": non_ignored,
             "skipped_detail": skipped_detail,
             "cap_hit": meta.get("cap_hit") == "1",
+            "last_indexed_at": last_indexed_at,
         }
 
     def search_symbols(
@@ -854,9 +1074,11 @@ class CodeGraph:
         kind: str | None = None,
         path_prefix: str | None = None,
         limit: int = 15,
+        _reparse_checked: bool = False,
     ) -> list[dict[str, Any]]:
         """Fast FTS5 + exact fallback symbol search with live staleness check."""
-        self.ensure_indexed()
+        if not _reparse_checked:
+            self.ensure_indexed()
         q = query.strip()
         if not q:
             return []
@@ -916,18 +1138,26 @@ class CodeGraph:
                 except sqlite3.OperationalError:
                     pass
 
-        # Live staleness check on candidate files
+        # Live staleness check on candidate files (bounded to 1 retry)
         cand_files = [str(r["rel_path"]) for r in rows]
-        if cand_files and self.check_and_reparse_files(cand_files) > 0:
-            return self.search_symbols(query, kind=kind, path_prefix=path_prefix, limit=limit)
+        if not _reparse_checked and cand_files and self.check_and_reparse_files(cand_files) > 0:
+            return self.search_symbols(
+                query, kind=kind, path_prefix=path_prefix, limit=limit, _reparse_checked=True
+            )
 
         return [dict(r) for r in rows[:limit]]
 
-    def get_pins(self, *, rel_path: str | None = None, symbol: str | None = None) -> list[dict[str, Any]]:
+    def get_pins(
+        self,
+        *,
+        rel_path: str | None = None,
+        symbol: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
         """Return matching symbol/file invariants (living ADR pins)."""
-        if not self.db_path.exists():
+        if conn is None and not self.db_path.exists():
             return []
-        norm_path = rel_path.replace("\\", "/").lstrip("./") if rel_path else ""
+        norm_path = _norm_rel_path(rel_path) if rel_path else ""
         sym = (symbol or "").strip()
         sym_candidates: list[str] = []
         if sym:
@@ -943,15 +1173,15 @@ class CodeGraph:
             if leaf not in seen_c:
                 seen_c.add(leaf)
                 sym_candidates.append(leaf)
-        with self._open() as conn:
+
+        def _query(c: sqlite3.Connection) -> list[dict[str, Any]]:
             if not norm_path and not sym_candidates:
-                rows = conn.execute("SELECT * FROM pins ORDER BY id DESC LIMIT 50").fetchall()
+                rows = c.execute("SELECT * FROM pins ORDER BY id DESC LIMIT 50").fetchall()
                 return [dict(r) for r in rows]
             clauses: list[str] = []
             params: list[Any] = []
             if norm_path:
                 if not sym_candidates:
-                    # File-level slice (line range / outline without symbol): surface all pins for this file
                     clauses.append("(target_path = ?)")
                     params.append(norm_path)
                 else:
@@ -964,20 +1194,77 @@ class CodeGraph:
                 clauses.append(f"(target_path = '' AND target_symbol IN ({ph}))")
                 params.extend(sym_candidates)
             sql = f"SELECT * FROM pins WHERE {' OR '.join(clauses)} ORDER BY id DESC LIMIT 20"
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+        if conn is not None:
+            return _query(conn)
+        with self._open() as c:
+            return _query(c)
 
     def add_pin(self, *, note: str, target_path: str = "", target_symbol: str = "", kind: str = "invariant") -> int:
-        norm_path = target_path.replace("\\", "/").lstrip("./")
-        with self._open() as conn:
+        norm_path = _norm_rel_path(target_path) if target_path else ""
+        with self._open(write=True) as conn:
             cur = conn.execute(
                 "INSERT INTO pins (target_path, target_symbol, kind, note, created_at) VALUES (?, ?, ?, ?, ?)",
                 (norm_path, target_symbol.strip(), kind.strip() or "invariant", note.strip(), time.time()),
             )
-            conn.commit()
             return int(cur.lastrowid)
 
     def remove_pin(self, pin_id: int) -> bool:
-        with self._open() as conn:
+        with self._open(write=True) as conn:
             cur = conn.execute("DELETE FROM pins WHERE id = ?", (int(pin_id),))
-            conn.commit()
             return cur.rowcount > 0
+
+    def export_pins(self, dest: Path) -> int:
+        """Export all pins to a team-committable JSON file (e.g. .frostbyte/pins.json)."""
+        pins = self.get_pins()
+        payload = {
+            "version": 1,
+            "pins": [
+                {
+                    "target_path": p["target_path"],
+                    "target_symbol": p["target_symbol"],
+                    "kind": p["kind"],
+                    "note": p["note"],
+                }
+                for p in reversed(pins)
+            ],
+        }
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return len(payload["pins"])
+
+    def import_pins(self, src: Path) -> tuple[int, int]:
+        """Import pins from JSON without duplicating existing (path, symbol, kind, note) entries."""
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        items = raw.get("pins", raw) if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            raise ValueError("Invalid pins JSON format")
+        added = 0
+        skipped = 0
+        with self._open(write=True) as conn:
+            existing = {
+                (str(r["target_path"]), str(r["target_symbol"]), str(r["kind"]), str(r["note"]))
+                for r in conn.execute("SELECT target_path, target_symbol, kind, note FROM pins").fetchall()
+            }
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                note = str(item.get("note") or "").strip()
+                tpath = _norm_rel_path(str(item.get("target_path") or ""))
+                tsym = str(item.get("target_symbol") or "").strip()
+                kind = str(item.get("kind") or "invariant").strip() or "invariant"
+                if not note or (not tpath and not tsym):
+                    skipped += 1
+                    continue
+                key = (tpath, tsym, kind, note)
+                if key in existing:
+                    skipped += 1
+                    continue
+                conn.execute(
+                    "INSERT INTO pins (target_path, target_symbol, kind, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (tpath, tsym, kind, note, time.time()),
+                )
+                existing.add(key)
+                added += 1
+        return added, skipped

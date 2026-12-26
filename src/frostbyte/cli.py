@@ -91,21 +91,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_refs.add_argument("--max-bytes", type=int, help="Override max output bytes")
     p_refs.add_argument("--sid", default="", help="Session ID for ledger")
 
-    p_graph = sub.add_parser("graph", help="Standalone lightweight FrostByte Codebase Memory (index/status/pack/trace/verify/pin)")
-    p_graph.add_argument("action", choices=["status", "index", "pack", "trace", "verify", "pin"], help="Graph action")
+    p_graph = sub.add_parser("graph", help="Standalone lightweight FrostByte Codebase Memory (index/status/pack/trace/verify/pin/diff-impact/unused/arch)")
+    p_graph.add_argument("action", choices=["status", "index", "pack", "trace", "verify", "pin", "diff-impact", "unused", "arch"], help="Graph action")
     p_graph.add_argument("target", nargs="?", default="", help="Query, symbol, or note (depending on action)")
     p_graph.add_argument("--root", default=".", help="Repo root directory (default: .)")
     p_graph.add_argument("--force", action="store_true", help="Force full re-index (for index)")
     p_graph.add_argument("--direction", default="both", choices=["callers", "callees", "both"], help="Trace direction")
     p_graph.add_argument("--depth", type=int, default=2, help="Trace hop depth (1-3)")
     p_graph.add_argument("--limit", type=int, default=12, help="Result limit")
-    p_graph.add_argument("--max-bytes", type=int, default=5500, help="Max output bytes")
+    p_graph.add_argument("--max-bytes", type=int, default=3200, help="Max output bytes")
+    p_graph.add_argument("--base-ref", default="", help="Git base ref for diff-impact")
     p_graph.add_argument("--paths", nargs="*", default=[], help="Paths to verify (for verify)")
     p_graph.add_argument("--symbols", nargs="*", default=[], help="Symbols to verify (for verify)")
-    p_graph.add_argument("--pin-action", default="list", choices=["add", "list", "remove", "delete"], help="Pin action")
-    p_graph.add_argument("--pin-path", default="", help="Target file path for pin")
+    p_graph.add_argument("--pin-action", default="list", choices=["add", "list", "remove", "delete", "export", "import"], help="Pin action")
+    p_graph.add_argument("--pin-path", default="", help="Target file path for pin (or JSON path for export/import)")
     p_graph.add_argument("--pin-symbol", default="", help="Target symbol for pin")
     p_graph.add_argument("--pin-kind", default="invariant", help="Pin kind (invariant|pitfall|decision)")
+    p_graph.add_argument("--pin-note", default="", help="Pin note (safe for notes starting with '-')")
     p_graph.add_argument("--pin-id", type=int, default=None, help="Pin ID for remove/delete")
     p_graph.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON (for status/index/pin)")
 
@@ -936,6 +938,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "graph":
         from frostbyte.codegraph_tools import (
+            arch_summary,
+            diff_impact,
+            find_unused_symbols,
             format_graph_status,
             manage_pins,
             pack_context,
@@ -999,7 +1004,32 @@ def main(argv: list[str] | None = None) -> int:
                 symbols=list(args.symbols or []) + ([args.target] if args.target else []),
                 max_bytes=args.max_bytes,
             )
+        elif act == "diff-impact":
+            out = diff_impact(
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                base_ref=str(getattr(args, "base_ref", "") or args.target or ""),
+                max_bytes=args.max_bytes,
+            )
+        elif act == "unused":
+            out = find_unused_symbols(
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                limit=args.limit,
+                max_bytes=args.max_bytes,
+            )
+        elif act == "arch":
+            out = arch_summary(
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                limit=args.limit,
+                max_bytes=args.max_bytes,
+            )
         else:
+            pin_note = str(getattr(args, "pin_note", "") or "") or str(args.target or "")
             out = manage_pins(
                 action=args.pin_action,
                 root=args.root,
@@ -1008,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_path=args.pin_path,
                 target_symbol=args.pin_symbol,
                 kind=args.pin_kind,
-                note=args.target,
+                note=pin_note,
                 pin_id=args.pin_id,
             )
             if as_json:

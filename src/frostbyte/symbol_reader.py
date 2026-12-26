@@ -37,7 +37,7 @@ _CODE_EXT_LANG = {
     ".md": "markdown",
 }
 
-_INDEX_PARSER_VERSION = 9
+_INDEX_PARSER_VERSION = 10
 
 _MEM_INDEX_CACHE_LOCK = threading.Lock()
 _MEM_INDEX_CACHE_MAX = 128
@@ -50,7 +50,20 @@ _BRACE_DECL_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_:<>\.\*]*)"
 )
 _TS_ARROW_RE = re.compile(
-    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?\([^)]*\)\s*(?::\s*[^=]+)?=>"
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[^=]+)?=>"
+)
+_GO_METHOD_RE = re.compile(
+    r"^\s*func\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
+)
+_TS_METHOD_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\([^)]*\)\s*(?::\s*[^{=]+)?\{"
+)
+_TS_NON_METHOD_NAMES = frozenset({
+    "if", "else", "for", "while", "switch", "catch", "try", "finally", "with", "return", "function", "class",
+})
+_RS_IMPL_RE = re.compile(
+    r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)"
 )
 _SH_FUNC_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{")
 _PS_FUNC_RE = re.compile(
@@ -925,26 +938,84 @@ def _extract_regex_symbols(text: str, spans: list[tuple[int, int]], lang: str) -
         return _extract_powershell_symbols(lines, spans)
 
     entries: list[SymbolEntry] = []
+    # Track enclosing class (JS/TS) or impl (Rust) spans for method qualnames
+    enclosing_scopes: list[tuple[str, int, int, str]] = []  # (name, start_line, end_line, sep)
+
+    def _active_scope(line_no: int) -> tuple[str, str] | None:
+        for sc_name, sc_s, sc_e, sep in reversed(enclosing_scopes):
+            if sc_s < line_no <= sc_e:
+                return sc_name, sep
+        return None
+
     for idx, line in enumerate(lines):
-        m = _BRACE_DECL_RE.match(line)
-        if m:
-            kind, name = m.group(1), m.group(2)
-        else:
-            m_arrow = _TS_ARROW_RE.match(line) if lang in {"javascript", "typescript"} else None
-            m_sh = _SH_FUNC_RE.match(line) if lang == "shell" else None
-            if m_arrow:
-                kind, name = "const_fn", m_arrow.group(1)
-            elif m_sh:
-                kind, name = "function", m_sh.group(1)
-            else:
-                continue
         start_line = idx + 1
+        kind = ""
+        name = ""
+        qualname = ""
+
+        if lang == "go":
+            m_go = _GO_METHOD_RE.match(line)
+            if m_go:
+                recv, mname = m_go.group(1), m_go.group(2)
+                kind, name, qualname = "method", mname, f"{recv}.{mname}"
+
+        if not kind and lang == "rust":
+            m_impl = _RS_IMPL_RE.match(line)
+            if m_impl:
+                impl_target = m_impl.group(1)
+                end_line = _find_brace_end(lines, idx)
+                enclosing_scopes.append((impl_target, start_line, end_line, "::"))
+                start_b, end_b = _span_for_lines(spans, start_line, end_line)
+                entries.append(
+                    SymbolEntry(
+                        name=impl_target,
+                        qualname=impl_target,
+                        kind="impl",
+                        start_line=start_line,
+                        end_line=end_line,
+                        start_byte=start_b,
+                        end_byte=end_b,
+                        sig=_clean_sig(line.rstrip("{ ")),
+                    )
+                )
+                continue
+
+        if not kind:
+            m = _BRACE_DECL_RE.match(line)
+            if m:
+                kind, name = m.group(1), m.group(2)
+                if lang == "rust" and kind == "fn":
+                    sc = _active_scope(start_line)
+                    if sc is not None:
+                        kind = "method"
+                        qualname = f"{sc[0]}{sc[1]}{name}"
+                elif lang in {"javascript", "typescript"} and kind == "class":
+                    end_line_cls = _find_brace_end(lines, idx)
+                    enclosing_scopes.append((name, start_line, end_line_cls, "."))
+            else:
+                m_arrow = _TS_ARROW_RE.match(line) if lang in {"javascript", "typescript"} else None
+                m_sh = _SH_FUNC_RE.match(line) if lang == "shell" else None
+                if m_arrow:
+                    kind, name = "const_fn", m_arrow.group(1)
+                elif m_sh:
+                    kind, name = "function", m_sh.group(1)
+                elif lang in {"javascript", "typescript"}:
+                    sc = _active_scope(start_line)
+                    if sc is not None:
+                        m_meth = _TS_METHOD_RE.match(line)
+                        if m_meth and m_meth.group(1) not in _TS_NON_METHOD_NAMES:
+                            kind = "method"
+                            name = m_meth.group(1)
+                            qualname = f"{sc[0]}.{name}"
+                if not kind:
+                    continue
+
         end_line = _find_brace_end(lines, idx)
         start_b, end_b = _span_for_lines(spans, start_line, end_line)
         entries.append(
             SymbolEntry(
                 name=name,
-                qualname=name,
+                qualname=qualname or name,
                 kind=kind,
                 start_line=start_line,
                 end_line=end_line,

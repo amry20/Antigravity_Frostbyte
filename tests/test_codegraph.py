@@ -342,6 +342,142 @@ class TestCodeGraph(unittest.TestCase):
             listed = manage_pins(action="list", root=str(root), codegraph_dir=cg_dir)
             self.assertIn("No pins recorded", listed)
 
+    def test_verify_refs_advanced_arity_kwonly_posonly_staleness_and_ambiguity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            db_dir = Path(td) / "db"
+            (root / "src").mkdir(parents=True)
+            (root / "src" / "a.py").write_text(
+                "def strict_fn(a, /, b, *, req_kw, opt_kw=1):\n"
+                "    return a + b + req_kw + opt_kw\n\n"
+                "def flex_fn(*args, **kwargs):\n"
+                "    return args, kwargs\n\n"
+                "def dup_fn(x):\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "b.py").write_text(
+                "def dup_fn(x, y):\n"
+                "    return x + y\n",
+                encoding="utf-8",
+            )
+            format_graph_status(root=str(root), codegraph_dir=db_dir, force=True)
+
+            # 1. Catch too few positional args, missing required kwonly, and posonly passed as kwarg
+            res_fail = verify_refs(
+                root=str(root),
+                codegraph_dir=db_dir,
+                calls=[
+                    {"symbol": "strict_fn", "positional_count": 1, "kwargs": ["a"]},
+                ],
+            )
+            self.assertIn("FAIL", res_fail)
+            self.assertIn("CALL_BAD_KWARGS", res_fail)
+            self.assertIn("CALL_TOO_FEW_ARGS", res_fail)
+            self.assertIn("CALL_MISSING_KWONLY", res_fail)
+
+            # 2. Valid call to strict_fn, flex_fn (*args/**kwargs), and ambiguous dup_fn(2 args -> matches b.py)
+            res_ok = verify_refs(
+                root=str(root),
+                codegraph_dir=db_dir,
+                calls=[
+                    {"symbol": "strict_fn", "positional_count": 2, "kwargs": ["req_kw"]},
+                    {"symbol": "flex_fn", "positional_count": 5, "kwargs": ["anything"]},
+                    {"symbol": "dup_fn", "positional_count": 2},
+                ],
+            )
+            self.assertIn("PASS", res_ok)
+            self.assertIn("[ambiguous:2]", res_ok)
+
+            # 3. Live staleness: add a brand new function to a.py without calling refresh(), then verify it
+            p_a = root / "src" / "a.py"
+            p_a.write_text(
+                p_a.read_text(encoding="utf-8") + "\ndef brand_new_fn(z):\n    return z\n",
+                encoding="utf-8",
+            )
+            res_fresh = verify_refs(
+                root=str(root),
+                codegraph_dir=db_dir,
+                paths=["src/a.py"],
+                symbols=["brand_new_fn"],
+            )
+            self.assertIn("PASS", res_fresh)
+
+    def test_p3_arch_unused_pin_export_import_and_cli_dash_note(self) -> None:
+        from frostbyte.codegraph_tools import arch_summary, find_unused_symbols
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            data_dir = Path(td) / "fb_data"
+            root.mkdir()
+            _make_sample_repo(root)
+            (root / "src" / "orphan.py").write_text(
+                "def never_called_anywhere(x):\n    return x * 2\n",
+                encoding="utf-8",
+            )
+            cfg = Config(data_dir=data_dir)
+            format_graph_status(root=str(root), codegraph_dir=cfg.codegraph_dir, force=True)
+
+            # Unused symbol detection
+            unused = find_unused_symbols(root=str(root), codegraph_dir=cfg.codegraph_dir)
+            self.assertIn("never_called_anywhere", unused)
+
+            # Architecture summary via MCP mode=arch
+            arch_resp = handle_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "fb_graph_status", "arguments": {"root": str(root), "mode": "arch"}},
+                },
+                cfg,
+            )
+            self.assertFalse(arch_resp["result"].get("isError"))
+            self.assertIn("[fb_arch", arch_resp["result"]["content"][0]["text"])
+            self.assertIn("src/", arch_resp["result"]["content"][0]["text"])
+
+            # CLI --pin-note with leading '-' must succeed
+            env = dict(os.environ)
+            env["FROSTBYTE_DATA_DIR"] = str(data_dir)
+            p_add = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "frostbyte.cli",
+                    "graph",
+                    "pin",
+                    "--root",
+                    str(root),
+                    "--pin-action",
+                    "add",
+                    "--pin-path",
+                    "src/core.py",
+                    "--pin-note=--never-use-sync-io",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_add.returncode, 0, p_add.stderr)
+            add_payload = json.loads(p_add.stdout)
+            self.assertTrue(add_payload["ok"])
+            self.assertEqual(add_payload["pins"][0]["note"], "--never-use-sync-io")
+
+            # Export pins -> clear -> import pins round-trip
+            exp = manage_pins(action="export", root=str(root), codegraph_dir=cfg.codegraph_dir)
+            self.assertIn("exported", exp)
+            self.assertTrue((root / ".frostbyte" / "pins.json").exists())
+            manage_pins(action="delete", root=str(root), codegraph_dir=cfg.codegraph_dir, pin_id=1)
+            self.assertIn("No pins", manage_pins(action="list", root=str(root), codegraph_dir=cfg.codegraph_dir))
+            imp = manage_pins(action="import", root=str(root), codegraph_dir=cfg.codegraph_dir)
+            self.assertIn("added=1", imp)
+            # Re-importing same file skips duplicates
+            imp2 = manage_pins(action="import", root=str(root), codegraph_dir=cfg.codegraph_dir)
+            self.assertIn("added=0 skipped=1", imp2)
+
 
 if __name__ == "__main__":
     unittest.main()

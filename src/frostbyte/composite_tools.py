@@ -141,7 +141,7 @@ def read_slices(
     pin_header = ""
     if codegraph_dir is not None:
         try:
-            from frostbyte.codegraph import CodeGraph, default_codegraph_path
+            from frostbyte.codegraph import CodeGraph, _norm_rel_path, default_codegraph_path
 
             base_root = (root or Path.cwd()).resolve()
             db_p = default_codegraph_path(codegraph_dir, base_root)
@@ -149,28 +149,32 @@ def read_slices(
                 cg = CodeGraph(base_root, db_path=db_p)
                 seen_pin_ids: set[int] = set()
                 pin_notes: list[str] = []
-                for req_item in reqs:
-                    if not isinstance(req_item, dict):
-                        continue
-                    rp = str(req_item.get("path") or "").strip()
-                    rsym = str(req_item.get("symbol") or "").strip()
-                    if not rp and not rsym:
-                        continue
-                    rel_norm = rp.replace("\\", "/").lstrip("./")
-                    try:
-                        p_obj = Path(rp)
-                        if p_obj.is_absolute():
-                            rel_norm = p_obj.resolve().relative_to(base_root).as_posix()
-                    except Exception:
-                        pass
-                    for pin in cg.get_pins(rel_path=rel_norm or None, symbol=rsym or None):
-                        pid = int(pin["id"])
-                        if pid not in seen_pin_ids:
-                            seen_pin_ids.add(pid)
-                            tgt = pin["target_symbol"] or pin["target_path"]
-                            pin_notes.append(f"- [{pin['kind']}] ({tgt}): {pin['note']}")
+                with cg._open() as pin_conn:
+                    for req_item in reqs:
+                        if not isinstance(req_item, dict):
+                            continue
+                        rp = str(req_item.get("path") or "").strip()
+                        rsym = str(req_item.get("symbol") or "").strip()
+                        if not rp and not rsym:
+                            continue
+                        rel_norm = _norm_rel_path(rp)
+                        try:
+                            p_obj = Path(rp)
+                            if p_obj.is_absolute():
+                                rel_norm = p_obj.resolve().relative_to(base_root).as_posix()
+                        except Exception:
+                            pass
+                        for pin in cg.get_pins(rel_path=rel_norm or None, symbol=rsym or None, conn=pin_conn):
+                            pid = int(pin["id"])
+                            if pid not in seen_pin_ids:
+                                seen_pin_ids.add(pid)
+                                tgt = pin["target_symbol"] or pin["target_path"]
+                                note_txt = str(pin["note"] or "").strip()
+                                if len(note_txt) > 160:
+                                    note_txt = note_txt[:159].rstrip() + "…"
+                                pin_notes.append(f"- [{pin['kind']}] ({tgt}): {note_txt}")
                 if pin_notes:
-                    pin_header = "### FrostByte Pins (invariants)\n" + "\n".join(pin_notes[:6]) + "\n"
+                    pin_header = "### FrostByte Pins (invariants)\n" + "\n".join(pin_notes[:4]) + "\n"
         except Exception:
             pass
     used_bytes = len(pin_header.encode("utf-8", errors="replace")) if pin_header else 0

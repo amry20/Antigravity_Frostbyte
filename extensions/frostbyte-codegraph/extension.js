@@ -51,6 +51,11 @@ function formatTimestamp(ts) {
 }
 
 function getWorkspaceRoot() {
+  const editor = vscode.window.activeTextEditor;
+  if (editor && editor.document && editor.document.uri) {
+    const wf = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    if (wf) return wf.uri.fsPath;
+  }
   const folders = vscode.workspace.workspaceFolders;
   if (folders && folders.length > 0) {
     return folders[0].uri.fsPath;
@@ -58,17 +63,32 @@ function getWorkspaceRoot() {
   return "";
 }
 
-function resolvePythonCandidates() {
+function safeJsonParse(raw, contextLabel) {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    const preview = String(raw || "").trim().slice(0, 160);
+    throw new Error(`Invalid JSON from frostbyte ${contextLabel}: ${preview || "(empty)"}`);
+  }
+}
+
+function resolvePythonCandidates(cwd) {
   const cfg = vscode.workspace.getConfiguration("frostbyteCodeGraph");
   const custom = (cfg.get("pythonPath") || "").trim();
   const list = [];
   if (custom) list.push(custom);
+  if (cwd) {
+    const venvPy = process.platform === "win32"
+      ? path.join(cwd, ".venv", "Scripts", "python.exe")
+      : path.join(cwd, ".venv", "bin", "python");
+    if (fs.existsSync(venvPy)) list.push(venvPy);
+  }
   if (process.platform === "win32") {
     const localApp = process.env.LOCALAPPDATA || "";
     const candidates = [
+      path.join(localApp, "Programs", "Python", "Python313", "python.exe"),
       path.join(localApp, "Programs", "Python", "Python312", "python.exe"),
       path.join(localApp, "Programs", "Python", "Python311", "python.exe"),
-      path.join(localApp, "Programs", "Python", "Python313", "python.exe"),
     ];
     for (const c of candidates) {
       if (c && fs.existsSync(c)) list.push(c);
@@ -81,7 +101,7 @@ function resolvePythonCandidates() {
 }
 
 function runFrostByteCli(args, cwd, outputChannel) {
-  const candidates = resolvePythonCandidates();
+  const candidates = resolvePythonCandidates(cwd);
   return new Promise((resolve, reject) => {
     let idx = 0;
     const tryNext = () => {
@@ -101,15 +121,21 @@ function runFrostByteCli(args, cwd, outputChannel) {
           windowsHide: true,
         },
         (err, stdout, stderr) => {
-          if (err && (err.code === "ENOENT" || (stderr && stderr.includes("No module named frostbyte")))) {
+          const errText = String(stderr || "");
+          if (
+            err &&
+            (err.code === "ENOENT" ||
+              /No module named ['"]?frostbyte/.test(errText))
+          ) {
             tryNext();
             return;
           }
-          if (outputChannel && stderr && stderr.trim()) {
-            outputChannel.appendLine(`[stderr] ${stderr.trim()}`);
+          if (outputChannel && errText.trim()) {
+            outputChannel.appendLine(`[stderr] ${errText.trim()}`);
           }
           if (err) {
-            reject(new Error((stderr || err.message || "frostbyte CLI failed").trim()));
+            const timeoutHint = err.killed ? " (timed out after 120s)" : "";
+            reject(new Error(((errText || err.message || "frostbyte CLI failed").trim()) + timeoutHint));
             return;
           }
           resolve(String(stdout || ""));
@@ -341,7 +367,7 @@ function activate(context) {
       if (force) cliArgs.push("--force");
       output.appendLine(`> frostbyte ${cliArgs.join(" ")}`);
       const raw = await runFrostByteCli(cliArgs, root, output);
-      const data = JSON.parse(raw);
+      const data = safeJsonParse(raw, `graph ${action}`);
       statusProvider.update({ status: data, busy: false, busyText: "", error: "" });
       pinsProvider.setPins(data.pins_list || []);
       renderStatusBar(data, "", "");
@@ -384,6 +410,11 @@ function activate(context) {
     });
     if (targetSymbol === undefined) return;
 
+    if (!targetPath.trim() && !targetSymbol.trim()) {
+      vscode.window.showWarningMessage("FrostByte Pin: provide at least a target file path or target symbol.");
+      return;
+    }
+
     const kindPick = await vscode.window.showQuickPick(
       [
         { label: "invariant", description: "Hard rule that must never be violated" },
@@ -405,19 +436,19 @@ function activate(context) {
       const cliArgs = [
         "graph",
         "pin",
-        note.trim(),
         "--root",
         root,
         "--pin-action",
         "add",
         "--pin-kind",
         kindPick.label,
+        `--pin-note=${note.trim()}`,
         "--json",
       ];
       if (targetPath.trim()) cliArgs.push("--pin-path", targetPath.trim());
       if (targetSymbol.trim()) cliArgs.push("--pin-symbol", targetSymbol.trim());
       const raw = await runFrostByteCli(cliArgs, root, output);
-      const res = JSON.parse(raw);
+      const res = safeJsonParse(raw, "graph pin add");
       output.appendLine(res.message || "Pin added");
       vscode.window.showInformationMessage(res.message || "Pin added");
       await runGraphAction("status", { silent: true });
@@ -450,7 +481,7 @@ function activate(context) {
         root,
         output
       );
-      const res = JSON.parse(raw);
+      const res = safeJsonParse(raw, "graph pin delete");
       output.appendLine(res.message || `Removed pin #${pinId}`);
       vscode.window.showInformationMessage(res.message || `Removed pin #${pinId}`);
       await runGraphAction("status", { silent: true });
@@ -478,6 +509,38 @@ function activate(context) {
     }
   }
 
+  async function runTextReportFlow(action, title) {
+    const root = getWorkspaceRoot();
+    if (!root) return;
+    try {
+      const out = await runFrostByteCli(["graph", action, "--root", root], root, output);
+      output.clear();
+      output.appendLine(`=== ${title} ===`);
+      output.appendLine(out);
+      output.show(true);
+    } catch (err) {
+      vscode.window.showErrorMessage(`${title} failed: ${err.message || err}`);
+    }
+  }
+
+  async function pinSyncFlow(pinAction) {
+    const root = getWorkspaceRoot();
+    if (!root) return;
+    try {
+      const raw = await runFrostByteCli(
+        ["graph", "pin", "--root", root, "--pin-action", pinAction, "--json"],
+        root,
+        output
+      );
+      const res = safeJsonParse(raw, `graph pin ${pinAction}`);
+      output.appendLine(res.message || `Pins ${pinAction}ed`);
+      vscode.window.showInformationMessage(res.message || `Pins ${pinAction}ed`);
+      await runGraphAction("status", { silent: true });
+    } catch (err) {
+      vscode.window.showErrorMessage(`Pins ${pinAction} failed: ${err.message || err}`);
+    }
+  }
+
   async function openQuickMenu() {
     const st = statusProvider.status;
     const summary = st && st.indexed
@@ -488,7 +551,11 @@ function activate(context) {
         { label: "$(refresh) Refresh Graph (Incremental)", description: "Fast git-delta / mtime update", id: "refresh" },
         { label: "$(sync) Force Full Reindex", description: "Rebuild entire SQLite graph from scratch", id: "reindex" },
         { label: "$(pulse) Check Status", description: summary, id: "status" },
+        { label: "$(git-compare) Git Diff Impact", description: "Impacted callers & tests for current git diff", id: "diffImpact" },
+        { label: "$(layers) Architecture Summary", description: "Module counts & top hub files", id: "arch" },
         { label: "$(pin) Add Architectural Pin", description: "Attach invariant/pitfall to file or symbol", id: "addPin" },
+        { label: "$(export) Export Pins (.frostbyte/pins.json)", description: "Save pins to repo for team sharing", id: "exportPins" },
+        { label: "$(cloud-download) Import Pins (.frostbyte/pins.json)", description: "Load shared team pins into local DB", id: "importPins" },
         { label: "$(search) Pack Symbol Context", description: "Inspect symbol, callers & related tests", id: "pack" },
         { label: "$(output) Show Output Log", description: "Open FrostByte CodeGraph log", id: "output" },
       ],
@@ -498,10 +565,16 @@ function activate(context) {
     if (pick.id === "refresh") await runGraphAction("index", { force: false });
     else if (pick.id === "reindex") await runGraphAction("index", { force: true });
     else if (pick.id === "status") await runGraphAction("status", { silent: false });
+    else if (pick.id === "diffImpact") await runTextReportFlow("diff-impact", "Git Diff Impact");
+    else if (pick.id === "arch") await runTextReportFlow("arch", "Architecture Summary");
     else if (pick.id === "addPin") await addPinFlow();
+    else if (pick.id === "exportPins") await pinSyncFlow("export");
+    else if (pick.id === "importPins") await pinSyncFlow("import");
     else if (pick.id === "pack") await packSymbolFlow();
     else if (pick.id === "output") output.show(true);
   }
+
+  let lastRoot = getWorkspaceRoot();
 
   context.subscriptions.push(
     output,
@@ -522,7 +595,17 @@ function activate(context) {
     vscode.commands.registerCommand("frostbyteCodeGraph.deletePin", deletePinFlow),
     vscode.commands.registerCommand("frostbyteCodeGraph.packSymbol", packSymbolFlow),
     vscode.commands.registerCommand("frostbyteCodeGraph.showOutput", () => output.show(true)),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => runGraphAction("status", { silent: true }))
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      lastRoot = getWorkspaceRoot();
+      runGraphAction("status", { silent: true });
+    }),
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      const nextRoot = getWorkspaceRoot();
+      if (nextRoot && nextRoot !== lastRoot) {
+        lastRoot = nextRoot;
+        runGraphAction("status", { silent: true });
+      }
+    })
   );
 
   // Initial lightweight status read on startup (no background polling, zero SSD storm)

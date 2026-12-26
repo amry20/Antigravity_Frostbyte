@@ -22,6 +22,9 @@ from frostbyte.composite_tools import (
     read_slices,
 )
 from frostbyte.codegraph_tools import (
+    arch_summary,
+    diff_impact,
+    find_unused_symbols,
     format_graph_status,
     manage_pins,
     pack_context,
@@ -273,13 +276,17 @@ _TOOLS = [
     },
     {
         "name": "fb_graph_status",
-        "description": "Show or incrementally refresh the lightweight FrostByte SQLite codegraph (coverage %, DB size, symbol/edge/pin counts).",
+        "description": "Show/refresh FrostByte SQLite codegraph, or run mode=diff_impact|unused|arch.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "mode": {"type": "string", "default": "status", "description": "status, diff_impact, unused, or arch"},
                 "refresh": {"type": "boolean", "default": False, "description": "Run incremental mtime/size refresh"},
                 "force": {"type": "boolean", "default": False, "description": "Force full re-index"},
+                "base_ref": {"type": "string", "description": "Optional git ref for mode=diff_impact"},
+                "limit": {"type": "integer", "default": 20},
+                "max_bytes": {"type": "integer", "default": 3200},
             },
         },
     },
@@ -291,8 +298,8 @@ _TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Symbol name, concept, or file keyword"},
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
-                "limit": {"type": "integer", "default": 8, "description": "Max matching symbols (1-20)"},
-                "max_bytes": {"type": "integer", "default": 5500},
+                "limit": {"type": "integer", "default": 6, "description": "Max matching symbols (1-20)"},
+                "max_bytes": {"type": "integer", "default": 3200},
             },
             "required": ["query"],
         },
@@ -307,8 +314,8 @@ _TOOLS = [
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
                 "direction": {"type": "string", "default": "both", "description": "callers, callees, or both"},
                 "depth": {"type": "integer", "default": 2, "description": "Max hop depth (1-3)"},
-                "limit": {"type": "integer", "default": 15},
-                "max_bytes": {"type": "integer", "default": 6000},
+                "limit": {"type": "integer", "default": 10},
+                "max_bytes": {"type": "integer", "default": 3200},
             },
             "required": ["symbol"],
         },
@@ -334,19 +341,19 @@ _TOOLS = [
                     },
                     "description": "Optional call signatures to validate against indexed params",
                 },
-                "max_bytes": {"type": "integer", "default": 4096},
+                "max_bytes": {"type": "integer", "default": 2400},
             },
         },
     },
     {
         "name": "fb_pin",
-        "description": "Add, list, or remove symbol/file-linked architectural invariants/pitfalls (living ADR pins surfaced automatically on read/pack/trace).",
+        "description": "Add, list, remove, export, or import symbol/file-linked architectural invariants/pitfalls.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "default": "list", "description": "add, list, or remove (alias: delete)"},
+                "action": {"type": "string", "default": "list", "description": "add, list, remove/delete, export, or import"},
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
-                "target_path": {"type": "string", "description": "Relative file path"},
+                "target_path": {"type": "string", "description": "Relative file path (or JSON path for export/import)"},
                 "target_symbol": {"type": "string", "description": "Symbol name or qualname"},
                 "kind": {"type": "string", "default": "invariant", "description": "invariant, pitfall, or decision"},
                 "note": {"type": "string", "description": "Short 1-line invariant or warning"},
@@ -811,27 +818,54 @@ def handle_mcp_request(
                 )
                 result = _tool_text(map_out, max_bytes=req_max_bytes)
             elif name == "fb_graph_status":
-                text = format_graph_status(
-                    root=str(args.get("root") or "."),
-                    codegraph_dir=cfg.codegraph_dir,
-                    index_dir=cfg.symbol_index_dir,
-                    refresh=bool(args.get("refresh", False)),
-                    force=bool(args.get("force", False)),
-                )
-                result = _tool_text(text)
+                g_mode = str(args.get("mode") or "status").strip().lower()
+                req_max_bytes = _opt_int(args, "max_bytes", 3200, minimum=512, maximum=24576)
+                if g_mode == "diff_impact":
+                    text = diff_impact(
+                        root=str(args.get("root") or "."),
+                        codegraph_dir=cfg.codegraph_dir,
+                        index_dir=cfg.symbol_index_dir,
+                        base_ref=str(args.get("base_ref") or ""),
+                        max_bytes=req_max_bytes,
+                    )
+                elif g_mode == "unused":
+                    text = find_unused_symbols(
+                        root=str(args.get("root") or "."),
+                        codegraph_dir=cfg.codegraph_dir,
+                        index_dir=cfg.symbol_index_dir,
+                        limit=_opt_int(args, "limit", 30, minimum=1, maximum=100),
+                        max_bytes=req_max_bytes,
+                    )
+                elif g_mode == "arch":
+                    text = arch_summary(
+                        root=str(args.get("root") or "."),
+                        codegraph_dir=cfg.codegraph_dir,
+                        index_dir=cfg.symbol_index_dir,
+                        limit=_opt_int(args, "limit", 20, minimum=1, maximum=50),
+                        max_bytes=req_max_bytes,
+                    )
+                else:
+                    text = format_graph_status(
+                        root=str(args.get("root") or "."),
+                        codegraph_dir=cfg.codegraph_dir,
+                        index_dir=cfg.symbol_index_dir,
+                        refresh=bool(args.get("refresh", False)),
+                        force=bool(args.get("force", False)),
+                    )
+                result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_pack":
-                req_max_bytes = _opt_int(args, "max_bytes", 5500, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 3200, minimum=512, maximum=24576)
                 text = pack_context(
                     str(args["query"]),
                     root=str(args.get("root") or "."),
                     codegraph_dir=cfg.codegraph_dir,
                     index_dir=cfg.symbol_index_dir,
-                    limit=_opt_int(args, "limit", 8, minimum=1, maximum=20),
+                    limit=_opt_int(args, "limit", 6, minimum=1, maximum=20),
                     max_bytes=req_max_bytes,
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_trace":
-                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 3200, minimum=512, maximum=24576)
                 text = trace_symbol(
                     str(args["symbol"]),
                     root=str(args.get("root") or "."),
@@ -839,12 +873,12 @@ def handle_mcp_request(
                     index_dir=cfg.symbol_index_dir,
                     direction=str(args.get("direction") or "both"),
                     depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
-                    limit=_opt_int(args, "limit", 15, minimum=1, maximum=50),
+                    limit=_opt_int(args, "limit", 10, minimum=1, maximum=50),
                     max_bytes=req_max_bytes,
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_verify_refs":
-                req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 2400, minimum=512, maximum=24576)
                 text = verify_refs(
                     root=str(args.get("root") or "."),
                     codegraph_dir=cfg.codegraph_dir,
