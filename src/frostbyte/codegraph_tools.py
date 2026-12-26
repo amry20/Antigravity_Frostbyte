@@ -422,11 +422,13 @@ def manage_pins(
             return "[fb_pin error] Provide `target_path` and/or `target_symbol`"
         pid = cg.add_pin(note=note, target_path=target_path, target_symbol=target_symbol, kind=kind)
         return f"[fb_pin added #{pid}] [{kind}] target={target_path or '*'}:{target_symbol or '*'} | {note.strip()}"
-    if act == "remove":
+    if act in {"remove", "delete", "del", "rm"}:
         if pin_id is None:
             return "[fb_pin error] `pin_id` is required for action=remove"
         ok = cg.remove_pin(int(pin_id))
         return f"[fb_pin removed #{pin_id}]" if ok else f"[fb_pin not found #{pin_id}]"
+    if act not in {"list", "ls", "show"}:
+        return f"[fb_pin error] Unknown action `{action}` (use add, list, or remove/delete)"
 
     pins = cg.get_pins(rel_path=target_path or None, symbol=target_symbol or None)
     if not pins:

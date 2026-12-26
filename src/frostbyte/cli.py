@@ -102,11 +102,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_graph.add_argument("--max-bytes", type=int, default=5500, help="Max output bytes")
     p_graph.add_argument("--paths", nargs="*", default=[], help="Paths to verify (for verify)")
     p_graph.add_argument("--symbols", nargs="*", default=[], help="Symbols to verify (for verify)")
-    p_graph.add_argument("--pin-action", default="list", choices=["add", "list", "remove"], help="Pin action")
+    p_graph.add_argument("--pin-action", default="list", choices=["add", "list", "remove", "delete"], help="Pin action")
     p_graph.add_argument("--pin-path", default="", help="Target file path for pin")
     p_graph.add_argument("--pin-symbol", default="", help="Target symbol for pin")
     p_graph.add_argument("--pin-kind", default="invariant", help="Pin kind (invariant|pitfall|decision)")
-    p_graph.add_argument("--pin-id", type=int, default=None, help="Pin ID for remove")
+    p_graph.add_argument("--pin-id", type=int, default=None, help="Pin ID for remove/delete")
+    p_graph.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON (for status/index/pin)")
 
     p_edit = sub.add_parser("edit", help="Edit a single symbol in place with syntax validation")
     p_edit.add_argument("path", help="Path to file")
@@ -943,14 +944,32 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         act = args.action
+        as_json = bool(getattr(args, "as_json", False))
         if act in {"status", "index"}:
-            out = format_graph_status(
-                root=args.root,
-                codegraph_dir=cfg.codegraph_dir,
-                index_dir=cfg.symbol_index_dir,
-                refresh=(act == "index"),
-                force=bool(args.force),
-            )
+            if as_json:
+                from frostbyte.codegraph_tools import open_codegraph
+
+                cg = open_codegraph(args.root, codegraph_dir=cfg.codegraph_dir, index_dir=cfg.symbol_index_dir)
+                refresh_info: dict[str, Any] = {}
+                if act == "index":
+                    stats = cg.refresh(force=bool(args.force))
+                    refresh_info = {
+                        "elapsed_ms": round(stats.elapsed_ms, 1),
+                        "files_reparsed": stats.files_reparsed,
+                        "files_removed": stats.files_removed,
+                    }
+                st = cg.status()
+                st.update(refresh_info)
+                st["pins_list"] = cg.get_pins()
+                out = json.dumps(st, ensure_ascii=False)
+            else:
+                out = format_graph_status(
+                    root=args.root,
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    refresh=(act == "index"),
+                    force=bool(args.force),
+                )
         elif act == "pack":
             out = pack_context(
                 args.target or "main",
@@ -992,6 +1011,19 @@ def main(argv: list[str] | None = None) -> int:
                 note=args.target,
                 pin_id=args.pin_id,
             )
+            if as_json:
+                from frostbyte.codegraph_tools import open_codegraph
+
+                cg = open_codegraph(args.root, codegraph_dir=cfg.codegraph_dir, index_dir=cfg.symbol_index_dir)
+                out = json.dumps(
+                    {
+                        "ok": not out.startswith("[fb_pin error]") and not out.startswith("[fb_pin not found"),
+                        "action": args.pin_action,
+                        "message": out,
+                        "pins": cg.get_pins(),
+                    },
+                    ensure_ascii=False,
+                )
         sys.stdout.write(out)
         if out and not out.endswith("\n"):
             sys.stdout.write("\n")

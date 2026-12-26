@@ -344,13 +344,13 @@ _TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "default": "list", "description": "add, list, or remove"},
+                "action": {"type": "string", "default": "list", "description": "add, list, or remove (alias: delete)"},
                 "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
                 "target_path": {"type": "string", "description": "Relative file path"},
                 "target_symbol": {"type": "string", "description": "Symbol name or qualname"},
                 "kind": {"type": "string", "default": "invariant", "description": "invariant, pitfall, or decision"},
                 "note": {"type": "string", "description": "Short 1-line invariant or warning"},
-                "pin_id": {"type": "integer", "description": "Pin ID for action=remove"},
+                "pin_id": {"type": "integer", "description": "Pin ID for action=remove/delete"},
             },
         },
     },

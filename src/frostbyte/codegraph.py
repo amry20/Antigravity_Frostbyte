@@ -929,19 +929,40 @@ class CodeGraph:
             return []
         norm_path = rel_path.replace("\\", "/").lstrip("./") if rel_path else ""
         sym = (symbol or "").strip()
-        leaf = sym.split(".")[-1] if sym else ""
+        sym_candidates: list[str] = []
+        if sym:
+            seen_c: set[str] = set()
+            parts_s = [p for p in sym.split(".") if p]
+            # Include full qualname, all parent prefixes (e.g. CodeGraph for CodeGraph.method), and leaf
+            for i in range(len(parts_s), 0, -1):
+                cand = ".".join(parts_s[:i])
+                if cand not in seen_c:
+                    seen_c.add(cand)
+                    sym_candidates.append(cand)
+            leaf = parts_s[-1] if parts_s else sym
+            if leaf not in seen_c:
+                seen_c.add(leaf)
+                sym_candidates.append(leaf)
         with self._open() as conn:
-            if not norm_path and not sym:
+            if not norm_path and not sym_candidates:
                 rows = conn.execute("SELECT * FROM pins ORDER BY id DESC LIMIT 50").fetchall()
                 return [dict(r) for r in rows]
             clauses: list[str] = []
             params: list[Any] = []
             if norm_path:
-                clauses.append("(target_path = ? AND (target_symbol = '' OR target_symbol = ? OR target_symbol = ?))")
-                params.extend([norm_path, sym, leaf])
-            if sym:
-                clauses.append("(target_path = '' AND (target_symbol = ? OR target_symbol = ?))")
-                params.extend([sym, leaf])
+                if not sym_candidates:
+                    # File-level slice (line range / outline without symbol): surface all pins for this file
+                    clauses.append("(target_path = ?)")
+                    params.append(norm_path)
+                else:
+                    ph = ",".join("?" for _ in sym_candidates)
+                    clauses.append(f"(target_path = ? AND (target_symbol = '' OR target_symbol IN ({ph})))")
+                    params.append(norm_path)
+                    params.extend(sym_candidates)
+            if sym_candidates:
+                ph = ",".join("?" for _ in sym_candidates)
+                clauses.append(f"(target_path = '' AND target_symbol IN ({ph}))")
+                params.extend(sym_candidates)
             sql = f"SELECT * FROM pins WHERE {' OR '.join(clauses)} ORDER BY id DESC LIMIT 20"
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 

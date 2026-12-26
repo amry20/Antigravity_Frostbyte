@@ -136,7 +136,44 @@ def read_slices(
     else:
         max_bytes = max(256, int(max_bytes))
     parts: list[str] = []
-    used_bytes = 0
+    # Pre-collect matching symbol/file pins from CodeGraph (zero indexing cost) so pins are
+    # surfaced at the top and never truncated off when a slice approaches max_bytes.
+    pin_header = ""
+    if codegraph_dir is not None:
+        try:
+            from frostbyte.codegraph import CodeGraph, default_codegraph_path
+
+            base_root = (root or Path.cwd()).resolve()
+            db_p = default_codegraph_path(codegraph_dir, base_root)
+            if db_p.exists():
+                cg = CodeGraph(base_root, db_path=db_p)
+                seen_pin_ids: set[int] = set()
+                pin_notes: list[str] = []
+                for req_item in reqs:
+                    if not isinstance(req_item, dict):
+                        continue
+                    rp = str(req_item.get("path") or "").strip()
+                    rsym = str(req_item.get("symbol") or "").strip()
+                    if not rp and not rsym:
+                        continue
+                    rel_norm = rp.replace("\\", "/").lstrip("./")
+                    try:
+                        p_obj = Path(rp)
+                        if p_obj.is_absolute():
+                            rel_norm = p_obj.resolve().relative_to(base_root).as_posix()
+                    except Exception:
+                        pass
+                    for pin in cg.get_pins(rel_path=rel_norm or None, symbol=rsym or None):
+                        pid = int(pin["id"])
+                        if pid not in seen_pin_ids:
+                            seen_pin_ids.add(pid)
+                            tgt = pin["target_symbol"] or pin["target_path"]
+                            pin_notes.append(f"- [{pin['kind']}] ({tgt}): {pin['note']}")
+                if pin_notes:
+                    pin_header = "### FrostByte Pins (invariants)\n" + "\n".join(pin_notes[:6]) + "\n"
+        except Exception:
+            pass
+    used_bytes = len(pin_header.encode("utf-8", errors="replace")) if pin_header else 0
     resolved_store = context_store
     file_cache: dict[Path, list[str]] = {}
     for req_i, item in enumerate(reqs):
@@ -314,41 +351,8 @@ def read_slices(
     if not parts:
         return "[frostbyte: no valid slices requested]"
 
-    # Surface matching symbol/file pins from CodeGraph if DB already exists (zero indexing cost).
-    if codegraph_dir is not None:
-        try:
-            from frostbyte.codegraph import CodeGraph, default_codegraph_path
-
-            base_root = (root or Path.cwd()).resolve()
-            db_p = default_codegraph_path(codegraph_dir, base_root)
-            if db_p.exists():
-                cg = CodeGraph(base_root, db_path=db_p)
-                seen_pin_ids: set[int] = set()
-                pin_notes: list[str] = []
-                for req_item in reqs:
-                    if not isinstance(req_item, dict):
-                        continue
-                    rp = str(req_item.get("path") or "").strip()
-                    rsym = str(req_item.get("symbol") or "").strip()
-                    if not rp and not rsym:
-                        continue
-                    rel_norm = rp.replace("\\", "/")
-                    try:
-                        p_obj = Path(rp)
-                        if p_obj.is_absolute():
-                            rel_norm = p_obj.resolve().relative_to(base_root).as_posix()
-                    except Exception:
-                        pass
-                    for pin in cg.get_pins(rel_path=rel_norm or None, symbol=rsym or None):
-                        pid = int(pin["id"])
-                        if pid not in seen_pin_ids:
-                            seen_pin_ids.add(pid)
-                            tgt = pin["target_symbol"] or pin["target_path"]
-                            pin_notes.append(f"- [{pin['kind']}] ({tgt}): {pin['note']}")
-                if pin_notes:
-                    parts.append("\n### FrostByte Pins (invariants)\n" + "\n".join(pin_notes[:6]))
-        except Exception:
-            pass
+    if pin_header:
+        parts.insert(0, pin_header)
 
     return cap_utf8_bytes("\n".join(parts).strip(), max_bytes=max_bytes)
 

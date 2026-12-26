@@ -269,6 +269,62 @@ class TestCodeGraph(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertIn("PASS", p2.stdout)
 
+    def test_pin_auto_inject_line_range_method_oversized_and_delete_alias(self) -> None:
+        from frostbyte.composite_tools import read_slices
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            cg_dir = Path(td) / "cg"
+            _make_sample_repo(root)
+            # Make core.py larger than max_bytes to ensure pins are never truncated off
+            core_p = root / "src" / "core.py"
+            core_p.write_text(core_p.read_text(encoding="utf-8") + ("\n# pad " + "x" * 120) * 30, encoding="utf-8")
+
+            format_graph_status(root=str(root), codegraph_dir=cg_dir, force=True)
+            added = manage_pins(
+                action="add",
+                root=str(root),
+                codegraph_dir=cg_dir,
+                target_path="src/core.py",
+                target_symbol="Engine",
+                kind="invariant",
+                note="NEVER mutate Engine state",
+            )
+            self.assertIn("added #1", added)
+
+            # 1. Line range read (no symbol) must still surface class pin in that file
+            s_range = read_slices(
+                [{"path": "src/core.py", "start_line": 1, "end_line": 6}],
+                root=root,
+                codegraph_dir=cg_dir,
+            )
+            self.assertIn("NEVER mutate Engine state", s_range)
+
+            # 2. Nested method read (Engine.compute) must inherit parent class pin (Engine)
+            s_method = read_slices(
+                [{"path": "src/core.py", "symbol": "Engine.compute"}],
+                root=root,
+                codegraph_dir=cg_dir,
+            )
+            self.assertIn("NEVER mutate Engine state", s_method)
+
+            # 3. Oversized slice capped at small max_bytes must still keep pin at the top
+            s_capped = read_slices(
+                [{"path": "src/core.py", "start_line": 1, "end_line": 40}],
+                root=root,
+                max_bytes=800,
+                codegraph_dir=cg_dir,
+            )
+            self.assertIn("NEVER mutate Engine state", s_capped)
+
+            # 4. Unknown action errors cleanly; action="delete" works as alias for "remove"
+            bad = manage_pins(action="bogus", root=str(root), codegraph_dir=cg_dir)
+            self.assertIn("[fb_pin error]", bad)
+            deleted = manage_pins(action="delete", root=str(root), codegraph_dir=cg_dir, pin_id=1)
+            self.assertIn("removed #1", deleted)
+            listed = manage_pins(action="list", root=str(root), codegraph_dir=cg_dir)
+            self.assertIn("No pins recorded", listed)
+
 
 if __name__ == "__main__":
     unittest.main()

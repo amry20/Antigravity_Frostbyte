@@ -1,0 +1,147 @@
+{
+  "name": "frostbyte-codegraph",
+  "displayName": "FrostByte CodeGraph",
+  "description": "Lightweight standalone Codebase Memory status bar, incremental Refresh Graph, Force Reindex, and Architectural Pins for Antigravity IDE.",
+  "version": "0.1.0",
+  "publisher": "frostbyte",
+  "license": "MIT",
+  "categories": [
+    "Other"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "FrostByte CodeGraph",
+      "properties": {
+        "frostbyteCodeGraph.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to Python executable with FrostByte installed (leave empty for auto-detect)."
+        },
+        "frostbyteCodeGraph.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show FrostByte CodeGraph status in the status bar."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "frostbyte-codegraph",
+          "title": "FrostByte CodeGraph",
+          "icon": "media/graph-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "frostbyte-codegraph": [
+        {
+          "id": "frostbyteCodeGraph.statusView",
+          "name": "Graph Status"
+        },
+        {
+          "id": "frostbyteCodeGraph.pinsView",
+          "name": "Architectural Pins"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "frostbyteCodeGraph.pinsView",
+        "contents": "No architectural pins recorded for this workspace.\n[Add Architectural Pin](command:frostbyteCodeGraph.addPin)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "frostbyteCodeGraph.openMenu",
+        "title": "Open Quick Menu",
+        "category": "FrostByte CodeGraph"
+      },
+      {
+        "command": "frostbyteCodeGraph.checkStatus",
+        "title": "Check Status",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "frostbyteCodeGraph.refresh",
+        "title": "Refresh Graph (Incremental)",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "frostbyteCodeGraph.reindex",
+        "title": "Force Full Reindex",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "frostbyteCodeGraph.addPin",
+        "title": "Add Architectural Pin",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(add)"
+      },
+      {
+        "command": "frostbyteCodeGraph.deletePin",
+        "title": "Delete Pin",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "frostbyteCodeGraph.packSymbol",
+        "title": "Pack Symbol Context",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(search)"
+      },
+      {
+        "command": "frostbyteCodeGraph.showOutput",
+        "title": "Show Output Log",
+        "category": "FrostByte CodeGraph",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "frostbyteCodeGraph.refresh",
+          "when": "view == frostbyteCodeGraph.statusView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "frostbyteCodeGraph.reindex",
+          "when": "view == frostbyteCodeGraph.statusView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "frostbyteCodeGraph.packSymbol",
+          "when": "view == frostbyteCodeGraph.statusView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "frostbyteCodeGraph.addPin",
+          "when": "view == frostbyteCodeGraph.pinsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "frostbyteCodeGraph.checkStatus",
+          "when": "view == frostbyteCodeGraph.pinsView",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "frostbyteCodeGraph.deletePin",
+          "when": "view == frostbyteCodeGraph.pinsView && viewItem == codegraphPin",
+          "group": "inline@1"
+        }
+      ]
+    }
+  }
+}
