@@ -91,6 +91,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_refs.add_argument("--max-bytes", type=int, help="Override max output bytes")
     p_refs.add_argument("--sid", default="", help="Session ID for ledger")
 
+    p_graph = sub.add_parser("graph", help="Standalone lightweight FrostByte Codebase Memory (index/status/pack/trace/verify/pin)")
+    p_graph.add_argument("action", choices=["status", "index", "pack", "trace", "verify", "pin"], help="Graph action")
+    p_graph.add_argument("target", nargs="?", default="", help="Query, symbol, or note (depending on action)")
+    p_graph.add_argument("--root", default=".", help="Repo root directory (default: .)")
+    p_graph.add_argument("--force", action="store_true", help="Force full re-index (for index)")
+    p_graph.add_argument("--direction", default="both", choices=["callers", "callees", "both"], help="Trace direction")
+    p_graph.add_argument("--depth", type=int, default=2, help="Trace hop depth (1-3)")
+    p_graph.add_argument("--limit", type=int, default=12, help="Result limit")
+    p_graph.add_argument("--max-bytes", type=int, default=5500, help="Max output bytes")
+    p_graph.add_argument("--paths", nargs="*", default=[], help="Paths to verify (for verify)")
+    p_graph.add_argument("--symbols", nargs="*", default=[], help="Symbols to verify (for verify)")
+    p_graph.add_argument("--pin-action", default="list", choices=["add", "list", "remove"], help="Pin action")
+    p_graph.add_argument("--pin-path", default="", help="Target file path for pin")
+    p_graph.add_argument("--pin-symbol", default="", help="Target symbol for pin")
+    p_graph.add_argument("--pin-kind", default="invariant", help="Pin kind (invariant|pitfall|decision)")
+    p_graph.add_argument("--pin-id", type=int, default=None, help="Pin ID for remove")
+
     p_edit = sub.add_parser("edit", help="Edit a single symbol in place with syntax validation")
     p_edit.add_argument("path", help="Path to file")
     p_edit.add_argument("--symbol", required=True, help="Symbol name or Class.method to edit")
@@ -915,6 +932,70 @@ def main(argv: list[str] | None = None) -> int:
         if output and not output.endswith("\n"):
             sys.stdout.write("\n")
         return exit_code
+
+    if args.subcommand == "graph":
+        from frostbyte.codegraph_tools import (
+            format_graph_status,
+            manage_pins,
+            pack_context,
+            trace_symbol,
+            verify_refs,
+        )
+
+        act = args.action
+        if act in {"status", "index"}:
+            out = format_graph_status(
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                refresh=(act == "index"),
+                force=bool(args.force),
+            )
+        elif act == "pack":
+            out = pack_context(
+                args.target or "main",
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                limit=args.limit,
+                max_bytes=args.max_bytes,
+            )
+        elif act == "trace":
+            out = trace_symbol(
+                args.target,
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                direction=args.direction,
+                depth=args.depth,
+                limit=args.limit,
+                max_bytes=args.max_bytes,
+            )
+        elif act == "verify":
+            out = verify_refs(
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                paths=list(args.paths or []),
+                symbols=list(args.symbols or []) + ([args.target] if args.target else []),
+                max_bytes=args.max_bytes,
+            )
+        else:
+            out = manage_pins(
+                action=args.pin_action,
+                root=args.root,
+                codegraph_dir=cfg.codegraph_dir,
+                index_dir=cfg.symbol_index_dir,
+                target_path=args.pin_path,
+                target_symbol=args.pin_symbol,
+                kind=args.pin_kind,
+                note=args.target,
+                pin_id=args.pin_id,
+            )
+        sys.stdout.write(out)
+        if out and not out.endswith("\n"):
+            sys.stdout.write("\n")
+        return 0
 
     if args.subcommand == "refs":
         eff_max = args.max_bytes if args.max_bytes and args.max_bytes > 0 else cfg.max_bytes

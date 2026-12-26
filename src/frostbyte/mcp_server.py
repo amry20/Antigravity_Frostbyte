@@ -21,6 +21,13 @@ from frostbyte.composite_tools import (
     cap_utf8_bytes,
     read_slices,
 )
+from frostbyte.codegraph_tools import (
+    format_graph_status,
+    manage_pins,
+    pack_context,
+    trace_symbol,
+    verify_refs,
+)
 from frostbyte.context_store import ContextStore, fetch_and_index
 from frostbyte.dev_tools import analyze_impact, detect_doc_drift, diagnose_command
 from frostbyte.refs import find_references
@@ -261,6 +268,89 @@ _TOOLS = [
                 "query": {"type": "string", "description": "Optional filter keyword for files/symbols"},
                 "limit": {"type": "integer", "default": 40, "description": "Max files to display before omitting (1-120)"},
                 "max_bytes": {"type": "integer", "default": 4096},
+            },
+        },
+    },
+    {
+        "name": "fb_graph_status",
+        "description": "Show or incrementally refresh the lightweight FrostByte SQLite codegraph (coverage %, DB size, symbol/edge/pin counts).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "refresh": {"type": "boolean", "default": False, "description": "Run incremental mtime/size refresh"},
+                "force": {"type": "boolean", "default": False, "description": "Force full re-index"},
+            },
+        },
+    },
+    {
+        "name": "fb_pack",
+        "description": "1-call budgeted context pack: top matching symbols with signatures, 1-hop callers/callees, Auto Test Picker, symbol pins, and fb_read_slices pointers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name, concept, or file keyword"},
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "limit": {"type": "integer", "default": 8, "description": "Max matching symbols (1-20)"},
+                "max_bytes": {"type": "integer", "default": 5500},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fb_trace",
+        "description": "Trace multi-hop callers and/or callees for a symbol with live staleness verification, exact/heuristic confidence, and related tests.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Symbol name or qualname"},
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "direction": {"type": "string", "default": "both", "description": "callers, callees, or both"},
+                "depth": {"type": "integer", "default": 2, "description": "Max hop depth (1-3)"},
+                "limit": {"type": "integer", "default": 15},
+                "max_bytes": {"type": "integer", "default": 6000},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "fb_verify_refs",
+        "description": "Deterministic 0-LLM pre-edit grounding check: verify file paths, symbol existence, and Python call kwargs/arity before editing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "File paths to verify"},
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "Symbol names to verify"},
+                "calls": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "kwargs": {"type": "array", "items": {"type": "string"}},
+                            "positional_count": {"type": "integer"},
+                        },
+                    },
+                    "description": "Optional call signatures to validate against indexed params",
+                },
+                "max_bytes": {"type": "integer", "default": 4096},
+            },
+        },
+    },
+    {
+        "name": "fb_pin",
+        "description": "Add, list, or remove symbol/file-linked architectural invariants/pitfalls (living ADR pins surfaced automatically on read/pack/trace).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "default": "list", "description": "add, list, or remove"},
+                "root": {"type": "string", "description": "Optional repo root directory (default cwd)"},
+                "target_path": {"type": "string", "description": "Relative file path"},
+                "target_symbol": {"type": "string", "description": "Symbol name or qualname"},
+                "kind": {"type": "string", "default": "invariant", "description": "invariant, pitfall, or decision"},
+                "note": {"type": "string", "description": "Short 1-line invariant or warning"},
+                "pin_id": {"type": "integer", "description": "Pin ID for action=remove"},
             },
         },
     },
@@ -623,6 +713,7 @@ def handle_mcp_request(
                     max_bytes=req_max_bytes,
                     context_store=_get_store() if needs_store else None,
                     index_dir=cfg.data_dir / "symbol_index",
+                    codegraph_dir=cfg.codegraph_dir,
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_apply_edits":
@@ -719,6 +810,65 @@ def handle_mcp_request(
                     hint_style="mcp",
                 )
                 result = _tool_text(map_out, max_bytes=req_max_bytes)
+            elif name == "fb_graph_status":
+                text = format_graph_status(
+                    root=str(args.get("root") or "."),
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    refresh=bool(args.get("refresh", False)),
+                    force=bool(args.get("force", False)),
+                )
+                result = _tool_text(text)
+            elif name == "fb_pack":
+                req_max_bytes = _opt_int(args, "max_bytes", 5500, minimum=512, maximum=24576)
+                text = pack_context(
+                    str(args["query"]),
+                    root=str(args.get("root") or "."),
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    limit=_opt_int(args, "limit", 8, minimum=1, maximum=20),
+                    max_bytes=req_max_bytes,
+                )
+                result = _tool_text(text, max_bytes=req_max_bytes)
+            elif name == "fb_trace":
+                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
+                text = trace_symbol(
+                    str(args["symbol"]),
+                    root=str(args.get("root") or "."),
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    direction=str(args.get("direction") or "both"),
+                    depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
+                    limit=_opt_int(args, "limit", 15, minimum=1, maximum=50),
+                    max_bytes=req_max_bytes,
+                )
+                result = _tool_text(text, max_bytes=req_max_bytes)
+            elif name == "fb_verify_refs":
+                req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)
+                text = verify_refs(
+                    root=str(args.get("root") or "."),
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    paths=list(args.get("paths") or []) if isinstance(args.get("paths"), list) else None,
+                    symbols=list(args.get("symbols") or []) if isinstance(args.get("symbols"), list) else None,
+                    calls=list(args.get("calls") or []) if isinstance(args.get("calls"), list) else None,
+                    max_bytes=req_max_bytes,
+                )
+                result = _tool_text(text, max_bytes=req_max_bytes)
+            elif name == "fb_pin":
+                raw_pid = args.get("pin_id")
+                text = manage_pins(
+                    action=str(args.get("action") or "list"),
+                    root=str(args.get("root") or "."),
+                    codegraph_dir=cfg.codegraph_dir,
+                    index_dir=cfg.symbol_index_dir,
+                    target_path=str(args.get("target_path") or ""),
+                    target_symbol=str(args.get("target_symbol") or ""),
+                    kind=str(args.get("kind") or "invariant"),
+                    note=str(args.get("note") or ""),
+                    pin_id=int(raw_pid) if raw_pid is not None else None,
+                )
+                result = _tool_text(text)
             else:
                 return {
                     "jsonrpc": "2.0",

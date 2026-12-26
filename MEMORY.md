@@ -1,6 +1,9 @@
 # AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-25. Status: aktif & teruji (`python -m pytest -q`).
+Diperbarui: 2026-12-26. Status: aktif & teruji (`python -m pytest -q`).
+
+## FrostByte Standalone Codebase Memory (`2026-12-26`)
+- `src/frostbyte/codegraph.py` + `src/frostbyte/codegraph_tools.py` + MCP (`fb_graph_status`, `fb_pack`, `fb_trace`, `fb_verify_refs`, `fb_pin`) + CLI (`frostbyte graph ...`) menggantikan `codebase-memory-mcp`: SQLite WAL ringan tanpa duplikasi source body, hard cap `512KB/file`, `15k files`, `50MB DB`, live staleness guard, Auto Test Picker, pre-edit grounding (`fb_verify_refs`), dan symbol pins otomatis muncul di `fb_read_slices`. Benchmark `Super RTK`: 206 files, 3941 symbols, 45590 edges dalam 1.45s, DB `6.08 MB` (vs `codebase-memory-mcp` 38 MB + 25 MB tmp).
 
 ## Kebijakan Orientasi Ringan (2026-12-25)
 - `plugin/rules/AGENTS.md` dan `hook.py:_build_session_tool_reminder` memisahkan Orient/Learn dari Audit/Review. Orientasi memakai snapshot/dokumen inti lebih dulu; budget awal lunak 3 discovery call dan 2–3 simbol penting (bukan kuota/hard limit). Tambahan penelusuran harus menjawab pertanyaan konkret; berhenti setelah tujuan, entry point, alur utama, dan modul kunci jelas, dengan ketidakpastian disebutkan. Tanpa test/collection, audit drift, inventaris penuh, atau laporan panjang kecuali diminta/diperlukan; kebutuhan correctness tetap diutamakan. Ini panduan perilaku agent, bukan jaminan penurunan kuota provider. Verifikasi terarah: `python -m pytest -q tests/test_hook.py tests/test_plugin_installer.py` → 39 passed, 4 subtests passed; plugin disinkronkan dengan `python -m frostbyte.cli install-plugin --no-mcp`.

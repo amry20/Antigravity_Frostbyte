@@ -426,6 +426,11 @@ class McpAndCliTests(unittest.TestCase):
                 "fb_doc_drift",
                 "fb_refs",
                 "fb_map",
+                "fb_graph_status",
+                "fb_pack",
+                "fb_trace",
+                "fb_verify_refs",
+                "fb_pin",
             },
         )
 

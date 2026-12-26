@@ -3193,7 +3193,7 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         f"Audit/Review: {discover}; "
         "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
         "search: fb_batch_search(context_lines=3). "
-        "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
+        "Trace/Edit: fb_pack/fb_trace/fb_verify_refs/fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
         "multi-file: fb_apply_edits / frostbyte edit. "
         "Build/Test/Lint: fb_diagnose default (one-shot). "
         "Advisories: frostbyte advisory --sid <sid>."

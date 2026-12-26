@@ -92,6 +92,10 @@ class Config:
         return self.data_dir / "maps"
 
     @property
+    def codegraph_dir(self) -> Path:
+        return self.data_dir / "codegraph"
+
+    @property
     def context_db_path(self) -> Path:
         return self.data_dir / "context.db"
 
