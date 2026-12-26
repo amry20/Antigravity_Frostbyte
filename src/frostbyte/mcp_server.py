@@ -292,6 +292,12 @@ def _format_expected_params(tool_name: str, schema: dict[str, Any]) -> str:
     return f"Expected parameters for {tool_name}: {', '.join(parts)}."
 
 
+# Client-wrapper metadata keys (e.g., Antigravity/IDE `call_mcp_tool` wrappers
+# that require a `reason` field on every MCP call) are ignored when not part of
+# a tool's own schema so strict validation never rejects valid calls.
+_MCP_WRAPPER_METADATA_KEYS = frozenset({"reason"})
+
+
 def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
     """Strictly validate MCP tool arguments against ``_TOOLS`` schema.
 
@@ -307,7 +313,7 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
     required: list[str] = list(schema.get("required") or [])
     hint = _format_expected_params(tool_name, schema)
 
-    unknown = [k for k in args if k not in props]
+    unknown = [k for k in args if k not in props and k not in _MCP_WRAPPER_METADATA_KEYS]
     if unknown:
         raise ValueError(f"Unknown parameter(s) for {tool_name}: {', '.join(unknown)}. {hint}")
 

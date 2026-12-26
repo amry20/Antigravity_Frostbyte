@@ -286,7 +286,7 @@ class TestDevToolsAndToolchains(unittest.TestCase):
             self.assertIn("use.py", r_refs["result"]["content"][0]["text"])
 
             r_map = handle_mcp_request(
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fb_map", "arguments": {"root": str(root)}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fb_map", "arguments": {"root": str(root), "reason": "wrapper metadata check"}}},
                 cfg,
                 store=store,
             )
