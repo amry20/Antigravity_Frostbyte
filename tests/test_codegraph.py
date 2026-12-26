@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -268,6 +269,22 @@ class TestCodeGraph(unittest.TestCase):
             )
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertIn("PASS", p2.stdout)
+
+            p3 = subprocess.run(
+                [sys.executable, "-m", "frostbyte.cli", "graph", "index", "--root", str(root), "--force", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            payload = json.loads(p3.stdout)
+            self.assertTrue(payload["indexed"])
+            self.assertEqual(payload["files_reparsed"], 4)
+            self.assertEqual(payload["files_removed"], 0)
+            self.assertIn("elapsed_ms", payload)
+            self.assertIn("pins_list", payload)
 
     def test_pin_auto_inject_line_range_method_oversized_and_delete_alias(self) -> None:
         from frostbyte.composite_tools import read_slices

@@ -955,8 +955,8 @@ def main(argv: list[str] | None = None) -> int:
                     stats = cg.refresh(force=bool(args.force))
                     refresh_info = {
                         "elapsed_ms": round(stats.elapsed_ms, 1),
-                        "files_reparsed": stats.files_reparsed,
-                        "files_removed": stats.files_removed,
+                        "files_reparsed": stats.reparsed_files,
+                        "files_removed": stats.removed_files,
                     }
                 st = cg.status()
                 st.update(refresh_info)
