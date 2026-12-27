@@ -29,6 +29,31 @@ from frostbyte.repo_map import build_repo_map, default_map_path
 from frostbyte.sandbox import execute_batch, execute_code
 
 
+def _resolve_mcp_session_id(
+    cfg: Config,
+    cwd: str | Path,
+    session_id: str | None = None,
+) -> str:
+    """Resolve active FrostByte session_id for MCP telemetry & blackboard correlation."""
+    explicit = str(session_id or "").strip()
+    if explicit:
+        return explicit
+    env_sid = (os.environ.get("FROSTBYTE_SESSION_ID") or "").strip()
+    if env_sid:
+        return env_sid
+    try:
+        from frostbyte import collab_blackboard
+
+        env_collab = (os.environ.get("FROSTBYTE_COLLAB_DIR") or "").strip()
+        collab_base = None if env_collab else (cfg.data_dir / "collab")
+        found = collab_blackboard.find_latest_session_for_workspace(cwd, base_dir=collab_base)
+        if found:
+            return str(found).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _record_mcp_savings(
     cfg: Config,
     *,
@@ -39,12 +64,17 @@ def _record_mcp_savings(
     strategy: str,
     cached: bool = False,
     exit_code: int = 0,
+    session_id: str | None = None,
+    record_passthrough: bool = True,
 ) -> None:
-    """Best-effort ledger recording for MCP tool token savings."""
+    """Best-effort ledger recording for MCP tool calls and token savings."""
     raw_b = max(0, int(raw_bytes))
     out_b = max(0, int(out_bytes))
-    if raw_b <= out_b:
+    if raw_b == 0 and out_b == 0:
         return
+    if not record_passthrough and raw_b <= out_b:
+        return
+    eff_sid = _resolve_mcp_session_id(cfg, cwd, session_id)
     try:
         SavingsLedger(cfg.ledger_path).record(
             cmd=cmd,
@@ -55,6 +85,7 @@ def _record_mcp_savings(
             exit_code=int(exit_code),
             cached=bool(cached),
             strategy=strategy,
+            session_id=eff_sid,
         )
     except Exception:
         pass
@@ -615,10 +646,20 @@ def handle_mcp_request(
                     )
                 else:
                     raise ValueError("Either 'content' or 'path' must be provided")
-                result = _tool_text(
+                rendered_index = (
                     f"Indexed source #{idx.source_id} ({idx.label}): {idx.chunks} chunks, "
                     f"{idx.raw_bytes} B, reused={idx.reused}"
                 )
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_index {str(idx.label)[:60]}",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=int(idx.raw_bytes or 0),
+                    out_bytes=len(rendered_index.encode("utf-8", errors="replace")),
+                    strategy="ctx_index",
+                    cached=bool(idx.reused),
+                )
+                result = _tool_text(rendered_index)
             elif name == "fb_search":
                 raw_sid = args.get("source_id")
                 if isinstance(raw_sid, bool):
@@ -634,13 +675,23 @@ def handle_mcp_request(
                     max_bytes=_opt_int(args, "max_bytes", 6000, minimum=256, maximum=8800),
                 )
                 if not hits:
-                    result = _tool_text("No matches found.")
+                    rendered_search = "No matches found."
                 else:
                     blocks = [
                         f"### [source #{h.source_id}] {h.label} — {h.title}\n{h.body}"
                         for h in hits
                     ]
-                    result = _tool_text("\n\n".join(blocks))
+                    rendered_search = "\n\n".join(blocks)
+                search_out_b = len(rendered_search.encode("utf-8", errors="replace"))
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_search ({len(raw_qs or [])} qs)",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=search_out_b,
+                    out_bytes=search_out_b,
+                    strategy="ctx_search",
+                )
+                result = _tool_text(rendered_search)
             elif name == "fb_stats":
                 result = _tool_text(json.dumps(_get_store().stats(), indent=2))
             elif name == "fb_fetch":
@@ -714,6 +765,8 @@ def handle_mcp_request(
                 has_verify = isinstance(verify_cmd, str) and bool(verify_cmd.strip())
                 verify_timeout_ms = _opt_int(args, "verify_timeout_ms", 60_000, minimum=1000, maximum=300_000)
                 ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
+                edit_cwd = str(Path.cwd())
+                edit_sid = _resolve_mcp_session_id(cfg, edit_cwd)
                 res = apply_edits(
                     list(raw_edits or []),
                     verify=verify_cmd,
@@ -723,10 +776,23 @@ def handle_mcp_request(
                     rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
                     context_lines=ctx_lines,
                     store=_get_store() if has_verify else None,
+                    session_id=edit_sid or None,
                     index_dir=cfg.symbol_index_dir,
                 )
                 if res.get("error"):
-                    result = {**_tool_text(str(res["error"])), "isError": True}
+                    err_text = str(res["error"])
+                    err_b = len(err_text.encode("utf-8", errors="replace"))
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_apply_edits ({len(raw_edits or [])} edits)",
+                        cwd=edit_cwd,
+                        raw_bytes=err_b,
+                        out_bytes=err_b,
+                        strategy="mcp_apply_edits",
+                        exit_code=1,
+                        session_id=edit_sid,
+                    )
+                    result = {**_tool_text(err_text), "isError": True}
                 else:
                     lines = [
                         f"Applied {res['applied']} edit(s) across {len(res['files'])} file(s)"
@@ -734,10 +800,26 @@ def handle_mcp_request(
                         + (" [rolled back on verify fail]" if res.get("rolled_back") else "")
                         + f": {', '.join(res['files'])}"
                     ]
+                    edit_rc = 0
+                    verify_raw_b = 0
                     if res.get("verify"):
                         v = res["verify"]
-                        lines.append(f"verify exit={v['exit_code']}\n{v['output']}")
-                    result = _tool_text("\n".join(lines), max_bytes=12000 if has_verify else 8800)
+                        edit_rc = int(v.get("exit_code", 0))
+                        verify_raw_b = int(v.get("raw_bytes") or 0)
+                        lines.append(f"verify exit={edit_rc}\n{v['output']}")
+                    rendered_edit = "\n".join(lines)
+                    edit_out_b = len(rendered_edit.encode("utf-8", errors="replace"))
+                    _record_mcp_savings(
+                        cfg,
+                        cmd=f"fb_apply_edits ({len(raw_edits or [])} edits)",
+                        cwd=edit_cwd,
+                        raw_bytes=max(edit_out_b, verify_raw_b) if verify_raw_b > 0 else edit_out_b,
+                        out_bytes=edit_out_b,
+                        strategy="mcp_apply_edits",
+                        exit_code=edit_rc,
+                        session_id=edit_sid,
+                    )
+                    result = _tool_text(rendered_edit, max_bytes=12000 if has_verify else 8800)
             elif name == "fb_batch_search":
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
@@ -745,16 +827,30 @@ def handle_mcp_request(
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
                 default_search_bytes = 7500
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
+                search_telemetry: dict[str, int] = {}
                 text = batch_search(
                     list(raw_qs or []),
                     max_results_per_query=_opt_int(args, "max_results_per_query", 20, minimum=1, maximum=100),
                     context_lines=ctx_lines,
                     strict_context=bool(args.get("strict_context", False)),
                     max_bytes=req_max_bytes,
+                    telemetry=search_telemetry,
+                )
+                search_out_b = search_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace")))
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_batch_search ({len(raw_qs or [])} qs)",
+                    cwd=str(Path.cwd()),
+                    raw_bytes=search_telemetry.get("raw_bytes", search_out_b),
+                    out_bytes=search_out_b,
+                    strategy="mcp_batch_search",
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_diagnose":
                 req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                diag_cwd = str(Path(str(args["cwd"])).resolve()) if args.get("cwd") else str(Path.cwd())
+                diag_sid = _resolve_mcp_session_id(cfg, diag_cwd)
+                diag_telemetry: dict[str, Any] = {}
                 text = diagnose_command(
                     str(args["command"]),
                     cwd=str(args["cwd"]) if args.get("cwd") else None,
@@ -762,11 +858,26 @@ def handle_mcp_request(
                     timeout_ms=_opt_int(args, "timeout_ms", 120_000, minimum=1000, maximum=300_000),
                     max_bytes=req_max_bytes,
                     store=_get_store(),
+                    session_id=diag_sid or None,
+                    telemetry=diag_telemetry,
+                )
+                diag_out_b = int(diag_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace"))))
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_diagnose {str(args['command']).strip()[:80]}",
+                    cwd=diag_cwd,
+                    raw_bytes=int(diag_telemetry.get("raw_bytes", diag_out_b)),
+                    out_bytes=diag_out_b,
+                    strategy="mcp_diagnose",
+                    exit_code=int(diag_telemetry.get("exit_code", 0)),
+                    session_id=diag_sid,
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
                 req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                impact_root = Path(str(args.get("root") or ".")).resolve()
+                impact_telemetry: dict[str, int] = {}
                 text = analyze_impact(
                     root=str(args.get("root") or "."),
                     symbols=[str(s) for s in raw_syms] if isinstance(raw_syms, list) else None,
@@ -774,16 +885,38 @@ def handle_mcp_request(
                     depth=_opt_int(args, "depth", 2, minimum=1, maximum=3),
                     max_bytes=req_max_bytes,
                     index_dir=cfg.symbol_index_dir,
+                    telemetry=impact_telemetry,
+                )
+                impact_out_b = impact_telemetry.get("out_bytes", len(text.encode("utf-8", errors="replace")))
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_impact {impact_root.name}",
+                    cwd=str(impact_root),
+                    raw_bytes=impact_telemetry.get("raw_bytes", impact_out_b),
+                    out_bytes=impact_out_b,
+                    strategy="refs_impact",
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_doc_drift":
                 req_max_bytes = _opt_int(args, "max_bytes", 12000, minimum=512, maximum=24576)
+                drift_root = Path(str(args.get("root") or ".")).resolve()
                 rep = detect_doc_drift(
                     root=str(args.get("root") or "."),
                     include_vendored=bool(args.get("include_vendored", False)),
                     max_bytes=req_max_bytes,
                 )
-                result = _tool_text(str(rep["rendered"]), max_bytes=req_max_bytes)
+                rendered_drift = str(rep["rendered"])
+                drift_out_b = len(rendered_drift.encode("utf-8", errors="replace"))
+                _record_mcp_savings(
+                    cfg,
+                    cmd=f"fb_doc_drift {drift_root.name}",
+                    cwd=str(drift_root),
+                    raw_bytes=int(rep.get("raw_bytes") or drift_out_b),
+                    out_bytes=drift_out_b,
+                    strategy="mcp_doc_drift",
+                    exit_code=0 if rep.get("ok") else 1,
+                )
+                result = _tool_text(rendered_drift, max_bytes=req_max_bytes)
             elif name == "fb_refs":
                 root_p = Path(str(args.get("root") or ".")).resolve()
                 req_max_bytes = _opt_int(args, "max_bytes", 4096, minimum=512, maximum=24576)

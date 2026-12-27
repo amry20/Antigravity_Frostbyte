@@ -652,6 +652,158 @@ class TestAIFeedbackFixes(unittest.TestCase):
             self.assertIn("mcp_read_slices", strategies)
             self.assertTrue(all(e["est_tokens_saved"] > 0 for e in events))
 
+    def test_mcp_ledger_records_session_id_and_all_operational_tools(self) -> None:
+        import json
+        import os
+        import time
+        from unittest import mock
+
+        from frostbyte.config import Config
+        from frostbyte.ledger import SavingsLedger
+        from frostbyte.mcp_server import handle_mcp_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            mod = ws / "service.py"
+            mod.write_text(
+                "def worker_00(x: int) -> int:\n"
+                + ("    x += 1\n" * 30)
+                + "    return x\n",
+                encoding="utf-8",
+            )
+            (ws / "README.md").write_text(
+                "# Demo\n\nSee `service.py` for `worker_00`.\n" + ("Doc body line.\n" * 40),
+                encoding="utf-8",
+            )
+            cfg = Config(data_dir=root / "data")
+            collab_dir = cfg.data_dir / "collab"
+            collab_dir.mkdir(parents=True, exist_ok=True)
+            (collab_dir / "fb-session-live.json").write_text(
+                json.dumps(
+                    {
+                        "session_key": "fb-session-live",
+                        "workspace_cwd": str(ws),
+                        "updated_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("FROSTBYTE_SESSION_ID", "FROSTBYTE_COLLAB_DIR")
+            }
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with mock.patch.dict(os.environ, clean_env, clear=True):
+                    calls = [
+                        (1, "fb_diagnose", {"command": "python -c \"print('ok_small')\""}),
+                        (
+                            2,
+                            "fb_diagnose",
+                            {
+                                "command": "python -c \"for i in range(60): print(f'LINE_{i:03d}: building module_{i:03d}.cpp ok')\""
+                            },
+                        ),
+                        (3, "fb_doc_drift", {"root": str(ws)}),
+                        (4, "fb_impact", {"root": str(ws), "symbols": ["worker_00"]}),
+                        (5, "fb_batch_search", {"queries": [{"pattern": "worker_00", "path": str(ws)}]}),
+                        (
+                            6,
+                            "fb_apply_edits",
+                            {
+                                "edits": [
+                                    {
+                                        "path": str(mod),
+                                        "target": "return x",
+                                        "replacement": "return x + 0",
+                                    }
+                                ],
+                                "dry_run": True,
+                            },
+                        ),
+                        (7, "fb_index", {"label": "doc_blob", "content": "alpha beta\n" * 80}),
+                        (8, "fb_search", {"queries": ["alpha"]}),
+                        (9, "fb_read_slices", {"requests": [{"path": str(mod), "outline": True}]}),
+                    ]
+                    for req_id, tool_name, arguments in calls:
+                        resp = handle_mcp_request(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "tools/call",
+                                "params": {"name": tool_name, "arguments": arguments},
+                            },
+                            cfg,
+                        )
+                        self.assertNotIn("isError", resp["result"], f"{tool_name} failed: {resp}")
+
+                    events_before_stats = SavingsLedger(cfg.ledger_path).read_events()
+                    # fb_stats must not mutate ledger.jsonl
+                    stats_resp = handle_mcp_request(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "tools/call",
+                            "params": {"name": "fb_stats", "arguments": {}},
+                        },
+                        cfg,
+                    )
+                    self.assertNotIn("isError", stats_resp["result"])
+                    events = SavingsLedger(cfg.ledger_path).read_events()
+                    self.assertEqual(len(events), len(events_before_stats))
+
+                    strategies = [e["strategy"] for e in events]
+                    for expected in (
+                        "mcp_diagnose",
+                        "mcp_doc_drift",
+                        "refs_impact",
+                        "mcp_batch_search",
+                        "mcp_apply_edits",
+                        "ctx_index",
+                        "ctx_search",
+                        "mcp_read_slices",
+                    ):
+                        self.assertIn(expected, strategies)
+
+                    # Both small passthrough and large trimmed fb_diagnose calls are recorded
+                    diag_events = [e for e in events if e["strategy"] == "mcp_diagnose"]
+                    self.assertEqual(len(diag_events), 2)
+                    self.assertEqual(diag_events[0]["est_tokens_saved"], 0)
+                    self.assertGreater(diag_events[1]["est_tokens_saved"], 0)
+
+                    # Every event correlates to the active workspace collab session_id
+                    self.assertTrue(
+                        all(e["session_id"] == "fb-session-live" for e in events),
+                        f"unexpected session_ids: {[e['session_id'] for e in events]}",
+                    )
+
+                    # Disk-scan bucketing includes mcp_doc_drift & refs_impact
+                    summary = SavingsLedger(cfg.ledger_path).summarize()
+                    self.assertGreater(summary["disk_scan_est_tokens_saved"], 0)
+
+                # Explicit FROSTBYTE_SESSION_ID takes precedence over collab blackboard
+                with mock.patch.dict(
+                    os.environ, {**clean_env, "FROSTBYTE_SESSION_ID": "env-sid-override"}, clear=True
+                ):
+                    handle_mcp_request(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "tools/call",
+                            "params": {"name": "fb_doc_drift", "arguments": {"root": str(ws)}},
+                        },
+                        cfg,
+                    )
+                last_ev = SavingsLedger(cfg.ledger_path).read_events()[-1]
+                self.assertEqual(last_ev["session_id"], "env-sid-override")
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

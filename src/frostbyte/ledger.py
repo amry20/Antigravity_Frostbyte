@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 
-_DISK_SCAN_PREFIXES = ("repo_map_", "refs_")
+_DISK_SCAN_PREFIXES = ("repo_map_", "refs_", "mcp_doc_drift")
 
 
 def _utc_now_iso() -> str:

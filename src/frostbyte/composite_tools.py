@@ -896,12 +896,14 @@ def apply_edits(
                         "exit_code": int(v_code) if (passed or int(v_code) != 0) else 1,
                         "passed": passed,
                         "output": diag_text,
+                        "raw_bytes": len(combined.encode("utf-8", errors="replace")),
                     }
                 except Exception:
                     verify_res = {
                         "exit_code": int(v_code),
                         "passed": int(v_code) == 0,
                         "output": cap_utf8_bytes(combined, max_bytes=3500),
+                        "raw_bytes": len(combined.encode("utf-8", errors="replace")),
                     }
         except OSError as exc:
             verify_res = {"exit_code": -1, "passed": False, "output": f"Verify command failed to launch: {exc}"}
@@ -1636,6 +1638,7 @@ def batch_search(
     strict_context: bool = False,
     max_bytes: int | None = None,
     total_timeout_s: float = 25.0,
+    telemetry: dict[str, int] | None = None,
 ) -> str:
     """Run up to 20 code searches in one local call (uses ``rg`` if available)."""
     if not queries:
@@ -1742,7 +1745,11 @@ def batch_search(
         for hdr, body in section_specs
     ]
     joined_full = "\n\n".join(full_sections)
-    if len(joined_full.encode("utf-8", errors="replace")) <= max_bytes:
+    raw_total_bytes = len(joined_full.encode("utf-8", errors="replace"))
+    if raw_total_bytes <= max_bytes:
+        if telemetry is not None:
+            telemetry["raw_bytes"] = raw_total_bytes
+            telemetry["out_bytes"] = raw_total_bytes
         return joined_full
 
     # Fair-share water-filling budget per query so no query is starved to 0 lines.
@@ -1891,4 +1898,8 @@ def batch_search(
         rendered.append(sec_text)
         carry_slack = max(0, q_budget - len(sec_text.encode("utf-8", errors="replace")))
 
-    return cap_utf8_bytes("\n\n".join(rendered), max_bytes=max_bytes)
+    final_out = cap_utf8_bytes("\n\n".join(rendered), max_bytes=max_bytes)
+    if telemetry is not None:
+        telemetry["raw_bytes"] = raw_total_bytes
+        telemetry["out_bytes"] = len(final_out.encode("utf-8", errors="replace"))
+    return final_out

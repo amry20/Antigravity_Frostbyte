@@ -593,6 +593,7 @@ def format_diagnose_output(
     session_id: str | None = None,
     header_prefix: str = "fb_diagnose",
     index_dir: Path | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
     """Condense command diagnostics, archive to FTS5, record test evidence, and auto-slice failing lines.
 
@@ -653,7 +654,13 @@ def format_diagnose_output(
                 body_lines = all_lines
             else:
                 body_lines = all_lines[-12:]
-        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(body_lines), max_bytes=max_bytes), True
+        rendered = cap_utf8_bytes(f"{header}\n\n" + "\n".join(body_lines), max_bytes=max_bytes)
+        if telemetry is not None:
+            telemetry["raw_bytes"] = raw_bytes
+            telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
+            telemetry["exit_code"] = 0
+            telemetry["passed"] = True
+        return rendered, True
 
     # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
     diag_budget = max(1200, int(max_bytes * 0.45))
@@ -710,7 +717,13 @@ def format_diagnose_output(
     else:
         parts.append("\n## Auto-Sliced Error Context\n(no local file:line error locations parsed from output)")
 
-    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes), False
+    rendered = cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+    if telemetry is not None:
+        telemetry["raw_bytes"] = raw_bytes
+        telemetry["out_bytes"] = len(rendered.encode("utf-8", errors="replace"))
+        telemetry["exit_code"] = rc if rc != 0 else 1
+        telemetry["passed"] = False
+    return rendered, False
 
 
 def diagnose_command(
@@ -722,6 +735,7 @@ def diagnose_command(
     max_bytes: int = 8400,
     store: ContextStore | None = None,
     session_id: str | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> str:
     """Run a build/test command, condense errors, and auto-bundle code slices around failing lines."""
     raw_cmd = str(command or "").strip()
@@ -774,6 +788,7 @@ def diagnose_command(
         max_bytes=max_bytes,
         store=store,
         session_id=session_id,
+        telemetry=telemetry,
     )
     return out
 
@@ -1426,6 +1441,7 @@ def analyze_impact(
     depth: int = 2,
     max_bytes: int = 8400,
     index_dir: Path | None = None,
+    telemetry: dict[str, int] | None = None,
 ) -> str:
     """Analyze git diff (or explicit symbols) -> changed symbols, cross-file callers (bounded hops + DI/interface), and related tests."""
     root_path = Path(root).resolve()
@@ -1681,7 +1697,13 @@ def analyze_impact(
         else:
             parts.append("(no matching test files found)")
 
-    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+    rendered = cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+    if telemetry is not None:
+        out_b = len(rendered.encode("utf-8", errors="replace"))
+        scanned_b = sum(len(b) for b in shared_file_cache.values())
+        telemetry["raw_bytes"] = max(out_b, scanned_b)
+        telemetry["out_bytes"] = out_b
+    return rendered
 
 
 def _detect_repo_net_versions(root: Path) -> list[int]:
@@ -2181,9 +2203,13 @@ def detect_doc_drift(
             rows.append(f"... +{len(findings) - 25} more findings omitted")
         rendered = cap_utf8_bytes("\n".join(rows), max_bytes=max_bytes)
 
+    docs_raw_bytes = sum(
+        len("\n".join(doc_lines).encode("utf-8", errors="replace")) for doc_lines in docs.values()
+    )
     return {
         "ok": len(findings) == 0,
         "docs_checked": sorted(docs.keys()),
+        "raw_bytes": docs_raw_bytes,
         "checks": {
             "paths_checked": paths_checked,
             "test_claims_checked": test_claims_checked,
