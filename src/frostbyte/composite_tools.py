@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -108,11 +109,263 @@ def _is_outline_only_requests(requests: list[Any]) -> bool:
     if not items:
         return False
     for r in items:
-        if str(r.get("symbol") or "").strip():
+        if str(r.get("symbol") or "").strip() or bool(r.get("bundle", False)):
             return False
         if not (bool(r.get("outline", False)) or bool(r.get("signatures_only", False))):
             return False
     return True
+
+
+_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{1,}\b")
+_IMPORT_LINE_RE = re.compile(
+    r"^\s*(?:from\s+\S+\s+import\b|import\s+\S+|using\s+\S+|#include\s+[<\"][^>\"]+[>\"]|use\s+\S+|const\s+\S+\s*=\s*require\()"
+)
+_BUNDLE_STOP_WORDS = frozenset({
+    "self", "cls", "none", "true", "false", "return", "pass", "break", "continue",
+    "if", "else", "elif", "for", "while", "try", "except", "finally", "with", "as",
+    "def", "class", "async", "await", "yield", "import", "from", "lambda", "raise",
+    "in", "is", "not", "and", "or", "str", "int", "float", "bool", "list", "dict",
+    "set", "tuple", "any", "object", "type", "len", "range", "enumerate", "isinstance",
+    "public", "private", "protected", "internal", "static", "readonly", "void", "var",
+    "const", "let", "function", "export", "default", "new", "this", "super", "null",
+})
+
+
+def _locate_symbol_file(
+    symbol_query: str,
+    root: Path,
+    *,
+    index_dir: Path | None = None,
+) -> tuple[Path | None, list[str]]:
+    """Auto-locate the workspace source file defining ``symbol_query`` (fast byte pre-filter + symbol index)."""
+    query = symbol_query.strip()
+    if not query:
+        return None, []
+    short_name = query.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+    needle = short_name.encode("utf-8", errors="ignore")
+    if not needle:
+        return None, []
+
+    from .refs import _iter_source_files
+
+    exact_hits: list[tuple[int, Path, str]] = []
+    partial_hits: list[tuple[int, Path, str]] = []
+    scanned = 0
+    for fpath in _iter_source_files(root):
+        scanned += 1
+        if scanned > 1500:
+            break
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            continue
+        if needle not in raw:
+            continue
+        try:
+            idx = get_or_build_index(fpath, index_dir=index_dir)
+        except Exception:
+            continue
+        sym, _ = resolve_symbol(idx, query, filename=fpath.name)
+        if sym is None:
+            continue
+        try:
+            rel = fpath.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(fpath)
+        low_rel = rel.lower()
+        is_test = (
+            "/tests/" in f"/{low_rel}"
+            or low_rel.startswith("tests/")
+            or Path(low_rel).name.startswith("test_")
+            or Path(low_rel).name.endswith(("_test.py", "_test.go", "tests.cs", "test.cs"))
+        )
+        priority = 1 if is_test else 0
+        if sym.qualname == query or sym.name == query:
+            exact_hits.append((priority, fpath, rel))
+        else:
+            partial_hits.append((priority, fpath, rel))
+        if len(exact_hits) >= 4 and any(p == 0 for p, _, _ in exact_hits):
+            break
+
+    ranked = sorted(exact_hits, key=lambda x: (x[0], len(x[2]))) or sorted(partial_hits, key=lambda x: (x[0], len(x[2])))
+    if not ranked:
+        return None, []
+    return ranked[0][1], [rel for _, _, rel in ranked[1:5]]
+
+
+def _build_context_bundle(
+    path: Path,
+    *,
+    root: Path,
+    symbol_query: str = "",
+    start_line: int | None = None,
+    end_line: int | None = None,
+    index_dir: Path | None = None,
+    max_bytes: int = 2400,
+) -> str:
+    """Build a compact 1-turn context bundle: imports/local signatures + top callers + related tests."""
+    if max_bytes < 240 or not path.is_file():
+        return ""
+    try:
+        index = get_or_build_index(path, index_dir=index_dir)
+    except Exception:
+        index = None
+
+    target_sym = None
+    if index is not None:
+        if symbol_query:
+            target_sym, _ = resolve_symbol(index, symbol_query, filename=path.name)
+        elif start_line is not None:
+            best_span = 10**9
+            for s in index.symbols:
+                if s.start_line <= start_line <= s.end_line:
+                    span = s.end_line - s.start_line
+                    if span < best_span:
+                        best_span = span
+                        target_sym = s
+
+    try:
+        file_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        file_lines = []
+
+    if target_sym is not None and file_lines:
+        body_lines = file_lines[max(0, target_sym.start_line - 1) : min(len(file_lines), target_sym.end_line)]
+    elif start_line is not None and file_lines:
+        s_i = max(0, start_line - 1)
+        e_i = min(len(file_lines), (end_line or (start_line + 120)))
+        body_lines = file_lines[s_i:e_i]
+    else:
+        body_lines = file_lines[:120]
+
+    body_text = "\n".join(body_lines)
+    used_tokens = {
+        tok
+        for tok in _IDENT_TOKEN_RE.findall(body_text)
+        if tok.lower() not in _BUNDLE_STOP_WORDS and len(tok) >= 2
+    }
+
+    sections: list[str] = ["#### Context Bundle"]
+
+    # 1. Local helper/type signatures defined in the same file and referenced in target
+    if index is not None and used_tokens:
+        local_sigs: list[str] = []
+        for s in index.symbols:
+            if target_sym is not None:
+                if s.qualname == target_sym.qualname:
+                    continue
+                if s.start_line >= target_sym.start_line and s.end_line <= target_sym.end_line:
+                    continue
+            if s.name in used_tokens:
+                sig_preview = s.sig.replace("\n", " ").strip()[:160]
+                local_sigs.append(f"- {s.kind} `{s.qualname}` (L{s.start_line}-{s.end_line}): `{sig_preview}`")
+                if len(local_sigs) >= 8:
+                    break
+        if local_sigs:
+            sections.append("Local referenced symbols:\n" + "\n".join(local_sigs))
+
+    # 2. Relevant top-of-file imports matching tokens in target
+    if file_lines and used_tokens:
+        rel_imports: list[str] = []
+        for ln in file_lines[:120]:
+            stripped = ln.strip()
+            if not _IMPORT_LINE_RE.match(stripped):
+                continue
+            imp_toks = set(_IDENT_TOKEN_RE.findall(stripped))
+            if imp_toks & used_tokens:
+                rel_imports.append(stripped[:160])
+                if len(rel_imports) >= 8:
+                    break
+        if rel_imports:
+            sections.append("Relevant imports:\n" + "\n".join(f"- {imp}" for imp in rel_imports))
+
+    try:
+        rel_path = path.relative_to(root).as_posix()
+    except ValueError:
+        rel_path = path.name
+
+    # 3. Top cross-file callers/references (excluding definition span itself)
+    ref_query = (target_sym.name if target_sym is not None else symbol_query.rsplit(".", 1)[-1]).strip()
+    if ref_query and len(ref_query) >= 2:
+        try:
+            from .refs import find_references
+
+            _, ref_txt, _, _, _ = find_references(
+                ref_query,
+                root,
+                code_only=True,
+                limit=12,
+                max_bytes=1400,
+                index_dir=index_dir,
+            )
+            callers: list[str] = []
+            for raw_ln in ref_txt.splitlines():
+                m = re.match(r"^\s*\[(ref|def)\]\s+([^\s:|]+):(\d+)\|(.*)$", raw_ln)
+                if not m:
+                    continue
+                tag, c_rel, c_ln_s, c_snip = m.group(1), m.group(2).replace("\\", "/"), m.group(3), m.group(4).strip()
+                if tag == "def":
+                    continue
+                try:
+                    c_ln = int(c_ln_s)
+                except ValueError:
+                    continue
+                if target_sym is not None and c_rel.lower() == rel_path.lower():
+                    if target_sym.start_line <= c_ln <= target_sym.end_line:
+                        continue
+                callers.append(f"- {c_rel}:{c_ln}: {c_snip[:110]}")
+                if len(callers) >= 6:
+                    break
+            if callers:
+                sections.append(f"Top callers/refs (`{ref_query}`):\n" + "\n".join(callers))
+        except Exception:
+            pass
+
+    # 4. Related test files
+    try:
+        from .dev_tools import _find_related_tests
+
+        rel_tests = _find_related_tests(root, [rel_path], set())[:4]
+        if rel_tests:
+            sections.append("Related tests: " + ", ".join(rel_tests))
+    except Exception:
+        pass
+
+    if len(sections) <= 1:
+        return ""
+    return cap_utf8_bytes("\n".join(sections), max_bytes=max_bytes)
+
+
+def _check_edited_syntax(path: Path, text: str) -> str | None:
+    """Fast local syntax check for Python (.py) and JSON (.json) files; returns error + snippet or None."""
+    suf = path.suffix.lower()
+    lineno: int | None = None
+    msg = ""
+    if suf == ".py":
+        try:
+            ast.parse(text, filename=str(path))
+            return None
+        except SyntaxError as exc:
+            lineno = exc.lineno or 1
+            msg = f"SyntaxError: {exc.msg}"
+    elif suf == ".json":
+        try:
+            json.loads(text)
+            return None
+        except json.JSONDecodeError as exc:
+            lineno = exc.lineno or 1
+            msg = f"JSONDecodeError: {exc.msg}"
+    else:
+        return None
+
+    lines = text.splitlines()
+    start = max(1, (lineno or 1) - 3)
+    end = min(len(lines), (lineno or 1) + 3)
+    snippet_lines = [f"{path.name}:{lineno}: {msg}"]
+    for i in range(start, end + 1):
+        prefix = ">>>" if i == lineno else "   "
+        snippet_lines.append(f"{prefix} {i}: {lines[i - 1]}")
+    return "\n".join(snippet_lines)
 
 
 def read_slices(
@@ -143,9 +396,10 @@ def read_slices(
             continue
         raw_sid = item.get("source_id")
         raw_path = str(item.get("path") or "").strip()
-        if raw_sid is None and not raw_path:
-            continue
         symbol_query = str(item.get("symbol") or "").strip()
+        want_bundle = bool(item.get("bundle", False))
+        if raw_sid is None and not raw_path and not symbol_query:
+            continue
         want_outline = bool(item.get("outline", False))
         signatures_only = bool(item.get("signatures_only", False))
         try:
@@ -165,6 +419,22 @@ def read_slices(
             end_line = max(start_line, int(item.get("end_line") or (start_line + 120)))
         except (TypeError, ValueError):
             end_line = start_line + 120
+        base_root = (root or Path.cwd()).resolve()
+        alt_matches: list[str] = []
+        if not raw_path and raw_sid is None and symbol_query:
+            located, alt_matches = _locate_symbol_file(symbol_query, base_root, index_dir=index_dir)
+            if located is not None:
+                try:
+                    raw_path = located.relative_to(base_root).as_posix()
+                except ValueError:
+                    raw_path = str(located)
+            else:
+                block = f"### symbol::{symbol_query}\n[error: symbol '{symbol_query}' not found in workspace]\n"
+                b_len = len(block.encode("utf-8", errors="replace"))
+                if used_bytes + b_len <= max_bytes or not parts:
+                    parts.append(block)
+                    used_bytes += b_len
+                continue
         disk_path = _resolve_path(raw_path, root) if raw_path else None
         if raw_sid is not None and (disk_path is None or not disk_path.is_file()):
             try:
@@ -193,6 +463,9 @@ def read_slices(
                     )
         else:
             path = disk_path if disk_path is not None else _resolve_path(raw_path, root)
+            remaining_for_item = max(512, max_bytes - used_bytes)
+            bundle_reserve = min(2400, max(700, int(remaining_for_item * 0.35))) if want_bundle else 0
+            code_budget = max(512, remaining_for_item - bundle_reserve)
             if not path.is_file():
                 block = f"### {raw_path}\n[error: file not found]\n"
             elif symbol_query:
@@ -201,19 +474,20 @@ def read_slices(
                     path,
                     symbol_query,
                     index_dir=index_dir,
-                    max_bytes=max(512, max_bytes - used_bytes - hdr_overhead),
+                    max_bytes=max(512, code_budget - hdr_overhead),
                     signatures_only=signatures_only,
                     hint_style=hint_style,
                     display_path=raw_path,
                 )
-                block = f"### {raw_path}::{symbol_query}\n{sym_out}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
+                alt_note = f"\n[other definitions: {', '.join(alt_matches)}]" if alt_matches else ""
+                block = f"### {raw_path}::{symbol_query}\n{sym_out}{alt_note}\n" if code == 0 else f"### {raw_path}::{symbol_query}\n[error: {sym_out}]\n"
             elif want_outline or signatures_only:
                 label = "signatures" if signatures_only and not want_outline else "outline"
                 hdr_overhead = len(f"### {raw_path} ({label})\n\n".encode("utf-8", errors="replace")) + 16
                 code, out_out, _, _, _ = format_outline(
                     path,
                     index_dir=index_dir,
-                    max_bytes=max(512, max_bytes - used_bytes - hdr_overhead),
+                    max_bytes=max(512, code_budget - hdr_overhead),
                     signatures_only=signatures_only,
                     offset=sym_offset,
                     limit=sym_limit,
@@ -263,6 +537,20 @@ def read_slices(
                             block = f"### {raw_path}:{s}-{e} (of {total})\n{body}\n"
                 except OSError as exc:
                     block = f"### {raw_path}\n[error: {exc}]\n"
+
+            if want_bundle and path.is_file() and not block.startswith("### " + raw_path + "\n[error:"):
+                b_budget = max(320, remaining_for_item - len(block.encode("utf-8", errors="replace")) - 32)
+                bundle_txt = _build_context_bundle(
+                    path,
+                    root=base_root,
+                    symbol_query=symbol_query,
+                    start_line=start_line if not symbol_query else None,
+                    end_line=end_line if not symbol_query else None,
+                    index_dir=index_dir,
+                    max_bytes=min(2800, b_budget),
+                )
+                if bundle_txt:
+                    block = f"{block}\n{bundle_txt}\n"
 
         b_len = len(block.encode("utf-8", errors="replace"))
         if used_bytes + b_len > max_bytes and parts:
@@ -428,8 +716,14 @@ def apply_edits(
     verify: str | None = None,
     verify_timeout: int = 30,
     dry_run: bool = False,
+    check_syntax: bool = True,
+    rollback_on_verify_fail: bool = False,
+    context_lines: int = 8,
+    store: Any = None,
+    session_id: str | None = None,
+    index_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically validate and apply up to 50 edits across files, then optionally verify."""
+    """Atomically validate and apply up to 50 edits across files, check syntax, and optionally run diagnose-grade verify."""
     if not edits:
         return {"applied": 0, "files": [], "error": "No edits provided"}
     if len(edits) > 50:
@@ -493,9 +787,27 @@ def apply_edits(
             "error": "Atomic validation failed (no files modified):\n" + "\n".join(f"- {e}" for e in errors),
         }
 
+    # Atomic local syntax guard for .py / .json (only rejects when the edit introduces a new syntax error)
+    if check_syntax:
+        syntax_errors: list[str] = []
+        for path, new_text in staged.items():
+            if new_text.encode("utf-8") == originals[path]:
+                continue
+            syn_err = _check_edited_syntax(path, new_text)
+            if syn_err is not None:
+                orig_text = originals[path].decode("utf-8", errors="replace")
+                if _check_edited_syntax(path, orig_text) is None:
+                    syntax_errors.append(f"{display_names[path]}:\n{syn_err}")
+        if syntax_errors:
+            return {
+                "applied": 0,
+                "files": [],
+                "error": "Syntax validation failed (no files modified):\n" + "\n\n".join(syntax_errors),
+            }
+
     written: list[str] = []
+    written_paths: list[Path] = []
     if not dry_run:
-        written_paths: list[Path] = []
         try:
             for path, new_text in staged.items():
                 new_bytes = new_text.encode("utf-8")
@@ -527,34 +839,76 @@ def apply_edits(
         written = [display_names[p] for p in staged]
 
     verify_res: dict[str, Any] | None = None
+    rolled_back = False
     if verify and verify.strip() and not dry_run:
-        cwd = str(root.resolve()) if root is not None else str(Path.cwd())
+        base_dir = root.resolve() if root is not None else Path.cwd().resolve()
+        cwd = str(base_dir)
         eff_timeout = max(1, int(verify_timeout or 30))
+        t0 = time.perf_counter()
         try:
             v_code, v_out, v_err, v_timed_out, _ = run_bounded_subprocess(
                 verify,
                 shell=True,
                 timeout_s=float(eff_timeout),
                 cwd=cwd,
-                max_capture_bytes=65_536,
+                max_capture_bytes=131_072,
             )
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             if v_timed_out:
-                verify_res = {"exit_code": -1, "output": f"Verify command timed out after {eff_timeout}s"}
-            else:
-                combined = ((v_out or "") + "\n" + (v_err or "")).strip()
                 verify_res = {
-                    "exit_code": int(v_code),
-                    "output": cap_utf8_bytes(combined, max_bytes=3500),
+                    "exit_code": -1,
+                    "passed": False,
+                    "output": f"Verify command timed out after {eff_timeout}s",
                 }
-        except OSError as exc:
-            verify_res = {"exit_code": -1, "output": f"Verify command failed to launch: {exc}"}
+            else:
+                combined = ((v_out or "") + ("\n" + v_err if v_err else "")).strip()
+                try:
+                    from .dev_tools import format_diagnose_output
 
-    return {
+                    diag_text, passed = format_diagnose_output(
+                        verify,
+                        int(v_code),
+                        combined,
+                        elapsed_ms=elapsed_ms,
+                        base_dir=base_dir,
+                        context_lines=context_lines,
+                        max_bytes=9600,
+                        store=store,
+                        session_id=session_id,
+                        header_prefix="fb_apply_edits verify",
+                        index_dir=index_dir,
+                    )
+                    verify_res = {
+                        "exit_code": int(v_code) if (passed or int(v_code) != 0) else 1,
+                        "passed": passed,
+                        "output": diag_text,
+                    }
+                except Exception:
+                    verify_res = {
+                        "exit_code": int(v_code),
+                        "passed": int(v_code) == 0,
+                        "output": cap_utf8_bytes(combined, max_bytes=3500),
+                    }
+        except OSError as exc:
+            verify_res = {"exit_code": -1, "passed": False, "output": f"Verify command failed to launch: {exc}"}
+
+        if rollback_on_verify_fail and verify_res and not verify_res.get("passed", False):
+            for prev_path in reversed(written_paths):
+                try:
+                    prev_path.write_bytes(originals[prev_path])
+                except OSError:
+                    pass
+            rolled_back = True
+
+    res_dict: dict[str, Any] = {
         "applied": len(edits),
         "files": written,
         "dry_run": dry_run,
         "verify": verify_res,
     }
+    if rolled_back:
+        res_dict["rolled_back"] = True
+    return res_dict
 
 
 _IGNORE_FILENAMES = (".gitignore", ".cbmignore", ".fbignore")

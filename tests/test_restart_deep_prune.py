@@ -1101,6 +1101,185 @@ def test_cache_drop_diff_does_not_blame_upstream_on_stale_lane_flip(
     assert res3.usage_entry.get("wire_identical") is False
 
 
+def test_native_compact_evicts_stale_restart_epoch_preventing_mid_session_cache_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Incident 2026-12-27 regression: a persisted pre-/compact restart prune epoch must be
+    evicted immediately when /compact resets contents, so it cannot lie dormant and detonate
+    mid-session (msg[4]_restart_deep_prune) once post-/compact len(contents) reaches old cutoff.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "0")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_KEEP_TAIL_MSGS", "2")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    hdrs = {"authorization": "Bearer <redacted>"}
+    sys_inst = {"parts": [{"text": "Conversation ID: 8cfd9e19-d7fd-42c4-9841-9ec0666483c3"}]}
+
+    # 1. Pre-/compact session builds and persists a restart prune epoch (cutoff > 0).
+    pre_contents = _build_large_session_contents()
+    pipe_a = MitmPipeline(mitm_dir=mitm_dir)
+    r_pre = asyncio.run(pipe_a.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": pre_contents}}),
+    ))
+    pipe_a.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=20000, cached_tokens=18000),
+        metadata=r_pre.metadata,
+    )
+
+    # Restart proxy -> creates persisted restart prune epoch for this conversation.
+    pipe_b = MitmPipeline(mitm_dir=mitm_dir)
+    r_restart = asyncio.run(pipe_b.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": pre_contents}}),
+    ))
+    pipe_b.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=10000, cached_tokens=0),
+        metadata=r_restart.metadata,
+    )
+    assert pipe_b.stats["restart_deep_prunes"] == 1
+    assert len(pipe_b._prune_epochs) == 1
+    sk = next(iter(pipe_b._prune_epochs.keys()))
+    old_cutoff = int(pipe_b._prune_epochs[sk]["cutoff"])
+    assert old_cutoff >= 4
+    assert pipe_b._prune_epochs[sk].get("origin_hash")
+    pipe_b._externalize_preserved_raw_indices[sk] = {91}
+
+    # 2. User runs /compact: contents resets to a short history starting with <CONTEXT_SUMMARY>.
+    post_contents: list[dict[str, object]] = [
+        {"role": "user", "parts": [{"text": "<CONTEXT_SUMMARY>\nSummary of prior session.\n</CONTEXT_SUMMARY>\nContinue."}]},
+        {"role": "model", "parts": [{"text": "Ready to continue."}]},
+    ]
+    r_cp1 = asyncio.run(pipe_b.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": post_contents}}),
+    ))
+    pipe_b.process_response(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        status_code=200,
+        headers={"content-type": "application/json"},
+        raw_content=_make_usage_bytes(prompt_tokens=3000, cached_tokens=0),
+        metadata=r_cp1.metadata,
+    )
+    # Stale epoch and stale externalize pins MUST be evicted immediately!
+    assert sk not in pipe_b._prune_epochs
+    assert sk not in pipe_b._externalize_preserved_raw_indices
+
+    # 3. Grow post-/compact conversation past old_cutoff with large tool/model messages.
+    #    The stale pre-/compact epoch must NOT detonate and mutate msg[4] or trigger restart prune!
+    large_model_txt = "Detailed analysis " + ("alpha " * 900)
+    large_tool_txt = "Tool output " + ("beta " * 1500)
+    while len(post_contents) < old_cutoff + 4:
+        post_contents.append({"role": "user", "parts": [{"text": "Run next step"}]})
+        post_contents.append({"role": "model", "parts": [{"text": large_model_txt}]})
+        post_contents.append({
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "read_file", "response": {"output": large_tool_txt}}}],
+        })
+    r_grow = asyncio.run(pipe_b.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": post_contents}}),
+    ))
+    req_meta_grow = r_grow.metadata.get("frostbyte_req") or {}
+    assert not req_meta_grow.get("restart_prune_stub_indices")
+    assert not req_meta_grow.get("restart_prune_model_summary_indices")
+    if r_grow.rewritten_text:
+        sent_contents = json.loads(r_grow.rewritten_text)["request"]["contents"]
+        assert "summarized from turn" not in json.dumps(sent_contents)
+    dbg = (mitm_dir / "debug.jsonl").read_text(encoding="utf-8", errors="replace")
+    assert "PRUNE-EPOCH-INVALIDATED" in dbg
+
+
+def test_legacy_prune_epoch_without_origin_hash_backfills_and_evicts_on_origin_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy prune_epochs.json records lacking origin_hash must backfill origin_hash when
+    actively matched (no surprise drop), then evict cleanly if origin_hash later changes
+    even when len(contents) >= cutoff.
+    """
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE", "1")
+    monkeypatch.setenv("FROSTBYTE_RESTART_DEEP_PRUNE_MIN_IDLE_SEC", "9999")
+    monkeypatch.setenv("FROSTBYTE_COMPACTION_ON_EXPIRY", "0")
+    monkeypatch.setenv("FROSTBYTE_HARD_SIZE_COMPACT_TOKENS", "0")
+    mitm_dir = tmp_path / "mitm"
+    mitm_dir.mkdir()
+
+    hdrs = {"authorization": "Bearer <redacted>"}
+    sys_inst = {"parts": [{"text": "Conversation ID: 11111111-2222-3333-4444-555555555555"}]}
+    contents_a = _build_large_session_contents()
+
+    pipe = MitmPipeline(mitm_dir=mitm_dir)
+    # Prime once to discover exact session_key, then inject a legacy epoch without origin_hash.
+    r0 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": contents_a}}),
+    ))
+    sk = next(iter(pipe._restart_compact_checked))
+    pipe._prune_epochs[sk] = {
+        "mode": "restart",
+        "cutoff": 4,
+        "preserved_idx": None,
+        "stub_indices": [1, 3],
+        "model_summary_indices": [],
+        "externalize_raw_indices": [],
+        "memory_digest": "",
+        "memory_rev": 0,
+        "memory_block": "",
+        "updated_at": time.time(),
+    }
+
+    # Matching lineage -> stays active and backfills origin_hash
+    r1 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": contents_a}}),
+    ))
+    assert sk in pipe._prune_epochs
+    assert pipe._prune_epochs[sk].get("origin_hash")
+    req_meta_1 = r1.metadata.get("frostbyte_req") or {}
+    assert req_meta_1.get("restart_prune_stub_indices")
+
+    # Same length (>= cutoff), different contents[0] (lineage changed / compacted) -> evicted!
+    import copy
+
+    contents_b = copy.deepcopy(contents_a)
+    contents_b[0] = {"role": "user", "parts": [{"text": "<CONTEXT_SUMMARY>\nBrand new compacted lineage.\n</CONTEXT_SUMMARY>"}]}
+    r2 = asyncio.run(pipe.process_request(
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:streamGenerateContent?alt=sse",
+        headers=hdrs,
+        raw_text=json.dumps({"model": "gemini-4-neon-high", "project": "p1", "request": {"systemInstruction": sys_inst, "contents": contents_b}}),
+    ))
+    assert sk not in pipe._prune_epochs
+    req_meta_2 = r2.metadata.get("frostbyte_req") or {}
+    assert not req_meta_2.get("restart_prune_stub_indices")
+
+
+
 
 
 

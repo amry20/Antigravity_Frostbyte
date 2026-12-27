@@ -114,7 +114,7 @@ _TOOLS = [
     },
     {
         "name": "fb_read_slices",
-        "description": "Read multiple line ranges, symbols, file outlines, or ContextStore source_id slices in one call (default 24 KB, max 32 KB cap).",
+        "description": "Read multiple line ranges, symbols (with optional auto-locate & 1-turn context bundle), file outlines, or ContextStore source_id slices in one call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -123,11 +123,12 @@ _TOOLS = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string"},
+                            "path": {"type": "string", "description": "File path (optional when symbol or source_id is set)"},
                             "source_id": {"type": "integer", "description": "Optional ContextStore source_id instead of path"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
-                            "symbol": {"type": "string", "description": "Optional symbol name/qualname instead of line range"},
+                            "symbol": {"type": "string", "description": "Optional symbol name/qualname (auto-locates file if path omitted)"},
+                            "bundle": {"type": "boolean", "description": "Set true for 1-turn context bundle: code + local helper/type signatures + top callers + related tests"},
                             "outline": {"type": "boolean", "description": "Set true to return file symbol outline"},
                             "signatures_only": {"type": "boolean"},
                             "offset": {"type": "integer", "description": "Optional 0-based symbol offset for outline/signatures pagination"},
@@ -142,7 +143,7 @@ _TOOLS = [
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate and apply up to 50 literal or symbol-level edits across files, with optional verify.",
+        "description": "Atomically validate (including .py/.json syntax guard) and apply up to 50 literal or symbol-level edits across files, with optional diagnose-grade verify (auto-condensed errors + ±N failing code slices) in 1 turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,7 +161,11 @@ _TOOLS = [
                         "required": ["path", "replacement"],
                     },
                 },
-                "verify": {"type": "string", "description": "Optional shell command to run after all edits succeed"},
+                "verify": {"type": "string", "description": "Optional build/test/lint command to run immediately after edits succeed (auto-slices failing lines on error)"},
+                "verify_timeout_ms": {"type": "integer", "description": "Optional verify timeout in ms (default 60000, max 300000)"},
+                "context_lines": {"type": "integer", "description": "Optional ±N lines around failing error locations when verify fails (default 8)"},
+                "check_syntax": {"type": "boolean", "description": "Validate .py/.json syntax before writing (default true)"},
+                "rollback_on_verify_fail": {"type": "boolean", "description": "Atomically restore edited files if verify fails (default false)"},
                 "dry_run": {"type": "boolean"},
             },
             "required": ["edits"],
@@ -364,9 +369,10 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 )
             has_path = isinstance(item.get("path"), str) and bool(item["path"].strip())
             has_sid = item.get("source_id") is not None
-            if not has_path and not has_sid:
+            has_symbol = isinstance(item.get("symbol"), str) and bool(item["symbol"].strip())
+            if not has_path and not has_sid and not has_symbol:
                 raise ValueError(
-                    f"requests[{idx}] for {tool_name} must include 'path' or 'source_id'. {item_hint}"
+                    f"requests[{idx}] for {tool_name} must include 'path', 'source_id', or 'symbol'. {item_hint}"
                 )
     elif tool_name == "fb_apply_edits":
         item_props = ((props.get("edits") or {}).get("items") or {}).get("properties") or {}
@@ -635,10 +641,20 @@ def handle_mcp_request(
                 raw_edits = args.get("edits")
                 if raw_edits is not None and not isinstance(raw_edits, list):
                     raise ValueError("edits must be a list")
+                verify_cmd = args.get("verify")
+                has_verify = isinstance(verify_cmd, str) and bool(verify_cmd.strip())
+                verify_timeout_ms = _opt_int(args, "verify_timeout_ms", 60_000, minimum=1000, maximum=300_000)
+                ctx_lines = _opt_int(args, "context_lines", 8, minimum=1, maximum=20)
                 res = apply_edits(
                     list(raw_edits or []),
-                    verify=args.get("verify"),
+                    verify=verify_cmd,
+                    verify_timeout=max(1, int(round(verify_timeout_ms / 1000.0))),
                     dry_run=bool(args.get("dry_run", False)),
+                    check_syntax=bool(args.get("check_syntax", True)),
+                    rollback_on_verify_fail=bool(args.get("rollback_on_verify_fail", False)),
+                    context_lines=ctx_lines,
+                    store=_get_store() if has_verify else None,
+                    index_dir=cfg.symbol_index_dir,
                 )
                 if res.get("error"):
                     result = {**_tool_text(str(res["error"])), "isError": True}
@@ -646,12 +662,13 @@ def handle_mcp_request(
                     lines = [
                         f"Applied {res['applied']} edit(s) across {len(res['files'])} file(s)"
                         + (" [dry-run]" if res.get("dry_run") else "")
+                        + (" [rolled back on verify fail]" if res.get("rolled_back") else "")
                         + f": {', '.join(res['files'])}"
                     ]
                     if res.get("verify"):
                         v = res["verify"]
                         lines.append(f"verify exit={v['exit_code']}\n{v['output']}")
-                    result = _tool_text("\n".join(lines))
+                    result = _tool_text("\n".join(lines), max_bytes=12000 if has_verify else 8800)
             elif name == "fb_batch_search":
                 raw_qs = args.get("queries")
                 if raw_qs is not None and not isinstance(raw_qs, list):
@@ -806,7 +823,7 @@ def serve_stdio(cfg: Config) -> int:
             if shared_store is None and isinstance(req, dict) and req.get("method") == "tools/call":
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
                 tool_name = str(params.get("name") or "")
-                if tool_name in {"fb_execute", "fb_batch", "fb_index", "fb_search", "fb_stats", "fb_fetch", "fb_read_slices", "fb_diagnose"}:
+                if tool_name in {"fb_execute", "fb_batch", "fb_index", "fb_search", "fb_stats", "fb_fetch", "fb_read_slices", "fb_diagnose", "fb_apply_edits"}:
                     try:
                         shared_store = ContextStore(cfg.context_db_path)
                     except Exception:

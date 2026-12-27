@@ -943,6 +943,7 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
         sym = str(item.get("symbol") or "").strip()
         want_outline = bool(item.get("outline", False))
         sigs_only = bool(item.get("signatures_only", False))
+        want_bundle = bool(item.get("bundle", False))
         sym_off = item.get("offset")
         sym_lim = item.get("limit")
         mode_parts: list[str] = []
@@ -952,6 +953,8 @@ def _extract_single_slice_request(args: dict[str, Any]) -> tuple[str, str]:
             mode_parts.append("outline=1")
         if sigs_only:
             mode_parts.append("sigs=1")
+        if want_bundle:
+            mode_parts.append("bundle=1")
         if isinstance(sym_off, int) and not isinstance(sym_off, bool) and sym_off > 0:
             mode_parts.append(f"off={sym_off}")
         if isinstance(sym_lim, int) and not isinstance(sym_lim, bool) and sym_lim > 0:

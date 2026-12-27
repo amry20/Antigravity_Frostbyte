@@ -3193,8 +3193,9 @@ def _build_session_tool_reminder(cfg: Config) -> str:
         f"Audit/Review: {discover}; "
         "large files (>200L): fb_read_slices(outline/signatures_only) or frostbyte read --outline; "
         "search: fb_batch_search(context_lines=3). "
-        "Trace/Edit: fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
-        "multi-file: fb_apply_edits / frostbyte edit. "
+        "Trace/Edit: fb_read_slices(symbol, bundle=true) for 1-turn body+sigs+callers+tests; "
+        "fb_refs/fb_impact before/after edits; single small file: bounded read and targeted edit; "
+        "multi-file/1-turn verify: fb_apply_edits(verify=...) / frostbyte edit. "
         "Build/Test/Lint: fb_diagnose default (one-shot). "
         "Advisories: frostbyte advisory --sid <sid>."
     )
@@ -4230,15 +4231,35 @@ def handle_pre_invocation(
                     )
                 return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts_msg)}}]}
             helper_note_tools = str(decision.get("helper_note") or "").strip()
-            if helper_note_tools:
+            prefetch_txt = ""
+            if (
+                not is_resumed_step
+                and not has_post_user_activity
+                and smart_router.zero_turn_prefetch_enabled()
+                and policy in ("smart", "aggressive")
+            ):
+                prefetch_txt = smart_router.pack_zero_turn_prefetch(
+                    prompt,
+                    hints=decision.get("target_hints"),
+                    cwd=ws_cwd,
+                    max_total_bytes=3400,
+                )
+            if helper_note_tools or prefetch_txt:
+                sections_t: list[str] = []
+                if helper_note_tools:
+                    sections_t.append(
+                        f"[FrostByte Helper Mediator | fb_sid={rid}] "
+                        f"Helper (`gemini-3.5-flash-lite`): {helper_note_tools}"
+                    )
+                if prefetch_txt:
+                    sections_t.append(
+                        f"[FrostByte Zero-Turn Prefetch | fb_sid={rid}]\n{prefetch_txt}"
+                    )
                 return {
                     "injectSteps": [
                         {
                             "systemMessage": {
-                                "systemMessage": (
-                                    f"[FrostByte Helper Mediator | fb_sid={rid}] "
-                                    f"Helper (`gemini-3.5-flash-lite`): {helper_note_tools}"
-                                )
+                                "systemMessage": "\n\n".join(sections_t)
                             }
                         }
                     ]

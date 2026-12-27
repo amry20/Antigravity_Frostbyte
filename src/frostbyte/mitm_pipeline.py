@@ -610,6 +610,37 @@ class MitmPipeline:
         except Exception:
             pass
 
+    @staticmethod
+    def _contents_origin_hash(contents: list[Any]) -> str:
+        """Deterministic lineage hash of contents[0] (ignoring injected FrostByte Epoch Memory blocks)."""
+        if not contents or not isinstance(contents[0], dict):
+            return ""
+        msg0 = contents[0]
+        role = str(msg0.get("role") or "")
+        parts = msg0.get("parts")
+        chunks: list[str] = [f"role:{role}"]
+        if isinstance(parts, list):
+            for p in parts:
+                if not isinstance(p, dict) or p.get("thought") is True:
+                    continue
+                txt = p.get("text")
+                if isinstance(txt, str) and txt:
+                    # Strip any FrostByte Epoch Memory footer so hash is stable before/after injection
+                    marker_pos = txt.find("[FROSTBYTE_EPOCH_MEMORY")
+                    if marker_pos >= 0:
+                        txt = txt[:marker_pos]
+                    chunks.append("t:" + txt.rstrip())
+                fc = p.get("functionCall")
+                if isinstance(fc, dict) and fc.get("name"):
+                    chunks.append("fc:" + str(fc.get("name")))
+                fr = p.get("functionResponse")
+                if isinstance(fr, dict) and fr.get("name"):
+                    chunks.append("fr:" + str(fr.get("name")))
+        if len(chunks) <= 1:
+            return ""
+        joined = "\n".join(chunks)
+        return hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:24]
+
     def _apply_native_compact_epoch_memory(
         self,
         contents: list[Any],
@@ -800,6 +831,7 @@ class MitmPipeline:
                         "memory_digest": str(v.get("memory_digest") or ""),
                         "memory_rev": int(v.get("memory_rev") or 0),
                         "memory_block": str(v.get("memory_block") or ""),
+                        "origin_hash": str(v.get("origin_hash") or ""),
                         "saved_chars": max(0, int(v.get("saved_chars") or 0)),
                         "updated_at": ts or now,
                     },
@@ -3177,6 +3209,7 @@ class MitmPipeline:
                 self._restart_compact_checked.add(session_key)
             if codex_meta is None and self.frostshield_enabled and self.frostshield_ground_truth and contents:
                 self.session_truth.observe_request(truth_key, contents)
+            _contents_origin_hash = self._contents_origin_hash(contents) if contents else ""
             if codex_meta is None and self.frostshield_enabled and contents:
                 if self._apply_native_compact_epoch_memory(
                     contents,
@@ -3211,6 +3244,39 @@ class MitmPipeline:
                 "preserved_last_test_idx": None,
             }
             prune_epoch = self._prune_epochs.get(session_key) if session_key is not None else None
+            if (
+                prune_epoch is not None
+                and session_key is not None
+                and codex_meta is None
+                and not is_helper
+                and not is_checkpoint
+                and not is_prewarm_req
+                and contents
+            ):
+                _ep_mode = str(prune_epoch.get("mode") or "")
+                _ep_cutoff = int(prune_epoch.get("cutoff", 0) or 0)
+                _ep_origin = str(prune_epoch.get("origin_hash") or "")
+                _stale_reason = ""
+                if _ep_origin and _contents_origin_hash and _ep_origin != _contents_origin_hash:
+                    _stale_reason = "origin_changed"
+                elif _ep_mode in ("restart", "expiry") and _ep_cutoff > 0 and len(contents) < _ep_cutoff:
+                    _stale_reason = "history_shrunk_below_cutoff"
+                if _stale_reason:
+                    self._prune_epochs.pop(session_key, None)
+                    self._externalize_preserved_raw_indices.pop(session_key, None)
+                    self._externalize_preserved_raw_parts.pop(session_key, None)
+                    self._save_prune_epochs()
+                    prune_epoch = None
+                    self._debug_req(
+                        method,
+                        host,
+                        path,
+                        f"PRUNE-EPOCH-INVALIDATED reason={_stale_reason} mode={_ep_mode} "
+                        f"cutoff={_ep_cutoff} len={len(contents)}",
+                    )
+                elif not _ep_origin and _contents_origin_hash:
+                    prune_epoch["origin_hash"] = _contents_origin_hash
+                    self._save_prune_epochs()
             has_persisted_restart_epoch = (
                 prune_epoch is not None
                 and prune_epoch.get("mode") == "restart"
@@ -3436,6 +3502,7 @@ class MitmPipeline:
                             "memory_digest": _mem_info.get("memory_digest", ""),
                             "memory_rev": int(_mem_info.get("memory_rev") or 0),
                             "memory_block": _mem_info.get("memory_block", ""),
+                            "origin_hash": _contents_origin_hash,
                             "updated_at": time.time(),
                         }
                         self._save_prune_epochs()
@@ -3546,6 +3613,7 @@ class MitmPipeline:
                             "stub_indices": list(expiry_res.get("stub_indices") or []),
                             "model_summary_indices": [],
                             "externalize_raw_indices": _ext_existing,
+                            "origin_hash": _contents_origin_hash,
                             "saved_chars": int(expiry_res["saved_chars"]),
                             "updated_at": time.time(),
                         }
@@ -3620,6 +3688,7 @@ class MitmPipeline:
                                 "model_summary_indices": [],
                                 "externalize_raw_indices": sorted(_ext_set),
                                 "externalize_raw_parts": _ser_parts,
+                                "origin_hash": _contents_origin_hash,
                                 "updated_at": time.time(),
                             }
                         else:

@@ -1919,6 +1919,293 @@ def _filter_generic_target_hints(hints: list[str] | None, prompt: str) -> list[s
     return filtered
 
 
+_PREFETCH_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_./\\-]+\.(?:py|cs|ts|tsx|js|jsx|mjs|cjs|rs|go|c|cc|cpp|h|hpp|ps1|json|toml|ya?ml))(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+_PREFETCH_BACKTICK_SYM_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2})`")
+_PREFETCH_SNAKE_OR_QUAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]+|[a-z_][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_.-])"
+)
+_PREFETCH_STOP_SYMS = frozenset({
+    "true", "false", "none", "null", "pytest", "python", "dotnet", "cargo", "npm", "node",
+    "git", "bash", "powershell", "json", "yaml", "toml", "utf", "http", "https", "localhost",
+    "error", "warning", "stdout", "stderr", "stdin", "args", "kwargs", "self", "cls",
+})
+
+
+def zero_turn_prefetch_enabled() -> bool:
+    """Return True when zero-turn prompt prefetch is enabled (default ON in live runs)."""
+    raw = (os.environ.get("FROSTBYTE_ZERO_TURN_PREFETCH") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _resolve_prefetch_files(prompt: str, hints: list[str] | None, root: Path) -> list[Path]:
+    """Resolve concrete workspace files explicitly named in prompt or non-generic hints."""
+    candidates: list[str] = []
+    for m in _PREFETCH_FILE_RE.finditer(prompt or ""):
+        cand = m.group(1).strip().strip("`'\".,;:()")
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    for h in _filter_generic_target_hints(hints, prompt):
+        norm = str(h or "").strip().replace("\\", "/")
+        if norm and "." in Path(norm).name and norm not in candidates:
+            candidates.append(norm)
+
+    resolved: list[Path] = []
+    seen: set[str] = set()
+    unresolved_basenames: list[str] = []
+
+    for cand in candidates:
+        norm = cand.replace("\\", "/").lstrip("./")
+        if not norm or has_sensitive_file_hint(norm):
+            continue
+        p = (root / norm).resolve()
+        try:
+            p.relative_to(root)
+        except ValueError:
+            continue
+        if p.is_file():
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                resolved.append(p)
+                if len(resolved) >= 2:
+                    return resolved
+        elif "/" not in norm:
+            unresolved_basenames.append(norm.lower())
+
+    if unresolved_basenames and len(resolved) < 2:
+        try:
+            from .refs import _iter_source_files
+
+            by_base: dict[str, list[Path]] = {}
+            want = set(unresolved_basenames)
+            for idx_i, fpath in enumerate(_iter_source_files(root)):
+                if idx_i >= 1500:
+                    break
+                bn = fpath.name.lower()
+                if bn in want:
+                    by_base.setdefault(bn, []).append(fpath)
+            for bn in unresolved_basenames:
+                matches = by_base.get(bn) or []
+                if not matches:
+                    continue
+                # Prefer non-test source files unless prompt mentions test_
+                matches.sort(
+                    key=lambda p: (
+                        1 if ("tests/" in p.relative_to(root).as_posix().lower() and not bn.startswith("test_")) else 0,
+                        len(p.relative_to(root).as_posix()),
+                    )
+                )
+                pick = matches[0]
+                key = str(pick).lower()
+                if key not in seen and not has_sensitive_file_hint(pick.relative_to(root).as_posix()):
+                    seen.add(key)
+                    resolved.append(pick)
+                    if len(resolved) >= 2:
+                        break
+        except Exception:
+            pass
+    return resolved
+
+
+def _extract_prefetch_symbols(prompt: str, file_names: set[str]) -> list[str]:
+    """Extract explicit symbol names mentioned in prompt (backticked or qualified/snake_case)."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for pat in (_PREFETCH_BACKTICK_SYM_RE, _PREFETCH_SNAKE_OR_QUAL_RE):
+        for m in pat.finditer(prompt or ""):
+            tok = m.group(1).strip()
+            low = tok.lower()
+            if len(tok) < 3 or low in _PREFETCH_STOP_SYMS or low in file_names:
+                continue
+            # Skip file-like dotted tokens such as router.py / config.json
+            if "." in tok and tok.rsplit(".", 1)[-1].lower() in {
+                "py", "cs", "ts", "tsx", "js", "jsx", "rs", "go", "c", "h", "cpp", "hpp",
+                "md", "json", "jsonc", "toml", "yaml", "yml", "txt", "bat", "sh", "ps1", "csproj",
+            }:
+                continue
+            if low not in seen:
+                seen.add(low)
+                found.append(tok)
+                if len(found) >= 4:
+                    return found
+    return found
+
+
+def pack_zero_turn_prefetch(
+    prompt: str,
+    *,
+    hints: list[str] | None = None,
+    cwd: Path | None = None,
+    max_total_bytes: int = 3600,
+    index_dir: Path | None = None,
+    require_symbol: bool = False,
+) -> str:
+    """Deterministically prefetch exact symbol/file context for concrete targets named in prompt (0 LLM tokens).
+
+    Returns an empty string when the prompt does not name concrete workspace files or symbols,
+    keeping vague/conversational turns completely noise-free.
+    """
+    text = str(prompt or "").strip()
+    if not text or max_total_bytes < 400:
+        return ""
+    root = (cwd or Path.cwd()).resolve()
+    if not root.is_dir():
+        return ""
+
+    from .composite_tools import _locate_symbol_file, cap_utf8_bytes
+    from .dev_tools import _find_related_tests
+    from .symbol_reader import extract_symbol, format_outline
+
+    files = _resolve_prefetch_files(text, hints, root)
+    file_names = {p.name.lower() for p in files} | {p.stem.lower() for p in files}
+    symbols = _extract_prefetch_symbols(text, file_names)
+
+    if not files and not symbols:
+        return ""
+    if require_symbol and not symbols:
+        return ""
+
+    blocks: list[str] = []
+    included_rels: list[str] = []
+    used = 0
+    matched_syms: set[str] = set()
+
+    # 1. Try matching named symbols inside explicitly resolved files first
+    for fpath in files:
+        try:
+            rel = fpath.relative_to(root).as_posix()
+        except ValueError:
+            rel = fpath.name
+        if has_sensitive_file_hint(rel):
+            continue
+        file_had_sym = False
+        for sym in symbols:
+            if sym in matched_syms:
+                continue
+            rem = max_total_bytes - used - 260
+            if rem < 320:
+                break
+            code, sym_out, _, _, _ = extract_symbol(
+                fpath,
+                sym,
+                index_dir=index_dir,
+                max_bytes=min(1800, rem),
+                hint_style="mcp",
+                display_path=rel,
+            )
+            if code == 0 and sym_out:
+                scrubbed, _ = scrub_secrets(sym_out)
+                is_partial = ("… truncated" in scrubbed) or ("[PARTIAL" in scrubbed)
+                tag = "PARTIAL — read remaining lines before editing" if is_partial else "EXACT — ready to edit without re-reading"
+                blk = f"### {rel}::{sym} [{tag}]\n{scrubbed}"
+                b_len = len(blk.encode("utf-8", errors="replace"))
+                if used + b_len <= max_total_bytes - 160 or not blocks:
+                    blocks.append(blk)
+                    used += b_len
+                    matched_syms.add(sym)
+                    file_had_sym = True
+                    if rel not in included_rels:
+                        included_rels.append(rel)
+                    if len(blocks) >= 2:
+                        break
+        if len(blocks) >= 2:
+            break
+        # No symbol matched in this explicitly named file -> small exact file or compact outline
+        if not file_had_sym and not require_symbol:
+            rem = max_total_bytes - used - 220
+            if rem < 320:
+                continue
+            try:
+                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            file_lines = raw_text.splitlines()
+            if 0 < len(file_lines) <= 70 and len(raw_text.encode("utf-8", errors="replace")) <= min(2000, rem):
+                scrubbed, _ = scrub_secrets(
+                    "\n".join(f"{i}: {ln}" for i, ln in enumerate(file_lines, start=1))
+                )
+                blk = f"### {rel}:1-{len(file_lines)} [EXACT — ready to edit without re-reading]\n{scrubbed}"
+            else:
+                code, out_txt, _, _, _ = format_outline(
+                    fpath,
+                    index_dir=index_dir,
+                    max_bytes=min(1400, rem),
+                    hint_style="mcp",
+                    display_path=rel,
+                )
+                if code != 0 or not out_txt:
+                    continue
+                scrubbed, _ = scrub_secrets(out_txt)
+                blk = f"### {rel} (outline — use fb_read_slices(symbol=..., bundle=true) for full body)\n{scrubbed}"
+            b_len = len(blk.encode("utf-8", errors="replace"))
+            if used + b_len <= max_total_bytes - 160 or not blocks:
+                blocks.append(blk)
+                used += b_len
+                if rel not in included_rels:
+                    included_rels.append(rel)
+
+    # 2. If no file was named (or symbols still unmatched), auto-locate symbol across repo
+    if len(blocks) < 2 and symbols:
+        for sym in symbols:
+            if sym in matched_syms or len(blocks) >= 2:
+                continue
+            rem = max_total_bytes - used - 260
+            if rem < 320:
+                break
+            located, _ = _locate_symbol_file(sym, root, index_dir=index_dir)
+            if located is None:
+                continue
+            try:
+                rel = located.relative_to(root).as_posix()
+            except ValueError:
+                rel = located.name
+            if has_sensitive_file_hint(rel):
+                continue
+            code, sym_out, _, _, _ = extract_symbol(
+                located,
+                sym,
+                index_dir=index_dir,
+                max_bytes=min(1800, rem),
+                hint_style="mcp",
+                display_path=rel,
+            )
+            if code == 0 and sym_out:
+                scrubbed, _ = scrub_secrets(sym_out)
+                is_partial = ("… truncated" in scrubbed) or ("[PARTIAL" in scrubbed)
+                tag = "PARTIAL — read remaining lines before editing" if is_partial else "EXACT — ready to edit without re-reading"
+                blk = f"### {rel}::{sym} [{tag}]\n{scrubbed}"
+                b_len = len(blk.encode("utf-8", errors="replace"))
+                if used + b_len <= max_total_bytes - 160 or not blocks:
+                    blocks.append(blk)
+                    used += b_len
+                    matched_syms.add(sym)
+                    if rel not in included_rels:
+                        included_rels.append(rel)
+
+    if not blocks:
+        return ""
+
+    # 3. Append related test files so the AI knows the exact verify target on Turn 1
+    footer = ""
+    if included_rels:
+        try:
+            rel_tests = _find_related_tests(root, included_rels, set())[:4]
+            if rel_tests:
+                footer = "\nRelated tests (verify target): " + ", ".join(rel_tests)
+        except Exception:
+            pass
+
+    body = "\n\n".join(blocks) + footer
+    return cap_utf8_bytes(body, max_bytes=max_total_bytes)
+
+
 def pack_tools_gather_brief(
     prompt: str,
     *,
@@ -1926,7 +2213,7 @@ def pack_tools_gather_brief(
     cwd: Path | None = None,
     max_total_bytes: int = 3200,
 ) -> str:
-    """Gather concise Helper orientation (workspace state + targeted file/diff slices) for tools turns."""
+    """Gather concise Helper orientation (workspace state + exact zero-turn symbol/file prefetch) for tools turns."""
     root = (cwd or Path.cwd()).resolve()
     if not is_workspace_diff_relevant(prompt, None, cwd=root):
         return ""
@@ -1937,22 +2224,31 @@ def pack_tools_gather_brief(
         mods = ", ".join((telem.get("git_modified_files") or [])[:5]) or "clean"
         lines.append(f"Workspace={telem['workspace_repo']} | Entries=[{entries}] | Modified=[{mods}]")
     hints = list(decision.get("target_hints") or [])
-    if hints:
-        filtered_hints = _filter_generic_target_hints(hints, prompt)
-        if filtered_hints:
-            ctx_txt, included, _ = pack_local_context(
-                prompt,
-                filtered_hints,
-                cwd=root,
-                max_files=2,
-                max_file_bytes=1200,
-                max_total_bytes=max(800, max_total_bytes - 400),
+    filtered_hints = _filter_generic_target_hints(hints, prompt) if hints else []
+    prefetch_budget = max(800, max_total_bytes - 400)
+    prefetched = pack_zero_turn_prefetch(
+        prompt,
+        hints=filtered_hints,
+        cwd=root,
+        max_total_bytes=prefetch_budget,
+        require_symbol=True,
+    )
+    if prefetched:
+        lines.append("Zero-Turn Prefetch (local deterministic):\n" + prefetched)
+    elif filtered_hints:
+        ctx_txt, included, _ = pack_local_context(
+            prompt,
+            filtered_hints,
+            cwd=root,
+            max_files=2,
+            max_file_bytes=1200,
+            max_total_bytes=prefetch_budget,
+        )
+        if ctx_txt:
+            lines.append(
+                f"Helper pre-packed orientation snippet (PARTIAL ~40L — read full target section before auditing/editing) "
+                f"({', '.join(included)}):\n{ctx_txt}"
             )
-            if ctx_txt:
-                lines.append(
-                    f"Helper pre-packed orientation snippet (PARTIAL ~40L — read full target section before auditing/editing) "
-                    f"({', '.join(included)}):\n{ctx_txt}"
-                )
     return "\n".join(lines)[:max_total_bytes]
 
 

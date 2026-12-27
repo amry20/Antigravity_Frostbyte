@@ -42,11 +42,25 @@ _LOC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bin\s+([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+\.(?:cs|fs|vb)):line\s+(\d+)\b", re.IGNORECASE),
     # Python traceback: File "path/to/file.py", line 123, in func
     re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+(\d+)(?:,\s*(.*))?$'),
+    # Node / Jest / Vitest / V8 / TypeScript stack trace: at fn (src/app.ts:42:15) or at file:///.../app.js:42:15
+    re.compile(
+        r"\bat\s+(?:[^\r\n()]+?\s+)?\(?((?:file:///)?[A-Za-z]:[^:\r\n)]+|(?:file:///)?[^\s:()\r\n]+?\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)):(\d+)(?::\d+)?\)?"
+    ),
+    # TypeScript tsc pretty mode: src/app.ts:42:15 - error TS2345: ...
+    re.compile(
+        r"^\s*([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.(?:ts|tsx|js|jsx|mts|cts)):(\d+)(?::\d+)?\s+-\s+((?:fatal\s+)?error\b.*)$",
+        re.IGNORECASE,
+    ),
+    # Rust rustc arrow:   --> src/main.rs:42:13
+    re.compile(r"^\s*-->\s+([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.rs):(\d+)(?::\d+)?\s*(.*)$"),
+    # Rust panic: thread 'tests::foo' panicked at src/lib.rs:42:9:  or  panicked at 'msg', src/lib.rs:42:9
+    re.compile(r"\bpanicked\s+at\s+(?:[^:\r\n]+,\s*)?([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.rs):(\d+)(?::\d+)?(?::\s*(.*))?$"),
     # gcc/clang/ruff/mypy/pytest/go/rust: path/file.ext:123:45: error: ...  or  tests/x.py:42: AssertionError
     re.compile(
-        r"^\s*([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.(?:py|cs|c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|rs|go|java)):(\d+)(?::\d+)?\s*:\s*(.*)$"
+        r"^\s*([A-Za-z]:[^:\r\n]+|[^\s:\r\n]+?\.(?:py|cs|c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|mjs|cjs|mts|cts|rs|go|java)):(\d+)(?::\d+)?\s*:\s*(.*)$"
     ),
 )
+_SEARCH_LOC_PATTERNS: frozenset[int] = frozenset({1, 3, 6})
 _MSBUILD_PROJ_TRAILER_RE = re.compile(
     r"\[([^\[\]]+\.(?:csproj|vbproj|fsproj|vcxproj|props|targets))\]\s*$",
     re.IGNORECASE,
@@ -63,7 +77,7 @@ _QUOTED_REF_RE = re.compile(r"['\"]([^'\"]{2,260})['\"]")
 _NUGET_PKG_RE = re.compile(r"\bpackage\s+([A-Za-z0-9_.-]+)", re.IGNORECASE)
 
 _SKIP_EXTERNAL_LOC_RE = re.compile(
-    r"(?:site-packages|dist-packages|[/\\]Lib[/\\]|[/\\]_pytest[/\\]|[/\\]pluggy[/\\]|[/\\]usr[/\\]include)",
+    r"(?:site-packages|dist-packages|[/\\]node_modules[/\\]|[/\\]\.venv[/\\]|[/\\]venv[/\\]|[/\\]Lib[/\\]|[/\\]_pytest[/\\]|[/\\]pluggy[/\\]|[/\\]usr[/\\]include|^node:internal)",
     re.IGNORECASE,
 )
 
@@ -93,6 +107,10 @@ def _resolve_error_path(
     extra_base_dirs: list[Path] | None = None,
 ) -> Path | None:
     cleaned = raw_path.strip().strip('"').strip("'")
+    if cleaned.lower().startswith("file:///"):
+        cleaned = cleaned[8:]
+        if not (len(cleaned) >= 2 and cleaned[1] == ":"):
+            cleaned = "/" + cleaned
     if not cleaned:
         return None
     p = Path(cleaned)
@@ -123,10 +141,11 @@ def _extract_error_locations_with_indices(
     seen: set[tuple[str, int]] = set()
     matched_line_indices: set[int] = set()
     lines = raw_text.splitlines()
+    has_go_fail = ("--- FAIL:" in raw_text) or ("\nFAIL\t" in raw_text) or raw_text.startswith("FAIL\t")
 
     for idx, ln in enumerate(lines):
-        for pat in _LOC_PATTERNS:
-            m = pat.match(ln) or (pat.search(ln) if "in\\s+" in pat.pattern else None)
+        for pat_idx, pat in enumerate(_LOC_PATTERNS):
+            m = pat.search(ln) if pat_idx in _SEARCH_LOC_PATTERNS else pat.match(ln)
             if not m:
                 continue
             raw_p = m.group(1)
@@ -142,7 +161,8 @@ def _extract_error_locations_with_indices(
                 low = detail.lower()
                 if low.startswith("warning:") or low.startswith("note:"):
                     break
-                if not any(
+                is_go_test_line = has_go_fail and raw_p.lower().endswith("_test.go")
+                if not is_go_test_line and not any(
                     tok in low
                     for tok in (
                         "error", "fail", "assert", "exception", "traceback",
@@ -150,9 +170,9 @@ def _extract_error_locations_with_indices(
                         "nameerror", "attributeerror", "importerror", "e ", "e1", "e2", "e3", "e4", "e5", "f4", "f8",
                     )
                 ):
-                    # Also accept pytest failure line if followed by `E   ` within 3 lines
-                    nxt_window = "\n".join(lines[idx + 1 : idx + 4])
-                    if "E   " not in nxt_window and "AssertionError" not in nxt_window:
+                    # Also accept pytest failure / --tb=short frame if followed by `E   ` within 8 lines
+                    nxt_window = "\n".join(lines[idx + 1 : idx + 9])
+                    if "E   " not in nxt_window and "AssertionError" not in nxt_window and "Error:" not in nxt_window:
                         break
             if _SKIP_EXTERNAL_LOC_RE.search(raw_p):
                 break
@@ -322,7 +342,36 @@ def _render_project_error_slice(
     return "\n".join(rendered)
 
 
-def _render_error_slice(path: Path, lineno: int, *, context_lines: int, base_dir: Path) -> str:
+def _enclosing_symbol_label(
+    path: Path,
+    lineno: int,
+    *,
+    index_dir: Path | None = None,
+) -> str:
+    """Return ' in <qualname>' for the innermost symbol enclosing lineno, or ''."""
+    try:
+        idx = get_or_build_index(path, index_dir=index_dir)
+    except Exception:
+        return ""
+    best_name = ""
+    best_span = 10**9
+    for sym in idx.symbols:
+        if sym.start_line <= lineno <= sym.end_line:
+            span = sym.end_line - sym.start_line
+            if span < best_span:
+                best_span = span
+                best_name = sym.qualname
+    return f" in {best_name}" if best_name else ""
+
+
+def _render_error_slice(
+    path: Path,
+    lineno: int,
+    *,
+    context_lines: int,
+    base_dir: Path,
+    index_dir: Path | None = None,
+) -> str:
     try:
         file_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
@@ -336,11 +385,114 @@ def _render_error_slice(path: Path, lineno: int, *, context_lines: int, base_dir
         rel = path.relative_to(base_dir).as_posix()
     except ValueError:
         rel = str(path)
-    rendered = [f"### {rel}:{start}-{end} (error at L{lineno} of {total})"]
+    sym_lbl = _enclosing_symbol_label(path, lineno, index_dir=index_dir)
+    rendered = [f"### {rel}:{start}-{end} (error at L{lineno}{sym_lbl} of {total})"]
     for i in range(start, end + 1):
         prefix = ">>>" if i == lineno else "   "
         rendered.append(f"{prefix} {i}: {file_lines[i - 1]}")
     return "\n".join(rendered)
+
+
+def _render_merged_error_slices(
+    locs: list[tuple[Path, int, str]],
+    *,
+    context_lines: int,
+    base_dir: Path,
+    max_bytes: int,
+    used_bytes: int,
+    index_dir: Path | None = None,
+) -> tuple[list[str], int, bool]:
+    """Merge overlapping error windows per file and render compact numbered slices."""
+    by_file: dict[Path, list[tuple[int, str]]] = {}
+    file_order: list[Path] = []
+    for fpath, lineno, detail in locs:
+        if fpath not in by_file:
+            by_file[fpath] = []
+            file_order.append(fpath)
+        by_file[fpath].append((lineno, detail))
+
+    blocks: list[str] = []
+    used = used_bytes
+    capped = False
+
+    for fpath in file_order:
+        entries = sorted(by_file[fpath], key=lambda item: item[0])
+        try:
+            file_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            block = f"### {fpath.name}:{entries[0][0]}\n[error reading file: {exc}]"
+            b_len = len(block.encode("utf-8", errors="replace"))
+            if used + b_len + 64 > max_bytes:
+                blocks.append("[... additional error slices omitted at byte cap]")
+                capped = True
+                break
+            blocks.append(block)
+            used += b_len
+            continue
+
+        total = len(file_lines)
+        if total == 0:
+            block = f"### {fpath.name}:{entries[0][0]}\n(empty file)"
+            b_len = len(block.encode("utf-8", errors="replace"))
+            if used + b_len + 64 > max_bytes:
+                blocks.append("[... additional error slices omitted at byte cap]")
+                capped = True
+                break
+            blocks.append(block)
+            used += b_len
+            continue
+
+        try:
+            rel = fpath.relative_to(base_dir).as_posix()
+        except ValueError:
+            rel = str(fpath)
+
+        # Merge windows whose ranges overlap or touch
+        groups: list[tuple[int, int, list[tuple[int, str]]]] = []
+        for lineno, detail in entries:
+            s = max(1, lineno - context_lines)
+            e = min(total, lineno + context_lines)
+            if groups and s <= groups[-1][1] + 1:
+                prev_s, prev_e, prev_items = groups[-1]
+                groups[-1] = (prev_s, max(prev_e, e), [*prev_items, (lineno, detail)])
+            else:
+                groups.append((s, e, [(lineno, detail)]))
+
+        for start, end, grp_items in groups:
+            hit_lines = {ln for ln, _ in grp_items}
+            if len(grp_items) == 1:
+                ln0, det0 = grp_items[0]
+                sym_lbl = _enclosing_symbol_label(fpath, ln0, index_dir=index_dir)
+                hdr = f"### {rel}:{start}-{end} (error at L{ln0}{sym_lbl} of {total})"
+                rendered = [hdr]
+                for i in range(start, end + 1):
+                    prefix = ">>>" if i == ln0 else "   "
+                    rendered.append(f"{prefix} {i}: {file_lines[i - 1]}")
+                if det0:
+                    rendered.append(f"    ^ {det0}")
+            else:
+                ln_list = ", ".join(f"L{ln}" for ln, _ in grp_items)
+                sym_lbl = _enclosing_symbol_label(fpath, grp_items[0][0], index_dir=index_dir)
+                hdr = f"### {rel}:{start}-{end} (errors at {ln_list}{sym_lbl} of {total})"
+                rendered = [hdr]
+                for i in range(start, end + 1):
+                    prefix = ">>>" if i in hit_lines else "   "
+                    rendered.append(f"{prefix} {i}: {file_lines[i - 1]}")
+                for ln, det in grp_items:
+                    if det:
+                        rendered.append(f"    ^ L{ln}: {det}")
+            block = "\n".join(rendered)
+            b_len = len(block.encode("utf-8", errors="replace"))
+            if used + b_len + 64 > max_bytes:
+                blocks.append("[... additional error slices omitted at byte cap]")
+                capped = True
+                break
+            blocks.append(block)
+            used += b_len
+        if capped:
+            break
+
+    return blocks, used, capped
 
 
 _DIAG_PWSH_WRAP_RE = re.compile(
@@ -424,6 +576,130 @@ def _detect_unreported_failure(output: str) -> bool:
     return bool(output and _UNREPORTED_BUILD_FAILURE_RE.search(output))
 
 
+def format_diagnose_output(
+    command: str,
+    rc: int,
+    combined: str,
+    *,
+    elapsed_ms: int = 0,
+    base_dir: Path,
+    context_lines: int = 8,
+    max_bytes: int = 8400,
+    store: ContextStore | None = None,
+    session_id: str | None = None,
+    header_prefix: str = "fb_diagnose",
+    index_dir: Path | None = None,
+) -> tuple[str, bool]:
+    """Condense command diagnostics, archive to FTS5, record test evidence, and auto-slice failing lines.
+
+    Returns ``(formatted_text, passed)``.
+    """
+    raw_cmd = str(command or "").strip()
+    ctx = max(1, min(20, int(context_lines)))
+    cleaned = _normalize_box_drawing_ascii(strip_clixml(strip_ansi(combined or ""))).strip()
+
+    source_note = ""
+    idx = None
+    if store is not None and cleaned:
+        try:
+            idx = store.index_text(
+                f"diagnose:{raw_cmd[:60]}",
+                cleaned,
+                source_type="log",
+            )
+            source_note = f" | source_id={idx.source_id}"
+        except Exception:
+            source_note = ""
+
+    raw_bytes = len(cleaned.encode("utf-8", errors="replace"))
+    detected_failure = rc == 0 and _detect_unreported_failure(cleaned)
+    passed = rc == 0 and not detected_failure
+    if _TEST_RUNNER_CMD_RE.search(raw_cmd):
+        try:
+            from . import collab_blackboard
+
+            eff_sid = (session_id or "").strip() or collab_blackboard.find_latest_session_for_workspace(base_dir)
+            if eff_sid:
+                eff_rc = 0 if passed else (rc if rc != 0 else 1)
+                collab_blackboard.record_test_evidence(
+                    eff_sid,
+                    command=raw_cmd[:180],
+                    summary=_extract_verified_test_summary(eff_rc, cleaned),
+                    exit_code=eff_rc,
+                    error_excerpt=_extract_error_excerpt(eff_rc, cleaned),
+                )
+        except Exception:
+            pass
+    if passed:
+        status = "PASS"
+    elif detected_failure:
+        status = "FAIL(rc=0, detected-error)"
+    else:
+        status = f"FAIL(rc={rc})"
+    header = f"[{header_prefix} {status} | {elapsed_ms}ms | raw={raw_bytes:,} B{source_note}]\ncmd: {raw_cmd}"
+
+    if passed:
+        tail_lines = cleaned.splitlines()[-12:] if cleaned else ["(no output)"]
+        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(tail_lines), max_bytes=max_bytes), True
+
+    # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
+    diag_budget = max(1200, int(max_bytes * 0.45))
+    cond = condense(cleaned, max_bytes=diag_budget)
+    locs, matched_src_lines = _extract_error_locations_with_indices(
+        cleaned,
+        base_dir=base_dir,
+        max_locations=6,
+    )
+    proj_contexts = _extract_project_error_contexts(
+        cleaned,
+        base_dir=base_dir,
+        skip_line_indices=matched_src_lines,
+        max_projects=3,
+    )
+
+    parts = [header]
+    if idx is not None and cond.condensed:
+        parts.append(archive_recovery_hint(idx, cleaned, preview=cond.text))
+    parts.append("\n## Diagnostics\n" + cond.text)
+    if locs or proj_contexts:
+        if locs and proj_contexts:
+            parts.append(
+                f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines; "
+                f"{len(proj_contexts)} project file(s))"
+            )
+        elif locs:
+            parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
+        else:
+            parts.append(f"\n## Auto-Sliced Error Context ({len(proj_contexts)} project-level file(s))")
+        used = len("\n".join(parts).encode("utf-8", errors="replace"))
+        slice_blocks, used, capped = _render_merged_error_slices(
+            locs,
+            context_lines=ctx,
+            base_dir=base_dir,
+            max_bytes=max_bytes,
+            used_bytes=used,
+            index_dir=index_dir,
+        )
+        parts.extend(slice_blocks)
+        if not capped:
+            for proj_path, proj_details in proj_contexts:
+                block = _render_project_error_slice(
+                    proj_path,
+                    proj_details,
+                    base_dir=base_dir,
+                )
+                b_len = len(block.encode("utf-8", errors="replace"))
+                if used + b_len + 64 > max_bytes:
+                    parts.append("[... additional project error slices omitted at byte cap]")
+                    break
+                parts.append(block)
+                used += b_len
+    else:
+        parts.append("\n## Auto-Sliced Error Context\n(no local file:line error locations parsed from output)")
+
+    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes), False
+
+
 def diagnose_command(
     command: str,
     *,
@@ -443,7 +719,6 @@ def diagnose_command(
     if not base_dir.is_dir():
         return f"[frostbyte diagnose: directory not found: {base_dir}]"
 
-    ctx = max(1, min(20, int(context_lines)))
     timeout_s = max(1.0, min(300.0, float(timeout_ms) / 1000.0))
     run_arg, use_shell, tmp_script = _prepare_diagnose_command(raw_cmd)
 
@@ -461,15 +736,12 @@ def diagnose_command(
             timeout=timeout_s,
         )
         rc = proc.returncode
-        raw_combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        combined = _normalize_box_drawing_ascii(strip_clixml(strip_ansi(raw_combined))).strip()
+        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     except subprocess.TimeoutExpired as exc:
         rc = 124
         p_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         p_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        partial = _normalize_box_drawing_ascii(
-            strip_clixml(strip_ansi(p_out + ("\n" + p_err if p_err else "")))
-        ).strip()
+        partial = (p_out + ("\n" + p_err if p_err else "")).strip()
         head = f"TIMEOUT after {timeout_s:.1f}s (pass timeout_ms up to 300000 for longer builds/tests)"
         combined = f"{head}\n{partial}" if partial else head
     except Exception as exc:
@@ -479,109 +751,18 @@ def diagnose_command(
         _cleanup_temp_script(tmp_script)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
-    source_note = ""
-    idx = None
-    if store is not None and combined:
-        try:
-            idx = store.index_text(
-                f"diagnose:{raw_cmd[:60]}",
-                combined,
-                source_type="log",
-            )
-            source_note = f" | source_id={idx.source_id}"
-        except Exception:
-            source_note = ""
-
-    raw_bytes = len(combined.encode("utf-8", errors="replace"))
-    detected_failure = rc == 0 and _detect_unreported_failure(combined)
-    passed = rc == 0 and not detected_failure
-    if _TEST_RUNNER_CMD_RE.search(raw_cmd):
-        try:
-            from . import collab_blackboard
-
-            eff_sid = (session_id or "").strip() or collab_blackboard.find_latest_session_for_workspace(base_dir)
-            if eff_sid:
-                eff_rc = 0 if passed else (rc if rc != 0 else 1)
-                collab_blackboard.record_test_evidence(
-                    eff_sid,
-                    command=raw_cmd[:180],
-                    summary=_extract_verified_test_summary(eff_rc, combined),
-                    exit_code=eff_rc,
-                    error_excerpt=_extract_error_excerpt(eff_rc, combined),
-                )
-        except Exception:
-            pass
-    if passed:
-        status = "PASS"
-    elif detected_failure:
-        status = "FAIL(rc=0, detected-error)"
-    else:
-        status = f"FAIL(rc={rc})"
-    header = f"[fb_diagnose {status} | {elapsed_ms}ms | raw={raw_bytes:,} B{source_note}]\ncmd: {raw_cmd}"
-
-    if passed:
-        tail_lines = combined.splitlines()[-12:] if combined else ["(no output)"]
-        return cap_utf8_bytes(f"{header}\n\n" + "\n".join(tail_lines), max_bytes=max_bytes)
-
-    # Condense diagnostics into ~45% of budget, reserve remainder for auto-sliced source code
-    diag_budget = max(1200, int(max_bytes * 0.45))
-    cond = condense(combined, max_bytes=diag_budget)
-    locs, matched_src_lines = _extract_error_locations_with_indices(
+    out, _ = format_diagnose_output(
+        raw_cmd,
+        rc,
         combined,
+        elapsed_ms=elapsed_ms,
         base_dir=base_dir,
-        max_locations=6,
+        context_lines=context_lines,
+        max_bytes=max_bytes,
+        store=store,
+        session_id=session_id,
     )
-    proj_contexts = _extract_project_error_contexts(
-        combined,
-        base_dir=base_dir,
-        skip_line_indices=matched_src_lines,
-        max_projects=3,
-    )
-
-    parts = [header]
-    if idx is not None and cond.condensed:
-        parts.append(archive_recovery_hint(idx, combined, preview=cond.text))
-    parts.append("\n## Diagnostics\n" + cond.text)
-    if locs or proj_contexts:
-        if locs and proj_contexts:
-            parts.append(
-                f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines; "
-                f"{len(proj_contexts)} project file(s))"
-            )
-        elif locs:
-            parts.append(f"\n## Auto-Sliced Error Context ({len(locs)} location(s), ±{ctx} lines)")
-        else:
-            parts.append(f"\n## Auto-Sliced Error Context ({len(proj_contexts)} project-level file(s))")
-        used = len("\n".join(parts).encode("utf-8", errors="replace"))
-        capped = False
-        for fpath, lineno, detail in locs:
-            block = _render_error_slice(fpath, lineno, context_lines=ctx, base_dir=base_dir)
-            if detail:
-                block = f"{block}\n    ^ {detail}"
-            b_len = len(block.encode("utf-8", errors="replace"))
-            if used + b_len + 64 > max_bytes:
-                parts.append("[... additional error slices omitted at byte cap]")
-                capped = True
-                break
-            parts.append(block)
-            used += b_len
-        if not capped:
-            for proj_path, proj_details in proj_contexts:
-                block = _render_project_error_slice(
-                    proj_path,
-                    proj_details,
-                    base_dir=base_dir,
-                )
-                b_len = len(block.encode("utf-8", errors="replace"))
-                if used + b_len + 64 > max_bytes:
-                    parts.append("[... additional project error slices omitted at byte cap]")
-                    break
-                parts.append(block)
-                used += b_len
-    else:
-        parts.append("\n## Auto-Sliced Error Context\n(no local file:line error locations parsed from output)")
-
-    return cap_utf8_bytes("\n".join(parts), max_bytes=max_bytes)
+    return out
 
 
 def _git_changed_file_lines(root: Path) -> tuple[dict[str, list[int]], str | None]:
