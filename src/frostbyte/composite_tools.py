@@ -26,6 +26,7 @@ from .edit_guards import (
     ReadTracker,
     SNAP_FUNCTION_SLACK_BYTES,
     check_python_local_imports,
+    check_python_members_and_kwargs,
     default_read_tracker,
     locate_target_line_span,
     snap_end_line_to_function,
@@ -109,8 +110,8 @@ def _resolve_path(raw_path: str, root: Path | None) -> Path:
     return p.resolve()
 
 
-SAFE_INLINE_OUTLINE_MAX_BYTES = 5200
-DEFAULT_SLICE_MAX_BYTES = 5200
+SAFE_INLINE_OUTLINE_MAX_BYTES = 8192
+DEFAULT_SLICE_MAX_BYTES = 8192
 
 
 def _is_outline_only_requests(requests: list[Any]) -> bool:
@@ -628,7 +629,7 @@ def read_slices(
                     block = f"{block}\n{bundle_txt}\n"
 
         b_len = len(block.encode("utf-8", errors="replace"))
-        if used_bytes + b_len > max_bytes and parts:
+        if used_bytes + b_len > max_bytes and parts and (max_bytes - used_bytes) < 1024:
             omitted_labels: list[str] = []
             for rem_item in reqs[req_i:]:
                 if not isinstance(rem_item, dict):
@@ -647,13 +648,33 @@ def read_slices(
             parts.append(f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap{cap_hint}{omitted_tail}]")
             break
         if used_bytes + b_len > max_bytes:
+            trailing_omitted: list[str] = []
+            for rem_item in reqs[req_i + 1:]:
+                if not isinstance(rem_item, dict):
+                    continue
+                rp = str(rem_item.get("path") or "").strip()
+                rsid = rem_item.get("source_id")
+                if rp:
+                    rs = rem_item.get("start_line")
+                    re_ = rem_item.get("end_line")
+                    rng_sfx = f":{rs}-{re_}" if rs is not None or re_ is not None else ""
+                    trailing_omitted.append(f"{rp}{rng_sfx}")
+                elif rsid is not None:
+                    trailing_omitted.append(f"source_id={rsid}")
+            trailing_note = (
+                f"\n[frostbyte: remaining slices omitted at {max_bytes:,} B cap: {', '.join(trailing_omitted[:8])}]"
+                if trailing_omitted
+                else ""
+            )
             # Keep exact complete source lines, never an unmarked partial code line.
             remaining = max_bytes - used_bytes
             kept: list[str] = []
             kept_bytes = 0
+            trailing_bytes = len(trailing_note.encode("utf-8", errors="replace"))
+            reserve = (650 if not parts else 520) + trailing_bytes
             for line in block.splitlines(keepends=True):
                 line_bytes = len(line.encode("utf-8", errors="replace"))
-                if kept_bytes + line_bytes > max(0, remaining - 650):
+                if kept_bytes + line_bytes > max(0, remaining - reserve):
                     break
                 kept.append(line)
                 kept_bytes += line_bytes
@@ -703,7 +724,7 @@ def read_slices(
 
             if snapped_complete:
                 snap_note = f"\n[snapped to end of '{snapped_fn}' at L{last_kept_line}]"
-                entry = shown + snap_note
+                entry = shown + snap_note + trailing_note
                 parts.append(entry)
                 used_bytes += len(entry.encode("utf-8", errors="replace"))
                 break
@@ -723,7 +744,7 @@ def read_slices(
                 "targeted search or native ByteOffset pagination. "
                 "Read omitted evidence before editing or exhaustive claims.]"
             )
-            parts.append(shown + notice)
+            parts.append(shown + notice + trailing_note)
             break
         if raw_slice_meta is not None:
             tracker.record_raw(raw_slice_meta[0], raw_slice_meta[1], raw_slice_meta[2])
@@ -856,6 +877,7 @@ def apply_edits(
     dry_run: bool = False,
     check_syntax: bool = True,
     check_imports: bool = True,
+    check_members: bool = True,
     require_raw_read: bool = False,
     rollback_on_verify_fail: bool = False,
     context_lines: int = 8,
@@ -864,7 +886,7 @@ def apply_edits(
     index_dir: Path | None = None,
     read_tracker: ReadTracker | None = None,
 ) -> dict[str, Any]:
-    """Atomically validate and apply up to 50 edits across files, check syntax/imports, and optionally run diagnose-grade verify."""
+    """Atomically validate and apply up to 50 edits across files, check syntax/imports/members, and optionally run diagnose-grade verify."""
     if not edits:
         return {"applied": 0, "files": [], "error": "No edits provided"}
     if len(edits) > 50:
@@ -873,6 +895,7 @@ def apply_edits(
     tracker = read_tracker if read_tracker is not None else default_read_tracker
     staged: dict[Path, str] = {}
     originals: dict[Path, bytes] = {}
+    created_files: set[Path] = set()
     display_names: dict[Path, str] = {}
     errors: list[str] = []
     index_cache: dict[Any, Any] = {}
@@ -886,11 +909,18 @@ def apply_edits(
         target = str(item.get("target") if item.get("target") is not None else "")
         replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
         replace_all = bool(item.get("replace_all", False))
+        create_if_missing = bool(item.get("create_if_missing", False))
         if not raw_path:
             errors.append(f"Edit #{idx}: missing path")
             continue
         path = _resolve_path(raw_path, root)
-        if not path.is_file():
+        if not path.is_file() and path not in staged:
+            if create_if_missing and not symbol_query and not target:
+                originals[path] = b""
+                staged[path] = replacement
+                created_files.add(path)
+                display_names[path] = raw_path
+                continue
             errors.append(f"Edit #{idx} ({raw_path}): file not found")
             continue
         if path not in staged:
@@ -927,7 +957,7 @@ def apply_edits(
             if updated is None:
                 errors.append(f"Edit #{idx} ({raw_path}): {edit_err or 'target not found'}")
                 continue
-        if edit_span is not None:
+        if edit_span is not None and path not in created_files:
             gate_err = tracker.check_edit(
                 path,
                 display_path=raw_path,
@@ -952,12 +982,12 @@ def apply_edits(
     if check_syntax:
         syntax_errors: list[str] = []
         for path, new_text in staged.items():
-            if new_text.encode("utf-8") == originals[path]:
+            if path not in created_files and new_text.encode("utf-8") == originals[path]:
                 continue
             syn_err = _check_edited_syntax(path, new_text)
             if syn_err is not None:
                 orig_text = originals[path].decode("utf-8", errors="replace")
-                if _check_edited_syntax(path, orig_text) is None:
+                if path in created_files or _check_edited_syntax(path, orig_text) is None:
                     syntax_errors.append(f"{display_names[path]}:\n{syn_err}")
         if syntax_errors:
             return {
@@ -969,9 +999,9 @@ def apply_edits(
         if check_imports:
             import_errors: list[str] = []
             for path, new_text in staged.items():
-                if new_text.encode("utf-8") == originals[path]:
+                if path not in created_files and new_text.encode("utf-8") == originals[path]:
                     continue
-                orig_text = originals[path].decode("utf-8", errors="replace")
+                orig_text = "" if path in created_files else originals[path].decode("utf-8", errors="replace")
                 import_errors.extend(
                     check_python_local_imports(
                         path,
@@ -990,22 +1020,52 @@ def apply_edits(
                     + "\n".join(f"- {e}" for e in import_errors),
                 }
 
+        if check_members:
+            member_errors: list[str] = []
+            for path, new_text in staged.items():
+                if path not in created_files and new_text.encode("utf-8") == originals[path]:
+                    continue
+                orig_text = "" if path in created_files else originals[path].decode("utf-8", errors="replace")
+                member_errors.extend(
+                    check_python_members_and_kwargs(
+                        path,
+                        new_text,
+                        orig_text,
+                        root=root,
+                        display_name=display_names[path],
+                        staged=staged,
+                    )
+                )
+            if member_errors:
+                return {
+                    "applied": 0,
+                    "files": [],
+                    "error": "Member/kwarg validation failed (no files modified):\n"
+                    + "\n".join(f"- {e}" for e in member_errors),
+                }
+
     written: list[str] = []
     written_paths: list[Path] = []
     if not dry_run:
         try:
             for path, new_text in staged.items():
                 new_bytes = new_text.encode("utf-8")
-                if new_bytes == originals[path]:
+                if path not in created_files and new_bytes == originals[path]:
                     written.append(display_names[path])
                     continue
+                if path in created_files:
+                    path.parent.mkdir(parents=True, exist_ok=True)
                 with _path_lock(path), file_flock(_edit_lock_path(path)):
-                    try:
-                        cur_bytes = path.read_bytes()
-                    except OSError as exc:
-                        raise OSError(f"concurrent read failed for {path}: {exc}")
-                    if cur_bytes != originals[path]:
-                        raise OSError(f"concurrent modification detected for {path}; aborting")
+                    if path in created_files:
+                        if path.exists():
+                            raise OSError(f"concurrent creation detected for {path}; aborting")
+                    else:
+                        try:
+                            cur_bytes = path.read_bytes()
+                        except OSError as exc:
+                            raise OSError(f"concurrent read failed for {path}: {exc}")
+                        if cur_bytes != originals[path]:
+                            raise OSError(f"concurrent modification detected for {path}; aborting")
                     path.write_bytes(new_bytes)
                 written_paths.append(path)
                 written.append(display_names[path])
@@ -1013,7 +1073,10 @@ def apply_edits(
         except OSError as exc:
             for prev_path in reversed(written_paths):
                 try:
-                    prev_path.write_bytes(originals[prev_path])
+                    if prev_path in created_files:
+                        prev_path.unlink(missing_ok=True)
+                    else:
+                        prev_path.write_bytes(originals[prev_path])
                 except OSError:
                     pass
             return {
@@ -1084,7 +1147,10 @@ def apply_edits(
         if rollback_on_verify_fail and verify_res and not verify_res.get("passed", False):
             for prev_path in reversed(written_paths):
                 try:
-                    prev_path.write_bytes(originals[prev_path])
+                    if prev_path in created_files:
+                        prev_path.unlink(missing_ok=True)
+                    else:
+                        prev_path.write_bytes(originals[prev_path])
                 except OSError:
                     pass
             rolled_back = True

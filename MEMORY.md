@@ -1,6 +1,6 @@
 ﻿# AntigravityFrostByte (`frostbyte`) - Project Memory
 
-Diperbarui: 2026-12-28 (v1.2.0). Status: aktif & teruji (`python -m pytest -q`).
+Diperbarui: 2026-12-28 (v1.3.0). Status: aktif & teruji (`python -m pytest -q`).
 Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_read_slices(requests=[{"path": "MEMORY.md", "query": "<topik>"}])` untuk pembacaan terfokus.
 
 ## Prinsip & Aturan Wajib
@@ -25,12 +25,12 @@ Catatan ukuran: jaga file ini ringkas (`<= 8 KB` / `< 200` baris); gunakan `fb_r
 ## Dilarang Dihidupkan Lagi
 - **Web relay dibuang permanen** (`fc6a012`): jangan hidupkan kembali bridge web relay / API eksternal untuk mini-team internal. Folder `gemini-web2api/` hanya menunggu keputusan Bokir (bukan bagian aktif).
 
-## Keputusan & Ambang Aktif (v1.1.0 â€” 2026-12-28)
-- **High-Density Token Efficiency (v1.1.0, prefix-cache-safe)**:
-  - `src/frostbyte/skeleton.py`: mode `skeleton=true` (AST Python + structural extractor non-Python, 60â€“80% lebih padat dengan nomor baris eksak) dan `query="..."` (section/bullet filter untuk docs/MEMORY/code) pada `fb_read_slices`.
-  - Budget per-call & per-turn diperketat agar pertumbuhan uncached tetap ~2â€“4k token/turn: `fb_read_slices` default `5200 B` (`SAFE_INLINE_OUTLINE_MAX_BYTES=5200`), `fb_batch_search` `4800 B`, `fb_impact`/`fb_doc_drift` `6000 B`, `fb_diagnose` `8000 B`, `turn_budget.py` `10000 B` (`FROSTBYTE_TURN_BUDGET_MAX_BYTES`), `Config.guard_read_turn_max_bytes` `12288 B`.
+## Keputusan & Ambang Aktif (v1.3.0 — 2026-12-28)
+- **High-Density Token Efficiency (v1.3.0, prefix-cache-safe, ceiling <= 8k uncached/turn)**:
+  - `src/frostbyte/skeleton.py`: mode `skeleton=true` (AST Python + structural extractor non-Python, 60–80% lebih padat dengan nomor baris eksak) dan `query="..."` (section/bullet filter untuk docs/MEMORY/code) pada `fb_read_slices`.
+  - Budget per-call & per-turn dikalibrasi efektif (<= 8k uncached/turn, ~3–6k tipikal, tanpa memotong sibling slice): `fb_read_slices` default `8192 B` (`SAFE_INLINE_OUTLINE_MAX_BYTES=8192`, multi-slice fairness `>=1024 B` remaining), `fb_batch_search` `6400 B`, `fb_impact`/`fb_doc_drift` `8000 B`, `fb_diagnose` `10000 B`, `turn_budget.py` `18000 B` (`FROSTBYTE_TURN_BUDGET_MAX_BYTES`), `Config.guard_read_turn_max_bytes` `20480 B`.
   - **Tanpa adaptive thinking**: `thinkingConfig`/`thinkingLevel` tidak diubah mid-session agar prefix cache tidak invalid.
-  - **4 Mechanical Hard Gates (`src/frostbyte/edit_guards.py`)**: (1) `ReadTracker` Read-Before-Edit gate (`FROSTBYTE_READ_GATE=1` default di MCP; tolak edit setelah `skeleton`/`outline` atau lewat batas `[PARTIAL]`, izinkan raw read dari `fb_read_slices`/`fb_batch_search`/`fb_diagnose`/write sebelumnya + invalidasi mtime), (2) AST local-import guard di `fb_apply_edits` (validasi simbol baru termasuk multi-file staged, skip modul `__getattr__`/wildcard, beri saran simbol mirip), (3) `snap_end_line_to_function` (`+3072 B` slack maks) di `fb_read_slices`, (4) banner `NAVIGATION ONLY` pada `SKELETON`/`OUTLINE`.
+  - **5 Mechanical Hard Gates (`src/frostbyte/edit_guards.py`, `src/frostbyte/ast_member_guard.py`)**: (1) `ReadTracker` Read-Before-Edit gate (`FROSTBYTE_READ_GATE=1`), (2) AST local-import guard di `fb_apply_edits`, (3) `snap_end_line_to_function` (`+3072 B` slack maks) di `fb_read_slices`, (4) banner `NAVIGATION ONLY` pada `SKELETON`/`OUTLINE`, (5) **AST Typed-Attr & Kwarg Guard** (`check_python_members_and_kwargs`, diff-aware + multi-file staged + zero false-positive untuk `__getattr__`/`**kwargs`/open bases) + dukungan `create_if_missing: true` di `fb_apply_edits` agar file baru tetap lewat Gate #2 & Gate #5.
 - **Subagent Lock Default Terkunci**: `subagent_lock.py` + `hook.py` memblokir subagent tanpa izin eksplisit dan melarang mutasi shell atas transcript/lock/`hooks.json`.
 - **Cache Persistence & Compaction-on-Expiry**: `mitm_pipeline.py` menyimpan cache lintas restart; `prune_expired_tool_outputs` aktif saat expiry; `FROSTBYTE_RESTART_DEEP_PRUNE=1` (rollback `=0`).
 - **BYOM P0/P1/P2 Parity (2026-12-28, v1.2.0)**: P0 selesai (`sanitize.py`, `browser_guard.py`, Claude-via-proxy + backfill + `tool_result` media, `\p{...}` + effort ladder + replay sanitizer, `failed_payload_endpoints`, `google.thought_signature`; adaptive thinking sengaja dilewati). P1 selesai: multi-account ChatGPT/Codex pool (`chatgpt_auth.py` + `gateway.py` failover 429 tanpa trip breaker + `/api/byom/chatgpt/pool`), opt-in `Fast` (`service_tier: "priority"`), pure-stdlib `socks5`/`socks5h` + `NO_PROXY` (`transport.py`), per-model pricing + `FallbackAttempt` telemetry, 9 preset baru + `opencode-go` headers + `/v1/models` metadata enrichment. P2 selesai: 4 read-only MCP tools (`byom_status`/`byom_stats`/`byom_routes`/`byom_models`), Catalog Fetch Tracker (`/api/v1/catalog/fetches`), CLI `byom verify|fix|env|settings|report` + flags `add-provider`, serta IDE sync file-lock + opt-in VS Code ext (`google.google-antigravity`) + `--omit-gemini-api-key`.

@@ -158,24 +158,24 @@ def test_raw_truncation_suggests_skeleton_and_tighter_budgets(tmp_path: Path) ->
     big.write_text("\n".join(f"x_{i} = {i}  # padding line to exceed default cap" for i in range(400)), encoding="utf-8")
     out = read_slices([{"path": str(big), "start_line": 1, "end_line": 400}])
     assert len(out.encode("utf-8")) <= DEFAULT_SLICE_MAX_BYTES
-    assert DEFAULT_SLICE_MAX_BYTES == 5200
-    assert SAFE_INLINE_OUTLINE_MAX_BYTES == 5200
+    assert DEFAULT_SLICE_MAX_BYTES == 8192
+    assert SAFE_INLINE_OUTLINE_MAX_BYTES == 8192
     assert "skeleton=true" in out
 
     cfg = Config(data_dir=tmp_path)
-    assert cfg.guard_read_turn_max_bytes == 12288
+    assert cfg.guard_read_turn_max_bytes == 20480
 
     store = ContextStore(tmp_path / "ctx.db")
     batch = [{
         "role": "user",
         "parts": [
-            {"functionResponse": {"name": "fb_batch_search", "id": str(i), "response": {"text": "evidence\n" * 600}}}
-            for i in range(3)
+            {"functionResponse": {"name": "fb_batch_search", "id": str(i), "response": {"text": "evidence\n" * 800}}}
+            for i in range(4)
         ],
     }]
     out_b, changed, _, _ = budget_new_tool_batch(batch, start=0, store=store)
     assert changed
-    assert len(json.dumps(out_b).encode("utf-8")) <= 10500
+    assert len(json.dumps(out_b).encode("utf-8")) <= 18500
 
     with mock.patch.dict(os.environ, {"FROSTBYTE_TURN_BUDGET_MAX_BYTES": "4096"}):
         out_env, changed_env, _, _ = budget_new_tool_batch(batch, start=0, store=store)

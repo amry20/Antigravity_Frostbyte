@@ -2117,10 +2117,10 @@ class TestDevToolsAndToolchains(unittest.TestCase):
 
             out = read_slices(reqs)
             self.assertIn("remaining slices omitted", out)
-            self.assertLessEqual(len(out.encode("utf-8")), 7500)
+            self.assertLessEqual(len(out.encode("utf-8")), 8192)
             self.assertIn("mod_0_line_059", out)
-            self.assertNotIn("mod_1_line_059", out)
-            self.assertIn("mod_1.c", out)  # omitted evidence remains discoverable
+            self.assertNotIn("mod_2_line_059", out)
+            self.assertIn("mod_2.c", out)  # omitted evidence remains discoverable
 
             # MCP fb_read_slices must NOT re-chop at 8,800 B via _tool_text
             resp = handle_mcp_request(

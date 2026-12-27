@@ -17,7 +17,7 @@ def test_archives_verbatim_and_preserves_protocol(tmp_path):
     original = copy.deepcopy(raw)
     out, changed, _, _ = budget_new_tool_batch(raw, start=0, store=store)
     assert changed and raw == original
-    assert len(json.dumps(out).encode()) < 16000
+    assert len(json.dumps(out).encode()) < 20000
     for before, after in zip(raw[0]["parts"], out[0]["parts"]):
         assert before["functionResponse"]["id"] == after["functionResponse"]["id"]
         resp = after["functionResponse"]["response"]

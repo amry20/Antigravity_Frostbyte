@@ -1,6 +1,6 @@
 """AntigravityFrostByte: PreToolUse condenser, cache, and token savings ledger."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from .condenser import CondenseResult, condense
 

@@ -682,3 +682,6 @@ def snap_end_line_to_function(
         if extra_bytes > slack_bytes:
             return None
     return fn_name, target_end
+
+
+from .ast_member_guard import check_python_members_and_kwargs  # noqa: E402,F401

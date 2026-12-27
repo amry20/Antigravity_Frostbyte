@@ -19,7 +19,7 @@ def _default_turn_budget_bytes() -> int:
             return max(2048, int(raw))
         except ValueError:
             pass
-    return 10000
+    return 18000
 
 
 def budget_new_tool_batch(contents: list[Any], *, start: int, store: Any,

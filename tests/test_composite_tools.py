@@ -35,7 +35,7 @@ class CompositeToolsTests(unittest.TestCase):
         lines = [f"evidence_{i:04d} " + "é" * 45 for i in range(300)]
         f.write_text("\n".join(lines), encoding="utf-8")
         out = read_slices([{"path": str(f), "start_line": 1, "end_line": 300}])
-        self.assertLessEqual(len(out.encode("utf-8")), 7500)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
         self.assertIn("PARTIAL", out)
         numbered = re.findall(r"(?m)^(\d+): (.*)$", out)
         self.assertTrue(numbered)

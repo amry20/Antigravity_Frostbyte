@@ -252,3 +252,193 @@ def test_gate4_outline_and_skeleton_hard_labels(tmp_path: Path) -> None:
 
     out_skel = read_slices([{"path": "mod.py", "skeleton": True}], root=tmp_path, read_tracker=tracker)
     assert "SKELETON \u2014 NAVIGATION ONLY" in out_skel
+
+
+# ---------------------------------------------------------------------------
+# Gate 5: AST Typed-Attribute & Keyword-Argument Guard + create_if_missing
+# ---------------------------------------------------------------------------
+
+
+def _setup_typed_pkg(tmp_path: Path) -> tuple[Path, Path]:
+    pkg = tmp_path / "mypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    models_py = pkg / "models.py"
+    models_py.write_text(
+        "from dataclasses import dataclass, field\n\n"
+        "@dataclass\n"
+        "class ProviderCfg:\n"
+        "    id: str\n"
+        "    base_url: str\n"
+        "    enabled: bool = True\n\n"
+        "    def compute(self, timeout: float = 5.0) -> str:\n"
+        "        return self.base_url\n\n"
+        "@dataclass\n"
+        "class RoutingCfg:\n"
+        "    default_model: str = ''\n"
+        "    background_model: str = ''\n"
+        "    fallback_order: list[str] = field(default_factory=list)\n\n"
+        "@dataclass\n"
+        "class Target:\n"
+        "    provider: ProviderCfg\n"
+        "    providers: list[ProviderCfg] = field(default_factory=list)\n\n"
+        "def helper(url: str, *, retries: int = 2) -> str:\n"
+        "    return url\n\n"
+        "def flexible_fn(url: str, **kwargs) -> str:\n"
+        "    return url\n\n"
+        "class DynamicObj:\n"
+        "    def __getattr__(self, name: str):\n"
+        "        return name\n",
+        encoding="utf-8",
+    )
+    app_py = pkg / "app.py"
+    app_py.write_text(
+        "from .models import ProviderCfg, RoutingCfg, Target, helper, flexible_fn, DynamicObj\n\n"
+        "def run(provider: ProviderCfg, target: Target) -> str:\n"
+        "    return provider.id\n",
+        encoding="utf-8",
+    )
+    return models_py, app_py
+
+
+def test_gate5_blocks_hallucinated_attr_chain_and_loop(tmp_path: Path) -> None:
+    _, app_py = _setup_typed_pkg(tmp_path)
+    tracker = ReadTracker()
+    read_slices([{"path": str(app_py), "start_line": 1, "end_line": 20}], read_tracker=tracker)
+
+    # 1. Direct typed attribute hallucination (e.g. provider.preset)
+    r1 = apply_edits(
+        [{"path": str(app_py), "target": "return provider.id", "replacement": "return provider.preset"}],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r1["applied"] == 0
+    assert "AttrError guard" in r1["error"]
+    assert "ProviderCfg" in r1["error"] and "preset" in r1["error"]
+
+    # 2. Chained attribute hallucination (target.provider.preset)
+    r2 = apply_edits(
+        [{"path": str(app_py), "target": "return provider.id", "replacement": "return target.provider.preset"}],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r2["applied"] == 0
+    assert "AttrError guard" in r2["error"] and "preset" in r2["error"]
+
+    # 3. Loop variable over list[ProviderCfg]
+    r3 = apply_edits(
+        [{
+            "path": str(app_py),
+            "target": "return provider.id",
+            "replacement": "for p in target.providers:\n        _ = p.preset\n    return provider.id",
+        }],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r3["applied"] == 0
+    assert "AttrError guard" in r3["error"] and "preset" in r3["error"]
+
+
+def test_gate5_blocks_hallucinated_dataclass_func_and_method_kwargs(tmp_path: Path) -> None:
+    _, app_py = _setup_typed_pkg(tmp_path)
+    tracker = ReadTracker()
+    read_slices([{"path": str(app_py), "start_line": 1, "end_line": 20}], read_tracker=tracker)
+
+    # 1. Dataclass constructor bad kwarg (RoutingCfg(fast_model=...))
+    r1 = apply_edits(
+        [{"path": str(app_py), "target": "return provider.id", "replacement": "rc = RoutingCfg(fast_model='x')\n    return rc.default_model"}],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r1["applied"] == 0
+    assert "KwargError guard" in r1["error"] and "fast_model" in r1["error"]
+
+    # 2. Local function bad kwarg
+    r2 = apply_edits(
+        [{"path": str(app_py), "target": "return provider.id", "replacement": "return helper('x', retri=3)"}],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r2["applied"] == 0
+    assert "KwargError guard" in r2["error"] and "retri" in r2["error"] and "retries" in r2["error"]
+
+    # 3. Method bad kwarg on typed object
+    r3 = apply_edits(
+        [{"path": str(app_py), "target": "return provider.id", "replacement": "return provider.compute(timeot=1.0)"}],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r3["applied"] == 0
+    assert "KwargError guard" in r3["error"] and "timeot" in r3["error"] and "timeout" in r3["error"]
+
+
+def test_gate5_staged_multifile_and_zero_false_positives(tmp_path: Path) -> None:
+    models_py, app_py = _setup_typed_pkg(tmp_path)
+    tracker = ReadTracker()
+    read_slices(
+        [{"path": str(models_py), "start_line": 1, "end_line": 40}, {"path": str(app_py), "start_line": 1, "end_line": 20}],
+        read_tracker=tracker,
+    )
+
+    # Multi-file staged: adding preset field to ProviderCfg + using provider.preset in same batch PASSES
+    r_staged = apply_edits(
+        [
+            {"path": str(models_py), "target": "    enabled: bool = True", "replacement": "    enabled: bool = True\n    preset: str = ''"},
+            {"path": str(app_py), "target": "return provider.id", "replacement": "d = DynamicObj()\n    _ = d.anything_dynamic\n    _ = flexible_fn('u', arbitrary_kw=1)\n    return provider.preset"},
+        ],
+        root=tmp_path, require_raw_read=True, read_tracker=tracker,
+    )
+    assert r_staged.get("error") is None
+    assert r_staged["applied"] == 2
+
+
+def test_apply_edits_create_if_missing_runs_gate2_and_gate5_and_rollbacks(tmp_path: Path) -> None:
+    _setup_typed_pkg(tmp_path)
+    new_file = tmp_path / "mypkg" / "brand_new.py"
+
+    # Without create_if_missing -> rejected
+    r_no = apply_edits([{"path": str(new_file), "replacement": "x = 1\n"}], root=tmp_path)
+    assert r_no["applied"] == 0 and "file not found" in r_no["error"]
+    assert not new_file.exists()
+
+    # With create_if_missing=True + bad import -> Gate #2 rejects, file not created
+    r_imp = apply_edits(
+        [{"path": str(new_file), "replacement": "from .models import MissingSymbol\n", "create_if_missing": True}],
+        root=tmp_path, require_raw_read=True,
+    )
+    assert r_imp["applied"] == 0 and "ImportError guard" in r_imp["error"]
+    assert not new_file.exists()
+
+    # With create_if_missing=True + bad kwarg -> Gate #5 rejects, file not created
+    r_kw = apply_edits(
+        [{"path": str(new_file), "replacement": "from .models import RoutingCfg\nc = RoutingCfg(fast_model='bad')\n", "create_if_missing": True}],
+        root=tmp_path, require_raw_read=True,
+    )
+    assert r_kw["applied"] == 0 and "KwargError guard" in r_kw["error"]
+    assert not new_file.exists()
+
+    # Valid new file with failing verify + rollback_on_verify_fail -> unlinks newly created file!
+    r_rb = apply_edits(
+        [{"path": str(new_file), "replacement": "from .models import RoutingCfg\nc = RoutingCfg(default_model='ok')\n", "create_if_missing": True}],
+        root=tmp_path, require_raw_read=True, verify="python -c \"import sys; sys.exit(1)\"", rollback_on_verify_fail=True,
+    )
+    assert r_rb.get("rolled_back") is True
+    assert not new_file.exists()
+
+    # Valid new file -> created cleanly
+    r_ok = apply_edits(
+        [{"path": str(new_file), "replacement": "from .models import RoutingCfg\nc = RoutingCfg(default_model='ok')\n", "create_if_missing": True}],
+        root=tmp_path, require_raw_read=True,
+    )
+    assert r_ok.get("error") is None and r_ok["applied"] == 1
+    assert new_file.is_file()
+
+
+def test_read_slices_multi_slice_fairness_does_not_drop_second_slice(tmp_path: Path) -> None:
+    f1 = tmp_path / "first.py"
+    f2 = tmp_path / "second.py"
+    f1.write_text("\n".join(f"a_{i} = {i}  # first file line" for i in range(90)), encoding="utf-8")
+    f2.write_text("\n".join(f"b_{i} = {i}  # second file line" for i in range(180)), encoding="utf-8")
+
+    # Under 8192 B cap, f1 uses ~2.6 KB -> f2 gets remaining ~5.5 KB as clean partial instead of being dropped!
+    out = read_slices(
+        [{"path": str(f1), "start_line": 1, "end_line": 90}, {"path": str(f2), "start_line": 1, "end_line": 180}],
+        max_bytes=8192,
+    )
+    assert "### " in out and "first.py" in out and "second.py" in out
+    assert "b_0 = 0" in out
+    assert "[PARTIAL:" in out

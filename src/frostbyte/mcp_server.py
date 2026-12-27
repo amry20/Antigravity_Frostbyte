@@ -203,14 +203,14 @@ _TOOLS = [
                         },
                     },
                 },
-                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 5200, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
+                "max_bytes": {"type": "integer", "description": "Total response byte budget (default 8192, max 32768). Prefer skeleton=true, query, or targeted ranges/symbols; large overrides may spill to disk."},
             },
             "required": ["requests"],
         },
     },
     {
         "name": "fb_apply_edits",
-        "description": "Atomically validate (including .py/.json syntax guard) and apply up to 50 literal or symbol-level edits across files, with optional diagnose-grade verify (auto-condensed errors + ±N failing code slices) in 1 turn.",
+        "description": "Atomically validate (syntax + Gate #2 local-import + Gate #5 typed-attr & kwarg AST guards) and apply up to 50 literal, symbol-level, or create_if_missing edits across files, with optional diagnose-grade verify in 1 turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -221,9 +221,10 @@ _TOOLS = [
                         "properties": {
                             "path": {"type": "string"},
                             "symbol": {"type": "string", "description": "Optional symbol qualname for AST-checked full or scoped edit"},
-                            "target": {"type": "string", "description": "Literal snippet to replace (optional when symbol is set)"},
+                            "target": {"type": "string", "description": "Literal snippet to replace (optional when symbol or create_if_missing is set)"},
                             "replacement": {"type": "string"},
                             "replace_all": {"type": "boolean"},
+                            "create_if_missing": {"type": "boolean", "description": "Create a brand-new file with 'replacement' (still runs syntax, import, and attr/kwarg AST guards)"},
                         },
                         "required": ["path", "replacement"],
                     },
@@ -875,7 +876,7 @@ def handle_mcp_request(
                 if raw_qs is not None and not isinstance(raw_qs, list):
                     raise ValueError("queries must be a list")
                 ctx_lines = _opt_int(args, "context_lines", 0, minimum=0, maximum=12)
-                default_search_bytes = 4800
+                default_search_bytes = 6400
                 req_max_bytes = _opt_int(args, "max_bytes", default_search_bytes, minimum=256, maximum=24576)
                 search_telemetry: dict[str, int] = {}
                 text = batch_search(
@@ -897,7 +898,7 @@ def handle_mcp_request(
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_diagnose":
-                req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 10000, minimum=512, maximum=24576)
                 diag_cwd = str(Path(str(args["cwd"])).resolve()) if args.get("cwd") else str(Path.cwd())
                 diag_sid = _resolve_mcp_session_id(cfg, diag_cwd)
                 diag_telemetry: dict[str, Any] = {}
@@ -928,7 +929,7 @@ def handle_mcp_request(
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_impact":
                 raw_syms = args.get("symbols")
-                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
                 impact_root = Path(str(args.get("root") or ".")).resolve()
                 impact_telemetry: dict[str, int] = {}
                 text = analyze_impact(
@@ -951,7 +952,7 @@ def handle_mcp_request(
                 )
                 result = _tool_text(text, max_bytes=req_max_bytes)
             elif name == "fb_doc_drift":
-                req_max_bytes = _opt_int(args, "max_bytes", 6000, minimum=512, maximum=24576)
+                req_max_bytes = _opt_int(args, "max_bytes", 8000, minimum=512, maximum=24576)
                 drift_root = Path(str(args.get("root") or ".")).resolve()
                 rep = detect_doc_drift(
                     root=str(args.get("root") or "."),
